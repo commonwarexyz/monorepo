@@ -18,6 +18,9 @@
 //! siblings on the path to `R_{slot / B}`. Slots follow signing order. Skipped views consume no
 //! keys.
 //!
+//! The application selects the hash family. If several families share an identity key,
+//! give each a distinct namespace for registrations and votes.
+//!
 //! # Recovery
 //!
 //! Use one durable partition per signing tree. Persist each vote before releasing it and retain the
@@ -52,7 +55,7 @@
 //!                        |  shared multiproof for the signing validators
 //!                        v
 //!                validator tree root
-//!                        |  bind suite, tree dimensions and participant count
+//!                        |  bind chain parameters, tree dimensions and participant count
 //!                        v
 //!                 EpochSuperRoot
 //! ```
@@ -73,8 +76,8 @@
 
 use crate::{
     scheme::{
-        HashFamily, Label, PreparedKey, PublicKey, SEED_LEN, Signature, Variant,
-        private::HashSuite, recover_public_keys_batch_digests,
+        Label, PreparedKey, PublicKey, SEED_LEN, Signature, Variant, private::HashSuite as _,
+        recover_public_keys_batch_digests,
     },
     simd::MAX_N,
 };
@@ -86,7 +89,7 @@ use commonware_codec::{
     ReadExt, Write, varint::UInt,
 };
 use commonware_cryptography::{
-    PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
+    Hasher as _, PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
     certificate::{
         AssemblyError, Attestation, Namespace, Scheme as CertificateScheme, Signers, Subject,
         Verification,
@@ -134,11 +137,11 @@ const DOMAIN_LC_EMPTY_LEAF: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_
 /// Combines siblings in the committee tree.
 const DOMAIN_LC_SUPER_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SUPER_NODE";
 
-/// Commits the suite and unpadded committee size with the validator tree root.
+/// Commits the WOTS+C parameters and unpadded committee size with the validator tree root.
 const DOMAIN_LC_SUPER_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SUPER_ROOT";
 
-/// Encodes the hash family, chain parameters and tree dimensions in a fixed order.
-const fn consensus_suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
+/// Encodes the chain parameters and tree dimensions in little-endian order.
+const fn parameters<V: Variant, E: EpochConfig>() -> [u8; 16] {
     assert!(V::N <= u8::MAX as usize);
     assert!(V::W <= u16::MAX as usize);
     assert!(V::L <= u8::MAX as usize);
@@ -149,7 +152,6 @@ const fn consensus_suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
     let slots = (E::SLOTS as u32).to_le_bytes();
     let roots = (E::NUM_ROOTS as u32).to_le_bytes();
     [
-        V::Hash::ID,
         V::N as u8,
         w[0],
         w[1],
@@ -169,14 +171,14 @@ const fn consensus_suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
     ]
 }
 
-/// Binds the suite, signer identity and subject to the vote. Prefixing the namespace length
+/// Binds the parameters, signer identity and subject to the vote. Prefixing the namespace length
 /// separates it from the message even when either is empty.
 fn vote_message_digest<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
     namespace: &[u8],
     msg: &[u8],
     signer: &P,
-) -> [u8; 32] {
-    let suite = const { consensus_suite_id::<V, E>() };
+) -> V::Digest {
+    let params = const { parameters::<V, E>() };
     let mut prefix = [0u8; 10];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
@@ -184,9 +186,9 @@ fn vote_message_digest<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
         10 - cursor.len()
     };
     let signer_bytes = signer.encode();
-    V::Suite::hash_32(&[
+    V::Hasher::hash(&[
         DOMAIN_VOTE,
-        &suite,
+        &params,
         signer_bytes.as_ref(),
         &prefix[..prefix_len],
         namespace,
@@ -319,7 +321,7 @@ fn hash_merkle_node<V: Variant>(
     left: &[u8],
     right: &[u8],
 ) -> [u8; MAX_N] {
-    <V::Suite as HashSuite>::hash_n(
+    V::Suite::hash_n(
         &[
             DOMAIN_NODE,
             label,
@@ -335,8 +337,7 @@ fn hash_merkle_node<V: Variant>(
 
 #[inline]
 fn empty_subtree_root<V: Variant>(label: &Label, root_idx: u32) -> PublicKey<V> {
-    let raw =
-        <V::Suite as HashSuite>::hash_n(&[DOMAIN_EMPTY_ROOT, label, &root_idx.to_le_bytes()], V::N);
+    let raw = V::Suite::hash_n(&[DOMAIN_EMPTY_ROOT, label, &root_idx.to_le_bytes()], V::N);
     PublicKey::decode(Copying(&raw[..V::N])).expect("an empty root must have the public key width")
 }
 
@@ -618,7 +619,10 @@ impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for EpochRoots<V, E> {
     }
 }
 
-/// A validator's identity signature binds its [EpochRoots] to an epoch and a WOTS+C suite.
+/// A validator's identity signature binds its [EpochRoots] to an epoch and WOTS+C parameters.
+///
+/// The same root bytes can be decoded under different hash families. The application
+/// chooses the registration namespace that identifies the intended family.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct EpochRegistration<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
     /// Epoch identifier.
@@ -633,18 +637,18 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochRegistration<P, V, E
     fn registration_payload(epoch_id: u64, roots: &EpochRoots<V, E>) -> Vec<u8> {
         // The signed epoch uses little-endian bytes. The wire encoding of the registration is
         // separate.
-        let suite = const { consensus_suite_id::<V, E>() };
+        let params = const { parameters::<V, E>() };
         let mut payload = Vec::with_capacity(
-            DOMAIN_REGISTRATION.len() + suite.len() + 8 + EpochRoots::<V, E>::SIZE,
+            DOMAIN_REGISTRATION.len() + params.len() + 8 + EpochRoots::<V, E>::SIZE,
         );
         payload.extend_from_slice(DOMAIN_REGISTRATION);
-        payload.extend_from_slice(&suite);
+        payload.extend_from_slice(&params);
         payload.extend_from_slice(&epoch_id.to_le_bytes());
         roots.write(&mut payload);
         payload
     }
 
-    /// Signs the suite, epoch and roots under `namespace`.
+    /// Signs the parameters, epoch and roots under `namespace`.
     pub fn sign<S: IdentitySigner<PublicKey = P, Signature = P::Signature>>(
         signer: &S,
         namespace: &[u8],
@@ -1186,7 +1190,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         }
     }
 
-    fn sign_digest(&self, msg_digest: &[u8; 32]) -> Option<VoteSignature<V, E>> {
+    fn sign_digest(&self, msg_digest: &V::Digest) -> Option<VoteSignature<V, E>> {
         #[cfg(feature = "std")]
         {
             // Reserve the slot and copy its authentication path under the lock. Signing can then
@@ -1749,7 +1753,11 @@ fn map_vote_batches<V: Variant, T: Sync, R: Clone + Send>(
     })
 }
 
-type VoteCheckItem<'a, V, E> = (&'a EpochRoots<V, E>, [u8; 32], &'a VoteSignature<V, E>);
+type VoteCheckItem<'a, V, E> = (
+    &'a EpochRoots<V, E>,
+    <V as Variant>::Digest,
+    &'a VoteSignature<V, E>,
+);
 
 /// Runs WOTS+C public-key recovery and Merkle path checks for one chunk of votes.
 fn verify_votes_chunk<V: Variant, E: EpochConfig>(chunk: &[VoteCheckItem<'_, V, E>]) -> Vec<bool> {
@@ -1816,7 +1824,7 @@ fn max_validator_proof_hashes(max_participants: usize, signers: usize) -> usize 
 
 #[inline]
 fn hash_root_leaf<V: Variant>(root_idx: u32, root: &[u8]) -> [u8; 32] {
-    V::Suite::hash_32(&[DOMAIN_LC_ROOT_LEAF, &root_idx.to_le_bytes(), &root[..V::N]])
+    V::Hasher::hash(&[DOMAIN_LC_ROOT_LEAF, &root_idx.to_le_bytes(), &root[..V::N]]).into()
 }
 
 #[inline]
@@ -1827,7 +1835,7 @@ fn hash_upper_node<V: Variant>(
     left: &[u8; 32],
     right: &[u8; 32],
 ) -> [u8; 32] {
-    V::Suite::hash_32(&[domain, &[height], &node_idx.to_le_bytes(), left, right])
+    V::Hasher::hash(&[domain, &[height], &node_idx.to_le_bytes(), left, right]).into()
 }
 
 #[inline]
@@ -1845,7 +1853,7 @@ fn hash_validator_leaf<P: IdentityPublicKey, V: Variant>(
         UInt(id_bytes.len() as u64).write(&mut cursor);
         10 - cursor.len()
     };
-    V::Suite::hash_32(&[
+    V::Hasher::hash(&[
         DOMAIN_LC_VALIDATOR_LEAF,
         &participant_idx.to_le_bytes(),
         &prefix[..prefix_len],
@@ -1853,11 +1861,12 @@ fn hash_validator_leaf<P: IdentityPublicKey, V: Variant>(
         label,
         roots_root,
     ])
+    .into()
 }
 
 #[inline]
 fn hash_empty_validator_leaf<V: Variant>(leaf_idx: u32) -> [u8; 32] {
-    V::Suite::hash_32(&[DOMAIN_LC_EMPTY_LEAF, &leaf_idx.to_le_bytes()])
+    V::Hasher::hash(&[DOMAIN_LC_EMPTY_LEAF, &leaf_idx.to_le_bytes()]).into()
 }
 
 #[inline]
@@ -1865,13 +1874,16 @@ fn hash_super_root<V: Variant, E: EpochConfig>(
     participants: u32,
     validator_tree_root: &[u8; 32],
 ) -> EpochSuperRoot {
-    let suite = const { consensus_suite_id::<V, E>() };
-    EpochSuperRoot(V::Suite::hash_32(&[
-        DOMAIN_LC_SUPER_ROOT,
-        &suite,
-        &participants.to_le_bytes(),
-        validator_tree_root,
-    ]))
+    let params = const { parameters::<V, E>() };
+    EpochSuperRoot(
+        V::Hasher::hash(&[
+            DOMAIN_LC_SUPER_ROOT,
+            &params,
+            &participants.to_le_bytes(),
+            validator_tree_root,
+        ])
+        .into(),
+    )
 }
 
 /// Builds a binary Merkle tree over `m` leaves of 32 bytes each. A single leaf is its own root.
@@ -2462,7 +2474,7 @@ pub struct LightClientVerifier<P: IdentityPublicKey, V: Variant, E: EpochConfig,
 type LightVoteCheckItem<'a, P, V, E> = (
     u32,
     &'a SignerProof<P, E>,
-    [u8; 32],
+    <V as Variant>::Digest,
     &'a VoteSignature<V, E>,
 );
 
@@ -3471,42 +3483,33 @@ mod tests {
 
     #[test]
     fn slh_dsa_epoch_registration_roundtrip() {
+        type Registration<V> =
+            EpochRegistration<SlhPublicKey<SlhDsaBlake3_128f>, V, Epoch2p4Roots2>;
+
         // Register the tree under a long-term SLH-DSA identity.
         let mut rng = TestRng::new(55);
         let id_sk = SlhKey::<SlhDsaBlake3_128f>::random(&mut rng);
         let id_pk = id_sk.public_key();
         let tree = EpochTree::<WotsCBlake3W512, Epoch2p4Roots2>::build([3u8; 32], [4u8; 16]);
-        let reg = EpochRegistration::<_, WotsCBlake3W512, Epoch2p4Roots2>::sign(
-            &id_sk,
-            b"reg-ns",
-            7,
-            tree.roots(),
-        );
+        let reg = Registration::<WotsCBlake3W512>::sign(&id_sk, b"reg-blake3", 7, tree.roots());
 
         // The fixed-size encoding must preserve the signed epoch and roots.
         let encoded = reg.encode();
-        assert_eq!(
-            encoded.len(),
-            EpochRegistration::<
-                SlhPublicKey<SlhDsaBlake3_128f>,
-                WotsCBlake3W512,
-                Epoch2p4Roots2,
-            >::SIZE
-        );
-        let decoded = EpochRegistration::<
-            SlhPublicKey<SlhDsaBlake3_128f>,
-            WotsCBlake3W512,
-            Epoch2p4Roots2,
-        >::decode(encoded)
-        .unwrap();
+        assert_eq!(encoded.len(), Registration::<WotsCBlake3W512>::SIZE);
+        let decoded = Registration::<WotsCBlake3W512>::decode(encoded.clone()).unwrap();
         assert_eq!(decoded.epoch_id, 7);
+        assert!(decoded.verify(&id_pk, b"reg-blake3"));
 
-        // Changing the identity or registration namespace invalidates the signature.
-        assert!(decoded.verify(&id_pk, b"reg-ns"));
-        assert!(!decoded.verify(&id_pk, b"wrong-ns"));
+        // The application namespace distinguishes hash families with the same parameters.
+        let other_hash = Registration::<WotsCSha256W512>::decode(encoded.clone()).unwrap();
+        assert!(other_hash.verify(&id_pk, b"reg-blake3"));
+        assert!(!other_hash.verify(&id_pk, b"reg-sha256"));
 
+        // The identity signature also binds the chain parameters and signer.
+        let other_profile = Registration::<WotsCBlake3W256>::decode(encoded).unwrap();
+        assert!(!other_profile.verify(&id_pk, b"reg-blake3"));
         let other_pk = SlhKey::<SlhDsaBlake3_128f>::random(&mut rng).public_key();
-        assert!(!decoded.verify(&other_pk, b"reg-ns"));
+        assert!(!decoded.verify(&other_pk, b"reg-blake3"));
     }
 
     #[cfg(target_pointer_width = "32")]
@@ -4036,7 +4039,7 @@ mod tests {
             EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::from_roots(seed, corrupted_roots)
                 .expect("the first subtree must still match");
         let signer = SignerState::new(Participant::new(0), corrupted_tree);
-        let digest = [0x11u8; 32];
+        let digest = [0x11u8; 32].into();
 
         // All eight slots in subtree 0 remain usable.
         for expected_slot in 0..8u32 {

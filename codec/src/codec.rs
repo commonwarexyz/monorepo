@@ -402,6 +402,14 @@ pub trait EncodeFixed: Write + FixedSize {
 // Automatically implement `EncodeFixed` for types that implement `Write` and `FixedSize`.
 impl<T: Write + FixedSize> EncodeFixed for T {}
 
+/// A value that converts to its `N` encoded bytes.
+///
+/// Conversion to `[u8; N]` must agree with [`EncodeFixed::encode_fixed`].
+/// `#[derive(FixedArray)]` implements this trait at the encoded width.
+pub trait FixedArray<const N: usize>: EncodeFixed + Into<[u8; N]> {}
+
+impl<const N: usize> FixedArray<N> for [u8; N] {}
+
 /// Convenience trait for [FixedSize] types that can be decoded directly from a fixed-size array.
 pub trait DecodeFixed: Read<Cfg = ()> + FixedSize {
     /// Decodes a value from a fixed-size byte array `[u8; N]`, ensuring all bytes are consumed.
@@ -538,12 +546,16 @@ mod tests {
         const SIZE: usize = 2;
     }
 
+    fn into_array<const N: usize>(value: impl FixedArray<N>) -> [u8; N] {
+        value.into()
+    }
+
     #[test]
     fn test_fixed_array() {
         let value = FixedBytes([1, 2]);
         let encoded: [u8; FixedBytes::SIZE] = (&value).into();
         assert_eq!(encoded, [1, 2]);
-        assert_eq!(<[u8; FixedBytes::SIZE]>::from(value), encoded);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(FixedBytes::try_from(encoded).unwrap(), FixedBytes([1, 2]));
         assert_eq!(FixedBytes::try_from(&encoded).unwrap(), FixedBytes([1, 2]));
         assert_eq!(
@@ -601,7 +613,7 @@ mod tests {
         let value = InfallibleFixedBytes([1, 2]);
         let encoded: [u8; InfallibleFixedBytes::SIZE] = (&value).into();
         assert_eq!(encoded, [1, 2]);
-        assert_eq!(<[u8; InfallibleFixedBytes::SIZE]>::from(value), encoded);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(
             InfallibleFixedBytes::from(encoded),
             InfallibleFixedBytes([1, 2])
@@ -647,7 +659,7 @@ mod tests {
         let value = GenericFixed::<3>([1, 2, 3]);
         let encoded: [u8; 3] = (&value).into();
         assert_eq!(encoded, [1, 2, 3]);
-        assert_eq!(<[u8; 3]>::from(value), encoded);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(
             GenericFixed::<3>::try_from(encoded).unwrap(),
             GenericFixed([1, 2, 3])
@@ -662,8 +674,10 @@ mod tests {
         );
     }
 
+    type WireBytes<const N: usize> = [u8; N];
+
     #[derive(Debug, Eq, PartialEq, FixedArray)]
-    #[fixed_array(infallible, bytes([u8; N]))]
+    #[fixed_array(infallible, bytes(WireBytes<N>))]
     struct GenericInfallible<const N: usize>([u8; N]);
 
     impl<const N: usize> Write for GenericInfallible<N> {
@@ -689,7 +703,7 @@ mod tests {
         let value = GenericInfallible::<3>([1, 2, 3]);
         let encoded: [u8; 3] = (&value).into();
         assert_eq!(encoded, [1, 2, 3]);
-        assert_eq!(<[u8; 3]>::from(value), encoded);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(
             GenericInfallible::<3>::from(encoded),
             GenericInfallible([1, 2, 3])
@@ -747,7 +761,7 @@ mod tests {
         };
         let encoded: [u8; 2] = (&value).into();
         assert_eq!(encoded, [1, 2]);
-        assert_eq!(<[u8; 2]>::from(value).as_ref(), &[1, 2]);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(
             BoundedGeneric::<Bounded>::try_from(encoded).unwrap().raw,
             [1, 2]
@@ -800,7 +814,7 @@ mod tests {
         };
         let encoded: [u8; LifetimeFixed::SIZE] = (&value).into();
         assert_eq!(encoded, [1, 2]);
-        assert_eq!(<[u8; LifetimeFixed::SIZE]>::from(value).as_ref(), &[1, 2]);
+        assert_eq!(into_array(value), encoded);
         assert_eq!(LifetimeFixed::try_from(encoded).unwrap().raw, [1, 2]);
         assert_eq!(LifetimeFixed::try_from(&encoded).unwrap().raw, [1, 2]);
         assert_eq!(
