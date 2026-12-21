@@ -3249,7 +3249,7 @@ mod tests {
         } = setup::<V, TreeLayout<4, 4>>(4);
         let payload = Sha256Digest::from([0xAAu8; 32]);
         let wrong_payload = Sha256Digest::from([0xBBu8; 32]);
-        let per_root = slots_per_root::<Epoch2p6Roots4>() as u64;
+        let per_root = slots_per_root::<TreeLayout<4, 4>>() as u64;
 
         // Signer 0 spends and verifies slots 0..63 across 21 widely spaced views so skipped views
         // cannot exhaust the epoch early. When `check_all_views` is true, signers 1 and 2 advance
@@ -3279,7 +3279,7 @@ mod tests {
 
             if !check_quorum {
                 for (offset, sub) in [(0, not_sub), (1, nul_sub), (2, fin_sub)] {
-                    let att = schemes[0].sign(sub).unwrap();
+                    let att = schemes[0].sign_after(sub, 0).unwrap();
                     assert_eq!(
                         att.signature.get().unwrap().slot as u64,
                         first_slot + offset
