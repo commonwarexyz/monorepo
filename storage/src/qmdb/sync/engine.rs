@@ -17,11 +17,7 @@ use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::{boxed, select};
 use commonware_runtime::Supervisor as _;
 use commonware_utils::channel::{mpsc, ring};
-use futures::{
-    TryStreamExt as _,
-    future::{Aborted, Either, pending},
-    pin_mut,
-};
+use futures::future::{Aborted, Either, pending};
 use mpsc::error::TryRecvError;
 use std::{
     collections::BTreeMap,
@@ -164,7 +160,7 @@ where
     pub max_outstanding_requests: NonZeroUsize,
     /// Maximum operations to fetch per batch
     pub fetch_batch_size: NonZeroU64,
-    /// Number of operations to apply in a single batch
+    /// Maximum operations per Merkle update when advancing pins or rebuilding the database.
     pub apply_batch_size: NonZeroU64,
     /// Database-specific configuration
     pub db_config: DB::Config,
@@ -202,6 +198,10 @@ where
 
     /// Pinned merkle nodes at `target.range.start()`, used for database construction.
     pinned_nodes: Option<Vec<DB::Digest>>,
+
+    /// Leaves applied to each temporary tree while advancing the boundary.
+    #[cfg(test)]
+    pub(super) pin_batch_sizes: Vec<u64>,
 
     /// The current sync target (root digest and operation bounds)
     target: Target<DB::Family, DB::Digest>,
@@ -314,6 +314,8 @@ where
             outstanding_requests: Requests::new(),
             fetched_operations: BTreeMap::new(),
             pinned_nodes,
+            #[cfg(test)]
+            pin_batch_sizes: Vec::new(),
             target: config.target,
             max_outstanding_requests: config.max_outstanding_requests,
             fetch_batch_size: config.fetch_batch_size,
@@ -439,17 +441,23 @@ where
         let mut pins = self.pinned_nodes.take().unwrap_or_default();
         let hasher = qmdb::hasher::<DB::Hasher>();
         let config = self.config.journal_config();
+
+        // Several small batches can share the digests from one journal read.
+        let batch_size = usize::try_from(self.apply_batch_size.get()).unwrap_or(usize::MAX);
         while start < new_start {
-            let end = new_start.min(start.saturating_add(self.apply_batch_size.get()));
-            let batches = self.journal.replay(&config, start..end);
-            pin_mut!(batches);
-            while let Some(ops) = batches.try_next().await? {
+            let leaves = self
+                .journal
+                .replay_leaves(&config, start..new_start, &hasher)
+                .await?;
+            for chunk in leaves.chunks(batch_size) {
                 let base = Mem::from_components(Vec::new(), start, pins)?;
                 let tree = base
                     .new_batch()
-                    .add_many(&hasher, &ops)
+                    .add_leaf_digests(chunk.iter().copied())
                     .merkleize(&base, &hasher);
-                start += ops.len() as u64;
+                #[cfg(test)]
+                self.pin_batch_sizes.push(*tree.leaves() - *start);
+                start = tree.leaves();
                 pins = tree.pinned_nodes_at(&base, start)?;
             }
         }
@@ -816,7 +824,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        merkle::{Proof, mmr::Family as MmrFamily},
+        merkle::{Proof, hasher::Hasher as MerkleHasher, mmr::Family as MmrFamily},
         qmdb::{
             operation::Committable,
             sync::{
@@ -897,12 +905,13 @@ pub(crate) mod tests {
             Location::new(self.size)
         }
 
-        fn replay(
+        async fn replay_leaves<H: MerkleHasher<MmrFamily>>(
             &self,
             _: &Self::Config,
-            _range: Range<Location<MmrFamily>>,
-        ) -> impl futures::Stream<Item = Result<Vec<i32>, Self::Error>> + Send {
-            futures::stream::poll_fn(|_| unreachable!("the test journal tracks only its size"))
+            _: Range<Location<MmrFamily>>,
+            _: &H,
+        ) -> Result<Vec<H::Digest>, qmdb::Error<MmrFamily>> {
+            unreachable!("the test journal tracks only its size")
         }
 
         async fn append(mut self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {

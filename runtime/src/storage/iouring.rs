@@ -8,8 +8,10 @@
 //! request stays on the worker whose ring performs it. That worker forwards completion through a
 //! channel when the operation is polled on another thread, and the blocking I/O worker always does.
 //! Storage and blob handles retain no ring identity and can move between workers. Moving a future
-//! does not keep its original worker alive. Empty reads and writes return without touching the
-//! ring. Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
+//! does not keep its original worker alive. A registered read first observed after its worker
+//! finishes cleanup returns [crate::Error::Closed]. Empty reads and writes bypass the ring.
+//!
+//! Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
 //! worker. The kernel runs every resize on an io-wq thread. A later operation on the same open can
 //! complete before a pending resize. On XFS, for example, a write issued while a truncation is
 //! pending, or after its future was dropped, lands first and is then truncated.
@@ -509,7 +511,7 @@ impl Future for RangeRead {
                 Poll::Ready(result.take().expect("a completed read must not be polled"))
             }
             Self::Pending(operation) => operation.poll_unpin(cx).map(|output| {
-                let RequestOutput::ReadAt(result) = output.map_err(|_| Error::ReadFailed)? else {
+                let RequestOutput::ReadAt(result) = output? else {
                     unreachable!("read request returned another output kind");
                 };
                 result.map(Into::into).map_err(|(_, error)| error)
@@ -572,9 +574,7 @@ impl crate::Blob for Blob {
             }
         };
 
-        let output = Operation::register(Request::ReadAt(request))
-            .await
-            .map_err(|_| Error::ReadFailed)?;
+        let output = Operation::register(Request::ReadAt(request)).await?;
         let RequestOutput::ReadAt(result) = output else {
             unreachable!("read request returned another output kind");
         };
@@ -2226,7 +2226,7 @@ mod tests {
 
         assert!(matches!(
             futures::executor::block_on(read),
-            Err(Error::ReadFailed)
+            Err(Error::Closed)
         ));
         assert!(matches!(
             futures::executor::block_on(write),

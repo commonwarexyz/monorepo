@@ -10,7 +10,7 @@ pub enum Message<N: Array> {
     /// Send a bit vector to the peer.
     BitVec(types::BitVec),
 
-    /// Send a list of legacy [types::Info] to the peer, each signed by the key its name is.
+    /// Send keyed address records to the peer.
     Peers(Vec<types::Info<N>>),
 
     /// Send the named peer records of one peer set to the peer.

@@ -187,16 +187,19 @@ pub struct CheckedSender<'a, S: UnlimitedSender> {
     recipients: Recipients<S::Name>,
 }
 
-impl<'a, S: UnlimitedSender> CheckedSender<'a, S> {
-    /// Extracts the inner [`UnlimitedSender`] reference.
-    ///
-    /// # Warning
-    ///
-    /// Rate limiting has already been applied to the original recipients. Any
-    /// messages sent via the extracted sender will bypass the rate limiter.
+impl<S: UnlimitedSender> CheckedSender<'_, S> {
+    /// A split sender can narrow the checked list after inspecting the payload.
+    /// Keep the original order and never add a recipient or spend quota again.
     #[commonware_macros::stability(ALPHA)]
-    pub(crate) fn into_inner(self) -> &'a mut S {
-        self.sender
+    pub(crate) fn restrict(mut self, selected: &Recipients<S::Name>) -> Option<Self> {
+        match &mut self.recipients {
+            Recipients::One(peer) => selected.contains(peer).then_some(self),
+            Recipients::Some(peers) => {
+                peers.retain(|peer| selected.contains(peer));
+                (!peers.is_empty()).then_some(self)
+            }
+            Recipients::All | Recipients::AllBut(_) => unreachable!("broadcast already resolved"),
+        }
     }
 }
 

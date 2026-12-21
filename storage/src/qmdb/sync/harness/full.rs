@@ -1005,9 +1005,7 @@ pub(crate) fn test_sync_source_fails<H: SyncTestHarness>() {
 /// Operations in each batch that the interrupted-destroy tests apply.
 pub(crate) const INTERRUPTED_DESTROY_OPS: usize = 300;
 
-/// How far past `start` [`prune_to_sync_boundary`] raises the sync boundary. Pruning rounds down
-/// to a journal section, and every harness's sections are shorter than this, so the pruned
-/// database still starts at or above `start`.
+/// Minimum number of operations from `start` to the boundary set by [`prune_to_sync_boundary`].
 const PRUNED_SYNC_BOUNDARY: u64 = 64;
 
 /// Prunes `db` to a sync boundary at least [`PRUNED_SYNC_BOUNDARY`] past `start`. While the

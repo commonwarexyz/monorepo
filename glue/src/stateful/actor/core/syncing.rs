@@ -32,7 +32,6 @@ use commonware_utils::{
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
 };
-use futures::FutureExt as _;
 use std::{collections::VecDeque, mem, ops::ControlFlow};
 use tracing::{Instrument as _, debug, info_span};
 
@@ -318,15 +317,9 @@ where
             let Some(barrier) = until_stopped(context, processor.start_sync()).await else {
                 return;
             };
-            let mut flush = std::pin::pin!(barrier.durable());
-            let Some(durable) = until_stopped(context, &mut flush).await else {
-                // Shutdown cancels the acknowledgements but cannot hide a ready failure.
-                let _ = flush.now_or_never();
+            let Some(true) = until_stopped(context, barrier.durable()).await else {
                 return;
             };
-            if !durable {
-                return;
-            }
             for acknowledgement in pending_acknowledgements {
                 acknowledgement.acknowledge();
             }
@@ -937,10 +930,7 @@ mod tests {
     /// cancelled and completion is not recorded.
     #[rstest::rstest]
     fn stopping_during_handoff_flush_cancels_ack(#[values(false, true)] failed: bool) {
-        let config = deterministic::Config::new()
-            .with_timeout(Some(Duration::from_secs(10)))
-            .with_catch_panics(true);
-        deterministic::Runner::new(config).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let harness = TestHarness::new(context.child("harness")).await;
             let control = FlushControl::default();
             let artifact = artifact(anchor(7, 9), TestDb::gated(control.clone()));
@@ -958,16 +948,16 @@ mod tests {
                 )
             });
 
-            // Make shutdown and any storage failure visible in the same poll.
+            // Stop before the handoff can observe the result of its flush.
             let held = control.next_flush().await;
             let mut stop = std::pin::pin!(context.child("stopper").stop(0, None));
             assert!(poll!(&mut stop).is_pending());
             if failed {
                 held.send(Err(RuntimeError::WriteFailed)).unwrap();
-                assert!(matches!(transition.await, Err(RuntimeError::Exited)));
-            } else {
-                transition.await.expect("the handoff must end on stop");
             }
+
+            // Cancellation leaves the handoff unacknowledged and resumable.
+            transition.await.expect("the handoff must end on stop");
             assert!(
                 waiter.await.is_err(),
                 "a stopped handoff must cancel marshal's acknowledgement",

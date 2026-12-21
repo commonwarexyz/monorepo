@@ -361,7 +361,7 @@ mod tests {
                 signer.clone(),
                 SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
-                    sake::Legacy::V1,
+                    sake::KeyedVersion::V1,
                     cups::Version::V1,
                 ),
             )
@@ -377,12 +377,12 @@ mod tests {
                     reservation,
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                 ),
@@ -424,7 +424,7 @@ mod tests {
                 signer.clone(),
                 SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
-                    sake::Legacy::V1,
+                    sake::KeyedVersion::V1,
                     cups::Version::V1,
                 ),
             )
@@ -440,12 +440,12 @@ mod tests {
                     reservation,
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                 ),
@@ -509,7 +509,7 @@ mod tests {
                 signer.clone(),
                 SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
-                    sake::Legacy::V1,
+                    sake::KeyedVersion::V1,
                     cups::Version::V1,
                 ),
             )
@@ -524,12 +524,12 @@ mod tests {
                     reservation,
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                 ),
@@ -742,7 +742,7 @@ mod tests {
             let reservation = self.listen(1).await.expect("peer must reserve");
             self.spawn(reservation, 1).await;
             let (id, channels) = self.ready().await;
-            let _ = channels.send(answer());
+            assert!(channels.send(answer()).is_ok());
             self.register(1, 2);
             self.context.sleep(COOLDOWN).await;
             id
@@ -751,11 +751,11 @@ mod tests {
 
     /// Returns the SAKE and CUPS versions of the keyed suite `suite`, distinct for each `suite`
     /// in 1 to 3.
-    fn versions(suite: u8) -> (sake::Legacy, cups::Version) {
+    fn versions(suite: u8) -> (sake::KeyedVersion, cups::Version) {
         match suite {
-            1 => (sake::Legacy::V0, cups::Version::V0),
-            2 => (sake::Legacy::V1, cups::Version::V1),
-            3 => (sake::Legacy::V1, cups::Version::V0),
+            1 => (sake::KeyedVersion::V0, cups::Version::V0),
+            2 => (sake::KeyedVersion::V1, cups::Version::V1),
+            3 => (sake::KeyedVersion::V1, cups::Version::V0),
             _ => unreachable!("no keyed suite {suite}"),
         }
     }
@@ -798,7 +798,7 @@ mod tests {
             );
 
             // Once the router answers, the old connection closes and the new one stays.
-            let _ = channels.send(answer());
+            assert!(channels.send(answer()).is_ok());
             harness.released(old).await;
             context.sleep(Duration::from_secs(1)).await;
             assert!(
@@ -808,8 +808,7 @@ mod tests {
         });
     }
 
-    /// Checks that a replacement the tracker revokes while the router has not answered for it
-    /// does not close the old connection, which stays routed.
+    /// Revoking a replacement while the router's reply is pending leaves the old link open.
     #[test]
     fn test_revoked_replacement_keeps_old_connection() {
         deterministic::Runner::default().start(|context| async move {
@@ -829,7 +828,7 @@ mod tests {
             let _ = harness.tracker.dialable().await;
 
             // Once the router answers, the replacement closes and the old connection stays.
-            let _ = channels.send(answer());
+            assert!(channels.send(answer()).is_ok());
             harness.released(new).await;
             context.sleep(Duration::from_secs(1)).await;
             assert!(
