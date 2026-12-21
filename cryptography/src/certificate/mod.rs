@@ -510,23 +510,16 @@ pub trait Scheme: Roster {
     where
         I: Iterator<Item = Attestation<Self>>;
 
-    /// Returns whether this instance has signing state that must survive restarts and pruning.
+    /// Restores signing state from a local signature. Clones must share that state.
+    /// Repeated or out-of-order replay must never free a spent slot.
     ///
-    /// Clones must share the same state so they cannot spend a slot twice. Wrappers must forward
-    /// both `is_stateful` and `recover_signature` to the underlying scheme.
-    fn is_stateful(&self) -> bool {
-        false
-    }
-
-    /// Restores a local signature and returns its counter slot, if it used one.
-    /// Repeated or out-of-order signatures must never move the counter backwards.
-    fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
-        assert!(
-            !self.is_stateful(),
-            "stateful signers must restore local signatures"
-        );
-        None
-    }
+    /// Returns the counter slot to retain across pruning, or `None` if no counter
+    /// was used. Stateless schemes skip decoding. Wrappers forward recovery.
+    ///
+    /// # Panics
+    ///
+    /// A signer that needs the signature must stop if it cannot decode it.
+    fn recover_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64>;
 
     /// Returns whether per-participant fault evidence can be safely exposed.
     ///
@@ -1278,6 +1271,7 @@ pub mod mocks;
 pub mod __private {
     #[cfg(not(feature = "std"))]
     pub use alloc::vec::Vec;
+    pub use commonware_codec::types::lazy::Lazy;
     #[cfg(feature = "std")]
     pub use std::vec::Vec;
 }
@@ -2384,11 +2378,7 @@ mod tests {
             )
         }
 
-        fn is_stateful(&self) -> bool {
-            self.inner.is_stateful()
-        }
-
-        fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+        fn recover_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
             self.inner.recover_signature(signature)
         }
 

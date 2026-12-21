@@ -824,17 +824,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             self.is_me(attestation.signer),
             "journaled votes must belong to the local signer"
         );
-        if !self.scheme.is_stateful() {
-            // Stateless schemes can leave the journaled signature undecoded.
-            return None;
-        }
-
-        // Fixed slots and fallback votes need no counter record for pruning.
-        let signature = attestation
-            .signature
-            .get()
-            .expect("the journaled signature must decode");
-        self.scheme.recover_signature(signature)
+        self.scheme.recover_signature(&attestation.signature)
     }
 
     /// Restores a local decision and any binding to the parent's payload.
@@ -10161,6 +10151,31 @@ mod tests {
             // Leader of view 4 may differ since it's a new term (depends on election).
             // Just verify the leader is set.
             assert!(state.leader_index(View::new(4)).is_some());
+        });
+    }
+
+    #[test]
+    fn stateless_recovery_skips_signature_decoding() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // A local timeout passes the journal ownership check.
+            let (_, mut state) = setup_state_with(
+                &mut context,
+                4,
+                0,
+                1,
+                20,
+                TermLength::ONE,
+                ViewDelta::zero(),
+                4,
+            );
+            let (_, mut vote) = state
+                .construct_nullify(state.current_view(), TimeoutReason::LeaderTimeout)
+                .unwrap();
+
+            // Forcing this signature during replay would fail.
+            vote.attestation.signature =
+                certificate::mocks::malformed::<ed25519::Scheme<PublicKey>>();
+            assert_eq!(state.recover_artifact(&Artifact::Nullify(vote)), None);
         });
     }
 

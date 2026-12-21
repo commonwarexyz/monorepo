@@ -1203,6 +1203,10 @@ impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {
         .into())
     }
 
+    fn recover_signature(&self, _signature: &Lazy<Self::Signature>) -> Option<u64> {
+        None
+    }
+
     fn is_attributable() -> bool {
         false
     }

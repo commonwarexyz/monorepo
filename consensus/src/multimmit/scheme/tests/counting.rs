@@ -232,11 +232,7 @@ impl<R: certificate::Scheme> certificate::Scheme for Counted<R> {
         )
     }
 
-    fn is_stateful(&self) -> bool {
-        self.inner.is_stateful()
-    }
-
-    fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+    fn recover_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
         self.inner.recover_signature(signature)
     }
 
