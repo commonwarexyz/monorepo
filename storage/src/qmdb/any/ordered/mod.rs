@@ -487,6 +487,8 @@ mod test {
         },
         translator::{OneCap, TwoCap},
     };
+    use bytes::Bytes;
+    use commonware_codec::Read;
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_macros::boxed;
     use commonware_parallel::Sequential;
@@ -2017,6 +2019,13 @@ mod test {
             self.inner.read_many(positions).await
         }
 
+        async fn read_many_encoded(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Result<Vec<Bytes>, JournalError> {
+            self.inner.read_many_encoded(positions).await
+        }
+
         fn try_read_sync(&self, position: u64) -> Option<Self::Item> {
             self.inner.try_read_sync(position)
         }
@@ -2045,6 +2054,18 @@ mod test {
             JournalError,
         > {
             self.inner.replay(range, buffer, read_options).await
+        }
+
+        async fn replay_encoded(
+            &self,
+            range: Range<u64>,
+            buffer: NonZeroUsize,
+            read_options: ReadOptions,
+            visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+        ) -> Result<(), JournalError> {
+            self.inner
+                .replay_encoded(range, buffer, read_options, visit)
+                .await
         }
     }
 
