@@ -325,7 +325,7 @@ where
             ),
         )
         .await
-        else {
+        .flatten() else {
             return;
         };
         let Some(_) = until_stopped(

@@ -58,8 +58,8 @@ pub(super) fn wait(
 /// A successful finalized sync returns the sequence it covers. Cache writes release no deliveries.
 pub(super) type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrupted>>>;
 
-/// A sync or application acknowledgement was interrupted.
-pub(super) struct Interrupted;
+/// A storage operation or application acknowledgement was interrupted.
+pub(crate) struct Interrupted;
 
 /// A report is durable only once every write it covers succeeds.
 pub(super) async fn observe(
