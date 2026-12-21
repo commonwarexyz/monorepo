@@ -12,6 +12,7 @@ use commonware_cryptography::{
     ed25519,
     sha256::Digest as Hash,
 };
+use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128s};
 use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16, consensus::EpochTree};
 use commonware_parallel::Sequential;
 use commonware_utils::{TestRng, non_empty, test_rng};
@@ -357,10 +358,11 @@ fn lazy_attestations_keep_adjacent_signatures_separate() {
 
 #[test]
 fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
-    type DefaultScheme = Scheme<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<2, 0>>;
+    type SlhScheme =
+        Scheme<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<2, 0>, PrivateKey<SlhDsaSha2_128s>>;
     let Fixture {
         schemes, verifier, ..
-    }: Fixture<DefaultScheme> = fixture(&mut test_rng(), NS, EPOCH, 1);
+    }: Fixture<SlhScheme> = fixture(&mut test_rng(), NS, EPOCH, 1);
     let mut rng = test_rng();
 
     // A singleton needs one signature to cross the last pair of slots.
@@ -372,25 +374,25 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
             encoded.len(),
             vote.attestation.signer.encode_size() + 1 + bytes
         );
-        assert!(encoded.len() <= Attestation::<DefaultScheme>::MAX_ENCODE_SIZE);
+        assert!(encoded.len() <= Attestation::<SlhScheme>::MAX_ENCODE_SIZE);
         let truncated = encoded.slice(..encoded.len() - 1);
-        assert!(Attestation::<DefaultScheme>::decode(truncated).is_err());
-        let decoded = Attestation::<DefaultScheme>::decode(encoded).unwrap();
+        assert!(Attestation::<SlhScheme>::decode(truncated).is_err());
+        let decoded = Attestation::<SlhScheme>::decode(encoded).unwrap();
         assert_eq!(decoded.signature.encode_inline_size(), 0);
         assert_eq!(decoded, vote.attestation);
         let cert = verifier.assemble(non_empty![decoded], &Sequential).unwrap();
         assert!(verifier.verify_certificate(&mut rng, timeout(view), &cert, &Sequential));
-        let vote = Vote::<DefaultScheme, Hash>::Nullify(vote);
-        assert!(vote.encode_size() <= Vote::<DefaultScheme, Hash>::MAX_ENCODE_SIZE);
+        let vote = Vote::<SlhScheme, Hash>::Nullify(vote);
+        assert!(vote.encode_size() <= Vote::<SlhScheme, Hash>::MAX_ENCODE_SIZE);
     }
 
     // Lazy and direct reads report the same unknown tag before reading a payload.
     assert!(matches!(
-        Attestation::<DefaultScheme>::decode(bytes::Bytes::from_static(&[0, 2])),
+        Attestation::<SlhScheme>::decode(bytes::Bytes::from_static(&[0, 2])),
         Err(Error::InvalidEnum(2))
     ));
     assert!(matches!(
-        <DefaultScheme as Attester>::Signature::decode(bytes::Bytes::from_static(&[2])),
+        <SlhScheme as Attester>::Signature::decode(bytes::Bytes::from_static(&[2])),
         Err(Error::InvalidEnum(2))
     ));
 }

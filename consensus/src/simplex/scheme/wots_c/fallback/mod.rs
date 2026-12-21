@@ -51,7 +51,7 @@ use commonware_cryptography_wots_c::{
     Variant,
     consensus::{self, EpochConfig},
 };
-use commonware_utils::ordered::BiMap;
+use commonware_utils::{ordered::BiMap, union_unique};
 pub use light::{FallbackProof, LightVerifier, Prover};
 pub use proof::{Certificate, Proof};
 pub use scheme::Scheme;
@@ -77,6 +77,7 @@ mod stateless {
 }
 
 const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK";
+const FALLBACK_SUFFIX: &[u8] = b"fallback";
 
 /// The fallback key commitment follows the same identity order as the WOTS+C roots.
 fn key_commitment<P: PublicKey, F: PublicKey>(keys: &BiMap<P, F>) -> [u8; 32] {
@@ -90,8 +91,13 @@ fn key_commitment<P: PublicKey, F: PublicKey>(keys: &BiMap<P, F>) -> [u8; 32] {
 // Bind the signing namespace to the two-slot schedule.
 const ASSIGNED: u8 = 0;
 
-fn namespace<V: Variant, E: EpochConfig>(base: &[u8], epoch: Epoch, keys: &[u8; 32]) -> [u8; 32] {
-    Sha256::hash(&[
+// The suffix separates fallback signatures from WOTS+C votes for the same epoch.
+fn namespaces<V: Variant, E: EpochConfig>(
+    base: &[u8],
+    epoch: Epoch,
+    keys: &[u8; 32],
+) -> ([u8; 32], Vec<u8>) {
+    let wots = Sha256::hash(&[
         DOMAIN,
         &epoch.get().to_be_bytes(),
         &[ASSIGNED],
@@ -99,7 +105,9 @@ fn namespace<V: Variant, E: EpochConfig>(base: &[u8], epoch: Epoch, keys: &[u8; 
         keys,
         base,
     ])
-    .0
+    .0;
+    let fallback = union_unique(&wots, FALLBACK_SUFFIX);
+    (wots, fallback)
 }
 
 #[derive(Clone, Copy)]

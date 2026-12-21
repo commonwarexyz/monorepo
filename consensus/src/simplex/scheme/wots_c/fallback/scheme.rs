@@ -1,6 +1,6 @@
 //! Sign and verify Simplex votes under the schedule for one epoch.
 
-use super::{Certificate, Fallback, Proof, Route, key_commitment, namespace};
+use super::{Certificate, Fallback, Proof, Route, key_commitment, namespaces};
 use crate::{
     simplex::{
         scheme::{Namespace, wots_c::Scheme as Wots},
@@ -16,7 +16,6 @@ use commonware_cryptography::{
         UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
     },
 };
-use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128s};
 use commonware_cryptography_wots_c::{
     Variant,
     consensus::{self, EpochConfig, EpochRoots, EpochTree, SlotSigner, VoteSignature},
@@ -27,7 +26,6 @@ use commonware_utils::{
     iter::NonEmpty,
     ordered::{BiMap, Set},
     sync::Mutex,
-    union_unique,
 };
 use rand_core::CryptoRng;
 use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
@@ -35,14 +33,9 @@ use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
 type SharedSigner<P, V, E> = Arc<Mutex<SlotSigner<P, V, E, Namespace>>>;
 
 /// A Simplex committee with a view-gated fallback key per member.
-/// The default fallback is SLH-DSA-SHA2-128s.
+/// Choose the fallback signer `K` and use its public key type for [super::LightVerifier].
 #[derive(Clone, Debug)]
-pub struct Scheme<
-    P: PublicKey,
-    V: Variant,
-    E: EpochConfig,
-    K: Signer + Debug = PrivateKey<SlhDsaSha2_128s>,
-> {
+pub struct Scheme<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> {
     epoch: Epoch,
     pub(super) wots: Wots<P, V, E>,
     pub(super) fallback: Arc<Fallback<P, K>>,
@@ -83,12 +76,11 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
         if E::SLOTS < 2 || roots.is_empty() || roots.keys() != keys.keys() {
             return None;
         }
-        let ns = namespace::<V, E>(base, epoch, &key_commitment(&keys));
-        let fallback_ns = union_unique(&ns, b"fallback");
+        let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, &key_commitment(&keys));
 
         // Both local keys must identify the same validator.
         let (assigned, fallback) = if let Some((tree, key)) = local {
-            let signer = SlotSigner::new(&ns, &roots, tree)?;
+            let signer = SlotSigner::new(&wots_ns, &roots, tree)?;
             let fallback = Fallback::signer(&fallback_ns, keys, key)?;
             if signer.index() != fallback.me()?.signer()? {
                 return None;
@@ -99,7 +91,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
         };
         Some(Self {
             epoch,
-            wots: Wots::verifier(&ns, roots),
+            wots: Wots::verifier(&wots_ns, roots),
             fallback: Arc::new(fallback),
             assigned,
         })

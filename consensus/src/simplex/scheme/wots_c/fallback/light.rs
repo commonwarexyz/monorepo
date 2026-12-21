@@ -1,7 +1,7 @@
 //! A checkpoint authenticates the WOTS+C tree and the fallback keys in the same order.
 //! Only a fallback certificate carries the fallback roster.
 
-use super::{Certificate, Proof, Route, Scheme, key_commitment, namespace};
+use super::{Certificate, Proof, Route, Scheme, key_commitment, namespaces};
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
     types::Epoch,
@@ -12,7 +12,6 @@ use commonware_cryptography::{
     Digest, PublicKey, Signer,
     certificate::{UnboundedCodec, Verifier, individual},
 };
-use commonware_cryptography_slh_dsa::{PublicKey as SlhDsaPublicKey, SlhDsaSha2_128s};
 use commonware_cryptography_wots_c::{
     Variant,
     consensus::{self, EpochCommitment, EpochConfig, EpochSuperTree},
@@ -21,7 +20,6 @@ use commonware_parallel::Strategy;
 use commonware_utils::{
     N3f1,
     ordered::{BiMap, Map},
-    union_unique,
 };
 use rand_core::CryptoRng;
 use std::{fmt::Debug, marker::PhantomData};
@@ -125,12 +123,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> 
 
 /// A verifier that retains only the two commitments and the epoch configuration.
 #[derive(Clone, Debug)]
-pub struct LightVerifier<
-    P: PublicKey,
-    V: Variant,
-    E: EpochConfig,
-    F: PublicKey = SlhDsaPublicKey<SlhDsaSha2_128s>,
-> {
+pub struct LightVerifier<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> {
     epoch: Epoch,
     wots: super::super::LightVerifier<P, V, E>,
     keys: [u8; 32],
@@ -158,12 +151,12 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
             return None;
         }
         let (commitment, keys) = checkpoint;
-        let ns = namespace::<V, E>(base, epoch, &keys);
+        let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, &keys);
         Some(Self {
             epoch,
-            wots: super::super::LightVerifier::new(&ns, commitment),
+            wots: super::super::LightVerifier::new(&wots_ns, commitment),
             keys,
-            fallback_ns: Namespace::new(&union_unique(&ns, b"fallback")),
+            fallback_ns: Namespace::new(&fallback_ns),
             _key: PhantomData,
         })
     }
