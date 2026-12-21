@@ -273,26 +273,27 @@ struct LeafBucket<F: Family> {
     layout: StridedLayout,
     /// Contiguous slots of `layout.stride()` bytes (up to `layout.width()` slots).
     buffer: Vec<u8>,
-    /// Leaf position of each buffered slot, in slot order.
-    positions: Vec<Position<F>>,
+    /// Leaf position of each buffered slot and the output index of its digest, in slot order.
+    leaves: Vec<(Position<F>, usize)>,
 }
 
-/// Reusable strided slot buckets for small leaves in [`build_range`].
+/// Reusable strided slot buckets for small leaves. Each leaf's digest goes to the output index it
+/// was pushed with.
 ///
 /// Leaves of the same encoded length up to [`MAX_BATCH_LEAF_LEN`] accumulate in a shared bucket so
 /// alternating or multimodal small-leaf streams still fill wide SIMD batches. Uniform batches
 /// allocate a single bucket. Once [`MAX_LEAF_BUCKETS`] distinct lengths are active, leaves of any
 /// additional length hash directly via [`Hasher::leaf_digest`] without evicting active buckets.
 #[cfg(feature = "std")]
-struct LeafBuffer<F: Family, D: Digest> {
+pub(crate) struct LeafBuffer<F: Family, D: Digest> {
     buckets: Vec<LeafBucket<F>>,
-    /// Scratch space shared by leaf groups and internal nodes.
+    /// Scratch space for leaf group digests, which [`Self::finish`] returns for reuse.
     digests: Vec<D>,
 }
 
 #[cfg(feature = "std")]
 impl<F: Family, D: Digest> LeafBuffer<F, D> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             buckets: Vec::new(),
             digests: Vec::new(),
@@ -303,10 +304,9 @@ impl<F: Family, D: Digest> LeafBuffer<F, D> {
         bucket: &mut LeafBucket<F>,
         digests: &mut Vec<D>,
         hasher: &impl Hasher<F, Digest = D>,
-        nodes: &mut [D],
-        first_pos: Position<F>,
+        out: &mut [D],
     ) {
-        let filled = bucket.positions.len();
+        let filled = bucket.leaves.len();
         if filled == 0 {
             return;
         }
@@ -314,38 +314,40 @@ impl<F: Family, D: Digest> LeafBuffer<F, D> {
         if digests.len() < filled {
             digests.resize(filled, D::EMPTY);
         }
-        let positions = &bucket.positions;
+        let leaves = &bucket.leaves;
         hasher.leaf_digests(
             &mut bucket.buffer[..filled * stride],
             stride,
             bucket.len,
             &mut digests[..filled],
-            |i| positions[i],
+            |i| leaves[i].0,
         );
-        for (&pos, &digest) in bucket.positions.iter().zip(&digests[..filled]) {
-            nodes[(*pos - *first_pos) as usize] = digest;
+        for (&(_, index), &digest) in bucket.leaves.iter().zip(&digests[..filled]) {
+            out[index] = digest;
         }
-        bucket.positions.clear();
+        bucket.leaves.clear();
     }
 
-    fn push(
+    /// Hash the leaf `element` at `pos` into `out[index]`, now or once its bucket flushes.
+    #[inline(always)]
+    pub(crate) fn push(
         &mut self,
         hasher: &impl Hasher<F, Digest = D>,
         pos: Position<F>,
         element: &[u8],
-        nodes: &mut [D],
-        first_pos: Position<F>,
+        out: &mut [D],
+        index: usize,
     ) {
         let len = element.len();
         if len > MAX_BATCH_LEAF_LEN {
-            nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
+            out[index] = hasher.leaf_digest(pos, element);
             return;
         }
         let bucket = if let Some(bucket) = self.buckets.iter_mut().find(|b| b.len == len) {
             bucket
         } else if self.buckets.len() < MAX_LEAF_BUCKETS {
             let Some(layout) = hasher.leaf_layout(len) else {
-                nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
+                out[index] = hasher.leaf_digest(pos, element);
                 return;
             };
             let group_bytes = layout.width().get() * layout.stride();
@@ -353,30 +355,26 @@ impl<F: Family, D: Digest> LeafBuffer<F, D> {
                 len,
                 layout,
                 buffer: vec![0; group_bytes],
-                positions: Vec::with_capacity(layout.width().get()),
+                leaves: Vec::with_capacity(layout.width().get()),
             });
             self.buckets.last_mut().expect("bucket just pushed")
         } else {
-            nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
+            out[index] = hasher.leaf_digest(pos, element);
             return;
         };
 
-        let start = bucket.positions.len() * bucket.layout.stride() + POSITION_LEN;
+        let start = bucket.leaves.len() * bucket.layout.stride() + POSITION_LEN;
         bucket.buffer[start..start + len].copy_from_slice(element);
-        bucket.positions.push(pos);
-        if bucket.positions.len() == bucket.layout.width().get() {
-            Self::flush_bucket(bucket, &mut self.digests, hasher, nodes, first_pos);
+        bucket.leaves.push((pos, index));
+        if bucket.leaves.len() == bucket.layout.width().get() {
+            Self::flush_bucket(bucket, &mut self.digests, hasher, out);
         }
     }
 
-    fn finish(
-        mut self,
-        hasher: &impl Hasher<F, Digest = D>,
-        nodes: &mut [D],
-        first_pos: Position<F>,
-    ) -> Vec<D> {
+    /// Hash the leaves still waiting in their buckets.
+    pub(crate) fn finish(mut self, hasher: &impl Hasher<F, Digest = D>, out: &mut [D]) -> Vec<D> {
         for bucket in &mut self.buckets {
-            Self::flush_bucket(bucket, &mut self.digests, hasher, nodes, first_pos);
+            Self::flush_bucket(bucket, &mut self.digests, hasher, out);
         }
         self.digests
     }
@@ -471,7 +469,7 @@ fn build_range<F: Family, D: Digest, Item: Write>(
     for (loc, item) in (*first..).zip(items) {
         encoded.clear();
         item.write(&mut encoded);
-        leaves.push(hasher, pos, &encoded, nodes, first_pos);
+        leaves.push(hasher, pos, &encoded, nodes, index(pos));
         for height in F::parent_heights(Location::new(loc)) {
             pos += 1;
             // The count is now `loc + 1`, `birth_offset` past this node's leftmost leaf.
@@ -484,7 +482,7 @@ fn build_range<F: Family, D: Digest, Item: Write>(
         }
         pos += 1;
     }
-    let mut node_out = leaves.finish(hasher, nodes, first_pos);
+    let mut node_out = leaves.finish(hasher, nodes);
 
     // Finish each level before its parents. Short groups read child pairs directly.
     let max_level_len = local_levels.iter().map(Vec::len).max().unwrap_or(0);

@@ -348,34 +348,40 @@ impl ChunkPlan {
         hasher: H,
     ) -> ChunkHasher<F, H> {
         let width = 1u64 << self.height;
+
         // A root born past the largest supported size has no position, so its chunk is leaves.
         let born = chunk.start.saturating_add(F::birth_offset(self.height)) <= *F::MAX_LEAVES;
-        ChunkHasher {
-            is_subtree: chunk.start.is_multiple_of(width)
-                && chunk.end - chunk.start == width
-                && born,
-            leaves: Vec::with_capacity((chunk.end - chunk.start) as usize),
-            chunk,
-            height: self.height,
-            min_height: self.min_height,
-            hasher,
-            encoded: Vec::new(),
-        }
+        let subtree =
+            (chunk.start.is_multiple_of(width) && chunk.end - chunk.start == width && born)
+                .then_some((self.height, self.min_height));
+        ChunkHasher::new(chunk, hasher, subtree)
     }
 }
 
-/// Hashes the operations of one replay chunk, given in position order.
+/// Hashes a replay chunk in groups of equal encoded length, keeping digests in log order.
 pub(crate) struct ChunkHasher<F: Family, H: Hasher<F>> {
     chunk: Range<u64>,
-    is_subtree: bool,
-    height: u32,
-    min_height: u32,
+    subtree: Option<(u32, u32)>,
     hasher: H,
     leaves: Vec<H::Digest>,
     encoded: Vec<u8>,
+    buffer: batch::LeafBuffer<F, H::Digest>,
 }
 
 impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
+    /// A whole subtree keeps rows from its minimum resident height up. Other chunks
+    /// return just their leaves.
+    fn new(chunk: Range<u64>, hasher: H, subtree: Option<(u32, u32)>) -> Self {
+        Self {
+            leaves: Vec::with_capacity((chunk.end - chunk.start) as usize),
+            chunk,
+            subtree,
+            hasher,
+            encoded: Vec::new(),
+            buffer: batch::LeafBuffer::new(),
+        }
+    }
+
     /// Hash the chunk's next operation into its leaf.
     pub(crate) fn push(&mut self, item: &impl Encode) {
         let loc = Location::new(self.chunk.start + self.leaves.len() as u64);
@@ -387,23 +393,67 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
         self.leaves.push(digest);
     }
 
-    /// The chunk's digests, once every operation in it has been pushed.
-    pub(crate) fn finish(self) -> Result<Chunk<F, H::Digest>, merkle::Error<F>> {
+    /// Hash each item while its encoding is borrowed from the journal.
+    async fn read(
+        &mut self,
+        journal: &impl Contiguous,
+        buffer: NonZeroUsize,
+    ) -> Result<(), JournalError> {
+        journal
+            .replay_encoded(
+                self.range(),
+                buffer,
+                ReadOptions::DONT_CACHE,
+                |_, bytes, _| {
+                    self.push_encoded(bytes);
+                    Ok(())
+                },
+            )
+            .await
+    }
+
+    /// The journal positions this chunk must hash, in order.
+    pub(crate) fn range(&self) -> Range<u64> {
+        self.chunk.clone()
+    }
+
+    /// Hash the next operation's encoding into its leaf. The position enters the hash,
+    /// and the index selects the output slot.
+    #[inline(always)]
+    pub(crate) fn push_encoded(&mut self, encoded: &[u8]) {
+        let index = self.leaves.len();
+        let loc = Location::new(self.chunk.start + index as u64);
+        self.leaves.push(H::Digest::EMPTY);
+        self.buffer.push(
+            &self.hasher,
+            F::location_to_position(loc),
+            encoded,
+            &mut self.leaves,
+            index,
+        );
+    }
+
+    /// Flush the last group of each length before any parent uses its leaves.
+    fn finish_leaves(mut self) -> Result<(H, Vec<H::Digest>), merkle::Error<F>> {
         if self.leaves.len() as u64 != self.chunk.end - self.chunk.start {
             return Err(merkle::Error::DataCorrupted(
                 "replay ended before its range",
             ));
         }
-        if !self.is_subtree {
-            return Ok(Chunk::Leaves {
-                start: self.chunk.start,
-                digests: self.leaves,
-            });
-        }
-        let (start, height, min_height) = (self.chunk.start, self.height, self.min_height);
+        self.buffer.finish(&self.hasher, &mut self.leaves);
+        Ok((self.hasher, self.leaves))
+    }
+
+    /// The chunk's digests, once every operation in it has been pushed.
+    pub(crate) fn finish(self) -> Result<Chunk<F, H::Digest>, merkle::Error<F>> {
+        let (start, end, subtree) = (self.chunk.start, self.chunk.end, self.subtree);
+        let (hasher, digests) = self.finish_leaves()?;
+        let Some((height, min_height)) = subtree else {
+            return Ok(Chunk::Leaves { start, digests });
+        };
 
         // The tree's peaks at the subtree's end that lie in it below `min_height`.
-        let end = F::location_to_position(Location::new(self.chunk.end));
+        let end = F::location_to_position(Location::new(end));
         let mut low_peaks = [(Position::<F>::default(), 0); merkle::MAX_PINNED_NODES];
         let mut count = 0;
         for peak in
@@ -416,12 +466,12 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
 
         // Hash each height in place from the one below, keeping the rows from `min_height` up and
         // the low peaks.
-        let mut level = self.leaves;
+        let mut level = digests;
         let mut rows = Vec::with_capacity((2usize << height >> min_height) - 1);
         let mut peaks = Vec::with_capacity(low_peaks.len());
         for h in 0..=height {
             if h > 0 {
-                hash_level(&self.hasher, &mut level, start, h);
+                hash_level(&hasher, &mut level, start, h);
             }
             for &(pos, _) in low_peaks.iter().filter(|&&(_, peak)| peak == h) {
                 let index = (*F::leftmost_leaf(pos, h) - start) >> h;
@@ -442,10 +492,29 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
 }
 
 /// Replace `level`, the nodes of height `h - 1` of the aligned subtree whose first leaf is `start`,
-/// with the nodes of height `h`, hashing two at a time.
+/// with the nodes of height `h`, using the widest layout the hasher offers.
 fn hash_level<F: Family, H: Hasher<F>>(hasher: &H, level: &mut Vec<H::Digest>, start: u64, h: u32) {
     let pos = |i: usize| F::subtree_root_position(Location::new(start + ((i as u64) << h)), h);
     let count = level.len() / 2;
+
+    // Gather the children of a group before its parents overwrite them.
+    if let Some(layout) = hasher
+        .node_layout()
+        .filter(|l| count >= l.min_width().get())
+    {
+        let width = layout.width().get().min(count);
+        let mut nodes = Vec::with_capacity(width);
+        for i in (0..count).step_by(width) {
+            let end = count.min(i + width);
+            nodes.clear();
+            nodes.extend((i..end).map(|j| (pos(j), level[2 * j], level[2 * j + 1])));
+            hasher.node_digest_many(&nodes, &mut level[i..end]);
+        }
+        level.truncate(count);
+        return;
+    }
+
+    // Short rows and hashers without a group layout can read pairs in place.
     let mut i = 0;
     while i + 1 < count {
         let (a, b) = hasher.node_digest_pair([
@@ -767,7 +836,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
     ) -> Result<Self, super::Error<F>>
     where
         E: Spawner,
-        C: Contiguous<Item: EncodeShared> + 'static,
+        C: Contiguous + 'static,
         H: Hasher<F, Digest = D> + 'static,
     {
         self.check_replay_end(journal.as_ref(), end)?;
@@ -784,13 +853,13 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
                 journal: journal.clone(),
                 _released: released.clone(),
             };
-            let chunk_hasher = plan.hasher(chunk.clone(), hasher.clone());
+            let chunk_hasher = plan.hasher(chunk, hasher.clone());
 
             // A chunk hashes 2^height operations, too long to share a runtime worker.
             let task = context
                 .child("replay_chunk")
                 .dedicated()
-                .spawn(move |_| Self::hash_chunk(task_journal, chunk, chunk_hasher, buffer));
+                .spawn(move |_| Self::hash_chunk(task_journal, chunk_hasher, buffer));
             pending.push_back(task.abort_on_drop());
             true
         };
@@ -830,28 +899,18 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         Ok(self)
     }
 
-    /// Read the operations in `chunk` from `task_journal`'s journal and hash them with `hasher`.
+    /// Replay the operations in the hasher's range from `task_journal`.
     /// `task_journal` is taken whole, so its `released` sender lives until its journal is dropped.
     async fn hash_chunk<C, H>(
         task_journal: TaskJournal<C>,
-        chunk: Range<u64>,
         mut hasher: ChunkHasher<F, H>,
         buffer: NonZeroUsize,
     ) -> Result<Chunk<F, D>, super::Error<F>>
     where
-        C: Contiguous<Item: EncodeShared>,
+        C: Contiguous,
         H: Hasher<F, Digest = D>,
     {
-        let stream = task_journal
-            .journal
-            .replay(chunk, buffer, ReadOptions::DONT_CACHE)
-            .await?;
-        pin_mut!(stream);
-        while let Some(batch) = stream.next().await {
-            for item in batch?.items {
-                hasher.push(&item);
-            }
-        }
+        hasher.read(task_journal.journal.as_ref(), buffer).await?;
         Ok(hasher.finish()?)
     }
 
@@ -1205,9 +1264,14 @@ mod tests {
             authenticated::{Journal, ResidentHeight},
             contiguous::{Batch, Many, Mutable},
         },
-        merkle::{Bagging, hasher::Standard, mmb, mmr},
+        merkle::{
+            Bagging,
+            hasher::{HINTED_SLOTS, Standard, Unbatched, Usable},
+            mmb, mmr,
+        },
     };
     use bytes::Bytes;
+    use commonware_codec::{Encode, Write as _};
     use commonware_cryptography::{Sha256, sha256::Digest as D};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -1971,6 +2035,85 @@ mod tests {
         deterministic::Runner::default().start(subtrees_match_batches::<mmb::Family>);
     }
 
+    #[test]
+    fn chunk_hashes_mixed_lengths_in_position_order() {
+        fn check<F: Family>(
+            plan: &ChunkPlan,
+            lengths: &[usize],
+            hasher: impl Hasher<F, Digest = D>,
+        ) {
+            for chunk in plan.chunks() {
+                let mut grouped = plan.hasher(chunk.clone(), hasher.clone());
+                let mut scalar = plan.hasher::<F, _>(
+                    chunk.clone(),
+                    Unbatched(Standard::<Sha256>::new(Bagging::ForwardFold)),
+                );
+
+                // Reuse the encoding buffer while earlier leaves still await their group.
+                let mut encoded = Vec::new();
+                for (i, loc) in chunk.enumerate() {
+                    let item = vec![loc as u8; lengths[i % lengths.len()]];
+                    encoded.clear();
+                    item.write(&mut encoded);
+                    grouped.push_encoded(&encoded);
+                    scalar.push_encoded(&item.encode());
+                }
+
+                // Partial chunks return leaves. Whole subtrees keep rows and low peaks.
+                match (grouped.finish().unwrap(), scalar.finish().unwrap()) {
+                    (
+                        Chunk::Leaves { digests, .. },
+                        Chunk::Leaves {
+                            digests: expected, ..
+                        },
+                    ) => {
+                        assert_eq!(digests, expected);
+                    }
+                    (Chunk::Subtree(got), Chunk::Subtree(expected)) => {
+                        assert_eq!(got.rows, expected.rows);
+                        assert_eq!(got.peaks, expected.peaks);
+                    }
+                    _ => panic!("chunk kinds differ"),
+                }
+            }
+        }
+
+        fn cases<F: Family>() {
+            // The first plan interleaves four lengths with oversized leaves. The second
+            // leaves two partial groups around a subtree with a nonzero resident height.
+            //
+            //     30..32       32..64       64..67
+            //     leaves       subtree      leaves
+            for (range, min_height, lengths, leaves) in [
+                (32..64, 0, &[0, 7, 13, 96, 1100][..], 26),
+                (30..67, 3, &[7][..], 37),
+            ] {
+                let plan = ChunkPlan {
+                    range,
+                    height: 5,
+                    min_height,
+                };
+
+                // The hinted layout groups the small leaves and all 30 parents below the root.
+                HINTED_SLOTS.set(0);
+                check::<F>(
+                    &plan,
+                    lengths,
+                    Standard::<Usable>::new(Bagging::ForwardFold),
+                );
+                assert_eq!(HINTED_SLOTS.replace(0), leaves + 30);
+                check::<F>(
+                    &plan,
+                    lengths,
+                    Standard::<Sha256>::new(Bagging::ForwardFold),
+                );
+            }
+        }
+
+        cases::<mmr::Family>();
+        cases::<mmb::Family>();
+    }
+
     /// A chunk, whole or partial, that does not start at the tree's end is rejected.
     async fn misplaced_chunks_are_rejected<F: Family>(context: deterministic::Context) {
         let hasher = Standard::<Sha256>::new(Bagging::ForwardFold);
@@ -1983,7 +2126,7 @@ mod tests {
         for chunk in [16..32, 32..40] {
             let mut chunk_hasher = plan.hasher::<F, _>(chunk.clone(), hasher.clone());
             for loc in chunk {
-                chunk_hasher.push(&loc);
+                chunk_hasher.push_encoded(&loc.encode());
             }
             let chunk = chunk_hasher.finish().unwrap();
             let tree =
