@@ -1422,7 +1422,7 @@ mod tests {
             let (mut signer1, peer1_pk) = new_signer_and_pk(1);
             let (_signer2, peer2_pk) = new_signer_and_pk(2);
 
-            // Rejection closes this attempt without sending Kill.
+            // Rejection closes the mailbox without sending a kill signal.
             let (peer_mailbox1, mut peer_receiver1) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
             assert!(
@@ -2696,8 +2696,8 @@ mod tests {
         });
     }
 
-    /// Checks that the tracker drops the mailbox of a connected replacement, without sending it
-    /// `Kill`, once the replacement is released while the old reservation is still held.
+    /// Releasing the replacement while the old reservation is held closes the replacement's
+    /// mailbox without sending a kill signal.
     #[test]
     fn test_released_replacement_is_forgotten() {
         let executor = deterministic::Runner::default();
@@ -2773,8 +2773,8 @@ mod tests {
             let _ = mailbox.routed(pk.clone(), id);
             let _ = mailbox.dialable().await;
 
-            // The report sends no Kill. A connection the tracker still holds has nothing pending,
-            // and one it released or withdrew before the report has ended.
+            // The report leaves live connections open. For a connection that already ended,
+            // the kill channel must be closed without a signal.
             let ended = match before {
                 Before::Session => [false, false],
                 Before::Promoted => [true, false],
