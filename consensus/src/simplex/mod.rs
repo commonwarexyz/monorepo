@@ -464,7 +464,8 @@
 //!
 //! Simplex sends votes on its vote channel, certificates on its certificate channel, and
 //! certificate requests, responses, and errors on its resolver channel. `S` and `D` are the scheme
-//! and payload digest given to [`max_payload_size`]:
+//! and payload digest given to [`max_payload_size`]. In each vote, `sig` is the attestation's
+//! signature. For fixed-size signatures, `sig.encode_size()` equals `S::Signature::SIZE`.
 //!
 //! ```text
 //! Notarize (tag 0) or Finalize (tag 2) vote:
@@ -472,7 +473,7 @@
 //! +---------+----------------------+---------------------+-----------------------+
 //! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10) | parent (varint, 1-10) |
 //! +---------+---------+------------+---------+-----------+-----------------------+
-//! | payload (D::SIZE) | signer (varint, 1-5) | signature (scheme-specific)       |
+//! | payload (D::SIZE) | signer (varint, 1-5) | signature (sig.encode_size())     |
 //! +-------------------+----------------------+-----------------------------------+
 //!
 //! Nullify (tag 1) vote:
@@ -480,7 +481,7 @@
 //! +---------+----------------------+----------------------+
 //! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10)  |
 //! +---------+------------+---------+----------------------+
-//! | signer (varint, 1-5) | signature (scheme-specific)    |
+//! | signer (varint, 1-5) | signature (sig.encode_size())  |
 //! +----------------------+--------------------------------+
 //!
 //! Notarization (tag 0) or Finalization (tag 2) certificate:
@@ -518,8 +519,9 @@
 //! +--------+---------+
 //! ```
 //!
-//! [`max_payload_size`] sizes every varint at its widest and every certificate at
-//! `S::max_certificate_size` for the given committee size. It returns the largest of those bounds.
+//! [`max_payload_size`] uses the widest encoding of each varint, `S::Signature::MAX_ENCODE_SIZE`
+//! for signatures, and `S::max_certificate_size` for certificates at the given committee size.
+//! It returns the largest message bound across all three channels.
 //!
 //! Compute it for the largest committee that runs on the network. Certificates received from
 //! peers decode under the engine's committee, so forwarding them stays within the same bound.
