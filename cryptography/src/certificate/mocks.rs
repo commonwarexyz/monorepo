@@ -836,6 +836,13 @@ macro_rules! impl_certificate_mock {
                 self.generic.assemble::<Self, _>(attestations)
             }
 
+            fn recover_signature(
+                &self,
+                _signature: &$crate::certificate::__private::Lazy<Self::Signature>,
+            ) -> Option<u64> {
+                None
+            }
+
             fn is_attributable() -> bool {
                 $crate::certificate::mocks::Generic::<
                     N,

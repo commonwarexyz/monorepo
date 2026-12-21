@@ -8,6 +8,7 @@ use crate::{
     },
     types::Epoch,
 };
+use commonware_codec::types::lazy::Lazy;
 use commonware_cryptography::{
     Digest, PublicKey, Signer,
     certificate::{
@@ -190,14 +191,14 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> CertificateSch
 {
     type Signature = Proof<VoteSignature<V, E>, K::Signature>;
 
-    fn is_stateful(&self) -> bool {
-        self.assigned.is_some()
-    }
-
-    fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
-        // A retired view cannot request its slots again, so no journal section needs pinning.
-        if let Proof::Wots(vote) = signature {
-            self.assigned.as_ref()?.lock().mark_spent(vote.slot);
+    fn recover_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
+        // Retired views cannot request their slots again, so no journal section needs pinning.
+        let signer = self.assigned.as_ref()?;
+        if let Proof::Wots(vote) = signature
+            .get()
+            .expect("the journaled signature must decode")
+        {
+            signer.lock().mark_spent(vote.slot);
         }
         None
     }

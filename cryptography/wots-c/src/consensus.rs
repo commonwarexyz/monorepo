@@ -90,7 +90,7 @@ use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read,
-    ReadExt, Write, varint::UInt,
+    ReadExt, Write, types::lazy::Lazy, varint::UInt,
 };
 use commonware_cryptography::{
     Hasher as _, PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
@@ -1409,11 +1409,6 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             .map_or(0, |s| s.prepare_next_subtree(max_leaves))
     }
 
-    /// Returns whether this instance holds stateful signing material.
-    pub const fn is_stateful(&self) -> bool {
-        self.signer.is_some()
-    }
-
     /// Advances the signer past `slot` if it has not already passed it.
     pub fn recover_slot(&self, slot: u64) {
         if let Some(signer) = &self.signer {
@@ -1422,9 +1417,16 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
     }
 
     /// Recovers the slot of a local signature without moving backwards. A verifier returns `None`.
-    pub fn recover_signature(&self, signature: &VoteSignature<V, E>) -> Option<u64> {
+    ///
+    /// # Panics
+    ///
+    /// A signer panics if its local signature cannot be decoded.
+    pub fn recover_signature(&self, signature: &Lazy<VoteSignature<V, E>>) -> Option<u64> {
         let signer = self.signer.as_ref()?;
-        let slot = u64::from(signature.slot);
+        let vote = signature
+            .get()
+            .expect("the journaled signature must decode");
+        let slot = u64::from(vote.slot);
         signer.recover_slot(slot);
         Some(slot)
     }
@@ -2723,6 +2725,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
 pub mod __private {
     #[cfg(not(feature = "std"))]
     pub use alloc::vec::Vec;
+    pub use commonware_codec::types::lazy::Lazy;
     #[cfg(feature = "std")]
     pub use std::vec::Vec;
 }
@@ -2961,11 +2964,10 @@ macro_rules! impl_certificate_wots_c {
                 self.generic.assemble::<Self, $faults, _>(attestations)
             }
 
-            fn is_stateful(&self) -> bool {
-                self.generic.is_stateful()
-            }
-
-            fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+            fn recover_signature(
+                &self,
+                signature: &$crate::consensus::__private::Lazy<Self::Signature>,
+            ) -> Option<u64> {
                 self.generic.recover_signature(signature)
             }
 
@@ -3426,6 +3428,14 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "the journaled signature must decode")]
+    fn signer_rejects_undecodable_recovery_record() {
+        let setup = setup::<WotsCBlake3W16, TreeLayout<1, 1>>(1);
+        let signature = Lazy::deferred(&mut Bytes::new(), ());
+        setup.schemes[0].recover_signature(&signature);
+    }
+
+    #[test]
     fn monotonic_slots_and_crash_recovery() {
         // Retain the committee and registration data needed to recreate the first signer.
         let mut rng = TestRng::new(99);
@@ -3436,6 +3446,12 @@ mod tests {
             seeds_roots,
             participants,
         } = setup::<WotsCBlake3W512, TreeLayout<4, 4>>(4);
+
+        // A verifier has no local signing state to restore.
+        assert_eq!(
+            verifier.recover_signature(&Lazy::deferred(&mut Bytes::new(), ())),
+            None
+        );
 
         // Preparing the next subtree must leave slot 0 available for the first signature.
         schemes[0].prepare_next_subtree(16);
@@ -3461,7 +3477,7 @@ mod tests {
             EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots(*seed0, roots0.clone())
                 .expect("the seed must match the registered first root");
         let restarted = Scheme::signer(ns, participants, tree_restarted).unwrap();
-        restarted.recover_signature(att20.signature.get().unwrap());
+        assert_eq!(restarted.recover_signature(&att20.signature), Some(21));
         assert_eq!(restarted.next_slot(), Some(22));
 
         // The first vote after recovery must use slot 22 in subtree 1.

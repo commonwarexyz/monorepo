@@ -993,6 +993,13 @@ macro_rules! impl_certificate_bls12381_threshold {
                 self.generic.assemble::<Self, _>(attestations, strategy)
             }
 
+            fn recover_signature(
+                &self,
+                _signature: &$crate::certificate::__private::Lazy<Self::Signature>,
+            ) -> Option<u64> {
+                None
+            }
+
             fn is_attributable() -> bool {
                 $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_attributable()
             }
