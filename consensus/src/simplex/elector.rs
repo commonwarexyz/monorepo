@@ -602,7 +602,7 @@ mod tests {
     };
     use commonware_parallel::Sequential;
     use commonware_utils::{
-        Faults, N3f1, NZDuration, NZU32, TryFromIterator, Widen, non_empty, test_rng,
+        N3f1, NZDuration, NZU32, TryFromIterator, Widen, non_empty, ordered::Quorum as _, test_rng,
     };
 
     const NAMESPACE: &[u8] = b"test";
@@ -896,7 +896,7 @@ mod tests {
         let participants = Set::try_from_iter(participants).unwrap();
         let elector: RandomElector<ThresholdScheme> =
             Random::new(RandomVersion::V1).build(&participants);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = participants.quorum::<N3f1>() as usize;
 
         // Create certificate for round (1, 2)
         let round1 = Round::new(Epoch::new(1), View::new(2));
@@ -1024,7 +1024,7 @@ mod tests {
             let participants = Set::try_from_iter(participants).unwrap();
             let elector: RandomElector<ThresholdScheme> = version.build(&participants);
             let quorum =
-                usize::try_from(N3f1::quorum(schemes.len())).expect("quorum exceeds usize::MAX");
+                usize::try_from(participants.quorum::<N3f1>()).expect("quorum exceeds usize::MAX");
 
             // Generate deterministic round parameters
             let epoch = rng.random_range(0..1000);

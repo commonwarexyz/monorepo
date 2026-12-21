@@ -11,9 +11,9 @@ use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, Read, Write, types::lazy::Lazy};
 use commonware_utils::{
     Faults, Widen,
-    ordered::{BiMap, Quorum, Set},
+    ordered::{BiMap, Set},
 };
-use core::fmt;
+use core::{fmt, num::NonZeroU32};
 #[cfg(feature = "std")]
 use std::sync::Arc;
 
@@ -49,12 +49,12 @@ impl<S: Signature> Certificate<S> {
     /// Returns the bundle if the bitmap spans the committee, the signature and signer
     /// counts match, and the signers meet the quorum required by `F`.
     pub(super) fn bundle_for<F: Faults>(&self, participants: &Set<impl Ord>) -> Option<&Bundle<S>> {
-        let n = participants.len();
-        if self.signers().len() != n || !(1..=u32::MAX as usize).contains(&n) {
+        if self.signers().len() != participants.len() {
             return None;
         }
+        let n = NonZeroU32::new(participants.len().try_into().ok()?)?;
         let count = self.signers().count();
-        (count == self.signatures().len() && count >= Widen::widen(participants.quorum::<F>()))
+        (count == self.signatures().len() && count >= Widen::widen(F::quorum(n)))
             .then_some(&self.inner.bundle)
     }
 

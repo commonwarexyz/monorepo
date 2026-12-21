@@ -2466,7 +2466,7 @@ mod tests {
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
     use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_parallel::Sequential;
-    use commonware_utils::{Faults, N3f1, TestRng, test_rng};
+    use commonware_utils::{N3f1, TestRng, ordered::Quorum as _, test_rng};
 
     const NAMESPACE: &[u8] = b"test";
 
@@ -2997,7 +2997,7 @@ mod tests {
         let wrong_fixture = setup_seeded(5, 1, &f);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(3));
-        let quorum = N3f1::quorum(fixture.schemes.len()) as usize;
+        let quorum = fixture.verifier.participants().quorum::<N3f1>() as usize;
         let notarizes: Vec<_> = fixture
             .schemes
             .iter()
@@ -3040,7 +3040,7 @@ mod tests {
         let mut rng = test_rng();
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(4));
-        let quorum = N3f1::quorum(fixture.schemes.len()) as usize;
+        let quorum = fixture.verifier.participants().quorum::<N3f1>() as usize;
         let notarizes: Vec<_> = fixture
             .schemes
             .iter()
@@ -3212,7 +3212,7 @@ mod tests {
         let wrong_fixture = setup_seeded(5, 1, &f);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(9));
-        let quorum = N3f1::quorum(fixture.schemes.len()) as usize;
+        let quorum = fixture.verifier.participants().quorum::<N3f1>() as usize;
         let finalizes: Vec<_> = fixture
             .schemes
             .iter()
