@@ -76,7 +76,8 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
         if E::SLOTS < 2 || roots.is_empty() || roots.keys() != keys.keys() {
             return None;
         }
-        let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, &key_commitment(&keys));
+        let (wots_ns, fallback_ns) =
+            namespaces::<V, E>(base, epoch, &key_commitment::<V, _, _>(&keys));
 
         // Both local keys must identify the same validator.
         let (assigned, fallback) = if let Some((tree, key)) = local {

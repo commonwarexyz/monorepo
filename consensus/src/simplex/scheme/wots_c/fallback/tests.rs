@@ -5,6 +5,7 @@ use crate::{
 };
 use commonware_codec::{Decode, DecodeExt, EncodeSize, Error, MaxEncodeSize};
 use commonware_cryptography::{
+    Blake3, Hasher, Sha3_256, Sha256, Verifier as _,
     certificate::{
         AssemblyError, Attestation, Attester, Signer as _, Signers, StatefulSigner as _, Verifier,
         individual, mocks::Fixture,
@@ -13,9 +14,13 @@ use commonware_cryptography::{
     sha256::Digest as Hash,
 };
 use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128s};
-use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16, consensus::EpochTree};
+use commonware_cryptography_wots_c::{
+    TreeLayout, WotsCBlake3W16, WotsCSha3W16, WotsCSha256W16, consensus::EpochTree,
+};
 use commonware_parallel::Sequential;
 use commonware_utils::{TestRng, non_empty, test_rng};
+use core::marker::PhantomData;
+use rstest::rstest;
 
 type Layout = TreeLayout<2, 3>;
 type TestScheme = Scheme<ed25519::PublicKey, WotsCBlake3W16, Layout, ed25519::PrivateKey>;
@@ -40,6 +45,39 @@ fn proposal(view: u64) -> Proposal<Hash> {
         View::new(view - 1),
         Hash([1; 32]),
     )
+}
+
+#[rstest]
+#[case::blake3(PhantomData::<(WotsCBlake3W16, Blake3)>)]
+#[case::sha256(PhantomData::<(WotsCSha256W16, Sha256)>)]
+#[case::sha3(PhantomData::<(WotsCSha3W16, Sha3_256)>)]
+fn fallback_uses_the_selected_hash<V: Variant, H: Hasher>(#[case] _suite: PhantomData<(V, H)>) {
+    // Check the public checkpoint against the independently hashed roster.
+    type Tree = TreeLayout<2, 0>;
+    let Fixture {
+        schemes, verifier, ..
+    } = fixture::<V, Tree, ed25519::PrivateKey, _>(&mut test_rng(), NS, EPOCH, 1);
+    let keys = verifier.fallback.keys();
+    let (_, commitment) = verifier.prover(&Sequential).unwrap().checkpoint();
+    let expected = H::hash(&[KEYS_DOMAIN, &keys.encode()]);
+    assert_eq!(commitment.as_slice(), expected.as_ref());
+
+    // Verify the first fallback vote without using the scheme's namespace helper.
+    let wots = H::hash(&[
+        DOMAIN,
+        &EPOCH.get().to_be_bytes(),
+        &[ASSIGNED],
+        &consensus::parameters::<V, Tree>(),
+        &commitment,
+        NS,
+    ]);
+    let ns = Namespace::new(&union_unique(wots.as_ref(), FALLBACK_SUFFIX));
+    let vote = schemes[0].sign_after(timeout(2), 0).unwrap();
+    let Proof::Fallback(signature) = vote.signature.get().unwrap() else {
+        panic!("view 2 requires fallback");
+    };
+    let round = Round::new(EPOCH, View::new(2));
+    assert!(keys.values()[0].verify(&ns.nullify, &round.encode(), signature));
 }
 
 /// The fixed schedule accepts out-of-order votes but never signs twice in the same slot.

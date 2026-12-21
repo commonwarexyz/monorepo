@@ -24,6 +24,10 @@
 //! and fallback suite. Both suites must be secure from the start because a node
 //! catching up can accept a certificate from a future view.
 //!
+//! The WOTS+C hash family commits to the fallback keys and derives the signing
+//! namespaces. Each scheme receives the encoded proposal or round and handles
+//! its own message hashing.
+//!
 //! With `TreeLayout<4096, 5>`, each signer registers 4,096 roots and has
 //! 131,072 slots. A W512 attestation carries 324 signature bytes plus a tag
 //! and the signer index. Size network messages for a full fallback certificate
@@ -46,7 +50,7 @@ use crate::{
     types::Epoch,
 };
 use commonware_codec::Encode;
-use commonware_cryptography::{Digest, Hasher as _, PublicKey, Sha256, Signer};
+use commonware_cryptography::{Digest, Hasher as _, PublicKey, Signer};
 use commonware_cryptography_wots_c::{
     Variant,
     consensus::{self, EpochConfig},
@@ -77,27 +81,25 @@ mod stateless {
 }
 
 const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK";
+const KEYS_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_FALLBACK_KEYS";
 const FALLBACK_SUFFIX: &[u8] = b"fallback";
 
 /// The fallback key commitment follows the same identity order as the WOTS+C roots.
-fn key_commitment<P: PublicKey, F: PublicKey>(keys: &BiMap<P, F>) -> [u8; 32] {
-    Sha256::hash(&[
-        b"_COMMONWARE_CONSENSUS_SIMPLEX_FALLBACK_KEYS",
-        &keys.encode(),
-    ])
-    .0
+fn key_commitment<V: Variant, P: PublicKey, F: PublicKey>(keys: &BiMap<P, F>) -> [u8; 32] {
+    V::Hasher::hash(&[KEYS_DOMAIN, &keys.encode()]).into()
 }
 
 // Bind the signing namespace to the two-slot schedule.
 const ASSIGNED: u8 = 0;
 
+// Hash the epoch context once to keep the prefix short on every vote.
 // The suffix separates fallback signatures from WOTS+C votes for the same epoch.
 fn namespaces<V: Variant, E: EpochConfig>(
     base: &[u8],
     epoch: Epoch,
     keys: &[u8; 32],
 ) -> ([u8; 32], Vec<u8>) {
-    let wots = Sha256::hash(&[
+    let wots: [u8; 32] = V::Hasher::hash(&[
         DOMAIN,
         &epoch.get().to_be_bytes(),
         &[ASSIGNED],
@@ -105,7 +107,7 @@ fn namespaces<V: Variant, E: EpochConfig>(
         keys,
         base,
     ])
-    .0;
+    .into();
     let fallback = union_unique(&wots, FALLBACK_SUFFIX);
     (wots, fallback)
 }

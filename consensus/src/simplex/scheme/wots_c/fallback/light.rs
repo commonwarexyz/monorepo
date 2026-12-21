@@ -98,7 +98,10 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
 impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> {
     /// Authenticate both commitments with the epoch and suites.
     pub fn checkpoint(&self) -> (EpochCommitment, [u8; 32]) {
-        (self.wots.commitment(), key_commitment(&self.keys))
+        (
+            self.wots.commitment(),
+            key_commitment::<V, _, _>(&self.keys),
+        )
     }
 
     /// Attaches membership evidence without checking signatures or quorum.
@@ -138,7 +141,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
         proof: &FallbackProof<P, F>,
     ) -> bool {
         proof.keys.len() == self.certificate_codec_config()
-            && key_commitment(&proof.keys) == self.keys
+            && key_commitment::<V, _, _>(&proof.keys) == self.keys
             && proof
                 .certificate
                 .verify::<N3f1, _>(&proof.keys, &self.fallback_ns, subject)
