@@ -416,7 +416,7 @@ hash = "330e29a6224e2d97e6df46616c03b13abeb1fd6dfd64248c27ff117128244c02"
 
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<LightCertificate>"]
 n_cases = 64
-hash = "7c8abec5fbca26917b2723ea533bdcc2a2b07e8bc7709ea50018e891b323127d"
+hash = "52edd9ee5b9087b5a0393ddbbc7b6e1f7fba9f3fd265d445ce44cc9c1f7272f3"
 
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<Signature>"]
 n_cases = 64
