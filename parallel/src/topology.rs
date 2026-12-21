@@ -609,8 +609,7 @@ cfg_if::cfg_if! {
             }
 
             /// Builds the tables from `(cpu, shared_cpu_list)` pairs, with one domain per distinct
-            /// list string. Returns `None` when the pairs are empty, form a single domain, include
-            /// a CPU at or past `CPU_SETSIZE`, or form more domains than a `u16` can index.
+            /// list string. Returns `None` for empty input or unrepresentable CPU or domain IDs.
             fn from_lists(lists: &[(usize, String)]) -> Option<Self> {
                 if lists.is_empty() {
                     return None;
@@ -640,10 +639,6 @@ cfg_if::cfg_if! {
                     cpus[domain].push(*cpu);
                 }
 
-                // One domain leaves nowhere to move work.
-                if domains.len() <= 1 {
-                    return None;
-                }
                 Some(Self {
                     cpu_to_domain: table.into_boxed_slice(),
                     domains: cpus.into_iter().map(Domain::new).collect(),
@@ -655,43 +650,51 @@ cfg_if::cfg_if! {
         /// latest request until the handler has set the worker's own CPU restrictions.
         #[derive(Clone, Copy)]
         enum WorkerMask {
-            Starting(Option<(Option<CpuSet>, usize)>),
+            Starting,
+            Pending {
+                preferred: Option<CpuSet>,
+                minimum: usize,
+                share: Option<CpuSet>,
+            },
             Ready(Option<CpuSet>),
         }
 
         std::thread_local! {
             static MASK: std::cell::Cell<WorkerMask> =
-                const { std::cell::Cell::new(WorkerMask::Starting(None)) };
+                const { std::cell::Cell::new(WorkerMask::Starting) };
         }
 
         /// Applies the latest request, or the initial home if no request has arrived.
         fn start_mask(home: Option<CpuSet>) {
             let previous = MASK.replace(WorkerMask::Ready(thread_affinity()));
-            if let WorkerMask::Starting(Some((requested, minimum))) = previous {
-                apply_mask(requested, minimum);
+            if let WorkerMask::Pending { preferred, minimum, share } = previous {
+                apply_mask(preferred, minimum, share);
             } else if let Some(home) = home {
-                apply_mask(Some(home), 2);
+                apply_mask(Some(home), 2, None);
             }
         }
 
-        /// Applies `requested` within the worker's original mask. A missing request, fewer than
-        /// `minimum` CPUs, or a failed write gets one attempt to restore the original mask.
-        fn apply_mask(requested: Option<CpuSet>, minimum: usize) {
+        /// A start handler can leave too few eligible CPUs in the preferred mask.
+        /// Try the pool's full share before restoring the worker's original mask.
+        fn apply_mask(preferred: Option<CpuSet>, minimum: usize, share: Option<CpuSet>) {
             let inherited = match MASK.get() {
-                WorkerMask::Starting(_) => {
-                    MASK.set(WorkerMask::Starting(Some((requested, minimum))));
+                WorkerMask::Starting | WorkerMask::Pending { .. } => {
+                    MASK.set(WorkerMask::Pending { preferred, minimum, share });
                     return;
                 }
                 WorkerMask::Ready(Some(inherited)) => inherited,
                 WorkerMask::Ready(None) => return,
             };
-            if let Some(requested) = requested {
-                let (effective, count) = requested.intersection(&inherited);
-                if count >= minimum && set_thread_affinity(&effective) {
-                    return;
-                }
+
+            // Both choices must respect the worker's original restrictions.
+            let eligible = |mask: Option<CpuSet>, minimum| {
+                let (effective, count) = mask?.intersection(&inherited);
+                (count >= minimum).then_some(effective)
+            };
+            let target = eligible(preferred, minimum).or_else(|| eligible(share, 1));
+            if !target.is_some_and(|mask| set_thread_affinity(&mask)) {
+                set_thread_affinity(&inherited);
             }
-            set_thread_affinity(&inherited);
         }
 
         /// Requests the calling thread's original mask, as read before the nudge, when dropped.
@@ -838,8 +841,8 @@ impl Group {
 /// no split is found, uses the ordinary placement of [`Rayon::new`].
 ///
 /// Workers apply requests after their start handlers return and their local queues drain.
-/// A handler can further restrict a worker's CPUs, and the operating system can refuse
-/// a request.
+/// If a start handler excludes every CPU in the pool's share, that worker keeps
+/// the handler's mask. The operating system can also refuse a request.
 #[derive(Default)]
 pub struct RayonPools {
     #[cfg(all(target_os = "linux", not(miri)))]
@@ -960,7 +963,7 @@ pub(crate) struct Groups {
     #[cfg(all(target_os = "linux", not(miri)))]
     affinity: Option<(&'static Topology, CpuSet)>,
 
-    /// Skip caller placement when no cache has two CPUs available to the pool.
+    /// Whether the host and creator mask allow groups to take cache homes.
     #[cfg(all(target_os = "linux", not(miri)))]
     can_home: bool,
 }
@@ -1115,13 +1118,16 @@ impl Groups {
         Self::build_in(topology, builder)
     }
 
-    /// The worker count for a full group. Returns `None` when every domain has fewer than two
-    /// CPUs in `allowed`.
+    /// Groups take homes only on hosts with multiple caches and at least two
+    /// allowed CPUs in one of them. Pools can still split the CPUs of a single cache.
     ///
     /// The width follows the most CPUs `allowed` in any one domain, minus one worker at or above
     /// [`SLACK_FROM`] CPUs.
     #[cfg(all(target_os = "linux", not(miri)))]
     fn group_width(topology: &Topology, allowed: &CpuSet) -> Option<usize> {
+        if topology.domains.len() < 2 {
+            return None;
+        }
         let widest = topology
             .domains
             .iter()
@@ -1356,21 +1362,16 @@ impl Groups {
                     .iter()
                     .map(|group| (group.width, group.home.get().copied())),
             );
-            // When homes use the spare CPUs too, floating workers may run anywhere
-            // in this pool's share.
-            let floating = floating.or(homing.share);
-            let requests: Vec<Option<(Option<CpuSet>, usize)>> = homes
-                .into_iter()
-                .enumerate()
-                .map(|(index, home)| {
-                    (group.is_none_or(|new| index == new) || home.is_none())
-                        .then_some(home.map_or((floating, 1), |home| (Some(home), 2)))
-                })
-                .collect();
+
+            // A new home changes only its group's mask and the CPUs left for floating workers.
+            let share = homing.share;
             let width = self.groups[0].width;
             self.pool.spawn_broadcast(move |context| {
-                if let Some((requested, minimum)) = requests[context.index() / width] {
-                    apply_mask(requested, minimum);
+                let index = context.index() / width;
+                let home = homes[index];
+                if group.is_none_or(|new| index == new) || home.is_none() {
+                    let (preferred, minimum) = home.map_or((floating, 1), |home| (Some(home), 2));
+                    apply_mask(preferred, minimum, share);
                 }
             });
         }
@@ -2369,13 +2370,17 @@ mod tests {
             }
             cpus.truncate(cpus.len().min(8) / 2 * 2);
             let (a, b) = cpus.split_at(cpus.len() / 2);
-            let lists: Vec<(usize, String)> = a
+            Some((cache_layout(a, b), a.to_vec(), b.to_vec()))
+        }
+
+        /// The two slices list CPUs in cache discovery order.
+        fn cache_layout(a: &[usize], b: &[usize]) -> &'static Topology {
+            let lists: Vec<_> = a
                 .iter()
                 .map(|&cpu| (cpu, "a".to_string()))
                 .chain(b.iter().map(|&cpu| (cpu, "b".to_string())))
                 .collect();
-            let topology = Box::leak(Box::new(Topology::from_lists(&lists)?));
-            Some((topology, a.to_vec(), b.to_vec()))
+            Box::leak(Box::new(Topology::from_lists(&lists).unwrap()))
         }
 
         /// Threads are split into groups no wider than a domain, in order, with the remainder
@@ -2411,6 +2416,18 @@ mod tests {
             assert!(set_thread_affinity(&mask), "the mask must be writable");
         }
 
+        /// Run with four to eight real CPUs and restore the creator's mask on unwind.
+        fn with_pools(run: impl FnOnce(RayonPools, &[usize])) {
+            let cpus = allowed_cpus();
+            if cpus.len() < 4 {
+                return;
+            }
+            let cpus = &cpus[..cpus.len().min(8) / 2 * 2];
+            let _restore = Restore(thread_affinity().unwrap());
+            restrict_to(cpus);
+            run(RayonPools::default(), cpus);
+        }
+
         /// Use the supplied topology for every pool, even on a host with one cache.
         fn build_pool(
             pools: &RayonPools,
@@ -2431,327 +2448,409 @@ mod tests {
             }
         }
 
+        /// A borrowed worker must not displace either of two pools that fill the host.
+        #[test]
+        fn pools_exclude_the_borrowed_thread() {
+            with_pools(|pools, cpus| {
+                if topology().is_none() {
+                    return;
+                }
+
+                // Use real cache discovery and the public builder for all three pools.
+                let build = || {
+                    pools
+                        .build(ThreadPoolBuilder::new(NZUsize!(cpus.len() / 2)))
+                        .unwrap()
+                };
+                let first = build();
+                let second = build();
+                let _borrowed = pools
+                    .build(ThreadPoolBuilder::new(NZUsize!(1)).use_current_thread())
+                    .unwrap();
+
+                // The two owned pools still have distinct halves of the creator's CPUs.
+                let a = first.groups.pool().broadcast(|_| allowed_cpus());
+                let b = second.groups.pool().broadcast(|_| allowed_cpus());
+                for mask in a.iter().chain(&b) {
+                    assert_eq!(mask.len(), cpus.len() / 2);
+                }
+                assert!(
+                    a.iter()
+                        .flatten()
+                        .all(|cpu| !b.iter().flatten().any(|other| cpu == other))
+                );
+            });
+        }
+
         /// The first pool can acquire a home before the second pool exists.
         #[test]
         fn pools_preserve_an_existing_home() {
-            let Some((topology, a, b)) = split_topology() else {
-                return;
-            };
-            let _restore = Restore(thread_affinity().unwrap());
-            let original = [a.as_slice(), b.as_slice()].concat();
-            restrict_to(&original);
-            let pools = RayonPools::default();
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+                let topology = cache_layout(a, b);
 
-            // First leave the pool free, then give it the second domain.
-            let first = build_pool(&pools, topology, a.len());
-            assert_masks(&first, &original);
-            let domain = topology.domain_of(b[0]).unwrap();
-            drop(first.local_in(domain).unwrap());
+                // First leave the pool free, then give it the second domain.
+                let first = build_pool(&pools, topology, a.len());
+                assert_masks(&first, cpus);
+                let domain = topology.domain_of(b[0]).unwrap();
+                drop(first.local_in(domain).unwrap());
 
-            // Both submitters prefer the same domain. Only the first pool can use it.
-            let second = build_pool(&pools, topology, a.len());
-            assert!(second.local_in(domain).is_none());
-            assert_masks(&first, &b);
-            assert_masks(&second, &a);
-            assert_eq!(allowed_cpus(), original);
+                // Both submitters prefer the same domain. Only the first pool can use it.
+                let second = build_pool(&pools, topology, a.len());
+                assert!(second.local_in(domain).is_none());
+                assert_masks(&first, b);
+                assert_masks(&second, a);
+                assert_eq!(allowed_cpus(), cpus);
+            });
         }
 
         /// A home fixes the cache, but a new pool may need specific CPUs in it.
         #[test]
         fn pools_share_a_home_with_a_restricted_builder() {
-            let Some((topology, a, b)) = split_topology() else {
-                return;
-            };
-            if a.len() < 4 {
-                return;
-            }
-            let _restore = Restore(thread_affinity().unwrap());
-            restrict_to(&[a.as_slice(), b.as_slice()].concat());
-            let pools = RayonPools::default();
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(4.min(cpus.len() - 1));
+                let topology = cache_layout(a, b);
 
-            // The first pool can use any two CPUs in the first cache.
-            let first = build_pool(&pools, topology, 2);
-            drop(first.local_in(topology.domain_of(a[0]).unwrap()).unwrap());
-            assert_masks(&first, &a);
+                // The first pool can use any two CPUs in the first cache.
+                let first = build_pool(&pools, topology, 2);
+                drop(first.local_in(topology.domain_of(a[0]).unwrap()).unwrap());
+                assert_masks(&first, a);
 
-            // The second pool can use only the first two.
-            let (required, spare) = a.split_at(2);
-            restrict_to(required);
-            let second = build_pool(&pools, topology, 2);
-            assert_masks(&first, spare);
-            assert_masks(&second, required);
+                // The restricted pool needs CPUs taken by the first reservation.
+                let (required, spare) = a.split_at(a.len() - 2);
+                restrict_to(required);
+                let second = build_pool(&pools, topology, required.len());
+                assert_masks(&first, spare);
+                assert_masks(&second, required);
 
-            // A third worker restricted to those two CPUs makes the split impossible.
-            let third = build_pool(&pools, topology, 1);
-            assert_masks(&first, &a);
-            assert_masks(&second, required);
-            assert_masks(&third, required);
-            drop(third);
-            assert_masks(&first, spare);
-            assert_masks(&second, required);
+                // An extra worker under the same restriction makes the split impossible.
+                let third = build_pool(&pools, topology, 1);
+                assert_masks(&first, a);
+                assert_masks(&second, required);
+                assert_masks(&third, required);
+                drop(third);
+                assert_masks(&first, spare);
+                assert_masks(&second, required);
 
-            // The surviving pool regains its whole cache.
-            drop(second);
-            assert_masks(&first, &a);
+                // The surviving pool regains its whole cache.
+                drop(second);
+                assert_masks(&first, a);
+            });
+        }
+
+        /// A single cache needs no homes, but its CPUs can still be split between pools.
+        #[test]
+        fn pools_share_a_single_cache() {
+            with_pools(|pools, cpus| {
+                let topology = cache_layout(cpus, &[]);
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+
+                // A lone pool stays unhomed and can use the entire cache.
+                let first = build_pool(&pools, topology, a.len());
+                assert!(first.local().is_none());
+                assert_masks(&first, cpus);
+
+                // Joining and leaving change only the worker masks.
+                let second = build_pool(&pools, topology, b.len());
+                assert_masks(&first, a);
+                assert_masks(&second, b);
+                drop(second);
+                assert_masks(&first, cpus);
+                assert!(first.local().is_none());
+            });
+        }
+
+        /// Startup restrictions can leave a worker unable to use its preferred CPUs.
+        #[test]
+        fn restricted_workers_stay_in_their_pool() {
+            with_pools(|pools, cpus| {
+                let cpus = &cpus[..4];
+                restrict_to(cpus);
+                let topology = cache_layout(&cpus[..2], &cpus[2..]);
+
+                // The first pool has a full group and one floating worker.
+                //
+                //                 cache 0   cache 1
+                //   pool            A A       A B
+                //   A worker 0      x .       x x
+                //   A worker 2      . x       . x
+                let full = [cpus[0], cpus[2], cpus[3]];
+                let floating = [cpus[1], cpus[3]];
+                let builder = ThreadPoolBuilder::new(NZUsize!(3)).start_handler(move |worker| {
+                    match worker.index {
+                        0 => restrict_to(&full),
+                        2 => restrict_to(&floating),
+                        _ => {}
+                    }
+                });
+                let first = Arc::new(Groups::build_in(Some(topology), builder).unwrap());
+                pools.register(&first);
+                let second = build_pool(&pools, topology, 1);
+                assert_masks(&second, &cpus[3..]);
+
+                // Worker 0 has only one CPU at home. Worker 2 cannot use the spare CPU.
+                drop(first.local_in(0).unwrap());
+                let masks = first.pool().broadcast(|_| allowed_cpus());
+                assert_eq!(masks[0], full[..2]);
+                assert_eq!(masks[1], cpus[..2]);
+                assert_eq!(masks[2], floating[..1]);
+
+                // Returning to independent placement still respects both startup restrictions.
+                drop(second);
+                let masks = first.pool().broadcast(|_| allowed_cpus());
+                assert_eq!(masks[0], full);
+                assert_eq!(masks[2], floating[1..]);
+            });
         }
 
         /// A pool with only one CPU per cache still needs a share.
         #[test]
         fn pools_respect_scattered_cpus() {
-            let Some((topology, a, b)) = split_topology() else {
-                return;
-            };
-            let _restore = Restore(thread_affinity().unwrap());
-            let all = [a.as_slice(), b.as_slice()].concat();
-            restrict_to(&all);
-            let pools = RayonPools::default();
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+                let topology = cache_layout(a, b);
 
-            // Leave one CPU in each cache for the second builder.
-            let first = build_pool(&pools, topology, all.len() - 2);
-            restrict_to(&[a[0], b[0]]);
-            let second = build_pool(&pools, topology, 2);
-            assert_masks(&first, &[&a[1..], &b[1..]].concat());
-            assert_masks(&second, &[a[0], b[0]]);
-            assert!(second.local_in(topology.domain_of(a[0]).unwrap()).is_none());
-            assert!(second.local_in(topology.domain_of(b[0]).unwrap()).is_none());
-            drop(second);
-            assert_masks(&first, &all);
+                // Leave one CPU in each cache for the second builder.
+                let first = build_pool(&pools, topology, cpus.len() - 2);
+                restrict_to(&[a[0], b[0]]);
+                let second = build_pool(&pools, topology, 2);
+                assert_masks(&first, &[&a[1..], &b[1..]].concat());
+                assert_masks(&second, &[a[0], b[0]]);
+                assert!(second.local_in(topology.domain_of(a[0]).unwrap()).is_none());
+                assert!(second.local_in(topology.domain_of(b[0]).unwrap()).is_none());
+                drop(second);
+                assert_masks(&first, cpus);
+            });
         }
 
         /// A job keeps its pool registered even when it needs no placement lease.
         #[test]
         fn pools_retain_an_offloaded_job_without_a_home() {
-            let Some((topology, a, b)) = split_topology() else {
-                return;
-            };
-            let _restore = Restore(thread_affinity().unwrap());
-            let all = [a.as_slice(), b.as_slice()].concat();
-            restrict_to(&all);
-            let pools = RayonPools::default();
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+                let topology = cache_layout(a, b);
 
-            // The second pool cannot home its workers in either cache.
-            let first = build_pool(&pools, topology, all.len() - 2);
-            restrict_to(&[a[0], b[0]]);
-            let second = build_pool(&pools, topology, 2);
-            let pool = second.pool().clone();
-            let strategy = Rayon::with_groups(second);
-            let (started, wait) = mpsc::channel();
-            let (release, hold) = mpsc::channel();
+                // The second pool cannot home its workers in either cache.
+                let first = build_pool(&pools, topology, cpus.len() - 2);
+                restrict_to(&[a[0], b[0]]);
+                let second = build_pool(&pools, topology, 2);
+                let pool = second.pool().clone();
+                let strategy = Rayon::with_groups(second);
+                let (started, wait) = mpsc::channel();
+                let (release, hold) = mpsc::channel();
 
-            // Drop every strategy handle and the future while the job is running.
-            let job = strategy.spawn(100_000, move |strategy| {
+                // Drop every strategy handle and the future while the job is running.
+                let job = strategy.spawn(100_000, move |strategy| {
+                    drop(strategy);
+                    started.send(()).unwrap();
+                    let _ = hold.recv_timeout(Duration::from_secs(10));
+                });
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                drop(job);
                 drop(strategy);
-                started.send(()).unwrap();
-                let _ = hold.recv_timeout(Duration::from_secs(10));
-            });
-            wait.recv_timeout(Duration::from_secs(10)).unwrap();
-            drop(job);
-            drop(strategy);
-            drop(pools);
-            assert_masks(&first, &[&a[1..], &b[1..]].concat());
+                drop(pools);
+                assert_masks(&first, &[&a[1..], &b[1..]].concat());
 
-            // Wait for the worker to finish the job before checking the survivor.
-            release.send(()).unwrap();
-            pool.broadcast(|_| ());
-            assert_masks(&first, &all);
+                // Wait for the worker to finish the job before checking the survivor.
+                release.send(()).unwrap();
+                pool.broadcast(|_| ());
+                assert_masks(&first, cpus);
+            });
         }
 
         /// A start handler can service its own pool's broadcasts during a foreign install.
         #[test]
         fn pools_replay_the_split_after_the_start_handler() {
-            let Some((topology, a, b)) = split_topology() else {
-                return;
-            };
-            let _restore = Restore(thread_affinity().unwrap());
-            restrict_to(&[a.as_slice(), b.as_slice()].concat());
-            let pools = RayonPools::default();
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+                let topology = cache_layout(a, b);
 
-            // Keep one worker inside a foreign install while it drains its own queue.
-            let foreign = ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap();
-            let (entered, wait) = mpsc::channel();
-            let (release, hold) = mpsc::channel();
-            let hold = Mutex::new(hold);
-            let (ready, done) = mpsc::channel();
-            let builder = ThreadPoolBuilder::new(NZUsize!(a.len())).start_handler(move |worker| {
-                if worker.index == 0 {
-                    foreign.install(|| {
-                        entered.send(()).unwrap();
-                        let _ = hold.lock().recv_timeout(Duration::from_secs(10));
+                // Keep one worker inside a foreign install while it drains its own queue.
+                let foreign = ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap();
+                let (entered, wait) = mpsc::channel();
+                let (release, hold) = mpsc::channel();
+                let hold = Mutex::new(hold);
+                let (ready, done) = mpsc::channel();
+                let builder =
+                    ThreadPoolBuilder::new(NZUsize!(a.len())).start_handler(move |worker| {
+                        if worker.index == 0 {
+                            let released = foreign.install(|| {
+                                entered.send(()).unwrap();
+                                hold.lock().recv_timeout(Duration::from_secs(10))
+                            });
+                            ready.send(released).unwrap();
+                        }
                     });
-                    ready.send(()).unwrap();
-                }
-            });
-            let first = Arc::new(Groups::build_in(Some(topology), builder).unwrap());
-            pools.register(&first);
-            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                let first = Arc::new(Groups::build_in(Some(topology), builder).unwrap());
+                pools.register(&first);
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
 
-            // All workers see the split before the handler returns.
-            let second = build_pool(&pools, topology, b.len());
-            first.pool().broadcast(|_| ());
-            release.send(()).unwrap();
-            done.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_masks(&first, &a);
-            assert_masks(&second, &b);
+                // All workers see the split before the handler returns.
+                let second = build_pool(&pools, topology, b.len());
+                first.pool().broadcast(|_| ());
+                release.send(()).unwrap();
+                done.recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .expect("the start handler must stay blocked until the split is delivered");
+                assert_masks(&first, a);
+                assert_masks(&second, b);
+            });
         }
 
         /// CPUs without a cache ID remain usable by workers with no home.
         #[test]
         fn pools_use_cpus_missing_from_the_cache_snapshot() {
-            let cpus = allowed_cpus();
-            if cpus.len() < 5 {
-                return;
-            }
-            let _restore = Restore(thread_affinity().unwrap());
-            restrict_to(&cpus[..4]);
-            let pools = RayonPools::default();
-
-            // CPU 3 has no cache ID. CPU 4 belongs to another cache outside the mask.
-            let lists = [0, 1, 2, 4].map(|i| (cpus[i], (i == 4).to_string()));
-            let topology = Box::leak(Box::new(Topology::from_lists(&lists).unwrap()));
-            let first = build_pool(&pools, topology, 2);
-            let second = build_pool(&pools, topology, 2);
-            assert_masks(&first, &cpus[..2]);
-            assert_masks(&second, &cpus[2..4]);
+            with_pools(|pools, cpus| {
+                // Only the first three CPUs appear in the snapshot.
+                restrict_to(&cpus[..4]);
+                let topology = cache_layout(&cpus[..3], &[]);
+                let first = build_pool(&pools, topology, 2);
+                let second = build_pool(&pools, topology, 2);
+                assert_masks(&first, &cpus[..2]);
+                assert_masks(&second, &cpus[2..4]);
+            });
         }
 
         /// A temporary pool can exhaust the available CPUs. Every pool returns to
         /// independent placement until the last user of the extra pool leaves.
         #[test]
         fn pools_retry_after_overflow() {
-            let Some((topology, a, b)) = split_topology() else {
-                return;
-            };
-            let _restore = Restore(thread_affinity().unwrap());
-            let original = [a.as_slice(), b.as_slice()].concat();
-            restrict_to(&original);
-            let pools = RayonPools::default();
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+                let topology = cache_layout(a, b);
 
-            // Build on two threads with the same inherited mask.
-            let build = || build_pool(&pools, topology, a.len());
-            let (first, second) = std::thread::scope(|scope| {
-                let other = scope.spawn(build);
-                (build(), other.join().unwrap())
+                // Build on two threads with the same inherited mask.
+                let build = || build_pool(&pools, topology, a.len());
+                let (first, second) = std::thread::scope(|scope| {
+                    let other = scope.spawn(build);
+                    (build(), other.join().unwrap())
+                });
+                let (first, second) = if first.pool().broadcast(|_| allowed_cpus())[0] == a {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                assert_masks(&first, a);
+                assert_masks(&second, b);
+
+                // One worker too many. No pool keeps a private set of CPUs.
+                let extra = build_pool(&pools, topology, 1);
+                let retained = Arc::clone(&extra);
+                drop(extra);
+                assert_masks(&retained, cpus);
+                assert_masks(&first, cpus);
+                assert_masks(&second, cpus);
+
+                // Releasing the last clone restores the split without another build.
+                drop(retained);
+                assert_masks(&first, a);
+                assert_masks(&second, b);
+
+                // A single remaining pool can again use the whole host.
+                drop(first);
+                assert_masks(&second, cpus);
+                drop(second.local_in(topology.domain_of(b[0]).unwrap()).unwrap());
+                let extra = build();
+                assert_masks(&extra, a);
+                assert_masks(&second, b);
             });
-            let (first, second) = if first.pool().broadcast(|_| allowed_cpus())[0] == a {
-                (first, second)
-            } else {
-                (second, first)
-            };
-            assert_masks(&first, &a);
-            assert_masks(&second, &b);
-
-            // One worker too many. No pool keeps a private set of CPUs.
-            let extra = build_pool(&pools, topology, 1);
-            let retained = Arc::clone(&extra);
-            drop(extra);
-            assert_masks(&retained, &original);
-            assert_masks(&first, &original);
-            assert_masks(&second, &original);
-
-            // Releasing the last clone restores the split without another build.
-            drop(retained);
-            assert_masks(&first, &a);
-            assert_masks(&second, &b);
-
-            // A single remaining pool can again use the whole host.
-            drop(first);
-            assert_masks(&second, &original);
-            drop(second.local_in(topology.domain_of(b[0]).unwrap()).unwrap());
-            let extra = build();
-            assert_masks(&extra, &a);
-            assert_masks(&second, &b);
         }
 
         /// Independent pools can choose the same home. A retry must respect both choices.
         #[test]
         fn pools_keep_homes_acquired_during_overflow() {
-            let Some((topology, a, b)) = split_topology() else {
-                return;
-            };
-            let _restore = Restore(thread_affinity().unwrap());
-            restrict_to(&[a.as_slice(), b.as_slice()].concat());
-            let pools = RayonPools::default();
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+                let topology = cache_layout(a, b);
 
-            // A third pool prevents a split. Both calls can now use the same cache.
-            let first = build_pool(&pools, topology, a.len());
-            let second = build_pool(&pools, topology, b.len());
-            let extra = build_pool(&pools, topology, 1);
-            let domain = topology.domain_of(a[0]).unwrap();
-            drop(first.local_in(domain).unwrap());
-            drop(second.local_in(domain).unwrap());
+                // A third pool prevents a split. Both calls can now use the same cache.
+                let first = build_pool(&pools, topology, a.len());
+                let second = build_pool(&pools, topology, b.len());
+                let extra = build_pool(&pools, topology, 1);
+                let domain = topology.domain_of(a[0]).unwrap();
+                drop(first.local_in(domain).unwrap());
+                drop(second.local_in(domain).unwrap());
 
-            // The worker count fits again, but the two homes still conflict.
-            drop(extra);
-            assert_masks(&first, &a);
-            assert_masks(&second, &a);
+                // The worker count fits again, but the two homes still conflict.
+                drop(extra);
+                assert_masks(&first, a);
+                assert_masks(&second, a);
+            });
         }
 
         /// Workers can use the rest of their cache until a later pool needs those CPUs.
         #[test]
         fn pools_share_spare_cpus_with_callers() {
-            let Some((topology, a, b)) = split_topology() else {
-                return;
-            };
-            if a.len() < 3 {
-                return;
-            }
-            let _restore = Restore(thread_affinity().unwrap());
-            restrict_to(&[a.as_slice(), b.as_slice()].concat());
-            let pools = RayonPools::default();
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+                let topology = cache_layout(a, b);
 
-            // Leave a spare CPU in each home.
-            let first = build_pool(&pools, topology, a.len() - 1);
-            let second = build_pool(&pools, topology, b.len() - 1);
-            drop(first.local_in(topology.domain_of(a[0]).unwrap()).unwrap());
-            drop(second.local_in(topology.domain_of(b[0]).unwrap()).unwrap());
-            assert_masks(&first, &a);
-            assert_masks(&second, &b);
+                // Leave one spare CPU in each cache. A single worker stays unhomed.
+                let first = build_pool(&pools, topology, a.len() - 1);
+                let second = build_pool(&pools, topology, b.len() - 1);
+                assert_eq!(first.local_in(0).is_some(), a.len() > 2);
+                assert_eq!(second.local_in(1).is_some(), b.len() > 2);
+                assert_masks(&first, a);
+                assert_masks(&second, b);
 
-            // A third pool needs exactly those two CPUs.
-            let third = build_pool(&pools, topology, 2);
-            let (a_spare, a_used) = a.split_last().unwrap();
-            let (b_spare, b_used) = b.split_last().unwrap();
-            assert_masks(&first, a_used);
-            assert_masks(&second, b_used);
-            assert_masks(&third, &[*a_spare, *b_spare]);
+                // A third pool needs exactly those two CPUs.
+                let third = build_pool(&pools, topology, 2);
+                let (a_spare, a_used) = a.split_last().unwrap();
+                let (b_spare, b_used) = b.split_last().unwrap();
+                assert_masks(&first, a_used);
+                assert_masks(&second, b_used);
+                assert_masks(&third, &[*a_spare, *b_spare]);
 
-            // A job retains its pool even after the strategy and builder go away.
-            let job = third.wide();
-            drop(third);
-            drop(pools);
-            assert_masks(&first, a_used);
-            drop(job);
-            assert_masks(&first, &a);
-            assert_masks(&second, &b);
+                // A job retains its pool even after the strategy and builder go away.
+                let job = third.wide();
+                drop(third);
+                drop(pools);
+                assert_masks(&first, a_used);
+                drop(job);
+                assert_masks(&first, a);
+                assert_masks(&second, b);
+            });
         }
 
         /// A home can cover an extra CPU needed by its pool's floating worker.
         #[test]
         fn floating_workers_stay_in_their_pool() {
-            let cpus = allowed_cpus();
-            if cpus.len() < 8 {
-                return;
-            }
-            let _restore = Restore(thread_affinity().unwrap());
-            restrict_to(&cpus[..8]);
-            let (a, b) = cpus[..8].split_at(6);
-            let lists: Vec<_> = cpus[..8]
-                .iter()
-                .map(|&cpu| (cpu, a.contains(&cpu).to_string()))
-                .collect();
-            let topology = Box::leak(Box::new(Topology::from_lists(&lists).unwrap()));
-            let pools = RayonPools::default();
+            with_pools(|pools, cpus| {
+                // Six CPUs in the first cache give a group of five and one floating worker.
+                let (a, b) = cpus.split_at(cpus.len() - 2);
+                let mut cache = a.to_vec();
+                cache.extend(
+                    (0..CPU_SETSIZE)
+                        .filter(|cpu| !cpus.contains(cpu))
+                        .take(6 - a.len()),
+                );
+                let topology = cache_layout(&cache, b);
+                let first = if a.len() == 6 {
+                    build_pool(&pools, topology, 6)
+                } else {
+                    // Model a wider creator on smaller hosts. The workers still inherit
+                    // only real CPUs, so every affinity request is checked by Linux.
+                    let allowed = cpu_set(cache.iter().chain(b).copied());
+                    let width = Groups::group_width(topology, &allowed).unwrap();
+                    let mut first = synthetic(&[width, 6 - width]);
+                    let groups = Arc::get_mut(&mut first).unwrap();
+                    groups.affinity = Some((topology, allowed));
+                    groups.can_home = true;
+                    groups.pool().broadcast(|_| start_mask(None));
+                    pools.register(&first);
+                    first
+                };
 
-            // The second builder sees only the smaller domain.
-            let first = build_pool(&pools, topology, a.len());
-            restrict_to(b);
-            let second = build_pool(&pools, topology, b.len());
+                // The second builder sees only the smaller domain.
+                restrict_to(b);
+                let second = build_pool(&pools, topology, b.len());
 
-            // Five workers take a six-CPU home. The sixth must stay inside the same share.
-            assert_eq!(first.pool().group_widths(), [5, 1]);
-            drop(first.local_in(topology.domain_of(a[0]).unwrap()).unwrap());
-            assert_masks(&first, a);
-            assert_masks(&second, b);
+                // No CPUs remain outside the home. The floater must stay in its pool.
+                assert_eq!(first.pool().group_widths(), [5, 1]);
+                drop(first.local_in(0).unwrap());
+                assert_masks(&first, a);
+                assert_masks(&second, b);
+            });
         }
 
         /// Group widths account for the building thread's allowed CPUs. If no domain has two
@@ -2942,9 +3041,9 @@ mod tests {
             // On a worker, request a narrowing mask and then an empty one.
             let (inherited, narrowed, restored) = groups.pool().install(|| {
                 let inherited = allowed_cpus();
-                apply_mask(Some(requested), 2);
+                apply_mask(Some(requested), 2, None);
                 let narrowed = allowed_cpus();
-                apply_mask(Some(CpuSet::empty()), 1);
+                apply_mask(Some(CpuSet::empty()), 1, None);
                 (inherited, narrowed, allowed_cpus())
             });
             assert_eq!(narrowed, b);
