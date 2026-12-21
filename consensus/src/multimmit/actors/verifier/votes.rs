@@ -19,12 +19,12 @@ use std::{collections::BTreeMap, sync::Arc};
 /// consult this cache as they start, by which time this verifier has usually verified those votes.
 pub(super) struct VerifiedVotes<S: Scheme, D: Digest> {
     views: BTreeMap<View, Vec<Arc<Artifact<S, D>>>>,
-    max_view: View,
+    local_view: View,
     per_view: usize,
 }
 
 impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
-    /// Views kept behind the newest verified vote.
+    /// Views kept behind the latest local verification round.
     ///
     /// A certificate job for a view usually starts within a few views of that view's votes, and
     /// each retained view holds at most two messages per participant.
@@ -33,29 +33,20 @@ impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
     pub(super) const fn new(participants: usize) -> Self {
         Self {
             views: BTreeMap::new(),
-            max_view: View::zero(),
+            local_view: View::zero(),
             // One vote and one novote per participant bound a view's distinct messages.
             per_view: participants.saturating_mul(2),
         }
     }
 
-    /// Caches one verified vote or novote of `view`.
-    pub(super) fn record(&mut self, view: View, artifact: &Arc<Artifact<S, D>>) {
-        if view > self.max_view {
-            self.max_view = view;
-        }
-        let cutoff = View::new(self.max_view.get().saturating_sub(Self::RETAINED_VIEWS));
-        if view < cutoff {
+    /// Move the retention window only on local progress. An authenticated
+    /// peer can vote ahead of us, and jobs can complete out of order.
+    pub(super) fn advance(&mut self, local_view: View) {
+        if local_view <= self.local_view {
             return;
         }
-        let messages = self.views.entry(view).or_default();
-        if messages.len() < self.per_view
-            && !messages
-                .iter()
-                .any(|existing| Arc::ptr_eq(existing, artifact))
-        {
-            messages.push(Arc::clone(artifact));
-        }
+        self.local_view = local_view;
+        let cutoff = View::new(local_view.get().saturating_sub(Self::RETAINED_VIEWS));
         // Splitting only when a view falls out keeps the common case to one key comparison.
         if self
             .views
@@ -66,8 +57,23 @@ impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
         }
     }
 
-    /// Caches every valid vote and novote of a completed job and observes in `lag` how many views
-    /// each trails the job's round.
+    /// Cache a verified vote or novote within the local retention window.
+    pub(super) fn record(&mut self, view: View, artifact: &Arc<Artifact<S, D>>) {
+        if view > self.local_view || self.local_view.get() - view.get() > Self::RETAINED_VIEWS {
+            return;
+        }
+        let messages = self.views.entry(view).or_default();
+        if messages.len() < self.per_view
+            && !messages
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, artifact))
+        {
+            messages.push(Arc::clone(artifact));
+        }
+    }
+
+    /// Caches valid votes and novotes within the local window. Records how
+    /// many views each valid message trails the job's round.
     pub(super) fn record_job(
         &mut self,
         job: &VerifyJob<S, D>,
@@ -75,6 +81,7 @@ impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
         round: Round,
         lag: &Histogram,
     ) {
+        self.advance(round.view());
         for (item, verdict) in job.items().iter().zip(completion.verdicts()) {
             let artifact = item.artifact();
             if !verdict.valid() || !matches!(artifact, Artifact::Vote(_) | Artifact::NoVote(_)) {

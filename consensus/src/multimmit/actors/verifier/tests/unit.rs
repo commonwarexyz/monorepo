@@ -212,6 +212,11 @@ fn verified_votes_retain_a_bounded_window_per_view() {
     };
     let mut cache = VerifiedVotes::<FnDsa, Digest>::new(2);
 
+    // A verified future vote cannot move the local retention window.
+    cache.advance(View::new(5));
+    cache.record(View::new(22), &vote(22, 0));
+    assert!(cache.known(View::new(22)).is_empty());
+
     // Distinct votes accumulate up to the per-view bound of one vote and one novote each.
     for signer in 0..5 {
         cache.record(View::new(5), &vote(5, signer));
@@ -219,10 +224,17 @@ fn verified_votes_retain_a_bounded_window_per_view() {
     assert_eq!(cache.known(View::new(5)).len(), 4);
     assert!(cache.known(View::new(6)).is_empty());
 
-    // A vote sixteen views ahead keeps view 5. One more view evicts it.
+    // A late completion from a future view must not evict current entries either.
+    cache.record(View::new(22), &vote(22, 1));
+    assert_eq!(cache.known(View::new(5)).len(), 4);
+
+    // Sixteen views of local progress keep view 5. One more view evicts it.
+    cache.advance(View::new(21));
     cache.record(View::new(21), &vote(21, 0));
     assert_eq!(cache.known(View::new(5)).len(), 4);
-    cache.record(View::new(22), &vote(22, 0));
+    cache.advance(View::new(22));
+    cache.advance(View::new(5));
+    cache.record(View::new(5), &vote(5, 0));
     assert!(cache.known(View::new(5)).is_empty());
     assert_eq!(cache.known(View::new(21)).len(), 1);
 }
