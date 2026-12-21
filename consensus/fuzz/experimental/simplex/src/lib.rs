@@ -269,6 +269,34 @@ fn gst_after(tape: &[u8]) -> Duration {
     Duration::from_secs(stream.random_range(1..=SIMPLEX_GST_MAX.as_secs()))
 }
 
+/// Mixed into every byte of the scheme stream, so that it differs from the
+/// runtime's stream and every other tagged stream over the same bytes.
+const SCHEME_TAG: u8 = 0x8a;
+
+/// Whether a run over the runtime tape `tape` signs with the attributable
+/// certificate mock instead of the plain one: one input in four, drawn from
+/// the tape (each byte XOR [`SCHEME_TAG`]) through a [`FuzzRng`] of its own, so
+/// the input decodes as before. Under the attributable scheme a certificate
+/// names its signers, so the signer and quorum-size checks judge it.
+pub(crate) fn draws_attributable(tape: &[u8]) -> bool {
+    let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ SCHEME_TAG).collect());
+    stream.random_ratio(1, 4)
+}
+
+/// [`fuzz`] over the certificate mock, with the scheme drawn per input: the
+/// attributable mock ([`SimplexCertificateMockAttributable`]) for one input in
+/// four, drawn from the runtime tape through a tagged stream of its own, the
+/// plain one ([`SimplexCertificateMock`]) otherwise. Both use the same elector
+/// and the same input decoding.
+#[cfg(any(feature = "mocks", test))]
+pub fn fuzz_cert_mock<M: FuzzMode, C: Coverage>(input: FuzzInput) {
+    if draws_attributable(input.runtime_tape()) {
+        fuzz::<SimplexCertificateMockAttributable, M, C>(input);
+    } else {
+        fuzz::<SimplexCertificateMock, M, C>(input);
+    }
+}
+
 /// When the network of a Ghost run heals, counted from its network setup (see
 /// [`gst_after`]). Only a run that is not a trusted continuation has a GST, and
 /// only when its network is cut (a static or adaptive partition) or it has
@@ -1720,6 +1748,23 @@ where
         .collect()
 }
 
+/// Judges the engines of the correct `validators` with
+/// [`invariants::check_engines_running`]: the running ones, and those a crash
+/// or restart took after they returned on their own
+/// (`ManagedValidator::engine_returned`).
+pub(crate) fn check_managed_engines<'a, P, R>(
+    validators: impl IntoIterator<Item = &'a mut commonware_consensus_fuzz_core::ManagedValidator<P, R>>,
+) where
+    P: simplex::Simplex,
+    R: Clone + 'a,
+{
+    let returned: Vec<usize> = validators
+        .into_iter()
+        .filter_map(|validator| validator.engine_returned().then(|| validator.idx()))
+        .collect();
+    invariants::check_engines_running(&returned);
+}
+
 /// Reads the blocks of the network of `oracle` and judges them with
 /// [`invariants::check_no_honest_blocks`]; `byzantine` holds the indices in
 /// `participants` that are not honest.
@@ -2159,6 +2204,8 @@ fn run_standard_once_with<P: simplex::Simplex>(
         if let Some(runner) = &runner {
             runner.check("end");
         }
+        #[cfg(test)]
+        tests::close_vote_channel(&context, &oracle, &participants).await;
 
         let audit = if config.is_valid() {
             // Feedback stays behind the validity gate (like protocol-state
@@ -2177,6 +2224,11 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 .iter()
                 .map(|(_, r)| r.recording().clone())
                 .collect();
+            let mut returned = invariants::returned_engines(&recordings);
+            if let Some(runner) = &runner {
+                returned.extend(runner.returned_engines());
+            }
+            invariants::check_engines_running(&returned);
             let reporter_only = summaries(&recordings);
             invariants::check_no_invalid_certificates(&recordings);
             if quiet {
@@ -2255,6 +2307,9 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 reporter_states: reporter_states.unwrap_or_default(),
                 happens_before: hb_summary,
             });
+            #[cfg(test)]
+            tests::plant_unentered_vote::<P>(&schemes, &recordings);
+            invariants::check_history(term_length, &recordings);
             let states = invariants::extract(reporter_only, config.n as usize);
             invariants::check::<P>(config, term_length, input.optimistic_views, states);
             if let Some((after, leaders, exempt, finalized, nullified)) = terms {
@@ -2680,6 +2735,11 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 )
             })
         });
+        let mut returned = invariants::returned_engines(&reporter_only);
+        if let Some(runner) = &runner {
+            returned.extend(runner.returned_engines());
+        }
+        invariants::check_engines_running(&returned);
         invariants::check_no_invalid_certificates(&reporter_only);
         // Without a participant running Byzantine code, as when the faulty slot
         // runs a normal engine under rejected certification (see the spawn
@@ -3797,6 +3857,19 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             state_cov::observe_tokens(tokens);
         }
         let honest_reporters = &state.reporters[state.honest_start..];
+        // A continuation keeps the engines of its replicas in their taps.
+        let mut returned = invariants::returned_engines(
+            &honest_reporters
+                .iter()
+                .map(TwinsReporter::activities)
+                .collect::<Vec<_>>(),
+        );
+        returned.extend(state.taps.iter().enumerate().filter_map(|(index, tap)| {
+            tap.as_ref()
+                .is_some_and(|tap| tap.engine_returned())
+                .then_some(index)
+        }));
+        invariants::check_engines_running(&returned);
         let honest_summaries = honest_reporters
             .iter()
             .map(TwinsReporter::summary)
@@ -3852,6 +3925,11 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
                 recordings.as_slice(),
             );
         } else {
+            let activities = honest_reporters
+                .iter()
+                .map(TwinsReporter::activities)
+                .collect::<Vec<_>>();
+            invariants::check_history(topology.term_length, &activities);
             invariants::check::<P>(
                 config,
                 topology.term_length,
@@ -4697,6 +4775,16 @@ mod tests {
             const { std::cell::Cell::new(false) };
         /// Makes the next [`check_honest_blocks`] on this thread first block the
         /// second honest participant by the first, as their engines' blockers would.
+        /// Makes the next Standard run on this thread re-register, once it has
+        /// waited, the vote channel of its last participant: the registration
+        /// closes the receiver its honest engine reads.
+        pub(super) static CLOSE_VOTE_CHANNEL: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Makes the next Standard run on this thread plant, after its vote
+        /// checks, a notarize vote of its last participant for a view it never
+        /// entered, in that participant's own log.
+        pub(super) static PLANT_UNENTERED_VOTE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         pub(super) static PLANT_HONEST_BLOCK: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
         /// The leader of each term start the last valid audited run on this thread
@@ -4784,6 +4872,105 @@ mod tests {
         let mut control = oracle.control(participants[by].clone());
         #[allow(clippy::disallowed_methods, reason = "a planted fault")]
         let _ = commonware_p2p::Blocker::block(&mut control, participants[of].clone());
+    }
+
+    /// Closes the vote channel of [`CLOSE_VOTE_CHANNEL`], once, and gives the
+    /// engine that read it time to stop.
+    pub(super) async fn close_vote_channel<K: Array>(
+        context: &deterministic::Context,
+        oracle: &Oracle<K, deterministic::Context>,
+        participants: &[K],
+    ) {
+        if !CLOSE_VOTE_CHANNEL.take() {
+            return;
+        }
+        let last = participants.last().expect("a run has participants");
+        close_vote_channel_of(context, oracle, last).await;
+    }
+
+    /// Closes the vote channel of `participant`, so the engine that reads it
+    /// returns on its own, and gives that engine time to stop.
+    pub(super) async fn close_vote_channel_of<K: Array>(
+        context: &deterministic::Context,
+        oracle: &Oracle<K, deterministic::Context>,
+        participant: &K,
+    ) {
+        let quota = commonware_runtime::Quota::per_second(std::num::NonZeroU32::MAX);
+        let _ = oracle.control(participant.clone()).register(0, quota).await;
+        context.sleep(Duration::from_millis(10)).await;
+    }
+
+    /// Places the vote of [`PLANT_UNENTERED_VOTE`], once, signed with the
+    /// participant's own key.
+    pub(super) fn plant_unentered_vote<P: simplex::Simplex>(
+        schemes: &[P::Scheme],
+        recordings: &[RecordingReporter<
+            deterministic::Context,
+            P::Scheme,
+            P::Elector,
+            Sha256Digest,
+        >],
+    ) {
+        use commonware_consensus::{
+            Reporter as _,
+            simplex::types::{Activity, Notarize, Proposal},
+            types::Round,
+        };
+        if !PLANT_UNENTERED_VOTE.take() {
+            return;
+        }
+        let mut reporter = recordings.last().expect("a run has honest engines").clone();
+        let me = usize::from(reporter.me().expect("an honest engine signs"));
+        let view = 1_000_000;
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(EPOCH), View::new(view)),
+            View::new(view - 1),
+            Sha256Digest::from([0x5e; 32]),
+        );
+        let vote = Notarize::sign(&schemes[me], proposal).expect("an honest engine signs");
+        let _ = reporter.report(Activity::Notarize(vote));
+    }
+
+    /// A live control of the history checks of the standard driver, whose logs
+    /// hold activities only: after its vote checks, an honest participant's own
+    /// log holds a notarize vote for a view it never entered.
+    #[test]
+    fn an_unentered_vote_fails_a_standard_run() {
+        PLANT_UNENTERED_VOTE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            standard(test_input(SEED, MIN_REQUIRED_CONTAINERS, TermLength::ONE))
+        }));
+        PLANT_UNENTERED_VOTE.set(false);
+        let payload = result.expect_err("a vote without entry must fail the run");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("Invariant violation: local notarize without entry evidence"),
+            "{message}"
+        );
+    }
+
+    /// A live control of the engine check of the standard driver: once the run
+    /// has waited, the vote channel of an honest participant closes, so its
+    /// engine returns while the run still holds it.
+    #[test]
+    fn an_engine_that_returns_fails_a_standard_run() {
+        CLOSE_VOTE_CHANNEL.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            standard(test_input(SEED, MIN_REQUIRED_CONTAINERS, TermLength::ONE))
+        }));
+        CLOSE_VOTE_CHANNEL.set(false);
+        let payload = result.expect_err("an engine that returned must fail the run");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with(invariants::ENGINE_RETURNED),
+            "{message}"
+        );
     }
 
     /// The panic message of `run` with [`PLANT_HONEST_BLOCK`] set.
@@ -5140,6 +5327,7 @@ mod tests {
             knobs::input::PLAN_TAG,
             knobs::input::SCENARIO_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
+            SCHEME_TAG,
         ];
         assert!(!tags.contains(&LEAD_IN_TAG), "{tags:?}");
     }
@@ -5175,6 +5363,7 @@ mod tests {
             knobs::input::PLAN_TAG,
             knobs::input::SCENARIO_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
+            SCHEME_TAG,
         ];
         let unique: std::collections::BTreeSet<u8> = tags.into_iter().collect();
         assert_eq!(
@@ -5182,6 +5371,44 @@ mod tests {
             tags.len(),
             "duplicate stream tag in {tags:#04x?}"
         );
+    }
+
+    /// The scheme draw is a fixed function of the runtime tape and picks the
+    /// attributable mock for about one tape in four.
+    #[test]
+    fn the_scheme_draw_is_pure_and_picks_attributable_for_a_quarter() {
+        let mut rng = commonware_utils::test_rng();
+        let mut attributable = 0;
+        for _ in 0..4_000 {
+            let mut tape = vec![0u8; rng.random_range(0..=64)];
+            rand::Rng::fill_bytes(&mut rng, &mut tape);
+            let drawn = draws_attributable(&tape);
+            assert_eq!(draws_attributable(&tape), drawn);
+            attributable += usize::from(drawn);
+        }
+        assert!(
+            (850..1_150).contains(&attributable),
+            "{attributable} attributable"
+        );
+    }
+
+    /// Both certificate mocks reach the targets that call [`fuzz_cert_mock`]:
+    /// over inputs decoded as those targets decode them, the draw picks the
+    /// attributable mock for some and the plain one for the others.
+    #[test]
+    fn both_certificate_mocks_reach_a_scheme_drawing_target() {
+        let drawn: std::collections::BTreeSet<bool> = (0..64)
+            .map(|seed| {
+                let mut data = vec![0u8; 96];
+                rand::Rng::fill_bytes(&mut commonware_utils::TestRng::new(seed), &mut data);
+                let input = <FuzzInput as arbitrary::Arbitrary>::arbitrary_take_rest(
+                    Unstructured::new(&data),
+                )
+                .expect("decodes");
+                draws_attributable(input.runtime_tape())
+            })
+            .collect();
+        assert_eq!(drawn, std::collections::BTreeSet::from([false, true]));
     }
 
     /// A run has a fault schedule exactly when it is not a trusted continuation

@@ -1763,7 +1763,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
                 },
             );
             actor.start();
-            start_validator_engine::<P, _, _, _, _, _, _, _, _, _, _, _>(
+            let engine = start_validator_engine::<P, _, _, _, _, _, _, _, _, _, _, _>(
                 &context,
                 Blocking {
                     inner: oracle.control(validator.clone()),
@@ -1793,6 +1793,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
                 resolver,
                 rules.track_historical_votes,
             );
+            recorder.recording().keep_engine(engine);
             nodes.push(Honest {
                 index,
                 validator,
@@ -1889,6 +1890,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
             .iter()
             .map(|node| node.recorder.recording().clone())
             .collect();
+        invariants::check_engines_running(&invariants::returned_engines(&recordings));
         invariants::check_no_invalid_certificates(&recordings);
         invariants::check_recorded_vote_invariants(
             config.faults as usize,
@@ -1899,6 +1901,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
             base.handoff,
             &recordings,
         );
+        invariants::check_history(base.term_length, &recordings);
         invariants::check::<P>(
             config,
             base.term_length,

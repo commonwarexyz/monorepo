@@ -411,6 +411,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
             lookahead,
             input.handoff,
         );
+        crate::check_managed_engines(managed.iter_mut());
         #[cfg(test)]
         {
             use crate::chaos::runner::seams::{self, Plant};

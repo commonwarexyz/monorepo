@@ -4,7 +4,7 @@
 mod fuzz {
     use arbitrary::{Arbitrary as _, Unstructured};
     use commonware_consensus_fuzz_simplex::{
-        CodeCoverage, FuzzInput, MalloryContainer, SimplexCertificateMock, fuzz, mallory_mutate,
+        CodeCoverage, FuzzInput, MalloryContainer, fuzz_cert_mock, mallory_mutate,
         mallory_observe_input,
     };
     use libfuzzer_sys::{fuzz_mutator, fuzz_target};
@@ -17,7 +17,7 @@ mod fuzz {
             return;
         };
         mallory_observe_input(data);
-        fuzz::<SimplexCertificateMock, MalloryContainer, CodeCoverage>(input);
+        fuzz_cert_mock::<MalloryContainer, CodeCoverage>(input);
     });
 
     fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {

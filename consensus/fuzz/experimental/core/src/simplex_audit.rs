@@ -20,7 +20,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Digest, certificate};
 use commonware_macros::select;
 use commonware_parallel::Sequential;
-use commonware_runtime::Spawner;
+use commonware_runtime::{Handle, Spawner};
 use commonware_utils::{
     Array, TestRng,
     channel::{fallible::OneshotExt, oneshot},
@@ -109,6 +109,9 @@ pub struct AuditLog<S: certificate::Scheme, D: Digest> {
 struct AuditState<S: certificate::Scheme, D: Digest> {
     generation: u32,
     events: Vec<RecordedEvent<S, D>>,
+    /// Whether the engine's application results reach this log (see
+    /// [`AuditLog::records_application`]).
+    application: bool,
 }
 
 impl<S: certificate::Scheme, D: Digest> Clone for AuditLog<S, D> {
@@ -127,13 +130,36 @@ impl<S: certificate::Scheme, D: Digest> AuditLog<S, D> {
             state: Arc::new(Mutex::new(AuditState {
                 generation,
                 events: Vec::new(),
+                application: true,
             })),
         }
+    }
+
+    /// Whether the engine's application requests and results reach this log
+    /// ([`Event::Automaton`]). A log an [`ActivityRecorder`] keeps holds only the
+    /// activities: its engine's automaton is not proxied, so a check that needs
+    /// an application result has no evidence to read there.
+    pub fn records_application(&self) -> bool {
+        self.state.lock().application
     }
 
     /// Validator whose local engine owns this log.
     pub const fn observer(&self) -> &S::Name {
         &self.observer
+    }
+
+    /// A log of its own holding what this one holds now: later records reach
+    /// only this one.
+    fn snapshot(&self) -> Self {
+        let state = self.state.lock();
+        Self {
+            observer: self.observer.clone(),
+            state: Arc::new(Mutex::new(AuditState {
+                generation: state.generation,
+                events: state.events.clone(),
+                application: state.application,
+            })),
+        }
     }
 
     /// Selects the incarnation attached to subsequently recorded events.
@@ -207,6 +233,9 @@ where
     /// election for views no certificate unlocked (view 1).
     elector: L::Elector,
     audit: AuditLog<S, D>,
+    /// The handle of the engine this reporter serves, when its spawner keeps
+    /// none of its own (see [`RecordingReporter::keep_engine`]).
+    engine: Arc<Mutex<Option<Handle<()>>>>,
 }
 
 impl<E, S, L, D> Clone for RecordingReporter<E, S, L, D>
@@ -223,6 +252,7 @@ where
             scheme: self.scheme.clone(),
             elector: self.elector.clone(),
             audit: self.audit.clone(),
+            engine: self.engine.clone(),
         }
     }
 }
@@ -247,6 +277,7 @@ where
             inner: reporter::Reporter::new(context, config),
             verifier: Arc::new(Mutex::new(TestRng::new(0))),
             audit: AuditLog::new(observer, generation),
+            engine: Arc::default(),
         }
     }
 }
@@ -338,6 +369,7 @@ where
             scheme,
             elector,
             audit: records.audit,
+            engine: Arc::default(),
         }
     }
 }
@@ -372,6 +404,48 @@ where
     /// The participant whose engine reports here, if its scheme can sign.
     pub fn me(&self) -> Option<Participant> {
         self.scheme.me().map(|me| me.index())
+    }
+
+    /// Keeps the handle of the engine this reporter serves, replacing any
+    /// earlier one, for [`Self::engine_returned`].
+    pub fn keep_engine(&self, engine: Handle<()>) {
+        *self.engine.lock() = Some(engine);
+    }
+
+    /// Whether the engine kept by [`Self::keep_engine`] returned on its own
+    /// (see [`crate::returned`]).
+    pub fn engine_returned(&self) -> bool {
+        crate::returned(&mut self.engine.lock())
+    }
+
+    /// A copy of this reporter's records as they are now, for checks: its
+    /// summary maps and history are its own, so what this reporter records
+    /// later does not reach it. Nothing reports to a snapshot.
+    pub fn snapshot(&self) -> Self {
+        fn copy<T: Clone>(shared: &Arc<Mutex<T>>) -> Arc<Mutex<T>> {
+            Arc::new(Mutex::new(shared.lock().clone()))
+        }
+        let mut inner = self.inner.clone();
+        inner.leaders = copy(&self.inner.leaders);
+        inner.certified = copy(&self.inner.certified);
+        inner.notarizes = copy(&self.inner.notarizes);
+        inner.notarizations = copy(&self.inner.notarizations);
+        inner.certifications = copy(&self.inner.certifications);
+        inner.nullifies = copy(&self.inner.nullifies);
+        inner.nullifications = copy(&self.inner.nullifications);
+        inner.finalizes = copy(&self.inner.finalizes);
+        inner.finalizations = copy(&self.inner.finalizations);
+        inner.faults = copy(&self.inner.faults);
+        inner.invalid_votes = copy(&self.inner.invalid_votes);
+        inner.invalid_certificates = copy(&self.inner.invalid_certificates);
+        Self {
+            inner,
+            verifier: self.verifier.clone(),
+            scheme: self.scheme.clone(),
+            elector: self.elector.clone(),
+            audit: self.audit.snapshot(),
+            engine: Arc::default(),
+        }
     }
 }
 
@@ -458,9 +532,12 @@ where
     L: ElectorConfig<S>,
     D: Digest,
 {
-    /// Creates a recording layer over the existing mock Reporter.
+    /// Creates a recording layer over the existing mock Reporter, whose log
+    /// holds no application result ([`AuditLog::records_application`]).
     pub fn new(context: E, observer: S::Name, config: reporter::Config<S, L>) -> Self {
-        Self(RecordingReporter::new(context, observer, 0, config))
+        let recording = RecordingReporter::new(context, observer, 0, config);
+        recording.audit.state.lock().application = false;
+        Self(recording)
     }
 
     /// The recording reporter holding the summaries and the history.

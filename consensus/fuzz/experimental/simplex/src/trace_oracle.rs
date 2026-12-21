@@ -134,7 +134,7 @@ pub(crate) mod plant {
         types::Round,
     };
     use commonware_consensus_fuzz_core::{HarnessReporter, PublicKeyOf, simplex::Simplex};
-    use commonware_runtime::deterministic;
+    use commonware_runtime::{Handle, deterministic};
     use commonware_utils::channel::{fallible::OneshotExt as _, oneshot};
     use futures::future::Either;
     use std::{
@@ -226,6 +226,10 @@ pub(crate) mod plant {
 
         fn new_incarnation(&self, generation: u32) {
             self.0.new_incarnation(generation);
+        }
+
+        fn keep_engine(&self, engine: Handle<()>) {
+            self.0.keep_engine(engine);
         }
     }
 

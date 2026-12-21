@@ -7,7 +7,7 @@ mod fuzz {
         QUIET_PAIR_MIN_CONTAINERS, utils::Partition,
     };
     use commonware_consensus_fuzz_simplex::{
-        CodeCoverage, FuzzInput, SimplexCertificateMock, Standard, fuzz as run_fuzz,
+        CodeCoverage, FuzzInput, Standard, fuzz_cert_mock as run_fuzz,
     };
     use libfuzzer_sys::fuzz_target;
 
@@ -25,7 +25,7 @@ mod fuzz {
         input.partition = Partition::Connected;
         input.certify = CertifyChoice::Always;
         input.block_filter = BlockFilterChoice::None;
-        run_fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(input);
+        run_fuzz::<Standard, CodeCoverage>(input);
     }
 
     fuzz_target!(|input: FuzzInput| {

@@ -713,6 +713,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
             FloorMode::LateJoiner { .. } => vec![honest.last().expect("the joiner runs").clone()],
         };
         let summary = commonware_consensus_fuzz_core::simplex_audit::summaries(&honest);
+        crate::check_managed_engines(managed.iter_mut());
         invariants::check_no_invalid_certificates(&honest);
         if byzantine.is_empty() {
             invariants::check_no_invalid_reports(&summary);

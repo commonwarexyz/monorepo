@@ -160,6 +160,22 @@ pub fn check_at_stops<P, E, L>(
     );
 }
 
+/// The history invariants of [`check`] over recording reporters alone, for a
+/// driver that judges the certificate state from states it extracts itself.
+/// `reporters` holds correct engines only. A log that records no application
+/// result (see `AuditLog::records_application`) skips the checks that read
+/// one as evidence and is judged by every other history check.
+pub fn check_history<E, S, L>(
+    term_length: TermLength,
+    reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
+) where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    check_fuzz_invariants_at(term_length, reporters, &[]);
+}
+
 /// A finalization that a driver builds before the run and hands to every
 /// honest engine as its `Floor::Finalized`: no engine of the run proposed,
 /// verified, certified or voted for it, and no nullification of the views its
@@ -1601,6 +1617,43 @@ where
 
 /// The start of the failure message of [`check_no_honest_blocks`].
 pub const HONEST_BLOCK: &str = "HONEST-BLOCK violated";
+
+/// The start of the failure message of [`check_engines_running`].
+pub const ENGINE_RETURNED: &str = "ENGINE-RETURNED violated";
+
+/// Invariant: honest_engines_run_to_the_end
+/// The engine of a correct participant runs until the run stops it. It returns
+/// on its own only when one of its actors stops, and nothing a correct run does
+/// stops one, so such a return is a failure even when the other participants
+/// keep the run making progress. `returned` lists the correct participants
+/// an engine of which returned on its own, in any incarnation (an aborted
+/// engine, as a crash leaves it, did not), by index.
+///
+/// Source: the Simplex engine runs its actors until its context stops and
+/// stops early only when one of them does.
+pub fn check_engines_running(returned: &[usize]) {
+    assert!(
+        returned.is_empty(),
+        "{ENGINE_RETURNED}: the engines of participants {returned:?} returned before the run ended"
+    );
+}
+
+/// The participants whose engine, kept by their recording reporter
+/// ([`RecordingReporter::keep_engine`]), returned on its own, by index.
+pub fn returned_engines<E, S, L>(
+    reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
+) -> Vec<usize>
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    reporters
+        .iter()
+        .filter(|reporter| reporter.engine_returned())
+        .map(|reporter| usize::from(reporter.me().expect("an honest engine signs")))
+        .collect()
+}
 
 /// Label a run of [`check_no_honest_blocks`] counts under ([`reach`]).
 pub const HONEST_BLOCKS_CHECKED: &str = "honest_blocks_checked";
@@ -3137,6 +3190,9 @@ fn check_fuzz_invariants_at_from<E, S, L>(
             .expect("fuzz reporter observer must be a participant");
         let observer_bytes = observer.as_ref().to_vec();
         let events = audit.events();
+        // An activity-only log holds no application result, so the checks that
+        // read one as evidence judge only a log that records them.
+        let application = audit.records_application();
         let log_stops = stops.get(reporter_index).map_or(&[][..], Vec::as_slice);
         let mut pending_stops = log_stops.iter().copied().peekable();
         // The lookahead this node's own engine runs: an engine without one
@@ -3325,20 +3381,40 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                     // parent is not excluded: the audit records the rejection
                     // when the application answers, not when the voter
                     // consumes it.
+                    //
+                    // A log without application results holds no Vote answer,
+                    // so there a vote with the shape of a handoff vote counts as
+                    // one: a term start on the immediately preceding view, held
+                    // as its own notarize vote or an observed notarization.
                     let handoff_vote = match activity {
-                        Activity::Notarize(vote) if vote.signer() == observer_idx => handoff_votes
-                            .get(&(vote.proposal.round, vote.proposal.payload))
-                            .is_some_and(|&(parent_view, parent_payload)| {
-                                let parent_round =
-                                    Round::new(vote.proposal.round.epoch(), parent_view);
-                                parent_view == vote.proposal.parent
-                                    && parent_view.get() + 1 == vote.proposal.round.view().get()
-                                    && (own_notarized.contains(&(parent_round, parent_payload))
-                                        || observed_notarizations.iter().any(|proposal| {
-                                            proposal.round == parent_round
-                                                && proposal.payload == parent_payload
-                                        }))
-                            }),
+                        Activity::Notarize(vote)
+                            if vote.signer() == observer_idx && application =>
+                        {
+                            handoff_votes
+                                .get(&(vote.proposal.round, vote.proposal.payload))
+                                .is_some_and(|&(parent_view, parent_payload)| {
+                                    let parent_round =
+                                        Round::new(vote.proposal.round.epoch(), parent_view);
+                                    parent_view == vote.proposal.parent
+                                        && parent_view.get() + 1 == vote.proposal.round.view().get()
+                                        && (own_notarized.contains(&(parent_round, parent_payload))
+                                            || observed_notarizations.iter().any(|proposal| {
+                                                proposal.round == parent_round
+                                                    && proposal.payload == parent_payload
+                                            }))
+                                })
+                        }
+                        Activity::Notarize(vote) if vote.signer() == observer_idx => {
+                            let view = vote.proposal.round.view().get();
+                            let parent_round =
+                                Round::new(vote.proposal.round.epoch(), vote.proposal.parent);
+                            is_term_start(view, term_length)
+                                && vote.proposal.parent.get() + 1 == view
+                                && (own_notarized_views.contains(&parent_round)
+                                    || observed_notarizations
+                                        .iter()
+                                        .any(|proposal| proposal.round == parent_round))
+                        }
                         _ => false,
                     };
 
@@ -3423,7 +3499,7 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                             // instantiated voter's proposal lifecycle and round code
                             // require a Verified proposal before constructing a
                             // notarize vote.
-                            if !accepted_proposals.iter().any(matches_vote) {
+                            if application && !accepted_proposals.iter().any(matches_vote) {
                                 let rejected_contexts: BTreeSet<_> = rejected_proposals
                                     .iter()
                                     .filter(|proposal| matches_vote(proposal))
@@ -3449,7 +3525,7 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                             // protocol's "Certification" section reports it only
                             // after CertifiableAutomaton::certify returns true.
                             assert!(
-                                successful_certifications.contains(&key),
+                                !application || successful_certifications.contains(&key),
                                 "Invariant violation: successful certification activity without a true automaton result: observer {observer_bytes:?}, proposal {:?}",
                                 certificate.proposal
                             );
@@ -3472,7 +3548,7 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                             // certification after notarization before finalizing,
                             // including for the node's own proposal.
                             assert!(
-                                successful_certifications.contains(&key),
+                                !application || successful_certifications.contains(&key),
                                 "Invariant violation: local finalize without successful certification: observer {observer_bytes:?}, proposal {:?}",
                                 vote.proposal
                             );
@@ -4222,7 +4298,14 @@ fn check_fuzz_invariants_at_from<E, S, L>(
     // Source: "a payload can only be finalized if a quorum of participants
     // certify it" and the Simplex voting rule that honest nodes vote only for
     // proposals they verified (or proposed).
-    if let Some(first) = reporters.first() {
+    //
+    // The evidence is application results, so the backing is judged only when
+    // every correct log records them.
+    if let Some(first) = reporters.first()
+        && reporters
+            .iter()
+            .all(|reporter| reporter.audit().records_application())
+    {
         let n = first.inner().participants.len();
         let threshold =
             (bounds::quorum(n as u32) as usize).saturating_sub(n.saturating_sub(reporters.len()));

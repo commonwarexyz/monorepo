@@ -844,6 +844,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         evidence.blocks_in_ghost_world = blocked2.len() as u64;
 
         // The Standard-mode oracle on the honest engines of cluster 1.
+        invariants::check_engines_running(&invariants::returned_engines(&recordings));
         invariants::check_no_invalid_certificates(&recordings);
         invariants::check_recorded_vote_invariants_with_byzantine(
             &HashSet::from([ghost]),
@@ -854,6 +855,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             input.handoff,
             &recordings,
         );
+        invariants::check_history(term_length, &recordings);
         let states = invariants::extract(honest, n);
         invariants::check::<P>(config, term_length, input.optimistic_views, states);
 

@@ -30,7 +30,7 @@ const MALLORY_N: usize = N4F0C4.n as usize;
 /// packets still arrive within the observation window and the channel recovers as
 /// soon as the fault heals.
 const PACKET_DELAY_MS_MIN: u64 = 10;
-const PACKET_DELAY_MS_MAX: u64 = 250;
+pub(crate) const PACKET_DELAY_MS_MAX: u64 = 250;
 /// Sampled packet-loss bounds: a small count so a run still completes, Simplex
 /// backfills the gap once the fault heals.
 const PACKET_LOSS_MIN: u32 = 1;

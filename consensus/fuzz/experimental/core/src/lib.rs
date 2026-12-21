@@ -1228,6 +1228,10 @@ pub struct ManagedValidator<
     /// Engine handle, retained so a crash can abort it (aborting cascades to every
     /// engine sub-task). `None` once taken by a crash/restart.
     engine_handle: Option<Handle<()>>,
+    /// Whether an engine of this validator, in any incarnation, returned on its
+    /// own (see [`returned`]); kept across crashes and restarts, so the abort of
+    /// a returned engine does not hide its return.
+    engine_returned: bool,
     /// Whether the engine is currently running or has been crash-stopped.
     lifecycle: ValidatorLifecycle,
     /// The voter journal read at this validator's last durable restart on `partition`.
@@ -1269,9 +1273,21 @@ where
         self.lifecycle
     }
 
-    /// Take the engine handle for a crash/restart abort, leaving `None`.
+    /// Take the engine handle for a crash/restart abort, leaving `None`. An
+    /// engine that already returned on its own is recorded first (see
+    /// [`Self::engine_returned`]) and leaves no handle to take.
     pub fn take_engine_handle(&mut self) -> Option<Handle<()>> {
+        self.engine_returned();
         self.engine_handle.take()
+    }
+
+    /// Whether an engine of this validator returned on its own (see
+    /// [`returned`]): the running one, or an earlier incarnation's, recorded
+    /// when a crash or restart took its handle. An aborted engine, as a crash
+    /// leaves it, did not.
+    pub fn engine_returned(&mut self) -> bool {
+        self.engine_returned |= returned(&mut self.engine_handle);
+        self.engine_returned
     }
 
     /// Take the application handle for a crash/restart abort, leaving `None`.
@@ -1331,7 +1347,10 @@ where
 
     /// A crash-stopped validator with no tasks, rebuilt after a runtime crash from what its
     /// last incarnation left: its identity, partition, incarnation counter, reporter and
-    /// journal frontier. A durable restart then brings it back on its partition.
+    /// journal frontier, and whether an engine of it returned on its own (see
+    /// [`Self::engine_returned`]). A durable restart then brings it back on its
+    /// partition.
+    #[allow(clippy::too_many_arguments)]
     pub fn restored(
         idx: usize,
         validator: PublicKeyOf<P>,
@@ -1340,6 +1359,7 @@ where
         generation: u32,
         reporter: R,
         frontier: durability::JournalFrontier,
+        engine_returned: bool,
     ) -> Self {
         Self {
             idx,
@@ -1350,6 +1370,7 @@ where
             reporter,
             app_handle: None,
             engine_handle: None,
+            engine_returned,
             lifecycle: ValidatorLifecycle::Crashed,
             frontier,
         }
@@ -1892,6 +1913,24 @@ where
     }
 }
 
+/// Whether the task behind `handle` returned on its own: its handle resolved to
+/// `Ok`. An aborted task, as a crash leaves it, resolves to an error and did
+/// not. Polls once and never waits; a resolved handle is taken out of `handle`,
+/// so a later call reads `false`.
+pub fn returned(handle: &mut Option<Handle<()>>) -> bool {
+    let Some(task) = handle.as_mut() else {
+        return false;
+    };
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match task.poll_sync(&mut cx) {
+        std::task::Poll::Ready(result) => {
+            *handle = None;
+            result.is_ok()
+        }
+        std::task::Poll::Pending => false,
+    }
+}
+
 /// A reporter family the managed-validator builder can instantiate: how a
 /// fresh instance is constructed and which automaton the engine drives. The
 /// mock family runs the application directly; the recording family wraps it
@@ -1917,6 +1956,10 @@ where
 
     /// Starts incarnation `generation` of a restarted replica that keeps this reporter.
     fn new_incarnation(&self, _generation: u32) {}
+
+    /// Keeps the handle of the engine this reporter serves, when its spawner
+    /// keeps none of its own; the default drops it.
+    fn keep_engine(&self, _engine: Handle<()>) {}
 }
 
 impl<P, EC> HarnessReporter<P, EC, application::Mailbox<Sha256Digest, PublicKeyOf<P>>>
@@ -2039,6 +2082,10 @@ where
     fn new_incarnation(&self, generation: u32) {
         self.set_generation(generation);
     }
+
+    fn keep_engine(&self, engine: Handle<()>) {
+        RecordingReporter::keep_engine(self, engine);
+    }
 }
 
 impl<P, EC> HarnessReporter<P, EC, application::Mailbox<Sha256Digest, PublicKeyOf<P>>>
@@ -2063,6 +2110,14 @@ where
         application: application::Mailbox<Sha256Digest, PublicKeyOf<P>>,
     ) -> Self::Automaton {
         application
+    }
+
+    fn new_incarnation(&self, generation: u32) {
+        self.recording().set_generation(generation);
+    }
+
+    fn keep_engine(&self, engine: Handle<()>) {
+        self.recording().keep_engine(engine);
     }
 }
 
@@ -2092,6 +2147,10 @@ where
 
     fn new_incarnation(&self, generation: u32) {
         self.recording().set_generation(generation);
+    }
+
+    fn keep_engine(&self, engine: Handle<()>) {
+        self.recording().keep_engine(engine);
     }
 }
 
@@ -2207,6 +2266,7 @@ where
         reporter,
         app_handle: Some(app_handle),
         engine_handle: Some(engine_handle),
+        engine_returned: false,
         lifecycle: ValidatorLifecycle::Running,
         frontier: durability::JournalFrontier::new(EngineSettings::default().view_retention),
     }
@@ -2323,6 +2383,7 @@ where
         reporter,
         app_handle: Some(app_handle),
         engine_handle: Some(engine_handle),
+        engine_returned: false,
         lifecycle: ValidatorLifecycle::Running,
         frontier: durability::JournalFrontier::new(view_retention),
     }
@@ -2539,7 +2600,7 @@ where
     let _app_handle = actor.start();
     let automaton = reporter.automaton(&context, application.clone());
 
-    let _engine_handle = start_validator_engine_with_settings::<P, EC, _, _, _, _, _, _, _, _, _, _>(
+    let engine = start_validator_engine_with_settings::<P, EC, _, _, _, _, _, _, _, _, _, _>(
         &context,
         oracle.control(validator),
         scheme,
@@ -2557,6 +2618,7 @@ where
         resolver,
         settings,
     );
+    reporter.keep_engine(engine);
 
     reporter
 }
@@ -3499,6 +3561,28 @@ mod tests {
     use std::future::pending;
 
     const POLARITIES: [Polarity; 2] = [Polarity::Mild, Polarity::Harsh];
+
+    /// Only a task that returned on its own counts as returned: not a running
+    /// task, not an aborted one, and not one whose result was already read.
+    #[test]
+    fn only_a_task_that_returned_on_its_own_counts() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut done = Some(context.child("done").spawn(|_| async {}));
+            let mut running = Some(context.child("running").spawn(|_| pending::<()>()));
+            let mut aborted = Some(context.child("aborted").spawn(|_| pending::<()>()));
+            aborted.as_ref().unwrap().abort();
+            // A spawned task first runs in a later executor cycle, after or
+            // before the task that spawned it: wait several cycles.
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(returned(&mut done));
+            assert!(done.is_none());
+            assert!(!returned(&mut done));
+            assert!(!returned(&mut running));
+            assert!(running.is_some());
+            assert!(!returned(&mut aborted));
+            assert!(!returned(&mut None));
+        });
+    }
 
     /// The input `bytes` decode to under `polarity`.
     fn decode(bytes: &[u8], polarity: Polarity) -> FuzzInput {

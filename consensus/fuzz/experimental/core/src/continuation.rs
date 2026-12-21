@@ -1054,6 +1054,9 @@ pub struct ReplicaTap<P: Simplex> {
     /// Whether this replica was ever crashed: a restarted incarnation runs without the
     /// wrappers the base gave it at spawn.
     crashed_once: AtomicBool,
+    /// Whether an engine of this replica, in any incarnation, returned on its own:
+    /// kept across crashes, so the abort of a returned engine does not hide it.
+    returned_once: AtomicBool,
     /// Held while this replica crashes or restarts: a concurrent crash or restart of it
     /// returns false, so two incarnations never run on its partition at once.
     busy: AsyncMutex<()>,
@@ -1089,6 +1092,7 @@ impl<P: Simplex> ReplicaTap<P> {
                 respawn: None,
             }),
             crashed_once: AtomicBool::new(false),
+            returned_once: AtomicBool::new(false),
             busy: AsyncMutex::new(()),
         }
     }
@@ -1197,6 +1201,16 @@ impl<P: Simplex> ReplicaTap<P> {
     /// Whether this replica was ever crashed.
     pub fn was_crashed(&self) -> bool {
         self.crashed_once.load(Ordering::Relaxed)
+    }
+
+    /// Whether an engine of this replica returned on its own (see
+    /// [`crate::returned`]): the running one, or an earlier incarnation's,
+    /// recorded when a crash took its handle. An aborted engine did not.
+    pub fn engine_returned(&self) -> bool {
+        if crate::returned(&mut self.incarnation.lock().engine) {
+            self.returned_once.store(true, Ordering::Relaxed);
+        }
+        self.returned_once.load(Ordering::Relaxed)
     }
 }
 
@@ -2207,6 +2221,18 @@ impl<P: Simplex> Runner<P> {
         self.tap(index).is_some_and(|tap| tap.was_crashed())
     }
 
+    /// The honest replicas an engine of which returned on its own (see
+    /// [`ReplicaTap::engine_returned`]), by index.
+    pub fn returned_engines(&self) -> Vec<usize> {
+        self.shared
+            .taps
+            .iter()
+            .flatten()
+            .filter(|tap| tap.engine_returned())
+            .map(|tap| tap.index)
+            .collect()
+    }
+
     /// The compromised identity, if the base runs one.
     pub fn byzantine(&self) -> Option<usize> {
         self.shared.byzantine
@@ -2556,6 +2582,12 @@ async fn crash<P: Simplex>(tap: &ReplicaTap<P>) -> bool {
     let crashed = engine.is_some();
     if crashed {
         tap.crashed_once.store(true, Ordering::Relaxed);
+    }
+    // An engine that already returned on its own is recorded before the abort
+    // would hide its return (see [`ReplicaTap::engine_returned`]).
+    let mut engine = engine;
+    if crate::returned(&mut engine) {
+        tap.returned_once.store(true, Ordering::Relaxed);
     }
     // Both tasks are aborted before either is awaited, so a caller dropped while
     // awaiting leaves no half of the replica running.
@@ -3424,6 +3456,48 @@ mod tests {
             self.prepares.lock().push(sender);
             receiver
         }
+    }
+
+    /// A crash keeps the return of an engine that returned on its own before
+    /// it, and does not count the running engine it aborts.
+    #[test]
+    fn a_crash_keeps_an_earlier_engine_return() {
+        type P = crate::SimplexCertificateMock;
+        deterministic::Runner::default().start(|mut context| async move {
+            let (participants, _schemes) = <P as Simplex>::setup(&mut context, crate::NAMESPACE, 4);
+            let participants: Arc<[PublicKeyOf<P>]> = participants.into();
+            let tap = |index| {
+                let observer: Arc<dyn Observer> = Arc::new(Unobserved);
+                ReplicaTap::<P>::new(
+                    index,
+                    participants.clone(),
+                    observer,
+                    Arc::new(AtomicBool::new(true)),
+                )
+            };
+            let (returned, running) = (tap(0), tap(1));
+            let engines = [
+                context.child("returned").spawn(|_| async {}),
+                context
+                    .child("running")
+                    .spawn(|_| std::future::pending::<()>()),
+            ];
+            for (tap, engine) in [&returned, &running].into_iter().zip(engines) {
+                let respawn: Respawn<P> = Box::new(|_| unreachable!("no restart"));
+                let mut incarnation = tap.incarnation.lock();
+                incarnation.engine = Some(engine);
+                incarnation.app =
+                    Some(context.child("app").spawn(|_| std::future::pending::<()>()));
+                incarnation.respawn = Some(respawn);
+            }
+            // A spawned task first runs in a later executor cycle, after or
+            // before the task that spawned it: wait several cycles.
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(crash(&returned).await);
+            assert!(crash(&running).await);
+            assert!(returned.engine_returned());
+            assert!(!running.engine_returned());
+        });
     }
 
     #[test]

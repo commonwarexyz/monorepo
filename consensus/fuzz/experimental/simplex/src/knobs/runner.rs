@@ -945,6 +945,8 @@ where
                 .map(|(_, reporter)| reporter.recording().clone())
                 .collect();
             let reporter_only = summaries(&recordings);
+            // Part of the record's first check call.
+            invariants::check_engines_running(&invariants::returned_engines(&recordings));
             invariants::check_no_invalid_certificates(&recordings);
             returned("check_no_invalid_certificates");
             invariants::check_no_invalid_reports_if_no_faults(config.faults, &reporter_only);
@@ -959,6 +961,9 @@ where
                 &recordings,
             );
             returned("check_recorded_vote_invariants");
+            // The history checks and the certificate-state checks are one call
+            // of the record: "check" returns once both have.
+            invariants::check_history(term_length, &recordings);
             let mut states = invariants::extract(reporter_only, config.n as usize);
             for edit in plants.edit_states.drain(..) {
                 edit(&mut states);

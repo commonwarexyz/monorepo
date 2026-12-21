@@ -45,7 +45,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, CertCfgOf, CertifyChoice, ManagedValidator, N4F0C4, PublicKeyOf,
-    ValidatorLifecycle, build_validator_with_reporter, clog,
+    ValidatorLifecycle, build_validator_with_reporter, clog, progress,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, summaries},
     yielding_sync,
@@ -89,6 +89,22 @@ const MALLORY_LIVENESS_WINDOW: Duration = Duration::from_secs(360);
 /// packets so the next-state fingerprint reflects THIS step's fault rather than
 /// bleeding into the next step. Fixed (no RNG) so a same-seed replay is identical.
 const MALLORY_SETTLE: Duration = Duration::from_millis(500);
+
+/// When the runtime of an episode of at most `steps` steps times out:
+/// [`progress::DEADLINE_MARGIN`] after the longest a passing episode takes.
+/// A step takes at most its window, measured from the fault's start, plus a
+/// restart's downtime, the in-flight packet delay a heal-time flush finishes
+/// and the settle after it; the liveness window follows the last step. A run
+/// still going then is stuck, and a missed window fails first with its own
+/// message.
+fn runtime_deadline(steps: usize) -> Duration {
+    let step = MALLORY_STEP_TIMEOUT
+        + lifecycle::MALLORY_RESTART_DOWNTIME
+        + Duration::from_millis(fault::PACKET_DELAY_MS_MAX)
+        + MALLORY_SETTLE;
+    step.saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX))
+        .saturating_add(MALLORY_LIVENESS_WINDOW + progress::DEADLINE_MARGIN)
+}
 
 /// Env-tag bit folded into the Q-state / novelty fingerprints once i has become
 /// amnesiac (Running but empty-storage, so Byzantine). A distinct nonzero constant,
@@ -773,7 +789,9 @@ fn run_inner<P: Simplex>(
     // The schedule prefix drives every decision; only the tail is runtime entropy.
     let (schedule, entropy) = schedule::Schedule::split(&input.raw_bytes);
     let rng = FuzzRng::new(entropy.to_vec());
-    let cfg = deterministic::Config::new().with_rng(rng);
+    let cfg = deterministic::Config::new()
+        .with_rng(rng)
+        .with_timeout(Some(runtime_deadline(steps)));
     let executor = deterministic::Runner::new(cfg);
     let hb_log = happens_before::capture::EventLog::new();
     #[cfg(test)]
@@ -1033,6 +1051,11 @@ fn run_inner<P: Simplex>(
         // Whether a corrupt packet fault mutated a packet of `BYZANTINE_IDX` in
         // this run (its heal reported a match).
         let mut corruption_matched = false;
+        // What every reporter held just before `BYZANTINE_IDX`'s amnesia restart,
+        // while it was still honest, whether a corrupt packet fault had mutated
+        // its packets by then, and whether an engine of it had returned on its
+        // own; judged at the end with it honest.
+        let mut honest_until_amnesia = None;
         loop {
             executed_steps += 1;
             // (a) Authoritative PRE-enact cut: drain the source monitors synchronously
@@ -1202,6 +1225,28 @@ fn run_inner<P: Simplex>(
                     // state (including signed votes) and becomes Amnesiac, Byzantine
                     // for the rest of the episode. Not terminal: the amnesiac node
                     // runs (and may equivocate) while the 3 honest nodes finalize.
+                    // Until now it ran honestly: keep what every reporter holds, so
+                    // the end of the run judges that part with it honest.
+                    #[cfg(test)]
+                    if tests::ACCUSATION_BEFORE_AMNESIA.take() {
+                        let mut forged = context.child("forged");
+                        let mut observer = reporters[1].recording().clone();
+                        crate::tests::forge_accusation::<P, _>(
+                            &mut forged,
+                            &mut observer,
+                            BYZANTINE_IDX,
+                        );
+                    }
+                    if !byz && honest_until_amnesia.is_none() {
+                        honest_until_amnesia = Some((
+                            reporters
+                                .iter()
+                                .map(|reporter| reporter.recording().snapshot())
+                                .collect::<Vec<_>>(),
+                            corruption_matched,
+                            managed[0].engine_returned(),
+                        ));
+                    }
                     restart_amnesia::<P>(
                         &mut managed[0],
                         &context,
@@ -1623,6 +1668,46 @@ fn run_inner<P: Simplex>(
             input.handoff,
             &observers,
         );
+        // An amnesiac `BYZANTINE_IDX` ran honestly up to its amnesia restart: what
+        // every reporter held then is judged with every participant honest, so a
+        // double vote or a bad certificate of that honest part still fails the run.
+        // Only a corrupt packet fault can have touched its packets then.
+        if let Some((honest, matched_then, returned_then)) = honest_until_amnesia {
+            invariants::check_engines_running(
+                &returned_then.then_some(BYZANTINE_IDX).into_iter().collect::<Vec<_>>(),
+            );
+            let corrupted_then: HashSet<usize> =
+                matched_then.then_some(BYZANTINE_IDX).into_iter().collect();
+            invariants::check_no_invalid_certificates(&honest);
+            invariants::check_history(term_length, &honest);
+            invariants::check_recorded_vote_invariants_with_corrupted(
+                &HashSet::new(),
+                &corrupted_then,
+                P::elector(term_length, input.optimistic_views),
+                Epoch::new(commonware_consensus_fuzz_core::EPOCH),
+                term_length,
+                input.optimistic_views,
+                input.handoff,
+                &honest,
+            );
+        }
+        invariants::check_history(
+            term_length,
+            &recordings
+                .iter()
+                .filter(|recording| {
+                    !byzantine.contains(&usize::from(
+                        recording.me().expect("an honest engine signs"),
+                    ))
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        crate::check_managed_engines(
+            managed
+                .iter_mut()
+                .filter(|validator| !byzantine.contains(&validator.idx())),
+        );
         let states = invariants::extract(summaries(&recordings), config.n as usize);
         invariants::check::<P>(config, term_length, input.optimistic_views, states);
         crate::check_honest_blocks_with_corrupted(&oracle, &participants, &byzantine, &corrupted)
@@ -1652,6 +1737,11 @@ mod tests {
         /// Makes the next run on this thread plant, before its checks, an
         /// unverifiable accusation naming node 0 in node 1's reporter.
         static PLANT_ACCUSATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Makes the next amnesia restart of node 0 on this thread plant, just
+        /// before it, an unverifiable accusation naming node 0 in node 1's
+        /// reporter.
+        pub(super) static ACCUSATION_BEFORE_AMNESIA: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// Happens-before summary from the last completed episode on this thread.
         static LAST_HB_SUMMARY: std::cell::RefCell<Option<happens_before::Summary>> =
             const { std::cell::RefCell::new(None) };
@@ -1752,6 +1842,41 @@ mod tests {
     fn an_accusation_of_node_0_fails_a_clean_honest_episode() {
         let (message, _) = planted_run(mallory_input(1), false, true, false);
         let message = message.expect("an accusation of an honest node 0 must fail the run");
+        assert!(
+            message.starts_with(crate::invariants::HONEST_ACCUSE),
+            "{message}"
+        );
+    }
+
+    /// A live control of judging node 0 for the time it was honest: just
+    /// before its amnesia restart, node 1's reporter holds an unverifiable
+    /// accusation naming node 0, whose packets nothing corrupted. Node 0 is
+    /// Byzantine by the end of the run, so only the check of what the reporters
+    /// held before the restart can fail it.
+    #[test]
+    fn an_accusation_of_node_0_before_its_amnesia_fails_the_run() {
+        let honest = fault::legal_mask(false, false, false, false);
+        let actions = [
+            schedule::encode_action(fault::Fault::NoFault.id(), &honest),
+            schedule::encode_action(fault::Fault::AmnesiaRestart.id(), &honest),
+        ];
+        let mut input = mallory_input_with_actions(1, &actions);
+        input.required_containers = 4;
+        ACCUSATION_BEFORE_AMNESIA.set(true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with::<SimplexCertificateMock>(input, Chooser::Input, TEST_STEPS);
+        }));
+        ACCUSATION_BEFORE_AMNESIA.set(false);
+        let _ = log::take();
+        let message = result
+            .err()
+            .and_then(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            })
+            .expect("an accusation of node 0 while honest must fail the run");
         assert!(
             message.starts_with(crate::invariants::HONEST_ACCUSE),
             "{message}"

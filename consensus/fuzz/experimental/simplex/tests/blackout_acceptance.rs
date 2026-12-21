@@ -578,6 +578,20 @@ fn blackout_safety_negative_control() {
     assert!(text.contains("two payloads finalized"), "{text}");
 }
 
+/// A live control of the engine check across a runtime crash: a validator's
+/// engine returns on its own just before the whole-set blackout crashes the
+/// runtime, and the next runtime's restart hides nothing.
+#[test]
+fn an_engine_return_before_a_runtime_crash_fails_a_blackout_run() {
+    let text = panic_text(|| {
+        run_observed(
+            fixed_input(1, 0),
+            Plant::ReturnBeforeRuntimeCrash { validator: 1 },
+        );
+    });
+    assert!(text.starts_with("ENGINE-RETURNED violated"), "{text}");
+}
+
 /// A whole-set blackout after a connected run, with every restart at one
 /// instant, crashes the runtime once finalizations were reported. The crash
 /// carries them, and the liveness baseline at `T` is at least as high, so the
