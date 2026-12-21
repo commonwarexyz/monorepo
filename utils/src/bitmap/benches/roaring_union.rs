@@ -26,6 +26,7 @@ fn benchmark_union(c: &mut Criterion) {
             b.iter(|| black_box(&theirs_a | &theirs_b));
         });
     }
+    super::bench_runs(&mut group, Bitmap::union);
     group.finish();
 }
 

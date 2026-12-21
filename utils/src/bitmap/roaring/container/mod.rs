@@ -232,6 +232,12 @@ impl Container {
         (result, limit - remaining)
     }
 
+    fn from_runs((runs, count): (Run, u64)) -> (Self, u64) {
+        let mut result = Self::Run(runs);
+        result.normalize_in_memory();
+        (result, count)
+    }
+
     /// Computes the union of two containers, returning at most `limit` values.
     ///
     /// Returns the result container and the number of values in it.
@@ -253,6 +259,10 @@ impl Container {
                 return (container, len);
             }
             return Self::Bitmap(Box::new(result)).limit(limit);
+        }
+
+        if let (Self::Run(a), Self::Run(b)) = (self, other) {
+            return Self::from_runs(a.union(b, limit));
         }
 
         let mut result = Self::new();
@@ -312,6 +322,10 @@ impl Container {
             return Self::Bitmap(Box::new(result)).limit(limit);
         }
 
+        if let (Self::Run(a), Self::Run(b)) = (self, other) {
+            return Self::from_runs(a.intersection(b, limit));
+        }
+
         let (smaller, larger) = if self.len() <= other.len() {
             (self, other)
         } else {
@@ -352,6 +366,10 @@ impl Container {
                 return (container, len);
             }
             return Self::Bitmap(Box::new(result)).limit(limit);
+        }
+
+        if let (Self::Run(a), Self::Run(b)) = (self, other) {
+            return Self::from_runs(a.difference(b, limit));
         }
 
         let mut result = Self::new();
@@ -412,7 +430,11 @@ impl Container {
     /// Converts a Bitmap container to an Array container.
     fn convert_bitmap_to_array(&mut self) {
         if let Self::Bitmap(b) = self {
-            let values: Vec<u16> = b.iter().collect();
+            // Use the cached cardinality. The iterator's size hint recounts the bits.
+            let mut values = Vec::with_capacity(b.len() as usize);
+            for value in b.iter() {
+                values.push(value);
+            }
             *self = Self::Array(Array::from(values));
         }
     }
@@ -1114,6 +1136,50 @@ mod tests {
             c.insert(i * 3);
         }
         assert!(matches!(c, Container::Bitmap(_)));
+    }
+
+    #[test]
+    fn test_run_operations_all_small_sets() {
+        // Exhaust all boundary orderings, including ties and an inclusive end of u16::MAX.
+        let values = |mask: u16| {
+            (0..5)
+                .filter(move |bit| mask & (1 << bit) != 0)
+                .map(|bit| u16::MAX - 4 + bit)
+        };
+        let runs = |mask| Container::Run(Run::from(&Array::from(values(mask).collect())));
+        for a in 0..32 {
+            for b in 0..32 {
+                let (left, right) = (runs(a), runs(b));
+                for limit in 0..=5 {
+                    for ((result, count), mask) in [
+                        (left.union(&right, limit), a | b),
+                        (left.intersection(&right, limit), a & b),
+                        (left.difference(&right, limit), a & !b),
+                    ] {
+                        let expected = Container::Array(Array::from(
+                            values(mask).take(limit as usize).collect(),
+                        ));
+                        assert_eq!(count, u64::from(expected.len()));
+                        assert_eq!(result, expected);
+                        assert_eq!(result.encode(), expected.encode());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_run_union_normalizes_many_output_runs() {
+        let mut left = Run::new();
+        let mut right = Run::new();
+        for i in 0..1500 {
+            left.insert_range(8 * i..8 * i + 2);
+            right.insert_range(8 * i + 4..8 * i + 6);
+        }
+        let (result, count) = Container::Run(left).union(&Container::Run(right), u64::MAX);
+        assert_eq!(count, 6000);
+        assert!(matches!(result, Container::Bitmap(_)));
+        assert!(result.iter().eq((0..12000).filter(|v| v % 4 < 2)));
     }
 
     #[test]

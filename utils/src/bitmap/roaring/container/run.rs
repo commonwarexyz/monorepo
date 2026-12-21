@@ -164,6 +164,108 @@ impl Run {
         value <= end
     }
 
+    /// Appends a disjoint run. The caller must have a positive remaining limit.
+    fn append(&mut self, lo: u16, hi: u16, remaining: &mut u64) {
+        debug_assert!(*remaining > 0);
+        let take = (u64::from(hi - lo) + 1).min(*remaining);
+        self.runs.push((lo, lo + (take - 1) as u16));
+        *remaining -= take;
+    }
+
+    /// Merges runs in start order, counting only the new part of each extension.
+    pub(super) fn union(&self, other: &Self, limit: u64) -> (Self, u64) {
+        let mut result = Self::new();
+        let mut remaining = limit;
+        let mut left = self.runs().peekable();
+        let mut right = other.runs().peekable();
+        while remaining > 0 {
+            let (lo, hi) = match (left.peek(), right.peek()) {
+                (Some(a), Some(b)) if a <= b => left.next().unwrap(),
+                (_, Some(_)) => right.next().unwrap(),
+                (Some(_), None) => left.next().unwrap(),
+                (None, None) => break,
+            };
+            if let Some((_, end)) = result.runs.last_mut()
+                && lo <= end.saturating_add(1)
+            {
+                let extra = u64::from(hi.saturating_sub(*end)).min(remaining);
+                *end += extra as u16;
+                remaining -= extra;
+            } else {
+                result.append(lo, hi, &mut remaining);
+            }
+        }
+        (result, limit - remaining)
+    }
+
+    /// Returns the first run that can overlap `lo` and all later runs.
+    fn skip_before(runs: &[(u16, u16)], lo: u16) -> &[(u16, u16)] {
+        if runs.first().is_some_and(|&(_, end)| end < lo) {
+            return &runs[runs.partition_point(|&(_, end)| end < lo)..];
+        }
+        runs
+    }
+
+    /// Intersects each run in the shorter list with only the runs it overlaps.
+    pub(super) fn intersection(&self, other: &Self, limit: u64) -> (Self, u64) {
+        let (short, long) = if self.run_count() <= other.run_count() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let mut result = Self::new();
+        let mut remaining = limit;
+        let mut right = long.runs.as_slice();
+        for (lo, hi) in short.runs() {
+            if remaining == 0 || right.is_empty() {
+                break;
+            }
+            right = Self::skip_before(right, lo);
+            while let Some(&(start, end)) = right.first() {
+                if start > hi {
+                    break;
+                }
+                result.append(lo.max(start), hi.min(end), &mut remaining);
+                if remaining == 0 || end > hi {
+                    break;
+                }
+                right = &right[1..];
+            }
+        }
+        (result, limit - remaining)
+    }
+
+    /// Emits the gaps left in each run after removing overlaps with `other`.
+    pub(super) fn difference(&self, other: &Self, limit: u64) -> (Self, u64) {
+        let mut result = Self::new();
+        let mut remaining = limit;
+        let mut right = other.runs.as_slice();
+        'next: for (mut lo, hi) in self.runs() {
+            if remaining == 0 {
+                break;
+            }
+            right = Self::skip_before(right, lo);
+            while let Some(&(start, end)) = right.first() {
+                if start > hi {
+                    break;
+                }
+                if lo < start {
+                    result.append(lo, start - 1, &mut remaining);
+                    if remaining == 0 {
+                        break 'next;
+                    }
+                }
+                if end >= hi {
+                    continue 'next;
+                }
+                lo = end + 1;
+                right = &right[1..];
+            }
+            result.append(lo, hi, &mut remaining);
+        }
+        (result, limit - remaining)
+    }
+
     /// Returns `true` if every value in this run container is present in `other`.
     pub fn is_subset(&self, other: &Self) -> bool {
         let mut i = 0usize;
