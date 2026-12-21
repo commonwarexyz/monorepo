@@ -350,18 +350,17 @@ where
             },
         };
 
-        // Reads and `apply_batch` inspect the operation chunks the journal batch holds. The oldest
-        // retained ancestor builds on the database's state, so the chunks must reach back to it.
-        if !batch.bounds.ancestors.is_empty() {
-            let (base, _) = batch
-                .chunks()
-                .last()
-                .expect("a batch retains its own operations");
-            assert!(
-                base <= *boundary.size,
-                "retained ancestors must have retained operations"
-            );
-        }
+        // Reads and `apply_batch` take operations from the chunks the journal batch holds. It holds
+        // one chunk per retained ancestor, and the oldest of them builds on the database's state, so
+        // the chunks must start there.
+        let (base, _) = batch
+            .chunks()
+            .last()
+            .expect("a batch retains its own operations");
+        assert_eq!(
+            base, *boundary.size,
+            "retained ancestors must pair with retained operations"
+        );
 
         Ok(Arc::new(batch))
     }
@@ -455,7 +454,7 @@ where
 
     /// The operation chunks this batch holds, newest first, each with the location of its first
     /// operation: this batch's own operations, then its retained ancestors'.
-    fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
+    pub(super) fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
         let mut base = *self.bounds.tip.size;
         iter::once(self.journal_batch.items())
             .chain(self.journal_batch.ancestor_items.iter().rev())
@@ -463,23 +462,6 @@ where
                 base -= Widen::widen(items.len());
                 (base, items.as_slice())
             })
-    }
-
-    /// Yield the retained operation chunks whose end location exceeds `min_end`, newest first.
-    pub(super) fn chunks_above(
-        &self,
-        min_end: u64,
-    ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
-        self.chunks()
-            .take_while(move |(base, items)| base + Widen::widen(items.len()) > min_end)
-    }
-
-    /// Yield the unapplied operation chunks for a compatible database at `db_size`, newest first.
-    pub(super) fn unapplied_chunks(
-        &self,
-        db_size: Location<F>,
-    ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
-        self.chunks_above(*db_size)
     }
 
     /// The operation chunks a read consults before a compatible database at `db_size`, newest

@@ -493,6 +493,10 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 // Applying A consumes its last strong reference. B keeps A's diff and tip, not A.
                 let db = db.apply_batch(a).await.unwrap().commit().await.unwrap();
 
+                // B is never applied. Dropping it must leave C and D unchanged, because each took
+                // what it needs from its parent when it was merkleized.
+                drop(b);
+
                 let batch = apply_mutations(c.new_batch(), &input.grandchild);
                 apply_to_model(&mut model, &input.grandchild);
                 let floor = c.bounds().inactivity_floor;

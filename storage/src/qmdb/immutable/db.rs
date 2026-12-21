@@ -586,12 +586,13 @@ where
     ) -> Result<Self, Error<F>> {
         let _timer = self.metrics.apply_batch_timer();
         self.metrics.apply_batch_calls.inc();
-        self.validate_batch(&batch)?;
+        let pending = batch.bounds.validate_apply_to(self.commitment())?;
         let db_size = self.bounds().end;
 
-        // Journal writes and index inserts are independent until batch publication.
+        // Journal writes and index inserts are independent until batch publication. The batch's own
+        // chunk comes first, followed by one chunk per unapplied ancestor.
         let apply_index = async {
-            for (base, items) in batch.unapplied_chunks(db_size) {
+            for (base, items) in batch.chunks().take(pending + 1) {
                 for (loc, op) in (base..).zip(items) {
                     if let Operation::Set(key, _) = op {
                         self.index.insert(key.as_ref(), loc);
