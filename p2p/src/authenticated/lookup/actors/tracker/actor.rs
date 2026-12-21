@@ -2315,7 +2315,7 @@ mod tests {
             assert_eq!(
                 new_rx.try_recv(),
                 Err(TryRecvError::Closed),
-                "a released replacement must be forgotten without Kill"
+                "releasing a replacement must close its mailbox without a kill signal"
             );
             assert_eq!(
                 old_rx.try_recv(),
@@ -2523,8 +2523,8 @@ mod tests {
             let _ = mailbox.routed(pk.clone(), id);
             let _ = mailbox.acceptable(pk.clone(), addr.ip()).await.peer();
 
-            // The report leaves live connections open. For a connection that already ended,
-            // the kill channel must be closed without a signal.
+            // The report leaves live connections open. A release closes the channel
+            // without a signal. On revocation we already received the signal above.
             let ended = match before {
                 Before::Session => [false, false],
                 Before::Promoted => [true, false],
@@ -2539,7 +2539,7 @@ mod tests {
                     assert_eq!(
                         polled,
                         Err(TryRecvError::Closed),
-                        "the {name} must end without Kill"
+                        "the {name} must have no pending kill signal"
                     );
                 } else {
                     assert_eq!(

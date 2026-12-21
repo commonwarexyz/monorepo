@@ -1,4 +1,4 @@
-//! Observe which suites each connection of a node runs under.
+//! Observe the suites each node authenticates during a handshake.
 
 use crate::{
     keys::{Entries, Handshake, Network, Suite},
@@ -102,7 +102,7 @@ impl Connections {
             era,
             ..
         } = &completed;
-        info!(%peer, ?role, handshake = ?era, own = ?own, "connected");
+        info!(%peer, ?role, handshake = ?era, own = ?own, "handshake completed");
         let mut handshakes = self.0.lock();
         handshakes
             .latest
@@ -114,9 +114,9 @@ impl Connections {
 /// Suite of one node in each era.
 type Suites = BTreeMap<PublicKey, [(Suite, Era); Era::ALL.len()]>;
 
-/// Upgrader that runs [Handshake] and records each connection it completes.
+/// Records each completed [Handshake] before lookup decides whether to install the link.
 ///
-/// Each side of a connection records it once, with the suite of its peer:
+/// Each side records the suite of its peer.
 ///
 /// ```text
 ///   A dials B     A records (A, B, Dialer, suite of B)
@@ -130,7 +130,7 @@ pub struct Observed {
 }
 
 impl Observed {
-    /// Returns an upgrader that runs `inner` and records its connections in `connections`.
+    /// Records handshakes completed by `inner` in `connections`.
     pub fn new(inner: Handshake, network: &Network, connections: Connections) -> Self {
         let entries = Entries::new(&inner);
         let suites = network

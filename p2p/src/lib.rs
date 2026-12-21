@@ -399,10 +399,10 @@ stability_scope!(BETA {
     ///         handshake.named(sake::X25519, 1, cups::Version::V1);
     ///     oracle.track(9, named.peers(keys));
     ///
-    ///     let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-    ///         handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
-    ///     oracle.track(10, legacy.peers(TrackedPeers::new(names.clone(), Set::default())));
-    ///     oracle.track(11, legacy.peers(names));
+    ///     let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///         handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+    ///     oracle.track(10, keyed.peers(TrackedPeers::new(names.clone(), Set::default())));
+    ///     oracle.track(11, keyed.peers(names));
     /// }
     /// ```
     ///
@@ -463,9 +463,9 @@ stability_scope!(BETA {
     ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
     ///     names: Set<Name>,
     /// ) {
-    ///     let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-    ///         handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
-    ///     oracle.track(10, legacy.peers(names));
+    ///     let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///         handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+    ///     oracle.track(10, keyed.peers(names));
     /// }
     /// ```
     ///
@@ -480,9 +480,9 @@ stability_scope!(BETA {
     ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
     ///     keys: Map<Name, ed25519::PublicKey>,
     /// ) {
-    ///     let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-    ///         handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
-    ///     oracle.track(10, legacy.peers(keys));
+    ///     let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///         handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+    ///     oracle.track(10, keyed.peers(keys));
     /// }
     /// ```
     ///
@@ -610,9 +610,9 @@ stability_scope!(BETA {
     ///         handshake.named(sake::X25519, 1, cups::Version::V1);
     ///     oracle.track(9, named.peers(keys));
     ///
-    ///     let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-    ///         handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
-    ///     oracle.track(10, legacy.peers(addresses));
+    ///     let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///         handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+    ///     oracle.track(10, keyed.peers(addresses));
     /// }
     /// ```
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -725,9 +725,9 @@ stability_scope!(BETA {
         /// The following example uses [`SakeCups`](commonware_stream::SakeCups).
         ///
         /// ```text
-        ///   let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-        ///       handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
-        ///   oracle.track(7, legacy.peers(names));    // names only: the name is the key
+        ///   let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        ///       handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+        ///   oracle.track(7, keyed.peers(names));    // names only: the name is the key
         ///   let fn_dsa: cups::Entry<sake::Named<fn_dsa::PublicKey, _>> =
         ///       handshake.named(MlKem768, 1, cups::Version::V1);
         ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, Key>
@@ -783,9 +783,9 @@ stability_scope!(BETA {
         /// The following example uses [`SakeCups`](commonware_stream::SakeCups).
         ///
         /// ```text
-        ///   let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-        ///       handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
-        ///   oracle.track(7, legacy.peers(addresses)); // addresses: Map<Name, Address>
+        ///   let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        ///       handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+        ///   oracle.track(7, keyed.peers(addresses)); // addresses: Map<Name, Address>
         ///   let fn_dsa: cups::Entry<sake::Named<fn_dsa::PublicKey, _>> =
         ///       handshake.named(MlKem768, 1, cups::Version::V1);
         ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, (Address, Key)>
