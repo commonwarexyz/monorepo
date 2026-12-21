@@ -17,9 +17,20 @@ use crate::{
         value::ValueEncoding,
     },
 };
-use commonware_codec::Encode;
+use commonware_codec::{Buf, Encode, Error as CodecError, ReadExt as _};
 use commonware_formatting::hex;
 use core::fmt::Display;
+
+pub(super) fn read_key_prefix<K: Key>(
+    buf: &mut impl Buf,
+    cfg: &K::Cfg,
+) -> Result<Option<K>, CodecError> {
+    match u8::read(buf)? {
+        SET_CONTEXT => Ok(Some(K::read_cfg(buf, cfg)?)),
+        COMMIT_CONTEXT => Ok(None),
+        tag => Err(CodecError::InvalidEnum(tag)),
+    }
+}
 
 /// An operation applied to an immutable authenticated database.
 ///

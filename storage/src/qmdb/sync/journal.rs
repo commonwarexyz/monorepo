@@ -1,13 +1,13 @@
 use crate::{
     journal::{
-        self,
+        authenticated::ChunkHasher,
         contiguous::{Contiguous, Many},
     },
-    merkle::{Family, Location},
+    merkle::{Family, Location, hasher::Hasher},
+    qmdb,
 };
-use commonware_runtime::ReadOptions;
+use commonware_codec::Encode;
 use commonware_utils::range::NonEmptyRange;
-use futures::{Stream, TryStreamExt as _, stream};
 use std::{
     future::Future,
     num::{NonZeroU64, NonZeroUsize},
@@ -54,31 +54,31 @@ pub trait Journal<F: Family>: Sized + Send {
     /// The size of the journal, including pruned operations.
     fn size(&self) -> Location<F>;
 
-    /// Replay a non-empty prefix of the requested range in consecutive, non-empty batches.
-    /// The stream may stop at a blob boundary. Resume at the first unread operation.
-    fn replay(
+    /// Hash a non-empty prefix of the requested range in order. A read can span
+    /// several apply batches or stop early at a blob boundary.
+    fn replay_leaves<H: Hasher<F>>(
         &self,
         config: &Self::Config,
         range: Range<Location<F>>,
-    ) -> impl Stream<Item = Result<Vec<Self::Op>, Self::Error>> + Send;
+        hasher: &H,
+    ) -> impl Future<Output = Result<Vec<H::Digest>, qmdb::Error<F>>> + Send;
 
     /// Append a non-empty batch of operations.
     fn append(self, ops: Vec<Self::Op>) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 }
 
 /// Replay prepares a handle per blob, so open only the blob at the current position.
-fn replay_blob<F: Family, J: Contiguous>(
-    journal: &J,
+async fn replay_blob<F: Family, H: Hasher<F>>(
+    journal: &impl Contiguous,
     range: Range<Location<F>>,
     items_per_blob: NonZeroU64,
     buffer: NonZeroUsize,
-) -> impl Stream<Item = Result<Vec<J::Item>, journal::Error>> + Send {
+    hasher: &H,
+) -> Result<Vec<H::Digest>, qmdb::Error<F>> {
     let start = *range.start;
     let remaining = items_per_blob.get() - start % items_per_blob;
     let end = start.saturating_add(remaining).min(*range.end);
-    stream::once(journal.replay(start..end, buffer, ReadOptions::DONT_CACHE))
-        .try_flatten()
-        .map_ok(|batch| batch.items)
+    Ok(ChunkHasher::<F, _>::read_window(journal, start..end, buffer, hasher).await?)
 }
 
 impl<F, E, V> Journal<F> for crate::journal::contiguous::variable::Journal<E, V>
@@ -117,12 +117,20 @@ where
         Location::new(Contiguous::bounds(self).end)
     }
 
-    fn replay(
+    async fn replay_leaves<H: Hasher<F>>(
         &self,
         config: &Self::Config,
         range: Range<Location<F>>,
-    ) -> impl Stream<Item = Result<Vec<V>, Self::Error>> + Send {
-        replay_blob(self, range, config.items_per_section, config.replay_buffer)
+        hasher: &H,
+    ) -> Result<Vec<H::Digest>, qmdb::Error<F>> {
+        replay_blob(
+            self,
+            range,
+            config.items_per_section,
+            config.replay_buffer,
+            hasher,
+        )
+        .await
     }
 
     async fn append(self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -167,12 +175,20 @@ where
         Location::new(Contiguous::bounds(self).end)
     }
 
-    fn replay(
+    async fn replay_leaves<H: Hasher<F>>(
         &self,
         config: &Self::Config,
         range: Range<Location<F>>,
-    ) -> impl Stream<Item = Result<Vec<A>, Self::Error>> + Send {
-        replay_blob(self, range, config.items_per_blob, config.replay_buffer)
+        hasher: &H,
+    ) -> Result<Vec<H::Digest>, qmdb::Error<F>> {
+        replay_blob(
+            self,
+            range,
+            config.items_per_blob,
+            config.replay_buffer,
+            hasher,
+        )
+        .await
     }
 
     async fn append(self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -199,7 +215,7 @@ impl<F, E, Op> Journal<F> for Memory<F, E, Op>
 where
     F: Family,
     E: Send,
-    Op: Clone + Send + Sync,
+    Op: Encode + Send + Sync,
 {
     type Context = E;
     type Config = ();
@@ -237,14 +253,22 @@ where
         self.start + self.ops.len() as u64
     }
 
-    fn replay(
+    async fn replay_leaves<H: Hasher<F>>(
         &self,
         _: &Self::Config,
         range: Range<Location<F>>,
-    ) -> impl Stream<Item = Result<Vec<Op>, Self::Error>> + Send {
+        hasher: &H,
+    ) -> Result<Vec<H::Digest>, qmdb::Error<F>> {
+        // Compact keeps the commit in memory. Encode it directly from the retained slice.
         let start = usize::try_from(*range.start - *self.start).unwrap();
         let end = usize::try_from(*range.end - *self.start).unwrap();
-        stream::iter([Ok(self.ops[start..end].to_vec())])
+        Ok(self.ops[start..end]
+            .iter()
+            .zip(*range.start..)
+            .map(|(op, loc)| {
+                hasher.leaf_digest(F::location_to_position(Location::new(loc)), &op.encode())
+            })
+            .collect())
     }
 
     async fn append(mut self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -256,8 +280,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::contiguous::{fixed, variable};
-    use commonware_cryptography::sha256::Digest;
+    use crate::{
+        journal::contiguous::{fixed, variable},
+        merkle::{mem::Mem as Tree, mmb},
+    };
+    use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Blob, Runner, Storage, Supervisor as _,
@@ -268,7 +295,7 @@ mod tests {
             drive_pending_syncs,
         },
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
+    use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range, probability};
     use rstest::rstest;
 
     type FixedJournal = fixed::Journal<deterministic::Context, Digest>;
@@ -312,13 +339,22 @@ mod tests {
             // Appends extend the size.
             let journal = journal.append(vec![1, 2, 3]).await.unwrap();
             assert_eq!(journal.size(), 13);
+
+            // Resume inside the retained slice, whose first location is ten.
+            let hasher = qmdb::hasher::<Sha256>();
+            let leaves = journal
+                .replay_leaves(&(), Location::new(11)..Location::new(13), &hasher)
+                .await
+                .unwrap();
+            let base = Tree::<F, _>::new();
+            let prefix = || base.new_batch().add_many(&hasher, &[0u64; 11]);
+            let batch = prefix().add_leaf_digests(leaves).merkleize(&base, &hasher);
+            let expected = prefix()
+                .add_many(&hasher, &[2u64, 3])
+                .merkleize(&base, &hasher);
             assert_eq!(
-                journal
-                    .replay(&(), Location::new(11)..Location::new(13))
-                    .try_concat()
-                    .await
-                    .unwrap(),
-                [2, 3]
+                batch.root(&hasher, 0).unwrap(),
+                expected.root(&hasher, 0).unwrap()
             );
 
             // A resize within the retained ops drains the prefix.
@@ -347,6 +383,59 @@ mod tests {
             let (start, ops) = journal.into_parts();
             assert_eq!(start, Location::new(5));
             assert!(ops.is_empty());
+        });
+    }
+
+    #[test_traced]
+    fn replay_leaves_stops_at_blob_and_target() {
+        deterministic::Runner::default().start(|context| async move {
+            // Use a buffer smaller than a full five-item blob.
+            let mut cfg = test_cfg();
+            cfg.replay_buffer = NZUsize!(3 * size_of::<Digest>());
+            let ops: Vec<_> = (0..12).map(|i| Digest([i; 32])).collect();
+            let journal = FixedJournal::init(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+            let journal = journal.append_many(Many::Flat(&ops)).await.unwrap().0;
+            drop(journal.sync().await.unwrap());
+            let journal = FixedJournal::init(context.child("open"), cfg.clone())
+                .await
+                .unwrap();
+
+            // Compare the pins with a single typed append from genesis.
+            let base = Tree::<mmb::Family, _>::new();
+            let hasher = qmdb::hasher::<Sha256>();
+            let end = Location::new(9);
+            let mut batch = base.new_batch().add_many(&hasher, &ops[..3]);
+            for stop in [5, 9] {
+                let leaves = Journal::replay_leaves(&journal, &cfg, batch.leaves()..end, &hasher)
+                    .await
+                    .unwrap();
+                batch = batch.add_leaf_digests(leaves);
+                assert_eq!(batch.leaves(), stop);
+            }
+            let expected = base
+                .new_batch()
+                .add_many(&hasher, &ops[..9])
+                .merkleize(&base, &hasher);
+            assert_eq!(
+                batch
+                    .merkleize(&base, &hasher)
+                    .pinned_nodes_at(&base, end)
+                    .unwrap(),
+                expected.pinned_nodes_at(&base, end).unwrap(),
+            );
+
+            // A failed read must reach sync as a storage error.
+            context.storage().set_read_rate(Some(probability!(1.0)));
+            let result =
+                Journal::replay_leaves(&journal, &cfg, Location::new(0)..end, &hasher).await;
+            assert!(matches!(
+                result,
+                Err(qmdb::Error::Journal(crate::journal::Error::Runtime(
+                    commonware_runtime::Error::Io(_)
+                )))
+            ));
         });
     }
 

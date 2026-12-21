@@ -339,7 +339,7 @@ use crate::{
                 update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
             },
         },
-        operation::Key,
+        operation::{Key, KeyConfig},
         value::ValueEncoding,
     },
     translator::Translator,
@@ -390,10 +390,11 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
-    /// Tasks that initialization builds the index on. With more than one, they also hash the
-    /// log's operations for the journal as they replay them, so the log is read once. With 1,
-    /// initialization spawns nothing, and the calling task replays the log for the index and
-    /// then again while the strategy hashes it.
+    /// Tasks used to rebuild the index. With one task, the caller builds the index
+    /// first, then hashes the log. Multiple tasks do both in one pass.
+    ///
+    /// The index decodes only the keys it needs. A value above the configured limit
+    /// can fail to decode on lookup even after a successful open.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -419,7 +420,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, UnorderedUpdate<K, V>>: Codec,
+    Operation<F, UnorderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an unordered `Current` authenticated db from the given config.
     ///
@@ -447,7 +448,7 @@ where
     I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, OrderedUpdate<K, V>>: Codec,
+    Operation<F, OrderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an ordered `Current` authenticated db from the given config.
     ///
@@ -480,7 +481,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     // TODO: Re-evaluate assertion placement after `generic_const_exprs` is stable.
     const {
@@ -2275,7 +2276,7 @@ pub mod tests {
 
         // Warming the key is enough: the graft input is already in memory.
         cache.clear();
-        db.prefetch(&[key]).await;
+        db.prefetch(&[key]).await.unwrap();
         let before = reads();
         drop(hold_batch(&db, db.new_batch(), &change).await);
         assert_eq!(reads(), before, "merkleizing must not read storage");

@@ -35,6 +35,40 @@ use commonware_utils::{Widen, handles::Table};
 use core::cmp::Ordering;
 use std::collections::VecDeque;
 
+/// Number of keys between prefetching a table slot and inserting its position.
+const PREFETCH_DISTANCE: usize = 16;
+
+/// Record each translated key in the ring as it arrives. Delay the table insert
+/// so the prefetched slot can reach the CPU before the probe. Only [Self::finish]
+/// exposes the index for reads.
+pub(crate) struct Loader<T: Translator> {
+    index: Index<T>,
+    pending: VecDeque<(u64, u64)>,
+}
+
+impl<T: Translator> Loader<T> {
+    pub(crate) fn insert(&mut self, key: &[u8], position: u64) {
+        // Keep only the hash and position while the next keys arrive.
+        let hash = self.index.record_key(key, position);
+        self.index.table.prefetch(hash);
+        self.pending.push_back((hash, position));
+
+        // Insert in replay order, including when translated keys collide.
+        if self.pending.len() > PREFETCH_DISTANCE {
+            let (hash, position) = self.pending.pop_front().unwrap();
+            self.index.insert_position(hash, position);
+        }
+    }
+
+    /// Insert the remaining positions, including a load shorter than the prefetch distance.
+    pub(crate) fn finish(mut self) -> Index<T> {
+        for (hash, position) in self.pending {
+            self.index.insert_position(hash, position);
+        }
+        self.index
+    }
+}
+
 /// Positions of retained keys by translated key.
 pub struct Index<T: Translator> {
     translator: T,
@@ -74,9 +108,23 @@ impl<T: Translator> Index<T> {
         keys[Self::offset(start, position)]
     }
 
+    /// Prefetch table slots during a run of inserts.
+    pub(crate) fn into_loader(self) -> Loader<T> {
+        Loader {
+            index: self,
+            pending: VecDeque::with_capacity(PREFETCH_DISTANCE + 1),
+        }
+    }
+
     /// Index `key` at `position`, which must be at or above the start and not indexed already.
     #[inline]
     pub fn insert(&mut self, key: &[u8], position: u64) {
+        let hash = self.record_key(key, position);
+        self.insert_position(hash, position);
+    }
+
+    #[inline]
+    fn record_key(&mut self, key: &[u8], position: u64) -> u64 {
         assert!(
             position >= self.start,
             "position {position} must be at or above the index start {}",
@@ -94,13 +142,17 @@ impl<T: Translator> Index<T> {
             Ordering::Greater => self.keys.resize(offset + 1, translated),
         }
 
+        self.translator.hash_one(translated)
+    }
+
+    #[inline]
+    fn insert_position(&mut self, hash: u64, position: u64) {
         // Index the position under the key's hash. The table stores no keys, so only when it
         // grows does it resolve each stored position back to its key through the ring to rehash.
-        self.table
-            .insert(self.translator.hash_one(translated), position, |position| {
-                self.translator
-                    .hash_one(Self::key_at(&self.keys, self.start, position))
-            });
+        self.table.insert(hash, position, |position| {
+            self.translator
+                .hash_one(Self::key_at(&self.keys, self.start, position))
+        });
         self.items.inc();
     }
 
@@ -254,6 +306,36 @@ mod tests {
             assert!(positions(&index, b"first___").is_empty());
             assert_eq!(positions(&index, b"second__"), [start + 5_000]);
             assert_eq!(index.len(), 1);
+        });
+    }
+
+    #[rstest::rstest]
+    #[test_traced]
+    fn load_keys_across_gaps(
+        #[values(0, 1, PREFETCH_DISTANCE, 2 * PREFETCH_DISTANCE + 1)] count: usize,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // Skip a position between keys and alternate between two collision groups.
+            let position = |i: usize| 7 + 2 * i as u64;
+            let key = |i: usize| [0, (i % 2) as u8, i as u8];
+            let mut loader = Index::new(context, TwoCap, position(0), 0).into_loader();
+            for i in 0..count {
+                loader.insert(&key(i), position(i));
+            }
+
+            // An empty initial table forces growth while later keys are pending.
+            let mut index = loader.finish();
+            assert_eq!(index.len(), count);
+            for first in [0, count / 2] {
+                index.prune(position(first));
+                for group in 0..2 {
+                    let expected: Vec<_> = (first..count)
+                        .filter(|i| i % 2 == group)
+                        .map(position)
+                        .collect();
+                    assert_eq!(positions(&index, &key(group)), expected);
+                }
+            }
         });
     }
 

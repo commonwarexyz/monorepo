@@ -2055,6 +2055,7 @@ dependencies = [
  "commonware-utils",
  "criterion",
  "futures",
+ "num-traits",
  "paste",
  "pin-project",
  "rand 0.10.2",
@@ -2075,6 +2076,7 @@ dependencies = [
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-fn-dsa",
  "commonware-math",
  "commonware-utils",
  "libfuzzer-sys",
@@ -2608,6 +2610,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-multilog"
+version = "2026.11.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "commonware-actor",
+ "commonware-allocator",
+ "commonware-broadcast",
+ "commonware-codec",
+ "commonware-consensus",
+ "commonware-cryptography",
+ "commonware-cryptography-fn-dsa",
+ "commonware-deployer",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-p2p",
+ "commonware-parallel",
+ "commonware-resolver",
+ "commonware-runtime",
+ "commonware-storage",
+ "commonware-stream",
+ "commonware-utils",
+ "crossterm",
+ "ratatui",
+ "serde",
+ "serde_yaml",
+ "thiserror 2.0.18",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "commonware-p2p"
 version = "2026.11.0"
 dependencies = [
@@ -2623,6 +2658,7 @@ dependencies = [
  "commonware-parallel",
  "commonware-runtime",
  "commonware-stream",
+ "commonware-stream-wots-c",
  "commonware-utils",
  "either",
  "futures",
@@ -2877,6 +2913,8 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-blake3",
+ "commonware-cryptography-keccak",
  "commonware-cryptography-ml-dsa",
  "commonware-cryptography-ml-kem",
  "commonware-formatting",

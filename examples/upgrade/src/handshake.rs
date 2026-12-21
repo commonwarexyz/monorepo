@@ -1,4 +1,4 @@
-//! Observe which suites each connection of a node runs under.
+//! Observe the suites each node authenticates during a handshake.
 
 use crate::{
     keys::{Entries, Handshake, Network, Suite},
@@ -14,6 +14,14 @@ use std::{
     sync::Arc,
 };
 use tracing::info;
+
+#[cfg(test)]
+mod traffic;
+
+#[cfg(test)]
+use traffic::ObservedReceiver;
+#[cfg(not(test))]
+type ObservedReceiver<R> = R;
 
 /// The latest handshake between two nodes: the node that completed it, its peer, and the suite
 /// of the peer it ran under.
@@ -69,6 +77,10 @@ struct Handshakes {
 
     /// Number of handshakes completed, by what [Completed] tells of each.
     counts: HashMap<Completed, u64>,
+
+    /// Tracks which open receivers have read an authenticated record.
+    #[cfg(test)]
+    traffic: traffic::Traffic,
 }
 
 impl Connections {
@@ -102,7 +114,7 @@ impl Connections {
             era,
             ..
         } = &completed;
-        info!(%peer, ?role, handshake = ?era, own = ?own, "connected");
+        info!(%peer, ?role, handshake = ?era, own = ?own, "handshake completed");
         let mut handshakes = self.0.lock();
         handshakes
             .latest
@@ -114,9 +126,9 @@ impl Connections {
 /// Suite of one node in each era.
 type Suites = BTreeMap<PublicKey, [(Suite, Era); Era::ALL.len()]>;
 
-/// Upgrader that runs [Handshake] and records each connection it completes.
+/// Records each completed [Handshake] before lookup decides whether to install the link.
 ///
-/// Each side of a connection records it once, with the suite of its peer:
+/// Each side records the suite of its peer.
 ///
 /// ```text
 ///   A dials B     A records (A, B, Dialer, suite of B)
@@ -130,7 +142,7 @@ pub struct Observed {
 }
 
 impl Observed {
-    /// Returns an upgrader that runs `inner` and records its connections in `connections`.
+    /// Records handshakes completed by `inner` in `connections`.
     pub fn new(inner: Handshake, network: &Network, connections: Connections) -> Self {
         let entries = Entries::new(&inner);
         let suites = network
@@ -164,7 +176,14 @@ impl Observed {
 
     /// Records a handshake the local node completed with `peer` in `role`, under its `own`
     /// suite and the suite `suite` of the peer.
-    fn record(&self, peer: PublicKey, role: Role, own: &Suite, suite: Suite) {
+    fn record<R>(
+        &self,
+        peer: PublicKey,
+        role: Role,
+        own: &Suite,
+        suite: Suite,
+        receiver: R,
+    ) -> ObservedReceiver<R> {
         let local = self.inner.name();
         let completed = Completed {
             own: Self::lookup_era(&self.suites, &local, own),
@@ -173,7 +192,10 @@ impl Observed {
             peer,
             role,
         };
+        #[cfg(test)]
+        let receiver = self.connections.observe(receiver, &completed, own, &suite);
         self.connections.record(completed, suite);
+        receiver
     }
 }
 
@@ -184,7 +206,7 @@ impl Upgrader for Observed {
     type Suite = Suite;
     type Error = <Handshake as Upgrader>::Error;
     type Sender<I: Stream, O: Sink> = <Handshake as Upgrader>::Sender<I, O>;
-    type Receiver<I: Stream, O: Sink> = <Handshake as Upgrader>::Receiver<I, O>;
+    type Receiver<I: Stream, O: Sink> = ObservedReceiver<<Handshake as Upgrader>::Receiver<I, O>>;
 
     fn name(&self) -> PublicKey {
         self.inner.name()
@@ -224,7 +246,7 @@ impl Upgrader for Observed {
                 sink,
             )
             .await?;
-        self.record(peer, Role::Dialer, &own, suite);
+        let receiver = self.record(peer, Role::Dialer, &own, suite, receiver);
         Ok((own, sender, receiver))
     }
 
@@ -258,7 +280,7 @@ impl Upgrader for Observed {
             .clone()
             .listen(context, namespace, max_message_size, bouncer, stream, sink)
             .await?;
-        self.record(peer.clone(), Role::Listener, &own, suite.clone());
+        let receiver = self.record(peer.clone(), Role::Listener, &own, suite.clone(), receiver);
         Ok((peer, suite, own, sender, receiver))
     }
 }

@@ -73,7 +73,7 @@ commonware_macros::stability_scope!(BETA {
         /// Builds the suite of a [SakeCups::keyed] entry without a local signer.
         pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
             kem: K,
-            sake: sake::Legacy,
+            sake: sake::KeyedVersion,
             cups: cups::Version,
         ) -> Self {
             Self::new(sake::Suite::keyed::<P, K, H>(kem, sake), cups)
@@ -106,7 +106,7 @@ commonware_macros::stability_scope!(BETA {
             self.entry(self.handshake.named(kem, scheme), cups)
         }
 
-        /// Creates a [keyed](sake::Keyed) legacy SAKE entry with transcript hasher `H` and
+        /// Creates a [keyed](sake::Keyed) SAKE entry with transcript hasher `H` and
         /// record version `cups`.
         ///
         /// # Panics
@@ -116,7 +116,7 @@ commonware_macros::stability_scope!(BETA {
         pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
             &self,
             kem: K,
-            sake: sake::Legacy,
+            sake: sake::KeyedVersion,
             cups: cups::Version,
         ) -> cups::Entry<sake::Keyed<P, K, H>> {
             self.entry(self.handshake.keyed(kem, sake), cups)
@@ -158,10 +158,10 @@ commonware_macros::stability_scope!(BETA {
     /// assert_ne!(named.suite(&key), named.suite(&other));
     ///
     /// // A name that is the key, at SAKE V1. Every peer has the same suite.
-    /// let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-    ///     handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
-    /// assert_eq!(legacy.suite(&()), legacy.suite(&()));
-    /// assert_ne!(legacy.suite(&()), named.suite(&key));
+    /// let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///     handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+    /// assert_eq!(keyed.suite(&()), keyed.suite(&()));
+    /// assert_ne!(keyed.suite(&()), named.suite(&key));
     /// ```
     pub trait Entry: Clone {
         /// Suite a peer set registers for a peer under this entry.

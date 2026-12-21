@@ -1169,11 +1169,9 @@ mod tests {
         });
     }
 
-    /// Checks a legacy V0 link once a newer set registers V1 for the same keys: V1 ranks ahead,
-    /// so the bouncer admits the V1 pair alone. Suite 0 stands for V0 and suite 1 for V1, and
-    /// only equal versions pair.
+    /// Once a newer set registers V1 for the same keys, only a V1 pair can replace the V0 link.
     #[test]
-    fn test_legacy_link_admits_only_the_newer_version() {
+    fn test_v0_link_admits_only_the_newer_version() {
         deterministic::Runner::default().start(|mut context| async move {
             let own = [(0, 0), (1, 1)];
             let local = Local::new(&own, &[], |own: &u8, peer: &u8| own == peer);
@@ -1187,10 +1185,10 @@ mod tests {
         });
     }
 
-    /// Checks a legacy suite without a connection: the bouncer admits the peer during
-    /// the cooldown, and the reservation after the handshake refuses it for the cooldown.
+    /// During cooldown the bouncer admits a disconnected peer, but the reservation after
+    /// the handshake refuses it.
     #[test]
-    fn test_legacy_connect_without_a_link_is_refused_for_cooldown_after_the_handshake() {
+    fn test_keyed_connect_without_a_link_is_refused_for_cooldown_after_the_handshake() {
         deterministic::Runner::default().start(|mut context| async move {
             let own = [(0, 1)];
             let local = Local::new(&own, &[], |_, _| true);
