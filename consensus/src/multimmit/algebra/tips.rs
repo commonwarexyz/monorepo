@@ -686,20 +686,16 @@ impl<D: Digest> PreparedVotes<D> {
         base: BlockRef<D>,
         threshold: usize,
     ) -> Result<BlockRef<D>, Error> {
-        // Flat small-vector counting avoids BTreeMap node allocations in the common case where
-        // only a handful of distinct blocks sit above `base` on one chain.
-        let mut support: Vec<(BlockRef<D>, usize)> = Vec::new();
+        // Even a single vote can contribute a distinct block at every
+        // height above the base. Bound the cost of each update logarithmically.
+        let mut support = BTreeMap::<BlockRef<D>, usize>::new();
         for vote in &self.votes {
             let mut path = vote.chain(&self.proposals, chain)?;
             if !path.any(|block| *block == base) {
                 continue;
             }
             for block in path {
-                if let Some((_, count)) = support.iter_mut().find(|(b, _)| b == block) {
-                    *count += 1;
-                } else {
-                    support.push((*block, 1));
-                }
+                *support.entry(*block).or_default() += 1;
             }
         }
 
@@ -713,27 +709,19 @@ impl<D: Digest> PreparedVotes<D> {
     }
 
     fn max_child_support(&self, chain: ChainId, tip: BlockRef<D>) -> Result<usize, Error> {
-        let mut children: Vec<(BlockRef<D>, usize)> = Vec::new();
+        let mut children = BTreeMap::<BlockRef<D>, usize>::new();
         for vote in &self.votes {
             let mut path = vote.chain(&self.proposals, chain)?;
             if path.any(|block| *block == tip)
                 && let Some(child) = path.next()
             {
-                if let Some((_, count)) = children.iter_mut().find(|(b, _)| b == child) {
-                    *count += 1;
-                } else {
-                    children.push((*child, 1));
-                }
+                *children.entry(*child).or_default() += 1;
             }
         }
 
         // Every future carry beyond this tip must support one exact immediate child.
         // Unseen voters and Byzantine replacements can add at most unseen + f support.
-        Ok(children
-            .into_iter()
-            .map(|(_, count)| count)
-            .max()
-            .unwrap_or(0))
+        Ok(children.into_values().max().unwrap_or(0))
     }
 }
 
