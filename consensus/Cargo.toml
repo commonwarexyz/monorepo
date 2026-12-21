@@ -23,6 +23,7 @@ commonware-broadcast.workspace = true
 commonware-codec.workspace = true
 commonware-coding.workspace = true
 commonware-cryptography = { workspace = true, features = ["bls12381"] }
+commonware-cryptography-crc.workspace = true
 commonware-cryptography-faest.workspace = true
 commonware-cryptography-fn-dsa.workspace = true
 commonware-cryptography-ml-dsa.workspace = true
@@ -35,6 +36,7 @@ commonware-parallel.workspace = true
 commonware-resolver.workspace = true
 commonware-utils.workspace = true
 futures.workspace = true
+num-traits.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rand_core.workspace = true
 thiserror.workspace = true
@@ -59,7 +61,6 @@ commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-bench.workspace = true
 commonware-conformance.workspace = true
 commonware-consensus = { path = ".", features = ["mocks"] }
-commonware-cryptography-crc.workspace = true
 commonware-invariants.workspace = true
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-resolver = { workspace = true, features = ["mocks"] }
@@ -82,17 +83,24 @@ name = "marshal"
 harness = false
 path = "src/simplex/marshal/benches/bench.rs"
 
+[[bench]]
+name = "multimmit"
+harness = false
+path = "src/multimmit/benches/bench.rs"
+
 [features]
 fuzz = [ "dep:arbitrary", "mocks" ]
 mocks = [
 	"commonware-cryptography/mocks",
 	"commonware-p2p/mocks",
 	"commonware-resolver/mocks",
+	"commonware-runtime/test-utils",
 	"dep:rand_distr",
 ]
 arbitrary = [
 	"commonware-codec/arbitrary",
 	"commonware-coding/arbitrary",
+	"commonware-cryptography-crc/arbitrary",
 	"commonware-cryptography-faest/arbitrary",
 	"commonware-cryptography-fn-dsa/arbitrary",
 	"commonware-cryptography-ml-dsa/arbitrary",

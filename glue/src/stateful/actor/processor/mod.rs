@@ -35,7 +35,7 @@ use commonware_cryptography::{Digested, Digestible, certificate::Verifier as Cer
 use commonware_macros::{boxed, select};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Clock, Spawner,
+    Clock, Error as RuntimeError, Spawner,
     signal::Signal,
     telemetry::metrics::{GaugeExt, histogram::Timer},
 };
@@ -238,7 +238,7 @@ where
 #[derive(Default)]
 struct Warmer {
     /// The prefetch in progress, if any.
-    prefetch: Option<BoxFuture<'static, ()>>,
+    prefetch: Option<BoxFuture<'static, Result<(), RuntimeError>>>,
     /// Wakes the processing loop once a prefetch starts.
     waker: Option<Waker>,
 }
@@ -548,10 +548,8 @@ where
         }
     }
 
-    /// Returns a future that drives the floor prefetch of the block this processor most recently
-    /// processed, built, or rebuilt, and never completes. The prefetch reads only while the future
-    /// is polled, and is dropped once both the future and the processor are.
-    pub(super) fn warm(&self) -> impl Future<Output = ()> + Send + 'static {
+    /// Drives floor prefetches until a read fails or is interrupted.
+    pub(super) fn warm(&self) -> impl Future<Output = RuntimeError> + Send + 'static {
         self.execution.warm()
     }
 
@@ -980,16 +978,18 @@ where
         }
     }
 
-    /// Returns a future that drives the prefetch [`Self::prefetch_floors`] started and never
-    /// completes. Dropping the future leaves the prefetch to the next call.
-    fn warm(&self) -> impl Future<Output = ()> + Send + 'static {
+    /// Dropping the driver leaves the current prefetch for the next call.
+    fn warm(&self) -> impl Future<Output = RuntimeError> + Send + 'static {
         let warmer = self.warmer.clone();
         poll_fn(move |cx| {
             let mut warmer = warmer.lock();
             if let Some(prefetch) = warmer.prefetch.as_mut()
-                && prefetch.as_mut().poll(cx).is_ready()
+                && let Poll::Ready(result) = prefetch.as_mut().poll(cx)
             {
                 warmer.prefetch = None;
+                if let Err(error) = result {
+                    return Poll::Ready(error);
+                }
             }
             if warmer.prefetch.is_none()
                 && !warmer
@@ -2592,6 +2592,7 @@ mod tests {
             let (release, released) = oneshot::channel::<()>();
             execution.warmer.lock().prefetch = Some(Box::pin(async move {
                 let _ = released.await;
+                Ok(())
             }));
             execution.prefetch_floors(&merkleized);
             let mut warm = std::pin::pin!(execution.warm());

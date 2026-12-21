@@ -1,8 +1,7 @@
 //! Cryptographic primitives for generating and verifying certificates.
 //!
-//! This module provides the [`Verifier`], [`Roster`] and [`Scheme`] traits and implementations
-//! for producing signatures, validating them (individually or in batches), assembling
-//! certificates, and verifying recovered certificates.
+//! [`Verifier`], [`Roster`], [`Scheme`] and [`Bundler`] cover certificate verification,
+//! committee membership, signing and bundling attestations across subjects.
 //!
 //! Each trait extends the one before it, and a consumer asks for the first one that has what it
 //! uses:
@@ -15,6 +14,8 @@
 //!      ^       holder's own place among them
 //!   Scheme     signs, verifies attestations and       votes
 //!              assembles certificates
+//!      ^
+//!   Bundler    combines attestations across subjects  verifies votes on different messages
 //! ```
 //!
 //! A type implements only the traits it can honour. A verifier of the certificates of several
@@ -64,6 +65,11 @@
 //! The [`Scheme::is_attributable()`] associated function signals whether evidence can be safely
 //! exposed to third parties.
 //!
+//! # Bundling Attestations
+//!
+//! A certificate shows that a quorum signed the same subject. [`Bundler`] combines
+//! attestations from distinct signers even when they signed different subjects.
+//!
 //! # Names vs Signing Keys
 //!
 //! A participant has a name and a signing key. The name gives the participant its position in
@@ -92,7 +98,7 @@ use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Read, ReadExt, Write, types::lazy::Lazy, varint::UInt,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -631,6 +637,216 @@ where
     Err(result)
 }
 
+/// A signer and the subject it attested to in a bundle.
+///
+/// `known` may carry an attestation that the caller already verified for this exact scheme
+/// configuration (derived namespace and participant-to-key mapping), `signer`, and `subject`.
+/// A different signer or an undecodable known signature invalidates the claim.
+#[derive(Clone, Debug)]
+pub struct Term<'a, S: Scheme, D: Digest> {
+    /// Index of the signer inside the participant set.
+    pub signer: Participant,
+    /// Subject the signer attested to.
+    pub subject: S::Subject<'a, D>,
+    /// An attestation that the caller already verified for this exact scheme configuration
+    /// (derived namespace and participant-to-key mapping), `signer`, and `subject`.
+    pub known: Option<&'a Attestation<S>>,
+}
+
+/// An attestation or bundle to verify with [`Bundler::verify_claims`].
+#[derive(Clone, Debug)]
+pub enum Claim<'i, 'a, S: Bundler, D: Digest> {
+    /// A standalone attestation. Its signature is always checked.
+    Attestation {
+        /// Subject the attestation is for.
+        subject: S::Subject<'a, D>,
+        /// Attestation to verify.
+        attestation: &'i Attestation<S>,
+    },
+    /// A bundle over one or more terms.
+    Bundle {
+        /// Terms of the bundle, in the order it was built.
+        terms: &'i [Term<'a, S, D>],
+        /// Bundle to verify.
+        bundle: &'i S::Bundle,
+    },
+}
+
+/// A [`Scheme`] that bundles attestations from distinct signers across subjects.
+///
+/// A certificate authenticates a quorum over one subject. A bundle can cover several
+/// subjects, with one term per distinct signer. Callers supply the terms in assembly order
+/// and check the quorum and structure their protocol requires.
+///
+/// # Signer Attribution
+///
+/// Under the scheme's key registration assumptions, a bundle binds each honest
+/// signer to its subject. Schemes that list signatures authenticate each listed
+/// signature individually. Other schemes may authenticate only the bundle as a whole.
+/// Callers that need evidence of individual participation must retain and verify
+/// the corresponding attestation.
+///
+/// # Known Attestations
+///
+/// A [`Term`] may carry an attestation the caller already verified for this exact scheme
+/// configuration (derived namespace and participant-to-key mapping), signer, and subject.
+/// A claim is invalid if a known attestation names another signer or its signature
+/// fails to decode.
+///
+/// For schemes that list signatures, equal signatures must verify identically for
+/// the same key and subject. These schemes skip verification when the listed
+/// signature equals the known one and verify any other signature.
+///
+/// Verify each input independently before reusing it as [`Term::known`]. The verdict
+/// must be the same for every subset of verified inputs.
+///
+/// # Example
+///
+/// ```rust
+/// use bytes::Bytes;
+/// use commonware_cryptography::{
+///     Signer as _,
+///     certificate::{Bundler as _, Scheme as _, Subject, Term},
+///     ed25519, impl_certificate_ed25519,
+///     sha256::Digest,
+/// };
+/// use commonware_math::algebra::Random;
+/// use commonware_parallel::Sequential;
+/// use commonware_utils::{N3f1, TryCollect as _, non_empty, ordered::Set, test_rng};
+///
+/// /// A vote for a numbered proposal.
+/// #[derive(Clone, Debug)]
+/// pub struct Vote(u64);
+///
+/// impl Subject for Vote {
+///     type Namespace = Vec<u8>;
+///
+///     fn namespace<'a>(&self, derived: &'a Vec<u8>) -> &'a [u8] {
+///         derived
+///     }
+///
+///     fn message(&self) -> Bytes {
+///         Bytes::copy_from_slice(&self.0.to_be_bytes())
+///     }
+/// }
+///
+/// impl_certificate_ed25519!(Vote, Vec<u8>, N3f1);
+///
+/// let mut rng = test_rng();
+/// let keys: Vec<_> = (0..3).map(|_| ed25519::PrivateKey::random(&mut rng)).collect();
+/// let participants: Set<_> = keys.iter().map(|key| key.public_key()).try_collect().unwrap();
+/// let participants = commonware_utils::ordered::BiMap::from(participants);
+/// let schemes: Vec<_> = keys
+///     .into_iter()
+///     .map(|key| Scheme::signer(b"votes", participants.clone(), key).unwrap())
+///     .collect();
+///
+/// // Each signer votes for a different proposal, and one bundle carries every vote.
+/// let votes: Vec<_> = schemes
+///     .iter()
+///     .zip(0..)
+///     .map(|(scheme, proposal)| scheme.sign::<Digest>(Vote(proposal)).unwrap())
+///     .collect();
+/// let bundle = schemes[0].bundle(non_empty![@&votes]).unwrap();
+///
+/// // The verifier checked the first vote before receiving the bundle.
+/// let verifier = Scheme::verifier(b"votes", participants);
+/// assert!(verifier.verify_attestation::<_, Digest>(&mut rng, Vote(0), &votes[0], &Sequential));
+///
+/// // Rebuild every term, including the one whose signature can be reused.
+/// let terms: Vec<Term<'_, Scheme<ed25519::PublicKey>, Digest>> = votes
+///     .iter()
+///     .zip(0..)
+///     .map(|(vote, proposal)| Term {
+///         signer: vote.signer,
+///         subject: Vote(proposal),
+///         known: (proposal == 0).then_some(vote),
+///     })
+///     .collect();
+/// assert!(verifier.verify_bundle(&mut rng, &terms, &bundle, &Sequential));
+/// ```
+pub trait Bundler: Scheme {
+    /// The value verified against an ordered list of terms.
+    type Bundle: Clone + Debug + Eq + Hash + Send + Sync + Codec;
+
+    /// Combines a non-empty stream of attestations in term order.
+    ///
+    /// Inputs may be unverified. Call [`Self::verify_bundle`] to authenticate the result. Returns
+    /// [`AssemblyError::UnknownSigner`], [`AssemblyError::DuplicateSigner`], or
+    /// [`AssemblyError::MalformedSignature`] for the first attestation that violates the
+    /// corresponding requirement.
+    fn bundle<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Bundle, AssemblyError>
+    where
+        I: Iterator<Item = &'a Attestation<Self>>;
+
+    /// Verifies a bundle against its terms in assembly order.
+    ///
+    /// The terms must name at least one participant and each participant at most once.
+    /// The caller must have independently verified each [`Term::known`] for its signer
+    /// and subject under this scheme's keys and namespace.
+    fn verify_bundle<R, D>(
+        &self,
+        rng: &mut R,
+        terms: &[Term<'_, Self, D>],
+        bundle: &Self::Bundle,
+        strategy: &impl Strategy,
+    ) -> bool
+    where
+        R: CryptoRng,
+        D: Digest;
+
+    /// Verifies attestations and bundles, returning one verdict per claim in input order.
+    ///
+    /// Each verdict must match the result of verifying that claim individually with
+    /// `verify_attestation` or `verify_bundle`. A bundle counts as one claim.
+    fn verify_claims<R, D>(
+        &self,
+        rng: &mut R,
+        claims: &[Claim<'_, '_, Self, D>],
+        strategy: &impl Strategy,
+    ) -> Vec<bool>
+    where
+        R: CryptoRng,
+        D: Digest,
+    {
+        claims
+            .iter()
+            .map(|claim| match claim {
+                Claim::Attestation {
+                    subject,
+                    attestation,
+                } => self.verify_attestation::<_, D>(rng, subject.clone(), attestation, strategy),
+                Claim::Bundle { terms, bundle } => self.verify_bundle(rng, terms, bundle, strategy),
+            })
+            .collect()
+    }
+
+    /// Returns an upper bound on the encoded size of a bundle that decodes under
+    /// [`Self::bundle_codec_config`] for at most `terms` terms.
+    fn max_bundle_size(terms: u32) -> usize;
+
+    /// Encoding configuration for decoding a bundle over at most `terms` terms.
+    fn bundle_codec_config(terms: u32) -> <Self::Bundle as Read>::Cfg;
+}
+
+/// Returns whether `terms` is non-empty and names distinct members of `participants`.
+pub(crate) fn distinct_terms<P, S: Scheme, D: Digest>(
+    participants: &Set<P>,
+    terms: &[Term<'_, S, D>],
+) -> bool {
+    !terms.is_empty()
+        && Signers::try_from((participants, terms.iter().map(|term| term.signer))).is_ok()
+}
+
+/// Returns the upper bound on the encoded size of a list of at most `terms` signatures of
+/// `signature_size` bytes, saturating at [`usize::MAX`] if unrepresentable.
+pub(crate) fn max_listed_size(terms: u32, signature_size: usize) -> usize {
+    let terms: usize = Widen::widen(terms);
+    terms
+        .saturating_mul(signature_size)
+        .saturating_add(UInt::<u32>::MAX_ENCODE_SIZE)
+}
+
 /// A handle returned by a [`Provider`] for one scope.
 ///
 /// It always verifies the certificates of the scope. It gives out the value it holds only when
@@ -789,19 +1005,27 @@ impl Signers {
         participants: u32,
         signers: impl IntoIterator<Item = Participant>,
     ) -> Result<Self, AssemblyError> {
-        let mut bitmap = BitMap::zeroes(u64::from(participants));
+        let mut result = Self {
+            bitmap: BitMap::zeroes(u64::from(participants)),
+        };
         for signer in signers.into_iter() {
-            let index = u64::from(signer.get());
-            if index >= bitmap.len() {
-                return Err(AssemblyError::UnknownSigner(signer));
-            }
-            if bitmap.get(index) {
-                return Err(AssemblyError::DuplicateSigner(signer));
-            }
-            bitmap.set(index, true);
+            result.insert(signer)?;
         }
 
-        Ok(Self { bitmap })
+        Ok(result)
+    }
+
+    /// Marks `signer`, rejecting an index outside the participant set or already marked.
+    pub(crate) fn insert(&mut self, signer: Participant) -> Result<(), AssemblyError> {
+        let index = u64::from(signer.get());
+        if index >= self.bitmap.len() {
+            return Err(AssemblyError::UnknownSigner(signer));
+        }
+        if self.bitmap.get(index) {
+            return Err(AssemblyError::DuplicateSigner(signer));
+        }
+        self.bitmap.set(index, true);
+        Ok(())
     }
 
     /// Requires at least `required` signers in an already validated set.
@@ -835,9 +1059,10 @@ impl Signers {
 
 /// Returns an upper bound on the encoded size of a certificate with a signer bitmap over at most
 /// `participants` participants and one `signature_size`-byte signature per signer.
+/// Saturates at [`usize::MAX`] if the bound is unrepresentable.
 pub(crate) fn max_individual_certificate_size(participants: u32, signature_size: usize) -> usize {
     Signers::max_encode_size(participants)
-        + max_items_size(Widen::widen(participants), signature_size)
+        .saturating_add(max_listed_size(participants, signature_size))
 }
 
 /// Builds [`Signers`] using the participant set as the valid signer-index range.
@@ -1028,7 +1253,7 @@ pub mod individual;
 #[cfg(feature = "std")]
 pub mod indexed;
 
-#[cfg(feature = "mocks")]
+#[cfg(any(test, feature = "mocks"))]
 pub mod mocks;
 
 /// Re-exports used by the certificate macros so invoking crates need no extra imports.
@@ -1120,8 +1345,19 @@ mod tests {
         let n: usize = Widen::widen(u32::MAX);
         assert_eq!(
             max_individual_certificate_size(u32::MAX, Signature::SIZE),
-            u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE + n * Signature::SIZE,
+            (u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE)
+                .saturating_add(n.saturating_mul(Signature::SIZE)),
         );
+    }
+
+    #[test]
+    fn individual_certificate_bound_saturates_on_overflow() {
+        assert_eq!(
+            max_individual_certificate_size(2, usize::MAX / 2 + 1),
+            usize::MAX
+        );
+        let signatures = usize::MAX - MAX_U32_VARINT_SIZE;
+        assert_eq!(max_individual_certificate_size(1, signatures), usize::MAX);
     }
 
     #[test]
@@ -2521,6 +2757,94 @@ mod tests {
                 vec![Participant::new(2), Participant::new(3)],
             ]
         );
+    }
+
+    #[test]
+    fn test_max_listed_size() {
+        let prefix = UInt::<u32>::MAX_ENCODE_SIZE;
+        assert_eq!(max_listed_size(0, 64), prefix);
+        assert_eq!(max_listed_size(10, 64), 10 * 64 + prefix);
+
+        // Multiplication overflow saturates at usize::MAX.
+        assert_eq!(max_listed_size(u32::MAX, usize::MAX / 2), usize::MAX);
+        assert_eq!(max_listed_size(2, (usize::MAX / 2) + 1), usize::MAX);
+
+        // Addition overflow from the length prefix saturates at usize::MAX.
+        let exact_max = usize::MAX - prefix;
+        assert_eq!(max_listed_size(1, exact_max), usize::MAX);
+        assert_eq!(max_listed_size(1, exact_max + 1), usize::MAX);
+        assert_eq!(max_listed_size(1, usize::MAX), usize::MAX);
+    }
+
+    /// Regression test: exported certificate macros must expand without `Vec` in scope.
+    #[no_implicit_prelude]
+    #[allow(dead_code)]
+    mod no_vec_in_scope {
+        use ::bytes;
+        use ::commonware_codec;
+        use ::commonware_parallel;
+        use ::commonware_utils;
+        use ::core::prelude::rust_2021::*;
+        use ::rand_core;
+
+        #[derive(Clone, Debug)]
+        pub struct EmptyNamespace;
+
+        impl crate::certificate::Namespace for EmptyNamespace {
+            fn derive(_namespace: &[u8]) -> Self {
+                Self
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        pub struct EmptySubject;
+
+        impl crate::certificate::Subject for EmptySubject {
+            type Namespace = EmptyNamespace;
+
+            fn namespace<'a>(&self, _derived: &'a Self::Namespace) -> &'a [u8] {
+                b""
+            }
+
+            fn message(&self) -> bytes::Bytes {
+                bytes::Bytes::new()
+            }
+        }
+
+        mod ed25519 {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_ed25519!(EmptySubject, EmptyNamespace, commonware_utils::N3f1);
+        }
+
+        #[::commonware_macros::stability(ALPHA)]
+        mod secp256r1 {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_secp256r1!(
+                EmptySubject,
+                EmptyNamespace,
+                commonware_utils::N3f1
+            );
+        }
+
+        mod mock {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_mock!(EmptySubject, EmptyNamespace, commonware_utils::N3f1);
+        }
     }
 
     #[cfg(feature = "arbitrary")]

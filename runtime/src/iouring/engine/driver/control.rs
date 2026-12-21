@@ -42,8 +42,8 @@ impl Control {
     /// Stage the entry. The underlying push panics if the queue is full.
     #[inline]
     pub(super) fn push(self, submission: &mut SubmissionQueue<'_>) {
-        // SAFETY: AsyncCancel matches operations by their user_data value.
-        // Neither it nor NOP references userspace memory or a descriptor.
+        // SAFETY: A cancel identifies its target by `user_data`. Neither a
+        // cancel nor a NOP references userspace memory or a descriptor.
         unsafe { submission.push(&self.0) };
     }
 }

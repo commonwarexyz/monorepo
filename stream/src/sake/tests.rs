@@ -3,6 +3,7 @@ use crate::{
     Entry as _, Handshake as _, SakeCups, SakeCupsSuite,
     cups::{self, Cups},
     sake::{
+        KeyedVersion::{V0, V1},
         X25519,
         test_utils::{
             Outcome, Paired, admitted, counted, handshake, paired, relayed, upgrade, upgrade_paired,
@@ -17,6 +18,8 @@ use commonware_cryptography::{
     secp256r1::{recoverable, standard as secp256r1},
     transcript::Version as Framing,
 };
+use commonware_cryptography_blake3::Blake3 as NativeBlake3;
+use commonware_cryptography_keccak::{Keccak256 as NativeKeccak256, Sha3_256 as NativeSha3_256};
 use commonware_cryptography_ml_dsa as ml_dsa;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use commonware_cryptography_ml_kem::MlKem768;
@@ -72,8 +75,8 @@ fn multi(name: Name, peer: u64, kinds: &[TestKind]) -> Sake<Name> {
     )
 }
 
-/// Returns the suite of a peer named by its Ed25519 key at the legacy `version`.
-fn keyed(version: Legacy) -> Suite {
+/// Returns the suite of a peer named by its Ed25519 key at `version`.
+fn keyed(version: KeyedVersion) -> Suite {
     Suite::keyed::<ed25519::PublicKey, _, Blake3>(X25519, version)
 }
 
@@ -117,7 +120,7 @@ fn assert_rejected<S, N>(outcome: Outcome<S, N>) {
 fn endpoint<H: Hasher>(
     local: u64,
     peer: u64,
-    legacy: Option<Legacy>,
+    keyed_version: Option<KeyedVersion>,
     record: cups::Version,
 ) -> (SakeCups<Name, ChaCha20Poly1305>, SakeCupsSuite) {
     // Both peers use Ed25519 over X25519 and the same registry entry.
@@ -126,7 +129,7 @@ fn endpoint<H: Hasher>(
     let transport = SakeCups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
 
     // Only the V2 entry carries the peer's key.
-    let suite = legacy.map_or_else(
+    let suite = keyed_version.map_or_else(
         || {
             transport
                 .named::<Name, _, H>(X25519, 7, record)
@@ -144,17 +147,23 @@ fn endpoint<H: Hasher>(
 /// Matching peers authenticate and open a record in each direction.
 #[rstest]
 // Both peers use the original Keccak padding.
-#[case::keccak256(PhantomData::<Keccak256>)]
+#[case::keccak256(PhantomData::<(Keccak256, Keccak256)>)]
 // Both peers use FIPS 202 padding.
-#[case::sha3_256(PhantomData::<Sha3_256>)]
-fn test_sake_cups_transcript_hasher<H: Hasher>(
-    #[case] _hasher: PhantomData<H>,
-    #[values(Some(Legacy::V0), Some(Legacy::V1), None)] legacy: Option<Legacy>,
+#[case::sha3_256(PhantomData::<(Sha3_256, Sha3_256)>)]
+// BLAKE3 must produce the same keyed branches across providers.
+#[case::native_blake3(PhantomData::<(Blake3, NativeBlake3)>)]
+// The native Keccak dialer must agree with the listener's digest and expander.
+#[case::native_keccak256(PhantomData::<(NativeKeccak256, Keccak256)>)]
+// The native SHA3 listener must also open records from the other provider.
+#[case::native_sha3_256(PhantomData::<(Sha3_256, NativeSha3_256)>)]
+fn test_sake_cups_transcript_hasher<D: Hasher, L: Hasher>(
+    #[case] _hashers: PhantomData<(D, L)>,
+    #[values(Some(V0), Some(V1), None)] keyed_version: Option<KeyedVersion>,
     #[values(cups::Version::V0, cups::Version::V1)] record: cups::Version,
 ) {
     // Construct each suite on the peer that uses it.
-    let (dialer, dialed) = endpoint::<H>(0, 1, legacy, record);
-    let (listener, accepted) = endpoint::<H>(1, 0, legacy, record);
+    let (dialer, dialed) = endpoint::<D>(0, 1, keyed_version, record);
+    let (listener, accepted) = endpoint::<L>(1, 0, keyed_version, record);
 
     // Verify the authenticated name and suite as well as both traffic keys.
     let (name, used, delivered) = upgrade(dialer, key(1), dialed, listener, vec![accepted.clone()]);
@@ -213,11 +222,11 @@ fn test_suite_selects_transcript_hasher() {
 #[case::keccak_and_sha3(PhantomData::<(Keccak256, Sha3_256)>)]
 fn test_transcript_hasher_mismatch<D: Hasher, L: Hasher>(
     #[case] _hashers: PhantomData<(D, L)>,
-    #[values(Some(Legacy::V0), Some(Legacy::V1), None)] legacy: Option<Legacy>,
+    #[values(Some(V0), Some(V1), None)] keyed_version: Option<KeyedVersion>,
 ) {
     // Change only the listener's hasher.
-    let (dialer, dialed) = endpoint::<D>(0, 1, legacy, cups::Version::V1);
-    let (listener, accepted) = endpoint::<L>(1, 0, legacy, cups::Version::V1);
+    let (dialer, dialed) = endpoint::<D>(0, 1, keyed_version, cups::Version::V1);
+    let (listener, accepted) = endpoint::<L>(1, 0, keyed_version, cups::Version::V1);
     let (outcome, read) = counted(
         dialer.handshake,
         key(1),
@@ -226,8 +235,8 @@ fn test_transcript_hasher_mismatch<D: Hasher, L: Hasher>(
         vec![accepted.handshake().clone()],
     );
 
-    // Legacy peers check the Syn. A V2 listener stops at the claim.
-    if legacy.is_some() {
+    // V0 and V1 peers check the Syn. A V2 listener stops at the claim.
+    if keyed_version.is_some() {
         assert_rejected(outcome);
     } else {
         assert!(outcome.0.is_err());
@@ -267,10 +276,10 @@ fn test_v2_rehashed_claim_fails_signature<H: Hasher>(#[case] _dialer: PhantomDat
 }
 
 /// Checks that a multi-configuration peer and a single-configuration peer, each named by its key,
-/// connect at each legacy version, whichever dials.
+/// connect at both V0 and V1, whichever dials.
 #[rstest]
 fn test_keyed_peers_connect_at_each_version(
-    #[values(Legacy::V0, Legacy::V1)] version: Legacy,
+    #[values(V0, V1)] version: KeyedVersion,
     #[values(true, false)] multi_dials: bool,
 ) {
     let kinds = [TestKind::Secp256r1, TestKind::Ed25519];
@@ -319,17 +328,16 @@ fn test_named_suites_connect(
 /// that carries that key, and rejects a keyed suite at V0 or V1.
 #[rstest]
 fn test_named_peer_requires_v2_for_keyed_peer(
-    #[values(Some(Legacy::V0), Some(Legacy::V1), None)] legacy: Option<Legacy>,
+    #[values(Some(V0), Some(V1), None)] keyed_version: Option<KeyedVersion>,
     #[values(false, true)] label_dials: bool,
 ) {
     let kinds = [TestKind::Ed25519];
     let by_label = multi(label(0), 0, &kinds);
     let by_key = multi(key(1), 1, &kinds);
 
-    // The suite of the peer named by its key 1: keyed at a legacy version, and with the key
-    // under V2.
-    let of_key = legacy.map_or_else(|| named_suite(1, TestKind::Ed25519), keyed);
-    let expects_ok = legacy.is_none();
+    // V2 carries the key in the suite. V0 and V1 take it from the name.
+    let of_key = keyed_version.map_or_else(|| named_suite(1, TestKind::Ed25519), keyed);
+    let expects_ok = keyed_version.is_none();
     if label_dials {
         let outcome = handshake(
             by_label,
@@ -366,15 +374,11 @@ fn test_named_peer_requires_v2_for_keyed_peer(
     named_suite(1, TestKind::Secp256r1),
     named_suite(0, TestKind::Secp256r1)
 )]
-#[case::second(keyed(Legacy::V1), keyed(Legacy::V1))]
-#[case::last(keyed(Legacy::V0), keyed(Legacy::V0))]
+#[case::second(keyed(V1), keyed(V1))]
+#[case::last(keyed(V0), keyed(V0))]
 fn test_listener_runs_the_suite_the_dialer_used(#[case] dialed: Suite, #[case] used: Suite) {
     let kinds = [TestKind::Ed25519, TestKind::Secp256r1];
-    let accepted = vec![
-        named_suite(0, TestKind::Secp256r1),
-        keyed(Legacy::V1),
-        keyed(Legacy::V0),
-    ];
+    let accepted = vec![named_suite(0, TestKind::Secp256r1), keyed(V1), keyed(V0)];
     let outcome = handshake(
         multi(key(0), 0, &kinds),
         key(1),
@@ -397,7 +401,7 @@ fn test_listener_tells_v2_from_v1(
         if v2 {
             named_suite(peer, TestKind::Ed25519)
         } else {
-            keyed(Legacy::V1)
+            keyed(V1)
         }
     };
     let outcome = handshake(
@@ -509,14 +513,14 @@ fn test_claim_separates_v2_from_v0_and_v1() {
         Suite::named::<_, _, Blake3>(secp256r1::PrivateKey::from_seed(0).public_key(), X25519, 1);
 
     // V0 and V1 dialers each connect under the keyed suite of their version.
-    for version in [Legacy::V0, Legacy::V1] {
+    for version in [V0, V1] {
         let expected = keyed(version);
         let outcome = handshake(
             multi(key(0), 0, &kinds),
             key(1),
             expected.clone(),
             multi(key(1), 1, &kinds),
-            vec![labeled_secp.clone(), keyed(Legacy::V1), keyed(Legacy::V0)],
+            vec![labeled_secp.clone(), keyed(V1), keyed(V0)],
         );
         assert_connected(outcome, &key(0), &expected);
     }
@@ -527,7 +531,7 @@ fn test_claim_separates_v2_from_v0_and_v1() {
         key(1),
         Suite::named::<_, _, Blake3>(key(1), X25519, 5),
         multi(key(1), 1, &kinds),
-        vec![keyed(Legacy::V1), keyed(Legacy::V0)],
+        vec![keyed(V1), keyed(V0)],
     );
     assert!(dialed.is_err());
     assert!(matches!(listened, Err(Error::UnacceptedScheme(Some(5)))));
@@ -537,7 +541,7 @@ fn test_claim_separates_v2_from_v0_and_v1() {
     let ((dialed, listened), read) = counted(
         multi(key(0), 0, &kinds),
         key(1),
-        keyed(Legacy::V1),
+        keyed(V1),
         multi(key(1), 1, &kinds),
         vec![Suite::named::<_, _, Blake3>(key(0), X25519, 1)],
     );
@@ -554,7 +558,7 @@ fn test_claim_separates_v2_from_v0_and_v1() {
 #[case::empty(0)]
 // One byte short of a name.
 #[case::short(Name::SIZE - 1)]
-// A name. The listener runs the legacy path and waits for a `Syn`, and the stream is closed.
+// A name alone selects V0 or V1. The stream closes while the listener waits for a `Syn`.
 #[case::name(Name::SIZE)]
 // A name and a scheme byte with no key hashes.
 #[case::name_and_scheme(Name::SIZE + 1)]
@@ -589,7 +593,7 @@ fn test_listen_checks_the_prelude_length(#[case] len: usize) {
                 |name| {
                     assert_eq!(name, key(0));
                     asked.store(true, Ordering::Relaxed);
-                    async move { vec![(keyed(Legacy::V1), ())].into() }
+                    async move { vec![(keyed(V1), ())].into() }
                 },
                 &mut listener_stream,
                 &mut listener_sink,
@@ -617,7 +621,7 @@ fn test_listen_checks_the_prelude_length(#[case] len: usize) {
 /// Checks that a listener that reads a V2 claim does not touch an accepted suite of another
 /// version that cannot resolve.
 #[test]
-fn test_v2_claim_ignores_a_legacy_suite_that_cannot_resolve() {
+fn test_v2_claim_ignores_a_keyed_suite_that_cannot_resolve() {
     let kinds = [TestKind::Ed25519, TestKind::Secp256r1];
     let outcome = handshake(
         multi(label(0), 0, &kinds),
@@ -625,7 +629,7 @@ fn test_v2_claim_ignores_a_legacy_suite_that_cannot_resolve() {
         Suite::named::<_, _, Blake3>(key(1), X25519, 7),
         multi(label(1), 1, &kinds),
         vec![
-            Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, Legacy::V1),
+            Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, V1),
             Suite::named::<_, _, Blake3>(key(0), X25519, 7),
         ],
     );
@@ -765,11 +769,7 @@ fn test_listener_checks_only_the_claimed_version(#[case] v2: bool) {
 
     // Dial under the version the listener prefers less.
     let suite = |peer, v2: bool| {
-        if v2 {
-            labeled(peer, 7)
-        } else {
-            keyed(Legacy::V1)
-        }
+        if v2 { labeled(peer, 7) } else { keyed(V1) }
     };
     let accepted = vec![suite(0, !v2), suite(0, v2)];
     let outcome = handshake(dialer, key(1), suite(1, v2), listener, accepted.clone());
@@ -821,9 +821,9 @@ fn assert_paired(outcome: Paired<Suite, Suite, Name>, dialer: &Name) -> (Suite, 
 /// and the own suite, or `None` when no signer can run.
 #[rstest]
 // V0 and V1 run as the key the name encodes, whatever the default signer.
-#[case::v0(keyed(Legacy::V0), None, Some((0, keyed(Legacy::V0))))]
-#[case::v1(keyed(Legacy::V1), None, Some((0, keyed(Legacy::V1))))]
-#[case::v1_given(keyed(Legacy::V1), Some(keyed(Legacy::V1)), Some((0, keyed(Legacy::V1))))]
+#[case::v0(keyed(V0), None, Some((0, keyed(V0))))]
+#[case::v1(keyed(V1), None, Some((0, keyed(V1))))]
+#[case::v1_given(keyed(V1), Some(keyed(V1)), Some((0, keyed(V1))))]
 // V2 with no own suite runs as the default signer, although the name encodes key 0.
 #[case::v2_default_signer(labeled(1, 7), None, Some((10, labeled(10, 7))))]
 // V2 with an own suite runs as the key it names.
@@ -852,7 +852,7 @@ fn test_own_suite_chooses_the_signer(
 /// Checks that a peer named by a label runs no V0 or V1 suite without an own suite, whatever
 /// keys it holds.
 #[rstest]
-fn test_a_label_has_no_legacy_own_suite(#[values(Legacy::V0, Legacy::V1)] version: Legacy) {
+fn test_a_label_has_no_keyed_own_suite(#[values(V0, V1)] version: KeyedVersion) {
     let handshake = holding(label(0), &[0, 10]);
     let chosen = handshake
         .identity
@@ -1048,7 +1048,7 @@ fn test_clones_share_their_signers() {
 #[case::skipped(
     vec![
         labeled(1, 3),
-        keyed(Legacy::V1),
+        keyed(V1),
         Suite::named::<_, _, Blake3>(secp256r1::PrivateKey::from_seed(1).public_key(), X25519, 7),
         labeled(99, 7),
         labeled(1, 7),
@@ -1309,7 +1309,7 @@ fn test_dialer_without_an_own_suite() {
     assert_eq!(suite, labeled(10, 7));
 
     // The listener lists an own suite that runs V2, which names no key for V0 or V1.
-    for version in [Legacy::V0, Legacy::V1] {
+    for version in [V0, V1] {
         let outcome = paired(
             holding(key(0), &[0, 10]),
             key(1),
@@ -1340,9 +1340,9 @@ impl Sink for Unwritten {
 /// The dialer holds keys 0 and 10, so the key each own suite names is held.
 #[rstest]
 #[case::other_scheme(labeled(1, 7), labeled(0, 3))]
-#[case::legacy_for_v2(labeled(1, 7), keyed(Legacy::V1))]
-#[case::v2_for_legacy(keyed(Legacy::V1), labeled(0, 7))]
-#[case::other_legacy(keyed(Legacy::V1), keyed(Legacy::V0))]
+#[case::keyed_for_v2(labeled(1, 7), keyed(V1))]
+#[case::v2_for_keyed(keyed(V1), labeled(0, 7))]
+#[case::other_keyed(keyed(V1), keyed(V0))]
 #[case::other_configuration(
     labeled(1, 7),
     Suite::named::<_, _, Blake3>(secp256r1::PrivateKey::from_seed(0).public_key(), X25519, 7)
@@ -1371,7 +1371,7 @@ fn test_dial_panics_on_an_own_suite_that_does_not_pair(#[case] suite: Suite, #[c
 /// with the suite of the peer and names a key no signer holds. The dialer holds keys 0 and 10.
 #[rstest]
 #[case::unheld_key(key(0), labeled(1, 7), labeled(99, 7))]
-#[case::unheld_legacy_name(label(0), keyed(Legacy::V1), keyed(Legacy::V1))]
+#[case::unheld_keyed_name(label(0), keyed(V1), keyed(V1))]
 fn test_dial_with_an_own_suite_it_cannot_run_sends_nothing(
     #[case] name: Name,
     #[case] suite: Suite,
@@ -1455,17 +1455,17 @@ fn test_pairs() {
     };
     let cases = [
         // One configuration and one version pair.
-        (keyed(Legacy::V0), keyed(Legacy::V0), true),
-        (keyed(Legacy::V1), keyed(Legacy::V1), true),
+        (keyed(V0), keyed(V0), true),
+        (keyed(V1), keyed(V1), true),
         (labeled(0, 7), labeled(1, 7), true),
         (labeled(0, 7), labeled(0, 7), true),
         (secp_named(0), secp_named(1), true),
         // Another version or scheme byte does not.
-        (keyed(Legacy::V0), keyed(Legacy::V1), false),
+        (keyed(V0), keyed(V1), false),
         (labeled(0, 3), labeled(0, 7), false),
-        (labeled(0, 7), keyed(Legacy::V1), false),
+        (labeled(0, 7), keyed(V1), false),
         // Another configuration does not.
-        (secp(Legacy::V1), keyed(Legacy::V1), false),
+        (secp(V1), keyed(V1), false),
         (secp_named(0), labeled(0, 7), false),
         (
             Suite::named::<_, _, Sha3_256>(key(0), X25519, 7),
@@ -1473,8 +1473,8 @@ fn test_pairs() {
             false,
         ),
         (
-            Suite::keyed::<Name, _, Keccak256>(X25519, Legacy::V1),
-            keyed(Legacy::V1),
+            Suite::keyed::<Name, _, Keccak256>(X25519, V1),
+            keyed(V1),
             false,
         ),
     ];
@@ -1608,7 +1608,7 @@ fn relay(relay: Relay) -> Outcome<(), Name> {
     // The dialer registers the dialed name with the listener's key, and the listener
     // registers the claimed name with the dialer's key.
     let (toward, from) = if matches!(relay, Relay::Squatted) {
-        (keyed(Legacy::V1), keyed(Legacy::V1))
+        (keyed(V1), keyed(V1))
     } else {
         (
             Suite::named::<_, _, Blake3>(key(1), X25519, 0),
@@ -1647,7 +1647,7 @@ fn test_a_relay_between_names_is_rejected(
 }
 
 /// Checks that transport V1 handshakes accept a name carrying another key type's canonical
-/// bytes (for opaque-name `lookup` rollouts), while legacy `sign`/`verify` require `N` to match
+/// bytes (for opaque-name `lookup` rollouts), while keyed `sign`/`verify` require `N` to match
 /// the configuration's public key type so untagged discovery records keep one signature width.
 #[test]
 fn test_a_peer_is_keyed_per_configuration() {
@@ -1656,7 +1656,7 @@ fn test_a_peer_is_keyed_per_configuration() {
     type Wide = secp256r1::PublicKey;
     let name = |key: recoverable::PublicKey| Wide::decode(Copying(&key.encode())).unwrap();
     let signer = recoverable::PrivateKey::from_seed;
-    let v1_recoverable = Suite::keyed::<recoverable::PublicKey, _, Blake3>(X25519, Legacy::V1);
+    let v1_recoverable = Suite::keyed::<recoverable::PublicKey, _, Blake3>(X25519, V1);
     let dialer = || {
         Sake::new(
             Identity::new(name(signer(0).public_key())).with::<Blake3>(signer(0), X25519),
@@ -1667,7 +1667,7 @@ fn test_a_peer_is_keyed_per_configuration() {
 
     // A name of another type than the key creates the keyed entry when its bytes encode a key
     // the handshake holds.
-    let entry = dialer().keyed::<recoverable::PublicKey, _, Blake3>(X25519, Legacy::V1);
+    let entry = dialer().keyed::<recoverable::PublicKey, _, Blake3>(X25519, V1);
     assert_eq!(entry.suite(&()), v1_recoverable);
 
     // Transport V1 succeeds when the name bytes equal the recoverable key.
@@ -1685,7 +1685,7 @@ fn test_a_peer_is_keyed_per_configuration() {
     );
     assert_eq!(dialed.unwrap().summarize(), listened.unwrap().2.summarize());
 
-    // Legacy record sign/verify reject V1 when the signer's key type differs from N.
+    // V1 discovery records require the signer's public key type to match N.
     let d = dialer();
     assert!(
         d.identity()
@@ -1725,7 +1725,7 @@ fn test_a_peer_is_keyed_per_configuration() {
     // Under the matching public key type (standard::PublicKey), V1 succeeds when named by key.
     let std_a = secp256r1::PrivateKey::from_seed(10);
     let std_b = secp256r1::PrivateKey::from_seed(11);
-    let v1_standard = Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, Legacy::V1);
+    let v1_standard = Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, V1);
     let (dialed, listened) = handshake(
         Sake::new(
             Identity::new(std_a.public_key()).with::<Blake3>(std_a, X25519),
@@ -1750,7 +1750,7 @@ fn test_a_peer_is_keyed_per_configuration() {
 fn test_a_keyed_name_must_be_a_key() {
     // A secp256r1 key is longer than an Ed25519 name.
     let kinds = [TestKind::Ed25519, TestKind::Secp256r1];
-    let unnamed = Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, Legacy::V1);
+    let unnamed = Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, V1);
     let run = |dialed: Suite, accepted: Suite| {
         handshake(
             multi(key(0), 0, &kinds),
@@ -1762,12 +1762,12 @@ fn test_a_keyed_name_must_be_a_key() {
     };
 
     // The dialer cannot resolve the suite and sends nothing.
-    let (dialing, listening) = run(unnamed.clone(), keyed(Legacy::V1));
+    let (dialing, listening) = run(unnamed.clone(), keyed(V1));
     assert!(matches!(dialing, Err(Error::UnableToDecode(_))));
     assert!(matches!(listening, Err(Error::Frame(_))));
 
     // The listener cannot resolve the only suite it accepts.
-    let (dialing, listening) = run(keyed(Legacy::V1), unnamed);
+    let (dialing, listening) = run(keyed(V1), unnamed);
     assert!(dialing.is_err());
     assert!(matches!(listening, Err(Error::UnableToDecode(_))));
 
@@ -1775,9 +1775,9 @@ fn test_a_keyed_name_must_be_a_key() {
     let (dialing, _) = handshake(
         stock(0u64, 0),
         1,
-        keyed(Legacy::V1),
+        keyed(V1),
         stock(1u64, 1),
-        vec![keyed(Legacy::V1)],
+        vec![keyed(V1)],
     );
     assert!(matches!(dialing, Err(Error::UnableToDecode(_))));
 }
@@ -1804,12 +1804,12 @@ fn test_unconfigured_suite_is_unsupported() {
     // The listener holds no Secp256r1 configuration, and the dial needs it.
     for unconfigured in [
         named_suite(0, TestKind::Secp256r1),
-        Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, Legacy::V1),
+        Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, V1),
     ] {
         let dialed = if unconfigured.scheme().is_some() {
             named_suite(1, TestKind::Secp256r1)
         } else {
-            keyed(Legacy::V1)
+            keyed(V1)
         };
         let (dialed, listened) = handshake(
             multi(key(0), 0, &both),
@@ -1823,16 +1823,16 @@ fn test_unconfigured_suite_is_unsupported() {
     }
 
     // The listener admits a suite it holds no configuration for next to one it holds. A dial
-    // under the second connects, under V2 and under a legacy version.
-    for configured in [named_suite(0, TestKind::Ed25519), keyed(Legacy::V1)] {
+    // under the second connects, under V2 and under V1.
+    for configured in [named_suite(0, TestKind::Ed25519), keyed(V1)] {
         let dialed = if configured.scheme().is_some() {
             named_suite(1, TestKind::Ed25519)
         } else {
-            keyed(Legacy::V1)
+            keyed(V1)
         };
         for unconfigured in [
             named_suite(0, TestKind::Secp256r1),
-            Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, Legacy::V1),
+            Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, V1),
         ] {
             for first in [false, true] {
                 let mut accepted = vec![unconfigured.clone(), configured.clone()];
@@ -1858,7 +1858,7 @@ fn test_unconfigured_suite_is_unsupported() {
 #[rstest]
 #[case::same_key(named_suite(0, TestKind::Ed25519), true)]
 #[case::configuration(named_suite(0, TestKind::Secp256r1), false)]
-#[case::version(keyed(Legacy::V0), false)]
+#[case::version(keyed(V0), false)]
 #[case::key(named_suite(2, TestKind::Ed25519), false)]
 fn test_listener_rejects_a_suite_it_does_not_accept(
     #[case] accepted: Suite,
@@ -1899,11 +1899,11 @@ mod ml_kem_tests {
     #[case::same_kem(true)]
     #[case::other_kem(false)]
     fn test_kem_selects_the_configuration(#[case] same: bool) {
-        let post_quantum = Suite::keyed::<ed25519::PublicKey, _, Blake3>(MlKem768, Legacy::V1);
+        let post_quantum = Suite::keyed::<ed25519::PublicKey, _, Blake3>(MlKem768, V1);
         let accepted = if same {
             post_quantum.clone()
         } else {
-            keyed(Legacy::V1)
+            keyed(V1)
         };
         let outcome = handshake(
             two_kems(key(0), 0, MlKem768),
@@ -1925,11 +1925,11 @@ mod ml_kem_tests {
     /// frame it reads, and the dialer sends the shorter X25519 Syn.
     #[test]
     fn test_listener_rejects_a_syn_of_another_size() {
-        let post_quantum = Suite::keyed::<ed25519::PublicKey, _, Blake3>(MlKem768, Legacy::V1);
+        let post_quantum = Suite::keyed::<ed25519::PublicKey, _, Blake3>(MlKem768, V1);
         let (dialed, listened) = handshake(
             two_kems(key(0), 0, MlKem768),
             key(1),
-            keyed(Legacy::V1),
+            keyed(V1),
             two_kems(key(1), 1, MlKem768),
             vec![post_quantum],
         );
@@ -1960,7 +1960,7 @@ mod ml_kem_tests {
                 .listen(
                     context,
                     b"sake",
-                    |_| async move { vec![(keyed(Legacy::V1), ())].into() },
+                    |_| async move { vec![(keyed(V1), ())].into() },
                     &mut listener_stream,
                     &mut listener_sink,
                 )
@@ -1982,8 +1982,8 @@ mod ml_kem_tests {
     #[case::larger_syn(true)]
     fn test_listener_runs_a_less_preferred_kem(#[case] post_quantum: bool) {
         // Put the dialer's suite second in the listener's preference order.
-        let classical = keyed(Legacy::V1);
-        let quantum = Suite::keyed::<ed25519::PublicKey, _, Blake3>(MlKem768, Legacy::V1);
+        let classical = keyed(V1);
+        let quantum = Suite::keyed::<ed25519::PublicKey, _, Blake3>(MlKem768, V1);
         let (dialed, preferred) = if post_quantum {
             (quantum, classical)
         } else {
@@ -2003,11 +2003,11 @@ mod ml_kem_tests {
 /// Checks that suites compare by configuration, kind, and version or key.
 #[test]
 fn test_suite_equality() {
-    assert_eq!(keyed(Legacy::V1), keyed(Legacy::V1));
-    assert_ne!(keyed(Legacy::V0), keyed(Legacy::V1));
+    assert_eq!(keyed(V1), keyed(V1));
+    assert_ne!(keyed(V0), keyed(V1));
     assert_ne!(
-        keyed(Legacy::V1),
-        Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, Legacy::V1)
+        keyed(V1),
+        Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, V1)
     );
 
     // A labeled suite is never a keyed one, even for the same key type.
@@ -2015,23 +2015,20 @@ fn test_suite_equality() {
     assert_eq!(ed25519, named_suite(0, TestKind::Ed25519));
     assert_ne!(ed25519, named_suite(1, TestKind::Ed25519));
     assert_ne!(ed25519, named_suite(0, TestKind::Secp256r1));
-    assert_ne!(ed25519, keyed(Legacy::V1));
+    assert_ne!(ed25519, keyed(V1));
 
     // Suites that differ in the KEM alone are different suites.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         assert_ne!(
-            keyed(Legacy::V1),
-            Suite::keyed::<ed25519::PublicKey, _, Blake3>(MlKem768, Legacy::V1)
+            keyed(V1),
+            Suite::keyed::<ed25519::PublicKey, _, Blake3>(MlKem768, V1)
         );
         assert_ne!(ed25519, Suite::named::<_, _, Blake3>(key(0), MlKem768, 0));
     }
 
     // A change of transcript hasher alone selects a different configuration.
-    assert_ne!(
-        keyed(Legacy::V1),
-        Suite::keyed::<Name, _, Keccak256>(X25519, Legacy::V1)
-    );
+    assert_ne!(keyed(V1), Suite::keyed::<Name, _, Keccak256>(X25519, V1));
     assert_ne!(ed25519, Suite::named::<_, _, Sha3_256>(key(0), X25519, 0));
 
     // Labeled suites that differ in the scheme alone are different suites.
@@ -2045,11 +2042,11 @@ fn test_suite_debug() {
     let shown = |suite: &Suite| format!("{suite:?}");
 
     // A keyed suite shows its version, and differs by key type, version and KEM.
-    let version = Legacy::V1;
+    let version = V1;
     let suite = shown(&keyed(version));
     assert!(suite.starts_with("Keyed {"), "{suite}");
     assert!(suite.contains("version: V1"), "{suite}");
-    assert_ne!(suite, shown(&keyed(Legacy::V0)));
+    assert_ne!(suite, shown(&keyed(V0)));
     assert_ne!(
         suite,
         shown(&Suite::keyed::<Name, _, Keccak256>(X25519, version))
@@ -2159,20 +2156,20 @@ fn test_keyed_signature_verifies_under_the_name() {
     let kinds = [TestKind::Ed25519, TestKind::Secp256r1];
     let signer = multi_identity(key(0), 0, &kinds);
     let verifier = multi_identity(key(1), 1, &kinds);
-    let suite = keyed(Legacy::V1);
+    let suite = keyed(V1);
     let signature = signer.sign(&suite, NAMESPACE, MESSAGE).unwrap();
     assert!(verifier.verify(&key(0), &suite, NAMESPACE, MESSAGE, signature.as_ref()));
     assert!(!verifier.verify(&key(2), &suite, NAMESPACE, MESSAGE, signature.as_ref()));
     assert!(verifier.verify_keyed(&key(0), NAMESPACE, MESSAGE, signature.as_ref()));
     assert!(!verifier.verify_keyed(&key(2), NAMESPACE, MESSAGE, signature.as_ref()));
 
-    // Legacy V0/V1 sign rejects a keyed suite when the local peer is not named by that key.
+    // Signing a keyed record requires the local name to encode the signing key.
     let labeled = multi_identity(label(0), 0, &kinds);
     assert!(labeled.sign(&suite, NAMESPACE, MESSAGE).is_none());
 
     // An Ed25519 name is not a secp256r1 key: sign returns None, and verify rejects a
     // signature of the secp256r1 signer.
-    let secp_v1 = Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, Legacy::V1);
+    let secp_v1 = Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, V1);
     assert!(signer.sign(&secp_v1, NAMESPACE, MESSAGE).is_none());
     let signature = secp256r1::PrivateKey::from_seed(0)
         .sign(NAMESPACE.get(), MESSAGE)
@@ -2201,7 +2198,7 @@ fn test_sign_uses_the_key_the_own_suite_names() {
         let expected = ed25519::PrivateKey::from_seed(peer).sign(NAMESPACE.get(), MESSAGE);
         signature.as_ref() == expected.encode().as_ref()
     };
-    let versions = [Legacy::V0, Legacy::V1];
+    let versions = [V0, V1];
 
     // A named suite names its key, held or not, in whatever order the signers were added.
     for added in [[0, 10], [10, 0]] {
@@ -2237,7 +2234,7 @@ fn test_sign_uses_the_key_the_own_suite_names() {
     assert!(identity.sign(&secp, NAMESPACE, MESSAGE).is_none());
     let both = multi_identity(key(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1]);
     assert!(both.sign(&secp, NAMESPACE, MESSAGE).is_some());
-    let secp_keyed = Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, Legacy::V1);
+    let secp_keyed = Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, V1);
     assert!(both.sign(&secp_keyed, NAMESPACE, MESSAGE).is_none());
 }
 
@@ -2291,8 +2288,8 @@ fn test_scheme() {
     let ed_other = ed25519::PrivateKey::from_seed(1);
     let secp = secp256r1::PrivateKey::from_seed(0);
 
-    assert_eq!(keyed(Legacy::V0).scheme(), None);
-    assert_eq!(keyed(Legacy::V1).scheme(), None);
+    assert_eq!(keyed(V0).scheme(), None);
+    assert_eq!(keyed(V1).scheme(), None);
     assert_eq!(
         Suite::named::<_, _, Blake3>(ed_other.public_key(), X25519, 3).scheme(),
         Some(3)
@@ -2326,7 +2323,7 @@ fn test_entries_make_the_suites_of_their_protocol() {
 
     // A keyed entry makes one suite for every peer. A node named by its key creates it.
     let handshake = multi(key(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1]);
-    for version in [Legacy::V0, Legacy::V1] {
+    for version in [V0, V1] {
         let keyed_entry: Keyed<Name, _> = handshake.keyed(X25519, version);
         assert_eq!(keyed_entry.suite(&()), keyed(version));
     }
@@ -2347,12 +2344,8 @@ fn test_cups_entry_carries_the_record_version() {
         );
         let shortcut = upgrader.named::<ed25519::PublicKey, _, Blake3>(X25519, 1, version);
         assert_eq!(shortcut.suite(&key(1)), named.suite(&key(1)));
-        let keyed_entry =
-            upgrader.keyed::<ed25519::PublicKey, _, Blake3>(X25519, Legacy::V1, version);
-        assert_eq!(
-            keyed_entry.suite(&()),
-            cups::Suite::new(keyed(Legacy::V1), version)
-        );
+        let keyed_entry = upgrader.keyed::<ed25519::PublicKey, _, Blake3>(X25519, V1, version);
+        assert_eq!(keyed_entry.suite(&()), cups::Suite::new(keyed(V1), version));
     }
 }
 
@@ -2377,20 +2370,18 @@ fn test_entry_requires_registered_hasher() {
 #[should_panic(expected = "handshake must hold a signer for")]
 fn test_keyed_entry_requires_a_signer() {
     let handshake = multi(key(0), 0, &[TestKind::Secp256r1]);
-    let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(X25519, Legacy::V1);
+    let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(X25519, V1);
 }
 
-/// Checks that a handshake refuses to create a keyed entry unless it holds the signer whose
-/// public key its name encodes, although it holds a signer of the entry's key type. A node
-/// whose name is a label, or the encoding of a key it holds no signer for, runs no legacy
-/// version.
+/// A keyed entry requires the signer whose public key the local name encodes.
+/// A different signer of the same type cannot sign for that name.
 #[rstest]
 #[case::label(label(0))]
 #[case::unheld_key(key(5))]
 #[should_panic(expected = "whose public key its name encodes")]
 fn test_keyed_entry_requires_the_key_the_name_encodes(#[case] name: Name) {
     let handshake = multi(name, 0, &[TestKind::Ed25519]);
-    let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(X25519, Legacy::V1);
+    let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(X25519, V1);
 }
 
 /// Checks that a [Cups] upgrader refuses a keyed entry as its handshake does.
@@ -2398,7 +2389,7 @@ fn test_keyed_entry_requires_the_key_the_name_encodes(#[case] name: Name) {
 #[should_panic(expected = "whose public key its name encodes")]
 fn test_cups_keyed_entry_requires_the_key_the_name_encodes() {
     let upgrader = Cups::<_, ChaCha20Poly1305>::new(multi(label(0), 0, &[TestKind::Ed25519]));
-    let _ = upgrader.keyed::<ed25519::PublicKey, _, Blake3>(X25519, Legacy::V1, cups::Version::V1);
+    let _ = upgrader.keyed::<ed25519::PublicKey, _, Blake3>(X25519, V1, cups::Version::V1);
 }
 
 /// Checks that a listen panics when its bouncer admits a pair whose own suite does not pair
@@ -2406,7 +2397,7 @@ fn test_cups_keyed_entry_requires_the_key_the_name_encodes() {
 /// pair follows one that pairs.
 #[rstest]
 #[case::scheme(labeled(0, 7), labeled(1, 3))]
-#[case::version(keyed(Legacy::V1), labeled(1, 7))]
+#[case::version(keyed(V1), labeled(1, 7))]
 #[case::configuration(
     labeled(0, 7),
     Suite::named::<_, _, Blake3>(secp256r1::PrivateKey::from_seed(1).public_key(), X25519, 7)

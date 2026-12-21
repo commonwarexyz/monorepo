@@ -1059,7 +1059,11 @@ pub(crate) mod tests {
     use crate::{
         journal::contiguous::{fixed, variable::Config as JournalConfig},
         metadata::{Config as MetadataConfig, Metadata},
-        qmdb::{ProofExt as _, compact::witness},
+        qmdb::{
+            ProofExt as _,
+            compact::witness,
+            sync::source::tests::{assert_serves_after_prune, serve_encoded},
+        },
     };
     use commonware_codec::Encode as _;
     use commonware_cryptography::{Sha256, sha256::Digest};
@@ -1366,29 +1370,26 @@ pub(crate) mod tests {
             let (db, applied) = apply_seed::<O>(db, 2).await;
 
             let requests = [boundary_for(durable.size), boundary_for(applied.size)];
-            let mut expected = Vec::new();
-            for request in requests {
-                expected.push(db.serve(request).await.unwrap().0.encode());
-            }
+            let expected = serve_encoded(&db, &requests).await;
             let (db, snapshot) = db.snapshot().await.unwrap();
 
             // Apply a third state and prune every witness below it.
             let (db, advanced) = apply_seed::<O>(db, 3).await;
+            let retained = boundary_for(advanced.size);
+            let proof = db.serve(retained).await.unwrap().0.encode();
             let db = db.prune(advanced.size).await.unwrap();
-            assert!(matches!(
-                db.serve(boundary_for(durable.size)).await,
-                Err(Error::Journal(crate::journal::Error::ItemPruned(_)))
-            ));
+            let (db, fresh) = db.snapshot().await.unwrap();
+            assert_serves_after_prune(&db, &requests, retained, &proof).await;
+            assert_serves_after_prune(&fresh, &requests, retained, &proof).await;
 
-            for (request, expected) in requests.into_iter().zip(expected) {
-                let (served, _) = snapshot.serve(request).await.unwrap();
-                assert_eq!(served.encode(), expected);
-            }
+            // The earlier snapshot still serves both old witnesses and predates the third.
+            assert_eq!(serve_encoded(&snapshot, &requests).await, expected);
             assert!(matches!(
-                snapshot.serve(boundary_for(advanced.size)).await,
+                snapshot.serve(retained).await,
                 Err(Error::Merkle(merkle::Error::RangeOutOfBounds(_)))
             ));
 
+            drop(fresh);
             drop(snapshot);
             db.destroy().await.unwrap();
         });

@@ -8,7 +8,7 @@ use crate::{
     journal::{authenticated::Config as MerkleConfig, contiguous::Contiguous},
     merkle::{Family, Location, Proof, mmb, mmr},
     qmdb::{
-        self,
+        self, ProofExt as _,
         keyless::{self, Operation, fixed, variable},
         sync::{
             self, Config, Engine, Target,
@@ -23,8 +23,9 @@ use crate::{
             },
         },
     },
+    utils::codec::ReplayValue,
 };
-use commonware_codec::{FixedSize, Read, Write};
+use commonware_codec::FixedSize;
 use commonware_cryptography::{Sha256, sha256};
 use commonware_macros::{boxed, select};
 use commonware_runtime::{Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic};
@@ -39,10 +40,10 @@ use rand::Rng as _;
 use std::{
     collections::BTreeSet,
     future::Future,
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     pin::pin,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -1544,69 +1545,91 @@ fn test_keyless_local_pinned_nodes_rejects_target_before_local_lower_bound() {
     });
 }
 
-/// Each decoded value holds one weak reference until it leaves the replay batch.
-#[derive(Clone, Debug)]
-struct ReplayValue {
-    tag: u8,
-    _live: Weak<AtomicUsize>,
-}
+type ReplayDb = variable::Db<
+    mmr::Family,
+    deterministic::Context,
+    ReplayValue,
+    Sha256,
+    commonware_parallel::Sequential,
+>;
 
-impl FixedSize for ReplayValue {
-    const SIZE: usize = 1024;
-}
-
-impl Write for ReplayValue {
-    fn write(&self, buf: &mut impl bytes::BufMut) {
-        [self.tag; Self::SIZE].write(buf);
+async fn seed_replay(
+    context: deterministic::Context,
+    cfg: &variable::Config<Arc<AtomicUsize>, commonware_parallel::Sequential>,
+) -> ReplayDb {
+    // Retain a whole subtree and a partial chunk with no commit metadata.
+    let db = ReplayDb::init(context, cfg.clone(), None).await.unwrap();
+    let mut batch = db.new_batch();
+    for tag in 0..16 {
+        batch = batch.append(ReplayValue(tag));
     }
+    let batch = batch.merkleize(&db).await.unwrap();
+    db.apply_batch(batch).await.unwrap().sync().await.unwrap()
 }
 
-impl Read for ReplayValue {
-    type Cfg = Arc<AtomicUsize>;
+#[rstest::rstest]
+#[commonware_macros::test_traced]
+fn restart_hashes_compressed_operations_without_decoding_values(
+    #[values(NZUsize!(1), NZUsize!(2))] tasks: NonZeroUsize,
+) {
+    deterministic::Runner::default().start(|context| async move {
+        // Start from a synced commit, so recovery has no unacknowledged values to scan.
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut cfg = harnesses::variable_config_with_codec("restart", decodes.clone());
+        cfg.log.compression = Some(1);
+        let db = seed_replay(context.child("seed"), &cfg).await;
+        let root = db.root();
+        drop(db);
 
-    fn read_cfg(
-        buf: &mut impl commonware_codec::Buf,
-        peak: &Self::Cfg,
-    ) -> Result<Self, commonware_codec::Error> {
-        let value = Self {
-            tag: <[u8; Self::SIZE]>::read_cfg(buf, &())?[0],
-            _live: Arc::downgrade(peak),
-        };
-        peak.fetch_max(Arc::weak_count(peak), Ordering::Relaxed);
-        Ok(value)
-    }
+        // Reading a value after restart proves that the decoder is counting.
+        cfg.init_concurrency = tasks;
+        decodes.store(0, Ordering::Relaxed);
+        let db = ReplayDb::init(context.child("reopen"), cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(db.root(), root);
+        assert_eq!(decodes.load(Ordering::Relaxed), 0);
+        assert_eq!(db.get(Location::new(16)).await.unwrap().unwrap().0, 15);
+        assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[rstest::rstest]
+#[commonware_macros::test_traced]
+fn proof_decodes_only_the_requested_value(#[values(None, Some(1))] compression: Option<u8>) {
+    deterministic::Runner::default().start(|context| async move {
+        // A one-item proof at location five needs siblings from both sides of a blob boundary.
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut cfg = harnesses::variable_config_with_codec("proof", decodes.clone());
+        cfg.log.compression = compression;
+        let db = seed_replay(context.child("seed"), &cfg).await;
+        let start = Location::new(5);
+
+        // Start with an empty cache, then repeat with the pages the first proof retained.
+        cfg.log.page_cache.clear();
+        for _ in 0..2 {
+            decodes.store(0, Ordering::Relaxed);
+            let (proof, ops) = db.proof(start, NZU64!(1)).await.unwrap();
+            assert_eq!(decodes.load(Ordering::Relaxed), 1);
+            assert!(proof.verify::<Sha256, _>(start, &ops, &db.root()));
+        }
+    });
 }
 
 #[rstest::rstest]
 #[case::plain(None)]
 #[case::compressed(Some(1))]
 #[commonware_macros::test_traced]
-fn advancing_pins_streams_the_retained_prefix(#[case] compression: Option<u8>) {
-    type Db = variable::Db<
-        mmr::Family,
-        deterministic::Context,
-        ReplayValue,
-        Sha256,
-        commonware_parallel::Sequential,
-    >;
+fn advancing_pins_hashes_the_retained_prefix_without_decoding_values(
+    #[case] compression: Option<u8>,
+) {
     deterministic::Runner::default().start(|context| async move {
-        // One value fills the replay buffer before compression. The apply limit covers the log.
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut config = harnesses::variable_config_with_codec("prefix", peak.clone());
+        // One value fills the buffer before compression. The prefix crosses multiple blobs.
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut config = harnesses::variable_config_with_codec("prefix", decodes.clone());
         config.log.replay_buffer = NZUsize!(ReplayValue::SIZE);
         config.log.compression = compression;
-        let db = Db::init(context.child("seed"), config.clone(), None)
-            .await
-            .unwrap();
-        let mut batch = db.new_batch();
-        for tag in 0..16 {
-            batch = batch.append(ReplayValue {
-                tag,
-                _live: Weak::new(),
-            });
-        }
-        let batch = batch.merkleize(&db).await.unwrap();
-        let db = db.apply_batch(batch).await.unwrap().sync().await.unwrap();
+        let db = seed_replay(context.child("seed"), &config).await;
         let target = sync::Database::target(&db);
 
         // The next commit retires the entire prefix. Supply only its operation proof.
@@ -1631,7 +1654,7 @@ fn advancing_pins_streams_the_retained_prefix(#[case] compression: Option<u8>) {
 
         // Resume at the old target and advance before completing it.
         let (tx, rx) = ring::channel(NZUsize!(1));
-        let engine = Engine::<Db, _>::new(Config {
+        let engine = Engine::<ReplayDb, _>::new(Config {
             context: context.child("client"),
             db_config: config,
             target,
@@ -1645,10 +1668,10 @@ fn advancing_pins_streams_the_retained_prefix(#[case] compression: Option<u8>) {
         })
         .await
         .unwrap();
-        peak.store(0, Ordering::Relaxed);
+        decodes.store(0, Ordering::Relaxed);
         assert!(tx.send_lossy(next.clone()));
         let synced = engine.sync().await.unwrap();
         assert_eq!(sync::Database::target(&synced), next);
-        assert_eq!(peak.load(Ordering::Relaxed), 1);
+        assert_eq!(decodes.load(Ordering::Relaxed), 0);
     });
 }

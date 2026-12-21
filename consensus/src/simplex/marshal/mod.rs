@@ -253,8 +253,8 @@
 //! before it delivers the block in an [`Update::Block`]. When consensus reports a finalization,
 //! marshal first syncs it into its cache.
 //!
-//! If a storage worker stops during a sync, Marshal withholds deliveries that depend on
-//! that sync. A write failure is fatal even if another worker stops.
+//! If either archive sync is interrupted, the actor stops without delivering the block
+//! or waiting for the other sync. A write failure returned to the actor is fatal.
 //!
 //! ```text
 //!                                 marshal waits    both syncs in flight

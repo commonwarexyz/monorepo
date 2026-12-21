@@ -123,6 +123,7 @@ pub(crate) struct FlushControl {
     pub(crate) pruned: Arc<Mutex<Vec<u64>>>,
     pub(crate) applied: Arc<AtomicUsize>,
     pub(crate) prefetched: Arc<AtomicUsize>,
+    pub(crate) prefetch: Arc<Mutex<Option<Handle<()>>>>,
     progress: Arc<AtomicWaker>,
 }
 
@@ -290,13 +291,18 @@ impl<E: Send> ManagedDb<E> for TestDb {
     fn prefetch_floor(
         &self,
         _batch: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         let control = self.control.clone();
         async move {
             if let Some(control) = control {
                 control.prefetched.fetch_add(1, Ordering::Relaxed);
                 control.progress.wake();
+                let read = control.prefetch.lock().take();
+                if let Some(read) = read {
+                    return read.await;
+                }
             }
+            Ok(())
         }
     }
 }
