@@ -135,6 +135,13 @@ use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
 /// Overwritten node digests keyed by position.
 pub(crate) type Overwrites<F, D> = hashbrown::HashMap<Position<F>, D, RandomState>;
 
+#[cfg(test)]
+std::thread_local! {
+    /// Sequential replay tests record the number of leaves appended by each batch.
+    pub(crate) static BATCH_LEAVES: core::cell::RefCell<Option<Vec<u64>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
 /// Collect peak digests into a shared slice. A structure has at most [`MAX_PINNED_NODES`] peaks,
 /// so they are gathered on the stack and the slice is the only allocation.
 fn shared_peaks<D: Digest>(peaks: impl Iterator<Item = D>) -> Arc<[D]> {
@@ -876,6 +883,13 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         base: &Mem<F, D>,
         hasher: &impl Hasher<F, Digest = D>,
     ) -> Arc<MerkleizedBatch<F, D, S>> {
+        #[cfg(test)]
+        BATCH_LEAVES.with_borrow_mut(|batches| {
+            if let Some(batches) = batches {
+                batches.push(*self.leaves() - *self.parent.leaves());
+            }
+        });
+
         let levels = self.hash_plan();
 
         // Dirty nodes below the parent's size land in `overwrites`, so size it once instead of

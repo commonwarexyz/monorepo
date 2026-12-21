@@ -3507,6 +3507,7 @@ mod tests {
             let hasher = StandardHasher::<Sha256>::new(ForwardFold);
             let mut config = merkle_config("small-applies");
             config.replay_buffer = NZUsize!(4096);
+            batch::BATCH_LEAVES.set(Some(Vec::new()));
             let journal = Journal::<mmr::Family, _, _, _, _>::from_components(
                 context.child("import"),
                 &config,
@@ -3518,6 +3519,7 @@ mod tests {
             )
             .await
             .unwrap();
+            assert_eq!(batch::BATCH_LEAVES.take().unwrap(), [128; 32]);
             assert_eq!(recordings.snapshot().reads.len(), 1);
 
             // Compare with a single append of the typed operations.
