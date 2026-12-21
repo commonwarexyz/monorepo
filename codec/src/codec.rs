@@ -12,7 +12,8 @@ use std::{sync::Arc, vec::Vec};
 /// Implementing this trait signifies that the encoded representation of this type *always* has the
 /// same byte length, regardless of the specific value.
 ///
-/// This automatically provides implementations of [EncodeSize] and [MaxEncodeSize].
+/// This automatically provides [EncodeSize] and [MaxEncodeSize], as well as [ReadSize]
+/// for types that implement [Read].
 pub trait FixedSize {
     /// The size of the encoded value (in bytes).
     const SIZE: usize;
@@ -284,6 +285,24 @@ impl<T: Read> Read for Arc<T> {
     #[inline]
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
         T::read_cfg(buf, cfg).map(Self::new)
+    }
+}
+
+/// Determines the encoded length of the next value without advancing the buffer.
+///
+/// [FixedSize] values need no input. A variable-size value can use a tag or
+/// length prefix to locate its end without decoding its contents.
+pub trait ReadSize: Read {
+    /// Returns the number of bytes [Read::read_cfg] consumes on success, including
+    /// any prefix. Reject an incomplete or invalid prefix and respect `cfg` limits.
+    /// The caller checks that the full value is available.
+    fn peek_size(buf: &impl Buf, cfg: &Self::Cfg) -> Result<usize, Error>;
+}
+
+impl<T: Read + FixedSize> ReadSize for T {
+    #[inline]
+    fn peek_size(_: &impl Buf, _: &Self::Cfg) -> Result<usize, Error> {
+        Ok(T::SIZE)
     }
 }
 
