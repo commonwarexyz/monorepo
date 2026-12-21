@@ -69,8 +69,7 @@ use commonware_cryptography::{
     sha256,
 };
 use commonware_utils::{Array, Faults, N5f1, union};
-use core::{fmt::Debug, hash::Hash};
-use num_traits::ToPrimitive;
+use core::{fmt::Debug, hash::Hash, num::NonZeroU32};
 
 pub mod fn_dsa;
 #[cfg(any(test, feature = "mocks"))]
@@ -306,11 +305,8 @@ impl Epochable for NullifySubject {
 pub struct Available;
 
 impl Faults for Available {
-    fn max_faults(n: impl ToPrimitive) -> u32 {
-        let n = n
-            .to_u32()
-            .expect("n must be a non-negative integer that fits in u32");
-        n - N5f1::da_quorum(n)
+    fn max_faults(n: NonZeroU32) -> u32 {
+        n.get() - N5f1::da_quorum(n)
     }
 }
 
@@ -319,11 +315,8 @@ impl Faults for Available {
 pub struct NullifyFaults;
 
 impl Faults for NullifyFaults {
-    fn max_faults(n: impl ToPrimitive) -> u32 {
-        let n = n
-            .to_u32()
-            .expect("n must be a non-negative integer that fits in u32");
-        n - N5f1::nullification_quorum(n)
+    fn max_faults(n: NonZeroU32) -> u32 {
+        n.get() - N5f1::nullification_quorum(n)
     }
 }
 

@@ -15,7 +15,7 @@ use commonware_cryptography::{
 use commonware_cryptography_slh_dsa::{PublicKey as SlhDsaPublicKey, SlhDsaSha2_128s};
 use commonware_cryptography_wots_c::{
     Variant,
-    consensus::{self, EpochConfig, EpochSuperRoot, EpochSuperTree},
+    consensus::{self, EpochCommitment, EpochConfig, EpochSuperTree},
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -24,7 +24,7 @@ use commonware_utils::{
     union_unique,
 };
 use rand_core::CryptoRng;
-use std::{fmt::Debug, marker::PhantomData, num::NonZeroU32};
+use std::{fmt::Debug, marker::PhantomData};
 
 /// Fallback votes and the ordered keys authenticated by the checkpoint.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -98,9 +98,9 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
 }
 
 impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> {
-    /// Authenticate both commitments with the epoch, suites and participant count.
-    pub fn roots(&self) -> (EpochSuperRoot, [u8; 32]) {
-        (self.wots.root(), key_commitment(&self.keys))
+    /// Authenticate both commitments with the epoch and suites.
+    pub fn checkpoint(&self) -> (EpochCommitment, [u8; 32]) {
+        (self.wots.commitment(), key_commitment(&self.keys))
     }
 
     /// Attaches membership evidence without checking signatures or quorum.
@@ -151,22 +151,17 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
                 .verify::<N3f1, _>(&proof.keys, &self.fallback_ns, subject)
     }
 
-    /// Opens a trusted checkpoint produced by [Prover::roots].
+    /// Opens a trusted checkpoint produced by [Prover::checkpoint].
     /// Returns `None` if the tree has fewer than two slots.
-    pub fn new(
-        base: &[u8],
-        epoch: Epoch,
-        roots: (EpochSuperRoot, [u8; 32]),
-        participants: NonZeroU32,
-    ) -> Option<Self> {
+    pub fn new(base: &[u8], epoch: Epoch, checkpoint: (EpochCommitment, [u8; 32])) -> Option<Self> {
         if E::SLOTS < 2 {
             return None;
         }
-        let (root, keys) = roots;
+        let (commitment, keys) = checkpoint;
         let ns = namespace::<V, E>(base, epoch, &keys);
         Some(Self {
             epoch,
-            wots: super::super::LightVerifier::new(&ns, root, participants),
+            wots: super::super::LightVerifier::new(&ns, commitment),
             keys,
             fallback_ns: Namespace::new(&union_unique(&ns, b"fallback")),
             _key: PhantomData,

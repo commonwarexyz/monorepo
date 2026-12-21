@@ -104,14 +104,14 @@ fn fuzz(input: FuzzInput) {
         }
 
         FuzzInput::MaxFaults { n } => {
-            let faults = N3f1::max_faults(n.get());
+            let faults = N3f1::max_faults(n);
             assert_eq!(faults, (n.get() - 1) / 3);
             assert_eq!(N3f1::quorum(n) + faults, n.get());
         }
 
         FuzzInput::Quorum { n } => {
             let q = N3f1::quorum(n);
-            assert_eq!(q, n.get() - N3f1::max_faults(n.get()));
+            assert_eq!(q, n.get() - N3f1::max_faults(n));
         }
 
         FuzzInput::Union { a, b } => {

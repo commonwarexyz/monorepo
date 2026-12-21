@@ -9,6 +9,7 @@ use commonware_codec::{
 use core::{
     fmt,
     hash::Hash,
+    num::NonZeroU32,
     ops::{Deref, Index, Range},
 };
 use hashbrown::HashSet;
@@ -65,6 +66,10 @@ impl<T: Ord> Set<T> {
 }
 
 impl<T> Set<T> {
+    fn committee_size(&self) -> NonZeroU32 {
+        crate::NZU32!(self.len().try_into().expect("too many participants"))
+    }
+
     /// Returns the size of the ordered collection.
     pub const fn len(&self) -> usize {
         self.0.len()
@@ -266,7 +271,7 @@ pub trait Quorum {
     ///
     /// ## Panics
     ///
-    /// Panics if the number of participants exceeds `u32::MAX`.
+    /// Panics if the set is empty or its length exceeds `u32::MAX`.
     fn max_faults<M: Faults>(&self) -> u32;
 
     /// Returns the participant key at the given index.
@@ -284,12 +289,11 @@ impl<T: Ord> Quorum for Set<T> {
     type Item = T;
 
     fn quorum<M: Faults>(&self) -> u32 {
-        let n = u32::try_from(self.len()).expect("too many participants");
-        M::quorum(crate::NZU32!(n))
+        M::quorum(self.committee_size())
     }
 
     fn max_faults<M: Faults>(&self) -> u32 {
-        M::max_faults(self.len())
+        M::max_faults(self.committee_size())
     }
 
     fn key(&self, index: Participant) -> Option<&Self::Item> {

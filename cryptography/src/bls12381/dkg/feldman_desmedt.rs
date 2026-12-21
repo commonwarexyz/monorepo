@@ -699,7 +699,7 @@ where
         )
         .map_err(|_| arbitrary::Error::IncorrectFormat)?;
 
-        let max_revealed = N3f1::max_faults(total) as usize;
+        let max_revealed = N3f1::max_faults(public.total()) as usize;
         let revealed = Set::from_iter_dedup(
             players
                 .iter()
@@ -2302,9 +2302,9 @@ mod test_plan {
     use core::num::NonZeroI32;
     use std::collections::BTreeSet;
 
-    fn quorum(participants: &[u32]) -> u32 {
+    fn committee_size(participants: &[u32]) -> NonZeroU32 {
         let n = u32::try_from(participants.len()).expect("too many participants");
-        N3f1::quorum(NZU32!(n))
+        NZU32!(n)
     }
 
     /// Apply a mask to some bytes, returning whether or not a modification happened
@@ -2550,7 +2550,7 @@ mod test_plan {
                     }
                 }
                 // Must have >= quorum(prev_players) dealers
-                let required = quorum(prev_players);
+                let required = N3f1::quorum(committee_size(prev_players));
                 if self.dealers.len() < required as usize {
                     return Err(anyhow!(
                         "not enough dealers: have {}, need {} (quorum of {} previous players)",
@@ -2569,7 +2569,7 @@ mod test_plan {
                 return true;
             }
             if let Some(shift) = self.shift_degrees.get(&dealer) {
-                let degree = quorum(&self.players) as i32 - 1;
+                let degree = N3f1::quorum(committee_size(&self.players)) as i32 - 1;
                 // We shift the degree, but saturate at 0, so it's possible
                 // that the shift isn't actually doing anything.
                 //
@@ -2589,7 +2589,7 @@ mod test_plan {
                 .chain(self.no_acks.iter().copied())
                 .filter_map(|(d, p)| if d == dealer { Some(p) } else { None })
                 .collect::<BTreeSet<_>>();
-            revealed_players.len() as u32 > N3f1::max_faults(self.players.len())
+            revealed_players.len() > N3f1::max_faults(committee_size(&self.players)) as usize
         }
 
         /// Determine if this round is expected to fail.
@@ -2601,7 +2601,8 @@ mod test_plan {
                 .count();
             let required = previous_quorum
                 .unwrap_or_default()
-                .max(quorum(&self.dealers)) as usize;
+                .max(N3f1::quorum(committee_size(&self.dealers)))
+                as usize;
             good_dealer_count < required
         }
     }
@@ -2637,7 +2638,12 @@ mod test_plan {
                 )?;
 
                 // If this round is expected to succeed, update last_successful_players
-                if !round.expect_failure(last_successful_players.as_deref().map(quorum)) {
+                if !round.expect_failure(
+                    last_successful_players
+                        .as_deref()
+                        .map(committee_size)
+                        .map(N3f1::quorum),
+                ) {
                     last_successful_players = Some(round.players.clone());
                 }
             }
@@ -3350,7 +3356,7 @@ mod test_plan {
                     indices
                         .into_iter()
                         .map(|k| {
-                            let expected = quorum(&players) as i32 - 1;
+                            let expected = N3f1::quorum(committee_size(&players)) as i32 - 1;
                             let shift = u.int_in_range(1..=expected.max(1))?;
                             let shift = if bool::arbitrary(u)? { -shift } else { shift };
                             Ok((k, NonZeroI32::new(shift).expect("checked to not be zero")))
