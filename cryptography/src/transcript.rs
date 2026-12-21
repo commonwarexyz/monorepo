@@ -245,13 +245,13 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(summary, resumed.summarize());
     /// ```
     pub fn resume(summary: Summary, version: Version) -> Self {
-        Self::derive(StartTag::Resume, &summary.hash, version)
+        Self::derive(StartTag::Resume, &summary, version)
     }
 
     /// Start at a packet boundary. The tag distinguishes resuming from forking the same summary.
-    fn derive(tag: StartTag, parent: &[u8; 32], version: Version) -> Self {
+    fn derive(tag: StartTag, summary: &Summary, version: Version) -> Self {
         Self {
-            hasher: H::derive(tag as u8, parent),
+            hasher: H::derive(tag as u8, &summary.hash),
             pending: 0,
             version,
         }
@@ -318,8 +318,7 @@ impl<H: Hasher> Transcript<H> {
         self
     }
 
-    // Keep the parent guard inside this call so the compiler can build the child
-    // in the return slot without an extra copy of a large hasher like BLAKE3.
+    /// Wipe the parent summary before the fork absorbs its label.
     #[inline(never)]
     fn start_fork(&self) -> Self {
         Self::derive(StartTag::Fork, &self.parent(), self.version)
@@ -349,13 +348,12 @@ impl<H: Hasher> Transcript<H> {
         let length = self
             .version
             .encode_length(Widen::widen(label.len()), &mut buf);
-        H::noise(StartTag::Noise as u8, &self.parent(), [label, length])
+        H::noise(StartTag::Noise as u8, &self.parent().hash, [label, length])
     }
 
-    /// Fork and noise borrow a parent that can contain shared secrets. Wipe it when
-    /// the provider returns or unwinds.
-    fn parent(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.summarize().hash)
+    /// Fork and noise can use the summary as key material. Wipe it even if the provider panics.
+    fn parent(&self) -> Zeroizing<Summary> {
+        Zeroizing::new(self.summarize())
     }
 
     /// Shuffle a slice deterministically, based on this transcript.
@@ -472,7 +470,7 @@ impl Summary {
 }
 
 /// A 32-byte commitment to a transcript. The protocol fixes the hasher and framing.
-#[derive(Debug, Clone, Copy, Eq, Hash, FixedArray)]
+#[derive(Debug, Clone, Copy, Eq, Hash, FixedArray, Zeroize)]
 #[allow(clippy::derived_hash_with_manual_eq)]
 pub struct Summary {
     hash: [u8; 32],
