@@ -1,5 +1,7 @@
 use super::*;
 
+/// A report counts for every ancestor of its top, and the resumable verifier rejects forged
+/// ancestors without losing its place.
 #[test]
 fn implicit_ancestors_count_and_a_forged_link_is_rejected() {
     let c = committee::<Old>(8);
@@ -7,6 +9,9 @@ fn implicit_ancestors_count_and_a_forged_link_is_rejected() {
     let one = child(&c, initial, 1);
     let two = child(&c, one.block_ref::<Sha256>(), 2);
     let cert = c.da_certificate(two);
+
+    // Two certified reports on h2 and one inherited report on h1 cover h1 three times, so the
+    // cut ends at h1.
     let mut reports = vec![empty_report(&c); 5];
     reports[0] = certified_report(&cert, &[]);
     reports[1] = certified_report(&cert, &[]);
@@ -19,6 +24,9 @@ fn implicit_ancestors_count_and_a_forged_link_is_rejected() {
             .unwrap();
     assert_eq!(cut.tips(), &[one.block_ref::<Sha256>()]);
     assert_eq!(cut.tail_len(), 1);
+
+    // Three certified reports on h2 qualify it. Reaching the frozen block needs the header of
+    // h1, and no report embeds it.
     reports[2] = certified_report(&cert, &[]);
     let q = quorum(&c, leader(&c, 5), &reports);
     let id = one.block_ref::<Sha256>();
@@ -32,11 +40,14 @@ fn implicit_ancestors_count_and_a_forged_link_is_rejected() {
             .finish(),
         Err(Error::MissingAncestor(id.encode()))
     );
+
     // Rejecting a forged ancestor leaves the verifier resumable without restarting.
     let fork = child(&c, c.config.genesis().tips()[0], 4);
     assert_eq!(verifier.supply(&fork), Err(Error::Proof));
     assert_eq!(verifier.wants(), Some(id));
-    // Wrong epoch and non-payment headers are also rejected without resetting state.
+
+    // A header from the wrong epoch, a non-payment header, and a carried header are also
+    // rejected without resetting state.
     let wrong_epoch = crate::multimmit::types::Context::new(
         Epoch::new(99),
         one.chain(),
@@ -66,12 +77,15 @@ fn implicit_ancestors_count_and_a_forged_link_is_rejected() {
     .unwrap();
     assert_eq!(verifier.supply(&carried), Err(Error::Proof));
     assert_eq!(verifier.wants(), Some(id));
+
     // Supplying the authentic ancestor completes verification cleanly.
     verifier.supply(&one).unwrap();
     assert_eq!(verifier.wants(), None);
     assert_eq!(verifier.finish().unwrap().through(), 2);
 }
 
+/// A rescue vote on the closing leader carries the same reports as the scheduled vote, and a
+/// vote before the closing view carries none.
 #[test]
 fn closing_rescue_vote_has_the_same_reports_as_the_scheduled_vote() {
     let c = committee::<Old>(8);
@@ -94,7 +108,7 @@ fn closing_rescue_vote_has_the_same_reports_as_the_scheduled_vote() {
     let VoteBodyProgress::Complete { body, .. } =
         chain.resume_vote_body_pass::<Sha256>(&mut pass).unwrap()
     else {
-        panic!("expected a complete single-chain vote")
+        panic!("the second pass must complete the single-chain vote")
     };
     assert_eq!(rescue, body);
     assert!(
@@ -106,6 +120,7 @@ fn closing_rescue_vote_has_the_same_reports_as_the_scheduled_vote() {
     );
 }
 
+/// Closing votes freeze the same prefix and keep every report across a restart.
 #[test]
 fn closing_votes_freeze_and_keep_every_report_after_restart() {
     deterministic::Runner::new(
@@ -124,6 +139,8 @@ fn closing_votes_freeze_and_keep_every_report_after_restart() {
             c.clone(),
         )
         .await;
+
+        // Produce one block, run past the closing view, and restart node 0.
         cluster.set_checkpoint_interval(NonZeroU64::new(3).unwrap());
         let reporter = RecordingReporter::default();
         cluster
@@ -148,6 +165,9 @@ fn closing_votes_freeze_and_keep_every_report_after_restart() {
             .wait_view(&[0], View::new(10), Duration::from_secs(10))
             .await;
         context.sleep(Duration::from_millis(100)).await;
+
+        // Every closing L-QC before and after the restart freezes the same prefix and includes
+        // the produced block.
         let mut closed = Vec::new();
         let mut restarted = false;
         let mut highest = View::zero();
@@ -174,13 +194,21 @@ fn closing_votes_freeze_and_keep_every_report_after_restart() {
             }
         }
         assert!(closed.iter().all(|q| q.through() == 1));
-        assert!(!highest.is_zero(), "no closing proof before crash");
-        assert!(restarted, "no fresh closing proof after recovery");
+        assert!(
+            !highest.is_zero(),
+            "node 0 must see a closing proof before the crash"
+        );
+        assert!(
+            restarted,
+            "node 0 must see a newer closing proof after recovery"
+        );
         assert!(closed.iter().all(|q| q.frozen() == closed[0].frozen()));
         assert!(closed.iter().all(|q| q.history() == closed[0].history()));
     });
 }
 
+/// A validly signed vote with malformed reports fails verification and cannot count toward an
+/// L-QC or V-QC.
 #[test]
 fn well_signed_malformed_reports_cannot_contribute_to_a_quorum() {
     let c = committee::<Old>(8);
@@ -202,6 +230,10 @@ fn well_signed_malformed_reports_cannot_contribute_to_a_quorum() {
     let forged_cert = DaCertificate::<Old, D>::new(other.clone(), cert_one.certificate().clone());
     let mut trailing = empty_report(&c).to_vec();
     trailing.push(0);
+
+    // Signer 0 signs each malformed report: an unlinked or forked suffix, a truncated report, a
+    // wrong-chain base, a native or foreign header, a foreign or forged certificate, trailing
+    // bytes, and invalid encodings.
     for invalid in [
         inherited_report::<Old>(initial, &[one.clone(), unlinked]),
         inherited_report::<Old>(initial, &[one.clone(), other]),
@@ -270,6 +302,8 @@ fn well_signed_malformed_reports_cannot_contribute_to_a_quorum() {
     }
 }
 
+/// Closing reports respect each payment chain's pipeline window, and each DA certificate
+/// signature is verified on its own.
 #[test]
 fn closing_reports_enforce_per_chain_windows_and_verify_distinct_cert_signatures() {
     let mut c = Committee::<Old>::builder(8, 6)
@@ -361,7 +395,8 @@ fn closing_reports_enforce_per_chain_windows_and_verify_distinct_cert_signatures
             .verify_vote::<_, Sha256, _>(&mut test_rng(), &swapped_vote, &Sequential)
     );
 
-    // A forged second signature over the same certified header is verified independently.
+    // A forged certificate over a header that other votes certify validly is still verified on
+    // its own, so the L-QC fails.
     let cert0 = c.da_certificate(c0_1.clone());
     let forged_cert0 = DaCertificate::<Old, D>::new(c0_1, cert1.certificate().clone());
     let good_cert_bytes = ClosingReport::<Old, D>::new(vec![
@@ -397,6 +432,8 @@ fn closing_reports_enforce_per_chain_windows_and_verify_distinct_cert_signatures
     );
 }
 
+/// Coverage on a rival branch neither extends nor poisons the frozen prefix, while a suffix
+/// through the frozen block extends it.
 #[test]
 fn coverage_on_a_rival_branch_cannot_extend_or_poison_the_frozen_prefix() {
     let c = committee::<Old>(8);
@@ -414,6 +451,8 @@ fn coverage_on_a_rival_branch_cannot_extend_or_poison_the_frozen_prefix() {
         c.codec(),
     )
     .unwrap();
+
+    // Three reports on a rival branch leave the cut at the frozen block.
     let mut reports = vec![inherited_report::<Old>(initial, &[rival, next]); 3];
     reports.resize(5, empty_report(&c));
     let proof = quorum(&c, block.clone(), &reports);
@@ -450,6 +489,8 @@ fn coverage_on_a_rival_branch_cannot_extend_or_poison_the_frozen_prefix() {
     assert_eq!(candidate.tail_len(), 1);
 }
 
+/// An inherited base above the frozen height or at a rival floor needs no fetch and cannot
+/// poison the cut.
 #[test]
 fn inherited_base_above_floor_or_at_rival_floor_causes_no_fetch_and_no_poisoning() {
     let c = committee::<Old>(8);
@@ -469,7 +510,8 @@ fn inherited_base_above_floor_or_at_rival_floor_causes_no_fetch_and_no_poisoning
     )
     .unwrap();
 
-    // Invented inherited base above frozen height with a valid-looking suffix.
+    // Three reports from an invented inherited base above the frozen height, each with a
+    // valid-looking suffix, do not qualify.
     let garbage_base = BlockRef::new(ChainId::new(0), Height::new(5), digest(b"garbage", 5));
     let garbage_child = child(&c, garbage_base, 6);
     let mut reports =
@@ -531,8 +573,8 @@ fn inherited_base_above_floor_or_at_rival_floor_causes_no_fetch_and_no_poisoning
     assert_eq!(candidate.tips(), &[emitted]);
     assert_eq!(candidate.tail_len(), 0);
 
-    // Valid cert-based rival handling is preserved: certified base still fetches its ancestor
-    // and is cleanly discarded once the ancestor reveals the rival floor.
+    // A certified rival base still fetches its ancestor and is discarded once the ancestor
+    // reveals the rival floor.
     let missing = rival_next.block_ref::<Sha256>();
     let rival_cert = c.da_certificate(child(&c, missing, 7));
     let mut rival_certified = vec![certified_report(&rival_cert, &[]); 3];
@@ -567,11 +609,14 @@ fn inherited_base_above_floor_or_at_rival_floor_causes_no_fetch_and_no_poisoning
     assert_eq!(candidate.tail_len(), 0);
 }
 
+/// The minimum overlap between a receipt and the closing quorum preserves the receipted
+/// payment, even when one overlapping signer omits it from its report.
 #[test]
 fn the_minimum_honest_overlap_preserves_a_withheld_receipt() {
     let c = committee::<Old>(8);
     let initial = c.config.genesis().tips()[0];
     let payment = child(&c, initial, 9);
+
     // Receipt signers are 0..=3 and 5. The closing quorum is 0..=4.
     // Signer 3 equivocates by omitting its payment acknowledgement.
     let votes = [0, 1, 2, 3, 5].map(|i| c.da_vote(Participant::new(i), payment.clone()));
@@ -584,6 +629,7 @@ fn the_minimum_honest_overlap_preserves_a_withheld_receipt() {
     let mut reports = vec![inherited_report::<Old>(initial, std::slice::from_ref(&payment)); 3];
     reports.resize(5, empty_report(&c));
     let proof = quorum(&c, leader(&c, 5), &reports);
+
     // Neither the receipt nor a DA certificate is available to the successor.
     let ending =
         Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &proof, &mut rng, &Sequential)

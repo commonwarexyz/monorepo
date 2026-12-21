@@ -22,19 +22,19 @@ use std::{collections::HashSet, sync::Arc};
 ///
 /// Multimmit fixes one leader per view from an immutable rotation, so the schedule is a plain
 /// cycle of participants that every node evaluates identically. [`LeaderSchedule::round_robin`] is
-/// the protocol default; [`LeaderSchedule::from_fn`] materializes any deterministic leader
+/// the protocol default. [`LeaderSchedule::from_fn`] materializes any deterministic leader
 /// function whose schedule repeats with the committee period.
 ///
-/// Randomized election is not supported; the
+/// Randomized election is not supported. The
 /// [proposal transition](crate::multimmit::docs::state_machine#proposal) explains why.
 ///
-/// The schedule is consensus-critical: changing it requires a new deployment namespace (see
-/// [`Parameters::new`]).
+/// The schedule is consensus-critical, so changing it requires a new deployment namespace, as
+/// [`Parameters::new`] describes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaderSchedule(Arc<[Participant]>);
 
 impl LeaderSchedule {
-    /// Returns the protocol default: participant `view % n` leads `view`.
+    /// Returns the protocol default, where participant `view % n` leads `view`.
     ///
     /// # Errors
     ///
@@ -51,9 +51,9 @@ impl LeaderSchedule {
     ///
     /// `elect` maps a round to its leader, for example a simplex
     /// [`RoundRobinElector`](crate::simplex::elector::RoundRobinElector) called without a
-    /// certificate. It is evaluated once per view over one committee period and must repeat with
-    /// that period, which every rotation-style schedule does. A function that does not repeat
-    /// cannot be expressed as an immutable epoch schedule and is rejected.
+    /// certificate. It is evaluated for each view of two committee periods and must repeat with
+    /// that period, as every rotation-style schedule does. A function that does not repeat is
+    /// rejected because an immutable epoch schedule cannot express it.
     pub fn from_fn(
         elect: impl Fn(Round) -> Participant,
         epoch: Epoch,
@@ -69,8 +69,9 @@ impl LeaderSchedule {
             }
             order.push(leader);
         }
-        // Reject a schedule that does not repeat with the committee period: it could not be stored
-        // as one immutable cycle without silently changing the leader of later views.
+
+        // Reject a schedule that does not repeat with the committee period. Storing it as one
+        // immutable cycle would silently change the leader of later views.
         for view in period..(period * 2) {
             let expected = order[(view % period) as usize];
             if elect(Round::new(epoch, View::new(view))) != expected {
@@ -134,25 +135,23 @@ fn participant_count(participants: usize) -> Result<u32, Error> {
 
 /// The consensus-critical parameters of one epoch, apart from its genesis.
 ///
-/// A signing [`Scheme`](crate::multimmit::scheme::Generic) holds these, and an
-/// engine builds its [`Protocol`] from the scheme's copy, so the two cannot disagree.
+/// The [signing scheme](crate::multimmit::scheme::Generic) and [`Protocol`] must agree on these
+/// parameters.
 ///
 /// # Payment chains
 ///
-/// By default every chain shares one [`PathLimits`]. A deployment that runs payment chains gives
-/// them `d = 0` and `e = 0` with [`Self::with_chain_limits`] and turns payments on with
-/// [`Self::with_payments`] (see [`Self::payment_chain`]). The signing suite's DA certificates must
-/// then reveal their signers, so the producer can count `n - f` of them into a receipt.
+/// By default every chain shares one [`PathLimits`]. To configure a [payment
+/// chain](Self::payment_chain), set its proposal depth and extension bound to zero with
+/// [`Self::with_chain_limits`] and enable [`Self::with_payments`]. The signing suite's DA
+/// certificates must identify their signers.
 ///
-/// Every chain sends its DA votes to its producer, which assembles the `n - 2f` certificate that
-/// placement, the DA window, and DA-vote eligibility use, and broadcasts it. A payment chain's
-/// producer keeps collecting votes after its certificate and forms an `n - f` receipt for a
-/// client. Nothing uncertified is placed on a payment chain, and the ordering sweep visits its
-/// positions before the ordinary chains'.
+/// Validators send DA votes to the chain's producer. The producer broadcasts a certificate
+/// after collecting `n - 2f` votes. On a payment chain it keeps collecting votes and can issue
+/// a receipt at `n - f`. A block can enter the order without a receipt.
 ///
-/// A payment chain's `d` only stops proposals from placing uncertified blocks. Its pipeline
-/// window (`d_DA`, [`PathLimits::with_pipeline_window`]) can stay wide, so its producer keeps
-/// sending blocks without waiting for each certificate.
+/// Each sweep visits payment chains before ordinary chains. Only certified blocks can enter the
+/// order on a payment chain. A [wider window](PathLimits::with_pipeline_window) lets a producer
+/// send more blocks while waiting for certificates.
 ///
 /// ```
 /// # use commonware_consensus::{
@@ -179,7 +178,8 @@ pub struct Parameters {
     producers: Arc<[Participant]>,
     leaders: LeaderSchedule,
     payments: bool,
-    // Earliest uninterrupted production epoch per chain (empty on root -> defaults to epoch).
+    // Earliest uninterrupted production epoch per chain. A root epoch leaves this empty, and every
+    // chain then defaults to `epoch`.
     since: Arc<[Epoch]>,
 }
 
@@ -260,7 +260,7 @@ impl Parameters {
             .map(|c| {
                 self.chain_limits
                     .get(c)
-                    .expect("configured chain")
+                    .expect("every chain must have path limits")
                     .pipeline_window() as usize
             })
     }
@@ -269,7 +269,7 @@ impl Parameters {
         let Some(view) = self.codec_config.closing_view() else {
             return true;
         };
-        let first = std::num::NonZeroU64::new(view.get()).expect("positive closing view");
+        let first = std::num::NonZeroU64::new(view.get()).expect("closing view must be positive");
         self.codec_config
             .with_closing::<S, D>(first, self.payment_windows())
             == Some(self.codec_config)
@@ -292,6 +292,7 @@ impl Parameters {
     /// including namespace, committee size, producers, per-chain path limits, leader schedule,
     /// payment mode, closing view, successor flag, and per-chain continuity epochs.
     pub fn profile_commitment(&self) -> RoleDigest {
+        // Separate epoch parameters from other commitments and version their encoding.
         const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_EPOCH_PROFILE";
         const VERSION: u8 = 1;
         let codec = self.codec_config;
@@ -313,8 +314,13 @@ impl Parameters {
             hasher.update(&leader.get().to_be_bytes());
         }
         for chain in codec.chain_ids() {
-            let limits = self.chain_limits.get(chain).expect("validated chain");
-            let producer = self.producer(chain).expect("validated producer");
+            let limits = self
+                .chain_limits
+                .get(chain)
+                .expect("every validated chain must have path limits");
+            let producer = self
+                .producer(chain)
+                .expect("every validated chain must have a producer");
             hasher
                 .update(&producer.get().to_be_bytes())
                 .update(&limits.pipeline_depth().to_be_bytes())
@@ -377,7 +383,7 @@ impl Parameters {
             .iter()
             .position(|producer| *producer == participant)
             .map(|index| {
-                ChainId::new(u32::try_from(index).expect("validated chain index fits u32"))
+                ChainId::new(u32::try_from(index).expect("validated chain index must fit u32"))
             })
     }
 
@@ -391,7 +397,7 @@ impl Parameters {
         &self.namespace
     }
 
-    /// Returns the largest path limits of any chain, which bound decoding.
+    /// Returns the largest path limits of any chain. They bound decoding.
     pub const fn limits(&self) -> PathLimits {
         self.codec_config.limits()
     }
@@ -401,17 +407,13 @@ impl Parameters {
         &self.chain_limits
     }
 
-    /// Returns whether the epoch runs payment chains (see [`Self::with_payments`]).
+    /// Returns whether [payment mode](Self::with_payments) is enabled for the epoch.
     pub const fn payments(&self) -> bool {
         self.payments
     }
 
-    /// Returns whether `chain` is a payment chain: payments are on and the chain has `d = 0` and
-    /// `e = 0`.
-    ///
-    /// A payment chain places only certified blocks, its producer assembles `n - f` receipts from
-    /// the DA votes it collects, and the ordering sweep visits payment-chain positions before the
-    /// ordinary passes.
+    /// Returns whether payments are enabled and `chain` has zero proposal depth and extension
+    /// bound. An unknown chain returns `false`.
     pub fn payment_chain(&self, chain: ChainId) -> bool {
         self.payments
             && self
@@ -582,7 +584,7 @@ impl<D: Digest> Protocol<D> {
         }
     }
 
-    /// Cumulative number of blocks before this epoch, including departed chains.
+    /// Returns the cumulative number of blocks before this epoch, including departed chains.
     pub fn start_index(&self) -> u64 {
         match &self.state {
             EpochState::Adopted(adopted) => adopted.checkpoint.start_index(),
@@ -597,7 +599,7 @@ impl<D: Digest> Protocol<D> {
 
     /// Returns the authenticated previous participation epoch of `participant` in this epoch.
     ///
-    /// Fails closed if `participant` is outside the committee.
+    /// Returns an error if `participant` is outside the committee.
     pub fn prior_participation(
         &self,
         participant: Participant,
@@ -650,7 +652,8 @@ impl<D: Digest> Protocol<D> {
         }
     }
 
-    /// True while selecting a predecessor, before production and DA may resume.
+    /// Returns whether the epoch is still selecting a predecessor, before production and DA may
+    /// resume.
     pub const fn opening(&self) -> bool {
         matches!(self.state, EpochState::Opening(_))
     }
@@ -690,7 +693,7 @@ impl<D: Digest> Protocol<D> {
         self.parameters.namespace()
     }
 
-    /// Returns the largest path limits of any chain, which bound decoding.
+    /// Returns the largest path limits of any chain. They bound decoding.
     pub fn limits(&self) -> PathLimits {
         self.parameters.limits()
     }
@@ -700,7 +703,7 @@ impl<D: Digest> Protocol<D> {
         self.parameters.chain_limits()
     }
 
-    /// Returns whether `chain` is a payment chain (see [`Parameters::payment_chain`]).
+    /// Returns whether `chain` is a [payment chain](Parameters::payment_chain).
     pub fn payment_chain(&self, chain: ChainId) -> bool {
         self.parameters.payment_chain(chain)
     }
@@ -872,7 +875,12 @@ mod tests {
 
         let protocol =
             Protocol::new(namespace, 2, producers(2), limits, genesis(epoch, 2)).unwrap();
-        assert_eq!(protocol.epoch(), epoch, "the epoch is the genesis epoch");
+        assert_eq!(
+            protocol.epoch(),
+            epoch,
+            "the epoch must be the genesis epoch"
+        );
+
         // Parameters dealt for one epoch cannot pair with another epoch's genesis.
         assert_eq!(
             Protocol::from_parameters(Arc::clone(protocol.parameters()), genesis(Epoch::new(8), 2))

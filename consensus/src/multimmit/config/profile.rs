@@ -15,7 +15,7 @@ use commonware_utils::{Faults as _, N5f1};
 use core::{num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
 
-/// Cache slots held back for one self-certifying view proof, which no other work may consume.
+/// Cache slots reserved for one self-certifying view proof. No other work may consume them.
 const VIEW_PROOF_SLOTS: usize = 1;
 
 /// Cache slots held back for this node's atomic timeout choice: its no-vote and nullify pair.
@@ -52,36 +52,33 @@ const INFLIGHT_VERIFICATIONS_PER_PARTICIPANT: u64 = 8;
 /// Untrusted dependency waiters per participant.
 const DEPENDENCY_WAITERS_PER_PARTICIPANT: u64 = 4;
 
-/// Retained views per view of future-traffic horizon: uncertified traffic is admitted up to an
+/// Retained views per view of future-traffic horizon. Uncertified traffic is admitted up to an
 /// eighth of the retention window ahead of the durable view.
 const RETAINED_VIEWS_PER_FUTURE_VIEW: u64 = 8;
 
-/// Smallest future-traffic horizon, in views: it covers the atomic timeout choice and one
+/// Smallest future-traffic horizon, in views. It covers the atomic timeout choice and one
 /// self-certifying proof when the retention window is shorter than eight views.
 const MIN_FUTURE_VIEW_DISTANCE: u64 = 3;
 
 /// Pipeline windows a producer block or data-availability vote may sit above its chain's certified
 /// frontier.
 ///
-/// A producer builds height `h` once it holds the certificate for `h - pipeline_window`, so its
-/// blocks lead its own frontier by at most one pipeline window. The second window covers this
-/// node's frontier trailing the producer's: the certificates behind the lead travel on the
-/// certificate plane and verify apart from the blocks, and while production is bound by the
-/// pipeline a DA round certifies one window of heights. Traffic beyond the window is dropped
-/// without blame: its publication repeats until the producer certifies it, and a node can vote on
-/// it only once its own frontier is within one window (see the chain plane's eligibility).
+/// A producer can build one window above the higher of its certified and finalized heights.
+/// Blocks and certificates arrive and verify independently. The second window lets a receiver
+/// buffer blocks while it waits for certificates.
+///
+/// The receiver drops traffic beyond this limit without blaming the peer. It can admit a retry
+/// as its certified frontier advances. DA voting still requires the block to be within one
+/// window of the receiver's certified anchor.
 pub(crate) const HEIGHT_WINDOW_PIPELINES: u64 = 2;
 
 /// Verified producer blocks retained at one chain position: a producer's block and one conflicting
-/// block, which proves the producer equivocated.
+/// block that proves the producer equivocated.
 ///
 /// Every chain's full window of them, `chains * 2 * 2d` slots for pipeline window `d`, fits the
-/// derived remote cache partition. While `d` is at most the view retention plus 13 its base
-/// budget covers them: that partition holds [`LIVE_SLOTS_PER_PARTICIPANT`] slots per participant
-/// and [`VIEW_SLOTS_PER_PARTICIPANT`] per participant in each retained view, and there are no
-/// more chains than participants. A chain whose pipeline window is past that bound, by its depth
-/// or by widening, gets the slots beyond it added to the partition (see
-/// [`uncovered_block_slots`]), so one chain's window never takes another's slots.
+/// derived remote cache partition. Its base budget covers them while `d` is at most the view
+/// retention plus 13, and [`uncovered_block_slots`] adds the slots past that bound, so one chain's
+/// window never takes another's slots.
 pub(crate) const VERIFIED_BLOCKS_PER_HEIGHT: usize = 2;
 
 /// View timeouts in the default recent-activity window for early leader timeouts.
@@ -91,7 +88,7 @@ const SKIP_TIMEOUT_VIEWS: u32 = 5;
 pub(crate) const RETRY_CEILING_VIEWS: u32 = 2;
 
 /// Default per-chain horizon above the durable safe ordered tip for ordinary carry ledger entries
-/// in finite epochs, measured in pipeline windows.
+/// in finite epochs, in pipeline windows.
 const DEFAULT_CARRY_HORIZON_PIPELINES: usize = 8;
 
 /// Smallest default per-chain carry horizon when unset, in heights.
@@ -103,7 +100,7 @@ fn default_carry_horizon(codec: CodecConfig) -> NonZeroUsize {
         .pipeline_window()
         .saturating_mul(DEFAULT_CARRY_HORIZON_PIPELINES)
         .max(MIN_DEFAULT_CARRY_HORIZON);
-    NonZeroUsize::new(scaled).expect("default carry horizon is non-zero")
+    NonZeroUsize::new(scaled).expect("default carry horizon must be non-zero")
 }
 
 /// Returns how far above `chain`'s certified frontier a producer block or data-availability vote
@@ -120,12 +117,15 @@ fn chain_height_window<D: Digest>(protocol: &Protocol<D>, chain: ChainId) -> u64
 /// Returns the verified-block slots the remote cache partition needs for pipeline windows beyond
 /// what its per-participant budget covers.
 ///
-/// Each participant's live and retained-view slots hold [`VERIFIED_BLOCKS_PER_HEIGHT`] blocks at
-/// every height of a [`HEIGHT_WINDOW_PIPELINES`]-pipeline window up to a covered width, the view
-/// retention plus 13, and no chain lacks a participant's share. A chain whose pipeline window is
-/// past that width needs the slots of the heights beyond it, whether the window is its default,
-/// `max(d, 1)`, or widened: a producer that never certifies holds its whole window, and those
-/// blocks retire only with its own chain.
+/// The partition holds [`LIVE_SLOTS_PER_PARTICIPANT`] slots per participant and
+/// [`VIEW_SLOTS_PER_PARTICIPANT`] per participant in each retained view. That share holds
+/// [`VERIFIED_BLOCKS_PER_HEIGHT`] blocks at every height of a [`HEIGHT_WINDOW_PIPELINES`]-pipeline
+/// window up to a covered width of the view retention plus 13. There are no more chains than
+/// participants, so every chain has a participant's share.
+///
+/// A chain whose pipeline window is past that width needs the slots of the heights beyond it,
+/// whether the window is its default, `max(d, 1)`, or widened. A producer that never certifies
+/// holds its whole window, and those blocks retire only with its own chain.
 fn uncovered_block_slots<D: Digest>(protocol: &Protocol<D>, retained: u64) -> u64 {
     let per_height = VERIFIED_BLOCKS_PER_HEIGHT as u64 * HEIGHT_WINDOW_PIPELINES;
     let covered = LIVE_SLOTS_PER_PARTICIPANT
@@ -161,7 +161,7 @@ fn live_work(participants: usize) -> u64 {
 /// blocks.
 pub(crate) fn max_outbox_effects(participants: usize) -> NonZeroUsize {
     NonZeroUsize::new(usize::try_from(live_work(participants)).unwrap_or(usize::MAX))
-        .expect("live work is non-zero")
+        .expect("live work must be non-zero")
 }
 
 /// The smallest artifact byte limit an unset limit resolves to.
@@ -199,26 +199,24 @@ pub enum Role {
     Observer,
 }
 
-/// The knobs an operator chooses for one deployment.
+/// Local timing, retention, and production settings.
 ///
-/// Every internal bound (artifact cache, forwarding history) is derived from these plus the
-/// committee size, so a manifest that cannot sustain operation is unrepresentable.
+/// The profile checks these limits against the epoch's committee and path limits before startup.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Tuning {
     /// Which locally available blocks this node includes when leading a view.
     pub proposal_policy: ProposalPolicy,
-    /// How long a view may run before this node votes to nullify it.
+    /// Default time to wait for a proposal before taking the timeout path.
     ///
-    /// This must be non-zero and cover the `2 * delta` synchrony deadline plus the deployment's
-    /// bounded ingress, scheduling, and verification latency.
+    /// This must be non-zero and cover `2 * Delta`, twice the configured network delay bound, plus
+    /// the deployment's bounded ingress, scheduling, and verification latency.
     pub view_timeout: Duration,
     /// How long to wait before retrying a producer that declined to build. Must be non-zero.
     pub production_interval: Duration,
     /// How many views below the current view stay retained.
     ///
-    /// The machine can never act in a view it has already left, so this window bounds memory even
-    /// when finality stalls. It also fixes how far behind a peer may be and still be served
-    /// directly from retained state.
+    /// The window bounds recent view state even when finality stalls. A peer farther behind
+    /// may need a covering L-QC to catch up.
     pub view_retention: ViewDelta,
     /// The largest canonical protocol artifact this deployment accepts.
     ///
@@ -229,19 +227,16 @@ pub struct Tuning {
     /// The recent-activity window for early timeouts of remote leaders.
     ///
     /// At view entry, an inactive leader may be timed out early when a view quorum, counting this
-    /// validator, was active within the window. The window must exceed twice the view timeout,
-    /// the publication retry ceiling, and should cover the deployment's message and scheduling
-    /// delays. `None` takes five view timeouts, and disables early timeouts only when that
+    /// validator, was active within the window. The window must exceed the publication retry
+    /// ceiling of twice the view timeout, and should cover the deployment's message and scheduling
+    /// delays. `None` takes five view timeouts, and disables early timeouts only when that product
     /// overflows.
     pub skip_timeout: Option<Duration>,
     /// The least time a view this node leads runs before it proposes.
     ///
-    /// Keep this `None` unless views would otherwise advance as fast as the machine runs, such as
-    /// in a single-node network, where a leader's own vote certifies each view at once. Every
-    /// view this node leads then waits this long after entry before its proposal, which adds the
-    /// same latency to every finalized block. Peers neither enforce nor observe it. It must be
-    /// below `view_timeout`, and should be far enough below it that peers receive the proposal
-    /// before they time out the view.
+    /// Use this to pace a single-node network where the leader's own vote certifies each view.
+    /// Peers do not enforce this delay. It must be shorter than `view_timeout` and leave time
+    /// for the proposal to reach peers before their timers expire.
     pub min_view_duration: Option<Duration>,
     /// Greatest height lead above each ordinary chain's durable safe ordered tip that this
     /// validator may reserve for new DA voting or block production in a finite epoch.
@@ -249,9 +244,10 @@ pub struct Tuning {
     /// Payment chains and open-ended epochs are unaffected. `None` derives a default from the
     /// epoch's pipeline window (at least 64 heights). Lowering this limit across restarts fails
     /// recovery if the stored carry ledger or journal suffix exceeds the new horizon.
-    /// A rotating validator must also allow room for its incoming ordinary choices.
-    /// If the import exceeds the successor's budget, opening returns `TransferLimit`
-    /// before binding the import. Increase this horizon and retry with the same seal.
+    ///
+    /// A rotating validator must also leave room for its incoming ordinary choices. If the import
+    /// exceeds the successor's budget, opening returns `TransferLimit` before binding the import.
+    /// Raise this horizon and retry with the same seal.
     pub carry_horizon: Option<NonZeroUsize>,
 }
 
@@ -587,7 +583,8 @@ impl<D: Digest> Profile<D> {
                 actual: min_view_duration,
             });
         }
-        // Exceeding the retry ceiling also exceeds the view timeout.
+
+        // A skip timeout above the retry ceiling also exceeds the view timeout.
         let retry_ceiling = tuning.view_timeout.saturating_mul(RETRY_CEILING_VIEWS);
         if let Some(skip_timeout) = tuning.skip_timeout
             && skip_timeout <= retry_ceiling
@@ -609,7 +606,8 @@ impl<D: Digest> Profile<D> {
             });
         }
 
-        // Every view below the live one that is still retained needs at least its exit proof.
+        // The live view needs a quorum of messages plus its own artifacts, and every retained view
+        // below it needs at least its exit proof.
         let required = N5f1::quorum(participants) as usize + LIVE_VIEW_SLOTS;
         let actual = resources.max_cached_artifacts();
         if actual < required {
@@ -700,11 +698,11 @@ impl<D: Digest> Profile<D> {
 
     /// Derives every internal bound from the committee size and the operator's resolved tuning.
     ///
-    /// The relationships here are the ones the validation below enforces: the artifact cache must
-    /// cover live work plus a slot per retained view, and the forwarding history must cover one
-    /// V-QC and one nullification per retained view. Deriving them together is what makes an
-    /// unsustainable manifest impossible to express. The derived values are wider than those
-    /// minima because a retained view holds a whole view's working set, not a single artifact.
+    /// The derived values satisfy the relationships [`Self::validate`] enforces. The artifact cache
+    /// covers live work plus a slot per retained view, and the forwarding history covers one V-QC
+    /// and one nullification per retained view. Deriving them together keeps every expressible
+    /// manifest sustainable. The derived values exceed those minima because a retained view holds a
+    /// whole view's working set.
     fn derive(protocol: &Protocol<D>, tuning: ResolvedTuning) -> ResourceLimits {
         let participants = protocol.codec_config().participants();
         let retained = tuning.view_retention.get().saturating_add(1);
@@ -712,7 +710,7 @@ impl<D: Digest> Profile<D> {
 
         let nonzero_usize = |value: u64| {
             NonZeroUsize::new(usize::try_from(value.max(1)).unwrap_or(usize::MAX))
-                .expect("value is non-zero")
+                .expect("value must be non-zero")
         };
 
         let per_view = committee
@@ -720,6 +718,7 @@ impl<D: Digest> Profile<D> {
             .saturating_add(VIEW_SLOTS_PER_VIEW);
         let live = live_work(participants);
         let future = committee.saturating_mul(FUTURE_ARTIFACTS_PER_PARTICIPANT);
+
         // How far above the durable view uncertified traffic is admitted. A node that retains
         // `retained` views behind itself serves peers that far back, so a proportionate horizon
         // ahead lets a node that promises more history also accept more of the gossip it needs
@@ -775,7 +774,7 @@ impl<D: Digest> Profile<D> {
         })
     }
 
-    /// Install the signer's checked transfer. It has no effect on the derived limits.
+    /// Installs the signer's checked transfer. It has no effect on the derived limits.
     pub(crate) fn with_transfer(mut self, transfer: Option<Arc<Transfer<D>>>) -> Self {
         self.protocol = self.protocol.with_transfer(transfer);
         self
@@ -826,7 +825,7 @@ impl<D: Digest> Profile<D> {
 
     pub(crate) fn pinned_finality_pools(&self) -> usize {
         Self::required_pinned_finality_pools(self.tuning.view_retention, self.resources)
-            .expect("validated finality retention fits usize")
+            .expect("validated finality retention must fit usize")
     }
 
     /// Returns the per-chain ordinary carry horizon when this node validates a finite epoch, or
@@ -884,6 +883,7 @@ mod tests {
     use commonware_cryptography_ml_dsa::MlDsa87;
     use std::sync::Arc;
 
+    /// Signing namespace shared by the profile fixtures.
     const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_PROFILE_TEST";
 
     fn protocol(participants: u32) -> Protocol<Sha256Digest> {
@@ -968,14 +968,14 @@ mod tests {
 
     #[test]
     fn every_committee_and_retention_window_yields_a_valid_profile() {
-        // Internal bounds are derived, so an operator cannot express a manifest the machine rejects.
-        // If that ever stops holding, this fails for the shape that broke it.
+        // Internal bounds are derived, so an operator cannot express a manifest the machine
+        // rejects. A failure names the shape that broke this.
         for participants in [1u32, 2, 5, 6, 7, 11, 16, 32, 64] {
             for view_retention in [1u64, 2, 64, 1_000, 50_000, 1_000_000] {
                 let profile = profile(participants, view_retention);
                 assert!(
                     profile.is_ok(),
-                    "derived profile rejected for participants={participants} \
+                    "derived profile must be valid for participants={participants} \
                      retention={view_retention}: {:?}",
                     profile.err()
                 );
@@ -991,6 +991,7 @@ mod tests {
                 let covered = view_retention + 13;
                 for pipeline_depth in [1, 2, 32, 48, covered, covered + 1, 2048] {
                     let limits = PathLimits::new(u32::try_from(pipeline_depth).unwrap(), 0);
+
                     // Deep pipelines carry large leader blocks.
                     let profile = Profile::new::<FnDsa>(
                         protocol_with_limits(participants, limits),
@@ -1006,7 +1007,7 @@ mod tests {
                         * profile.height_window(ChainId::new(0)) as usize;
                     assert!(
                         profile.resources().remote_artifact_capacity() >= windows,
-                        "chain windows exceed the remote partition for participants=\
+                        "chain windows must fit the remote partition for participants=\
                          {participants} depth={pipeline_depth} retention={view_retention}"
                     );
                 }
@@ -1063,8 +1064,8 @@ mod tests {
                     assert_eq!(
                         profile.resources().max_cached_artifacts() as u64,
                         cached,
-                        "participants={participants} retention={view_retention} \
-                         limits={limits:?}"
+                        "cache must match its derivation for participants={participants} \
+                         retention={view_retention} limits={limits:?}"
                     );
                 }
             }
@@ -1155,30 +1156,31 @@ mod tests {
 
     #[test]
     fn derived_bounds_cover_the_retention_window() {
-        // The three relationships the machine depends on: one cache slot per retained view on top of
-        // a quorum of live work, one forwarded V-QC plus one forwarded nullification per retained
-        // view, and a forward horizon for uncertified traffic proportionate to the window kept behind.
+        // The machine depends on three relationships. The cache holds one slot per retained view on
+        // top of a quorum of live work. The forwarding history holds one V-QC and one nullification
+        // per retained view. The forward horizon for uncertified traffic is proportionate to the
+        // window kept behind.
         for participants in [1u32, 6, 11, 32] {
             for view_retention in [1u64, 64, 10_000] {
                 let profile =
-                    profile(participants, view_retention).expect("derived profile is valid");
+                    profile(participants, view_retention).expect("derived profile must be valid");
                 let resources = profile.resources();
                 let quorum = N5f1::quorum(participants as usize) as usize;
                 let retained = view_retention as usize + 1;
                 assert!(
                     resources.max_cached_artifacts() >= quorum + 3 + retained,
-                    "cache does not cover live work plus the retention window \
+                    "cache must cover live work plus the retention window \
                      (participants={participants}, retention={view_retention})"
                 );
                 assert!(
                     resources.max_forwarded_certificates() >= 2 * retained,
-                    "forwarding history does not cover the retention window \
+                    "forwarding history must cover the retention window \
                      (participants={participants}, retention={view_retention})"
                 );
                 assert_eq!(
                     resources.max_future_view_distance(),
                     (retained as u64 / 8).max(3),
-                    "the future-view horizon is not derived from the retention window \
+                    "the future-view horizon must derive from the retention window \
                      (participants={participants}, retention={view_retention})"
                 );
                 assert_eq!(profile.view_retention(), ViewDelta::new(view_retention));
@@ -1188,19 +1190,27 @@ mod tests {
 
     #[test]
     fn the_future_view_horizon_grows_with_retention_and_never_falls_below_three() {
-        // A short window keeps the floor; a long one widens the horizon rather than pinning it at a
-        // constant the deployment never chose.
+        // A short window keeps the floor of three views, and a longer window widens the horizon.
         let mut previous = 0;
         for view_retention in [1u64, 8, 16, 64, 1_000, 50_000, 1_000_000] {
             let distance = profile(6, view_retention)
-                .expect("derived profile is valid")
+                .expect("derived profile must be valid")
                 .resources()
                 .max_future_view_distance();
-            assert!(distance >= 3, "retention={view_retention}");
-            assert!(distance >= previous, "retention={view_retention}");
+            assert!(
+                distance >= 3,
+                "horizon must be at least 3 for retention={view_retention}"
+            );
+            assert!(
+                distance >= previous,
+                "horizon must not shrink at retention={view_retention}"
+            );
             previous = distance;
         }
-        assert!(previous > 3, "the horizon never left its floor");
+        assert!(
+            previous > 3,
+            "a long window must lift the horizon above its floor"
+        );
     }
 
     #[test]
@@ -1214,7 +1224,7 @@ mod tests {
                 ..tuning(128)
             },
         )
-        .expect("derived profile is valid");
+        .expect("derived profile must be valid");
         assert_eq!(profile.tuning().view_timeout, Duration::from_millis(750));
         assert_eq!(
             profile.tuning().production_interval,
@@ -1259,7 +1269,7 @@ mod tests {
         for accepted in [None, Some(Duration::ZERO), Some(Duration::from_millis(499))] {
             let profile =
                 Profile::new::<FnDsa>(protocol(6), Role::Observer, with_minimum(accepted))
-                    .expect("a minimum below the view timeout is valid");
+                    .expect("a minimum below the view timeout must be valid");
             assert_eq!(profile.tuning().min_view_duration, accepted);
         }
         for rejected in [view_timeout, Duration::from_secs(1)] {
@@ -1286,9 +1296,10 @@ mod tests {
             assert_eq!(
                 profile.resources().max_artifact_bytes(),
                 required.max(MIN_ARTIFACT_BYTES).get(),
-                "participants={participants}"
+                "unset limit must resolve to the codec bound or floor for participants={participants}"
             );
         }
+
         // The small shape resolves to the floor and the large one to its codec bound.
         let small = protocol_with_limits(11, PathLimits::new(3, 2));
         assert!(
@@ -1317,11 +1328,11 @@ mod tests {
         let Err(Error::ArtifactByteLimitTooLarge { max, actual }) =
             Profile::new::<FnDsa>(protocol(6), Role::Observer, with_limit(usize::MAX))
         else {
-            panic!("an overflowing artifact byte limit was accepted");
+            panic!("an overflowing artifact byte limit must be rejected");
         };
         assert_eq!(actual, usize::MAX);
         let profile = Profile::new::<FnDsa>(protocol(6), Role::Observer, with_limit(max))
-            .expect("the largest supported limit is accepted");
+            .expect("the largest supported limit must be accepted");
         assert_eq!(profile.resources().max_artifact_bytes(), max);
         assert!(matches!(
             Profile::new::<FnDsa>(protocol(6), Role::Observer, with_limit(max + 1)),
@@ -1336,6 +1347,7 @@ mod tests {
         let derived = Profile::new::<FnDsa>(protocol.clone(), Role::Observer, tuning)
             .unwrap()
             .resources();
+
         // The resolver lane holds one artifact per dependency waiter, so this many waiters make
         // it the largest lane and overflow its byte bound while the local lane still fits.
         let waiters = usize::MAX / derived.max_artifact_bytes() + 1;
@@ -1387,7 +1399,7 @@ mod tests {
         assert_eq!(
             resolved(with_skip(None)),
             Some(Duration::from_millis(2_500)),
-            "the default window is five view timeouts"
+            "the default window must be five view timeouts"
         );
         assert_eq!(
             resolved(Tuning {
@@ -1395,12 +1407,12 @@ mod tests {
                 ..Tuning::default()
             }),
             Some(Duration::from_millis(500)),
-            "the default window follows the view timeout it is built with"
+            "the default window must follow the view timeout it is built with"
         );
         assert_eq!(
             resolved(Tuning::new(Duration::MAX)),
             None,
-            "an overflowing default window disables early timeouts"
+            "an overflowing default window must disable early timeouts"
         );
     }
 
@@ -1413,7 +1425,7 @@ mod tests {
                     .unwrap()
                     .resources()
                     .max_outbox_effects(),
-                "participants={participants}"
+                "outbox bound must match the derived resources for participants={participants}"
             );
         }
     }

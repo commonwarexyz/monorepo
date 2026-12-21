@@ -1,7 +1,7 @@
 //! Scheme tests over a six-participant committee.
 //!
-//! Suite-independent properties are generic over [`Suite`] and run for every suite (see
-//! [`for_each_suite`]), including the ledger-backed [`Mock`], which protocol tests rely on to
+//! Suite-independent properties are generic over [`Suite`], and [`for_each_suite`] runs them for
+//! every suite. The suites include the ledger-backed [`Mock`], so protocol tests can rely on it to
 //! honor the same contract as the real suites.
 
 /// Runs a generic test body once for every suite the mocks can deal.

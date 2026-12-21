@@ -35,7 +35,7 @@ pub(super) enum OrdinaryCheck<'k, S: Scheme> {
         subject: OrdinarySubject,
         attestation: &'k Attestation<S::Ordinary>,
     },
-    /// A bundle over a transcript, whose terms may carry known attestations.
+    /// A bundle over the terms of a transcript. A term may carry a known attestation.
     Bundle {
         terms: Vec<Term<'k, S::Ordinary, RoleDigest>>,
         bundle: &'k BundleOf<S>,
@@ -253,7 +253,7 @@ impl<S: Scheme> Generic<S> {
 
         // A single claim can pass its subject directly to the verifier.
         if let [owner] = owners.as_slice() {
-            valid[*owner] = match claims.pop().expect("each owner entry has a claim") {
+            valid[*owner] = match claims.pop().expect("every owner entry must have a claim") {
                 Claim::Attestation {
                     subject,
                     attestation,
@@ -277,7 +277,7 @@ impl<S: Scheme> Generic<S> {
         }
         drop(claims);
 
-        // Threshold-role checks of artifacts that are still valid.
+        // Verify the DA and then the nullification checks of artifacts that are still valid.
         let da = checks
             .iter()
             .enumerate()
@@ -439,8 +439,10 @@ impl<S: Scheme> Generic<S> {
             .then(|| certificate.id::<H>())
     }
 
-    // Authenticate the exact signer transcripts once. The caller must still check
-    // the DA evidence in closing reports, either while counting paths or on its own.
+    /// Authenticates an L-QC's exact signer transcripts once and returns its expanded votes.
+    ///
+    /// The caller must still check the DA evidence in closing reports, either while counting
+    /// paths or on its own.
     pub(crate) fn authenticated_lqc_votes<H: Hasher>(
         &self,
         rng: &mut impl CryptoRng,
@@ -453,7 +455,10 @@ impl<S: Scheme> Generic<S> {
         checks.votes
     }
 
-    // Outside the reducer there is no dependency graph to authenticate anchors.
+    /// Verifies an L-QC and every DA certificate its leader block anchors on.
+    ///
+    /// Outside the reducer, no dependency graph authenticates the anchors, so each one is verified
+    /// here.
     pub(crate) fn verify_standalone_lqc<H: Hasher>(
         &self,
         rng: &mut impl CryptoRng,
@@ -478,10 +483,10 @@ type Group<'c, R, T> = (&'c T, Vec<(usize, &'c Attestation<R>)>);
 /// Verifies the attestation and certificate checks of one role, failing the owner of every
 /// failing check.
 ///
-/// Attestations are grouped by subject and each group is verified as one batch with distinct
-/// signers; a repeated signer is verified on its own so that a forgery attributed to a signer
-/// never fails another artifact's valid attestation by that signer.
-/// Each role returns one verdict per certificate.
+/// Attestations are grouped by subject, and each group is verified as one batch of distinct
+/// signers. A repeated signer's attestation is verified on its own, so a forgery attributed to a
+/// signer never fails another artifact's valid attestation by that signer. Certificates are
+/// verified together, with one verdict per certificate.
 fn verify_role<R, T, G>(
     role: &R,
     rng: &mut G,

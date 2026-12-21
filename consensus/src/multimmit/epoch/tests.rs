@@ -1,4 +1,4 @@
-//! Real signed quorums across a committee and signature-suite change.
+//! Epoch tests built from real signed quorums across committee and signature-suite changes.
 
 mod authority;
 mod checkpoint;
@@ -120,6 +120,8 @@ fn child(c: &Committee<impl Fixture>, parent: BlockRef<D>, seed: u64) -> Header 
     .header(digest(b"payment", seed))
 }
 
+/// Closes `c` with five reports on a two-block payment chain. The first `supporters` report
+/// both blocks, and the rest report only the first.
 pub(crate) fn close<S: Fixture>(c: &Committee<S>, supporters: usize) -> Arc<Candidate<D>> {
     let initial = c.config.genesis().tips()[0];
     let one = child(c, initial, 1);
@@ -148,6 +150,8 @@ mod conformance {
     use commonware_codec::Write;
     use commonware_conformance::Conformance;
 
+    /// Encodes one epoch boundary: a closing L-QC whose reports certify a payment header, the
+    /// successor genesis that adopts it, a successor witness, and a carried ordinary header.
     struct EpochBoundary;
 
     impl Conformance for EpochBoundary {

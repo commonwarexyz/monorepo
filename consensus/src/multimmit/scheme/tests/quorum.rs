@@ -6,21 +6,36 @@ use super::*;
 fn fault_models_match_the_codec_quorums() {
     for n in 1..=64usize {
         let codec = CodecConfig::new(n, 1, PathLimits::new(1, 0)).unwrap();
-        assert_eq!(Available::quorum(n) as usize, codec.da_quorum(), "n = {n}");
+        assert_eq!(
+            Available::quorum(n) as usize,
+            codec.da_quorum(),
+            "the DA fault model must match the codec for n = {n}"
+        );
         assert_eq!(
             NullifyFaults::quorum(n) as usize,
             codec.nullification_quorum(),
-            "n = {n}"
+            "the nullification fault model must match the codec for n = {n}"
         );
-        assert_eq!(N5f1::quorum(n) as usize, codec.view_quorum(), "n = {n}");
+        assert_eq!(
+            N5f1::quorum(n) as usize,
+            codec.view_quorum(),
+            "the view fault model must match the codec for n = {n}"
+        );
+
         // A DA certificate always has a correct signer holding the block, and a receipt needs
         // more signers than a certificate unless the committee tolerates no faults.
-        assert!(codec.da_quorum() > codec.max_faults(), "n = {n}");
-        assert!(codec.da_quorum() <= codec.view_quorum(), "n = {n}");
+        assert!(
+            codec.da_quorum() > codec.max_faults(),
+            "a DA certificate must include a correct signer for n = {n}"
+        );
+        assert!(
+            codec.da_quorum() <= codec.view_quorum(),
+            "a receipt must need at least a DA quorum for n = {n}"
+        );
     }
 }
 
-/// Returns the fixture's parameters, with payment chains when §payments§ is set.
+/// Returns the fixture's parameters, with payment chains when `payments` is set.
 fn parameters(payments: bool) -> std::sync::Arc<Parameters> {
     let config = keys::test_config(
         SEED,
@@ -135,7 +150,7 @@ fn receipts_count_n_minus_f_signers<S: Suite>() {
     let mut rng = test_rng();
     let verifier = &committee.verifier;
 
-    // A certificate counts its signers but is no receipt.
+    // A DA certificate counts its signers but is not a receipt.
     let certificate = verifier
         .assemble_da_certificate(&mut rng, &votes[..certificate_quorum], &Sequential)
         .unwrap();
@@ -147,14 +162,14 @@ fn receipts_count_n_minus_f_signers<S: Suite>() {
     assert!(verifier.verify_da_certificate(&mut rng, &certificate, &Sequential));
     assert!(!verifier.verify_receipt(&mut rng, &certificate, &Sequential));
 
-    // A receipt needs exactly n - f votes.
+    // A receipt needs exactly `n - f` votes.
     for count in [certificate_quorum, receipt_quorum - 1, receipt_quorum + 1] {
         assert_eq!(
             verifier
                 .assemble_receipt(&mut rng, &votes[..count], &Sequential)
                 .unwrap_err(),
             Error::Quorum,
-            "count = {count}"
+            "a receipt must need exactly n - f votes, not {count}"
         );
     }
     let receipt = verifier
@@ -217,6 +232,7 @@ fn receipts_require_payment_lanes_in_the_verifying_epoch() {
                 .take(mixed.verifier.receipt_quorum())
                 .map(|signer| signer.sign_da_vote(header.clone()).unwrap())
                 .collect::<Vec<_>>();
+
             // Count the same authentic signatures under each lane policy.
             let paying = Committee::<FnDsa>::builder(SEED, participants)
                 .namespace(NAMESPACE)

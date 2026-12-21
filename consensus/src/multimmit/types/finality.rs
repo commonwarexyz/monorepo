@@ -15,10 +15,11 @@ pub enum FinalityId<D: Digest> {
     Lqc(CertificateId<D>),
 }
 
-/// The finality of one leader block: the evidence that finalized it and, for every producer
-/// chain, the final block, proposed tip height, final position, and whether it is settled.
+/// The finality of one leader block.
 ///
-/// Reporters receive it in leader-finality activities, and marshal orders its output from it.
+/// A fact holds the evidence that finalized the leader and, for every producer chain, the final
+/// block, proposed tip height, final position, and whether that position is settled. Reporters
+/// receive it in leader-finality activities, and Marshal orders its output from it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalityFact<D: Digest> {
     id: FinalityId<D>,
@@ -100,7 +101,7 @@ impl<D: Digest> FinalityFact<D> {
         &self.positions
     }
 
-    /// Returns one settledness flag per chain in canonical chain order.
+    /// Returns, for each chain in canonical chain order, whether its final position is settled.
     pub fn settled(&self) -> &[bool] {
         &self.settled
     }
@@ -150,7 +151,7 @@ impl<D: Digest> PoolSummary<D> {
         self.votes
     }
 
-    /// Returns whether the pool has reached `n-f`.
+    /// Returns whether the pool has reached `n - f` votes.
     pub const fn finalized(self) -> bool {
         self.finalized
     }

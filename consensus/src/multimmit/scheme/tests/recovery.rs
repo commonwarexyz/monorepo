@@ -11,14 +11,14 @@ fn optimistic_recovery_certifies_an_unverified_quorum<S: Suite>() {
     for vote in quorum {
         assert!(
             fixture.verifier.precheck_da_vote(vote),
-            "an honest share passes admission without its signature check"
+            "an honest share must pass admission without its signature check"
         );
     }
     let mut rng = test_rng();
     let certificate = fixture
         .verifier
         .assemble_da_certificate_optimistic(&mut rng, quorum, &Sequential)
-        .expect("an honest quorum certifies");
+        .expect("an honest quorum must certify");
     assert_eq!(certificate.header(), &header);
     assert!(
         fixture
@@ -52,8 +52,9 @@ fn da_share_admission_ignores_its_signature<S: Suite>() {
             &Sequential
         ),
         [false],
-        "the share itself is invalid, so only recovery may accept it"
+        "a forged share must fail verification on its own"
     );
+
     // A share by a non-member, for another epoch, or for an unconfigured chain fails admission.
     let outsider = DaVote::new(
         header,
@@ -113,6 +114,7 @@ fn optimistic_recovery_attributes_one_invalid_share<S: Suite>() {
             Err(DaRecoveryError::InvalidShares(vec![culprit])),
         );
     }
+
     // Dropping the named signer and re-selecting from the surviving shares certifies on the
     // next attempt.
     let survivors = votes
@@ -125,7 +127,7 @@ fn optimistic_recovery_attributes_one_invalid_share<S: Suite>() {
     let certificate = fixture
         .verifier
         .assemble_da_certificate_optimistic(&mut rng, &survivors, &Sequential)
-        .expect("the surviving shares still form a quorum");
+        .expect("the surviving shares must still form a quorum");
     assert!(
         fixture
             .verifier

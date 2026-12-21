@@ -15,7 +15,7 @@ use commonware_cryptography::Digest;
 /// Authenticated evidence that crosses or makes obsolete a requested view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewProof<S: Scheme, D: Digest> {
-    /// A threshold proof that the requested view was nullified.
+    /// A nullification certificate for the requested view.
     Nullification(Box<Nullification<S>>),
     /// A quorum certificate selecting a leader in the requested view.
     Vqc(Box<Vqc<S, D>>),

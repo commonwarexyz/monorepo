@@ -6,9 +6,14 @@ use core::fmt::Debug;
 fn round_trip<T: Encode + Decode + PartialEq + Debug>(value: &T, cfg: &T::Cfg) -> usize {
     let encoded = value.encode();
     assert_eq!(encoded.len(), value.encode_size());
-    let decoded = T::decode_cfg(encoded.clone(), cfg).expect("canonical encoding decodes");
+    let decoded = T::decode_cfg(encoded.clone(), cfg).expect("a canonical encoding must decode");
     assert_eq!(&decoded, value);
-    assert_eq!(decoded.encode(), encoded, "re-encoding is canonical");
+    assert_eq!(
+        decoded.encode(),
+        encoded,
+        "re-encoding must reproduce the canonical bytes"
+    );
+
     // A truncated encoding never decodes.
     assert!(T::decode_cfg(encoded.slice(..encoded.len() - 1), cfg).is_err());
     encoded.len()
@@ -19,7 +24,7 @@ fn artifacts_round_trip_within_bounds<S: Suite>() {
     let codec = fixture.codec;
     let bounds = codec
         .encoded_bounds::<S, Digest>()
-        .expect("fixture bounds are representable");
+        .expect("fixture bounds must be representable");
     assert_eq!(
         codec.max_artifact_bytes::<S, Digest>().unwrap().get(),
         bounds.max_artifact_bytes()
@@ -37,8 +42,8 @@ fn artifacts_round_trip_within_bounds<S: Suite>() {
     let nullification = fixture.nullification(fixture.round);
     let novote = fixture.signers[3].sign_novote(fixture.round).unwrap();
 
-    // The largest certificates this committee forms: every participant votes, each with its own
-    // full path and extension on every chain.
+    // The largest certificates this committee forms have every participant vote, each with its
+    // own full path and extension on every chain.
     let leader = fixture.leader(3);
     let digested = DigestedLeader::new::<Sha256>(&leader);
     let votes = fixture
@@ -83,7 +88,8 @@ fn artifacts_round_trip_within_bounds<S: Suite>() {
             &Sequential,
         )
         .unwrap();
-    // A V-QC with abstentions and a conflicting vote.
+
+    // A V-QC with an abstention and a conflicting vote.
     let other = fixture.leader(4);
     let mut mixed = fixture.quorum_votes(&fixture.leader(5))[..codec.designation_quorum()]
         .iter()
@@ -106,6 +112,8 @@ fn artifacts_round_trip_within_bounds<S: Suite>() {
         .assemble_vqc::<_, Sha256, _>(&mut test_rng(), fixture.leader(5), &mixed, &Sequential)
         .unwrap();
 
+    // Every artifact round-trips within the artifact bound and the bound of its frame, and a V-QC
+    // fits beside an anchored leader block in one ingress group.
     let data = [
         round_trip(&transaction, &()),
         round_trip(&da_vote, &()),
@@ -176,11 +184,14 @@ fn ml_dsa_backends_share_a_suite_commitment_and_certificate_encoding() {
     type Native = MlDsa<commonware_cryptography_ml_dsa::native::MlDsa65>;
     let platform = Fixture::<MlDsa>::new();
     let native = Fixture::<Native>::new();
+
+    // Both ML-DSA backends commit to the same suite keys.
     assert_eq!(
         platform.verifier.suite_keys_commitment(),
         native.verifier.suite_keys_commitment()
     );
 
+    // An L-QC from one backend encodes identically and verifies under the other.
     let platform_lqc = platform.lqc(&platform.leader(11));
     let native_lqc = native.lqc(&native.leader(11));
     assert_eq!(platform_lqc.encode(), native_lqc.encode());

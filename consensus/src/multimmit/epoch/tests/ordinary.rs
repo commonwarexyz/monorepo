@@ -9,6 +9,8 @@ use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_runtime::Spawner as _;
 use commonware_utils::sync::AsyncMutex;
 
+/// A carried header keeps the original block's identity under a new slot and epoch, and
+/// availability proofs from another epoch or slot are rejected.
 #[test]
 fn carried_header_preserves_identity_and_rejects_foreign_availability() {
     let mut prior = Committee::<Old>::builder(8, 6)
@@ -25,6 +27,8 @@ fn carried_header_preserves_identity_and_rejects_foreign_availability() {
         &mut prior,
         Protocol::from_parameters(Arc::new(params), old.genesis().clone()).unwrap(),
     );
+
+    // Producer 0 signs and certifies a block on slot 0 in epoch 8. Epoch 9 moves it to slot 1.
     let ending = close_empty_ordinary(&prior);
     let old_slot = ChainId::new(0);
     let here = ChainId::new(1);
@@ -47,6 +51,9 @@ fn carried_header_preserves_identity_and_rejects_foreign_availability() {
             |_| true,
         )
         .unwrap();
+
+    // The archive authenticates the original envelope. Carrying keeps the block digest and
+    // records its origin.
     let mut index = Epochs::<Sha256>::default();
     index
         .register(prior.config.clone(), prior.verifier.clone())
@@ -61,6 +68,10 @@ fn carried_header_preserves_identity_and_rejects_foreign_availability() {
     assert_eq!(carried.original(), original);
     assert_eq!(carried.digest::<Sha256>(), original.digest::<Sha256>());
     assert_eq!(carried.context().origin(), Some((old.epoch(), old_slot)));
+
+    // The successor certifies the carried header with the same digest. The old certificate, a
+    // vote on the original or wrongly placed header, and a certificate forged over the
+    // original all fail.
     configure(&mut next, proposal);
     let cert = next.da_certificate(carried);
     assert_eq!(
@@ -87,6 +98,8 @@ fn carried_header_preserves_identity_and_rejects_foreign_availability() {
     );
 }
 
+/// Runs epoch 8 with producer 0 cut off on the data plane, closes it, and seals every validator.
+/// Producer 0's block stays unplaced.
 async fn seal_isolated_epoch(
     context: &deterministic::Context,
 ) -> (Committee<Old>, Arc<Candidate<D>>, Vec<Sealed<D>>) {
@@ -106,6 +119,8 @@ async fn seal_isolated_epoch(
         &mut c,
         Protocol::from_parameters(Arc::new(params), genesis).unwrap(),
     );
+
+    // Isolate producer 0 on the data plane and produce one block.
     let options = ClusterOptions {
         min_view_duration: Some(Duration::from_millis(100)),
         ..ClusterOptions::new(8, 6)
@@ -124,10 +139,12 @@ async fn seal_isolated_epoch(
     old.app(0).log().lock().body = Some(|_| MockBody(42).digest());
     old.produce_once();
     old.wait_produced(&[0], 1, Duration::from_secs(5)).await;
+
+    // Run past the closing view until the journal prunes the producer's reservation. Sealing
+    // must still recover it.
     let before = old.journal_sections(0).await;
     old.wait_view(&old.all_nodes(), View::new(9), Duration::from_secs(10))
         .await;
-    // Sealing must recover the producer reservation after journal pruning.
     assert!(old.checkpoint_blobs(0).await > 0);
     let after = old.journal_sections(0).await;
     assert!(!before.is_empty());
@@ -141,7 +158,7 @@ async fn seal_isolated_epoch(
             }
             _ => None,
         })
-        .expect("isolated data does not prevent consensus");
+        .expect("consensus must close while data is isolated");
     let ending = Candidate::verify::<Sha256, _>(
         &c.config,
         &c.verifier,
@@ -153,6 +170,8 @@ async fn seal_isolated_epoch(
     .finish()
     .unwrap();
     assert_eq!(ending.through(), 0);
+
+    // Seal every validator. A sealed partition refuses to reopen.
     let mut seals = Vec::new();
     for i in 0..6 {
         old.crash(i).await;
@@ -187,8 +206,8 @@ async fn seal_isolated_epoch(
     (c, ending, seals)
 }
 
-/// Keep the header off the wire until after the old committee has closed.
-/// A returning producer must resend that exact choice under the new keys.
+/// Producer 0's header stays off the wire until the old committee closes. The returning producer
+/// must resend that exact block under the new keys.
 #[test]
 fn isolated_ordinary_producer_resumes_its_sealed_tail() {
     deterministic::Runner::new(
@@ -201,7 +220,7 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
         let original = seals[0]
             .signed_blocks()
             .next()
-            .expect("the unplaced block")
+            .expect("producer seal must hold the unplaced block")
             .clone();
         let mut index = Epochs::<Sha256>::default();
         index.register(c.config, c.verifier).unwrap();
@@ -209,11 +228,11 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
             .ordinary(original.clone(), &mut test_rng(), &Sequential)
             .unwrap();
 
+        // Epoch 9 adds one validator that never participated in epoch 8.
         let mut next = Committee::<Next>::builder(9, 7)
             .producers(vec![Participant::new(0)])
             .limits(PathLimits::new(0, 0))
             .build();
-        // Add one validator that never participated in the source epoch.
         next.network_keys = c.network_keys;
         let newcomer = (1000..)
             .map(ed25519::PrivateKey::from_seed)
@@ -225,6 +244,9 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
             .iter()
             .map(|key| key.public_key())
             .collect();
+
+        // Open and activate epoch 9. The carried header verifies against the original envelope,
+        // and a substituted body fails.
         let opening = next
             .config
             .clone()
@@ -251,7 +273,7 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
             "ordinary",
             selected,
             OutputIndex::zero(),
-            |_| async { panic!("all selected headers are embedded") },
+            |_| async { panic!("every selected header must be embedded") },
         )
         .await
         .unwrap();
@@ -276,6 +298,9 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
                 .verify_carried(&other, original.clone(), &mut test_rng(), &Sequential)
                 .is_err()
         );
+
+        // Validators without the envelope fetch it from the producer, and the producer validates
+        // with its sealed copy. The producer then restarts and recovers its import from storage.
         let new_context = context.child("new");
         let mut new = Cluster::from_committee(&new_context, ClusterOptions::new(9, 7), next).await;
         let events = RecordingReporter::default();
@@ -346,6 +371,9 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
         new.await_ready(&new.all_nodes()).await;
         new.wait_finalized_all(1, Duration::from_secs(15)).await;
         server.abort();
+
+        // Every validator verified the carried header, and each DA certificate at height 1 is
+        // from epoch 9 and covers the original block.
         for i in 0..7 {
             assert!(
                 new.app(i)
@@ -383,6 +411,7 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
     });
 }
 
+/// Builds an ordinary committee with one producer whose epoch closes at view 5.
 fn ordinary(epoch: u64, participants: u32) -> Committee<Old> {
     let mut c = Committee::<Old>::builder(epoch, participants)
         .producers(vec![Participant::new(0)])
@@ -402,6 +431,7 @@ fn ordinary(epoch: u64, participants: u32) -> Committee<Old> {
     c
 }
 
+/// Opens and adopts `c`'s successor from `ending` with prior participation `prior`.
 fn open_ordinary(c: &mut Committee<Old>, prior: PriorParticipation, ending: Arc<Candidate<D>>) {
     let opening = c
         .config
@@ -417,6 +447,7 @@ fn open_ordinary(c: &mut Committee<Old>, prior: PriorParticipation, ending: Arc<
     configure(c, active);
 }
 
+/// A voter absent from epoch 9 keeps its epoch 8 DA vote lock when it returns in epoch 10.
 #[test]
 fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
     deterministic::Runner::default().start(|context| async move {
@@ -438,6 +469,7 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
         .unwrap();
         open_ordinary(&mut last, returning, close_empty_ordinary(&middle));
 
+        // Validator 6 DA-votes in epoch 8 and seals without a closing candidate.
         let name = old.identities.last().unwrap().as_ref();
         let slot = ChainId::new(0);
         let block = old.transaction_header(slot, digest(b"retained", 1));
@@ -474,11 +506,16 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
         )
         .await
         .unwrap();
-        // Only the application-authenticated checkpoint and local signing partition
-        // are available. There is no need to fetch epoch 8's close or log.
+
+        // Only the application-authenticated checkpoint and local signing partition are
+        // available, so epoch 8's close and log are never fetched. The resumed epoch requires
+        // the import.
         let checkpoint = Checkpoint::from_active(&last.config, &last.verifier).unwrap();
         let resumed = Protocol::resume(last.config.parameters().clone(), checkpoint).unwrap();
         assert!(resumed.transfer_for(name).is_err());
+
+        // A retry in the same mode returns the same seal, and switching to a closing candidate
+        // fails.
         let retry = seal_for(
             context.child("retry"),
             authority::seal_config(prefix, &old.config, &old.verifier),
@@ -498,6 +535,9 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
             .await,
             Err(crate::multimmit::OpenError::InvalidArtifact)
         ));
+
+        // The import must come from the voter's last participation epoch, and it restores the
+        // lock.
         let mut wrong = seal.clone();
         wrong.transfer.epoch = middle.config.epoch();
         assert!(last.config.clone().import(&wrong).is_err());
@@ -517,6 +557,8 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
     });
 }
 
+/// A signer with no journal entry can seal, with or without a prior bind. A retry returns the
+/// same seal, and the partition then refuses to reopen.
 #[test]
 fn an_offline_signer_can_seal_once_even_without_a_journal_entry() {
     deterministic::Runner::default().start(|context| async move {

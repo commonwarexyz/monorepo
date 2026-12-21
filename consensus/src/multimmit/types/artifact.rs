@@ -19,13 +19,13 @@ use core::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+/// Domain separator for artifact identifiers.
 const ARTIFACT_NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_ARTIFACT";
 
 /// Returns the digest identifying an artifact of `kind` whose canonical encoding is `encoded`.
 ///
-/// Certificates are identified by the same digest (see
-/// [`CertificateId`](super::CertificateId)), so the engine hashes each certificate it receives
-/// once.
+/// A [`CertificateId`](super::CertificateId) is the same digest, so the engine hashes each
+/// certificate it receives once.
 pub(crate) fn artifact_digest<H: Hasher>(kind: ArtifactKind, encoded: &[u8]) -> H::Digest {
     H::hash(&[ARTIFACT_NAMESPACE, &[kind as u8], encoded])
 }
@@ -168,8 +168,7 @@ impl<S: Scheme, D: Digest> Artifact<S, D> {
 
     /// Computes the identifier an artifact of `kind` wrapping `value` would carry.
     ///
-    /// Wrapping a borrowed proposal or certificate in [`Artifact`] to identify it clones the whole
-    /// value first, so callers that hold only the part identify it directly.
+    /// This identifies a borrowed proposal or certificate without cloning it into an [`Artifact`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn id_of<H: Hasher<Digest = D>, T: Encode>(
         kind: ArtifactKind,
@@ -207,7 +206,7 @@ impl<S: Scheme, D: Digest> Artifact<S, D> {
         ArtifactId(artifact_digest::<H>(self.kind(), encoded))
     }
 
-    /// Returns whether this artifact may authenticate a far-future view before ancestry is resolved.
+    /// Returns whether this artifact can authenticate a far-future view before ancestry resolves.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) const fn self_certifying_view(&self) -> bool {
         matches!(self, Self::Nullification(_) | Self::Vqc(_) | Self::Lqc(_))

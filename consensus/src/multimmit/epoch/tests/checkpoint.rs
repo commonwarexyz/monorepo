@@ -75,8 +75,9 @@ struct DepartedPaymentFixture {
     selected_9: Selected<D>,
 }
 
-/// Epoch 8 runs a 2-block payment chain (slot 0) and an ordinary chain (slot 1);
-/// epoch 9 (FnDsa) drops the payment chain and continues producer 1 on slot 0.
+/// Epoch 8 runs a 2-block payment chain on slot 0 and an ordinary chain on slot 1. Epoch 9
+/// switches to the `Next` suite, drops the payment chain, continues producer 1 on slot 0, and
+/// adopts the longer candidate.
 fn departed_payment_fixture() -> DepartedPaymentFixture {
     let mut e8 = Committee::<Old>::builder(8, 6)
         .payments(true)
@@ -130,6 +131,7 @@ fn departed_payment_fixture() -> DepartedPaymentFixture {
     }
 }
 
+/// Returns `cp` with its start index raised by `delta`.
 fn tamper_start_index(cp: &Checkpoint<D>, delta: u64) -> Checkpoint<D> {
     Checkpoint::new_checked(
         cp.namespace().clone(),
@@ -145,6 +147,9 @@ fn tamper_start_index(cp: &Checkpoint<D>, delta: u64) -> Checkpoint<D> {
     .unwrap()
 }
 
+/// Resuming epoch 9 from its checkpoint yields the same protocol, Marshal ordering commitment,
+/// and authority binding as adoption, without orphan candidates. The resumed epoch then closes
+/// into epoch 10.
 #[test]
 fn resume_from_trusted_checkpoint_matches_full_replay_and_drops_orphans() {
     let fx = departed_payment_fixture();
@@ -160,6 +165,7 @@ fn resume_from_trusted_checkpoint_matches_full_replay_and_drops_orphans() {
     );
     assert_eq!(active_9.checkpoint(), Some(fx.selected_9.checkpoint()));
 
+    // The checkpoint survives a codec round trip and resumes to the adopted protocol.
     let cp_9 = Checkpoint::from_active(active_9, &fx.e9.verifier).unwrap();
     let cfg = CheckpointConfig::for_parameters::<ed25519::PublicKey>(&fx.base_e9_params);
     let decoded = Checkpoint::<D>::decode_cfg(cp_9.encode(), &cfg).unwrap();
@@ -168,6 +174,8 @@ fn resume_from_trusted_checkpoint_matches_full_replay_and_drops_orphans() {
     let resumed_9 = Protocol::resume(fx.base_e9_params, decoded).unwrap();
     assert_eq!(&resumed_9, active_9);
 
+    // Keys rebuilt for the resumed epoch match its committee, ordering commitment, and
+    // authority binding.
     let (signers, verifier) = Next::committee(
         &mut TestRng::new(resumed_9.epoch().get()),
         resumed_9.parameters(),
@@ -213,6 +221,8 @@ fn resume_from_trusted_checkpoint_matches_full_replay_and_drops_orphans() {
     assert_eq!(selected_10.checkpoint().since(), &[Epoch::new(8)]);
 }
 
+/// After a restart, the authority record and Marshal accept a resumed epoch 9 and reject one
+/// whose checkpoint has a tampered start index.
 #[test]
 fn marshal_and_authority_bind_checkpoint_on_restart() {
     deterministic::Runner::default().start(|context| async move {
@@ -226,6 +236,8 @@ fn marshal_and_authority_bind_checkpoint_on_restart() {
             &fx.e9.network_keys,
         );
 
+        // Bind the authority from the full adoption, then rebind it from the resumed and the
+        // tampered checkpoints.
         let export = seal::<_, Sha256, _>(
             context.child("prior"),
             SealConfig {
@@ -272,6 +284,7 @@ fn marshal_and_authority_bind_checkpoint_on_restart() {
             Err(crate::multimmit::OpenError::InvalidArtifact)
         ));
 
+        // Marshal opens for the full and resumed protocols and rejects the tampered ordering.
         let (_network, oracle) = simulated::Network::<_, ed25519::PublicKey>::new(
             context.child("net"),
             simulated::Config {
@@ -324,6 +337,8 @@ fn marshal_and_authority_bind_checkpoint_on_restart() {
     });
 }
 
+/// Checkpoint decoding rejects unknown versions, truncation, trailing bytes, and fields over the
+/// configured bounds.
 #[test]
 fn checkpoint_codec_rejects_bad_version_truncation_trailing_and_bounds() {
     let c = ordinary_committee::<Old>(8, 6, vec![Participant::new(0), Participant::new(1)]);
@@ -354,6 +369,8 @@ fn checkpoint_codec_rejects_bad_version_truncation_trailing_and_bounds() {
     assert!(Checkpoint::<D>::decode_cfg(raw, &small_id).is_err());
 }
 
+/// Checkpoint validation rejects inconsistent root and successor fields and inherited heights
+/// that overflow.
 #[test]
 fn checkpoint_validation_rejects_malformed_and_overflowing_fields() {
     let c = ordinary_committee::<Old>(8, 6, vec![Participant::new(0), Participant::new(1)]);
@@ -372,6 +389,8 @@ fn checkpoint_validation_rejects_malformed_and_overflowing_fields() {
         )
     };
 
+    // A root checkpoint rejects duplicate identities, a nonzero start index, `since` before
+    // the epoch, and prior participation.
     let mut dup_ids = cp.identities().to_vec();
     dup_ids[1] = dup_ids[0].clone();
     assert_eq!(
@@ -419,6 +438,7 @@ fn checkpoint_validation_rejects_malformed_and_overflowing_fields() {
         Err(Error::Configuration)
     );
 
+    // A successor rejects inherited heights whose sum overflows.
     let pred = CertificateId::new(digest(b"pred", 1));
     let overflow_genesis = c.config.genesis().inherit(
         pred,
@@ -446,7 +466,9 @@ fn checkpoint_validation_rejects_malformed_and_overflowing_fields() {
             BlockRef::new(ChainId::new(1), Height::new(2), digest(b"t1", 2)),
         ],
     );
-    // sum(3 + 2) > start_index(4), non-zero tip with since == epoch, and prior >= epoch.
+
+    // Inherited heights 3 + 2 exceed start index 4, a nonzero tip cannot have `since` equal to
+    // the epoch, and prior participation must precede the epoch.
     assert_eq!(
         check(
             cp.identities().to_vec(),
@@ -482,11 +504,14 @@ fn checkpoint_validation_rejects_malformed_and_overflowing_fields() {
     );
 }
 
+/// `Protocol::resume` rejects parameters that differ from the checkpoint, and a checkpoint
+/// matches no scheme with other keys or another suite.
 #[test]
 fn resume_rejects_mismatched_parameters_and_suite_confusion() {
     let c = ordinary_committee::<Old>(8, 6, vec![Participant::new(0), Participant::new(1)]);
     let cp = Checkpoint::from_active(&c.config, &c.verifier).unwrap();
 
+    // A different namespace, leader schedule, or payment setting fails to resume.
     let wrong_ns = Parameters::new(
         Epoch::new(8),
         b"_DIFFERENT_NAMESPACE",
@@ -526,6 +551,7 @@ fn resume_rejects_mismatched_parameters_and_suite_confusion() {
         Err(Error::Configuration)
     );
 
+    // The resumed protocol matches only the original keys.
     let resumed = Protocol::resume(c.config.parameters().clone(), cp).unwrap();
     assert!(resumed.matches_committee(&c.verifier));
 
@@ -536,6 +562,7 @@ fn resume_rejects_mismatched_parameters_and_suite_confusion() {
     );
     assert!(!resumed.matches_committee(&other_keys));
 
+    // FN-DSA 512 and 1024 committees over the same roster commit to different suites and keys.
     let f512 = ordinary_committee::<FnDsa<FnDsa512>>(12, 6, vec![Participant::new(0)]);
     let mut f1024 = ordinary_committee::<FnDsa<FnDsa1024>>(12, 6, vec![Participant::new(0)]);
     copy_roster(&mut f1024, &f512, 6);
@@ -552,6 +579,8 @@ fn resume_rejects_mismatched_parameters_and_suite_confusion() {
     );
 }
 
+/// Successor opening fails closed when prior participation is missing or misdeclared, and the
+/// checkpoint records a returning member's earlier epoch.
 #[test]
 fn prior_participation_fails_closed_on_missing_or_wrong_declarations() {
     let e8 = ordinary_committee::<Old>(8, 7, vec![Participant::new(0)]);
@@ -587,7 +616,8 @@ fn prior_participation_fails_closed_on_missing_or_wrong_declarations() {
     );
     let end9 = close_empty_ordinary(&e9);
 
-    // Participant 6 was absent in epoch 9 and returns in epoch 10.
+    // Participant 6 was absent in epoch 9 and returns in epoch 10, so `ImmediatePredecessor`
+    // does not match the committee.
     let mut e10 = ordinary_committee::<Old>(10, 7, vec![Participant::new(0)]);
     copy_roster(&mut e10, &e8, 7);
 
@@ -605,7 +635,8 @@ fn prior_participation_fails_closed_on_missing_or_wrong_declarations() {
     configure(&mut test_e10, missing);
     assert!(!test_e10.config.matches_committee(&test_e10.verifier));
 
-    // Wrong explicit length, future epoch, or >= predecessor override are rejected.
+    // An explicit list of the wrong length or with a future epoch, and an override at or after
+    // the predecessor, are rejected.
     for bad in [
         PriorParticipation::Explicit(vec![Some(Epoch::new(9)); 6]),
         PriorParticipation::Explicit(vec![
@@ -637,6 +668,7 @@ fn prior_participation_fails_closed_on_missing_or_wrong_declarations() {
         Err(Error::Configuration)
     );
 
+    // Declaring participant 6 as returning from epoch 8 succeeds, and the checkpoint records it.
     let returning = PriorParticipation::with_returning(
         7,
         Epoch::new(9),
@@ -652,6 +684,8 @@ fn prior_participation_fails_closed_on_missing_or_wrong_declarations() {
     );
 }
 
+/// Sealed choices follow their producer's stable identity across a validator's absence and
+/// producer slot changes.
 #[test]
 fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
     let e8 = ordinary_committee::<Old>(8, 7, vec![Participant::new(0), Participant::new(1)]);
@@ -659,7 +693,7 @@ fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
     let p0_block = e8.transaction_header(ChainId::new(0), digest(b"p0_retained", 1));
     let p1_block = e8.transaction_header(ChainId::new(1), digest(b"p1_retained", 1));
 
-    // Epoch 9: voter 6 absent; P0 and P1 swap slots.
+    // In epoch 9, voter 6 is absent and P0 and P1 swap slots.
     let mut e9 = ordinary_committee::<Old>(9, 6, vec![Participant::new(1), Participant::new(0)]);
     copy_roster(&mut e9, &e8, 6);
     open_and_adopt(
@@ -670,7 +704,7 @@ fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
     );
     let end9 = close_empty_ordinary(&e9);
 
-    // Epoch 10: voter 6 returns; P2 starts fresh on slot 0, P0 continues on slot 1.
+    // In epoch 10, voter 6 returns, P2 starts fresh on slot 0, and P0 continues on slot 1.
     let mut e10 = ordinary_committee::<Old>(10, 7, vec![Participant::new(2), Participant::new(0)]);
     copy_roster(&mut e10, &e8, 7);
     let returning = PriorParticipation::with_returning(
@@ -689,6 +723,7 @@ fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
         Some(Epoch::new(8))
     );
 
+    // Voter 6 sealed DA choices for P0 and P1 at height 1 in epoch 8.
     let producers8 = vec![
         Bytes::copy_from_slice(e8.identities[0].as_ref()),
         Bytes::copy_from_slice(e8.identities[1].as_ref()),
@@ -712,7 +747,7 @@ fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
         },
     };
 
-    // Missing expected continuous producer or duplicate entry fails closed.
+    // A producer roster that lacks the continuing producer or repeats an entry fails closed.
     for bad_producers in [
         vec![producers8[1].clone()],
         vec![producers8[0].clone(), producers8[0].clone()],
@@ -725,6 +760,8 @@ fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
         );
     }
 
+    // The import moves P0's lock to slot 1. P1 does not produce in epoch 10, so the fresh P2
+    // chain on slot 0 stays unlocked.
     let locked = e10.config.clone().import(&seal8).unwrap();
     let profile = Profile::new::<Old>(
         locked,
@@ -753,7 +790,8 @@ struct CarriedChainFixture {
     archive: Epochs<Sha256>,
 }
 
-/// Epoch 8 has P0 (slot 0) and P1 (slot 1); epoch 9 drops P1; epoch 10 has P0 (since=8) and P1 (since=10).
+/// Epoch 8 has P0 on slot 0 and P1 on slot 1, and epoch 9 drops P1. In epoch 10, P0 continues
+/// with `since` 8 and P1 returns with `since` 10.
 fn carried_chain_fixture() -> CarriedChainFixture {
     let e8 = ordinary_committee::<Old>(8, 6, vec![Participant::new(0), Participant::new(1)]);
     let end8 = close_empty_ordinary(&e8);
@@ -787,6 +825,7 @@ fn carried_chain_fixture() -> CarriedChainFixture {
         &[end9],
     );
 
+    // The archive holds epoch 8 and a resumed epoch 10, without epoch 9.
     let cp10 = Checkpoint::from_active(&e10.config, &e10.verifier).unwrap();
     let resumed10 = Protocol::resume(e10.config.parameters().clone(), cp10).unwrap();
     let (_, verifier10) = Old::committee(
@@ -810,12 +849,14 @@ fn carried_chain_fixture() -> CarriedChainFixture {
     }
 }
 
+/// A carried block verifies only on its producer's continuous chain. Carrying a block from
+/// before the chain's `since` or onto another producer's slot fails.
 #[test]
 fn carried_block_rejects_pre_since_and_hostile_slot_forgery() {
     let fx = carried_chain_fixture();
     let mut rng = test_rng();
 
-    // Valid carried block on continuous P0 chain passes scheme and custody.
+    // A carried block on P0's continuous chain passes the scheme and custody checks.
     let carried_p0 = fx.orig_p0.carry(Epoch::new(10), ChainId::new(0)).unwrap();
     assert!(fx.e10.signers[0].sign_da_vote(carried_p0.clone()).is_ok());
     assert_eq!(
@@ -824,7 +865,7 @@ fn carried_block_rejects_pre_since_and_hostile_slot_forgery() {
         Ok(())
     );
 
-    // Pre-since forgery on P1 (since = 10) fails both scheme and custody.
+    // A carried P1 block from before its `since` of 10 fails both checks.
     let pre_since = fx.orig_p1.carry(Epoch::new(10), ChainId::new(1)).unwrap();
     assert!(fx.e10.signers[1].sign_da_vote(pre_since.clone()).is_err());
     assert_eq!(
@@ -833,7 +874,8 @@ fn carried_block_rejects_pre_since_and_hostile_slot_forgery() {
         Err(Error::Proof)
     );
 
-    // Hostile slot: valid P1 envelope from (epoch 8, slot 1) wrapped onto P0's active slot 0.
+    // A valid P1 envelope from epoch 8 slot 1 fails custody when carried onto P0's slot 0 or
+    // paired with P0's carried header.
     let hostile_slot = fx.orig_p1.carry(Epoch::new(10), ChainId::new(0)).unwrap();
     assert_eq!(
         fx.archive
@@ -847,6 +889,8 @@ fn carried_block_rejects_pre_since_and_hostile_slot_forgery() {
     );
 }
 
+/// Retiring an epoch makes its envelopes fail with the retryable `Error::Missing`, and
+/// registering it again from a checkpoint restores verification.
 #[test]
 fn epochs_retire_returns_retryable_missing_and_reregister_recovers() {
     let mut fx = carried_chain_fixture();
@@ -866,6 +910,7 @@ fn epochs_retire_returns_retryable_missing_and_reregister_recovers() {
         Err(Error::Missing)
     );
 
+    // Registering epoch 8 again from its checkpoint restores verification.
     let cp8 = Checkpoint::from_active(&fx.e8.config, &fx.e8.verifier).unwrap();
     let resumed8 = Protocol::resume(fx.e8.config.parameters().clone(), cp8).unwrap();
     fx.archive

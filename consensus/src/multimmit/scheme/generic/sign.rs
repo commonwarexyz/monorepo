@@ -100,7 +100,7 @@ impl<S: Scheme> Generic<S> {
     }
 
     /// Signs `subject` only when the local participant is `expected`, so a key never signs an
-    /// ordinary subject it would discard.
+    /// ordinary subject that verification would reject for its signer.
     fn sign_expected(
         &self,
         subject: OrdinarySubject,

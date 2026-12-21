@@ -3,11 +3,12 @@
 //! A [`Protocol`] holds what every participant must agree on: the epoch's [`Parameters`]
 //! (committee shape, path limits, producer assignment, leader schedule, and namespace) and its
 //! genesis. A signing scheme holds the same parameters. [`Tuning`] holds what each operator
-//! chooses locally, such as timeouts and the view retention window. The engine's root
-//! [`Config`](crate::multimmit::Config) supplies the scheme, protocol and tuning. The
-//! engine checks that the scheme uses the same parameters, derives this node's role from the
-//! scheme's key material, and derives every internal resource bound from the tuning, so the pieces
-//! cannot disagree.
+//! chooses locally, such as timeouts and the view retention window.
+//!
+//! The engine's root [`Config`](crate::multimmit::Config) supplies the scheme, protocol and
+//! tuning. The engine checks that the scheme uses the same parameters, derives this node's role
+//! from the scheme's key material, and derives every internal resource bound from the tuning, so
+//! the pieces cannot disagree.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod profile;
@@ -32,16 +33,16 @@ use std::time::Duration;
 
 /// How a leader selects anchors and blocks for each chain in its proposal.
 ///
-/// This is a local construction policy; all proposal forms have the same validation rules.
+/// This is a local construction policy. All proposal forms have the same validation rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProposalPolicy {
     /// Append the contiguous local DA-voted frontier above the highest held DA certificate,
     /// bounded by the pipeline depth.
     #[default]
     Endorsed,
-    /// Propose the same block as [`Self::Endorsed`], anchored at the parent V-QC tip instead of the
-    /// held DA certificate whenever the local contiguous DA-voted path from the tip reaches that
-    /// block within the pipeline depth, falling back to the certificate otherwise.
+    /// Propose the same block as [`Self::Endorsed`], but anchor it at the parent V-QC tip when the
+    /// local contiguous DA-voted path from the tip reaches that block within the pipeline depth.
+    /// Otherwise anchor it at the held DA certificate.
     ///
     /// Intended for suites whose DA certificates list signatures (such as FN-DSA), where inlined
     /// certificates dominate leader-block and V-QC size. See the
@@ -118,7 +119,8 @@ pub enum Error {
     /// A producer retry loop would run continuously.
     #[error("production interval must be greater than zero")]
     ZeroProductionInterval,
-    /// The just-completed view must remain available for votes delivered within the synchrony bound.
+    /// The just-completed view must remain available for votes delivered within the synchrony
+    /// bound.
     #[error("view retention must be greater than zero")]
     ZeroViewRetention,
     /// A leader would wait out the view timeout before proposing.
@@ -164,10 +166,11 @@ pub enum Error {
         /// The configured capacity.
         actual: usize,
     },
-    /// The finality pool partition cannot retain certificates and `f+1` live owners.
+    /// The finality pool partition cannot hold the pinned pools and one live pool for each of
+    /// `f + 1` owners.
     #[error("finality pool capacity {actual} is below the required minimum {required}")]
     FinalityPoolCapacityTooSmall {
-        /// The pinned pools plus one live pool per owner of `f + 1`.
+        /// The pinned pools plus one live pool for each of `f + 1` owners.
         required: usize,
         /// The configured capacity.
         actual: usize,

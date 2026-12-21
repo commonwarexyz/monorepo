@@ -18,6 +18,7 @@ pub type DaAttestation<S> = certificate::Attestation<<S as Scheme>::Da>;
 /// An attributed nullification signature.
 pub type NullifyAttestation<S> = certificate::Attestation<<S as Scheme>::Nullify>;
 
+/// Implements `Display` and the varint codec for an integer newtype.
 macro_rules! impl_numeric_codec {
     ($type:ty, $integer:ty) => {
         impl Display for $type {
@@ -101,8 +102,7 @@ pub(crate) fn canonical_digest<H: Hasher>(value: &impl Encode) -> H::Digest {
 
 /// Identifies a coordinate within one chain proposal.
 ///
-/// Proposal-relative bounds are validated by the protocol object that carries
-/// the position.
+/// The protocol object that carries the position validates its proposal-relative bounds.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Position(u32);
@@ -121,7 +121,7 @@ impl Position {
 
 impl_numeric_codec!(Position, u32);
 
-/// Identifies a canonical V-QC or L-QC: the identifier of the certificate as an [`Artifact`].
+/// Identifies a canonical V-QC or L-QC by the identifier of the certificate as an [`Artifact`].
 ///
 /// [`Artifact`]: super::Artifact
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

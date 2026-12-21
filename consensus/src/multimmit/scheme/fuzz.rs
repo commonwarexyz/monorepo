@@ -25,6 +25,7 @@ fn committee<S: Fixture>() -> Committee<S> {
 }
 
 thread_local! {
+    // Reuse one committee per parameter set across fuzz inputs on this thread.
     static ML_DSA_65: Committee<MlDsa> = committee();
     static FN_DSA_512: Committee<FnDsa> = committee();
     static FN_DSA_1024: Committee<FnDsa<FnDsa1024>> = committee();
@@ -41,14 +42,18 @@ pub(crate) fn exercise(input: &[u8]) {
         0 => FN_DSA_512.with(|committee| campaign(committee, input)),
         _ => FN_DSA_1024.with(|committee| campaign(committee, input)),
     }
-    // Replay a subset under ML-DSA too, preserving the suite of existing corpus entries.
+
+    // Replay a subset under ML-DSA as well, so every existing corpus entry keeps exercising its
+    // original suite.
     if selector % 8 == 6 {
         ML_DSA_65.with(|committee| campaign(committee, input));
     }
 }
 
-// The oracle tracks generation facts, independently of compact tally reconstruction and
-// signature verification. Identity, context, and designation are separate quorum conditions.
+/// A generated view message with the facts the oracle tracks about it.
+///
+/// The oracle records these facts at generation, independently of compact tally reconstruction
+/// and signature verification. Identity, context, and designation are separate quorum conditions.
 #[derive(Clone)]
 struct Term<S: Fixture> {
     message: ViewMessage<S, Digest>,
@@ -58,6 +63,7 @@ struct Term<S: Fixture> {
     authentic: bool,
 }
 
+/// Returns whether the oracle expects a V-QC over `terms` to assemble.
 fn acceptable<S: Fixture>(terms: &[Term<S>], quorum: usize, designation: usize, n: usize) -> bool {
     let identities: BTreeSet<_> = terms.iter().map(|term| term.identity).collect();
     (quorum..=n).contains(&terms.len())
@@ -102,6 +108,7 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
     let mut parent = None;
     let mut previous = Vec::new();
     for step in 0..rounds {
+        // Build this view's leader block and an alternate that differs only in its history.
         let view = 1 + step as u64;
         let signed = parent.as_ref().map_or_else(
             || committee.leader_block(View::new(view)),
@@ -116,6 +123,10 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
             codec,
         )
         .unwrap();
+
+        // Sign view messages from between a view quorum and every participant, starting at a
+        // scheduled rotation. The first `designation_quorum` messages vote for the leader. Each of
+        // the rest votes for the leader, votes for the alternate, or abstains.
         let count = codec.view_quorum()
             + schedule.index() % (codec.participants() - codec.view_quorum() + 1);
         let rotation = schedule.index() % codec.participants();
@@ -149,6 +160,8 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
                 authentic: true,
             });
         }
+
+        // The generated terms satisfy the oracle and assemble into a V-QC that verifies.
         assert!(acceptable(
             &terms,
             codec.view_quorum(),
@@ -222,7 +235,7 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
             assert_eq!(
                 expected,
                 mutation < 2,
-                "oracle sensitivity for mutation {mutation}"
+                "only reorderings must satisfy the oracle: mutation {mutation}"
             );
             let hostile_messages: Vec<_> = hostile.into_iter().map(|term| term.message).collect();
             let assembled = committee.verifier.assemble_vqc::<_, Sha256, _>(
@@ -231,15 +244,21 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
                 &hostile_messages,
                 &Sequential,
             );
-            assert_eq!(assembled.is_ok(), expected, "V-QC mutation {mutation}");
+            assert_eq!(
+                assembled.is_ok(),
+                expected,
+                "V-QC assembly must match the oracle for mutation {mutation}"
+            );
             if let Ok(certificate) = assembled {
                 assert_eq!(
                     certificate, vqc,
-                    "message order changes the canonical certificate"
+                    "message order must not change the canonical certificate"
                 );
             }
         }
 
+        // An L-QC assembles from a view quorum of votes, but not with a duplicate signer or under
+        // the alternate leader.
         let votes: Vec<_> = (0..codec.view_quorum())
             .map(|index| {
                 committee.signers[(index + rotation) % codec.participants()]
@@ -276,8 +295,8 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
                 .is_err()
         );
 
-        // A bundle from another round preserves the structure but must fail verification
-        // even when every term is cached.
+        // A bundle from another round, or a genuine bundle under the alternate leader, keeps a
+        // valid structure but must fail verification, even when every term is known.
         let donor = committee.vqc(View::new(view + 100));
         let forged_vqc = Vqc::new(
             leader.clone(),
@@ -325,6 +344,7 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
             expected
         );
 
+        // Every message signed so far verifies on its own.
         let mut authenticated = messages;
         authenticated.extend(votes.into_iter().map(ViewMessage::Vote));
         authenticated.extend(previous.iter().cloned());
@@ -341,6 +361,8 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
                         .verify_novote(&mut test_rng(), vote, &Sequential),
             });
         }
+
+        // Reusing any subset or ordering of these verified messages must preserve the verdicts.
         for cache_mode in 0..4 {
             let mut cache: Vec<_> = authenticated
                 .iter()
@@ -367,7 +389,7 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
                     &Sequential
                 ),
                 expected,
-                "cache mode {cache_mode}"
+                "known messages must not change verdicts in cache mode {cache_mode}"
             );
         }
         previous = authenticated;

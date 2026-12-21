@@ -121,6 +121,7 @@ fn assert_same_durable_prefix(
     assert!(!live.is_recovering());
     assert!(!recovered.is_live());
     assert!(recovered.is_recovering());
+
     // Admission queues and jobs are generation-local service metadata. The fields below are
     // the semantic projection owned by the checkpoint and contiguous journal suffix.
     assert_eq!(recovered.epoch(), live.epoch());
@@ -144,8 +145,8 @@ fn assert_same_durable_prefix(
     assert_eq!(recovered.retired_view(), live.retired_view());
     assert_eq!(recovered.finality_floor(), live.finality_floor());
 
-    let live_producer = live.producer().expect("validator has producer state");
-    let recovered_producer = recovered.producer().expect("producer state recovers");
+    let live_producer = live.producer().expect("validator must have producer state");
+    let recovered_producer = recovered.producer().expect("producer state must recover");
     assert_eq!(recovered_producer.chain(), live_producer.chain());
     assert_eq!(recovered_producer.produced(), live_producer.produced());
     assert_eq!(recovered_producer.certified(), live_producer.certified());
@@ -160,7 +161,8 @@ fn assert_same_durable_prefix(
 fn skip_timeout_follows_the_tuning() {
     DeterministicRunner::default().start(|context| async move {
         let committee = Committee::<FnDsa>::builder(944, 6).build();
-        // Unset, the window is five view timeouts of the tuning it belongs to.
+
+        // An unset window is five view timeouts of its own tuning.
         for (label, skip_timeout, expected) in [
             ("default", None, Duration::from_millis(2500)),
             (
@@ -173,11 +175,11 @@ fn skip_timeout_follows_the_tuning() {
             config.tuning.skip_timeout = skip_timeout;
             let engine = Engine::open(context.child(label), config)
                 .await
-                .expect("engine opens");
+                .expect("engine must open");
             assert_eq!(
                 engine.actors.voter.skip_timeout(),
                 Some(expected),
-                "{label}"
+                "skip timeout must follow the {label} tuning"
             );
         }
     });
@@ -193,7 +195,7 @@ fn skip_timeout_rejects_windows_below_the_retry_ceiling(#[case] window: Duration
         let mut config = config(&committee, 0, "skip_timeout");
         config.tuning.skip_timeout = Some(window);
         let Err(error) = Engine::open(context.child("engine"), config).await else {
-            panic!("a skip timeout at or below the retry ceiling opened");
+            panic!("a skip timeout at or below the retry ceiling must be rejected");
         };
         assert!(matches!(
             error,
@@ -232,12 +234,12 @@ fn voter_limits_are_nonzero_and_overflow_safe() {
 #[test]
 fn the_view_critical_pool_scales_with_the_committee() {
     // One view's view-critical cryptography is bounded by the committee, so the pool that runs it
-    // tracks the committee rather than the machine's total crypto slots.
+    // scales with the committee.
     for (participants, threads) in [(1, 2), (6, 2), (16, 2), (32, 4), (50, 6), (100, 12)] {
         assert_eq!(
             critical_threads(participants).get(),
             threads,
-            "participants={participants}"
+            "thread count must scale with participants={participants}"
         );
     }
 }
@@ -275,7 +277,7 @@ fn inflight_application_covers_each_producer_pipeline() {
         assert_eq!(
             inflight_application(&profile).get(),
             expected,
-            "participants={participants} producers={producers}"
+            "concurrency must cover each pipeline for participants={participants} producers={producers}"
         );
     }
 }
@@ -318,7 +320,7 @@ fn readiness_wait_survives_cancellation_and_remembers_failure() {
         let (sender, receiver) = oneshot::channel();
         let mut readiness = Readiness::Pending(receiver);
         select! {
-            result = readiness.wait() => panic!("pending readiness resolved: {result:?}"),
+            result = readiness.wait() => panic!("pending readiness must not resolve: {result:?}"),
             () = context.sleep(Duration::from_millis(1)) => {},
         }
 
@@ -345,18 +347,18 @@ fn open_spawns_no_task_until_start() {
         let config = config(&committee, 0, "split");
         let engine = Engine::open(engine_context, config)
             .await
-            .expect("engine opens");
+            .expect("engine must open");
         assert_eq!(
             count_running_tasks(&context, &task_prefix),
             0,
-            "open spawned a task before start"
+            "open must not spawn a task before start"
         );
 
         let mut running = engine.start(planes);
         assert!(running.ready().await.is_ok());
         assert!(count_running_tasks(&context, &task_prefix) > 0);
         running.abort();
-        assert!(running.join().await.is_err(), "join reports the abort");
+        assert!(running.join().await.is_err(), "join must report the abort");
         context.sleep(Duration::from_millis(1)).await;
         assert_eq!(count_running_tasks(&context, &task_prefix), 0);
     });
@@ -371,7 +373,7 @@ fn ready_reports_an_engine_stopped_before_readiness() {
         let config = config(&committee, 0, "stopped_before_ready");
         let engine = Engine::open(context.child("stopped"), config)
             .await
-            .expect("engine opens");
+            .expect("engine must open");
         let mut running = engine.start(planes);
         running.abort();
         assert!(matches!(running.ready().await, Err(Stopped)));
@@ -393,7 +395,7 @@ fn maximum_timer_durations_do_not_overflow_actor_deadlines() {
 
         let engine = Engine::open(context.child("engine"), config)
             .await
-            .expect("the voter opens with representable saturated deadlines");
+            .expect("the voter must open with representable saturated deadlines");
         let _running = engine.start(planes);
     });
 }
@@ -471,7 +473,7 @@ fn invalid_configurations_fail_before_touching_storage() {
             let partition_prefix = invalid.partition_prefix.clone();
             let Err(OpenError::Config(error)) = Engine::open(context.child(label), invalid).await
             else {
-                panic!("{label}: an invalid configuration did not fail validation");
+                panic!("{label}: an invalid configuration must fail validation");
             };
             let expected = match label {
                 "prefix" => matches!(error, ConfigError::InvalidPartitionPrefix),
@@ -488,7 +490,10 @@ fn invalid_configurations_fail_before_touching_storage() {
                 ),
                 _ => matches!(error, ConfigError::EpochConfiguration),
             };
-            assert!(expected, "{label}: {error:?}");
+            assert!(
+                expected,
+                "{label}: validation must return the expected error: {error:?}"
+            );
             let partitions = partitions(&partition_prefix);
             for partition in [partitions.journal, partitions.checkpoints] {
                 assert!(
@@ -496,7 +501,7 @@ fn invalid_configurations_fail_before_touching_storage() {
                         .scan(&partition)
                         .await
                         .map_or(true, |blobs| blobs.is_empty()),
-                    "{label}: {partition} was created"
+                    "{label}: {partition} must not be created"
                 );
             }
         }
@@ -520,7 +525,7 @@ fn an_unset_artifact_byte_limit_resolves_to_the_codec_bound_or_one_mebibyte() {
             assert_eq!(
                 profile.resources().max_artifact_bytes(),
                 required.max(1024 * 1024),
-                "participants={participants}"
+                "unset limit must resolve to the codec bound or floor for participants={participants}"
             );
         }
     });
@@ -536,7 +541,7 @@ struct Launched {
 struct LaunchOptions<'a> {
     /// Task label of the engine.
     label: &'static str,
-    /// Storage partition prefix; the engine stores under `{prefix}_0`.
+    /// Storage partition prefix. The engine stores under `{prefix}_0`.
     prefix: &'a str,
     /// Replayed journal events between machine checkpoints.
     checkpoint_interval: NonZeroU64,
@@ -580,7 +585,7 @@ async fn launch(
     };
     let engine = Engine::open_with(context.child(label), config, overrides)
         .await
-        .expect("engine opens");
+        .expect("engine must open");
     let proofs = engine.proofs();
     Launched {
         running: engine.start(planes),
@@ -611,8 +616,10 @@ async fn produce_one_block(
     ))
     .await;
     assert!(engine.running.ready().await.is_ok());
-    // Production is applied before acknowledgement so private work can overlap storage, and is
-    // not by itself evidence that recovery can replay it.
+
+    // Production is applied before its barrier is acknowledged so private work can overlap
+    // storage. Wait until the barrier clears and verification is idle, so recovery can replay the
+    // produced block.
     for _ in 0..600 {
         context.sleep(Duration::from_millis(50)).await;
         let inspection = engine
@@ -620,7 +627,7 @@ async fn produce_one_block(
             .inspector()
             .inspect()
             .await
-            .expect("engine runs");
+            .expect("engine must be running");
         if inspection.produced_blocks() >= 1
             && inspection.pending_barrier().is_none()
             && inspection.verification_jobs().is_empty()
@@ -628,7 +635,7 @@ async fn produce_one_block(
             return inspection;
         }
     }
-    panic!("no block was produced before the crash");
+    panic!("a block must be produced before the crash");
 }
 
 /// Recovers validator zero's durable state as `Engine::open` does, without starting actors.
@@ -672,7 +679,7 @@ fn recovery_checks_custody_before_compacting_the_suffix() {
         let committee = Committee::<FnDsa>::builder(seed, 6).build();
         let page_cache = || CacheRef::new(paged::page_size(4_096), NZUsize!(8));
 
-        // Compaction is due, but the application no longer holds a recovered payload.
+        // Compaction is due, but the application has lost a recovered payload.
         let failure = recover_validator(
             &context,
             &committee,
@@ -701,9 +708,14 @@ fn recovery_checks_custody_before_compacting_the_suffix() {
             &MockApplication::new(),
         )
         .await
-        .expect("stores reopen");
-        let replayed = recovered.replayed.expect("durable state selects recovery");
-        assert!(replayed > 0, "a failed custody fence compacted the suffix");
+        .expect("stores must reopen");
+        let replayed = recovered
+            .replayed
+            .expect("durable state must select recovery");
+        assert!(
+            replayed > 0,
+            "a failed custody fence must not compact the suffix"
+        );
         drop(recovered);
 
         // Once custody holds, a due compaction replaces the suffix with a checkpoint that later
@@ -719,7 +731,7 @@ fn recovery_checks_custody_before_compacting_the_suffix() {
                 &MockApplication::new(),
             )
             .await
-            .expect("stores recover");
+            .expect("stores must recover");
             assert_eq!(recovered.replayed, Some(0));
         }
     });
@@ -738,6 +750,8 @@ fn recovery_verification_precedes_actor_construction_and_dependent_effects() {
         let committee = Committee::<FnDsa>::builder(seed, 6).build();
         let oracle = start_network(&context, committee.identities.clone(), 4 * 1024 * 1024).await;
         link_all(&oracle, &committee.identities).await;
+
+        // Recovery without actors restores the crashed engine's durable prefix.
         let recovered = recover_validator(
             &context,
             &committee,
@@ -748,7 +762,7 @@ fn recovery_verification_precedes_actor_construction_and_dependent_effects() {
             &MockApplication::new(),
         )
         .await
-        .expect("stores reopen");
+        .expect("stores must reopen");
         assert!(
             recovered.replayed.is_some(),
             "durable state must select recovery startup"
@@ -759,16 +773,18 @@ fn recovery_verification_precedes_actor_construction_and_dependent_effects() {
         assert!(!inspection.is_live());
         assert!(
             inspection.produced_blocks() >= 1,
-            "recovery restored durable production state"
+            "recovery must restore durable production state"
         );
         assert!(
             !inspection.outbox().is_empty(),
-            "recovery restored the outbox"
+            "recovery must restore the outbox"
         );
         let requirements = recovered.core.machine().recovered_payloads();
         assert!(!requirements.is_empty());
         drop(recovered);
 
+        // With verification gated, the relaunched engine must not start before the application
+        // verifies every recovered payload.
         let application = MockApplication::new();
         let mut verification = application.gate_verification();
         application.pause_building();
@@ -785,35 +801,39 @@ fn recovery_verification_precedes_actor_construction_and_dependent_effects() {
         select! {
             () = verification.wait_started() => {},
             _ = &mut starting => {
-                panic!("the recovered engine started before checking application custody");
+                panic!("the recovered engine must not start before checking application custody");
             },
         }
         assert_eq!(application_log.lock().verifications, requirements);
         assert_eq!(application_log.lock().proposed, 0);
         select! {
             _ = &mut starting => {
-                panic!("the recovered engine crossed the pending application custody fence");
+                panic!("the recovered engine must not cross the pending application custody fence");
             },
             () = context.sleep(Duration::from_millis(100)) => {},
         }
         verification.release();
 
+        // Released verification lets the engine start with its durable obligations reissued.
         let mut engine = starting.await;
         assert!(
             engine.running.ready().await.is_ok(),
-            "recovered engine becomes ready"
+            "recovered engine must become ready"
         );
         let inspection = engine
             .running
             .inspector()
             .inspect()
             .await
-            .expect("engine runs");
+            .expect("engine must be running");
         assert!(
             inspection.produced_blocks() >= 1,
-            "durable production state survived the crash"
+            "durable production state must survive the crash"
         );
-        assert!(!inspection.outbox().is_empty(), "the outbox was reissued");
+        assert!(
+            !inspection.outbox().is_empty(),
+            "the outbox must be reissued"
+        );
     });
 }
 
@@ -851,17 +871,18 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
         };
         let engine = Engine::open_with(context.child("typed_first"), engine_config, overrides)
             .await
-            .expect("engine opens");
+            .expect("engine must open");
         let proofs = engine.proofs();
         let mut engine = engine.start(planes);
         assert!(engine.ready().await.is_ok());
 
+        // Collect the engine's first two block publications on the peer's data plane.
         let mut blocks = Vec::new();
         let deadline = context.current() + Duration::from_secs(5);
         while blocks.len() < 2 {
             select! {
                 result = data_rx.recv() => {
-                    let (_, bytes) = result.expect("network remains connected");
+                    let (_, bytes) = result.expect("network must remain connected");
                     let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                         bytes,
                         &EnvelopeConfig {
@@ -870,7 +891,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
                             payload: fixture.codec(),
                         },
                     )
-                    .expect("engine emits canonical data");
+                    .expect("engine must emit canonical data");
                     let DataMessage::Block(block) = envelope.into_payload() else {
                         continue;
                     };
@@ -882,7 +903,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
                     }
                 },
                 () = context.sleep_until(deadline) => {
-                    panic!("engine did not create two active block publications");
+                    panic!("engine must create two active block publications");
                 },
             }
         }
@@ -900,7 +921,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
         let certificate = fixture
             .verifier
             .assemble_da_certificate(&mut test_rng(), &votes, &Sequential)
-            .expect("a quorum of valid shares recovers the DA certificate");
+            .expect("a quorum of valid shares must recover the DA certificate");
         let _ = data_tx.send(
             Recipients::One(fixture.identities[0].clone()),
             Envelope::new(
@@ -922,6 +943,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
             true,
         );
 
+        // Wait until view 2 is current, height 1 is certified, and view 1's exit proof is served.
         let exit_view = View::new(1);
         let deadline = context.current() + Duration::from_secs(10);
         loop {
@@ -942,15 +964,16 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
             }
             assert!(
                 context.current() < deadline,
-                "typed obligations did not settle"
+                "typed obligations must settle before the deadline"
             );
             context.sleep(Duration::from_millis(25)).await;
         }
 
         // The nullification retires view 1's own messages. Let view 2's timeout create the
-        // local NoVote/Nullify batch, whose publication stays active until view 2 retires.
+        // local NoVote/Nullify batch. Its publication stays active until view 2 retires.
         context.sleep(Duration::from_millis(600)).await;
 
+        // Wait for the checkpoint to reach storage.
         let checkpoint_partition = partitions(&format!("{prefix}_0")).checkpoints;
         let deadline = context.current() + Duration::from_secs(10);
         loop {
@@ -963,7 +986,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
             }
             assert!(
                 context.current() < deadline,
-                "checkpoint sync did not complete"
+                "checkpoint sync must complete before the deadline"
             );
             context.sleep(Duration::from_millis(25)).await;
         }
@@ -975,7 +998,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
         engine.abort();
         assert!(
             engine.join().await.is_err(),
-            "the aborted engine reports its abort"
+            "the aborted engine must report its abort"
         );
         (first, second)
     });
@@ -992,11 +1015,13 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
             &MockApplication::new(),
         )
         .await
-        .expect("stores recover");
+        .expect("stores must recover");
         assert!(
             recovered.replayed.is_some(),
             "active typed obligations must select recovery startup"
         );
+
+        // The recovered outbox holds an obligation of every publication family.
         let snapshot = recovered.core.machine().live_snapshot_for_test();
         let mut families = BTreeSet::new();
         for entry in snapshot.outbox().values() {
@@ -1032,6 +1057,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
 
         drop(recovered);
 
+        // The restarted engine serves view 1's exit proof again.
         let oracle = start_network(&context, committee.identities.clone(), 4 * 1024 * 1024).await;
         link_all(&oracle, &committee.identities).await;
         let mut engine = Box::pin(launch(
@@ -1054,7 +1080,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
             }
             assert!(
                 context.current() < deadline,
-                "recovered view proof did not become ready"
+                "recovered view proof must become ready before the deadline"
             );
             context.sleep(Duration::from_millis(25)).await;
         }

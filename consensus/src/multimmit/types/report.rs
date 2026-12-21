@@ -108,7 +108,7 @@ impl<S: Scheme, D: Digest> EncodeSize for ReportBase<S, D> {
     }
 }
 
-/// One payment chain's closing report: a typed base plus a bounded suffix of native headers.
+/// One payment chain's closing report, a typed base plus a bounded suffix of native headers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PaymentReport<S: Scheme, D: Digest> {
     base: ReportBase<S, D>,
@@ -197,8 +197,10 @@ impl<S: Scheme, D: Digest> ClosingReport<S, D> {
         &self.chains
     }
 
-    /// Stream one report per configured payment chain. The byte offset lets a
-    /// verifier identify repeated certificates without re-encoding them.
+    /// Decodes one report per configured payment chain and passes each to `visit` with its byte
+    /// offset from the start of the encoding.
+    ///
+    /// The offset lets a verifier identify repeated certificates without re-encoding them.
     pub(crate) fn read_chains<C>(
         buf: &mut impl Buf,
         codec: CodecConfig,
@@ -270,6 +272,7 @@ mod tests {
 
     #[test]
     fn closing_report_codec_round_trips_and_rejects_malformed_inputs() {
+        // Build payment headers on both chains.
         let committee = payment_committee::<S>(8, 2);
         let codec = committee.codec();
         let tip0 = committee.config.genesis().tips()[0];
@@ -303,6 +306,7 @@ mod tests {
         .payment(committee.config.genesis().lqc())
         .header(Sha256::hash(&[b"h1_next"]));
 
+        // A report with an inherited and a certified base round-trips.
         let report = ClosingReport::<S, Sha256Digest>::new(vec![
             PaymentReport::new(ReportBase::Inherited(tip0), vec![header0.clone()], 1).unwrap(),
             PaymentReport::new(ReportBase::Certified(cert1), vec![header1_next.clone()], 2)
@@ -319,37 +323,37 @@ mod tests {
             report
         );
 
-        // Wrong version.
+        // An unknown version is rejected.
         let mut wrong_version = encoded.to_vec();
         wrong_version[0] = 1;
         assert!(
             ClosingReport::<S, Sha256Digest>::decode_cfg(Bytes::from(wrong_version), &cfg).is_err()
         );
 
-        // Unknown base tag.
+        // An unknown base tag is rejected.
         let mut bad_tag = encoded.to_vec();
         bad_tag[1] = 2;
         assert!(ClosingReport::<S, Sha256Digest>::decode_cfg(Bytes::from(bad_tag), &cfg).is_err());
 
-        // Tighter per-chain window rejects suffix above bound.
+        // A tighter per-chain window rejects a suffix above its bound.
         let tighter = ClosingReportConfig {
             codec,
             windows: vec![0, 2],
         };
         assert!(ClosingReport::<S, Sha256Digest>::decode_cfg(encoded.clone(), &tighter).is_err());
 
-        // Trailing bytes rejected.
+        // Trailing bytes are rejected.
         let mut trailing = encoded.to_vec();
         trailing.push(0);
         assert!(ClosingReport::<S, Sha256Digest>::decode_cfg(Bytes::from(trailing), &cfg).is_err());
 
-        // Truncated input rejected.
+        // Truncated input is rejected.
         assert!(
             ClosingReport::<S, Sha256Digest>::decode_cfg(encoded.slice(..encoded.len() - 1), &cfg)
                 .is_err()
         );
 
-        // Empty (zero payment chains) encodes to just the version byte.
+        // A report with no payment chains encodes as the version byte alone.
         let empty = ClosingReport::<S, Sha256Digest>::new(Vec::new());
         let empty_cfg = ClosingReportConfig {
             codec,
@@ -362,7 +366,7 @@ mod tests {
             empty
         );
 
-        // Window bound enforced on construction.
+        // Construction enforces the window bound.
         assert_eq!(
             PaymentReport::<S, Sha256Digest>::new(
                 ReportBase::Inherited(tip0),

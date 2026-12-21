@@ -1,8 +1,8 @@
 //! Encoded-size maxima of bounded protocol objects under one [`CodecConfig`].
 //!
-//! Each protocol object states its largest encoding beside its `Write` impl as
-//! `max_encode_size`. This module holds the varint arithmetic those bounds share and composes them
-//! into [`EncodedBounds`]: the artifact, ingress-group, and network-frame ceilings enforced before
+//! Each protocol object states its largest encoding beside its `Write` impl as `max_encode_size`.
+//! This module holds the varint arithmetic those bounds share and composes them into
+//! [`EncodedBounds`], the artifact, ingress-group, and network-frame ceilings enforced before
 //! decoding. All arithmetic is checked, and `None` means the epoch's shape does not fit the wire
 //! format on this target.
 
@@ -66,16 +66,17 @@ impl CodecConfig {
     /// Returns the largest canonical artifact this configuration can encode, or `None` when the
     /// committee's bounds do not fit the wire format.
     ///
-    /// A deployment's artifact byte limit must cover this value: a V-QC whose votes all deviate
-    /// carries every voter's positions and extensions for every chain, so the figure grows with
+    /// A deployment's artifact byte limit must cover this value. A V-QC whose votes all deviate
+    /// carries every voter's positions and extensions for every chain, so the value grows with
     /// participants, chains, pipeline depth, and extension bound together.
     pub fn max_artifact_bytes<S: Scheme, D: Digest>(self) -> Option<NonZeroUsize> {
         NonZeroUsize::new(self.encoded_bounds::<S, D>()?.max_artifact_bytes())
     }
 
-    /// Largest frame on the data, consensus, or certificate plane, including the
-    /// envelope and an attached parent certificate when the proposal carries one.
-    /// Returns `None` if the encoded bound overflows.
+    /// Returns the largest frame on the data, consensus, or certificate plane, or `None` if the
+    /// encoded bound overflows.
+    ///
+    /// The bound includes the envelope and the parent certificate a proposal may carry.
     pub fn max_frame_bytes<S: Scheme, D: Digest>(self) -> Option<NonZeroUsize> {
         let bounds = self.encoded_bounds::<S, D>()?;
         NonZeroUsize::new(
@@ -86,8 +87,9 @@ impl CodecConfig {
         )
     }
 
-    /// Largest Marshal proof response, including the L-QC and its tip record.
-    /// Excludes resolver framing. Returns `None` if the encoded bound overflows.
+    /// Returns the largest Marshal proof response, or `None` if the encoded bound overflows.
+    ///
+    /// The response holds an L-QC and its tip record. The bound excludes resolver framing.
     pub fn max_proof_bytes<S: Scheme, D: Digest>(self) -> Option<NonZeroUsize> {
         let proof = Lqc::<S, D>::max_encode_size(self)?;
         NonZeroUsize::new(proof.checked_add(TipRecord::<D>::max_encode_size(self)?)?)
@@ -179,7 +181,7 @@ impl ProtocolSizes {
         ]
         .into_iter()
         .max()
-        .expect("artifact set is non-empty")
+        .expect("artifact set must be non-empty")
     }
 }
 
@@ -226,7 +228,9 @@ pub(super) const fn checked_product(left: usize, right: usize) -> Option<usize> 
     left.checked_mul(right)
 }
 
-/// Returns the encoded size of a length or index `value`, which the wire format caps at `u32`.
+/// Returns the encoded size of a length or index `value`.
+///
+/// The wire format caps lengths and indices at `u32`, so a larger `value` returns `None`.
 pub(super) fn encoded_len(value: usize) -> Option<usize> {
     let value = u32::try_from(value).ok()?;
     Some(UInt(value).encode_size())
@@ -244,7 +248,7 @@ pub(super) fn max_index_width(count: usize) -> Option<usize> {
 
 /// Returns the encoded size of a signer bitmap over `participants`.
 pub(super) fn signers_size(participants: usize) -> Option<usize> {
-    // Signers wraps BitMap<1>, which prefixes its bit count with a fixed-width u64.
+    // `Signers` wraps `BitMap<1>`. The bitmap prefixes its bit count with a fixed-width `u64`.
     checked_sum(&[u64::SIZE, participants.div_ceil(8)])
 }
 
@@ -293,6 +297,9 @@ mod tests {
         Hasher, Sha256, certificate::Signers, sha256::Digest as Sha256Digest,
     };
     use commonware_cryptography_fn_dsa::{FnDsa512, FnDsa1024, Variant};
+
+    /// Checks that the encoded bounds cover the largest L-QC and V-QC each committee shape can
+    /// construct.
     fn assert_constructed_certificate_maxima<V: Variant>() {
         for (participants, chains, depth, bound) in [
             (1, 1, 1, 0),
@@ -301,6 +308,7 @@ mod tests {
             (6, 129, 129, 1),
             (129, 1, 1, 1),
         ] {
+            // Build a leader whose every chain carries a certificate anchor and a full pipeline.
             let config =
                 CodecConfig::new(participants, chains, PathLimits::new(depth, bound)).unwrap();
             let round = Round::new(Epoch::new(u64::MAX), View::new(u64::MAX));
@@ -337,6 +345,8 @@ mod tests {
                 config,
             )
             .unwrap();
+
+            // Tally votes back off one position on every chain and carry full extensions.
             let extensions = |signer: usize| {
                 (0..chains)
                     .map(|chain| {
@@ -370,6 +380,8 @@ mod tests {
                 )
                 .unwrap()
             };
+
+            // A full-quorum L-QC fits its bound.
             let lqc = Lqc::new(
                 leader.clone(),
                 tally(config.view_quorum()),
@@ -380,8 +392,11 @@ mod tests {
             let sizes = ProtocolSizes::new::<FnDsa<V>, Sha256Digest>(config).unwrap();
             assert!(
                 lqc.encode().len() <= sizes.lqc,
-                "participants={participants} chains={chains} depth={depth} bound={bound}"
+                "L-QC must fit its bound for participants={participants} chains={chains} depth={depth} bound={bound}"
             );
+
+            // The largest V-QC over every tally size, with the remaining signers conflicting, fits
+            // its bound.
             let largest_vqc = (config.designation_quorum()..=participants)
                 .map(|count| {
                     let conflicting = (0..participants - count)
@@ -413,7 +428,7 @@ mod tests {
                 .unwrap();
             assert!(
                 largest_vqc <= sizes.vqc,
-                "participants={participants} chains={chains} depth={depth} bound={bound}"
+                "V-QC must fit its bound for participants={participants} chains={chains} depth={depth} bound={bound}"
             );
         }
     }
@@ -446,7 +461,7 @@ mod tests {
                     sizes.lqc,
                 ],
                 artifacts,
-                "participants={participants} chains={chains} depth={depth} bound={bound}"
+                "artifact maxima must match the record for participants={participants} chains={chains} depth={depth} bound={bound}"
             );
             let encoded = codec.encoded_bounds::<S, Sha256Digest>().unwrap();
             assert_eq!(
@@ -458,14 +473,14 @@ mod tests {
                     encoded.max_certificate_frame_bytes(),
                 ],
                 bounds,
-                "participants={participants} chains={chains} depth={depth} bound={bound}"
+                "encoded bounds must match the record for participants={participants} chains={chains} depth={depth} bound={bound}"
             );
         }
     }
 
     #[test]
     fn encoded_bounds_match_the_wire_format() {
-        // Any change here changes which frames an engine admits, which is a wire format change.
+        // Any change here changes which frames an engine admits. That is a wire format change.
         assert_recorded::<FnDsa>([
             (
                 (1, 1, 1, 0),

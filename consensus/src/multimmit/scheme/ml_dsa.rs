@@ -2,8 +2,8 @@
 //!
 //! Each participant registers one ML-DSA public key alongside its identity. The same key signs
 //! ordinary messages, data-availability votes, and nullification shares under separate namespaces.
-//! Certificates and bundles list one signature per signer, so their size grows linearly with
-//! the committee. The signer list also lets payment producers count votes toward a receipt.
+//! Certificates and bundles list one signature per signer, so their size grows linearly with the
+//! committee. The signer list also lets payment producers count votes toward a receipt.
 //!
 //! The default proposal policy can include a DA certificate for every chain. See
 //! [`ProposalPolicy::TipAnchored`](crate::multimmit::config::ProposalPolicy::TipAnchored) for

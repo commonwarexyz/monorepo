@@ -91,7 +91,7 @@ impl<D: Digest> Frontier<D> {
     /// Raises every chain to the higher of the two references and returns whether any chain
     /// changed.
     ///
-    /// A chain naming different blocks at the same height is a conflict; on error the frontier is
+    /// A chain naming different blocks at the same height is a conflict. On error the frontier is
     /// unchanged.
     pub fn merge_max(&mut self, other: &Self) -> Result<bool, FrontierError> {
         if self.0.len() != other.0.len() {
@@ -203,6 +203,7 @@ mod tests {
 
     #[test]
     fn merge_raises_each_chain_and_rejects_conflicts_without_mutation() {
+        // Merging raises lower chains and reports whether any changed.
         let mut current = frontier(&[(3, b"a"), (1, b"b")]);
         assert_eq!(
             current.merge_max(&frontier(&[(2, b"c"), (5, b"d")])),
@@ -211,6 +212,7 @@ mod tests {
         assert_eq!(current, frontier(&[(3, b"a"), (5, b"d")]));
         assert_eq!(current.merge_max(&current.clone()), Ok(false));
 
+        // A conflict or a length mismatch leaves the frontier unchanged.
         let before = current.clone();
         assert_eq!(
             current.merge_max(&frontier(&[(9, b"e"), (5, b"other")])),

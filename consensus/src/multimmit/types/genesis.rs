@@ -41,9 +41,9 @@ pub enum GenesisError {
 
 /// Initial per-chain and leader-chain facts for one epoch.
 ///
-/// The attached deployment supplies opaque digests for the distinguished
-/// leader and certificate facts. Multimmit validates only the epoch context
-/// and canonical height-zero chain coordinates needed by the protocol.
+/// The attached deployment supplies opaque digests for the distinguished leader and certificate
+/// facts. Multimmit validates only the epoch context and canonical height-zero chain coordinates
+/// needed by the protocol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochGenesis<D: Digest> {
     epoch: Epoch,
@@ -298,6 +298,7 @@ mod tests {
             genesis
         );
 
+        // A configuration with another chain count rejects the encoding.
         let wrong_bound = CodecConfig::new(2, 2, PathLimits::new(4, 0)).unwrap();
         assert!(EpochGenesis::<Sha256Digest>::decode_cfg(genesis.encode(), &wrong_bound).is_err());
     }

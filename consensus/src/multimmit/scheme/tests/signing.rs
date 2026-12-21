@@ -9,6 +9,8 @@ where
     let fixture = Fixture::<S>::new();
     let mut rng = test_rng();
     let header = fixture.header(2, 1);
+
+    // Only a chain's producer signs its transaction blocks.
     assert_eq!(
         fixture.signers[0]
             .sign_transaction_block(header.clone())
@@ -39,6 +41,7 @@ where
         &Sequential
     ));
 
+    // Only the scheduled leader signs a leader block.
     let leader = fixture.leader(1);
     let scheduled = fixture.scheduled(leader.view());
     assert_eq!(
@@ -55,6 +58,7 @@ where
             .verifier
             .verify_leader_block(&mut rng, &signed, &Sequential)
     );
+
     // A leader block signed by a non-scheduled participant fails structurally.
     let impostor = (scheduled + 1) % fixture.signers.len();
     let unscheduled = SignedLeaderBlock::new(
@@ -71,6 +75,7 @@ where
             .verify_leader_block(&mut rng, &unscheduled, &Sequential)
     );
 
+    // Any participant can sign votes and novotes.
     let vote = fixture.signers[0]
         .sign_vote(fixture.standard_body(&leader))
         .unwrap();
@@ -118,6 +123,7 @@ fn producer_ownership_is_independent_of_participant_index<S: Suite>() {
     let fixture = Fixture::<S>::with_producers(producers);
     let mut rng = test_rng();
 
+    // Each chain's configured producer signs its blocks, whatever its participant index.
     let first = fixture.header(0, 401);
     assert_eq!(
         fixture.signers[0]
@@ -170,6 +176,7 @@ fn producer_ownership_is_independent_of_participant_index<S: Suite>() {
         vec![true, false]
     );
 
+    // Any validator DA-votes on a configured chain, and nobody signs for an unconfigured one.
     let validator_vote = fixture.signers[5]
         .sign_da_vote(fixture.header(1, 404))
         .unwrap();
@@ -252,6 +259,7 @@ fn signed_artifacts<S: Suite>(fixture: &Fixture<S>) -> Vec<Artifact<S, Digest>> 
 
 fn signatures_are_namespace_bound<S: Suite>() {
     let fixture = Fixture::<S>::new();
+
     // The same seed deals the same keys and epoch under another namespace.
     let wrong_namespace = Committee::<S>::builder(SEED, PARTICIPANTS)
         .namespace(b"_COMMONWARE_CONSENSUS_MULTIMMIT_TEST_OTHER")
@@ -289,6 +297,7 @@ fn schemes_bind_their_epoch<S: Suite>() {
         .namespace(NAMESPACE)
         .limits(PathLimits::new(2, 2))
         .build();
+
     // The same key material dealt for the next epoch.
     let config = keys::test_config(
         SEED + 1,
@@ -314,6 +323,7 @@ fn schemes_bind_their_epoch<S: Suite>() {
             .verifier
             .verify_novote(&mut test_rng(), &next, &Sequential)
     );
+
     // The signed message carries the epoch, so a signature replayed into this epoch fails.
     let replayed = NoVote::new(fixture.round, next.attestation().clone()).unwrap();
     assert!(
@@ -336,6 +346,7 @@ fn schemes_bind_their_epoch<S: Suite>() {
             .verify_nullify(&mut test_rng(), &replayed_share, &Sequential)
     );
 
+    // Every artifact of this epoch fails under the next epoch's verifier.
     let artifacts = signed_artifacts(&fixture);
     let artifacts = artifacts.iter().collect::<Vec<_>>();
     assert_eq!(

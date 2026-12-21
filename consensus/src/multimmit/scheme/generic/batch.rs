@@ -45,9 +45,8 @@ impl<'k, S: Scheme, D: Digest> ArtifactChecks<'k, S, D> {
 impl<S: Scheme> Generic<S> {
     /// Verifies a batch of artifacts, returning one verdict per artifact.
     ///
-    /// `known` holds, per artifact, messages the node already verified (see [`Verified`]). A
-    /// known message can only make verification cheaper: a forged or mismatched one fails its
-    /// artifact or is ignored, and never passes an invalid artifact.
+    /// The verifier trusts the [`Verified`] messages at the corresponding index in `known`.
+    /// It ignores messages that match no term or anchor in that artifact.
     pub fn verify_artifacts<R: CryptoRng, H: Hasher<Digest = D>, D: Digest>(
         &self,
         rng: &mut R,
@@ -70,8 +69,9 @@ impl<S: Scheme> Generic<S> {
         known: &[&[Verified<'_, S, D>]],
         strategy: &impl Strategy,
     ) -> Vec<Result<Option<CertificateVotes<D>>, ()>> {
-        // Structural checks and check extraction run per artifact; message construction and
-        // transcript reconstruction dominate, so they parallelize.
+        // Structural checks and check extraction run independently per artifact. Message
+        // construction and transcript reconstruction dominate their cost, so artifacts are
+        // processed in parallel.
         let inputs = artifacts
             .iter()
             .enumerate()
@@ -96,6 +96,9 @@ impl<S: Scheme> Generic<S> {
                 if !valid {
                     return Err(());
                 }
+
+                // An epoch with a closing view also checks the closing reports of votes and
+                // certificates.
                 if self.codec_config().closing_view().is_some() {
                     match (artifact, &votes) {
                         (Artifact::Vote(vote), _)

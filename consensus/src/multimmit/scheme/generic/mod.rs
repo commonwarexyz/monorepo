@@ -85,8 +85,8 @@ pub enum Error {
     /// The ordinary key is not in the roster.
     #[error("ordinary key is not in the roster")]
     UnknownKey,
-    /// The epoch runs payment chains, whose receipts count DA signers, but the suite's DA
-    /// certificates do not reveal their signers.
+    /// The epoch runs payment chains, but the suite's DA certificates do not reveal the signers
+    /// a receipt counts.
     #[error("payment chains need attributable DA certificates")]
     Receipts,
     /// The chain does not run payments or the certificate lacks a receipt quorum.
@@ -98,17 +98,14 @@ pub enum Error {
 }
 
 /// The outcome of an optimistic data-availability assembly that did not produce a certificate.
-///
-/// [`Self::InvalidShares`] carries the attribution pass's answer: every named signer
-/// supplied an attestation that fails on its own.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum DaRecoveryError {
-    /// The assembly could not be attempted against these attestations at all.
+    /// Assembly failed without attributing the failure to any signer.
     #[error(transparent)]
     Scheme(#[from] Error),
-    /// The assembled certificate is invalid, and exactly these signers supplied invalid
-    /// attestations.
+    /// The assembled certificate is invalid, and an attribution pass found that exactly these
+    /// signers supplied attestations that fail on their own.
     #[error("invalid data-availability attestations")]
     InvalidShares(Vec<Participant>),
 }
@@ -132,6 +129,7 @@ where
     G::IntoIter: ExactSizeIterator,
     G::Item: AsRef<[u8]>,
 {
+    // Separate suite keys from other commitments and version the ordered key encoding.
     const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_SUITE_KEYS";
     const VERSION: u8 = 1;
     let mut suite_hasher = Sha256::default();
@@ -170,12 +168,12 @@ where
 
 /// Multimmit's signing and verification for one epoch over the suite `S`.
 ///
-/// A [`Generic`] holds one scheme per role (see [`Scheme`]) and the epoch [`Parameters`] it
-/// checks every protocol object against. Each concrete suite provides constructors that verify
-/// its key registration and build all three roles over one participant set, for example
+/// A [`Generic`] holds one scheme per [`Scheme`] role and the epoch [`Parameters`] it checks
+/// every protocol object against. Each concrete suite provides constructors that verify its key
+/// registration and build all three roles over one participant set, for example
 /// [`fn_dsa::Scheme::signer`](super::fn_dsa::Scheme::signer).
 ///
-/// A signer holds signing material for every role at one participant index; a verifier holds
+/// A signer holds signing material for every role at one participant index. A verifier holds
 /// none.
 #[derive(Clone)]
 pub struct Generic<S: Scheme> {
@@ -200,7 +198,7 @@ impl<S: Scheme> fmt::Debug for Generic<S> {
 
 impl<S: Scheme> Generic<S> {
     #[cfg(any(test, feature = "mocks"))]
-    /// For roles that all use the participant identity as their public key.
+    /// Combines role schemes that all use the participant identity as their public key.
     pub(crate) fn from_identities(
         parameters: &Arc<Parameters>,
         ordinary: S::Ordinary,
@@ -218,14 +216,14 @@ impl<S: Scheme> Generic<S> {
     /// Combines one scheme per role into a Multimmit scheme for the epoch `parameters`.
     ///
     /// All roles must be constructed under `parameters`'s namespace over the same ordered
-    /// participant set, which suite constructors guarantee. Fails when the ordinary participant
-    /// set does not match the committee size, when the epoch runs payment chains
+    /// participant set. Suite constructors guarantee this. Fails when the ordinary participant set
+    /// does not match the committee size, when the epoch runs payment chains
     /// ([`Parameters::payments`]) over DA certificates that do not reveal their signers, or when
     /// the roles disagree on whether and where the local participant signs.
     ///
-    /// Custom suites must bind their protocol identifier, ordered participant
-    /// identities, signing keys and any threshold group keys in `suite_keys`.
-    /// Signers and verifiers must compute the same commitment.
+    /// Custom suites must bind their protocol identifier, ordered participant identities, signing
+    /// keys, and any threshold group keys in `suite_keys`. Signers and verifiers must compute the
+    /// same commitment.
     pub fn new(
         parameters: &Arc<Parameters>,
         ordinary: S::Ordinary,
@@ -269,6 +267,9 @@ impl<S: Scheme> Generic<S> {
         Ok(())
     }
 
+    /// Returns a copy that verifies under the successor epoch's wire layout, with `since` giving
+    /// each chain's producer continuity epoch.
+    ///
     /// The successor wire layout and producer continuity are known before selection.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn successor_verifier(&self, since: &[Epoch]) -> Self {
@@ -277,7 +278,7 @@ impl<S: Scheme> Generic<S> {
         verifier
     }
 
-    /// Rebind after changing a test leader schedule.
+    /// Rebinds the scheme to `parameters` after a test changes the leader schedule.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn with_parameters(mut self, parameters: Arc<Parameters>) -> Self {
         debug_assert!(
@@ -356,9 +357,9 @@ impl<S: Scheme> Generic<S> {
     /// Returns the epoch's per-chain path limits when chains differ, or `None` when every chain
     /// has the codec bounds.
     ///
-    /// Leader blocks and vote bodies checked against the epoch's codec configuration are bounded
-    /// by it, so with uniform limits that bound already holds each chain to its own. A V-QC's
-    /// conflicting ballots are not checked against it and need the chain limits regardless.
+    /// Leader blocks and vote bodies that pass the epoch's codec configuration respect its bounds,
+    /// so with uniform limits each chain already meets its own. A V-QC's conflicting ballots skip
+    /// the codec check and need the chain limits regardless.
     fn distinct_chain_limits(&self) -> Option<&ChainLimits> {
         let limits = self.parameters.chain_limits();
         (!limits.is_uniform()).then_some(limits)

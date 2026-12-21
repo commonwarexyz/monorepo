@@ -28,7 +28,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{Digest, Hasher, certificate::Signers};
 
-/// A recovered data-availability threshold signature over one block header.
+/// A recovered data-availability certificate over one block header.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DaCertificate<S: Scheme, D: Digest> {
     header: TransactionBlockHeader<D>,
@@ -105,7 +105,7 @@ impl<S: Scheme, D: Digest> Read for DaCertificate<S, D> {
     }
 }
 
-/// A recovered threshold signature authorizing a view skip.
+/// A recovered nullification certificate authorizing a view skip.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Nullification<S: Scheme> {
     round: Round,
@@ -175,7 +175,8 @@ impl<S: Scheme> Read for Nullification<S> {
     }
 }
 
-/// A view quorum certificate over votes and novotes from `n-f..=n` participants.
+/// A view quorum certificate accounting for between `n - f` and `n` participants through votes,
+/// novotes, and conflicting votes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Vqc<S: Scheme, D: Digest> {
     leader: LeaderBlock<S, D>,
@@ -243,7 +244,8 @@ impl<S: Scheme, D: Digest> Vqc<S, D> {
 
     /// Rebuilds the vote of every tallied signer, in signer order.
     ///
-    /// `leader_digest` is the digest of [`Self::leader`], which the caller derives once.
+    /// `leader_digest` must be the digest of [`Self::leader`]. Taking it as an argument lets the
+    /// caller hash the leader once.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn expand_votes(
         &self,
@@ -272,6 +274,7 @@ impl<S: Scheme, D: Digest> Vqc<S, D> {
         let maximum = codec.vqc_max_messages();
         let leader = LeaderBlock::<S, D>::max_encode_size(codec)?;
         let conflicting_vote = Ballot::<D>::max_encode_size(codec)?;
+
         // Tally deviations and conflicting votes name distinct signers.
         let signer_indices = largest_index_width_sum(participants, maximum)?;
         let novoters = signers_size(participants)?;
@@ -333,6 +336,7 @@ fn vqc_candidates(minimum: usize, maximum: usize, chains: usize) -> Vec<usize> {
     let mut candidates = vec![minimum, maximum];
     for boundary in VARINT_BOUNDARIES {
         candidates.extend([boundary.saturating_sub(1), boundary]);
+
         // Path table counts and indices widen after (votes - 1) * chains crosses a boundary.
         let path_boundary = boundary.div_ceil(chains) + 1;
         candidates.extend([path_boundary - 1, path_boundary]);
@@ -391,7 +395,7 @@ impl<S: Scheme, D: Digest> Read for Vqc<S, D> {
     }
 }
 
-/// A leader quorum certificate over exactly `n-f` votes.
+/// A leader quorum certificate over exactly `n - f` votes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Lqc<S: Scheme, D: Digest> {
     leader: LeaderBlock<S, D>,
@@ -443,7 +447,8 @@ impl<S: Scheme, D: Digest> Lqc<S, D> {
 
     /// Rebuilds the vote of every tallied signer, in signer order.
     ///
-    /// `leader_digest` is the digest of [`Self::leader`], which the caller derives once.
+    /// `leader_digest` must be the digest of [`Self::leader`]. Taking it as an argument lets the
+    /// caller hash the leader once.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn expand_votes(
         &self,
@@ -545,6 +550,8 @@ fn validate_signers(signers: &Signers, config: CodecConfig) -> Result<(), Error>
     Ok(())
 }
 
+/// Checks that a V-QC's tally, novoters, and conflicting votes name distinct committee members
+/// and together account for between `n - f` and `n` of them.
 fn validate_vqc_participants<D: Digest>(
     tally: &Tally<D>,
     novoters: &Signers,
@@ -640,6 +647,7 @@ mod tests {
 
     #[test]
     fn vqc_expansions_list_designated_votes_in_signer_order_and_conflicts_apart() {
+        // Certify four designated votes out of signer order and one conflicting vote.
         let config = config();
         let designated = leader(201);
         let conflicting = leader(202);
@@ -665,6 +673,7 @@ mod tests {
         )
         .unwrap();
 
+        // Expansion lists the designated votes in signer order and the conflicting vote apart.
         let mut expected = votes.to_vec();
         expected.sort_by_key(|(signer, _)| *signer);
         assert_eq!(
@@ -677,8 +686,9 @@ mod tests {
             certificate.conflicting_bodies().unwrap(),
             vec![(Participant::new(3), conflict)]
         );
-        // The tally binds the designated leader: expanding it for another leader's digest does
-        // not reproduce the designated votes.
+
+        // The tally binds the designated leader. Expanding it for another leader's digest does not
+        // reproduce the designated votes.
         assert!(
             certificate
                 .expand_votes(conflicting.digest::<Sha256>(), config)

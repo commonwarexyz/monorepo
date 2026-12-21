@@ -17,8 +17,9 @@ pub(super) struct Transcript<'k, S: Scheme, D: Digest> {
 }
 
 impl<'k, S: Scheme, D: Digest> Transcript<'k, S, D> {
-    /// Matches previously verified messages without encoding them again. Undecodable
-    /// signatures are ignored so they cannot invalidate an otherwise valid certificate.
+    /// Attaches each known message to the transcript term it reproduces, without encoding it
+    /// again. A known signature that does not decode is ignored, so it cannot invalidate an
+    /// otherwise valid certificate.
     pub(super) fn attach_known(&mut self, known: &[Verified<'k, S, D>]) {
         // Each of the three lists is in signer order. A held vote must match the whole body,
         // including any closing report. A novote for the same signer cannot replace it.
@@ -208,7 +209,8 @@ mod tests {
             assert_eq!(term.subject.message(), body.encode());
         }
 
-        // Equal bytes alone would also pass if each body were reconstructed and encoded afresh.
+        // Standard votes share one body and one encoding. Equal bytes alone would also pass if
+        // each body were reconstructed and encoded afresh.
         let standard = &transcript.votes.designated[1].1;
         let message = transcript.terms[1].subject.message();
         for index in [3, 4] {
@@ -263,7 +265,8 @@ mod tests {
             assert_eq!(term.subject.message(), body.encode());
         }
 
-        // Matching the round, leader and paths is insufficient if the report differs.
+        // A held vote that matches the round, leader, and paths but carries a different report
+        // attaches to no term.
         let other = committee.signers[0].sign_vote(votes[1].1.clone()).unwrap();
         transcript.attach_known(&[Verified::Vote(&other)]);
         assert!(transcript.terms[0].known.is_none());

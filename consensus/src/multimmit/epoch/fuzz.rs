@@ -1,5 +1,7 @@
-//! Signed closing transcripts. The oracle counts signers at each explicit
-//! height before compression and before any certificate verification.
+//! Fuzzes closing L-QCs whose votes carry payment reports.
+//!
+//! The oracle counts the signers whose report reaches each height directly from the votes it
+//! builds, independently of report compression and certificate verification.
 
 #[cfg(all(any(test, feature = "fuzz"), not(target_arch = "wasm32")))]
 pub(crate) mod live;
@@ -27,12 +29,15 @@ use commonware_parallel::Sequential;
 use commonware_utils::{NZU64, test_rng};
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Pipeline window, and the number of payment headers built for each input.
 const WINDOW: usize = 4;
 
 thread_local! {
+    /// Committee shared by every input on this thread, so keys are generated once.
     static SIGNERS: Committee<FnDsa> = committee();
 }
 
+/// Builds a six-member payment committee with one producer whose epoch closes at view 3.
 fn committee() -> Committee<FnDsa> {
     let mut c = Committee::<FnDsa>::builder(41, 6)
         .producers(vec![Participant::new(0)])
@@ -57,11 +62,13 @@ fn committee() -> Committee<FnDsa> {
     c
 }
 
+/// Runs one fuzz input against the shared committee.
 pub(crate) fn exercise(input: &[u8]) {
     SIGNERS.with(|c| signed(c, &mut ByteSchedule::cycling(input)));
 }
 
 fn signed(c: &Committee<FnDsa>, schedule: &mut ByteSchedule<'_>) {
+    // Build the closing leader and a window of payment headers on chain 0.
     let genesis = c.config.genesis();
     let initial = genesis.tips()[0];
     let chain = ChainId::new(0);
@@ -90,6 +97,9 @@ fn signed(c: &Committee<FnDsa>, schedule: &mut ByteSchedule<'_>) {
             header
         })
         .collect::<Vec<_>>();
+
+    // One signer abstains. Each other signer reports the headers between a varying base and
+    // a varying top, and the oracle counts the reports that reach each height.
     let mut counts = [0usize; WINDOW];
     let skip = schedule.index() % c.signers.len();
     let mut votes = Vec::new();
@@ -121,6 +131,8 @@ fn signed(c: &Committee<FnDsa>, schedule: &mut ByteSchedule<'_>) {
         votes.push(signer.sign_vote(body).unwrap());
     }
 
+    // Resolve the decoded L-QC against the built headers. The cut ends at the highest height
+    // that at least three reports reach.
     let mut rng = test_rng();
     let proof = c
         .verifier
@@ -154,7 +166,7 @@ fn signed(c: &Committee<FnDsa>, schedule: &mut ByteSchedule<'_>) {
     assert_eq!(checked.tail_len(), expected.len() as u64);
     assert_eq!(checked.through(), expected.len() as u64);
 
-    // Keep the original signature and splice in a different signed subject.
+    // Flip one report bit under the original signature. Assembly must reject the forged vote.
     let i = schedule.index() % votes.len();
     let body = votes[i].body().clone();
     let mut report = body.reports().unwrap().to_vec();

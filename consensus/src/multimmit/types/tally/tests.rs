@@ -57,6 +57,7 @@ fn compact_tally_round_trips_every_exact_vote() {
     minifuzz::Builder::default()
         .with_search_limit(256)
         .test(|u| {
+            // Build up to six votes from fuzzed positions and extension presence.
             let mut positions = [[0u32; 6]; 6];
             for position in positions.iter_mut().flatten() {
                 *position = u.int_in_range(0u32..=1)?;
@@ -91,6 +92,8 @@ fn compact_tally_round_trips_every_exact_vote() {
                     (Participant::from_usize(signer), body)
                 })
                 .collect::<Vec<_>>();
+
+            // Every vote expands back exactly, and the tally round-trips through its encoding.
             let tally = Tally::from_votes(
                 DigestedLeader::new::<Sha256>(&leader),
                 votes.iter().cloned(),
@@ -204,6 +207,8 @@ fn replacement_paths_are_shared_and_canonical() {
         config,
     )
     .unwrap();
+
+    // One shared path serves every deviation that carries it.
     assert_eq!(tally.extension_paths(), std::slice::from_ref(&path));
     assert!(
         tally
@@ -214,6 +219,8 @@ fn replacement_paths_are_shared_and_canonical() {
             .count()
             > 1
     );
+
+    // Vote order does not change the encoding, and decoding expands every vote back.
     let reversed = Tally::from_votes(
         DigestedLeader::new::<Sha256>(&leader),
         votes.iter().rev().cloned(),
@@ -231,6 +238,8 @@ fn replacement_paths_are_shared_and_canonical() {
             vote.encode()
         );
     }
+
+    // Duplicate, empty, unused, unknown, and over-long paths are rejected.
     let mut duplicate = tally.clone();
     duplicate.extension_paths.push(path);
     let mut empty = tally.clone();
@@ -268,6 +277,8 @@ fn decoding_rejects_noncanonical_extension_deviations() {
         config,
     )
     .unwrap();
+
+    // Empty, duplicate, unordered, out-of-range, and unknown-path replacements are rejected.
     let clear = |chain| ExtensionDeviation::new(ChainId::new(chain), None);
     let path =
         |chain, index| ExtensionDeviation::new(ChainId::new(chain), NonZeroUsize::new(index));
@@ -289,6 +300,7 @@ fn decoding_rejects_noncanonical_extension_deviations() {
         assert!(Tally::decode_for_leader(&mut malformed.encode(), &leader, config).is_err());
     }
 
+    // Clearing one chain is a valid deviation that expands to an empty extension.
     let mut valid = tally;
     valid
         .deviations
@@ -319,6 +331,8 @@ fn decoding_bounds_extension_deviation_counts_and_indices() {
         Vec::<PositionDeviation>::new().write(&mut bytes);
         bytes
     };
+
+    // More replacements than chains are rejected.
     let mut bytes = prefix();
     (config.chains() + 1).write(&mut bytes);
     assert!(matches!(
@@ -326,6 +340,7 @@ fn decoding_bounds_extension_deviation_counts_and_indices() {
         Err(CodecError::InvalidLength(_))
     ));
 
+    // A path index above the number of paths is rejected.
     let mut bytes = prefix();
     1usize.write(&mut bytes);
     ChainId::new(0).write(&mut bytes);
@@ -334,6 +349,8 @@ fn decoding_bounds_extension_deviation_counts_and_indices() {
         Deviation::decode_with_paths(&mut bytes.freeze(), config, config.extension_bound()),
         Err(CodecError::InvalidLength(_))
     ));
+
+    // With extensions disabled, every path index is rejected.
     let disabled = CodecConfig::new(6, 6, PathLimits::new(2, 0)).unwrap();
     let mut bytes = prefix();
     1usize.write(&mut bytes);
@@ -345,6 +362,8 @@ fn decoding_bounds_extension_deviation_counts_and_indices() {
     ));
 }
 
+/// Checks that L-QCs and V-QCs whose votes replace reference extensions round-trip, verify,
+/// expand exactly, and compare as expected with a dense transcript.
 fn certificate_extension_deviations<S: Fixture>() {
     for chains in [6, 128] {
         let committee = Committee::<S>::builder(11, chains as u32)
@@ -355,6 +374,8 @@ fn certificate_extension_deviations<S: Fixture>() {
         let leader = signed_leader.block();
         for changed in [0, 1, chains] {
             for (populated, clear) in [(false, false), (true, false), (true, true)] {
+                // All votes share a reference, except that the last two signers replace it on
+                // the last `changed` chains.
                 let reference = (0..chains)
                     .map(|chain| {
                         if populated {
@@ -388,6 +409,8 @@ fn certificate_extension_deviations<S: Fixture>() {
                         committee.signers[signer].sign_vote(body).unwrap()
                     })
                     .collect::<Vec<_>>();
+
+                // The L-QC round-trips, verifies, and keeps the shared reference.
                 let certificate = committee
                     .verifier
                     .assemble_lqc::<_, Sha256, _>(
@@ -409,6 +432,8 @@ fn certificate_extension_deviations<S: Fixture>() {
                         .is_some()
                 );
                 assert_eq!(decoded.tally().reference_extensions(), reference);
+
+                // Altering one vote's extension invalidates the bundle.
                 if changed > 0 {
                     let mut altered = votes
                         .iter()
@@ -436,6 +461,8 @@ fn certificate_extension_deviations<S: Fixture>() {
                             .is_none()
                     );
                 }
+
+                // The decoded tally expands every vote exactly, and its final tips match the pool.
                 for vote in &votes {
                     let expanded = decoded
                         .tally()
@@ -452,6 +479,8 @@ fn certificate_extension_deviations<S: Fixture>() {
                     )
                     .unwrap()
                 );
+
+                // A V-QC over the same votes round-trips, verifies, and extracts what its votes do.
                 let messages = votes
                     .iter()
                     .cloned()
@@ -490,6 +519,7 @@ fn certificate_extension_deviations<S: Fixture>() {
                     .0,
                 );
 
+                // Compare with a dense transcript that lists each deviating vote's full extensions.
                 let tally = certificate.tally();
                 assert!(
                     tally
@@ -519,6 +549,8 @@ fn certificate_extension_deviations<S: Fixture>() {
                     _ if clear => assert_eq!(encoded.len(), dense_size + 2 * (chains - 1) + 1),
                     _ => assert!(encoded.len() < dense_size),
                 }
+
+                // Both certificates fit the artifact bound.
                 let bounds = config.encoded_bounds::<S, sha256::Digest>().unwrap();
                 assert!(encoded.len() <= bounds.max_artifact_bytes());
                 assert!(vqc.encode_size() <= bounds.max_artifact_bytes());
@@ -543,6 +575,8 @@ fn certificate_decoding_matches_constructor_tally_validation() {
     let vqc = lqc.derive_vqc(config).unwrap();
     let leader = lqc.leader();
     let tally = lqc.tally();
+
+    // The valid tally, followed by malformed variants.
     let mut cases = vec![tally.clone()];
     let mut wrong_length = tally.clone();
     wrong_length.reference_extensions.pop();
@@ -572,6 +606,8 @@ fn certificate_decoding_matches_constructor_tally_validation() {
     duplicate.deviations = vec![deviation.clone(), deviation];
     cases.push(duplicate);
 
+    // Constructors accept only the valid tally, and decoding a certificate with the tally spliced
+    // in agrees with them.
     for (index, tally) in cases.into_iter().enumerate() {
         let lqc_result = Lqc::new(leader.clone(), tally.clone(), lqc.bundle().clone(), config);
         let vqc_result = Vqc::new(
@@ -673,6 +709,8 @@ fn validation_rejects_expanded_height_overflow() {
         config,
     )
     .unwrap();
+
+    // A nonempty reference extension on the chain at the maximum height overflows on expansion.
     let mut reference_extensions = vec![Extension::empty(); config.chains()];
     reference_extensions[0] = Extension::new(vec![digest(300)], config.extension_bound()).unwrap();
     let tally = Tally {
@@ -696,6 +734,8 @@ fn validation_rejects_expanded_height_overflow() {
 fn expanding_untrusted_tally_never_indexes_an_unchecked_chain() {
     let config = config();
     let leader = leader();
+
+    // A position deviation on an unknown chain is rejected.
     let mut tally = Tally {
         reports: Vec::new(),
         extension_paths: Vec::new(),
@@ -723,6 +763,8 @@ fn expanding_untrusted_tally_never_indexes_an_unchecked_chain() {
         ),
         Err(Error::Transcript)
     );
+
+    // So is an extension replacement on an unknown chain.
     tally.deviations[0].positions.clear();
     tally.deviations[0]
         .extensions
@@ -735,6 +777,8 @@ fn expanding_untrusted_tally_never_indexes_an_unchecked_chain() {
         ),
         Err(Error::Transcript)
     );
+
+    // A signer set sized for another committee is a context mismatch.
     tally.signers = Signers::new(
         (config.participants() + 1).try_into().unwrap(),
         [Participant::new(0)],
@@ -760,6 +804,8 @@ fn conflicting_votes_share_their_ballot_and_bound_the_signer() {
         config,
     )
     .unwrap();
+
+    // A signer outside the committee is rejected.
     assert_eq!(
         ConflictingVote::new(
             Participant::from_usize(config.participants()),
@@ -769,6 +815,8 @@ fn conflicting_votes_share_their_ballot_and_bound_the_signer() {
         .unwrap_err(),
         Error::Participants
     );
+
+    // The vote body shares the ballot's storage and still requires a live view.
     let vote = ConflictingVote::new(Participant::new(0), ballot.clone(), config).unwrap();
     let body = vote
         .vote_body(Round::new(Epoch::new(3), View::new(4)))
@@ -781,6 +829,8 @@ fn conflicting_votes_share_their_ballot_and_bound_the_signer() {
             .unwrap_err(),
         Error::GenesisView
     );
+
+    // Decoding round-trips the vote and rejects a signer from a wider committee.
     assert_eq!(
         ConflictingVote::<sha256::Digest>::decode_cfg(vote.encode(), &config).unwrap(),
         vote
@@ -811,6 +861,7 @@ fn conflicting_votes_revalidate_their_ballot_against_the_config() {
         ConflictingVote::new(signer, ballot.clone(), shallower).unwrap_err(),
         Error::Position
     );
+
     // The test config admits depth 2 but extensions of at most one block.
     assert_eq!(
         ConflictingVote::new(signer, ballot, config).unwrap_err(),

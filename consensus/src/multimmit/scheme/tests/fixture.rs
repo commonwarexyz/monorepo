@@ -2,7 +2,10 @@
 
 use super::*;
 
+/// Smallest committee in these scenarios that tolerates a faulty signer.
 pub(super) const PARTICIPANTS: u32 = 6;
+
+/// Signing namespace shared by the signers and verifier in each fixture.
 pub(super) const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_TEST";
 
 /// Seeds the fixture committee's epoch, genesis, and key material.
@@ -193,7 +196,7 @@ impl<S: Suite> Fixture<S> {
             .collect()
     }
 
-    /// Returns the nullification the first `2f+1` shares recover for `round`.
+    /// Returns the nullification the first `2f + 1` shares recover for `round`.
     pub(super) fn nullification(&self, round: Round) -> Nullification<S> {
         let shares = self.nullifies(round);
         self.verifier
@@ -205,7 +208,7 @@ impl<S: Suite> Fixture<S> {
             .unwrap()
     }
 
-    /// Returns the first `n-f` signers' standard votes for `leader`.
+    /// Returns the first `n - f` signers' standard votes for `leader`.
     pub(super) fn quorum_votes(&self, leader: &LeaderBlock<S, Digest>) -> Vec<Vote<S, Digest>> {
         (0..self.codec.view_quorum())
             .map(|index| {
@@ -245,14 +248,15 @@ pub(super) fn malformed<T: Read<Cfg = ()> + FixedSize>() -> Lazy<T> {
     Lazy::deferred(&mut Bytes::from(vec![0xFF; T::SIZE]), ())
 }
 
-/// Flips the last encoded byte of `value`, which lies in the trailing signature or bundle of
-/// every certificate, and decodes the result.
+/// Flips the last encoded byte of `value` and decodes the result.
 ///
+/// Every certificate ends with its signature or bundle, so the flipped byte lands there.
 /// Signatures decode lazily, so the tampered value still decodes and fails only verification.
 pub(super) fn corrupt_tail<T: Encode + Decode>(value: &T, cfg: &T::Cfg) -> T {
     let mut encoded = value.encode().to_vec();
     *encoded.last_mut().unwrap() ^= 0x01;
-    T::decode_cfg(Bytes::from(encoded), cfg).expect("a tampered trailing signature still decodes")
+    T::decode_cfg(Bytes::from(encoded), cfg)
+        .expect("a tampered trailing signature must still decode")
 }
 
 /// Returns a verifier over the fixture's parameters with independently dealt key material.
@@ -292,7 +296,9 @@ pub(super) fn assert_expanded_artifacts<S: Suite>(
                 continue;
             }
         };
-        let expansion = expansion.expect("certificate expansion");
+
+        // The expanded designated votes match an independent reconstruction from the tally.
+        let expansion = expansion.expect("a verified certificate must carry its expanded votes");
         assert_eq!(expansion.leader, leader.digest::<Sha256>());
         let designated = tally
             .signers()
@@ -315,6 +321,8 @@ pub(super) fn assert_expanded_artifacts<S: Suite>(
             .into_iter()
             .map(|(signer, body)| VerifiedVote::new::<Sha256>(signer, body))
             .collect::<Vec<_>>();
+
+        // Validation from the expanded votes matches validation from the certificate alone.
         match artifact {
             Artifact::Vqc(certificate) => {
                 let conflicts = certificate

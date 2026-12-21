@@ -23,7 +23,7 @@ use commonware_cryptography::Digest;
 use core::fmt;
 use std::sync::{Arc, LazyLock};
 
-// Ordinary rounds in a finite epoch share one empty transcript.
+/// Empty report transcript shared by the ordinary-round ballots of an epoch with closing views.
 static EMPTY_REPORT: LazyLock<Arc<Bytes>> = LazyLock::new(Arc::default);
 
 /// A bounded sequence of application commitments extending one voted position.
@@ -105,16 +105,15 @@ impl<D: Digest> EncodeSize for Extension<D> {
 /// One voter's choice for a leader block: its digest plus one position and one extension per
 /// producer chain.
 ///
-/// A ballot is always within the epoch's codec limits. Whether its positions fit a particular
-/// leader block's proposals is checked against that block by [`VoteBody::for_leader`] and
-/// [`VoteBody::valid_for`].
+/// A ballot is always within the epoch's codec limits. [`VoteBody::for_leader`] and
+/// [`VoteBody::valid_for`] check that its positions fit a particular leader block's proposals.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Ballot<D: Digest> {
     leader: D,
     positions: Arc<[Position]>,
     extensions: Arc<[Extension<D>]>,
-    // Present only for epochs with closing views. The bytes are native DA evidence
-    // and headers in payment-chain order, preserved verbatim in a quorum.
+    // Present only for epochs with closing views. The bytes are native DA evidence and headers in
+    // payment-chain order, preserved verbatim in a quorum.
     reports: Option<Arc<Bytes>>,
 }
 
@@ -328,7 +327,8 @@ impl<D: Digest> VoteBody<D> {
         self.round
     }
 
-    /// The signed closing transcript, in payment-chain order.
+    /// Returns the signed closing transcript in payment-chain order, or `None` when the vote
+    /// carries no report.
     pub fn reports(&self) -> Option<&Bytes> {
         self.ballot.reports.as_deref().filter(|r| !r.is_empty())
     }
@@ -338,6 +338,10 @@ impl<D: Digest> VoteBody<D> {
         self
     }
 
+    /// Returns whether the vote matches its phase under `codec`.
+    ///
+    /// A vote in a closing view carries a nonempty report within the limit, every position at
+    /// zero, and no extensions. Any other vote carries no report.
     pub(crate) fn valid_phase(&self, codec: CodecConfig) -> bool {
         if self.ballot.reports.is_some() != codec.report_limit().is_some() {
             return false;
@@ -392,6 +396,8 @@ impl<D: Digest> VoteBody<D> {
     }
 }
 
+/// Returns whether `positions` and `extensions` cover every chain of `leader`, each position stays
+/// within its proposal, and no path overflows the chain height.
 pub(super) fn paths_valid_for<S: Scheme, D: Digest>(
     leader: &LeaderBlock<S, D>,
     positions: &[Position],
@@ -531,7 +537,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Vote<S, D> {
     }
 }
 
-/// A signed abstention used to complete a V-QC's accounted-message quorum.
+/// A signed abstention that counts toward a V-QC's accounted-message quorum.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NoVote<S: Scheme> {
     round: Round,
@@ -872,7 +878,7 @@ mod tests {
             .encode();
         let error = VoteBody::<sha256::Digest>::decode_cfg(encoded, &codec_config()).unwrap_err();
         let CodecError::Wrapped(context, source) = error else {
-            panic!("expected a wrapped protocol error, got {error:?}");
+            panic!("decode error must wrap a protocol error, got {error:?}");
         };
         assert_eq!(context, "Ballot");
         assert_eq!(source.downcast_ref::<Error>(), Some(&Error::Position));
@@ -882,6 +888,8 @@ mod tests {
     fn ballot_checks_codec_limits_and_encodes_after_the_round() {
         let limits = codec_config();
         let leader = digest(b"leader");
+
+        // Construction rejects a wrong chain count, a deep position, and a long extension.
         assert_eq!(
             Ballot::new(
                 leader,
@@ -914,6 +922,7 @@ mod tests {
             Error::ExtensionLength
         );
 
+        // A valid ballot round-trips and encodes after the round in a vote body.
         let ballot = Ballot::new(
             leader,
             vec![Position::new(1), Position::new(0)],
@@ -930,6 +939,8 @@ mod tests {
         let mut expected = round.encode().to_vec();
         expected.extend_from_slice(&ballot.encode());
         assert_eq!(body.encode().as_ref(), expected.as_slice());
+
+        // Casting in view zero is rejected.
         assert_eq!(
             VoteBody::from_ballot(Round::new(Epoch::new(7), View::zero()), ballot).unwrap_err(),
             Error::GenesisView
@@ -1028,10 +1039,12 @@ mod tests {
         )
         .unwrap();
 
+        // The body round-trips and stays valid for its leader.
         let decoded = VoteBody::<sha256::Digest>::decode_cfg(body.encode(), &limits).unwrap();
         assert_eq!(decoded, body);
         assert!(decoded.valid_for(DigestedLeader::new::<Sha256>(&leader)));
 
+        // The encoding is the round followed by the leader, positions, and extensions.
         let encoded_vectors = (
             body.epoch(),
             body.view(),
@@ -1042,6 +1055,7 @@ mod tests {
             .encode();
         assert_eq!(body.encode(), encoded_vectors);
 
+        // Clones share the position and extension storage.
         let cloned = body.clone();
         assert!(core::ptr::eq(body.positions(), cloned.positions()));
         assert!(core::ptr::eq(body.extensions(), cloned.extensions()));

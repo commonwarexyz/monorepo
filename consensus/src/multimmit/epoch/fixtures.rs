@@ -19,6 +19,7 @@ use commonware_parallel::Sequential;
 use commonware_utils::{TestRng, test_rng};
 use std::{num::NonZeroU64, sync::Arc};
 
+/// Builds a six-member payment committee with `chains` producers whose epoch closes at view 5.
 pub(crate) fn payment_committee<S: Fixture>(epoch: u64, chains: usize) -> Committee<S> {
     let mut committee = Committee::<S>::builder(epoch, 6)
         .payments(true)
@@ -38,6 +39,7 @@ pub(crate) fn payment_committee<S: Fixture>(epoch: u64, chains: usize) -> Commit
     committee
 }
 
+/// Binds `committee` to `protocol` with signers and a verifier derived from the epoch number.
 pub(crate) fn configure<S: Fixture>(committee: &mut Committee<S>, protocol: Protocol<D>) {
     (committee.signers, committee.verifier) = S::committee(
         &mut TestRng::new(protocol.epoch().get()),
@@ -47,6 +49,8 @@ pub(crate) fn configure<S: Fixture>(committee: &mut Committee<S>, protocol: Prot
     committee.config = protocol;
 }
 
+/// Builds the leader block for `view`. A closing view yields a closing leader at the genesis
+/// tips, and any other view extends every genesis tip with an empty proposal.
 pub(crate) fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, D> {
     let genesis = c.config.genesis();
     if c.codec().closing(View::new(view)) {
@@ -76,6 +80,8 @@ pub(crate) fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, 
     .unwrap()
 }
 
+/// Builds a vote for `leader` at position zero with an empty extension on every chain,
+/// carrying `report` when given.
 pub(crate) fn vote_body<S: Fixture>(
     c: &Committee<S>,
     leader: DigestedLeader<'_, S, D>,
@@ -94,6 +100,8 @@ pub(crate) fn vote_body<S: Fixture>(
     body
 }
 
+/// Signs a view quorum of votes on `leader`, the `i`th carrying `reports[i]`, and returns
+/// the assembled L-QC after checking that it and each vote survive a codec round trip.
 pub(crate) fn quorum<S: Fixture>(
     c: &Committee<S>,
     leader: LeaderBlock<S, D>,

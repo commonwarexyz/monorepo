@@ -1,4 +1,4 @@
-//! Role and subject-kind separation: a signature of one role or subject kind never verifies as
+//! Role and subject-kind separation. A signature of one role or subject kind never verifies as
 //! another.
 //!
 //! Each signature-list suite signs every role with one key, so only namespaces separate its roles.
@@ -23,6 +23,7 @@ where
     let leader = fixture.leader(11);
     let view = leader.view();
     let round = leader.round();
+
     // The scheduled leader produces the chain at its own index, so one participant signs every
     // kind and role.
     let me = fixture.scheduled(view);
@@ -102,13 +103,13 @@ where
                     &Sequential
                 ),
                 [source == target],
-                "a {label} signature as a {kind}"
+                "a {label} signature must verify as a {kind} exactly when the kinds match"
             );
         }
     }
 
-    // Certificates of one role never verify as the other's, even when the same
-    // participants signed.
+    // Certificates of one role never verify as the other's, even when the same participants
+    // signed.
     let certificate = fixture.da_certificate(&header);
     let nullification = fixture.nullification(round);
     let as_nullification =
@@ -166,7 +167,9 @@ fn votes_and_novotes_stay_separated<S: Suite>() {
     let leader = fixture.leader(13);
     let votes = fixture.quorum_votes(&leader);
     let lqc = fixture.lqc(&leader);
-    // Every quorum member abstains instead, carrying its vote signature.
+
+    // Quorum members past the designation quorum are relabeled as abstaining, while the bundle
+    // still carries their vote signatures.
     let novoters = commonware_cryptography::certificate::Signers::new(
         PARTICIPANTS,
         votes
