@@ -39,7 +39,8 @@
 //!   verify a typed certificate   CertificateVerifier<D>
 //!   run standard marshal         CertificateVerifier<D> + epoch decoder
 //!   run coding marshal           CertificateVerifier<D> + epoch decoder + Roster
-//!   run the voting engine        Scheme<D>
+//!   run the signed engine        Scheme<D>
+//!   run the unsigned engine      unsigned::Verifier<P>
 //! ```
 //!
 //! # BLS12-381 Threshold Variants
@@ -167,7 +168,7 @@ impl<D: Digest, S: CertificateVerifier<D>> CertificateVerifier<D> for Scoped<S> 
     const TRANSFERABLE: bool = S::TRANSFERABLE;
 }
 
-/// A Simplex engine signs votes and decodes certificates for their epochs.
+/// A signed Simplex engine signs votes and decodes certificates for their epochs.
 pub trait Scheme<D: Digest>:
     CertificateVerifier<D> + CertificateScheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>
 {

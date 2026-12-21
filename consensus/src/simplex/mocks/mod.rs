@@ -2,6 +2,8 @@
 
 pub mod application;
 pub mod conflicter;
+#[cfg(test)]
+pub(crate) mod digest;
 pub mod equivocator;
 pub mod impersonator;
 pub mod nuller;
