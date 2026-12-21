@@ -24,6 +24,7 @@ Apply these rules at every storage boundary. Raise any proposed exception with a
 - **Do not retry storage reads.** Choose the snapshot before reading. A genuine miss may fall back to another source only when the API requires data outside that view.
 - **Shutdown is not a failure.** Use `is_closed_or_aborted` to recognize interrupted operations and stop quietly. Never vote, deliver, acknowledge or reply based on interrupted work. Cancellation does not require draining outstanding operations or polling other handles for errors. When combining concurrent operations, returning the first error is sufficient unless the API explicitly requires otherwise.
 - **Recovery may truncate only an unacknowledged torn tail.** Propagate read errors and damage to durable data.
+- **Design recovery against the crash model only.** A crash can tear writes that were not synced, and checksums detect that damage. Do not add guards for faults outside that model, such as checksum-valid bytes from a lost or misdirected write, a forged checksum or files mixed from different backups.
 - **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect. Dropping a sync handle does not establish durability. A retained store must still honor its durability guarantees.
 
 ## QMDB batch invariants
