@@ -1420,12 +1420,13 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         }
     }
 
-    /// Recovers the slot of a local signature without moving backwards. A verifier returns `None`.
+    /// Returns the local signature's slot and advances the shared counter past it.
+    /// An earlier signature never rewinds the counter. A verifier returns `None`.
     ///
     /// # Panics
     ///
     /// A signer panics if its local signature cannot be decoded.
-    pub fn recover_signature(&self, signature: &Lazy<VoteSignature<V, E>>) -> Option<u64> {
+    pub fn apply_signature(&self, signature: &Lazy<VoteSignature<V, E>>) -> Option<u64> {
         let signer = self.signer.as_ref()?;
         let vote = signature
             .get()
@@ -2968,11 +2969,11 @@ macro_rules! impl_certificate_wots_c {
                 self.generic.assemble::<Self, $faults, _>(attestations)
             }
 
-            fn recover_signature(
+            fn apply_signature(
                 &self,
                 signature: &$crate::consensus::__private::Lazy<Self::Signature>,
             ) -> Option<u64> {
-                self.generic.recover_signature(signature)
+                self.generic.apply_signature(signature)
             }
 
             fn is_attributable() -> bool {
@@ -3422,7 +3423,7 @@ mod tests {
     fn signer_rejects_undecodable_recovery_record() {
         let setup = setup::<WotsCBlake3W16, TreeLayout<1, 1>>(1);
         let signature = Lazy::deferred(&mut Bytes::new(), ());
-        setup.schemes[0].recover_signature(&signature);
+        setup.schemes[0].apply_signature(&signature);
     }
 
     #[test]
@@ -3439,7 +3440,7 @@ mod tests {
 
         // A verifier has no local signing state to restore.
         assert_eq!(
-            verifier.recover_signature(&Lazy::deferred(&mut Bytes::new(), ())),
+            verifier.apply_signature(&Lazy::deferred(&mut Bytes::new(), ())),
             None
         );
 
@@ -3467,7 +3468,7 @@ mod tests {
             EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots(*seed0, roots0.clone())
                 .expect("the seed must match the registered first root");
         let restarted = Scheme::signer(ns, participants, tree_restarted).unwrap();
-        assert_eq!(restarted.recover_signature(&att20.signature), Some(21));
+        assert_eq!(restarted.apply_signature(&att20.signature), Some(21));
         assert_eq!(restarted.next_slot(), Some(22));
 
         // The first vote after recovery must use slot 22 in subtree 1.

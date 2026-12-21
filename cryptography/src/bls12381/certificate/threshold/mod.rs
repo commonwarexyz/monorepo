@@ -993,7 +993,7 @@ macro_rules! impl_certificate_bls12381_threshold {
                 self.generic.assemble::<Self, _>(attestations, strategy)
             }
 
-            fn recover_signature(
+            fn apply_signature(
                 &self,
                 _signature: &$crate::certificate::__private::Lazy<Self::Signature>,
             ) -> Option<u64> {
