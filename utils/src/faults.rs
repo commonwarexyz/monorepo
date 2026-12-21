@@ -14,26 +14,23 @@
 //! use commonware_utils::{Faults, N3f1, N5f1, NZU32};
 //!
 //! let n = NZU32!(10);
-//! assert_eq!(N3f1::max_faults(n.get()), 3);
+//! assert_eq!(N3f1::max_faults(n), 3);
 //! assert_eq!(N3f1::quorum(n), 7);
-//! assert_eq!(N5f1::max_faults(n.get()), 1);
+//! assert_eq!(N5f1::max_faults(n), 1);
 //! assert_eq!(N5f1::quorum(n), 9);
 //! ```
 
 use core::num::NonZeroU32;
-use num_traits::ToPrimitive;
 
 /// The fault threshold and quorum size for a committee.
 pub trait Faults {
-    /// Compute the maximum number of faults that can be tolerated for `n` participants.
+    /// Returns the maximum number of faulty participants the committee tolerates.
     ///
-    /// This is the maximum integer `f` such that the protocol's safety and liveness
-    /// properties hold when up to `f` participants are Byzantine.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` is zero, negative, or exceeds `u32::MAX`.
-    fn max_faults(n: impl ToPrimitive) -> u32;
+    /// ```compile_fail
+    /// use commonware_utils::{Faults, N3f1};
+    /// N3f1::max_faults(4u32);
+    /// ```
+    fn max_faults(n: NonZeroU32) -> u32;
 
     /// Returns the number of participants needed for a quorum, `n - max_faults(n)`.
     ///
@@ -44,7 +41,7 @@ pub trait Faults {
     /// N3f1::quorum(0u32);
     /// ```
     fn quorum(n: NonZeroU32) -> u32 {
-        n.get() - Self::max_faults(n.get())
+        n.get() - Self::max_faults(n)
     }
 }
 
@@ -67,12 +64,8 @@ pub trait Faults {
 pub struct N3f1;
 
 impl Faults for N3f1 {
-    fn max_faults(n: impl ToPrimitive) -> u32 {
-        let n = n
-            .to_u32()
-            .expect("n must be a non-negative integer that fits in u32");
-        assert!(n > 0, "n must not be zero");
-        (n - 1) / 3
+    fn max_faults(n: NonZeroU32) -> u32 {
+        (n.get() - 1) / 3
     }
 }
 
@@ -92,12 +85,8 @@ impl Faults for N3f1 {
 pub struct N5f1;
 
 impl Faults for N5f1 {
-    fn max_faults(n: impl ToPrimitive) -> u32 {
-        let n = n
-            .to_u32()
-            .expect("n must be a non-negative integer that fits in u32");
-        assert!(n > 0, "n must not be zero");
-        (n - 1) / 5
+    fn max_faults(n: NonZeroU32) -> u32 {
+        (n.get() - 1) / 5
     }
 }
 
@@ -118,7 +107,7 @@ commonware_macros::stability_scope!(ALPHA, cfg(any(test, feature = "fuzz")) {
             let n = size.get();
 
             // N3f1 safety
-            let f_3f1 = N3f1::max_faults(n);
+            let f_3f1 = N3f1::max_faults(size);
             let q_3f1 = N3f1::quorum(size);
             assert!(
                 2 * q_3f1 > n + f_3f1,
@@ -130,7 +119,7 @@ commonware_macros::stability_scope!(ALPHA, cfg(any(test, feature = "fuzz")) {
             );
 
             // N5f1 safety
-            let f_5f1 = N5f1::max_faults(n);
+            let f_5f1 = N5f1::max_faults(size);
             let q_5f1 = N5f1::quorum(size);
             assert!(
                 2 * q_5f1 > n + f_5f1,
@@ -149,12 +138,6 @@ mod tests {
     use super::*;
     use commonware_invariants::minifuzz;
     use rstest::rstest;
-
-    #[test]
-    #[should_panic(expected = "n must not be zero")]
-    fn test_bft3f1_max_faults_zero_panics() {
-        N3f1::max_faults(0);
-    }
 
     #[rstest]
     #[case(1, 0, 1)]
@@ -184,16 +167,11 @@ mod tests {
         #[case] expected_f: u32,
         #[case] expected_q: u32,
     ) {
-        assert_eq!(N3f1::max_faults(n), expected_f);
-        assert_eq!(N3f1::quorum(crate::NZU32!(n)), expected_q);
+        let size = crate::NZU32!(n);
+        assert_eq!(N3f1::max_faults(size), expected_f);
+        assert_eq!(N3f1::quorum(size), expected_q);
         // Verify the invariant: n = f + q
         assert_eq!(n, expected_f + expected_q);
-    }
-
-    #[test]
-    #[should_panic(expected = "n must not be zero")]
-    fn test_bft5f1_max_faults_zero_panics() {
-        N5f1::max_faults(0);
     }
 
     #[rstest]
@@ -226,36 +204,12 @@ mod tests {
     #[case(100, 19, 81)]
     #[case(u32::MAX, 858_993_458, 3_435_973_837)]
     fn test_bft5f1_quorums(#[case] n: u32, #[case] expected_f: u32, #[case] expected_quorum: u32) {
-        assert_eq!(N5f1::max_faults(n), expected_f);
-        assert_eq!(N5f1::quorum(crate::NZU32!(n)), expected_quorum);
+        let size = crate::NZU32!(n);
+        assert_eq!(N5f1::max_faults(size), expected_f);
+        assert_eq!(N5f1::quorum(size), expected_quorum);
 
         // Verify invariants
         assert_eq!(n, expected_f + expected_quorum); // n = f + q
-    }
-
-    #[test]
-    fn test_max_faults_accepts_integer_types() {
-        assert_eq!(N3f1::max_faults(10u8), 3);
-        assert_eq!(N3f1::max_faults(10u16), 3);
-        assert_eq!(N3f1::max_faults(10u32), 3);
-        assert_eq!(N3f1::max_faults(10u64), 3);
-        assert_eq!(N3f1::max_faults(10usize), 3);
-        assert_eq!(N3f1::max_faults(10i32), 3);
-        assert_eq!(N3f1::max_faults(10i64), 3);
-
-        assert_eq!(N5f1::max_faults(10u64), 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "n must be a non-negative integer that fits in u32")]
-    fn test_max_faults_negative_panics() {
-        N3f1::max_faults(-1i32);
-    }
-
-    #[test]
-    #[should_panic(expected = "n must be a non-negative integer that fits in u32")]
-    fn test_max_faults_overflow_panics() {
-        N3f1::max_faults(u64::MAX);
     }
 
     /// BFT safety property: two quorums must intersect in at least one honest node.

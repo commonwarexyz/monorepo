@@ -10,6 +10,10 @@ hash = "c395ae9fc9d8dafcc893b781a8a485b0b3fb5663276d29f51ede2b30951c8000"
 n_cases = 64
 hash = "cd4369f9615748a763044da6e60aa4371ea0d237d06bb30b4988a0ab76a41afa"
 
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<EpochCommitment>"]
+n_cases = 64
+hash = "cb0807d7f5409d1372ceb200344954f7525fbf82f25713f80af46820c7c2a0ca"
+
 ["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<EpochRegistration<ed25519::PublicKey,WotsCBlake3W256,\nEpoch2p4Roots2>>"]
 n_cases = 64
 hash = "978915366e984bf5ee25eafd3e808dbb6a1615db8202bae416b8fde283c9a80f"

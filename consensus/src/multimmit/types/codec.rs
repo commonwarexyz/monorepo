@@ -322,24 +322,24 @@ impl CodecConfig {
 
     /// Returns the largest number of faulty participants tolerated, `f`.
     pub fn max_faults(self) -> usize {
-        N5f1::max_faults(self.participants.get()) as usize
+        N5f1::max_faults(self.participants) as usize
     }
 
     /// Returns the proposal rank a V-QC safe tip must reach, `f + 1`.
     ///
     /// Any `f + 1` votes include at least one correct participant.
     pub fn safe_rank(self) -> usize {
-        N5f1::safe_rank(self.participants.get()) as usize
+        N5f1::safe_rank(self.participants) as usize
     }
 
     /// Returns the proposal rank a final tip must reach, `3f + 1`.
     pub fn final_rank(self) -> usize {
-        N5f1::final_rank(self.participants.get()) as usize
+        N5f1::final_rank(self.participants) as usize
     }
 
     /// Returns the exact DA-certificate quorum, `n - 2f`.
     pub fn da_quorum(self) -> usize {
-        N5f1::da_quorum(self.participants.get()) as usize
+        N5f1::da_quorum(self.participants) as usize
     }
 
     /// Returns the exact nullification quorum, `2f + 1`.
@@ -370,7 +370,7 @@ impl CodecConfig {
     /// Returns `2f + 1`, the smallest set that holds `f + 1` correct participants and overlaps
     /// every `n - f` set in at least one correct participant.
     fn two_f_plus_one(self) -> usize {
-        N5f1::nullification_quorum(self.participants.get()) as usize
+        N5f1::nullification_quorum(self.participants) as usize
     }
 }
 
@@ -559,18 +559,16 @@ mod tests {
 
             assert_eq!(codec.participants(), participants as usize);
             assert_eq!(codec.chains(), chains as usize);
-            assert_eq!(codec.da_quorum(), N5f1::da_quorum(participants) as usize);
+            let size = commonware_utils::NZU32!(participants);
+            assert_eq!(codec.da_quorum(), N5f1::da_quorum(size) as usize);
             assert_eq!(
                 codec.nullification_quorum(),
-                N5f1::nullification_quorum(participants) as usize
+                N5f1::nullification_quorum(size) as usize
             );
-            assert_eq!(
-                codec.view_quorum(),
-                N5f1::quorum(commonware_utils::NZU32!(participants)) as usize
-            );
+            assert_eq!(codec.view_quorum(), N5f1::quorum(size) as usize);
             assert_eq!(
                 codec.designation_quorum(),
-                N5f1::nullification_quorum(participants) as usize
+                N5f1::nullification_quorum(size) as usize
             );
         }
     }

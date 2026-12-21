@@ -14,7 +14,7 @@ use commonware_cryptography::{
 };
 use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16, consensus::EpochTree};
 use commonware_parallel::Sequential;
-use commonware_utils::{NZU32, TestRng, non_empty, test_rng};
+use commonware_utils::{TestRng, non_empty, test_rng};
 
 type Layout = TreeLayout<2, 3>;
 type TestScheme = Scheme<ed25519::PublicKey, WotsCBlake3W16, Layout, ed25519::PrivateKey>;
@@ -104,7 +104,7 @@ fn certificates_follow_the_signed_view_in_mixed_batches_and_light_proofs() {
         schemes, verifier, ..
     } = committee();
     let prover = verifier.prover(&Sequential).unwrap();
-    let light = Light::new(NS, EPOCH, prover.roots(), NZU32!(4)).unwrap();
+    let light = Light::new(NS, EPOCH, prover.checkpoint()).unwrap();
     let mut rng = test_rng();
 
     // The same quorum can switch schemes and still verify an earlier certificate.
@@ -137,7 +137,11 @@ fn certificates_follow_the_signed_view_in_mixed_batches_and_light_proofs() {
         assert_eq!(decoded, *certificate);
         let proof = prover.prove(decoded).unwrap();
         assert!(proof.encode_size() <= Light::max_certificate_size(4));
-        let proof = <Light as Verifier>::Certificate::decode_cfg(proof.encode(), &4).unwrap();
+        let proof = <Light as Verifier>::Certificate::decode_cfg(
+            proof.encode(),
+            &light.certificate_codec_config(),
+        )
+        .unwrap();
         assert!(light.verify_certificate(&mut rng, timeout(view), &proof, &Sequential));
         assert!(!light.verify_certificate(&mut rng, timeout(17 - view), &proof, &Sequential));
     }
@@ -169,9 +173,9 @@ fn certificates_follow_the_signed_view_in_mixed_batches_and_light_proofs() {
     }
 
     // Substituting the fallback registration changes the authenticated signing context.
-    let (root, mut keys) = prover.roots();
+    let (commitment, mut keys) = prover.checkpoint();
     keys[0] ^= 1;
-    let wrong = Light::new(NS, EPOCH, (root, keys), NZU32!(4)).unwrap();
+    let wrong = Light::new(NS, EPOCH, (commitment, keys)).unwrap();
     let proof = prover.prove(fallback).unwrap();
     assert!(!wrong.verify_certificate(&mut rng, timeout(9), &proof, &Sequential));
 }
@@ -220,7 +224,7 @@ fn valid_signatures_under_the_wrong_key_are_rejected() {
     // Both individual and optimistic verification must retain the invalid signer.
     let good = schemes[3].sign(subject).unwrap();
     let prover = verifier.prover(&Sequential).unwrap();
-    let light = Light::new(NS, EPOCH, prover.roots(), NZU32!(4)).unwrap();
+    let light = Light::new(NS, EPOCH, prover.checkpoint()).unwrap();
     for votes in [&early, &wrong_slot] {
         let bad = &votes[0];
         assert!(!verifier.verify_attestation(&mut rng, subject, bad, &Sequential));

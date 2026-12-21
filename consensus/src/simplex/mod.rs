@@ -8839,7 +8839,7 @@ mod tests {
     /// # Fields
     ///
     /// - `n`: Total participants. The number of faults is derived as
-    ///   `N3f1::max_faults(n)`. Larger `n` increases the per-scenario
+    ///   `(n - 1) / 3`. Larger `n` increases the per-scenario
     ///   compromised-set space but also makes each case slower to execute.
     ///
     /// - `rounds`: Number of adversarial rounds that form the attack prefix.
@@ -8941,7 +8941,7 @@ mod tests {
         let twin_handoffs = Arc::new(AtomicUsize::new(0));
         let early_vote_series = Arc::new(Mutex::new(0u64));
         let n = campaign.n;
-        let faults = N3f1::max_faults(n) as usize;
+        let faults = N3f1::max_faults(NZU32!(n)) as usize;
         let cases = twins::cases(
             rng,
             twins::Framework {
