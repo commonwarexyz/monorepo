@@ -518,15 +518,16 @@ jobs:
 
   # All thirteen full-crate SIMD release rows (eleven x86_64 partitions and two aarch64 CPUs) run
   # the exact same 16-crate release test binaries under different target runners, so build and
-  # archive them once per OS.
-  Tests-SIMD-Build:
-    name: "Tests-SIMD (os: ${{ matrix.os }}) (build)"
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-latest-16' || matrix.os }}
+  # archive them once per architecture. Separate x86_64 and aarch64 producer/consumer pairs let
+  # x86_64 partitions start as soon as the x86_64 archive finishes instead of waiting on ARM.
+  Tests-SIMD-Build-x86:
+    name: &simd-build-name "Tests-SIMD (os: ${{ matrix.os }}) (build)"
+    runs-on: ubuntu-latest-16
     timeout-minutes: 60
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-26.04-arm]
-    steps:
+        os: [ubuntu-latest]
+    steps: &simd-build-steps
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
@@ -577,12 +578,21 @@ jobs:
         retention-days: 1
         overwrite: true
 
+  Tests-SIMD-Build-arm:
+    name: *simd-build-name
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        os: [ubuntu-26.04-arm]
+    steps: *simd-build-steps
+
   # SDE and QEMU emulate x86_64 SIMD slowly on runners that do not match the listed CPU features,
   # so the x86_64 rows split their tests across partitions (four for icx, three for skx, and two
   # each for EPYC-Rome and Broadwell).
-  Tests-SIMD:
-    name: "Tests-SIMD (os: ${{ matrix.os }}, cpu: ${{ matrix.sde && format('native, else sde -{0}', matrix.sde) || format('native, else qemu -cpu {0}', matrix.qemu) }} [${{ matrix.cpu-features }}])${{ matrix.partition && format(' (partition: {0})', matrix.partition) || '' }}"
-    needs: Tests-SIMD-Build
+  Tests-SIMD-x86:
+    name: &simd-test-name "Tests-SIMD (os: ${{ matrix.os }}, cpu: ${{ matrix.sde && format('native, else sde -{0}', matrix.sde) || format('native, else qemu -cpu {0}', matrix.qemu) }} [${{ matrix.cpu-features }}])${{ matrix.partition && format(' (partition: {0})', matrix.partition) || '' }}"
+    needs: Tests-SIMD-Build-x86
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -647,17 +657,7 @@ jobs:
             simd-backend: x86_v3
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq"
             partition: 2/2
-          # Neoverse N2 has SHA-3 and SVE2.
-          - os: ubuntu-26.04-arm
-            qemu: neoverse-n2
-            simd-backend: arm_v9
-            cpu-features: "neon aes pmull crc sha2 sha3 sve sve2"
-          # Neoverse N1 has SHA-2 without SHA-3 or SVE.
-          - os: ubuntu-26.04-arm
-            qemu: neoverse-n1
-            simd-backend: neon
-            cpu-features: "neon aes pmull crc sha2"
-    steps:
+    steps: &simd-test-steps
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
@@ -670,15 +670,17 @@ jobs:
       id: download-simd-tests
       timeout-minutes: 10
       continue-on-error: true
-      uses: &download-simd-artifact actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with: &simd-test-archive
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
         name: tests-simd-${{ matrix.os }}
         path: ${{ runner.temp }}/tests-simd
     - name: Retry SIMD test download
       if: steps.download-simd-tests.outcome == 'failure'
       timeout-minutes: 10
-      uses: *download-simd-artifact
-      with: *simd-test-archive
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: tests-simd-${{ matrix.os }}
+        path: ${{ runner.temp }}/tests-simd
     - name: Check native CPU features
       id: native
       run: |
@@ -727,6 +729,26 @@ jobs:
         cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests-simd/tests-simd.tar.zst"
         --workspace-remap "$GITHUB_WORKSPACE"
         ${{ matrix.partition && format('--partition slice:{0}', matrix.partition) || '' }} --verbose
+
+  Tests-SIMD-arm:
+    name: *simd-test-name
+    needs: Tests-SIMD-Build-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          # Neoverse N2 has SHA-3 and SVE2.
+          - os: ubuntu-26.04-arm
+            qemu: neoverse-n2
+            simd-backend: arm_v9
+            cpu-features: "neon aes pmull crc sha2 sha3 sve sve2"
+          # Neoverse N1 has SHA-2 without SHA-3 or SVE.
+          - os: ubuntu-26.04-arm
+            qemu: neoverse-n1
+            simd-backend: neon
+            cpu-features: "neon aes pmull crc sha2"
+    steps: *simd-test-steps
 
   Stability:
     name: "Stability (${{ matrix.level }})"
@@ -814,7 +836,7 @@ jobs:
   Tests-Gate:
     name: "Fast-Tests"
     runs-on: ubuntu-slim
-    needs: [Tests, Tests-Subset, Tests-SIMD, Stability, Unstable-Public, Mailloc]
+    needs: [Tests, Tests-Subset, Tests-SIMD-x86, Tests-SIMD-arm, Stability, Unstable-Public, Mailloc]
     if: always()
     steps:
       - name: Check test results
@@ -827,8 +849,12 @@ jobs:
             echo "Tests-Subset failed"
             exit 1
           fi
-          if [ "${{ needs.Tests-SIMD.result }}" != "success" ]; then
-            echo "Tests-SIMD failed"
+          if [ "${{ needs.Tests-SIMD-x86.result }}" != "success" ]; then
+            echo "Tests-SIMD-x86 failed"
+            exit 1
+          fi
+          if [ "${{ needs.Tests-SIMD-arm.result }}" != "success" ]; then
+            echo "Tests-SIMD-arm failed"
             exit 1
           fi
           if [ "${{ needs.Stability.result }}" != "success" ]; then
