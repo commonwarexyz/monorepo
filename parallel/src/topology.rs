@@ -854,9 +854,9 @@ cfg_if::cfg_if! {
             }
         }
 
-        /// A start handler can leave too few eligible CPUs in the preferred mask.
-        /// Try the pool's full share before restoring the worker's original mask.
+        /// Try the preferred CPUs, then the pool's share, then the worker's startup mask.
         fn apply_mask(preferred: Option<CpuSet>, minimum: usize, share: Option<CpuSet>) {
+            // A broadcast can arrive before the start handler sets the worker's mask.
             let inherited = match MASK.get() {
                 WorkerMask::Starting | WorkerMask::Pending { .. } => {
                     MASK.set(WorkerMask::Pending { preferred, minimum, share });
@@ -866,15 +866,20 @@ cfg_if::cfg_if! {
                 WorkerMask::Ready(None) => return,
             };
 
-            // Both choices must respect the worker's original restrictions.
-            let eligible = |mask: Option<CpuSet>, minimum| {
-                let (effective, count) = mask?.intersection(&inherited);
-                (count >= minimum).then_some(effective)
-            };
-            let target = eligible(preferred, minimum).or_else(|| eligible(share, 1));
-            if !target.is_some_and(|mask| set_thread_affinity(&mask)) {
-                set_thread_affinity(&inherited);
+            // Linux can silently drop CPUs that went offline or left the worker's cpuset
+            // after startup. Check the same minimum before and after each write.
+            for candidate in preferred.into_iter().chain(share) {
+                let (mask, count) = candidate.intersection(&inherited);
+                if count < minimum || !set_thread_affinity(&mask) {
+                    continue;
+                }
+                if thread_affinity().is_some_and(|actual| actual.intersection(&mask).1 >= minimum) {
+                    return;
+                }
             }
+
+            // Linux still enforces the current cpuset when restoring the startup mask.
+            set_thread_affinity(&inherited);
         }
 
         /// Requests the calling thread's original mask, as read before the nudge, when dropped.
@@ -1048,8 +1053,9 @@ impl Group {
 /// split, it keeps the homes that fit and releases the rest.
 ///
 /// Workers apply requests after their start handlers return and their local queues drain.
-/// If a start handler excludes every CPU in the pool's share, that worker keeps
-/// the handler's mask. The operating system can also refuse a request.
+/// A homed worker needs at least two CPUs and a floating worker needs one. Each worker
+/// checks how many CPUs Linux granted. If both its preferred mask and the pool's share
+/// fall short, it requests its startup mask and may overlap another pool.
 #[derive(Default)]
 pub struct RayonPools {
     #[cfg(all(target_os = "linux", not(miri)))]
@@ -3639,6 +3645,48 @@ mod tests {
                 assert_eq!(masks[width], floating);
                 drop(lease);
             }
+        }
+
+        /// Regression test for https://github.com/commonwarexyz/monorepo/pull/6549.
+        /// Linux can accept a home but leave every worker on the same CPU.
+        #[test]
+        fn pr_6549_regression() {
+            // Model two CPUs that went offline after startup. IDs beyond the host's
+            // possible CPUs let Linux trim the real requests without changing the host.
+            let [x, y] = [CPU_SETSIZE - 2, CPU_SETSIZE - 1];
+            let last = std::fs::read_to_string("/sys/devices/system/cpu/possible")
+                .ok()
+                .and_then(|list| list.trim().rsplit([',', '-']).next()?.parse::<usize>().ok());
+            if last.is_none_or(|cpu| cpu >= x) {
+                return;
+            }
+
+            // Give both workers a startup mask that includes the two missing CPUs.
+            with_pools(|_, cpus| {
+                let pool = ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap();
+                let inherited = cpu_set(cpus.iter().copied().chain([x, y]));
+                let home = cpu_set([cpus[0], x]);
+                pool.broadcast(|_| {
+                    // The write succeeds even though the group loses its second CPU.
+                    MASK.set(WorkerMask::Ready(Some(inherited)));
+                    assert!(set_thread_affinity(&home), "the partial write must succeed");
+                    assert_eq!(allowed_cpus(), [cpus[0]]);
+
+                    // A second usable CPU in the share keeps both workers in the pool.
+                    let share = cpu_set([cpus[0], cpus[1], x, y]);
+                    apply_mask(Some(home), 2, Some(share));
+                    assert_eq!(allowed_cpus(), cpus[..2]);
+
+                    // If Linux trims the share too, restore the worker's startup mask.
+                    let narrow = cpu_set([cpus[0], x, y]);
+                    apply_mask(Some(home), 2, Some(narrow));
+                    assert_eq!(allowed_cpus(), cpus);
+
+                    // Linux rejects a home with no online CPUs. The share still works.
+                    apply_mask(Some(cpu_set([x, y])), 2, Some(share));
+                    assert_eq!(allowed_cpus(), cpus[..2]);
+                });
+            });
         }
 
         /// A worker applies a usable mask request within its inherited mask and falls back to the
