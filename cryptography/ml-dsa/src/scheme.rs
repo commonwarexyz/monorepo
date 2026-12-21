@@ -545,9 +545,13 @@ mod tests {
         /// `sk:pk:context:message:signature`, one of them with an empty context.
         sign: &'static str,
 
-        /// SHA3-256 of the outputs of [known_answers], recorded from aws-lc and the `ml-dsa`
-        /// crate.
+        /// SHA3-256 of the full eight-key [known_answers] transcript, recorded from aws-lc and the
+        /// `ml-dsa` crate.
         known_answers: &'static str,
+
+        /// SHA3-256 of [known_answers] when the bit-flip and hint-mutation sweeps run on the first
+        /// two keys while still drawing and signing all eight keys from the same stream.
+        known_answers_fast: &'static str,
 
         /// Most hint indices a signature holds (`omega`).
         omega: usize,
@@ -572,6 +576,7 @@ mod tests {
         sign: include_str!("test_vectors/44/sign.txt"),
 
         known_answers: "fa4b332f903c14d4c9b99345785c348889e8b6a4616fe5d6e3b9da8824709ca6",
+        known_answers_fast: "dc312faabb98f392169b027d0c932b1dfdfd75bdf0052d34de4f2035e996dac2",
         omega: 80,
         k: 4,
         l: 4,
@@ -588,6 +593,7 @@ mod tests {
         sign: include_str!("test_vectors/65/sign.txt"),
 
         known_answers: "584d07d42b7bb61966e5e3aad1530801031115a7d7039b3572c9afd89ab3377a",
+        known_answers_fast: "4806be9e29f4d3cb35d487e6f4121baa3e1c301e074ee6e7e599859365353a64",
         omega: 55,
         k: 6,
         l: 5,
@@ -604,6 +610,7 @@ mod tests {
         sign: include_str!("test_vectors/87/sign.txt"),
 
         known_answers: "c7bb76d5127cffc23a390668ff8dac2d7e41afa8924322b800756b8cb4e661e5",
+        known_answers_fast: "5cb988946fd990c07468799be7abeef991d5fe9c6b6a913b7a9960ab11aee54e",
         omega: 75,
         k: 8,
         l: 7,
@@ -778,11 +785,13 @@ mod tests {
     /// keys, makes the same signatures, and accepts and rejects the same signatures and public
     /// keys.
     ///
-    /// Each case draws a seed and a message from SHAKE128 and records the key pair, the signatures
-    /// under three contexts, and whether verification accepts each small change to the hint of
-    /// the signature under the empty context. It also checks that verification rejects the
-    /// signatures under another context, with one bit flipped, or with two indices of one
-    /// polynomial of the hint out of order.
+    /// Each case draws a seed and a message from SHAKE128 and records the key pair and its
+    /// signatures under three contexts, checking that verification rejects another context. For
+    /// the first `mutated_keys` cases it also records whether verification accepts each small
+    /// change to the hint of the signature under the empty context, and checks that verification
+    /// rejects one flipped bit or two out-of-order hint indices. Later cases still advance the
+    /// SHAKE128 draw stream past the 64 bit-flip pairs so all eight keys and messages stay
+    /// identical to the full eight-key run.
     ///
     /// A signature ends with its hint, the one part FIPS 204 must restrict to a single encoding:
     ///
@@ -791,13 +800,13 @@ mod tests {
     ///              ^ indices of polynomial 0, 1, ...       ^ indices used after
     ///                in increasing order, then zeros         each polynomial
     /// ```
-    fn known_answers<V: Vectors>() {
+    fn known_answers<V: Vectors>(mutated_keys: usize, expected: &str) {
         let mut draws = Shake128::default();
         draws.update(b"known answers");
         let mut draws = draws.finalize_xof();
         let mut transcript = Vec::new();
         let mut swaps = 0;
-        for _ in 0..8 {
+        for iter in 0..8 {
             // Key generation
             let mut seed = [0u8; SEED_LENGTH];
             draws.read(&mut seed);
@@ -808,6 +817,7 @@ mod tests {
             // Signatures under empty and custom contexts, which verify only under their context
             let mut message = vec![0u8; index(&mut draws, 256)];
             draws.read(&mut message);
+            let mut empty_signature = Vec::new();
             for context in [&[][..], b"context", &[7u8; 255]] {
                 let signature = V::Backend::sign(&key, context, &message);
                 assert!(V::Backend::verify(
@@ -827,9 +837,20 @@ mod tests {
                     &message,
                     &signature
                 ));
+                if context.is_empty() {
+                    empty_signature = signature.clone();
+                }
                 transcript.extend_from_slice(&signature);
             }
-            let signature = V::Backend::sign(&key, &[], &message);
+
+            // Keep the SHAKE128 stream aligned when skipping the mutation sweeps so keys 2..8
+            // remain identical to the full slow-group transcript.
+            if iter >= mutated_keys {
+                let mut skip = [0u8; 64 * 2 * 8];
+                draws.read(&mut skip);
+                continue;
+            }
+            let signature = empty_signature;
             let verify = |public_key: &[u8], signature: &[u8]| {
                 V::Backend::verify(public_key, &[], &message, signature)
             };
@@ -882,7 +903,7 @@ mod tests {
             swaps > 0,
             "a signature must hold two hints in one polynomial"
         );
-        assert_eq!(digest(&transcript), V::SET.known_answers);
+        assert_eq!(digest(&transcript), expected);
     }
 
     /// Packs `count` copies of `value` in `bits` bits each, least significant bit first.
@@ -1141,7 +1162,16 @@ mod tests {
                 #[case::ml_dsa_65(PhantomData::<$v65>)]
                 #[case::ml_dsa_87(PhantomData::<$v87>)]
                 fn known_answers<V: Vectors>(#[case] _variant: PhantomData<V>) {
-                    super::known_answers::<V>();
+                    super::known_answers::<V>(2, V::SET.known_answers_fast);
+                }
+
+                #[commonware_macros::test_group("slow")]
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>)]
+                #[case::ml_dsa_65(PhantomData::<$v65>)]
+                #[case::ml_dsa_87(PhantomData::<$v87>)]
+                fn known_answers_full<V: Vectors>(#[case] _variant: PhantomData<V>) {
+                    super::known_answers::<V>(8, V::SET.known_answers);
                 }
 
                 #[rstest]

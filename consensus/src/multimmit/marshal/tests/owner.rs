@@ -8,6 +8,7 @@ use crate::{
         marshal::{
             Bridge, Error, Key, Limits, Mailbox, OutputIndex,
             input::{Delivered, Feed, Message},
+            store::Error as StoreError,
             wire,
         },
         types::genesis_history,
@@ -18,11 +19,13 @@ use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest as _, Sha256};
 use commonware_resolver::{Consumer as _, Delivery, Outcome, p2p::Producer as _};
 use commonware_runtime::{
-    Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+    Clock as _, Error as RuntimeError, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
     telemetry::metrics::metric_sum,
 };
-use commonware_utils::{NZUsize, channel::mpsc, vec::NonEmptyVec};
+use commonware_storage::journal;
+use commonware_utils::{NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
 use std::{
+    error::Error as _,
     num::NonZeroU16,
     sync::{
         Arc,
@@ -264,6 +267,67 @@ fn serving_fits_the_longest_encoded_block_and_record_prefix() {
             }
         });
     }
+}
+
+#[rstest::rstest]
+#[case::blocks(|first: &Certified| Key::Blocks {
+    head: first.blocks[0][0].reference(),
+    len: NonZeroU16::MIN,
+})]
+#[case::records(|first: &Certified| Key::Records { before: first.history.commitment::<Sha256>() })]
+#[case::proofs(|first: &Certified| Key::Proofs { after: Some(first.history.commitment::<Sha256>()) })]
+#[case::lqc(|first: &Certified| Key::Lqc { id: first.lqc.id::<Sha256>() })]
+fn failed_peer_read_stops_marshal(
+    #[case] key: fn(&Certified) -> Key<D>,
+    #[values(false, true)] fail: bool,
+) {
+    runner(63).start(|context| async move {
+        // Advance delivery past the first records so only the stores can answer.
+        let mut harness = Harness::new(context.child("harness"), 63, 1).await;
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        for view in 0..5 {
+            harness.script.certify([1, 0]);
+            harness.script.stage(&mailbox, view).await;
+            harness.script.prove(&mailbox, view);
+            harness
+                .wait_progress(0, |p| p.acknowledged.get() == view as u64 + 1)
+                .await;
+        }
+
+        // Establish that the same request succeeds before faulting the value read.
+        let key = key(&harness.script.views[0]);
+        let node = harness.nodes[0].as_mut().unwrap();
+        node.bridge.produce(key).await.unwrap();
+        let gate = node.reads.arm();
+        let reply = node.bridge.produce(key);
+        gate.blocked.await.unwrap();
+        if fail {
+            context.storage().set_read_rate(Some(probability!(1.0)));
+            gate.release.send(()).unwrap();
+        } else {
+            drop(gate.release);
+        }
+        assert!(reply.await.is_err());
+
+        // A dropped reply alone would leave the owner running.
+        commonware_macros::select! {
+            result = node.marshal.wait() => {
+                if !fail {
+                    result.expect("an interrupted serve must stop quietly");
+                    return;
+                }
+                let Err(Error::Failed(cause)) = result else {
+                    panic!("expected a storage failure, got {result:?}");
+                };
+                assert!(matches!(
+                    cause.source().and_then(|err| err.downcast_ref::<StoreError>()),
+                    Some(StoreError::Journal(journal::Error::Runtime(RuntimeError::Io(_))))
+                ), "{cause}");
+            },
+            _ = context.sleep(Duration::from_secs(1)) => panic!("owner ignored the failed read"),
+        }
+    });
 }
 
 #[test]
