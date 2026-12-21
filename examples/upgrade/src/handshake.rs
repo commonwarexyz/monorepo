@@ -78,6 +78,7 @@ struct Handshakes {
     /// Number of handshakes completed, by what [Completed] tells of each.
     counts: HashMap<Completed, u64>,
 
+    /// Tracks which open receivers have read an authenticated record.
     #[cfg(test)]
     traffic: traffic::Traffic,
 }

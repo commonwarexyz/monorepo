@@ -80,6 +80,7 @@ pub struct Started {
     /// Application of the node, to read the finalized tip across both marshals.
     pub application: Application,
 
+    /// Lets tests wait for the node to register its peer sets before the observer dials.
     #[cfg(test)]
     pub(crate) tracker: lookup::Oracle<crate::types::PublicKey, crate::keys::Suite>,
 }

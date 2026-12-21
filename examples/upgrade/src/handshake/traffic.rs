@@ -17,6 +17,7 @@ pub(super) struct Receipt {
 }
 
 impl Connections {
+    /// Ties the receiver's first successful read to the peers and suites from this handshake.
     pub(super) fn observe<R>(
         &self,
         inner: R,
