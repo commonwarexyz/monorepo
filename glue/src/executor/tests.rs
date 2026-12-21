@@ -1374,7 +1374,8 @@ fn restart_rejects_an_applied_chain_without_a_base_height() {
             Some((Height::new(6), None))
         );
         drop(cursor.sync().await.unwrap());
-        let _ = parts.start(&context.child("restarted")).await;
+        let restarted_context = context.child("restarted");
+        let _ = parts.start(&restarted_context).await;
     });
 }
 
