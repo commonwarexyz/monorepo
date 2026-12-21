@@ -351,12 +351,8 @@ fn merge_by<T>(a: Vec<T>, b: Vec<T>, less: impl Fn(&T, &T) -> bool) -> Vec<T> {
 
 /// Where this batch's inherited state comes from.
 enum Base<F: Family, H: Hasher, U: update::Update, S: Strategy> {
-    /// Created from the DB via `db.new_batch()`.
-    Db {
-        state: Commitment<F, H::Digest>,
-        inactivity_floor_loc: Location<F>,
-        active_keys: usize,
-    },
+    /// Created from the DB via `db.new_batch()`, at this state.
+    Db(Commitment<F, H::Digest>),
     /// Created from a parent batch via `parent.new_batch()`.
     Child(Arc<MerkleizedBatch<F, H, U, S>>),
 }
@@ -365,31 +361,14 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> Base<F, H, U, S> {
     /// The [Commitment] for the state off which this batch was created.
     fn base_state(&self) -> Commitment<F, H::Digest> {
         match self {
-            Self::Db { state, .. } => *state,
+            Self::Db(state) => *state,
             Self::Child(parent) => parent.commitment(),
-        }
-    }
-
-    fn inactivity_floor(&self) -> Location<F> {
-        match self {
-            Self::Db {
-                inactivity_floor_loc,
-                ..
-            } => *inactivity_floor_loc,
-            Self::Child(parent) => parent.bounds.inactivity_floor,
-        }
-    }
-
-    fn active_keys(&self) -> usize {
-        match self {
-            Self::Db { active_keys, .. } => *active_keys,
-            Self::Child(parent) => parent.total_active_keys,
         }
     }
 
     const fn parent(&self) -> Option<&Arc<MerkleizedBatch<F, H, U, S>>> {
         match self {
-            Self::Db { .. } => None,
+            Self::Db(_) => None,
             Self::Child(parent) => Some(parent),
         }
     }
@@ -1995,7 +1974,7 @@ where
         I: UnorderedIndex<Value = Location<F>>,
     {
         match &self.base {
-            Base::Db { state, .. } => state.compatible(db, db.commitment()),
+            Base::Db(state) => state.compatible(db, db.commitment()),
             Base::Child(parent) => parent.bounds.compatible(db, db.commitment()),
         }
     }
@@ -2013,33 +1992,43 @@ where
     {
         let base_state = self.base.base_state();
         let db_state = db.commitment();
-        let parent = self.base.parent();
+        let parent = match self.base {
+            Base::Db(_) => None,
+            Base::Child(parent) => Some(parent),
+        };
         let (db, ancestors) = chain::merkleizable(
             db,
             db_state,
             base_state,
-            parent.map(|parent| &parent.bounds),
+            parent.as_ref().map(|parent| &parent.bounds),
         )?;
 
         // The parent retains the diff of each ancestor the database had not applied when it was
         // merkleized, newest first, so this batch's retained diffs are the parent's own and the
         // first of those.
-        let ancestor_diffs = parent.map_or_else(Vec::new, |parent| {
+        let ancestor_diffs = parent.as_ref().map_or_else(Vec::new, |parent| {
             iter::once(&parent.diff)
                 .chain(&parent.ancestor_diffs)
                 .take(ancestors.len())
                 .cloned()
                 .collect()
         });
+
+        // A batch built on the database merkleizes only against the database at that state, so the
+        // database's floor and active keys are the ones the batch builds on.
+        let (base_inactivity_floor_loc, base_active_keys) = match &parent {
+            Some(parent) => (parent.bounds.inactivity_floor, parent.total_active_keys),
+            None => (db.inactivity_floor_loc, db.active_keys),
+        };
         let merkleizer = Merkleizer {
             journal_batch: self.journal_batch,
-            parent: parent.cloned(),
+            parent,
             ancestor_diffs,
             ancestors,
             base_state,
             db_state,
-            base_inactivity_floor_loc: self.base.inactivity_floor(),
-            base_active_keys: self.base.active_keys(),
+            base_inactivity_floor_loc,
+            base_active_keys,
         };
         Ok(Prepared {
             db,
@@ -3283,11 +3272,7 @@ where
             journal_batch: self.log.new_batch(),
             mutations: BTreeMap::new(),
             metadata: None,
-            base: Base::Db {
-                state: self.commitment(),
-                inactivity_floor_loc: self.inactivity_floor_loc,
-                active_keys: self.active_keys,
-            },
+            base: Base::Db(self.commitment()),
         }
     }
 
