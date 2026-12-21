@@ -19,7 +19,7 @@ use std::{collections::BTreeSet, sync::Arc};
 /// The certificate kind that exits a view.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ExitKind {
-    /// A V-QC, which resolves before a nullification observed in the same cohort.
+    /// A V-QC resolves before a nullification observed in the same cohort.
     Vqc,
     Nullification,
 }
@@ -118,6 +118,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                         .as_ref()
                         .map(|(observation, _)| *observation)
         }));
+
         // `min_by_key` keeps the first minimum, so a V-QC wins a cohort tie.
         [vqc, nullification]
             .into_iter()
@@ -170,7 +171,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         ForwardCandidates { vqc, nullification }
     }
 
-    /// Returns the forwarding candidates of `view`.
+    /// Returns the forwarding candidates of `view` that neither an earlier unresolved exit nor an
+    /// earlier local assembly holds back.
     pub(super) fn forward_candidates(&self, view: View) -> ForwardCandidates<S, D> {
         let ForwardCandidates {
             mut vqc,
@@ -201,6 +203,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         ForwardCandidates { vqc, nullification }
     }
 
+    /// Returns whether a certificate this node can still assemble from `scan`, with no aggregation
+    /// job pending, would exit the view no later than `candidate`.
     fn local_exit_blocks(
         &self,
         scan: &CertificateScan<S, D>,

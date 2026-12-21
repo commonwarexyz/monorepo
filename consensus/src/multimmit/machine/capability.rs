@@ -43,11 +43,10 @@ pub(crate) enum Capability<S: Scheme, D: Digest> {
     Retire(Vec<EffectId>),
     /// Send each already-public artifact once to its recipient, without retries.
     ///
-    /// A node forwards only DA certificates it did not produce, which it received. Such a
-    /// certificate is already public and authorizes nothing, so forwarding it needs no durable
-    /// record. A producer's own certificate leaves only
-    /// through its durable publication. A lost send is repeated at a later view entry while it
-    /// still matters.
+    /// A node forwards only DA certificates of chains it does not produce. Such a certificate is
+    /// already public and authorizes nothing, so forwarding it needs no durable record. A
+    /// producer's own certificate leaves only through its durable publication. A lost send is
+    /// repeated at a later view entry while it still matters.
     Forward(Vec<SendRequest<S, D>>),
     /// Application work for the local producer.
     Application(AppJob<D>),
@@ -98,7 +97,7 @@ pub(crate) enum TimerCommand<D: Digest> {
 
 /// One authenticated block routed to its producer chain's chain plane.
 ///
-/// The machine assigned its observation identity and recorded its producer ancestry first.
+/// The machine has already assigned its observation identity and recorded its producer ancestry.
 #[derive(Clone, Debug)]
 pub(crate) struct ObservedBlock<S: Scheme, D: Digest> {
     /// The observation identity the machine assigned.
@@ -116,7 +115,7 @@ pub(crate) struct ObservedBlock<S: Scheme, D: Digest> {
 pub(crate) enum ValidatorCommand<S: Scheme, D: Digest> {
     /// Route an authenticated block to the plane.
     Observe(ObservedBlock<S, D>),
-    /// The chain's certified anchor advanced to this block; blocks at or below it are settled.
+    /// The chain's certified anchor advanced to this block, so blocks at or below it are settled.
     AnchorAdvanced(BlockRef<D>),
     /// Replace the plane's read-copy of the machine's durable DA choices above the anchor.
     Chosen(Vec<DaChoice<D>>),
@@ -125,7 +124,7 @@ pub(crate) enum ValidatorCommand<S: Scheme, D: Digest> {
 /// A command for one chain's DA recovery task.
 #[derive(Clone, Debug)]
 pub(crate) enum ChainCommand<S: Scheme, D: Digest> {
-    /// Forward a structurally checked data-availability share of the chain.
+    /// Forward a structurally checked DA share of the chain.
     Observe(Arc<DaVote<S, D>>),
     /// The chain's certified anchor advanced to this height.
     AnchorAdvanced(Height),

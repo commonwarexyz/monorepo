@@ -64,8 +64,8 @@ pub(super) struct ViewMetrics {
     /// Cumulative verified headers admitted after this leader sealed its proposal, while that
     /// proposal's view was still current.
     headers_after_seal: u64,
-    /// Cumulative proposal-pass restarts triggered by verified header admissions, making a
-    /// zero `headers_after_seal` interpretable against constant restarting.
+    /// Cumulative proposal-pass restarts triggered by verified header admissions. A zero
+    /// `headers_after_seal` is meaningful only alongside a low restart count.
     header_restarts: u64,
 }
 
@@ -81,7 +81,7 @@ pub(crate) enum TimeoutCutoff<D: Digest> {
 impl<S: Scheme, D: Digest> ViewState<S, D> {
     /// Advances this node's proposal or vote pass for `view` by at most `budget` steps.
     ///
-    /// The drive produces the signing request once the pass completes; a pass for another view is
+    /// The drive produces the signing request once the pass completes. A pass for another view is
     /// discarded first.
     pub(crate) fn drive_regular_sign_request<H: Hasher<Digest = D>>(
         &mut self,
@@ -146,10 +146,10 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             .is_some_and(|pass| pass.view() == view)
     }
 
-    /// Returns whether driving the regular signing request for `view` now begins a vote pass.
+    /// Returns whether driving the regular signing request for `view` would begin a vote pass.
     ///
     /// It shares [`Self::drive_regular_sign_request`]'s conditions: this node can still sign, no
-    /// pass for the view is in flight, and it holds a valid proposal, which makes the pass a vote.
+    /// pass for the view is in flight, and the view holds a valid proposal, so the pass is a vote.
     pub(crate) fn vote_pass_begins(&self, view: View) -> Result<bool, ViewError> {
         Ok(self.can_sign_regular(view)
             && !self.regular_pass_in_flight(view)
@@ -244,7 +244,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     /// How many times one view's proposal pass may restart on header admissions.
     ///
     /// Each restart re-walks the pass from scratch under the same core credits, so the cap
-    /// guarantees a seal after bounded work even under a sustained header stream; headers
+    /// guarantees a seal after bounded work even under a sustained header stream. Headers
     /// arriving past the cap are referenced by whatever the walk reads when it resumes.
     const HEADER_RESTARTS: u8 = 4;
 
@@ -252,9 +252,9 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     ///
     /// An in-flight proposal pass restarts so its next walk can reference the header,
     /// mirroring the restart on reserved DA votes in [`Self::observe_sign_request`], bounded
-    /// per view by [`Self::HEADER_RESTARTS`]. A header landing while this node's sealed
-    /// proposal for `view` is still current is counted instead: it missed this leader slot
-    /// and rides a later proposal.
+    /// per view by [`Self::HEADER_RESTARTS`]. Without a pass in flight, a header landing after
+    /// this node sealed its proposal for the current `view` is counted in
+    /// [`Self::headers_after_seal`]. It missed this leader slot and rides a later proposal.
     pub(crate) fn observe_attested_header(&mut self, view: View) {
         if let Some(RegularSignPass::Proposal {
             view: pass_view, ..
@@ -333,6 +333,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         if !self.gap_is_nullified(parent.view, view) {
             return Ok(None);
         }
+
         // A skipped view's exit discharges retries for the previous V-QC. A follower
         // may hold a different V-QC for that parent and needs the exact one named here.
         let skipped = view.get().saturating_sub(parent.view.get()) > 1;
@@ -438,12 +439,14 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         })
     }
 
-    /// Freezes the timeout cutoff of `view` when its timer fires.
     /// Records that `view`'s minimum duration elapsed, so this node may propose in it.
     pub(crate) const fn pace(&mut self, view: View) {
         self.paced = Some(view);
     }
 
+    /// Freezes the timeout cutoff of `view` when its timer fires.
+    ///
+    /// The first cutoff is kept, and nothing is frozen once this node can no longer vote.
     pub(crate) fn fire_timer<H: Hasher<Digest = D>>(
         &mut self,
         view: View,
@@ -471,6 +474,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         let Some((_, record)) = records.first() else {
             return Ok(None);
         };
+
         // Wait for claims that could precede or tie this proposal. Later unverified
         // claims must not let a peer defer a direct vote until timeout.
         if self
@@ -533,9 +537,9 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     /// Returns whether every view strictly between `parent` and `child` was nullified.
     ///
     /// A proposal may only skip views that provably could not have finalized. Retirement drops the
-    /// live nullification records, so a retired view is answered by the forwarded set instead: a
-    /// machine may only leave a view whose exit proof it durably forwarded, which makes that set a
-    /// complete witness for every view this node has passed.
+    /// live nullification records, so the forwarded set answers for retired views. A machine
+    /// leaves a view only after durably forwarding its exit proof, so that set witnesses every
+    /// view this node has passed.
     pub(crate) fn gap_is_nullified(&self, parent: View, child: View) -> bool {
         self.first_missing_nullification(parent, child).is_none()
     }
@@ -550,8 +554,9 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
 
     /// Returns the lowest unresolved skipped view required by a proposal parent.
     ///
-    /// Incoming proposals always participate. The selected local anchor participates only when the
-    /// caller can propose in this view, which avoids speculative resolver work on followers.
+    /// Incoming proposals always participate. The selected local anchor participates only with
+    /// `include_local_anchor`, set when the caller can propose in this view. Followers leave it
+    /// out to avoid speculative resolver work.
     pub(crate) fn missing_nullification(
         &self,
         child: View,
@@ -581,8 +586,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             .find(|view| !self.has_nullification(*view))
     }
 
-    /// Returns each chain's tip in the anchor a proposal in `view` would build on: the tips the
-    /// greatest held V-QC below `view` placed.
+    /// Returns each chain's tip in the anchor a proposal in `view` would build on. The anchor is
+    /// a retained parent at the greatest view below `view`.
     pub(crate) fn anchor_tips(&self, view: View) -> Option<&[BlockRef<D>]> {
         self.select_anchor(view).map(|parent| parent.tips.blocks())
     }

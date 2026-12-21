@@ -68,6 +68,7 @@ fn decoded_artifact_requires_matching_verification() {
     assert!(machine.inspect().ready_artifacts().is_empty());
     assert_eq!(machine.inspect().pending_artifacts(), 1);
 
+    // A repeated observation is a duplicate and issues no work.
     let duplicate = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
     assert!(matches!(
         duplicate.status(),
@@ -75,6 +76,7 @@ fn decoded_artifact_requires_matching_verification() {
     ));
     assert!(duplicate.capabilities().is_empty());
 
+    // A completion from another generation is stale and readies nothing.
     let stale = machine
         .step(Input::Verified(VerificationCompletion::new(
             Issued::new(
@@ -87,6 +89,7 @@ fn decoded_artifact_requires_matching_verification() {
     assert_eq!(stale.status(), &StepStatus::StaleCompletion);
     assert!(machine.inspect().ready_artifacts().is_empty());
 
+    // The matching completion readies the artifact, and a repeat of it is stale.
     machine.verify(&job, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().ready_artifacts(), &[id]);
 
@@ -109,6 +112,7 @@ fn invalid_artifacts_release_cache_capacity() {
     let profile = Harness::observer().resources(limits).profile();
     let (mut machine, _) = start_profile(profile);
 
+    // Rejecting every observed artifact empties the cache.
     let first = leader(&machine, 1);
     let artifacts = [
         leader_artifact(&machine, 1),
@@ -122,6 +126,7 @@ fn invalid_artifacts_release_cache_capacity() {
     }
     assert_eq!(machine.inspect().cached_artifacts(), 0);
 
+    // The released capacity admits a new artifact.
     let accepted = machine
         .step(cohort::<Sha256, _>(vec![Artifact::NoVote(no_vote(
             &machine,
@@ -141,6 +146,8 @@ fn mismatched_completion_does_not_consume_job() {
     let mut machine = active_machine(Role::Observer);
     let artifact = leader_artifact(&machine, 1);
     let job = observe(&mut machine, artifact);
+
+    // A verdict for another artifact is rejected and leaves the job outstanding.
     let wrong = VerificationTicket::new(
         job.issued().id(),
         ArtifactId::new(digest(b"substitute")),
@@ -156,6 +163,7 @@ fn mismatched_completion_does_not_consume_job() {
     ));
     assert_eq!(machine.inspect().verification_jobs(), &[job.issued().id()]);
 
+    // The matching completion consumes the job.
     machine.verify(&job, true, Until::CursorAdvance);
     assert!(machine.inspect().verification_jobs().is_empty());
 }
@@ -163,6 +171,8 @@ fn mismatched_completion_does_not_consume_job() {
 #[test]
 fn authenticated_vote_waits_for_exact_leader() {
     let mut machine = active_machine(Role::Observer);
+
+    // A verified vote waits for the leader block it names.
     let leader = leader(&machine, 1);
     let vote = vote_artifact(&machine, &leader);
     let vote_id = vote.id::<Sha256>();
@@ -172,6 +182,7 @@ fn authenticated_vote_waits_for_exact_leader() {
     assert_eq!(machine.inspect().waiting_artifacts(), 1);
     assert!(machine.inspect().ready_artifacts().is_empty());
 
+    // Verifying that leader block readies both.
     let leader = Artifact::LeaderBlock(SignedLeaderBlock::new(leader, attestation(0)));
     let leader_id = leader.id::<Sha256>();
     let leader_job = observe(&mut machine, leader);
@@ -200,6 +211,7 @@ fn dependency_overflow_releases_the_dropped_proposal_claim() {
         .profile();
     let (mut machine, _) = start_profile(profile);
 
+    // A leader block with a missing parent fills the only dependency waiter slot.
     let with_parent = |machine: &TestMachine, view, label: &[u8]| {
         let base = leader(machine, view);
         LeaderBlock::new(
@@ -219,6 +231,7 @@ fn dependency_overflow_releases_the_dropped_proposal_claim() {
     machine.verify(&filler, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().waiting_artifacts(), 1);
 
+    // A view 1 leader block with another missing parent overflows and is rejected at observation.
     let dropped_artifact = Artifact::LeaderBlock(SignedLeaderBlock::new(
         with_parent(&machine, 1, b"dropped parent"),
         attestation(0),
@@ -235,6 +248,7 @@ fn dependency_overflow_releases_the_dropped_proposal_claim() {
     assert_eq!(machine.inspect().waiting_artifacts(), 1);
     assert_eq!(machine.inspect().dropped_artifacts(), 0);
 
+    // The rejected block claimed nothing, so the valid view 1 leader block still draws a vote.
     let valid_artifact =
         Artifact::LeaderBlock(SignedLeaderBlock::new(leader(&machine, 1), attestation(0)));
     let valid = observe(&mut machine, valid_artifact);
@@ -265,6 +279,7 @@ fn dependency_overflow_cannot_leave_a_vote_in_the_vqc_pool() {
         .profile();
     let (mut machine, _) = start_profile(profile);
 
+    // A leader block with a missing parent fills the only dependency waiter slot.
     let base = leader(&machine, 2);
     let filler = LeaderBlock::new(
         base.round(),
@@ -281,6 +296,7 @@ fn dependency_overflow_cannot_leave_a_vote_in_the_vqc_pool() {
     machine.verify(&filler, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().waiting_artifacts(), 1);
 
+    // A vote that would wait for the unseen view 1 leader block overflows and is rejected.
     let proposed = leader(&machine, 1);
     let overflow = Artifact::Vote(view_vote(&machine, &proposed, 0));
     let overflow = machine.step(cohort::<Sha256, _>(vec![overflow])).unwrap();
@@ -292,6 +308,8 @@ fn dependency_overflow_cannot_leave_a_vote_in_the_vqc_pool() {
     assert!(overflow.capabilities().is_empty());
     assert_eq!(machine.inspect().waiting_artifacts(), 1);
 
+    // The rejected vote never reaches the V-QC pool, so the four remaining view messages cannot
+    // aggregate a V-QC once the leader block verifies.
     let proposal = observe(
         &mut machine,
         Artifact::LeaderBlock(SignedLeaderBlock::new(
@@ -357,6 +375,8 @@ fn parent_rejection_precedes_child_authentication() {
     .unwrap();
     let child = Artifact::LeaderBlock(SignedLeaderBlock::new(child, attestation(0)));
 
+    // The parent and child verify in one job. Rejecting the parent also drops the child that
+    // waits on it.
     let observed = machine
         .step(cohort::<Sha256, _>(vec![parent, child]))
         .unwrap();
@@ -419,7 +439,7 @@ fn invalid_dependency_bound_is_completion_order_independent() {
             .collect::<Vec<_>>();
         parents.sort_unstable_by_key(|(dependency, _)| *dependency);
         let Dependency::Vqc(parent) = parents[target].0 else {
-            unreachable!("V-QC artifacts provide V-QC dependencies");
+            unreachable!("a V-QC artifact must provide a V-QC dependency");
         };
         let jobs = parents
             .into_iter()
@@ -499,7 +519,7 @@ fn dependency_rejection_saturation_preserves_observed_valid_parents() {
                     .find(|dependency| matches!(dependency, Dependency::Vqc(_)))
                     .unwrap()
                 else {
-                    unreachable!("V-QC artifacts provide V-QC dependencies");
+                    unreachable!("a V-QC artifact must provide a V-QC dependency");
                 };
                 (dependency, artifact)
             })
@@ -622,7 +642,7 @@ fn dependency_capacity_is_reserved_by_observation_order() {
         .find(|dependency| matches!(dependency, Dependency::Vqc(_)))
         .unwrap()
     else {
-        unreachable!("V-QC artifacts provide V-QC dependencies");
+        unreachable!("a V-QC artifact must provide a V-QC dependency");
     };
     let parent = observe(&mut machine, parent);
 
@@ -713,6 +733,8 @@ fn recovered_vote_completion_survives_remote_dependency_capacity() {
             .with_max_inflight_verifications(NZUsize!(3))
             .with_max_dependency_waiters(NZUsize!(1)),
     );
+
+    // A remote leader block with a missing parent fills the only dependency waiter slot.
     let base = leader(&machine, 2);
     let waiting = LeaderBlock::new(
         base.round(),
@@ -729,6 +751,7 @@ fn recovered_vote_completion_survives_remote_dependency_capacity() {
     machine.verify(&waiting, true, Until::CursorAdvance);
     assert_eq!(machine.dependencies.slots, 1);
 
+    // The recovered local vote still waits beside it without taking a slot.
     let vote = Artifact::Vote(view_vote(&machine, &proposed, signer.get()));
     let vote_id = vote.id::<Sha256>();
     let parked = machine
@@ -756,6 +779,8 @@ fn recovered_vote_survives_remote_dependency_rejection_saturation() {
             .with_max_inflight_verifications(NZUsize!(3))
             .with_max_dependency_waiters(NZUsize!(1)),
     );
+
+    // Two rejected parent V-QCs saturate the remote dependency rejections.
     let parent_leader = leader(&machine, 2);
     let message_sets = [[3, 4], [3, 5]]
         .map(|nonvoters| view_messages(&machine, &parent_leader, &[0, 1, 2], &nonvoters));
@@ -766,6 +791,7 @@ fn recovered_vote_survives_remote_dependency_rejection_saturation() {
     }
     assert!(machine.dependencies.rejections_saturated);
 
+    // The recovered local vote still waits for its leader block and readies once it verifies.
     let vote = Artifact::Vote(view_vote(&machine, &proposed, signer.get()));
     let vote_id = vote.id::<Sha256>();
     let parked = machine
@@ -829,12 +855,14 @@ fn invalid_parent_vqc_releases_waiting_proposal_claim() {
     machine.verify(&blocked, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().waiting_artifacts(), 1);
 
+    // Rejecting the parent V-QC drops the waiting block and releases its proposal claim.
     let invalid_parent = observe(&mut machine, parent);
     machine.verify(&invalid_parent, false, Until::CursorAdvance);
     assert_eq!(machine.inspect().waiting_artifacts(), 0);
     assert_eq!(machine.inspect().dropped_artifacts(), 0);
     assert!(machine.inspect().pools().is_empty());
 
+    // The valid view 1 leader block then draws a vote.
     let valid_artifact = leader_artifact(&machine, 1);
     let valid = observe(&mut machine, valid_artifact);
     let ready = machine.step(Input::Verified(valid.all_valid())).unwrap();
@@ -850,6 +878,8 @@ fn invalid_parent_vqc_releases_waiting_proposal_claim() {
 fn rejected_votes_release_their_finality_pools() {
     let profile = Harness::observer().participants(6).profile();
     let (mut machine, _) = start_profile(profile);
+
+    // Invalid votes for unknown leaders keep no finality pool.
     for index in 0..64 {
         let body = VoteBody::new(
             Round::new(machine.profile().protocol().epoch(), View::new(1)),
@@ -867,6 +897,7 @@ fn rejected_votes_release_their_finality_pools() {
         assert_eq!(machine.finality.retained_pools(), 0);
     }
 
+    // Neither does an invalid leader block.
     let owner = machine.profile().protocol().leader(View::new(1));
     let proposal = Artifact::LeaderBlock(SignedLeaderBlock::new(
         leader(&machine, 1),
@@ -898,13 +929,15 @@ fn ingress_bounds_apply_before_verification() {
         leader_artifact(&other, 1)
     };
 
+    // A far-future and a wrong-epoch artifact are rejected unidentified, whether split across
+    // turns or observed in one step.
     let kinds = [far.kind(), wrong_epoch.kind()];
     let mut split = InputPass::new(cohort::<Sha256, _>(vec![far.clone(), wrong_epoch.clone()]));
     for (index, kind) in kinds.into_iter().enumerate() {
         let turn = machine.advance(&mut split, 1).unwrap();
         assert_eq!(turn.complete, index == 1);
         let StepStatus::Observed(items) = turn.output.status() else {
-            panic!("one observation per turn");
+            panic!("each turn must classify one observation");
         };
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, kind);
@@ -927,6 +960,7 @@ fn ingress_bounds_apply_before_verification() {
     assert!(step.capabilities().is_empty());
     assert_eq!(machine.inspect().cached_artifacts(), 0);
 
+    // A cohort larger than the verification batch is rejected whole.
     let artifacts = (0..=TEST_RESOURCES.max_verification_batch())
         .map(|_| leader_artifact(&machine, 1))
         .collect();
@@ -940,6 +974,7 @@ fn ingress_bounds_apply_before_verification() {
     );
     assert!(oversized.capabilities().is_empty());
 
+    // An artifact over the byte limit is rejected on its own.
     let limits = TEST_RESOURCES.with_max_artifact_bytes(NZUsize!(1));
     let mut limited = Machine::new(Harness::observer().resources(limits).profile());
     let start = limited.step(Input::Start).unwrap();
@@ -1006,6 +1041,7 @@ fn height_window_admits_its_edge_and_rejects_beyond_it() {
     let (mut machine, _) = Harness::validator(5).participants(6).start();
     let depth = machine.profile().codec().pipeline_depth() as u64;
     let window = depth * HEIGHT_WINDOW_PIPELINES;
+
     // Chain 1 is certified at genesis, so the window ends at height `window`.
     let headers = da_run_headers(&machine, 1, window + 2, "window");
     let at = |height: u64| &headers[height as usize - 1];
@@ -1044,9 +1080,10 @@ fn height_window_admits_its_edge_and_rejects_beyond_it() {
 
 #[test]
 fn height_window_is_each_chains_own() {
-    // Chain 1 is certified-only with a wide window, and every other chain has d = 2.
+    // Chain 1 is certified-only with a pipeline window of 32, and every other chain has d = 2.
     let mut limits = vec![PathLimits::new(2, 1); 6];
     limits[1] = PathLimits::new(0, 0).with_pipeline_window(32).unwrap();
+
     // Validator 5 produces chain 5.
     let (mut machine, _) = Harness::validator(5)
         .participants(6)
@@ -1085,6 +1122,7 @@ fn a_position_holds_one_da_vote_per_signer_for_a_verified_header() {
         observation(&mut other, da_vote(&header, 2)),
         ObservationStatus::Rejected(Rejection::Unsolicited)
     );
+
     // The producer takes a vote only for a header a verified producer block vouches for.
     assert_eq!(
         observation(&mut machine, da_vote(&header, 2)),
@@ -1099,6 +1137,7 @@ fn a_position_holds_one_da_vote_per_signer_for_a_verified_header() {
         observation(&mut machine, da_vote(&header, 2)),
         ObservationStatus::Duplicate
     );
+
     // Another share from the same signer for the same header takes no second slot.
     let other_share = Artifact::DaVote(DaVote::new(
         header.clone(),
@@ -1114,10 +1153,13 @@ fn a_position_holds_one_da_vote_per_signer_for_a_verified_header() {
     let second_signer = observe(&mut machine, da_vote(&header, 3));
     machine.verify(&second_signer, true, Until::CursorAdvance);
     let cached = machine.inspect().cached_artifacts();
-    assert_eq!(cached, 3, "the block and one vote from each of two signers");
+    assert_eq!(
+        cached, 3,
+        "the cache must hold the block and one vote from each of two signers"
+    );
 
-    // Once the height is certified the position no longer bounds votes: late ones retire as soon
-    // as they are ready.
+    // A certified height stops bounding its position's votes. A late vote retires as soon as it
+    // is ready.
     let certificate = observe(
         &mut machine,
         Artifact::DaCertificate(symbolic_da_certificate(header.clone(), 0)),

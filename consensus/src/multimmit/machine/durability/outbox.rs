@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// The protocol fact that ends the duty to publish one item.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DischargeKind {
-    /// A certificate at or above the block height substitutes for the window fact.
+    /// A certificate at or above the block height makes publishing the block unnecessary.
     BlockCertifiedAtLeast {
         /// Producer chain.
         chain: ChainId,
@@ -41,7 +41,7 @@ pub(crate) enum DischargeKind {
         /// Published exit view.
         view: View,
     },
-    /// The acknowledged retention floor, or a nullification exit from the view, ends an
+    /// A durable retention floor above the view, or a nullification exit from the view, ends an
     /// own-message publication.
     ViewRetired {
         /// Published message view.
@@ -132,7 +132,8 @@ impl<S: Scheme, D: Digest> OutboxEntry<S, D> {
         &self.discharges
     }
 
-    /// Returns whether the discharges name distinct items, in order, each ended by its fact.
+    /// Returns whether the discharges are non-empty, name strictly increasing items, and each match
+    /// the artifact it ends. A proposal has one item, ended when its view retires.
     pub(crate) fn consistent(&self) -> bool {
         !self.discharges.is_empty()
             && self

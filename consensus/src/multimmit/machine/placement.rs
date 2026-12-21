@@ -1,20 +1,20 @@
 //! Placement of producer blocks in the canonical order as soon as local finality fixes it.
 //!
-//! Finality of a leader fixes a prefix of the total order: the openings of its recursive tip
-//! history, oldest first, then the final sweep toward the leader's finalized tips. Each opening and
-//! sweep first places the payment chains, up to their tips, in the payment pass. The sweep then
-//! halts at the first ordinary chain that fell short of its proposed tip, and its extension pass at
-//! the first unsettled ordinary chain, so a block below the finalized tips may wait a later view
-//! for its position.
+//! A finalized leader fixes a prefix of the order. Open its tip history oldest first, then
+//! sweep toward its finalized tips. Every opening and sweep places payment chains first.
 //!
-//! [`PlacementState`] follows that prefix with the extraction marshal orders its output by. Each
-//! history opening and each sweep reads its new blocks off its own target tip, above the heights
-//! already placed, exactly as marshal reconciles them. An anchor may jump to a rival branch, so
-//! the run an opening adds is only known when every opening since the last placed one is: the
-//! state then names the run, and otherwise only advances its heights.
+//! The proposal pass stops at the first ordinary chain that fell short of its proposed tip.
+//! The extension pass stops at the first unsettled ordinary chain. A finalized block can
+//! therefore wait for a later view to receive its position.
 //!
-//! The records whose order the state places are queued for the next verified L-QC to report
-//! (see [`Activity::Proven`]): marshal stores them as the links between portable proofs.
+//! [`PlacementState`] follows that prefix with the same extraction Marshal uses to order its
+//! output. Each history opening and each sweep reads its new blocks off its own target tip, above
+//! the heights already placed, exactly as Marshal reconciles them. An anchor may jump to a rival
+//! branch, so the run an opening adds is known only when every opening since the last placed one
+//! is known. The state then names the run. Otherwise it only advances its heights.
+//!
+//! The records whose order the state places are queued for the next verified L-QC to report as
+//! [`Activity::Proven`]. Marshal stores them as the links between portable proofs.
 
 use crate::{
     multimmit::{
@@ -30,26 +30,26 @@ use std::{
     sync::Arc,
 };
 
-/// Most views whose history records or waiting facts are retained.
+/// The most views whose history records or waiting facts are retained.
 ///
 /// Views below the newest placing view are dropped first, so this bound only matters while
 /// finality stalls. A dropped view's order is then placed by the next view that finalizes.
 const RETAINED_VIEWS: usize = 32;
 
-/// Most leaders per view whose history records are retained.
+/// The most leaders per view whose history records are retained.
 ///
 /// Only an equivocating leader proposes more than one block in a view.
 const RETAINED_RECORDS: usize = 64;
 
-/// Most leaders per view whose facts wait for a history record.
+/// The most leaders per view whose facts wait for a history record.
 ///
 /// A finality quorum forms for at most one leader of a view.
 const RETAINED_FACT_LEADERS: usize = 4;
 
-/// Most mutually undominated facts retained per leader while its history record is unknown.
+/// The most mutually undominated facts retained per leader while its history record is unknown.
 const RETAINED_FACTS: usize = 4;
 
-/// Most views a fact may wait for a missing intermediate history opening.
+/// The most views a fact may wait for a missing intermediate history opening.
 ///
 /// A later leader's finality can arrive before the record of a leader between it and the last
 /// placed one (that record waits on a parent V-QC this node has not observed yet). Its fact then
@@ -57,11 +57,11 @@ const RETAINED_FACTS: usize = 4;
 /// placed without naming the gap, so a record that never arrives cannot stall placement.
 const STALLED_VIEWS: usize = 8;
 
-/// Most placed history records queued for the next proof report.
+/// The most placed history records queued for the next proof report.
 ///
-/// Every finalized leader yields an L-QC, so the queue drains every view while finality is
-/// live. Past this bound the oldest records are dropped; marshal then fetches them from peers.
-/// At 64 chains a record is about 4 KiB.
+/// Every finalized leader yields an L-QC, so the queue drains every view while finality is live.
+/// Past this bound the oldest records are dropped, and Marshal then fetches them from peers. At 64
+/// chains a record is about 4 KiB.
 const RETAINED_UNPROVEN: usize = 1024;
 
 /// A history record and its commitment.
@@ -72,6 +72,7 @@ type Committed<D> = (D, Arc<TipRecord<D>>);
 struct Opening<D: Digest> {
     /// Newest view of a leader that committed the opening.
     view: View,
+    /// The opening's history record.
     record: Arc<TipRecord<D>>,
 }
 
@@ -103,7 +104,7 @@ impl PlacementHalts {
 /// Tracks how far local finality has fixed the canonical order of every producer chain.
 ///
 /// A fact fixes the order once the history record of its leader is known, matched by view and
-/// leader digest; a fact that arrives first waits for that record. Records and facts below the
+/// leader digest. A fact that arrives first waits for that record. Records and facts below the
 /// newest placing view are ignored, since their order is a prefix of that view's.
 #[derive(Clone, Debug)]
 pub(crate) struct PlacementState<D: Digest> {
@@ -124,12 +125,12 @@ pub(crate) struct PlacementState<D: Digest> {
     floor: Option<View>,
     /// Placed records no proof report took yet, oldest first, by commitment.
     unproven: VecDeque<Committed<D>>,
-    /// The epoch's payment chains, which every sweep places first.
+    /// The epoch's payment chains. Every sweep places them first.
     lanes: Lanes,
     /// Sweep halts accumulated since the last drain, for actor telemetry.
     halts: PlacementHalts,
-    /// Newest view that already counted a proposal-pass halt, to avoid double-counting when the
-    /// same view's direct finality, updates, and L-QC all sweep it.
+    /// Newest view that already counted a proposal-pass halt. A view's direct finality, updates,
+    /// and L-QC can all sweep it, and the halt counts once.
     proposal_halt_view: Option<View>,
     /// Newest view that already counted an extension-pass halt.
     extension_halt_view: Option<View>,
@@ -200,6 +201,7 @@ impl<D: Digest> PlacementState<D> {
         for fact in facts {
             self.place(fact, placed);
         }
+
         // The record may be the missing link of a stalled fact.
         self.retry_stalled(placed);
     }
@@ -223,6 +225,7 @@ impl<D: Digest> PlacementState<D> {
             return;
         }
         let facts = waiting.entry(fact.leader()).or_default();
+
         // A fact whose tips and settledness another one reaches places nothing more, whatever
         // the record turns out to be.
         if facts.iter().any(|kept| dominates(kept, fact)) {
@@ -238,8 +241,8 @@ impl<D: Digest> PlacementState<D> {
         }
     }
 
-    /// Places `fact`, whose leader's record is known, or stalls it while an intermediate opening
-    /// is missing.
+    /// Places `fact`, or stalls it while an intermediate opening is missing. The record of
+    /// `fact`'s leader must be known.
     fn place<S: Scheme>(&mut self, fact: FinalityFact<D>, placed: &mut Vec<Activity<S, D>>) {
         if self.apply(&fact, false, placed) {
             // A stalled later fact may build on what this one placed.
@@ -256,7 +259,8 @@ impl<D: Digest> PlacementState<D> {
             facts.remove(0);
         }
         facts.push(fact);
-        // A missing record that never arrives must not stall placement: past the span, place the
+
+        // A missing record that never arrives must not stall placement. Past the span, place the
         // newest stalled facts without naming the gap.
         let (Some(oldest), Some(newest)) = (
             self.stalled.keys().next().copied(),
@@ -310,8 +314,8 @@ impl<D: Digest> PlacementState<D> {
     }
 
     /// Returns the retained openings after the ordered one up to `commitment`, newest first,
-    /// with their commitments, and whether they reach the ordered one. Without a missing
-    /// opening, the walk stops at the first one not retained.
+    /// with their commitments, and whether they reach the ordered one. The walk stops early at
+    /// the first opening not retained.
     fn openings_since(&self, commitment: D) -> (Vec<Committed<D>>, bool) {
         let mut openings = Vec::new();
         let mut cursor = commitment;
@@ -347,10 +351,10 @@ impl<D: Digest> PlacementState<D> {
 
     /// Places the order `fact` fixes: its leader's history openings, then its final sweep.
     ///
-    /// Returns false, changing nothing, when an opening between the ordered one and the fact's
-    /// is missing after the tracker has placed before, unless `skip` places the fact anyway
-    /// without naming the blocks of the missing openings. A tracker that never placed (a
-    /// restarted engine) skips at once: it never held the openings before its first fact.
+    /// Returns false, changing nothing, when an opening between the ordered one and the fact's is
+    /// missing after the tracker has placed before, unless `skip` places the fact anyway without
+    /// naming the blocks of the missing openings. A tracker that has never placed, such as a
+    /// restarted engine's, skips at once because it never held the openings before its first fact.
     fn apply<S: Scheme>(
         &mut self,
         fact: &FinalityFact<D>,
@@ -418,6 +422,7 @@ impl<D: Digest> PlacementState<D> {
             self.unproven.drain(..excess);
         }
         self.ordered = commitment;
+
         // Sweep slots above the emitted heights resolve on the final tips' own paths.
         for ((height, current), tip) in swept.into_iter().zip(&mut self.placed).zip(fact.blocks()) {
             if height > *current {
@@ -462,6 +467,7 @@ impl<D: Digest> PlacementState<D> {
             self.openings.clear();
             return;
         };
+
         // A retained leader's opening records a view at least as new as the leader's.
         self.openings.retain(|_, opening| opening.view >= oldest);
     }
@@ -651,7 +657,8 @@ mod tests {
     #[test]
     fn every_opening_since_the_last_placed_one_is_placed_oldest_first() {
         let mut placement = state(2);
-        // Leader 2 is certified but never finalized; leader 3 builds on it.
+
+        // Leader 2 is certified but never finalized, and leader 3 builds on it.
         let first = record(genesis(), frontier(&[1, 1]));
         let second = record(commitment(&first), frontier(&[2, 1]));
         history(&mut placement, 2, leader(2), &first);
@@ -687,7 +694,8 @@ mod tests {
         let mut placement = state(1);
         history(&mut placement, 2, leader(2), &opening);
         let placed = finality(&mut placement, &jump);
-        // Marshal emits A1 and A2 from the opening, then only B3 from the sweep: B2 is never
+
+        // Marshal emits A1 and A2 from the opening, then only B3 from the sweep. B2 is never
         // placed.
         assert_eq!(
             runs(&placed),
@@ -735,8 +743,9 @@ mod tests {
         let mut placement = state(2);
         let first = record(genesis(), frontier(&[0, 0]));
         history(&mut placement, 3, leader(3), &first);
+
         // Chain 0 finalized only height 1 of a proposal reaching 2, so the sweep halts at chain
-        // 0's offset 2: chain 1's block at height 2 is final but not yet placed.
+        // 0's offset 2. Chain 1's block at height 2 is final but not yet placed.
         let placed = finality(
             &mut placement,
             &fact(3, leader(3), &[1, 3], &[2, 2], &[false, true]),
@@ -779,7 +788,7 @@ mod tests {
             vec![(reference(0, 1), 0, 1), (reference(1, 3), 0, 3)]
         );
 
-        // The next view's opening carries chain 0 past the halt; chain 1 is already placed.
+        // The next view's opening carries chain 0 past the halt, and chain 1 is already placed.
         let second = record(commitment(&first), frontier(&[2, 3]));
         history(&mut placement, 4, leader(4), &second);
         let placed = finality(
@@ -799,8 +808,9 @@ mod tests {
             leader(2),
             &record(genesis(), frontier(&[0, 0])),
         );
-        // Chain 0 proposed nothing and is unsettled; chain 1's extension above its proposed tip
-        // waits behind chain 0's empty slot.
+
+        // Chain 0 proposed nothing and is unsettled, so chain 1's extension above its proposed
+        // tip waits behind chain 0's empty slot.
         finality(
             &mut placement,
             &fact(2, leader(2), &[0, 4], &[0, 3], &[false, true]),
@@ -835,11 +845,13 @@ mod tests {
         let mut placement = state(2);
         let waiting = fact(5, leader(5), &[2, 2], &[2, 2], &[true, true]);
         assert!(finality(&mut placement, &waiting).is_empty());
+
         // A record of an equivocating leader of the same view does not apply the fact.
         let equivocation = record(genesis(), frontier(&[1, 0]));
         assert!(history(&mut placement, 5, leader(50), &equivocation).is_empty());
         assert_eq!(placement.heights(), heights(&[0, 0]));
 
+        // The leader's own record places the waiting fact.
         let placed = history(
             &mut placement,
             5,
@@ -904,6 +916,7 @@ mod tests {
     #[test]
     fn malformed_inputs_place_nothing() {
         let mut placement = state(2);
+
         // A record or fact for the wrong number of chains is ignored.
         let wide = record(genesis(), frontier(&[1, 1, 1]));
         assert!(history(&mut placement, 1, leader(1), &wide).is_empty());
@@ -914,6 +927,7 @@ mod tests {
             leader(2),
             &record(genesis(), frontier(&[2, 2])),
         );
+
         // Final tips below the record's tips cannot form a sweep.
         assert!(
             finality(
@@ -928,6 +942,7 @@ mod tests {
     #[test]
     fn retained_views_are_bounded() {
         let mut placement = state(1);
+
         // While finality stalls, records arrive for leaders that are never finalized and facts
         // for leaders whose records never arrive.
         for view in 1..=(RETAINED_VIEWS as u64 + 10) {
@@ -949,6 +964,7 @@ mod tests {
 
     #[test]
     fn leaders_and_facts_of_one_view_are_bounded() {
+        // Equivocating leaders of one view and their facts fill only the per-view bounds.
         let mut placement = state(1);
         for marker in 0..100u64 {
             let equivocation = Sha256::hash(&[b"equivocation", &marker.to_be_bytes()]);
@@ -961,7 +977,8 @@ mod tests {
             );
             finality(&mut placement, &fact(2, equivocation, &[1], &[1], &[true]));
         }
-        // Mutually undominated facts of one leader: each settles a different chain.
+
+        // One leader's facts each settle a different chain, so none dominates another.
         let mut two = state(2);
         for height in 1..=10 {
             finality(
@@ -975,6 +992,8 @@ mod tests {
                 ),
             );
         }
+
+        // Every bound holds, and nothing is placed.
         assert_eq!(placement.leaders[&View::new(1)].len(), RETAINED_RECORDS);
         assert_eq!(placement.openings.len(), RETAINED_RECORDS);
         assert_eq!(
@@ -988,7 +1007,7 @@ mod tests {
     #[test]
     fn undominated_waiting_facts_are_all_kept() {
         // Alone, the first fact places [0, 2] (chain 0 settled at its tip) and the second [1, 1]
-        // (chain 0 unsettled one block above its tip): neither reaches the other.
+        // (chain 0 unsettled one block above its tip). Neither reaches the other.
         let opening = record(genesis(), frontier(&[0, 0]));
         let settled_low = fact(3, leader(3), &[0, 2], &[0, 0], &[true, false]);
         let unsettled_high = fact(3, leader(3), &[1, 2], &[0, 0], &[false, true]);
@@ -1002,6 +1021,7 @@ mod tests {
         let mut placement = state(2);
         finality(&mut placement, &settled_low);
         finality(&mut placement, &unsettled_high);
+
         // A fact another one reaches adds nothing.
         finality(
             &mut placement,
@@ -1056,6 +1076,7 @@ mod tests {
         let second = record(commitment(&first), frontier(&[2, 1]));
         history(&mut placement, 2, leader(2), &first);
         history(&mut placement, 3, leader(3), &second);
+
         // Nothing is queued before its order is placed.
         assert!(proven(&mut placement, commitment(&first)).is_empty());
         finality(
@@ -1066,6 +1087,7 @@ mod tests {
         // An unknown history takes nothing.
         assert!(proven(&mut placement, Sha256::hash(&[b"unknown"])).is_empty());
         assert_eq!(placement.unproven.len(), 2);
+
         // A proof of the older leader takes only its own record, then the newer proof the rest.
         assert_eq!(
             proven(&mut placement, commitment(&first)),
@@ -1106,16 +1128,19 @@ mod tests {
         assert_eq!(placement.heights(), heights(&[2]));
 
         // Leader 11's record waits on a parent this node has not observed yet, so its finality
-        // waits too; leader 12 builds on it and is finalized first.
+        // waits too. Leader 12 builds on it and is finalized first.
         let second = record(commitment(&first), frontier(&[3]));
         let third = record(commitment(&second), frontier(&[5]));
         assert!(finality(&mut placement, &fact(11, leader(11), &[4], &[4], &[true])).is_empty());
         history(&mut placement, 12, leader(12), &third);
         let early = finality(&mut placement, &fact(12, leader(12), &[6], &[6], &[true]));
+
         // Nothing is placed past the gap until it is known.
         assert!(early.is_empty());
         assert_eq!(placement.heights(), heights(&[2]));
 
+        // Once the record arrives, the gap and everything held after it are placed and queued for
+        // proof.
         let late = history(&mut placement, 11, leader(11), &second);
         assert_eq!(
             runs(&late),
@@ -1138,7 +1163,8 @@ mod tests {
         let first = record(genesis(), frontier(&[1]));
         history(&mut placement, 10, leader(10), &first);
         finality(&mut placement, &fact(10, leader(10), &[1], &[1], &[true]));
-        // Leader 11 is never finalized here; leader 12, which builds on it, is.
+
+        // Leader 11 is never finalized here, but leader 12 builds on it and is.
         let second = record(commitment(&first), frontier(&[3]));
         let third = record(commitment(&second), frontier(&[4]));
         history(&mut placement, 12, leader(12), &third);
@@ -1156,6 +1182,7 @@ mod tests {
         let first = record(genesis(), frontier(&[1]));
         history(&mut placement, 10, leader(10), &first);
         finality(&mut placement, &fact(10, leader(10), &[1], &[1], &[true]));
+
         // Leader 11's record never arrives.
         let mut parent = commitment(&record(commitment(&first), frontier(&[2])));
         let mut placed = Vec::new();
@@ -1163,7 +1190,7 @@ mod tests {
         while placed.is_empty() {
             assert!(
                 view < 12 + STALLED_VIEWS as u64 + 2,
-                "placement stalled without bound"
+                "placement must not stall without bound"
             );
             let opening = record(parent, frontier(&[view]));
             history(&mut placement, view, leader(view), &opening);
@@ -1174,8 +1201,11 @@ mod tests {
             parent = commitment(&opening);
             view += 1;
         }
-        // The gap is skipped; everything the held openings name after it is placed.
+
+        // The gap is skipped, and everything the held openings name after it is placed.
         assert_eq!(placement.heights(), heights(&[view - 1]));
+
+        // The next opening connects to the newest placed one, so its run is named again.
         let resumed = record(parent, frontier(&[view]));
         history(&mut placement, view, leader(view), &resumed);
         let next = finality(
@@ -1201,7 +1231,8 @@ mod tests {
             first.get_or_insert(parent);
         }
         assert_eq!(placement.unproven.len(), RETAINED_UNPROVEN);
-        // The oldest records were dropped; the newest proof takes every retained one.
+
+        // The oldest records were dropped, so the newest proof takes every retained one.
         assert!(proven(&mut placement, first.unwrap()).is_empty());
         assert_eq!(proven(&mut placement, parent).len(), RETAINED_UNPROVEN);
     }

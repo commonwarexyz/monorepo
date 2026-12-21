@@ -37,9 +37,9 @@ use std::sync::Arc;
 
 #[test]
 fn far_future_lqc_reanchors_a_lagging_machine() {
-    // The n=50 straggler: a validator stuck at its boot views receives an L-QC from a
-    // view far past its retention window. L-QCs are self-certifying finality evidence,
-    // so possession alone must re-anchor the machine at the newer frontier.
+    // A validator stuck at its first view receives an L-QC from a view far past its retention
+    // window. An L-QC is self-certifying finality evidence, so holding one must re-anchor the
+    // machine at the newer frontier.
     let (mut machine, _) = Harness::validator(5).participants(6).start();
     assert_eq!(machine.inspect().view(), View::new(1));
 
@@ -55,7 +55,7 @@ fn far_future_lqc_reanchors_a_lagging_machine() {
     let inspection = machine.inspect();
     assert!(
         inspection.finality_floor() >= View::new(300),
-        "far-future L-QC did not re-anchor: floor {} view {}",
+        "a far-future L-QC must re-anchor the machine: floor {} view {}",
         inspection.finality_floor(),
         inspection.view()
     );
@@ -63,10 +63,9 @@ fn far_future_lqc_reanchors_a_lagging_machine() {
 
 #[test]
 fn future_vote_flood_does_not_starve_reanchoring_lqcs() {
-    // The n=50 straggler wedge: a node far behind the cluster receives a flood of
-    // future-view votes that fills the bounded future index before the once-per-view
-    // L-QC arrives. Finality evidence must still be admissible: rejecting it leaves
-    // the node deaf forever, since only an anchor can drain the future index.
+    // A node far behind the cluster receives enough future-view votes to fill the bounded future
+    // index before the once-per-view L-QC arrives. The L-QC must still be admitted, because only a
+    // new anchor drains the future index and a node that rejected it would never catch up.
     let limits = TEST_RESOURCES
         .with_max_inflight_verifications(NZUsize!(3))
         .with_max_future_view_distance(64)
@@ -88,8 +87,7 @@ fn future_vote_flood_does_not_starve_reanchoring_lqcs() {
         machine.verify(&verification, true, Until::CursorAdvance);
     }
 
-    // The re-anchoring L-QC arrives after the flood. It must be admitted and must
-    // advance the machine, not be rejected for a full future index.
+    // The re-anchoring L-QC arrives after the flood and must be admitted and advance the machine.
     let proposed = leader(&machine, 60);
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &proposed, signer))
@@ -115,7 +113,7 @@ fn future_vote_flood_does_not_starve_reanchoring_lqcs() {
     let inspection = machine.inspect();
     assert!(
         inspection.finality_floor() >= View::new(60),
-        "admitted L-QC did not re-anchor: floor {} view {}",
+        "an admitted L-QC must re-anchor the machine: floor {} view {}",
         inspection.finality_floor(),
         inspection.view()
     );
@@ -143,12 +141,14 @@ fn producer_saturation_preserves_critical_and_proof_admission() {
                 .participants(6)
                 .resources(resources)
                 .start();
+
+            // DA certificates fill either the verification jobs or the artifact cache.
             let mut saturated = false;
             for header in frontier_chain(&machine, 32) {
                 let artifact = Artifact::DaCertificate(symbolic_da_certificate(header, 0));
                 let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
                 let StepStatus::Observed(results) = step.status() else {
-                    panic!("one observed certificate");
+                    panic!("one observed certificate must return an observation result");
                 };
                 if results[0].status() == ObservationStatus::Rejected(rejection) {
                     saturated = true;
@@ -157,12 +157,15 @@ fn producer_saturation_preserves_critical_and_proof_admission() {
                 assert_eq!(results[0].status(), ObservationStatus::Scheduled);
             }
             assert!(saturated);
+
+            // A view message and each self-certifying view proof are still scheduled within
+            // both bounds.
             let message = Artifact::NoVote(no_vote(&machine, View::new(1), 0));
             let proof = self_certifying_view_proofs(&machine, View::new(2))[proof].clone();
             for artifact in [message, proof] {
                 let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
                 let StepStatus::Observed(results) = step.status() else {
-                    panic!("one observed view artifact");
+                    panic!("one observed view artifact must return an observation result");
                 };
                 assert_eq!(results[0].status(), ObservationStatus::Scheduled);
                 assert!(machine.inspect().cached_artifacts() <= cache);
@@ -181,6 +184,8 @@ fn verification_capacity_does_not_starve_self_certifying_view_proofs() {
             .profile();
         let (mut machine, _) = start_profile(profile);
 
+        // The no-vote fills the verification capacity open to view messages, so the nullify is
+        // rejected.
         let first = machine
             .step(cohort::<Sha256, _>(vec![Artifact::NoVote(no_vote(
                 &machine,
@@ -208,6 +213,7 @@ fn verification_capacity_does_not_starve_self_certifying_view_proofs() {
                     == ObservationStatus::Rejected(Rejection::VerificationJobsFull)
         ));
 
+        // A self-certifying view proof is still scheduled.
         let artifact = self_certifying_view_proofs(&machine, View::new(2))[proof].clone();
         let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
         assert!(matches!(
@@ -238,6 +244,8 @@ fn artifact_capacity_does_not_starve_self_certifying_view_proofs() {
             .resources(resources)
             .start();
         let view = View::new(1);
+
+        // Ordinary view messages fill every cache slot open to them.
         let mut artifacts = (0..6)
             .map(|signer| Artifact::NoVote(no_vote(&machine, view, signer)))
             .collect::<Vec<_>>();
@@ -256,6 +264,7 @@ fn artifact_capacity_does_not_starve_self_certifying_view_proofs() {
         assert_eq!(inspection.cached_artifacts(), 6);
         assert_eq!(inspection.future_artifacts(), 0);
 
+        // Two reserved local signatures take cache slots of their own.
         let round = Round::new(machine.profile().protocol().epoch(), view);
         machine
             .reserve_test_effect(DurableEffect::Sign(SignEffect::new(Arc::from([
@@ -265,6 +274,7 @@ fn artifact_capacity_does_not_starve_self_certifying_view_proofs() {
             .unwrap();
         assert_eq!(machine.local_artifact_reservations(), 2);
 
+        // A self-certifying view proof still fits, and its slot covers its durable publication.
         let artifact = self_certifying_view_proofs(&machine, View::new(2))[proof].clone();
         let step = machine
             .step(cohort::<Sha256, _>(vec![artifact.clone()]))
@@ -304,6 +314,8 @@ fn proof_capacity_does_not_invalidate_reserved_local_completion() {
         .resources(resources)
         .start();
     let view = View::new(1);
+
+    // Ordinary nullifies and a self-certifying view proof are scheduled.
     let ordinary = (0..6)
         .map(|signer| Artifact::Nullify(nullify(&machine, view, signer)))
         .collect();
@@ -322,6 +334,7 @@ fn proof_capacity_does_not_invalidate_reserved_local_completion() {
             if results[0].status() == ObservationStatus::Scheduled
     ));
 
+    // A reserved no-vote signature takes a cache slot, and a second proof fills the cache.
     let round = Round::new(machine.profile().protocol().epoch(), view);
     let reserved = machine
         .reserve_test_effect(DurableEffect::sign(SignRequest::NoVote { round }))
@@ -341,6 +354,7 @@ fn proof_capacity_does_not_invalidate_reserved_local_completion() {
         resources.max_cached_artifacts()
     );
 
+    // The signed no-vote still lands in its reserved slot and becomes ready.
     let artifact = Artifact::NoVote(no_vote(&machine, view, 5));
     let id = artifact.id::<Sha256>();
     let completed = machine
@@ -389,7 +403,9 @@ fn assert_pinning_preserves_honest_progress(
     chain: ChainId,
     pin: impl Fn(TransactionBlockHeader<Digest>) -> Artifact<FnDsa, Digest>,
 ) {
+    // Keep the withheld fork far enough ahead that it cannot intersect the honest run.
     const PINNED_HEIGHT: u64 = 1 << 40;
+
     let (mut machine, _) = Harness::validator(5).participants(6).start();
     let protocol = machine.profile().protocol().clone();
     let flood = 2 * machine.profile().resources().max_cached_artifacts() as u64;
@@ -408,7 +424,7 @@ fn assert_pinning_preserves_honest_progress(
         let (status, capabilities) = admit(&mut machine, pin(header));
         assert!(
             !capabilities.has(|capability| capability.is_quarantine()),
-            "a linked run of headers proves no fault"
+            "a linked run of headers must prove no fault"
         );
         if status != ObservationStatus::Scheduled {
             break;
@@ -468,17 +484,18 @@ fn assert_honest_progress(machine: &mut TestMachine, pinned: usize) {
             && vote_statuses.iter().all(scheduled)
             && aggregated
             && scheduled(&honest_status),
-        "{pinned} pinned artifacts from one participant starve honest admission: nullifications \
-         {proof_statuses:?} reach view {view}; view {view} proposal {proposal_status:?}, votes \
-         {vote_statuses:?}, V-QC aggregation {aggregated}; chain {} block {honest_status:?}",
+        "honest admission must survive {pinned} pinned artifacts from one participant: \
+         nullifications {proof_statuses:?} reach view {view}, view {view} proposal \
+         {proposal_status:?}, votes {vote_statuses:?}, V-QC aggregation {aggregated}, chain {} \
+         block {honest_status:?}",
         honest_chain.get(),
     );
 }
 
 #[test]
 fn a_byzantine_producer_holds_at_most_its_height_window() {
-    // The worst in-window case: the producer of chain 1 forks at every height of its window, more
-    // times than a position keeps.
+    // The producer of chain 1 forks at every height of its window, more times than a position
+    // keeps. This is the most a producer can pin inside its window.
     let (mut machine, _) = Harness::validator(5).participants(6).start();
     let protocol = machine.profile().protocol().clone();
     let chain = ChainId::new(1);
@@ -508,12 +525,15 @@ fn a_byzantine_producer_holds_at_most_its_height_window() {
                 Capability::Verify(job) => Some(job.clone()),
                 _ => None,
             })
-            .expect("in-window forks enter verification");
+            .expect("in-window forks must enter verification");
         machine.verify(&job, true, Until::CursorAdvance);
     }
+
+    // A fork one height past the window is rejected.
     let (beyond, _) = admit(&mut machine, fork(window + 1, 0));
     assert_eq!(beyond, ObservationStatus::Rejected(Rejection::FutureHeight));
 
+    // The cache holds one position's worth of forks per height, and honest work still progresses.
     let pinned = machine.inspect().cached_artifacts();
     assert_eq!(pinned, VERIFIED_BLOCKS_PER_HEIGHT * window as usize);
     assert_honest_progress(&mut machine, pinned);
@@ -538,8 +558,8 @@ fn a_deep_pipeline_producer_holds_at_most_its_height_window() {
     let protocol = machine.profile().protocol().clone();
     let producer = protocol.producer(chain).unwrap();
 
-    // Withhold the bodies of a single linked run. This pins the headers without
-    // producing equivocation evidence that would cause the voter to block the peer.
+    // One linked run with withheld bodies pins every header in the window without proving
+    // equivocation, so the producer is never quarantined.
     let mut parent = protocol.genesis().tips()[chain.index()].digest();
     for height in 1..=window {
         let header = TransactionBlockHeader::new(
@@ -553,7 +573,11 @@ fn a_deep_pipeline_producer_holds_at_most_its_height_window() {
         parent = header.digest::<Sha256>();
         let block = SignedTransactionBlock::new(header, attestation(producer.get()));
         let (status, effects) = admit(&mut machine, Artifact::TransactionBlock(block));
-        assert_eq!(status, ObservationStatus::Scheduled, "height {height}");
+        assert_eq!(
+            status,
+            ObservationStatus::Scheduled,
+            "height {height} must be scheduled"
+        );
         assert!(!effects.has(|effect| effect.is_quarantine()));
     }
     let pinned = machine.inspect().cached_artifacts();
@@ -580,8 +604,8 @@ fn byzantine_producer_cannot_pin_the_artifact_cache() {
 
 #[test]
 fn byzantine_da_voter_cannot_pin_the_artifact_cache() {
-    // Any participant may DA-vote on any chain. The flood targets the chain the observing node
-    // produces, the one chain whose votes it keeps.
+    // Any participant may DA-vote on any chain. The flood targets chain 5 because validator 5
+    // produces it and keeps DA votes only for its own chain.
     let chain = ChainId::new(5);
     let voter = 3;
     assert_ne!(
@@ -732,7 +756,7 @@ fn forged_pending_blocks_cannot_crowd_out_the_honest_block() {
             ) => Some((*id, *observation, Arc::clone(block), *custodied)),
             _ => None,
         })
-        .expect("the verified honest block routes to its chain plane");
+        .expect("the verified honest block must route to its chain plane");
     let opened = offer_eligible(&mut machine, chain.get(), &[routed]);
     let mut choices = Vec::new();
     drain_da_choices(&mut machine, opened, &mut choices);

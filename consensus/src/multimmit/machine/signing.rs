@@ -13,6 +13,7 @@ use crate::multimmit::scheme::Scheme;
 use commonware_cryptography::Digest;
 use std::{collections::BTreeMap, sync::Arc};
 
+/// One reserved signing subject and the generation of its issued capability, if any.
 #[derive(Clone, Debug)]
 struct ReservationEntry<Sj> {
     subject: Sj,
@@ -79,7 +80,7 @@ impl<Sj: Eq> ReservationBook<Sj> {
 
     /// Issues a volatile capability for the durable reservation.
     ///
-    /// The first issue wins: a later call keeps the generation already issued.
+    /// The first issue wins, so a later call keeps the generation already issued.
     pub(crate) fn issue(
         &mut self,
         id: u64,
@@ -190,7 +191,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             .map_err(ChainError::Reservation)
     }
 
-    /// Returns whether the DA signing choice of `effect` was issued as `issued`; other signing
+    /// Returns whether the DA signing choice of `effect` was issued as `issued`. Other signing
     /// effects hold no choice and always match.
     pub(crate) fn signing_issued(
         &self,
@@ -259,6 +260,7 @@ mod tests {
 
     #[test]
     fn failed_completions_preserve_the_exact_issued_reservation() {
+        // Issuing requires a reservation, and completing before any issue keeps the reservation.
         let mut book = ReservationBook::new(1);
         assert_eq!(
             book.issue(7, Generation::new(3)),
@@ -272,11 +274,16 @@ mod tests {
         );
         assert_eq!(book.len(), 1);
         assert_eq!(book.issued_subject(7, Generation::new(3)), None);
+
+        // The first issue fixes the generation, and later issues keep it.
         book.issue(7, Generation::new(3)).unwrap();
         for generation in [2, 3, 4] {
             book.issue(7, Generation::new(generation)).unwrap();
             assert!(book.is_issued(7, Generation::new(3), &"subject"));
         }
+
+        // A completion with the wrong subject or generation keeps the reservation, and the exact
+        // completion removes it.
         assert_eq!(
             book.complete(7, Generation::new(3), &"other"),
             Err(ReservationError::Conflict)
@@ -295,6 +302,7 @@ mod tests {
             Err(ReservationError::Missing)
         );
 
+        // Replay checks the subject without an issued capability.
         book.reserve(8, "replayed").unwrap();
         assert_eq!(
             book.replay_complete(8, &"other"),
@@ -307,15 +315,19 @@ mod tests {
 
     #[test]
     fn reservations_replay_restart_and_saturate_exactly() {
+        // The book saturates at its capacity and rejects a conflicting subject for a held id.
         let mut book = ReservationBook::new(2);
         book.reserve(7, "first").unwrap();
         book.reserve(8, "second").unwrap();
         assert_eq!(book.reserve(9, "third"), Err(ReservationError::Full));
         assert_eq!(book.reserve(7, "conflict"), Err(ReservationError::Conflict));
 
+        // A completion in the issuing generation succeeds.
         book.issue(7, Generation::new(3)).unwrap();
         book.complete(7, Generation::new(3), &"first").unwrap();
 
+        // After a restart, a reinstalled reservation is issued and completed in the new
+        // generation.
         let mut restarted = ReservationBook::new(2);
         restarted.reserve(8, "second").unwrap();
         restarted.issue(8, Generation::new(4)).unwrap();
@@ -324,6 +336,7 @@ mod tests {
             .unwrap();
         assert_eq!(restarted.len(), 0);
 
+        // Replay consumes a journaled reservation without issuing it.
         let mut replayed = ReservationBook::new(1);
         replayed.reserve(11, "journaled").unwrap();
         replayed.replay_complete(11, &"journaled").unwrap();

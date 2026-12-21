@@ -55,14 +55,16 @@ fn vqc_parent_hashes_each_large_value_once() {
 
     CountingHasher::reset();
     let id = views.retain_vqc_parent::<CountingHasher>(&parent).unwrap();
-    // The third hash is the history commitment a child proposal names, which validation derives
-    // once so proposal checks never recompute it.
+
+    // The third hash is the history commitment a child proposal names. Validation derives it once
+    // so proposal checks never recompute it.
     assert_eq!(
         CountingHasher::count(),
         3,
-        "parent retention should hash the certificate, leader, and child history once each"
+        "parent retention must hash the certificate, leader, and child history once each"
     );
 
+    // Retaining the same parent again hashes nothing.
     CountingHasher::reset();
     assert_eq!(
         views
@@ -72,6 +74,7 @@ fn vqc_parent_hashes_each_large_value_once() {
     );
     assert_eq!(CountingHasher::count(), 0);
 
+    // A decoded copy with the same wire encoding is a separate allocation, so it hashes again.
     let decoded = Arc::new(
         Artifact::decode_cfg(
             parent.encode(),
@@ -79,7 +82,6 @@ fn vqc_parent_hashes_each_large_value_once() {
         )
         .unwrap(),
     );
-    // Compare the wire encodings of the symbolic artifacts.
     assert_eq!(decoded.encode(), parent.encode());
     assert!(!Arc::ptr_eq(&decoded, &parent));
     CountingHasher::reset();
@@ -89,6 +91,7 @@ fn vqc_parent_hashes_each_large_value_once() {
     );
     assert_eq!(CountingHasher::count(), 3);
 
+    // A retired parent hashes again when it returns.
     assert_eq!(views.retire_parents_through(View::new(2), None), [id]);
     CountingHasher::reset();
     assert_eq!(
@@ -97,6 +100,7 @@ fn vqc_parent_hashes_each_large_value_once() {
     );
     assert_eq!(CountingHasher::count(), 3);
 
+    // A different V-QC hashes as a new parent.
     let proposed = leader(&machine, 1);
     let messages = (0..5)
         .map(|signer| ViewMessage::Vote(view_vote(&machine, &proposed, signer)))
@@ -111,6 +115,7 @@ fn vqc_parent_hashes_each_large_value_once() {
 
 #[test]
 fn verified_lqc_reuses_its_exact_parent_projection() {
+    // Validate an L-QC off the machine and keep its derived projection.
     let source = Machine::new(Harness::observer().participants(6).depth(4).profile());
     let block = leader(&source, 1);
     let votes = (0..5)
@@ -140,6 +145,8 @@ fn verified_lqc_reuses_its_exact_parent_projection() {
     .unwrap();
     let mut machine = Machine::<CountingHasher, FnDsa>::new(profile);
 
+    // Applying the L-QC with that validation hashes nothing and keeps and forwards the same
+    // projection. An equal copy in another allocation has no projection.
     CountingHasher::reset();
     machine
         .apply_finality(Observation::new(1, 0), Arc::clone(&proof), Some(validated))
@@ -191,13 +198,13 @@ fn verified_vqc_reuses_validation_derivations() {
     assert_eq!(
         CountingHasher::count(),
         0,
-        "ready V-QC observation should reuse off-thread validation derivations"
+        "a ready V-QC observation must reuse off-thread validation derivations"
     );
     views.retain_vqc_parent::<CountingHasher>(&parent).unwrap();
     assert_eq!(
         CountingHasher::count(),
         0,
-        "anchor installation should reuse the observed certificate's validated parent"
+        "anchor installation must reuse the observed certificate's validated parent"
     );
 }
 
@@ -212,6 +219,8 @@ fn signed_batch_hash_calls(batch_items: usize) -> usize {
     )
     .unwrap();
     let mut machine = Machine::<CountingHasher, FnDsa>::new(profile);
+
+    // Start the machine and acknowledge every startup journal write.
     let mut step = machine.step(Input::Start).unwrap();
     loop {
         let jobs = step
@@ -230,6 +239,7 @@ fn signed_batch_hash_calls(batch_items: usize) -> usize {
         }
     }
 
+    // Reserve one DA vote signature per chain as a single batch.
     let mut requests = Vec::with_capacity(batch_items);
     let mut artifacts = Vec::with_capacity(batch_items);
     for chain in 0..batch_items {
@@ -264,6 +274,9 @@ fn signed_batch_hash_calls(batch_items: usize) -> usize {
         })
         .expect("the signing batch must be issued");
 
+    // Count the hashes from the completion through the machine-owned work that follows. The
+    // completion stages the batch, and that work runs the durable transition that identifies
+    // every artifact.
     CountingHasher::reset();
     machine
         .step(Input::SigningCompleted(SigningCompletion::new(
@@ -271,8 +284,6 @@ fn signed_batch_hash_calls(batch_items: usize) -> usize {
             artifacts.iter().cloned().map(Arc::new).collect(),
         )))
         .unwrap();
-    // The completion stages the batch; the durable transition that identifies every artifact
-    // runs in the machine-owned work that follows, so both belong in the measured window.
     for _ in 0..1_000 {
         machine.poll(NonZeroUsize::MAX).unwrap();
         if !machine.work_remaining() {
@@ -299,12 +310,12 @@ fn signed_batch_identifies_each_artifact_once() {
     );
     assert_eq!(
         marginal, 4,
-        "each batch artifact costs a fixed number of hashes through the durable transition"
+        "each batch artifact must cost four hashes through the durable transition"
     );
 }
 
-/// Measures serial local V-QC admission, excluding fixture setup and worker preparation.
-/// Counts the hashes the core performs completing one locally aggregated V-QC.
+/// Counts the hashes the core performs to complete one locally aggregated V-QC, excluding fixture
+/// setup and worker preparation.
 fn local_vqc_completion_hashes(participants: usize, payloads: u32, extensions: u32) -> usize {
     let resources = ResourceLimits::new(
         NonZeroUsize::new(16 * 1024 * 1024).unwrap(),
@@ -317,6 +328,9 @@ fn local_vqc_completion_hashes(participants: usize, payloads: u32, extensions: u
         NonZeroUsize::new(128).unwrap(),
         NonZeroUsize::new(64).unwrap(),
     );
+
+    // Size the pipeline depth and extension bound to spread `payloads` and `extensions` across
+    // the chains.
     let pipeline_depth = payloads.div_ceil(participants as u32).max(2);
     let extension_bound = extensions.div_ceil(participants as u32).max(1);
     let protocol = TestConfig::new(participants)
@@ -333,6 +347,8 @@ fn local_vqc_completion_hashes(participants: usize, payloads: u32, extensions: u
         Profile::with_limits(protocol.clone(), Role::Observer, tuning, resources).unwrap(),
     );
     let codec = protocol.codec_config();
+
+    // Build a leader block and a vote body that carry those payloads and extensions.
     let empty = leader(&source, 1);
     let proposed = LeaderBlock::new(
         empty.round(),
@@ -380,6 +396,8 @@ fn local_vqc_completion_hashes(participants: usize, payloads: u32, extensions: u
         codec,
     )
     .unwrap();
+
+    // Admit the leader block and a quorum of votes until the machine issues one V-QC aggregation.
     let profile = Profile::with_limits(protocol, Role::Observer, tuning, resources).unwrap();
     let mut runner = Driver::<CountingHasher, FnDsa>::new(profile);
     let start = runner.submit(Input::Start).unwrap();
@@ -413,7 +431,9 @@ fn local_vqc_completion_hashes(participants: usize, payloads: u32, extensions: u
             }
         }
     }
-    let aggregate = aggregate.expect("a unanimous transcript reserves a view certificate");
+    let aggregate = aggregate.expect("a unanimous transcript must reserve a V-QC aggregation");
+
+    // Prepare the completion off the machine, then count the hashes of applying it.
     let certificate = vqc(&source, proposed, &aggregate.messages().collect::<Vec<_>>());
     let id = Artifact::Vqc(certificate.clone()).id::<Sha256>();
     let completion =
@@ -429,15 +449,16 @@ fn local_vqc_completion_hashes(participants: usize, payloads: u32, extensions: u
     calls
 }
 
-// Host-time measurements of this completion at deployment scale are the
-// `vqc_completion` machine benchmarks.
+/// Completing a locally aggregated V-QC must keep the serial hashing that worker preparation
+/// leaves below a fixed budget. The `vqc_completion` machine benchmarks time the same completion
+/// at deployment scale.
 #[test]
 fn local_vqc_serial_completion_cost() {
     let calls = local_vqc_completion_hashes(6, 0, 0);
     assert_eq!(
         local_vqc_completion_hashes(6, 0, 0),
         calls,
-        "completion hashing is deterministic"
+        "completion hashing must be deterministic"
     );
     assert!(
         calls < 28,
@@ -500,6 +521,6 @@ fn verified_vqc_finality_reuses_the_derived_leader_digest() {
     );
     assert!(
         recomputed > derived,
-        "the recovery path derives the digests the compute pool would have supplied"
+        "the recovery path must hash more to derive the digests the compute pool would supply"
     );
 }

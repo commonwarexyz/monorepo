@@ -38,8 +38,8 @@ pub(crate) enum Input<S: Scheme, D: Digest> {
     RecoveryComplete,
     /// Observe one bounded cohort of decoded, untrusted artifacts with their identifiers.
     ///
-    /// Identifiers hash the full encoding, so ingress computes them once on its own task
-    /// rather than re-hashing multi-kilobyte certificates on the voter loop.
+    /// Identifiers hash the full encoding, so ingress computes them once on its own task and keeps
+    /// hashing multi-kilobyte certificates off the voter loop.
     Observe(Vec<IdentifiedArtifact<S, D>>),
     /// Complete one machine-issued verification job.
     Verified(VerificationCompletion<S, D>),
@@ -67,14 +67,14 @@ pub(crate) enum Input<S: Scheme, D: Digest> {
     ProductionTimerFired(ProductionTimer<D>),
     /// Allow the proposal of one view this node leads.
     PaceFired(ViewTimer),
-    /// Complete one recovery or aggregation job, which stages a durable change.
+    /// Complete one recovery or aggregation job.
     Crypto(CryptoCompletion<S, D>),
 }
 
 /// One producer chain's eligible DA-vote run, offered by its chain plane.
 ///
-/// An offer is not an [`Input`]: the core applies it at once through `CoreState::offer`, outside
-/// the lanes, and the machine checks its generation.
+/// Offers bypass [`Input`] and its lanes. The core applies each one at once through
+/// `CoreState::offer`, and the machine checks its generation.
 #[derive(Clone, Debug)]
 pub(crate) struct DaVotesOffer<S: Scheme, D: Digest> {
     /// The process generation the plane ran under.
@@ -119,13 +119,13 @@ pub(crate) enum Rejection {
     ArtifactTooLarge,
     /// Uncertified traffic is too far ahead of the current view.
     FutureView,
-    /// A producer block or data-availability vote is too far above its chain's certified height.
+    /// A producer block or DA vote is too far above its chain's certified height.
     FutureHeight,
-    /// A data-availability vote this node cannot use: it does not recover the vote's chain's
-    /// certificates, or it holds no verified producer block for the vote's header.
+    /// A DA vote this node cannot use, because it does not recover the vote's chain's
+    /// certificates or holds no verified producer block for the vote's header.
     Unsolicited,
-    /// The chain position already retains its bound for this artifact: the signer's
-    /// data-availability vote, or the most verified producer blocks.
+    /// The chain position already holds its limit of this artifact kind. The limit is the
+    /// signer's one DA vote, or the maximum number of verified producer blocks.
     PositionFull,
     /// The bounded future-view index is full.
     FutureArtifactsFull,
@@ -140,8 +140,8 @@ pub(crate) enum Rejection {
 }
 
 impl Rejection {
-    /// Returns whether the rejection reflects local admission capacity rather than the artifact:
-    /// the same artifact may be admitted once capacity frees.
+    /// Returns whether the rejection reflects local admission capacity and not the artifact itself.
+    /// The same artifact may be admitted once capacity frees.
     pub(crate) const fn is_capacity(&self) -> bool {
         matches!(
             self,
@@ -164,8 +164,8 @@ pub(crate) struct ObservationResult<D: Digest> {
 impl<D: Digest> ObservationResult<D> {
     /// Returns the artifact identifier when canonical hashing was required.
     ///
-    /// Rejections made by cheap context, participant, view-distance, or byte-bound checks do not hash
-    /// the artifact and therefore return `None`.
+    /// Rejections by the cheap context, participant, view-distance, or byte-bound checks skip
+    /// hashing the artifact and return `None`.
     #[cfg(test)]
     pub(crate) const fn id(self) -> Option<ArtifactId<D>> {
         self.id
@@ -224,7 +224,9 @@ pub(crate) type StepParts<S, D> = (Capabilities<S, D>, Vec<Activity<S, D>>);
 /// Bounded capabilities emitted while polling core-owned semantic work.
 #[derive(Clone, Debug)]
 pub(crate) struct PollResult<S: Scheme, D: Digest> {
+    /// Capabilities in deterministic issuance order.
     pub(crate) capabilities: Capabilities<S, D>,
+    /// Non-authoritative activities this poll authorizes.
     pub(crate) activities: Vec<Activity<S, D>>,
     /// Vote-pass lifecycle events for tracing. They never influence protocol decisions.
     pub(crate) vote_builds: VoteBuilds,
@@ -261,8 +263,11 @@ impl<S: Scheme, D: Digest> PollResult<S, D> {
 /// Result of one deterministic machine step.
 #[derive(Clone, Debug)]
 pub(crate) struct Step<S: Scheme, D: Digest> {
+    /// The input classification.
     pub(crate) status: StepStatus<D>,
+    /// Capabilities in deterministic issuance order.
     pub(crate) capabilities: Capabilities<S, D>,
+    /// Non-authoritative activities this step authorizes.
     pub(crate) activities: Vec<Activity<S, D>>,
     /// Placement final-sweep halts recorded during this step, for telemetry.
     pub(crate) placement_halts: PlacementHalts,

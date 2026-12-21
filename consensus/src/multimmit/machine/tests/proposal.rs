@@ -49,6 +49,8 @@ use std::{sync::Arc, time::Duration};
 fn vqc_does_not_supersede_a_vote_needed_for_lqc() {
     let (mut machine, _) = Harness::observer().participants(6).start();
     let proposed = leader(&machine, 1);
+
+    // Queue a durable broadcast of signer 0's view-one vote.
     let vote = Arc::new(Artifact::Vote(view_vote(&machine, &proposed, 0)));
     let reserved = machine
         .reserve_test_effect(DurableEffect::broadcast(vote))
@@ -56,6 +58,7 @@ fn vqc_does_not_supersede_a_vote_needed_for_lqc() {
     let vote_id = queued_effect_id(&reserved);
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
+    // A V-QC for view one leaves that vote in the outbox, since an L-QC may still need it.
     let certificate = Artifact::Vqc(view_one_vqc(&machine));
     let verification = observe(&mut machine, certificate);
     let mut step = machine.verify(&verification, true, Until::CursorAdvance);
@@ -84,8 +87,8 @@ fn a_skipped_view_must_be_nullified_even_after_retirement() {
     // Adjacent views leave no gap.
     assert!(views.gap_is_nullified(View::new(1), View::new(2)));
 
-    // View 1 is retired without ever being nullified: a view-3 proposal parented at view 1 skips
-    // view 2, and a view-2 proposal parented at genesis skips view 1.
+    // View 1 is retired without ever being nullified. A view-2 proposal parented at genesis skips
+    // view 1, and a view-3 proposal parented at view 1 skips view 2.
     views.retire_transitions_through(View::new(1));
     assert!(
         !views.gap_is_nullified(View::zero(), View::new(2)),
@@ -106,7 +109,7 @@ fn a_skipped_view_must_be_nullified_even_after_retirement() {
     assert!(views.gap_is_nullified(View::zero(), View::new(2)));
     assert!(
         !views.gap_is_nullified(View::zero(), View::new(3)),
-        "view 2 is still not nullified"
+        "view 2 must stay unskippable until it is nullified"
     );
 }
 
@@ -115,6 +118,7 @@ fn vqc_anchor_does_not_nullify_its_own_view() {
     let profile = Harness::validator(3).participants(6).profile();
     let (mut machine, _) = start_profile(profile);
 
+    // A V-QC for view one enters view two.
     let certificate = view_one_vqc(&machine);
     let verification = observe(&mut machine, Artifact::Vqc(certificate));
     let mut step = machine.verify(&verification, true, Until::CursorAdvance);
@@ -126,6 +130,7 @@ fn vqc_anchor_does_not_nullify_its_own_view() {
     }
     assert_eq!(machine.inspect().view(), View::new(2));
 
+    // A view-two proposal parented at genesis skips view one, so the machine queues no vote for it.
     let stale = leader(&machine, 2);
     let signer = machine.profile().protocol().leader(View::new(2));
     let verification = observe(
@@ -155,6 +160,7 @@ fn proposal_anchor_prefers_more_accounted_messages() {
     let config = machine.profile().codec();
     let proposed = leader(&machine, 1);
 
+    // The fuller V-QC accounts for six messages, four votes and two NoVotes.
     let votes = (0..4)
         .map(|signer| view_vote(&machine, &proposed, signer))
         .collect::<Vec<_>>();
@@ -180,6 +186,7 @@ fn proposal_anchor_prefers_more_accounted_messages() {
     )
     .unwrap();
 
+    // The smaller V-QC accounts for five, three votes and two conflicting votes.
     let votes = (0..3)
         .map(|signer| view_vote(&machine, &proposed, signer))
         .collect::<Vec<_>>();
@@ -215,6 +222,7 @@ fn proposal_anchor_prefers_more_accounted_messages() {
     )
     .unwrap();
 
+    // Both are retained as parents, and only the smaller one was forwarded.
     let fuller_certificate = fuller.clone();
     let fuller = Arc::new(Artifact::Vqc(fuller));
     let smaller = Arc::new(Artifact::Vqc(smaller));
@@ -224,6 +232,8 @@ fn proposal_anchor_prefers_more_accounted_messages() {
     machine.views.observe_forwarded::<Sha256>(&smaller);
     machine.views.retire_forwarded_through(View::new(1));
 
+    // The view-one nullification enters view two. Its leader anchors the proposal at the fuller
+    // V-QC.
     let nullification = symbolic_nullification(&machine, View::new(1), 0);
     let nullification = observe(&mut machine, Artifact::Nullification(nullification));
     let forwarding = machine
@@ -283,17 +293,20 @@ fn a_proposal_after_retention_recovers_the_exact_lost_parent() {
             }
             _ => None,
         })
-        .expect("scheduled leader proposes");
+        .expect("the scheduled view-6 leader must reserve a proposal");
+
+    // The follower holds the proposal until its parent arrives.
     let proposal = SignedLeaderBlock::new(request.block().clone(), attestation(0));
     let job = observe(&mut follower, Artifact::LeaderBlock(proposal.clone()));
     let step = follower.verify(&job, true, Until::CursorAdvance);
     follower.drain_persisting(step);
     assert_eq!(follower.inspect().waiting_artifacts(), 1);
 
-    // Only the bytes the leader would now transmit can unblock this proposal.
+    // The leader attaches the exact parent to its proposal frame, within the frame bound, since
+    // only that parent can unblock the follower.
     assert!(
         request.attach_parent(),
-        "the exact parent is no longer being retried"
+        "the proposal must attach its exact parent"
     );
     let parent = request.parent().exact().unwrap();
     assert_eq!(parent.as_ref(), &exact);
@@ -307,6 +320,8 @@ fn a_proposal_after_retention_recovers_the_exact_lost_parent() {
                 .unwrap()
                 .max_consensus_frame_bytes()
     );
+
+    // Delivering the attached parent unblocks the proposal, and the follower votes for it.
     let job = observe(&mut follower, Artifact::Vqc(exact));
     let step = follower.verify(&job, true, Until::CursorAdvance);
     let effects = follower.drain_persisting(step);
@@ -327,6 +342,7 @@ fn proposal_frontier_survives_retention_and_restart() {
     let (mut machine, _) = start_profile(profile.clone());
     let mut proposal_reserved = false;
 
+    // A view-one V-QC anchors the frontier.
     let anchor = Artifact::Vqc(view_one_vqc(&machine));
     let anchor_id = match &anchor {
         Artifact::Vqc(certificate) => certificate.id::<Sha256>(),
@@ -341,6 +357,8 @@ fn proposal_frontier_survives_retention_and_restart() {
         step = machine.persist(&job, Until::CursorAdvance);
     }
 
+    // Nullifications through view five retire early views, and the view-six leader reserves its
+    // proposal.
     for view in 2..target.get() {
         let certificate =
             Artifact::Nullification(symbolic_nullification(&machine, View::new(view), view));
@@ -368,9 +386,10 @@ fn proposal_frontier_survives_retention_and_restart() {
         Some(Artifact::Vqc(certificate)) if certificate.id::<Sha256>() == anchor_id));
     assert!(
         proposal_reserved,
-        "the target leader never reserved its proposal"
+        "the target leader must reserve its proposal"
     );
 
+    // Recovery reissues the proposal signing request.
     let mut restored =
         Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
@@ -419,6 +438,8 @@ fn retired_vqc_provider_indexes_match_retained_artifacts() {
         .profile();
     let (mut machine, _) = start_profile(profile);
     let mut first = None;
+
+    // After each V-QC admission, every provider index names a retained artifact that provides it.
     for view in 1..=16 {
         let block = leader(&machine, view);
         let messages = (0..5)
@@ -445,6 +466,8 @@ fn retired_vqc_provider_indexes_match_retained_artifacts() {
             }
         }
     }
+
+    // The first V-QC and its indexes are retired.
     let (id, certificate) = first.unwrap();
     assert!(!machine.store.artifacts.contains_key(&id));
     assert!(!machine.store.vqcs.contains_key(&certificate));
@@ -487,7 +510,10 @@ fn retired_leader_dependencies_plateau() {
         .iter()
         .filter(|dependency| matches!(dependency, Dependency::Leader { .. }))
         .count();
-    assert!(retained <= 4, "retained {retained} leader dependencies");
+    assert!(
+        retained <= 4,
+        "at most four leader dependencies must stay retained, found {retained}"
+    );
 }
 
 #[test]
@@ -513,6 +539,7 @@ fn proposal_includes_the_da_voted_frontier_by_default() {
     )
     .unwrap();
 
+    // DA-vote height one, certify it, then DA-vote height two.
     let first_choice = validate_block(&mut machine, first.clone(), 1);
     machine.persist(&first_choice.persist_job(), Until::CursorAdvance);
     let certificate = symbolic_da_certificate(first, 0);
@@ -522,6 +549,8 @@ fn proposal_includes_the_da_voted_frontier_by_default() {
     let second_choice = validate_block(&mut machine, second.clone(), 1);
     machine.persist(&second_choice.persist_job(), Until::CursorAdvance);
 
+    // The endorsed proposal anchors at the certificate, and a tip-anchored proposal reaches the
+    // same block from the tip.
     let proposal = machine.chain.propose_chain(genesis).unwrap();
     assert_eq!(proposal.anchor(), &Anchor::Certificate(certificate));
     assert_eq!(proposal.payloads(), &[second.body_digest()]);
@@ -529,7 +558,7 @@ fn proposal_includes_the_da_voted_frontier_by_default() {
     machine.chain.proposal_policy = crate::multimmit::config::ProposalPolicy::TipAnchored;
     let anchored = machine.chain.propose_chain(genesis).unwrap();
     let Anchor::Certificate(held) = proposal.anchor() else {
-        unreachable!("the endorsed proposal anchors at the certificate");
+        unreachable!("the endorsed proposal must anchor at the certificate");
     };
     assert_eq!(anchored.anchor(), &Anchor::Tip(genesis));
     assert_eq!(
@@ -570,8 +599,9 @@ fn tip_anchored_proposal_keeps_a_certificate_its_tip_path_cannot_reach() {
 
 #[test]
 fn tip_anchored_proposal_falls_back_when_depth_bounds_the_tip_path() {
-    // Pipeline depth is d = 2, so with a certificate at tip + 1 and DA votes through tip + 3,
-    // the tip-anchored path stops at tip + 2 != tip + 3 and must fall back to the certificate.
+    // Pipeline depth is 2. With a certificate at tip + 1 and DA votes through tip + 3, the
+    // tip-anchored path stops at tip + 2, short of tip + 3, so it must fall back to the
+    // certificate.
     let mut machine = Machine::new(Harness::validator(0).participants(6).profile());
     assert_eq!(machine.profile().codec().pipeline_depth(), 2);
     let start = machine.step(Input::Start).unwrap();
@@ -603,6 +633,7 @@ fn tip_anchored_proposal_falls_back_when_depth_bounds_the_tip_path() {
     )
     .unwrap();
 
+    // DA-vote and certify height one, then DA-vote heights two and three as one run.
     let first_choice = validate_block(&mut machine, first.clone(), 1);
     machine.persist(&first_choice.persist_job(), Until::CursorAdvance);
     let certificate = symbolic_da_certificate(first, 0);
@@ -644,7 +675,7 @@ fn leader_proposal_choice_is_durable() {
     assert!(matches!(request.parent(), ProposalParent::Genesis));
 
     // Signing carries no signature out, so the request releases in the step that staged the
-    // choice; the acknowledgement must not repeat it.
+    // choice. The acknowledgement must not repeat it.
     let sign = sign_job(&started);
     let SignRequest::LeaderBlock(request) = sign_request(&sign) else {
         panic!("the staged proposal must be signed verbatim");
@@ -666,6 +697,7 @@ fn paced_leader_proposes_only_after_its_minimum_view_duration() {
     let duration = Duration::from_millis(100);
     let mut machine = Machine::new(Harness::validator(0).min_view_duration(duration).profile());
     let start = machine.step(Input::Start).unwrap();
+
     // Entering view one arms the pace timer, and the entry's acknowledgement chooses no proposal.
     let pace = start
         .find(|effect| match effect {
@@ -725,6 +757,7 @@ fn oversized_proposal_pass_resumes_at_item_boundaries() {
     let mut machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     machine.step(Input::Start).unwrap();
 
+    // Drive the proposal pass in small quanta until it yields a request.
     let quantum = 16;
     let mut turns = 0;
     let request = loop {
@@ -738,14 +771,20 @@ fn oversized_proposal_pass_resumes_at_item_boundaries() {
             break request;
         }
         assert!(!drive.complete);
-        assert!(turns < 64, "proposal construction failed to resume");
+        assert!(
+            turns < 64,
+            "proposal construction must finish within 64 quanta"
+        );
     };
 
     let SignRequest::LeaderBlock(request) = request else {
         panic!("the local leader must construct a proposal")
     };
     assert_eq!(request.block().proposals().len(), participants);
-    assert!(turns > 1, "the oversized pass completed in one quantum");
+    assert!(
+        turns > 1,
+        "the oversized pass must span more than one quantum"
+    );
 }
 
 #[test]
@@ -768,6 +807,9 @@ fn maximum_verified_batch_resumes_at_real_item_boundaries() {
         .retention(ViewDelta::new(batch_items as u64))
         .profile();
     let (mut machine, _) = start_profile(profile);
+
+    // One maximum-size cohort verifies into a single completion, and a filler barrier supplies a
+    // persistence acknowledgement to enqueue beside it.
     let artifacts = (1..=batch_items)
         .map(|view| leader_artifact(&machine, view as u64))
         .collect::<Vec<_>>();
@@ -788,6 +830,7 @@ fn maximum_verified_batch_resumes_at_real_item_boundaries() {
         .unwrap();
     let persistence = reserved.persist_job();
 
+    // Service the batch alongside due persistence, timer, and resolver controls.
     let mut composer = CoreState::new(machine).unwrap();
     let batch = composer.enqueue(Input::Verified(completion)).unwrap();
     let controls = enqueue_due_batch_controls(&mut composer, persistence.ack());
@@ -835,8 +878,8 @@ fn maximum_verified_batch_resumes_at_real_item_boundaries() {
     );
     assert_eq!(accepted, expected, "resume must preserve observation order");
     for (cycle, (_, lane)) in control_cycles.into_iter().zip(controls) {
-        let cycle = cycle.unwrap_or_else(|| panic!("{lane:?} was not serviced"));
-        assert!(cycle <= 1, "{lane:?} exceeded its one-cycle service bound");
+        let cycle = cycle.unwrap_or_else(|| panic!("{lane:?} must be serviced"));
+        assert!(cycle <= 1, "{lane:?} must be serviced within one cycle");
     }
 }
 
@@ -857,6 +900,7 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
         started = machine.persist(&job, Until::CursorAdvance);
     }
 
+    // Reserve one DA-vote signing batch with one item per chain.
     let mut requests = Vec::with_capacity(batch_items);
     let mut artifacts = Vec::with_capacity(batch_items);
     for chain in 0..batch_items {
@@ -896,6 +940,7 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
         })
         .expect("the exact signing batch must be issued before acknowledgement");
 
+    // Service the signed completion alongside due controls without exposing any prefix of it.
     let mut composer = CoreState::new(machine).unwrap();
     let batch = composer
         .enqueue(Input::SigningCompleted(SigningCompletion::new(
@@ -951,7 +996,7 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
         let admitted = expected.iter().filter(|id| local.contains_key(id)).count();
         assert!(
             admitted == 0 || admitted == expected.len(),
-            "an atomic signing batch exposed a partial prefix"
+            "an atomic signing batch must never expose a partial prefix"
         );
         if complete
             && persisted_batch
@@ -972,6 +1017,9 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
         "the exact id and ordered batch must be staged once"
     );
     assert!(accepted.is_empty(), "the staged batch must stay private");
+
+    // Acknowledge staged barriers in order. Only the covering acknowledgement can make this batch
+    // visible.
     let acknowledgements = composer
         .machine()
         .pipeline
@@ -984,8 +1032,7 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
         batch.job.events().iter().any(|event| {
             matches!(event.change(), Change::SignedArtifacts { sign, .. } if *sign == signing.issued().id())
         })
-    }).expect("the signed batch remains staged").job.last_cursor();
-    // Only the covering acknowledgement can make this batch visible.
+    }).expect("the signed batch must remain staged").job.last_cursor();
     for ack in acknowledgements {
         let ticket = composer.enqueue(Input::Persisted(ack)).unwrap();
         loop {
@@ -1006,15 +1053,18 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
         if ack.cursor() == covering {
             break;
         }
-        assert!(accepted.is_empty(), "a preceding barrier exposed the batch");
+        assert!(
+            accepted.is_empty(),
+            "a preceding barrier must not expose the batch"
+        );
     }
     assert_eq!(
         accepted, expected,
-        "self-admission order changed across resume"
+        "self-admission order must survive the resume"
     );
     for (cycle, (_, lane)) in control_cycles.into_iter().zip(controls) {
-        let cycle = cycle.unwrap_or_else(|| panic!("{lane:?} was not serviced"));
-        assert!(cycle <= 1, "{lane:?} exceeded its one-cycle service bound");
+        let cycle = cycle.unwrap_or_else(|| panic!("{lane:?} must be serviced"));
+        assert!(cycle <= 1, "{lane:?} must be serviced within one cycle");
     }
 }
 
@@ -1023,8 +1073,9 @@ fn signed_valid_proposal_durably_selects_direct_vote() {
     let mut machine = Machine::<Sha256, FnDsa>::new(Harness::validator(0).profile());
     let start = machine.step(Input::Start).unwrap();
     let started = machine.persist(&start.persist_job(), Until::CursorAdvance);
-    // The signing request releases with the step that stages the choice; its barrier still has
-    // to acknowledge before the signed proposal may publish.
+
+    // The signing request releases with the step that stages the choice. Its barrier must still
+    // acknowledge before the signed proposal may publish.
     let proposal_sign = sign_job(&started);
     machine.persist(&started.persist_job(), Until::CursorAdvance);
     let SignRequest::LeaderBlock(request) = sign_request(&proposal_sign) else {
@@ -1032,6 +1083,7 @@ fn signed_valid_proposal_durably_selects_direct_vote() {
     };
     let proposed = request.block().clone();
 
+    // The signed proposal publishes with its genesis parent once its barrier is acknowledged.
     let completed = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
             proposal_sign.issued(),
@@ -1048,6 +1100,7 @@ fn signed_valid_proposal_durably_selects_direct_vote() {
     assert_eq!(publication.block().block(), &proposed);
     assert!(matches!(publication.parent(), ProposalParent::Genesis));
 
+    // Admitting the proposal durably queues a direct vote for it.
     let vote = published.persist_job();
     let Change::OutboxQueued { effect, .. } = vote.events()[0].change() else {
         panic!("proposal admission must durably queue the direct vote");
@@ -1078,8 +1131,10 @@ fn vote_body_pass_ignores_later_da_choices() {
         )
         .unwrap()
     });
-    // The machine self-admits chain 0's DA choice, then begins the vote body pass. The block store and
-    // validation live in the per-chain plane; this exercises the machine's own vote-body snapshot.
+
+    // The machine self-admits chain 0's DA choice, then begins the vote body pass. The block store
+    // and validation live in the per-chain plane, so this exercises only the machine's own
+    // vote-body snapshot.
     machine
         .chain
         .da
@@ -1087,7 +1142,7 @@ fn vote_body_pass_ignores_later_da_choices() {
         .unwrap();
     let mut pass = machine.chain.begin_vote_body_pass(leader(&machine, 1));
 
-    // Chain 1's choice is self-admitted mid-pass; the frozen pass must ignore it.
+    // Chain 1's choice is self-admitted mid-pass, and the frozen pass must ignore it.
     machine
         .chain
         .da
@@ -1106,6 +1161,7 @@ fn vote_body_pass_ignores_later_da_choices() {
     };
     assert_eq!(body.extensions()[0].payloads(), &[headers[0].body_digest()]);
     assert!(body.extensions()[1].is_empty());
+
     // The statistics count the choice the frozen pass ignored as a late DA chain.
     assert_eq!(
         stats,
@@ -1148,6 +1204,8 @@ fn terminal_height_rescue_vote_matches_ordinary_vote() {
     )
     .unwrap();
 
+    // The resumable pass and the rescue path build the same body for anchors at the maximum
+    // height.
     let mut pass = machine.chain.begin_vote_body_pass(leader.clone());
     let ordinary = loop {
         match machine
@@ -1190,6 +1248,8 @@ fn completed_ordinary_vote_survives_da_observation_until_reserved() {
     );
     machine.verify(&proposal, true, Until::Step);
 
+    // Complete the vote choice, then observe a DA choice before it is reserved. The completed
+    // choice is returned again without further work.
     let profile = machine.profile().clone();
     let first = loop {
         let drive = machine
@@ -1274,6 +1334,7 @@ fn vote_pass_reports_its_start_and_completion_once() {
     let round = Round::new(machine.profile().protocol().epoch(), View::new(1));
     let extension_bound = machine.profile().codec().extension_bound();
 
+    // A budget of one begins the pass and reports its start, and a full budget completes it.
     assert!(drive_view_one_vote(&mut machine, 1).is_none());
     assert_eq!(
         machine
@@ -1320,7 +1381,7 @@ fn vote_build_due_holds_exactly_before_the_poll_that_begins_the_pass() {
     }
     assert_eq!(
         begun, 1,
-        "the proposal's vote pass begins in exactly one poll"
+        "the proposal's vote pass must begin in exactly one poll"
     );
 }
 
@@ -1338,6 +1399,7 @@ fn discarded_vote_pass_reports_its_abandonment() {
         [VoteBuild::Started { .. }]
     ));
 
+    // A Nullify choice for the round abandons the pass.
     machine
         .views
         .observe_sign_request(&SignRequest::Nullify { round })
@@ -1425,7 +1487,7 @@ fn gap_job(effects: &[Capability<FnDsa, Digest>], view: View) -> ResolutionJob {
             Capability::Resolver(ResolverCommand::Resolve(job)) if job.view() == view => Some(*job),
             _ => None,
         })
-        .expect("a missing nullification requires a request even when the V-QC is held");
+        .expect("a missing nullification must be requested even when the V-QC is held");
     assert_eq!(job.requirement, ViewRequirement::Nullification);
     job
 }
@@ -1435,8 +1497,8 @@ fn proposal_accepts_exact_lower_parent_with_complete_gap() {
     let profile = Harness::validator(0).participants(6).profile();
     let (mut machine, _) = start_profile(profile);
 
-    // A V-QC and a nullification can coexist. An L-QC for a skipped view would
-    // rule out that gap under the fault bound.
+    // V-QCs for views one to three enter view four. A V-QC and a nullification can coexist for one
+    // view. An L-QC for a skipped view would rule out that gap under the fault bound.
     for view in 1..=3 {
         let block = leader(&machine, view);
         let messages = view_messages(&machine, &block, &[0, 1, 2], &[3, 5]);
@@ -1449,6 +1511,8 @@ fn proposal_accepts_exact_lower_parent_with_complete_gap() {
         Some(Artifact::Vqc(anchor)) if anchor.view() == View::new(3)));
     assert_eq!(machine.inspect().view(), View::new(4));
 
+    // A view-four proposal extends the view-one V-QC, so it waits for nullifications of views two
+    // and three.
     let parent = view_one_vqc(&machine);
     let (proposal, _) = leader_extending_view_one_vqc(&machine, 4, &parent);
 
@@ -1474,6 +1538,8 @@ fn proposal_accepts_exact_lower_parent_with_complete_gap() {
         )
     }));
 
+    // A rejected gap proof is requested again. Once both gaps resolve, the machine votes for the
+    // proposal.
     let resolve = |machine: &mut TestMachine, job: ResolutionJob, nonce| {
         let proof = symbolic_nullification(machine, job.view(), nonce);
         machine
@@ -1526,6 +1592,7 @@ fn proposal_equivocation_suppresses_direct_vote() {
         panic!("both equivocations must share one exact verification cohort");
     };
     let verified = machine.step(Input::Verified(job.all_valid())).unwrap();
+
     // Staging arrives from the scheduler, so settle before asserting no vote was queued.
     let verified = machine.settle(verified, Until::CursorAdvance);
     assert!(!verified.has(|effect| {
@@ -1555,7 +1622,10 @@ fn pending_proposal_equivocation_blocks_direct_vote() {
         let settled = machine.verify(&first, first_valid, Until::Quiesce);
         let requests = queued_sign_requests(&settled);
         if first_valid {
-            assert!(requests.is_empty(), "both proposals are authentic");
+            assert!(
+                requests.is_empty(),
+                "a node must not vote when both proposals are authentic"
+            );
         } else {
             let [SignRequest::Vote(body)] = &requests[..] else {
                 panic!("rejecting the earlier forgery must release the direct vote");
@@ -1638,6 +1708,7 @@ fn staggered_verified_proposal_equivocation_suppresses_direct_vote() {
     let start = machine.step(Input::Start).unwrap();
     machine.persist(&start.persist_job(), Until::CursorAdvance);
 
+    // Two conflicting view-two proposals extend the same V-QC parent and verify before it.
     let parent_leader = leader(&machine, 1);
     let parent_messages = vec![
         ViewMessage::Vote(view_vote(&machine, &parent_leader, 0)),
@@ -1676,6 +1747,7 @@ fn staggered_verified_proposal_equivocation_suppresses_direct_vote() {
     );
     machine.verify(&second, true, Until::CursorAdvance);
 
+    // Once the parent arrives, the equivocation suppresses the direct vote.
     let parent = observe(&mut machine, Artifact::Vqc(parent));
     let ready = machine.verify(&parent, true, Until::CursorAdvance);
     assert!(!ready.has(|effect| {
@@ -1708,14 +1780,16 @@ fn vote_projection_uses_voted_prefix_and_extension() {
         digest(b"second"),
     )
     .unwrap();
-    // Both heights are one contiguous run on chain 0; route them together so the plane can vouch for
-    // the parent's held path when the child becomes eligible, then offer each in turn.
+
+    // Both heights are one contiguous run on chain 0. Route them together so the plane can vouch
+    // for the parent's held path when the child becomes eligible, then offer each in turn.
     let routed = route_blocks(&mut machine, 0, &[first.clone(), second.clone()]);
     let first_valid = offer_eligible(&mut machine, 0, &routed[..1]);
     machine.persist(&first_valid.persist_job(), Until::CursorAdvance);
     let second_valid = offer_eligible(&mut machine, 0, &routed);
     machine.persist(&second_valid.persist_job(), Until::CursorAdvance);
 
+    // A proposal through height one projects a vote at position 1 that extends to height two.
     let proposal = ChainProposal::new(
         ChainId::new(0),
         Anchor::Tip(genesis),

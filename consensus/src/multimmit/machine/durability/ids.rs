@@ -1,6 +1,6 @@
 //! Journal positions and stable identifiers for effects and barriers.
 
-/// The last acknowledged journal position.
+/// A position in the safety journal. Each event takes the cursor after its predecessor's.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cursor(pub(super) u64);
 
@@ -33,6 +33,7 @@ impl Cursor {
 pub struct EffectId(pub(super) u64);
 
 impl EffectId {
+    /// Names an effect after the cursor of the event that queues it.
     pub(crate) const fn from_cursor(cursor: Cursor) -> Self {
         Self(cursor.0)
     }

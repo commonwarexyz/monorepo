@@ -131,7 +131,7 @@ impl<D: Digest> ClaimIndex<D> {
     }
 
     /// Returns the earliest cohort with a pending claim on `claim`. A slot holds few claims, so
-    /// this reads them rather than keeping a derived index.
+    /// this scans them on each call.
     pub(super) fn first_cohort(&self, claim: Claim) -> Option<u64> {
         self.by_claim
             .get(&claim)?
@@ -200,6 +200,8 @@ mod tests {
         let other = Claim::new(view, ClaimKind::ViewMessage(Participant::new(2)));
         let proposal = Claim::new(view, ClaimKind::Proposal);
         let mut claims = ClaimIndex::default();
+
+        // View messages share one per-view cohort set, and the proposal claim stays out of it.
         claims.insert(message, id(0), Observation::new(9, 0));
         claims.insert(other, id(1), Observation::new(5, 0));
         claims.insert(proposal, id(2), Observation::new(3, 0));
@@ -212,6 +214,7 @@ mod tests {
         assert_eq!(claims.first_cohort(message), Some(2));
         assert_eq!(claims.first_message_cohort(view), Some(2));
 
+        // Removing a claim twice removes it once, and the view set drops with its last claim.
         claims.remove(message, id(0));
         claims.remove(message, id(0));
         assert_eq!(claims.first_cohort(message), None);
@@ -220,6 +223,7 @@ mod tests {
         assert_eq!(claims.first_message_cohort(view), None);
         assert!(claims.message_cohorts.is_empty());
 
+        // Retirement drops only the claims at or below its floor.
         claims.retire_through(View::new(3));
         assert_eq!(claims.first_cohort(proposal), Some(3));
         claims.retire_through(view);

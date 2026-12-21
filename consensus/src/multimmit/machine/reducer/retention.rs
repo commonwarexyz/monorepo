@@ -27,9 +27,8 @@ use std::sync::Arc;
 impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Returns the greatest view whose state the machine has stopped retaining.
     ///
-    /// The machine can never act in a view it has already left, so retirement is measured from the
-    /// current view rather than from finality. Memory therefore stays bounded while finality
-    /// stalls.
+    /// The machine never acts again in a view it has left, so the floor trails the current view and
+    /// not finality. Memory therefore stays bounded while finality stalls.
     pub(crate) const fn retention_floor(&self) -> View {
         self.retention_floor_at(self.durable.state.view)
     }
@@ -49,10 +48,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let transition_floor = self.durable.state.retired_view;
         let finality_floor = self.signing_floor_view();
         let (anchor_view, anchor) = self.proposal_anchor();
+
         // Retiring finality can release a queued L-QC whose derived leader keeps its proposal
         // parent alive, so it runs before the views retire parents.
         self.retire_finality_through(self.retention_floor())
             .map_err(|_| ReplayError::Transition(TransitionReason::FinalityState))?;
+
         // Leaders finalized so far report their history while their parents are still retained.
         self.report_finality_histories();
         self.retract_unneeded_resolutions();
@@ -129,22 +130,24 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    /// Retires every view at or below `floor`, which becomes the durably retired view.
+    /// Retires every view at or below `floor` and records `floor` as the durably retired view.
     ///
-    /// A view the machine has left can never be acted in again, so this runs whether or not
-    /// finality advanced; the retired views' certificates, local artifacts, and exit proofs
-    /// are only reachable by resolution afterwards.
+    /// The machine never acts again in a view it has left, so this runs whether or not finality
+    /// advanced. Afterwards only resolution can reach the retired views' certificates, local
+    /// artifacts, and exit proofs.
     pub(crate) fn compact_view_history(&mut self, floor: View) -> Result<(), ReplayError> {
         self.durable.state.retired_view = floor;
 
         // Retention makes views at or below the floor unactionable, so their pending consensus
         // signing authority retires with the same durable transition regardless of which path
         // advanced the floor. A completion that arrives afterwards reconciles as a stale
-        // observation instead of exposing a signature for a retired view.
+        // observation, so no signature for a retired view is exposed.
         for id in self.obsolete_consensus_signing_effects(floor) {
             self.retire_signing(id)?;
         }
 
+        // Release the retired views' local artifacts and forwarded certificates, and drop their
+        // exit records.
         let local = self
             .durable
             .state
@@ -182,8 +185,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    /// Whether `artifact` sits at or below a retention floor: its view is retired or its chain
-    /// position is certified.
+    /// Returns whether `artifact` sits at or below a retention floor because its view is retired
+    /// or its chain position is certified.
     pub(super) fn retired(&self, artifact: &Artifact<S, H::Digest>) -> bool {
         artifact
             .view()
@@ -241,7 +244,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             })
             .collect::<Vec<_>>();
         for id in ids {
-            // Candidates may repeat: a queued artifact can also sit in a freshly swept range.
+            // Candidates may repeat because a queued artifact can also sit in a freshly swept
+            // range.
             let Some(entry) = self.remove_entry(id) else {
                 continue;
             };
@@ -262,7 +266,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Each newly retired view and certified height is examined once. An artifact that stays
     /// retained past that examination (still verifying, durably referenced, or a future artifact)
     /// returns through the pending queue when its own state changes, so the work tracks state
-    /// changes rather than the retained population.
+    /// changes and not the size of the retained population.
     pub(super) fn forget_retired_artifacts(&mut self) -> Result<(), StepError> {
         let retired = self.durable.state.retired_view;
         let accountability_floor = self.retention_floor();

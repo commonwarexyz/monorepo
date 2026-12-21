@@ -23,8 +23,8 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(crate) enum SignRequest<S: Scheme, D: Digest> {
     /// Authorize one producer-chain header.
     TransactionBlock(TransactionBlockHeader<D>),
-    /// Authorize one data-availability share for the authenticated block whose availability it
-    /// promises, after local eligibility is durable.
+    /// Authorize one DA vote promising the availability of an authenticated block. The request is
+    /// made only after local eligibility is durable.
     DaVote(Arc<SignedTransactionBlock<S, D>>),
     /// Authorize one scheduled leader proposal and retain its parent certificate.
     LeaderBlock(ProposalRequest<S, D>),
@@ -141,7 +141,7 @@ pub(crate) enum ProposalParent<Q> {
 }
 
 impl<Q> ProposalParent<Q> {
-    /// Returns the parent certificate, if this is a live parent.
+    /// Returns the parent certificate, unless the parent is genesis.
     pub(crate) const fn exact(&self) -> Option<&Q> {
         match self {
             Self::Genesis => None,
@@ -184,7 +184,7 @@ impl<S: Scheme, D: Digest, B> Proposal<S, D, B> {
         &self.block
     }
 
-    /// Returns the non-genesis parent referenced by the block.
+    /// Returns the parent the block references.
     pub(crate) const fn parent(&self) -> &ProposalParent<Arc<Vqc<S, D>>> {
         &self.parent
     }
@@ -227,6 +227,7 @@ impl<S: Scheme, D: Digest> SendRequest<S, D> {
         &self.artifact
     }
 }
+
 /// An artifact, or artifact part, retained by durable state.
 pub(crate) enum Retained<'a, S: Scheme, D: Digest> {
     /// A complete artifact.
@@ -284,7 +285,8 @@ impl<S: Scheme, D: Digest> Retained<'_, S, D> {
         }
     }
 }
-/// Signing requests authorized together, whose results are published together.
+
+/// Signing requests authorized as one choice, with their results published together.
 ///
 /// A signing choice is one request, a timeout pair (an abstention then a nullify share for one
 /// round), or data-availability votes over runs of consecutive heights on several chains.
@@ -308,7 +310,7 @@ impl<S: Scheme, D: Digest> SignEffect<S, D> {
         &self.requests
     }
 
-    /// Returns the shared request list, whose identity names this authorization.
+    /// Returns the shared request list. Its pointer identity names this authorization.
     pub(crate) const fn shared(&self) -> &Arc<[SignRequest<S, D>]> {
         &self.requests
     }
@@ -320,6 +322,7 @@ impl<S: Scheme, D: Digest> SignEffect<S, D> {
         }
     }
 
+    /// Returns whether this validator's profile authorizes signing these requests together.
     pub(crate) fn authorized<H: Hasher<Digest = D>>(&self, profile: &Profile<H::Digest>) -> bool {
         let Role::Validator(participant) = profile.role() else {
             return false;
@@ -353,9 +356,9 @@ impl<S: Scheme, D: Digest> SignEffect<S, D> {
                 SignRequest::NoVote { round: left },
                 SignRequest::Nullify { round: right },
             ] if left == right => true,
-            // Data-availability votes may share a signing barrier: several producer chains, and
-            // per chain one run of strictly consecutive heights, where each vote counts as sent
-            // for the next one's eligibility within the same authorization.
+            // Several DA votes may share one authorization. They may span producer chains, but
+            // each chain's votes form one run of strictly consecutive heights. Each vote counts as
+            // sent when checking the next vote's eligibility within the same authorization.
             requests => {
                 let mut runs = BTreeMap::new();
                 requests.iter().all(|request| {
@@ -376,9 +379,9 @@ impl<S: Scheme, D: Digest> SignEffect<S, D> {
 /// A durable network publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Publication<S: Scheme, D: Digest> {
-    /// Atomically broadcast the artifacts created by one signing choice.
+    /// Atomically broadcast one artifact or the timeout pair of one signing choice.
     Broadcast(ArtifactBatch<S, D>),
-    /// Publish a signed proposal with its referenced non-genesis V-QC.
+    /// Publish a signed proposal, with its parent V-QC when the proposal attaches it.
     Propose(ProposalPublication<S, D>),
     /// Atomically send the artifacts created by one signing choice, each to its own recipient.
     Send(Arc<[SendRequest<S, D>]>),
@@ -433,14 +436,11 @@ impl<S: Scheme, D: Digest> Publication<S, D> {
         }
     }
 
-    /// Returns whether releasing this publication could externalize one of `me`'s signatures.
+    /// Returns whether the publication could expose a local signature.
     ///
-    /// Individually attributed artifacts expose exactly their signer; certificates aggregate
-    /// unattributed shares, so any aggregate may embed one of `me`'s votes and counts as a
-    /// reference. A publication with no such reference is safe to release before its record is
-    /// durable, because every message it carries is independently verifiable and could have
-    /// been sent by any peer. Signing requests carry no signature: only the publication of their
-    /// result does.
+    /// A local proposal always counts. For other publications, check each artifact's signer.
+    /// Treat a certificate without a single signer as a possible local contribution so its
+    /// release waits for any pending local signature to become durable.
     pub(crate) fn references_own_signature(&self, me: Option<Participant>) -> bool {
         match self {
             Self::Propose(_) => true,
@@ -464,7 +464,9 @@ impl<S: Scheme, D: Digest> Publication<S, D> {
         if artifacts.is_empty() {
             return None;
         }
-        // Data-availability votes go to their producers; any other kind is broadcast.
+
+        // A batch of only DA votes sends each vote to its producer. A batch with neither DA votes
+        // nor a leader block is broadcast.
         let mut sends = Vec::new();
         for artifact in artifacts.iter() {
             let Artifact::DaVote(vote) = artifact.as_ref() else {
@@ -487,6 +489,7 @@ impl<S: Scheme, D: Digest> Publication<S, D> {
             .then(|| Self::Broadcast(Arc::clone(artifacts)))
     }
 
+    /// Returns whether `profile` authorizes releasing this publication.
     pub(crate) fn authorized<H: Hasher<Digest = D>>(&self, profile: &Profile<H::Digest>) -> bool {
         let protocol = profile.protocol();
         match self {
@@ -621,7 +624,7 @@ impl<S: Scheme, D: Digest> DurableEffect<S, D> {
 
     /// Visits the identifiers of the artifacts this effect holds a cache reference to.
     ///
-    /// A block awaiting a data-availability vote is charged as a signing reservation instead.
+    /// Skips a block awaiting a DA vote, since its signing reservation's slot covers it.
     pub(crate) fn visit_references<H: Hasher<Digest = D>>(
         &self,
         mut visit: impl FnMut(ArtifactId<D>),
@@ -633,6 +636,7 @@ impl<S: Scheme, D: Digest> DurableEffect<S, D> {
         });
     }
 
+    /// Returns whether `profile` authorizes this effect.
     pub(crate) fn authorized<H: Hasher<Digest = D>>(&self, profile: &Profile<D>) -> bool {
         match self {
             Self::Sign(effect) => effect.authorized::<H>(profile),
@@ -671,6 +675,7 @@ where
         }
     }
 }
+
 /// An outbox action released at the journal boundary selected by the reducer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DurableJob<S: Scheme, D: Digest> {
@@ -693,7 +698,7 @@ impl<S: Scheme, D: Digest> DurableJob<S, D> {
         &self.request
     }
 
-    /// Forwarded proofs to put in resolver custody before sending this job.
+    /// Returns the forwarded proofs to put in resolver custody before sending this job.
     pub(crate) fn forwarded_proofs(&self) -> impl Iterator<Item = &Arc<Artifact<S, D>>> {
         self.request()
             .publication()

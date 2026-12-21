@@ -58,7 +58,7 @@ pub(crate) enum Change<S: Scheme, D: Digest> {
         /// Immutable action.
         effect: Box<DurableEffect<S, D>>,
     },
-    /// Atomically retains locally signed artifacts and replaces their signing job with
+    /// Atomically retains locally signed artifacts and replaces their signing job with their
     /// publication.
     SignedArtifacts {
         /// Completed signing action.
@@ -90,7 +90,7 @@ pub(crate) enum Change<S: Scheme, D: Digest> {
     ArtifactForwarded {
         /// Stable publication action created by this transition.
         publication: EffectId,
-        /// Older exit push obligations discharged by this durable successor.
+        /// Publications of earlier exits that this certificate replaces.
         retired_publications: Vec<EffectId>,
         /// Authenticated certificate selected by observation order.
         artifact: Arc<Artifact<S, D>>,
@@ -101,7 +101,7 @@ pub(crate) enum Change<S: Scheme, D: Digest> {
         proof: ArtifactId<D>,
         /// The retention floor the transition applied.
         ///
-        /// Staging derives it from the profile; replay applies the journaled value, so a journal
+        /// Staging derives it from the profile. Replay applies the journaled value, so a journal
         /// written under a larger view retention replays exactly after the retention is lowered.
         floor: View,
         /// Own-message obligations ended by the new retention floor.
@@ -198,9 +198,10 @@ impl<S: Scheme, D: Digest> PersistJob<S, D> {
     /// Returns whether an external release is gated on this barrier's durability.
     ///
     /// The machine marks a barrier urgent when one of its events records a fresh local
-    /// signature (its publication must not leave before the record is durable) or starts a
-    /// generation (the recovered outbox re-releases at its acknowledgement). Non-urgent
-    /// barriers may defer their sync to a later covering barrier.
+    /// signature (its publication must not leave before the record is durable), queues a
+    /// producer's DA certificate publication, or starts a generation (the recovered outbox
+    /// re-releases at its acknowledgement). Non-urgent barriers may defer their sync to a later
+    /// covering barrier.
     pub(crate) const fn urgent(&self) -> bool {
         self.urgent
     }
@@ -251,7 +252,7 @@ impl<S: Scheme, D: Digest> PersistJob<S, D> {
         self.events.as_slice()
     }
 
-    /// Returns the final cursor established by this barrier.
+    /// Returns the cursor of the barrier's last event, or the preceding cursor when it is empty.
     pub(crate) fn last_cursor(&self) -> Cursor {
         self.events
             .last()

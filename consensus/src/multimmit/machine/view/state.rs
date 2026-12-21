@@ -78,16 +78,16 @@ impl ViewTimer {
     }
 }
 
-/// The floors below which view state is no longer retained.
+/// The floors at which [`ViewState::retire`] drops view state.
 pub(crate) struct RetireFloors<D: Digest> {
-    /// The durably retired view: slots, records and claims at or below it are dropped.
+    /// The durably retired view. Slots, records and claims at or below it are dropped.
     pub(crate) transitions: View,
     /// Proposal parents strictly below this view are dropped unless still referenced.
     pub(crate) parents: View,
-    /// The proposal anchor, which is always retained as a parent.
+    /// The proposal anchor. It stays retained as a parent below the parent floor.
     pub(crate) anchor: Option<CertificateId<D>>,
-    /// Leaders at or below this view are no longer awaited or remembered by view for history
-    /// reporting.
+    /// The history report floor. Leaders at or below it stop waiting for their parent, and their
+    /// report markers move onto their retained parent.
     pub(crate) reports: View,
 }
 
@@ -113,7 +113,6 @@ pub(crate) struct ViewState<S: Scheme, D: Digest> {
     pub(super) parents_by_view: BTreeMap<View, Vec<CertificateId<D>>>,
     /// Everything retained for each view.
     pub(super) views: BTreeMap<View, ViewEntry<S, D>>,
-    /// The view and signer of every retained view message.
     /// Slots claimed by artifacts awaiting verification.
     pub(super) claims: ClaimIndex<D>,
     /// Certificate jobs in flight.
@@ -129,8 +128,8 @@ pub(crate) struct ViewState<S: Scheme, D: Digest> {
     pub(super) forwardable_vqcs: BTreeSet<View>,
     /// Forwarding candidates of views whose certificate scan ran since their last change.
     ///
-    /// The scan costs a pass over the view's participants, so it runs when forwarding is tried,
-    /// at most once per change of the view, rather than on every input.
+    /// The scan costs a pass over the view's participants, so it runs only when forwarding is
+    /// tried, at most once per change of the view.
     pub(super) forward_scans: BTreeMap<View, ForwardCandidates<S, D>>,
     /// Views with enough settled messages or nullify shares for certificate work.
     pub(super) ready_certificate_views: BTreeSet<View>,
@@ -144,7 +143,7 @@ pub(crate) struct ViewState<S: Scheme, D: Digest> {
     ///
     /// Stored outside the pass because each restart discards the pass.
     pub(super) pass_restarts: PassRestarts,
-    /// The latest view whose minimum duration elapsed before this node proposed in it.
+    /// The latest view whose minimum duration elapsed, so this node may propose in it.
     pub(super) paced: Option<View>,
     /// Proposal diagnostics for metrics.
     pub(super) metrics: ViewMetrics,
@@ -162,10 +161,13 @@ pub(super) struct ViewEntry<S: Scheme, D: Digest> {
     pub(super) slot: ViewSlotSnapshot<S, D>,
     /// The earliest proposal or certificate designating each leader block, by digest.
     pub(super) leaders: BTreeMap<D, LeaderRecord<S, D>>,
+    /// Verified proposals, earliest first.
     pub(super) proposals: ProposalRecords<S, D>,
+    /// Each signer's verified votes and novotes.
     pub(super) messages: BTreeMap<Participant, MessageRecords<S, D>>,
     /// The view message settled for each signer once no earlier claim can displace it.
     pub(super) sticky: BTreeMap<Participant, StickyMessage<S, D>>,
+    /// Each signer's earliest verified nullify share.
     pub(super) nullifies: BTreeMap<Participant, NullifyRecord<S, D>>,
     /// Signers whose messages or nullify shares oppose this node's vote.
     pub(super) post_vote_evidence: BTreeSet<Participant>,
@@ -234,7 +236,8 @@ pub(crate) enum ViewError {
 }
 
 impl<S: Scheme, D: Digest> ViewState<S, D> {
-    /// Seed the preferred view-zero parent first, followed by other acquired candidates.
+    /// Creates the view state of `profile`, seeding the genesis parent at view zero first and
+    /// then the profile's other opening bases.
     pub(crate) fn new<H: Hasher<Digest = D>>(profile: &Profile<H::Digest>) -> Self {
         let genesis = profile.protocol().genesis();
         let mut parents = BTreeMap::new();
@@ -243,7 +246,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             .chain(profile.protocol().opening_bases().filter(|b| *b != genesis))
         {
             let tips = Tips::new(genesis.tips().to_vec())
-                .expect("validated genesis has one tip per canonical chain");
+                .expect("validated genesis must have one tip per canonical chain");
             let history = genesis_history::<H>(genesis);
             let proposed = genesis
                 .tips()
@@ -321,8 +324,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
 
     /// Reports the safe-tip opening `source` commits to, unless it was already reported.
     ///
-    /// The opening is reconstructed from the retained parent; a leader whose parent is not
-    /// retained waits until it is. See [`HistoryReports`] for the exactly-once rule.
+    /// [`HistoryReports`] remembers the leader while its parent is missing and tracks reports
+    /// across retirement.
     pub(crate) fn report_history(&mut self, source: LeaderHistory<D>) {
         if self.history.reported(&source) {
             return;
@@ -331,6 +334,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             self.history.await_parent(source);
             return;
         };
+
         // The parent caches the commitment of the opening its children name, so a mismatched
         // leader is skipped without reconstructing or hashing the record.
         if parent.child_history != Some(source.history) {
@@ -415,6 +419,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         {
             self.certificate_scan = None;
         }
+
         // The view state issues only nullification recoveries and V-QC aggregations.
         self.capabilities.retain(|capability| match capability {
             Capability::Crypto(CryptoJob::RecoverNullification(job)) => retained(&job.view),
@@ -425,8 +430,9 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
 
     /// Retains forwarding facts for live views and retained proposal parents.
     ///
-    /// Parent provenance allows proposals to omit a certificate already authorized for dissemination.
-    /// Retire parents first so facts below the floor remain bounded by retained parents.
+    /// A proposal may omit a parent V-QC this node already forwarded, so a forwarded V-QC stays
+    /// recorded while its parent is retained. Retire parents first so the facts below the floor
+    /// stay bounded by the retained parents.
     pub(crate) fn retire_forwarded_through(&mut self, floor: View) {
         self.forwarded_vqcs
             .extract_if(..=floor, |_, id| !self.parents.contains_key(id))
@@ -508,8 +514,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
 
     /// Returns whether `artifact` is too old to change view state.
     ///
-    /// Certificates at or below the retired transition floor still feed exits and forwarding: a
-    /// V-QC always does, and a nullification does until its view has been forwarded. Any other
+    /// Certificates at or below the retired transition floor can still feed exits and forwarding.
+    /// A V-QC always does, and a nullification does until its view has been forwarded. Any other
     /// view-scoped artifact is ignored strictly below the floor.
     fn ignores_retired(&self, artifact: &Artifact<S, D>) -> bool {
         let Some(view) = artifact.view() else {
@@ -617,8 +623,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         Ok(())
     }
 
-    /// Applies a durably retained artifact: this node's own view messages update its slot, and
-    /// a locally assembled certificate marks its view.
+    /// Applies a durably retained artifact. This node's own signed artifacts update its slot, and
+    /// a locally assembled certificate refreshes its view.
     pub(crate) fn observe_durable_artifact(
         &mut self,
         artifact: &Artifact<S, D>,
@@ -763,6 +769,8 @@ mod tests {
                 }
             }
         };
+
+        // Record each signer's vote twice in views one to three, and claim every kind in each.
         let (machine, _) = Harness::observer().participants(6).start();
         let mut views = ViewState::new::<Sha256>(machine.profile());
         for view in [1, 2, 3] {
@@ -770,7 +778,7 @@ mod tests {
             for signer in [0, 1] {
                 let artifact = Arc::new(Artifact::Vote(view_vote(&machine, &block, signer)));
                 let id = artifact.id::<Sha256>();
-                let message = Held::try_new(&artifact).expect("votes are view messages");
+                let message = Held::try_new(&artifact).expect("a vote must be a view message");
                 views.observe_message(id, Observation::new(9, signer), message.clone());
                 views.observe_message(id, Observation::new(7, signer), message);
             }
@@ -785,6 +793,9 @@ mod tests {
                 })
             })
             .collect::<BTreeMap<_, _>>();
+
+        // Retire through repeated, lower and maximal floors. Only entries above the highest
+        // floor so far survive, and each keeps its earliest cohort.
         let mut retired = View::zero();
         for floor in [0, 1, 1, 0, 2, u64::MAX] {
             let floor = View::new(floor);

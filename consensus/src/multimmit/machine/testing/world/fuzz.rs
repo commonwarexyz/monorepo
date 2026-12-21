@@ -1,15 +1,22 @@
-//! Byte-driven exercise of the world model, the body of the `fuzz_machine` target.
+//! Input format for the `multimmit_machine` fuzz target.
 //!
-//! [`exercise`] reads flags by position with zero padding. Short inputs cycle for the crash selector.
+//! [`exercise`] pads missing bytes with zeros. In bytes 1 through 5, bit `r` selects replica `r`.
 //!
 //! | Bytes | Meaning |
-//! |---|---|
-//! | 0 | transaction blocks per chain, two through six |
-//! | 1 to 5 | per-replica flags, bit `r` for replica `r`: proposal first, newest verification first, reversed votes, full Byzantine vote, reversed blocks |
-//! | 6 | two bits of crash cut per replica |
-//! | 7 | malformed completion offset |
-//! | 8 to 10 | the prefix-crash selector (cycles the input if no selector bytes) |
-//! | 8 onward | when present, up to 40 four-byte opcodes for [`World::apply_encoded`], applied to a separate world before the scenario runs |
+//! | --- | --- |
+//! | 0 | Blocks per chain, from two to six |
+//! | 1 | Deliver the proposal first |
+//! | 2 | Complete the newest verification first |
+//! | 3 | Reverse the votes |
+//! | 4 | Include a full Byzantine vote |
+//! | 5 | Reverse the blocks |
+//! | 6 | Two bits per replica to select the crash point |
+//! | 7 | Offset for choosing a malformed completion |
+//! | 8 to 10 | Crash selector for prefix replay |
+//! | 8 onward | Up to 40 four-byte instructions for [`World::apply_encoded`] |
+//!
+//! The instructions run in a separate world before the flag-driven scenario. If the input
+//! ends before byte 8, the crash selector cycles through the available bytes.
 
 use super::{
     Action, ActionKind, CompletionOrder, Fixture, MalformedCompletion, REPLICAS, ReplayPlan,
@@ -35,8 +42,11 @@ impl World<'_> {
     ///
     /// Byte 1 selects the replica (modulo the replica count), byte 2 the fixture artifact (modulo
     /// the artifact count) and the malformed completion, and the low bit of byte 3 the completion
-    /// order (0 oldest, 1 newest). Byte 0 selects the action; an opcode whose precondition does not
-    /// hold, applies nothing. A high bit selects an enabled transition:
+    /// order (0 oldest, 1 newest). Byte 0 selects the action from the table below, and an opcode
+    /// whose precondition does not hold applies nothing.
+    ///
+    /// A byte 0 with its high bit set applies the first enabled step, trying replicas in order from
+    /// the selected one: a pending barrier, other schedulable work, or a delivery.
     ///
     /// | Byte 0 | Action | Enabled when |
     /// |---|---|---|
@@ -125,9 +135,10 @@ impl World<'_> {
             b'o' if self.has(replica, Capability::is_publish) => {
                 Some(Action::new(replica, ActionKind::AcknowledgeDelivery))
             }
-            // Preserve explicit opcodes, including their disabled cases. Give raw
-            // mutations a way to advance from the current state without guessing
-            // both the next job type and the replica holding it.
+
+            // High-bit opcodes let raw mutations advance from the current state without guessing
+            // both the next job type and the replica holding it. Explicit opcodes keep their
+            // meaning, disabled cases included.
             128..=255 => {
                 (0..REPLICAS).find_map(|offset| {
                     let node = (replica + offset) % REPLICAS;
@@ -162,6 +173,7 @@ pub(super) const fn crash_cut(bits: u8, replica: usize) -> Option<BarrierCut> {
 
 /// Decodes `replica`'s malformed verification completion from `bits`.
 pub(super) fn malformed_completion(bits: u8, replica: usize) -> MalformedCompletion {
+    /// Malformed results each replica can inject into a pending verification.
     const CASES: [MalformedCompletion; 7] = [
         MalformedCompletion::StaleGeneration,
         MalformedCompletion::MissingVerdict,
@@ -179,7 +191,10 @@ const fn flag(bits: u8, replica: usize) -> bool {
     bits & (1 << replica) != 0
 }
 
+/// Replays `plan` to a selected boundary, crashes one replica there, and checks that it recovers,
+/// catches up from redelivered artifacts, and replays to the same durable outcome.
 pub(super) fn exercise_prefix_crash(fixture: &Fixture, plan: &ReplayPlan, selector: [u8; 3]) {
+    // Select a boundary action from one family and replay to just before or after it.
     let boundaries = plan
         .actions
         .iter()
@@ -206,6 +221,8 @@ pub(super) fn exercise_prefix_crash(fixture: &Fixture, plan: &ReplayPlan, select
     let replica = action.replica;
     let cut = index + usize::from(selector[2] & 1 != 0);
     let mut world = World::replay(fixture, &plan.actions[..cut]);
+
+    // Crash the boundary's replica, after appending its pending barrier when selected.
     let order = order(selector[2] & 2 != 0);
     let crash = if selector[2] & 4 != 0 && world.has(replica, Capability::is_journal) {
         Action::new(replica, ActionKind::CrashAfterAppend)
@@ -215,7 +232,8 @@ pub(super) fn exercise_prefix_crash(fixture: &Fixture, plan: &ReplayPlan, select
     world.apply(crash);
     world.drive(replica, Until::Quiesce, order, order, true);
 
-    // Network retries carry artifacts, while completions belong to their original generation.
+    // Redeliver the replica's artifacts as network retries would. Completions belong to their
+    // original generation, so they are not retried.
     for action in &plan.actions {
         if action.replica == replica
             && matches!(
@@ -238,6 +256,8 @@ pub(super) fn exercise_prefix_crash(fixture: &Fixture, plan: &ReplayPlan, select
             .len()
             >= 2
     );
+
+    // A second crash recovers to a drained replica, and the whole history replays.
     world.apply(Action::new(replica, ActionKind::CrashAndRestore));
     world.drive(replica, Until::Quiesce, order, order, true);
     world.assert_locally_drained(replica);
@@ -252,10 +272,13 @@ pub(super) fn exercise_prefix_crash(fixture: &Fixture, plan: &ReplayPlan, select
 /// [`World::apply_encoded`] documents the four-byte opcodes. The same interpreter backs the
 /// generated unit property and the cargo-fuzz entry point. Every applied opcode checks
 /// journal-prefix replay, finality state, publication oracles, signature exposure, and production
-/// resource ceilings. The historical schedule then checks convergence.
+/// resource ceilings. The flag-driven scenario then checks that every replica finalizes and
+/// drains after recovery.
 pub(crate) fn exercise(input: &[u8]) {
     let header: [u8; 11] = ByteSchedule::padded(input).take();
     let blocks = usize::from(header[0] % 5) + 2;
+
+    // Apply the opcodes to a separate world and check that replay reproduces it.
     if input.len() > 8 {
         let structured_fixture = Fixture::new(blocks);
         let mut structured = World::new(&structured_fixture);
@@ -276,6 +299,8 @@ pub(crate) fn exercise(input: &[u8]) {
         let replay = World::replay(&structured_fixture, &structured.actions);
         assert_eq!(replay.durable_outcome(), structured.durable_outcome());
     }
+
+    // Run the flag-driven scenario and check that its replay drains to the same outcome.
     let (plan, durable) = Scenario::new(
         blocks,
         from_fn(|replica| ReplicaKnobs {
@@ -295,8 +320,8 @@ pub(crate) fn exercise(input: &[u8]) {
         replayed.assert_locally_drained(replica);
     }
     assert_eq!(replayed.durable_outcome(), durable);
-    // Slow campaigns spend many generations below libFuzzer's initial four-byte
-    // length limit. Let those inputs explore the entire crash matrix too.
+
+    // Let short inputs choose a crash point even when they contain no selector bytes.
     let selector = if input.len() <= 8 {
         ByteSchedule::cycling(input).take()
     } else {

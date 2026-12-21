@@ -38,14 +38,13 @@
 //!
 //! # History records
 //!
-//! Every leader the machine admits or finalizes is offered to the view state, which reports the
-//! safe-tip opening the leader commits to once, from the leader's retained parent, waiting for a
-//! parent that is not retained yet.
+//! [`HistoryReports`](history::HistoryReports) tracks which leaders still need their parent
+//! V-QC to reconstruct the history record and suppresses duplicates while the marker is retained.
 //!
 //! # Proposal and vote passes
 //!
 //! A proposal or vote body covers every producer chain, so it is built by a resumable pass that
-//! spends the machine budget; a producer header admitted mid-pass restarts it. When the view timer
+//! spends the machine budget. A producer header admitted mid-pass restarts it. When the view timer
 //! fires, the slot freezes a timeout cutoff: the vote this node would still cast, or a plain
 //! timeout.
 

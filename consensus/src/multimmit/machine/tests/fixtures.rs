@@ -63,8 +63,8 @@ type TestDurableJob = DurableJob<FnDsa, Digest>;
 pub(super) fn transition_reason<T>(result: Result<T, ReplayError>) -> TransitionReason {
     match result {
         Err(ReplayError::Transition(reason)) => reason,
-        Err(other) => panic!("expected a transition failure, got {other:?}"),
-        Ok(_) => panic!("expected a transition failure, got success"),
+        Err(other) => panic!("the result must be a transition failure, got {other:?}"),
+        Ok(_) => panic!("the result must be a transition failure, got success"),
     }
 }
 
@@ -72,8 +72,8 @@ pub(super) fn transition_reason<T>(result: Result<T, ReplayError>) -> Transition
 pub(super) fn snapshot_reason<T>(result: Result<T, ReplayError>) -> SnapshotReason {
     match result {
         Err(ReplayError::Snapshot(reason)) => reason,
-        Err(other) => panic!("expected a snapshot failure, got {other:?}"),
-        Ok(_) => panic!("expected a snapshot failure, got success"),
+        Err(other) => panic!("the result must be a snapshot failure, got {other:?}"),
+        Ok(_) => panic!("the result must be a snapshot failure, got success"),
     }
 }
 
@@ -96,7 +96,7 @@ pub(in crate::multimmit::machine) fn durable_effect(
 
 pub(super) fn sign_request(job: &TestDurableJob) -> &SignRequest<FnDsa, Digest> {
     let Some(request) = job.request().sign_one() else {
-        unreachable!("test helper only accepts signing jobs")
+        unreachable!("the job must be a signing job")
     };
     request
 }
@@ -113,6 +113,7 @@ pub(super) fn active_machine(role: Role) -> TestMachine {
     let mut machine = Machine::new(Harness::builder(role).profile());
     let start = machine.step(Input::Start).unwrap();
     assert_eq!(start.status(), &StepStatus::Accepted);
+
     // The view timer arms at staging, alongside the generation barrier.
     assert!(matches!(
         start.capabilities(),
@@ -213,7 +214,7 @@ pub(super) fn proposal_request_with_parent(
             Dependency::Vqc(certificate) => Some(certificate),
             Dependency::Leader { .. } => None,
         })
-        .expect("a V-QC provides its certificate identifier");
+        .expect("a V-QC must provide its certificate identifier");
     let block = LeaderBlock::new(
         base.round(),
         parent_id,
@@ -399,6 +400,7 @@ pub(super) fn observe(
         panic!("one observed artifact must return an observation result");
     };
     assert_eq!(results[0].status(), ObservationStatus::Scheduled);
+
     // Retirement and anchor advances emit their own chain-plane routing capabilities, so the
     // verification job is one capability among possibly several.
     step.verify_job()
@@ -459,10 +461,14 @@ pub(super) fn mismatched_resolution_proof(machine: &TestMachine) -> ViewProof<Fn
     )))
 }
 
-/// Machine work quanta and journal barrier acknowledgements spent leaving one view.
+/// The work the machine spent leaving one view.
 pub(super) struct ExitDrive {
+    /// Machine work quanta polled before the exit.
     pub(super) quanta: usize,
+
+    /// Journal barriers acknowledged before the exit.
     pub(super) barriers: usize,
+
     /// Ordered event kinds of the persistence range that carries the exit.
     pub(super) exit: Vec<ChangeKind>,
 }
@@ -474,6 +480,7 @@ pub(super) fn drive_to_exit(
     staged: Step<FnDsa, Digest>,
     from: View,
 ) -> ExitDrive {
+    // Stop if repeated yields never produce the exit.
     const MAX_QUANTA: usize = 64;
 
     let mut effects = staged.into_capabilities();
@@ -484,7 +491,7 @@ pub(super) fn drive_to_exit(
         if work {
             assert!(
                 quanta < MAX_QUANTA,
-                "the machine held {from:?} for {MAX_QUANTA} work quanta"
+                "the machine must leave {from:?} within {MAX_QUANTA} work quanta"
             );
             let result = machine.poll(NonZeroUsize::MIN).unwrap();
             quanta += 1;
@@ -495,15 +502,18 @@ pub(super) fn drive_to_exit(
         let index = effects
             .iter()
             .position(|effect| matches!(effect, Capability::Journal(_)))
-            .unwrap_or_else(|| panic!("the machine quiesced in {from:?}"));
+            .unwrap_or_else(|| {
+                panic!("a machine with no work left in {from:?} must have a barrier to acknowledge")
+            });
         let Capability::Journal(directive) = effects.remove(index) else {
-            unreachable!("the selected effect is a persistence job")
+            unreachable!("the selected effect must be a persistence job")
         };
         let job = directive.job;
         barriers += 1;
         effects.extend(machine.persist(&job, Until::Step).into_capabilities());
         work = true;
     }
+
     // Group commit holds the exit's range while the certificate's barrier is in flight, so
     // drain what remains to observe how the exit was journalled.
     let mut ranges = Vec::new();
@@ -512,7 +522,7 @@ pub(super) fn drive_to_exit(
         .position(|effect| matches!(effect, Capability::Journal(_)))
     {
         let Capability::Journal(directive) = effects.remove(index) else {
-            unreachable!("the selected effect is a persistence job")
+            unreachable!("the selected effect must be a persistence job")
         };
         let job = directive.job;
         ranges.push(
@@ -580,13 +590,14 @@ pub(super) fn authenticate_block(
 /// Drives one authenticated block through its chain plane and offers whatever it makes eligible.
 ///
 /// The block store, validation, and DA-vote eligibility live in the chain plane the runtime task
-/// owns. This routes the block to that plane and offers the contiguous eligible run it computes
-/// for the machine's current state, so the machine reserves and self-admits exactly as it would
-/// from a task's offer. A block that is not yet eligible (its held path is absent, or
-/// it is beyond the pipeline window or below a retirement floor) offers nothing, matching the
-/// plane. For a run spanning several heights on one chain, route them all with [`route_blocks`] and
-/// offer the run together with [`offer_eligible`], since a plane offers its whole eligible run at
-/// once.
+/// owns. This routes the block to that plane and offers the contiguous eligible run the plane
+/// computes for the machine's current state, so the machine reserves and self-admits exactly as it
+/// would from a task's offer. A block that is not yet eligible offers nothing, as in the plane.
+/// Such a block lacks its held path, lies beyond the pipeline window, or sits below a retirement
+/// floor.
+///
+/// A plane offers its whole eligible run at once. To offer a run that spans several heights on one
+/// chain, route them all with [`route_blocks`] and offer them together with [`offer_eligible`].
 pub(super) fn validate_block(
     machine: &mut TestMachine,
     header: TransactionBlockHeader<Digest>,
@@ -605,7 +616,8 @@ type RoutedBlock = (
     bool,
 );
 
-/// A benign settled step to seed [`settle`] when driving the machine outside an input.
+/// An accepted step with no capabilities, to seed [`settle`] when driving the machine outside an
+/// input.
 pub(super) fn poll_seed() -> Step<FnDsa, Digest> {
     Step::for_tests(StepStatus::Accepted, Capabilities::new(), Vec::new())
 }
@@ -613,10 +625,9 @@ pub(super) fn poll_seed() -> Step<FnDsa, Digest> {
 /// Authenticates each header through the machine and returns the blocks the machine routes to its
 /// chain plane.
 ///
-/// The machine still mints each observation identity, records producer ancestry, and rejects forks
-/// here, exactly as in production; only the routed blocks' storage, validation, and DA-vote
-/// eligibility moved to the per-chain plane. A test drives that plane over these blocks with
-/// [`plane_eligible_run`].
+/// The machine mints each observation identity, records producer ancestry, and rejects forks here,
+/// as in production. The per-chain plane owns the routed blocks' storage, validation, and DA-vote
+/// eligibility, and a test drives that plane over these blocks with [`plane_eligible_run`].
 pub(super) fn route_blocks(
     machine: &mut TestMachine,
     producer: u32,
@@ -639,7 +650,7 @@ pub(super) fn route_blocks(
                     ) => Some((*id, *observation, block.clone(), *custodied)),
                     _ => None,
                 })
-                .expect("an authenticated block routes to its chain plane")
+                .expect("an authenticated block must route to its chain plane")
         })
         .collect()
 }
@@ -648,9 +659,9 @@ pub(super) fn route_blocks(
 /// choices, drives it over `routed` with an always-valid application verdict, and returns the
 /// contiguous eligible DA-vote run it offers the machine.
 ///
-/// This is exactly the plane a chain's validator task owns, run inline so a machine test can offer
-/// the machine the run it would receive for the machine's current state. Rebuilt per call, it
-/// reflects each anchor and choice advance the machine has since made.
+/// The plane is the one a chain's validator task owns, run inline so a test can offer the machine
+/// the run it would receive in its current state. Each call rebuilds the plane, so it reflects
+/// every anchor and choice advance the machine has made.
 pub(super) fn plane_eligible_run(
     machine: &TestMachine,
     chain: u32,
@@ -677,8 +688,8 @@ pub(super) fn plane_eligible_run(
     (run.candidates, run.ready_through)
 }
 
-/// Offers the machine the eligible DA-vote run its chain's validator task would from `routed`, then
-/// settles the resulting reservation.
+/// Offers the machine the eligible DA-vote run its chain's validator task would offer from
+/// `routed`, then settles the resulting reservation.
 pub(super) fn offer_eligible(
     machine: &mut TestMachine,
     chain: u32,
@@ -736,9 +747,9 @@ pub(super) fn drain_da_choices(
 
 /// Produces, custodies, and signs one own-chain block, returning its recorded producer header.
 ///
-/// The own-chain data-availability plane runs on its own task, so the machine neither pools shares
-/// nor issues recovery. Certificate-admission tests supply a certificate directly through
-/// `CryptoCompletion::DaCertificate`, exactly as the task returns one.
+/// The own-chain DA plane runs on its own task and owns share pooling and recovery.
+/// Certificate-admission tests supply a certificate directly through
+/// `CryptoCompletion::DaCertificate`, as that task returns one.
 pub(super) fn produce_own_header(machine: &mut TestMachine) -> TransactionBlockHeader<Digest> {
     let ready = machine.step(Input::ProducerWake).unwrap();
     let ready = machine.settle(ready, Until::CursorAdvance);
@@ -752,6 +763,7 @@ pub(super) fn produce_own_header(machine: &mut TestMachine) -> TransactionBlockH
         .unwrap();
     let completed = machine.settle(completed, Until::CursorAdvance);
     let completed = complete_custody(machine, &completed.custody_job());
+
     // The signing request releases with the step that stages the producer choice.
     let header = completed
         .find(|effect| match effect {
@@ -767,6 +779,8 @@ pub(super) fn produce_own_header(machine: &mut TestMachine) -> TransactionBlockH
 }
 
 pub(super) fn assert_lqc_floors_restore(machine: &mut TestMachine) {
+    // Admitting an L-QC for view five enters view six and raises both floors without a resolver
+    // request.
     let finalized = leader(machine, 5);
     let votes = (0..5)
         .map(|signer| view_vote(machine, &finalized, signer))
@@ -788,6 +802,7 @@ pub(super) fn assert_lqc_floors_restore(machine: &mut TestMachine) {
     assert!(matches!(machine.anchor_vqc(),
         Some(Artifact::Vqc(anchor)) if certificate.equivalent_vqc(anchor)));
 
+    // A restore from the live snapshot keeps the view and both floors.
     let restored = Machine::<Sha256, FnDsa>::restore(
         machine.profile().clone(),
         machine.live_snapshot_for_test(),
@@ -803,8 +818,7 @@ pub(super) fn assert_lqc_floors_restore(machine: &mut TestMachine) {
 
 /// Drives one leader block and a unanimous vote transcript into the local finality pools.
 ///
-/// Returns the aggregation jobs the pools reserve for the view certificate and the certificate
-/// of local finality.
+/// Returns the V-QC and L-QC aggregation jobs the pools reserve.
 pub(super) fn drive_unanimous_votes(
     machine: &mut TestMachine,
     proposed: &LeaderBlock<FnDsa, Digest>,
@@ -851,8 +865,8 @@ pub(super) fn drive_unanimous_votes(
         collect(effects.iter(), &mut vqc_aggregate, &mut lqc_aggregate);
     }
     (
-        vqc_aggregate.expect("a unanimous transcript reserves a view certificate"),
-        lqc_aggregate.expect("a unanimous transcript reaches local finality"),
+        vqc_aggregate.expect("a unanimous transcript must reserve a V-QC aggregation"),
+        lqc_aggregate.expect("a unanimous transcript must reserve an L-QC aggregation"),
     )
 }
 
@@ -904,7 +918,7 @@ pub(super) fn da_run_headers(
     headers
 }
 
-/// Returns the data-availability vote run staged by each signing reservation in `job`.
+/// Returns the DA-vote run staged by each signing reservation in `job`.
 pub(super) fn reserved_da_runs(
     job: &PersistJob<FnDsa, Digest>,
 ) -> Vec<Vec<TransactionBlockHeader<Digest>>> {

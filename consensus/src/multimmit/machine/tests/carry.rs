@@ -108,8 +108,9 @@ fn child_header(
     .unwrap()
 }
 
-/// Builds a leader block at `view` anchoring each chain on its certified tip (or genesis if
-/// `None`), plus an L-QC and V-QC where every voter accepts position 0 (the anchor).
+/// Returns an L-QC and a V-QC for a leader block at `view` that anchors each chain on a DA
+/// certificate of its entry in `tips`, or on its genesis tip when the entry is `None` or absent.
+/// Every voter accepts position 0, the anchor.
 fn lqc_for_tips(
     profile: &Profile<Digest>,
     view: View,
@@ -154,7 +155,10 @@ fn lqc_for_tips(
     (lqc, vqc)
 }
 
-/// Follow the pipelined build jobs, including the next job issued during custody.
+/// Produces and signs one local block per label, following each pipelined build job including
+/// the one issued during custody. Certifies each block before the last, and the last only when
+/// `certify_last` is set. Once the run reaches the carry horizon, checks that no build job
+/// follows.
 fn produce_run<const N: usize>(
     machine: &mut TestMachine,
     labels: [&[u8]; N],
@@ -170,7 +174,7 @@ fn produce_run<const N: usize>(
         let sign = sign_job(&reserved);
         ready.extend(machine.drain_persisting(reserved));
         let SignRequest::TransactionBlock(header) = sign.request().sign_one().unwrap() else {
-            panic!("expected transaction-block signing request");
+            panic!("the producer signing job must request a transaction block");
         };
         let signed = SignedTransactionBlock::new(header.clone(), attestation(0));
         let completed = machine
@@ -193,7 +197,8 @@ fn produce_run<const N: usize>(
     })
 }
 
-/// Offers a peer chain's block, reserves and signs our DA vote, and optionally certifies it.
+/// Offers a peer chain's block, signs this validator's DA vote on it, and certifies the block
+/// when `certify` is set.
 fn da_vote_and_optionally_certify(
     machine: &mut TestMachine,
     block: &SignedTransactionBlock<FnDsa, Digest>,
@@ -243,6 +248,8 @@ fn da_vote_and_optionally_certify(
     }
 }
 
+/// Assembles a real L-QC at `view` from a quorum of `committee` signers over genesis-tip
+/// proposals.
 fn assemble_opening_lqc(
     committee: &Committee<FnDsa<FnDsa1024>>,
     view: u64,
@@ -328,8 +335,9 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
     let epoch = profile.protocol().epoch();
     let (mut machine, _) = start_profile(profile.clone());
 
-    // Produce height 1 on own ordinary chain 0: reserve first, verify unsigned reservation
-    //    survives checkpoint + restore before SignedArtifacts arrives (lost ack scenario).
+    // Reserve height 1 on the local ordinary chain 0. The unsigned reservation must survive a
+    // checkpoint and restore taken before `Change::SignedArtifacts`, as when the signing
+    // completion is lost.
     let woken = machine.step(Input::ProducerWake).unwrap();
     let woken = machine.settle(woken, Until::CursorAdvance);
     let build1 = woken.build_job();
@@ -339,11 +347,11 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
     let sign1 = sign_job(&reserved1);
     machine.drain_persisting(reserved1);
     let SignRequest::TransactionBlock(header1) = sign1.request().sign_one().unwrap().clone() else {
-        panic!("expected producer signing request");
+        panic!("the producer signing job must request a transaction block");
     };
     let unsigned_cut = machine
         .checkpoint_cut()
-        .expect("quiescent after reservation");
+        .expect("the machine must be quiescent after the reservation");
     assert_eq!(
         unsigned_cut.ordinary_carry().produced_at(Height::new(1)),
         Some(&ProducedCarry::Reserved(header1.clone()))
@@ -357,7 +365,7 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
         Some(&ProducedCarry::Reserved(header1.clone()))
     );
 
-    // Complete SignedArtifacts for height 1 and retire it with a DA certificate.
+    // Complete the signing for height 1 and retire the block with a DA certificate.
     let signed1 = SignedTransactionBlock::new(header1.clone(), attestation(0));
     let completed1 = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
@@ -371,10 +379,11 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
     let step = machine.verify(&verify, true, Until::Step);
     machine.drain_persisting(step);
 
-    // local no longer holds TransactionBlock(1), yet carry retains the exact signed envelope.
+    // The certificate retires the block from the local artifacts, and the carry keeps its exact
+    // signed envelope.
     let after_cert_cut = machine
         .checkpoint_cut()
-        .expect("quiescent after certification");
+        .expect("the machine must be quiescent after certification");
     assert!(
         !after_cert_cut
             .local_artifacts()
@@ -392,7 +401,7 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
     let chain1_b1 = SignedTransactionBlock::new(chain1_h1.clone(), attestation(1));
     da_vote_and_optionally_certify(&mut machine, &chain1_b1, true);
 
-    // DA-vote on payment chain 2 height 1: payment chains must be excluded from carry.
+    // DA-vote on payment chain 2 height 1. Payment chains never enter the carry.
     let genesis = profile.protocol().genesis();
     let pay_h1 = crate::multimmit::types::Context::new(
         epoch,
@@ -406,7 +415,9 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
     let pay_b1 = SignedTransactionBlock::new(pay_h1, attestation(2));
     da_vote_and_optionally_certify(&mut machine, &pay_b1, true);
 
-    let cut = machine.checkpoint_cut().expect("quiescent");
+    let cut = machine
+        .checkpoint_cut()
+        .expect("the machine must be quiescent");
     assert_eq!(
         cut.ordinary_carry().choice(ChainId::new(1), Height::new(1)),
         Some(chain1_h1.digest::<Sha256>())
@@ -423,7 +434,7 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
         "DA certificate must retire DaVote from local artifacts"
     );
 
-    // Restoring from checkpoint preserves both retired entries.
+    // Restoring from the checkpoint preserves both retired entries.
     let mut machine = Machine::<Sha256, FnDsa>::restore(profile.clone(), cut)
         .expect("retired ordinary carry must survive restore");
     let resumed = machine.step(Input::RecoveryComplete).unwrap();
@@ -439,7 +450,7 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
         Some(chain1_h1.digest::<Sha256>())
     );
 
-    // Advancing proposal_anchor via V-QC at view 1 must not trim carry.
+    // A V-QC at view 1 advances the proposal anchor and must not trim the carry.
     let (lqc1, vqc1) = lqc_for_tips(&profile, View::new(1), &[Some(header1.clone()), None, None]);
     let verify_vqc = observe(&mut machine, Artifact::Vqc(vqc1));
     let step = machine.verify(&verify_vqc, true, Until::Step);
@@ -448,11 +459,11 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
     assert_eq!(
         machine.ordinary_carry().produced_at(Height::new(1)),
         Some(&ProducedCarry::Signed(signed1)),
-        "a V-QC proposal_anchor must never trim the carry ledger"
+        "a V-QC proposal anchor must never trim the carry ledger"
     );
 
-    // Advancing durable signing_floor via L-QC ordering chain 0 height 1 (and chain 1 height 0)
-    //    trims chain 0 height 1 while preserving chain 1 height 1.
+    // The view 1 L-QC orders chain 0 height 1 and chain 1 height 0 and advances the durable
+    // signing floor. It trims chain 0 height 1 and keeps chain 1 height 1.
     let verify_lqc1 = observe(&mut machine, Artifact::Lqc(lqc1));
     let step = machine.verify(&verify_lqc1, true, Until::Step);
     machine.drain_persisting(step);
@@ -472,7 +483,7 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
         "unordered chain 1 choice must stay retained"
     );
 
-    // Advancing durable signing_floor to view 2 ordering chain 1 height 1 trims the rest.
+    // A view 2 L-QC that orders chain 1 height 1 advances the signing floor and trims the rest.
     let (lqc2, _) = lqc_for_tips(
         &profile,
         View::new(2),
@@ -527,18 +538,20 @@ fn repeated_carry_keeps_reserved_header_without_overwriting_original_envelope() 
         .unwrap();
     machine.drain_persisting(completed);
 
-    // Even after SignedArtifacts and DA certification, repeated carry stays ProducedCarry::Reserved
-    // so the original native envelope from Protocol::import is never overwritten.
+    // A repeated carry stays `ProducedCarry::Reserved` through signing and DA certification, so
+    // the original native envelope from `Protocol::import` is never overwritten.
     let cert = symbolic_da_certificate(carried_header.clone(), 41);
     let verify = observe(&mut machine, Artifact::DaCertificate(cert));
     let step = machine.verify(&verify, true, Until::Step);
     machine.drain_persisting(step);
 
-    let cut = machine.checkpoint_cut().expect("quiescent");
+    let cut = machine
+        .checkpoint_cut()
+        .expect("the machine must be quiescent");
     assert_eq!(
         cut.ordinary_carry().produced_at(Height::new(1)),
         Some(&ProducedCarry::Reserved(carried_header.clone())),
-        "carried header with origin().is_some() must remain Reserved, not Signed"
+        "a carried header with an origin must stay Reserved after signing"
     );
     let restored = Machine::<Sha256, FnDsa>::restore(profile, cut)
         .expect("carried Reserved entry must validate cleanly on restore");
@@ -562,6 +575,7 @@ fn live_floor_reuses_final_tips_and_replay_derives_the_same_heights() {
     assert_eq!(machine.view(), View::new(2));
     let checkpoint = machine.checkpoint_cut().unwrap();
 
+    // Count the hashes that extracting final tips from the L-QC costs.
     let leader = lqc.leader().digest::<Sha256>();
     let validated = validate_lqc::<Sha256, _, _>(
         &lqc,
@@ -578,7 +592,8 @@ fn live_floor_reuses_final_tips_and_replay_derives_the_same_heights() {
     let extraction = CountingHasher::take();
     assert!(extraction > 0);
 
-    // Both cases have the same V-QC projection. Only the live path has final tips.
+    // Both paths start from the same V-QC projection, and only the live path has validated final
+    // tips. Replay derives the same heights and costs exactly the extraction's hashes more.
     let proof = Arc::new(Artifact::Lqc(lqc));
     let advance = |validation| {
         let mut core =
@@ -610,6 +625,8 @@ fn only_ordinary_reservations_trigger_carry_pressure_before_certification() {
     .unwrap()
     .payment(genesis.lqc())
     .header(digest(b"payment"));
+
+    // A certified payment-chain DA vote puts no pressure on a carry horizon of one.
     let (mut voter, _) = start_profile(profile.clone());
     da_vote_and_optionally_certify(
         &mut voter,
@@ -618,6 +635,8 @@ fn only_ordinary_reservations_trigger_carry_pressure_before_certification() {
     );
     assert_eq!(voter.inspect().resolution_jobs(), 0);
 
+    // An uncertified ordinary DA vote fills the horizon and opens a resolution job, and so does an
+    // uncertified local block. Both machines restore with a full carry.
     let ordinary = child_header(profile.protocol().epoch(), genesis.tips()[1], b"ordinary");
     da_vote_and_optionally_certify(
         &mut voter,
@@ -659,14 +678,16 @@ fn exhausted_carry_probes_a_recent_vqc_exit_and_resumes_on_its_lqc() {
         Capability::Resolver(ResolverCommand::Resolve(job)) => Some(*job),
         _ => None,
     });
-    let probe = probes.next().expect("a full chain needs a newer L-QC");
+    let probe = probes
+        .next()
+        .expect("a full chain must probe for a newer L-QC");
     assert!(probes.next().is_none());
     assert_eq!(probe.view(), View::new(1));
     assert_eq!(probe.requirement, ViewRequirement::FloorProbe);
     assert_eq!(machine.inspect().resolution_jobs(), 1);
 
-    // Unrelated progress must neither reissue the probe nor cancel it because
-    // the resolver already holds an exact exit for the requested view.
+    // Unrelated progress must not reissue the probe. It must not cancel it either, even though the
+    // resolver already holds an exact exit for the requested view.
     let other = child_header(
         machine.profile().protocol().epoch(),
         machine.profile().protocol().genesis().tips()[1],
@@ -684,6 +705,7 @@ fn exhausted_carry_probes_a_recent_vqc_exit_and_resumes_on_its_lqc() {
     )));
     assert_eq!(machine.inspect().resolution_jobs(), 1);
 
+    // The peer's L-QC answers the probe, cancels it, and restores the chain's DA credit.
     let response =
         ResolutionCompletion::new(probe.issued(), probe.view(), ViewProof::Lqc(Box::new(lqc)));
     let resolving = machine.step(Input::ResolutionCompleted(response)).unwrap();
@@ -707,11 +729,12 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
     let epoch = profile.protocol().epoch();
     let (mut machine, _) = start_profile(profile.clone());
 
-    // Fill own ordinary chain 0 to horizon L = 2 (heights 1 and 2 certified, safe_ordered = 0).
+    // Fill the local ordinary chain 0 to the carry horizon of 2. Heights 1 and 2 are certified,
+    // and the safe ordered height stays 0.
     let [b0_1, b0_2] = produce_run(&mut machine, [b"c0-1", b"c0-2"], true);
     assert_eq!(machine.ordinary_carry().produced().count(), 2);
 
-    // Producer must stop before issuing AppJob::Build for height 3 when horizon is full.
+    // With the horizon full, the producer must not issue `AppJob::Build` for height 3.
     let blocked_wake = machine.step(Input::ProducerWake).unwrap();
     let blocked_wake = machine.settle(blocked_wake, Until::CursorAdvance);
     assert!(
@@ -722,7 +745,7 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
         "producer must not issue AppJob::Build above safe_ordered + carry_horizon"
     );
 
-    // Fill ordinary peer chain 1 to horizon L = 2 (heights 1 and 2 certified).
+    // Fill ordinary peer chain 1 to the carry horizon of 2 with heights 1 and 2 certified.
     let h1_1 = child_header(epoch, profile.protocol().genesis().tips()[1], b"c1-1");
     let b1_1 = SignedTransactionBlock::new(h1_1.clone(), attestation(1));
     da_vote_and_optionally_certify(&mut machine, &b1_1, true);
@@ -732,7 +755,7 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
     let h1_3 = child_header(epoch, h1_2.block_ref::<Sha256>(), b"c1-3");
     let b1_3 = SignedTransactionBlock::new(h1_3.clone(), attestation(1));
 
-    // Chain 1 has zero DA credit now; offering height 3 must not reserve a DA vote.
+    // Chain 1 has no DA credit left, so offering height 3 must not reserve a DA vote.
     assert_eq!(machine.da_credit()[1], 0);
     assert!(
         machine.da_credit()[2] > 0,
@@ -752,7 +775,7 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
         "full ordinary chain must not reserve DA vote above horizon"
     );
 
-    // Meanwhile, payment chain 2 votes freely past height 2 (heights 1, 2, 3).
+    // Payment chain 2 still DA-votes through height 3.
     let mut pay_parent = profile.protocol().genesis().tips()[2];
     for step in 1..=3u64 {
         let pay_h = crate::multimmit::types::Context::new(
@@ -776,7 +799,8 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
         None
     );
 
-    // Also verify direct replay rejection above horizon with TransitionReason::CarryHorizon.
+    // Replaying a signing event above the horizon fails with `TransitionReason::CarryHorizon`,
+    // for a local block and for a DA vote.
     let overflow_h0_3 = child_header(epoch, b0_2.header().block_ref::<Sha256>(), b"c0-3-forged");
     let next_cursor = machine.inspect().cursor().next().unwrap();
     let overflow_event = DomainEvent::new(
@@ -791,7 +815,9 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
     );
     let mut clone = Machine::<Sha256, FnDsa>::restore(
         profile.clone(),
-        machine.checkpoint_cut().expect("quiescent"),
+        machine
+            .checkpoint_cut()
+            .expect("the machine must be quiescent"),
     )
     .unwrap();
     assert_eq!(
@@ -811,8 +837,8 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
         TransitionReason::CarryHorizon
     );
 
-    // Now advance consensus finality floor: L-QC at view 1 orders chain 0 height 1 and chain 1
-    // height 1. Advancing the floor trims carry, wakes producer and DA, and resumes both.
+    // The view 1 L-QC orders chain 0 height 1 and chain 1 height 1. Advancing the finality floor
+    // trims the carry and resumes both the producer and the queued DA vote.
     let (lqc1, _) = lqc_for_tips(
         &profile,
         View::new(1),
@@ -871,6 +897,7 @@ fn open_ended_single_epoch_preserves_fast_path_without_carry_or_horizon_block() 
     let epoch = profile.protocol().epoch();
     let (mut machine, _) = start_profile(profile.clone());
 
+    // Production and DA voting run past the configured horizon and leave the carry empty.
     produce_run(&mut machine, [b"open-1", b"open-2", b"open-3"], true);
     let mut peer_parent = profile.protocol().genesis().tips()[1];
     for step in 1..=3u64 {
@@ -892,16 +919,18 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
     let h1_1 = child_header(epoch, profile.protocol().genesis().tips()[1], b"val-c1-1");
     let b1_1 = SignedTransactionBlock::new(h1_1, attestation(1));
     da_vote_and_optionally_certify(&mut machine, &b1_1, false);
-    let valid = machine.checkpoint_cut().expect("quiescent");
+    let valid = machine
+        .checkpoint_cut()
+        .expect("the machine must be quiescent");
 
-    // Tightened carry_horizon (L = 1 < 2) must fail closed on restore.
+    // A carry horizon tightened from 2 to 1 fails closed.
     let tightened = finite_profile(Role::Validator(Participant::new(0)), 10, true, Some(1));
     assert_eq!(
         snapshot_reason(valid.validate::<Sha256>(&tightened)),
         SnapshotReason::CarryLedger
     );
 
-    // Payment chain entry in carry.choices fails closed.
+    // A payment-chain entry in the carry choices fails closed.
     let mut pay_carry = valid.clone().into_state();
     pay_carry.carry.choices.insert(
         ChainId::new(2),
@@ -913,7 +942,7 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
         SnapshotReason::CarryLedger
     );
 
-    // Choice height > da_safety_heights fails closed.
+    // A choice above the chain's DA safety height fails closed.
     let mut above_safe = valid.clone().into_state();
     above_safe
         .carry
@@ -927,7 +956,7 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
         SnapshotReason::CarryLedger
     );
 
-    // Wrong signer on ProducedCarry::Signed fails closed.
+    // A wrong signer on a `ProducedCarry::Signed` entry fails closed.
     let mut wrong_signer = valid.clone().into_state();
     wrong_signer.carry.produced.insert(
         Height::new(1),
@@ -942,7 +971,7 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
         SnapshotReason::CarryLedger
     );
 
-    // Carried header (origin().is_some()) marked ProducedCarry::Signed fails closed.
+    // A carried header, one with an origin, marked `ProducedCarry::Signed` fails closed.
     let carried = TransactionBlockHeader::new(
         Epoch::new(epoch.get() - 1),
         ChainId::new(0),
@@ -964,7 +993,8 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
         SnapshotReason::CarryLedger
     );
 
-    // Missing live local artifact from carry fails closed (height 2 is still in local/outbox).
+    // A carry missing a live local block fails closed. Height 2 is still in the local artifacts
+    // or the outbox.
     let mut missing_live = valid.clone().into_state();
     missing_live.carry.produced.remove(&b0_2.header().height());
     let snap = Snapshot::new(epoch, profile.role(), missing_live);
@@ -973,7 +1003,7 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
         SnapshotReason::CarryLedger
     );
 
-    // Conflicting live DA vote choice in carry fails closed.
+    // A carry choice that conflicts with a live DA vote fails closed.
     let mut conflicting_choice = valid.into_state();
     conflicting_choice
         .carry
@@ -987,7 +1017,7 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
         SnapshotReason::CarryLedger
     );
 
-    // Non-empty carry on an observer fails closed.
+    // A non-empty carry on an observer fails closed.
     let observer_profile = finite_profile(Role::Observer, 10, true, Some(2));
     let mut observer_state = Machine::<Sha256, FnDsa>::new(observer_profile.clone())
         .checkpoint_cut()
@@ -1009,6 +1039,7 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
 
 #[test]
 fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
+    // Close the old epoch at two candidates, where the shorter one ends at a lower tip.
     let mut old = Committee::<FnDsa<FnDsa1024>>::builder(801, 6)
         .producers(vec![Participant::new(0)])
         .payments(true)
@@ -1030,6 +1061,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
     let longer = close(&old, 3);
     assert!(shorter.tips()[0].height() < longer.tips()[0].height());
 
+    // Open the next epoch on the longer candidate alone, and separately on both candidates.
     let mut next = Committee::<FnDsa<FnDsa1024>>::builder(802, 6)
         .producers(vec![Participant::new(0)])
         .payments(true)
@@ -1090,7 +1122,9 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
     opener.drain_persisting(step);
     assert_eq!(opener.view(), View::new(2));
 
-    let opening_cut = opener.checkpoint_cut().expect("quiescent");
+    let opening_cut = opener
+        .checkpoint_cut()
+        .expect("the machine must be quiescent");
     assert!(opening_cut.is_opening_only());
     assert_eq!(opening_cut.certified_tips()[0].height(), Height::new(2));
 
@@ -1113,13 +1147,14 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
     )
     .unwrap();
 
-    // Unrebased opening snapshot must fail validation under adopted profile.
+    // An unrebased opening snapshot fails validation under the adopted profile.
     assert_eq!(
         snapshot_reason(opening_cut.validate::<Sha256>(&adopted_profile)),
         SnapshotReason::OpeningState
     );
 
-    // Rebasing onto shorter winner succeeds, clears opening_only, updates heights, and restores.
+    // Rebasing onto the shorter winner succeeds, clears `opening_only`, updates the heights, and
+    // restores.
     let rebased = opening_cut
         .clone()
         .rebase_opening::<Sha256>(&adopted_profile)
@@ -1148,14 +1183,14 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
     );
     let rollback = rebased
         .rebase_opening::<Sha256>(&same_tips)
-        .expect("non-opening rebase returns unchanged");
+        .expect("a non-opening rebase must return the snapshot unchanged");
     assert!(!rollback.is_opening_only());
     assert_eq!(
         snapshot_reason(rollback.validate::<Sha256>(&same_tips)),
         SnapshotReason::OpeningState
     );
 
-    // Tampered opening_only snapshot with data activity or shifted heights fails closed.
+    // A tampered opening-only snapshot with data activity or shifted heights fails closed.
     let mut dirty = opening_cut.clone().into_state();
     dirty.produced_blocks = 1;
     let dirty_snap = Snapshot::new(
@@ -1192,7 +1227,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
         SnapshotReason::OpeningState
     );
 
-    // Non-successor profile rejects opening_only = true.
+    // A non-successor profile rejects an opening-only snapshot.
     let non_successor = finite_profile(Role::Validator(Participant::new(0)), 10, false, Some(2));
     let mut non_succ_state = Machine::<Sha256, FnDsa>::new(non_successor.clone())
         .checkpoint_cut()

@@ -1,11 +1,11 @@
-//! The local producer's build pipeline: application builds, custody, and signing of its own
-//! chain's blocks.
+//! A validator assigned a producer chain prepares blocks and signs their headers.
 //!
-//! Each block moves through a build, where the application selects a payload against an
-//! immutable parent, then custody, where the application proves that payload valid and durably
-//! retrievable, then signing of its header. Builds may run ahead of certification by the
-//! pipeline depth, but only a custody completion grants signing authority. Observers have no
-//! producer.
+//! The application chooses a payload for a fixed parent. It can prepare descendants while
+//! earlier blocks wait for custody. Signing proceeds in height order once the application
+//! confirms each payload is valid and durably retrievable.
+//!
+//! The producer can prepare one pipeline window above the higher of the certified and finalized
+//! heights. Proposal depth separately bounds how many blocks a proposal adds to its anchor.
 
 use super::{
     capability::{AppJob, Capability, TimerCommand},
@@ -48,7 +48,10 @@ impl<D: Digest> BuildJob<D> {
         self.issued
     }
 
-    /// Freeze the payment reference across asynchronous construction and custody.
+    /// Returns the context of the block this job builds.
+    ///
+    /// The payment reference is fixed when the job is issued, so it stays the same across
+    /// asynchronous construction and custody.
     pub(crate) fn context(&self, epoch: crate::types::Epoch) -> Context<D> {
         let context = Context::new(
             epoch,
@@ -56,7 +59,7 @@ impl<D: Digest> BuildJob<D> {
             self.parent.height().next(),
             self.parent.digest(),
         )
-        .expect("a build always has a live height");
+        .expect("a build must target a height above genesis");
         self.reference.map_or(context, |id| context.payment(id))
     }
 
@@ -152,7 +155,7 @@ pub(crate) struct ProductionTimer<D: Digest> {
 }
 
 impl<D: Digest> ProductionTimer<D> {
-    /// Returns the parent from which elapsed production time is measured.
+    /// Returns the parent this deadline is bound to.
     pub(crate) const fn parent(self) -> BlockRef<D> {
         self.parent
     }
@@ -182,8 +185,11 @@ struct PreparedBuild<D: Digest> {
 /// How far a prepared build has moved toward signing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedState {
+    /// Custody was requested and has not completed.
     AwaitingCustody,
+    /// Custody completed, so the header may be reserved for signing.
     Custodied,
+    /// The header is reserved for signing.
     Reserved,
 }
 
@@ -231,13 +237,12 @@ impl ProducerProgress {
         self.da_quorum
     }
 
-    /// Returns how many blocks the producer builds above its chain's DA-certified anchor (see
-    /// [`PathLimits::pipeline_window`](crate::multimmit::types::PathLimits::pipeline_window)).
+    /// Returns the maximum number of blocks the producer can prepare above [`Self::window`].
     pub const fn pipeline_window(self) -> u64 {
         self.pipeline_window
     }
 
-    /// Returns locally prepared producer blocks not yet reserved for signing.
+    /// Returns how many locally prepared blocks the producer holds above its produced tip.
     pub const fn prepared(self) -> usize {
         self.prepared
     }
@@ -270,9 +275,13 @@ impl ProducerProgress {
 
 /// What a build completion did to the pipeline.
 pub(crate) enum BuildOutcome {
+    /// The completion matched no pending build.
     Stale,
+    /// The build's parent stopped being the planned tip, so the build was dropped.
     Superseded,
+    /// The application selected no payload, so a production timer was armed.
     Empty,
+    /// The build prepared a header and requested its custody.
     Prepared,
 }
 
@@ -284,9 +293,13 @@ pub(crate) struct ProducerState<D: Digest> {
     pub(super) produced: BlockRef<D>,
     /// This node's signed producer headers above its newest durable certificate, by height.
     pub(super) headers: BTreeMap<Height, TransactionBlockHeader<D>>,
+    /// The armed production timer, if any.
     deadline: Option<ProductionTimer<D>>,
+    /// The build waiting for its application completion.
     pending_build: Option<BuildJob<D>>,
+    /// Prepared blocks above the produced tip, oldest first.
     prepared: VecDeque<PreparedBuild<D>>,
+    /// Custody cancellations waiting for their runtime completion, with their issuing generations.
     cancelling_custody: BTreeMap<BuildId, Generation>,
     /// Whether the machine could fund a build when it last granted production credit.
     production_credit: bool,
@@ -294,6 +307,7 @@ pub(crate) struct ProducerState<D: Digest> {
     production_interval: Duration,
     /// A latched, coalescible opportunity to build.
     wake: bool,
+    /// The build identifier sequence.
     next_job: IdSequence<BuildId>,
 }
 
@@ -411,7 +425,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         let job = producer
             .pending_build
             .take()
-            .expect("the matched build remains pending");
+            .expect("the matched build must remain pending");
         let header = job.context(self.epoch).header(commitment);
         producer.prepared.push_back(PreparedBuild {
             issued: job.issued,
@@ -427,7 +441,8 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         Ok(BuildOutcome::Prepared)
     }
 
-    /// Accepts custody only for the prepared block that requested it.
+    /// Accepts custody for the prepared block that requested it, and returns whether that block was
+    /// newly custodied.
     pub(crate) fn complete_custody(
         &mut self,
         completion: CustodyCompletion<D>,
@@ -563,7 +578,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         }
         self.producer
             .as_mut()
-            .expect("the producer was checked above")
+            .expect("the producer must exist, as checked above")
             .headers = selected;
         self.advance_produced::<H>(tip);
         Ok(())
@@ -633,7 +648,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             let prepared = producer
                 .prepared
                 .pop_front()
-                .expect("the discarded prepared prefix is present");
+                .expect("the discarded prepared prefix must be present");
             if prepared.state != PreparedState::AwaitingCustody {
                 continue;
             }
@@ -651,9 +666,13 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         producer.wake = true;
     }
 
-    /// Issues the next build when production credit, the pipeline window and the producer's
+    /// Issues the next build when production credit, the pipeline window, and the producer's
     /// state all allow one. `finalized` is the highest final block height finality reported, by
     /// chain index.
+    ///
+    /// `carry_limit` caps the next height. A payment chain in a successor epoch or an epoch with a
+    /// closing view also needs an L-QC `floor` to reference. A header the previous epoch already
+    /// produced at the next height re-enters custody instead of a new build.
     pub(crate) fn drive<H: Hasher<Digest = D>>(
         &mut self,
         generation: Generation,
@@ -741,8 +760,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     }
 }
 
-/// Returns the height the own chain's pipeline window starts from: the newest locally held
-/// certificate, or a higher finalized height.
+/// Returns the base height for this producer's pipeline window.
 ///
 /// An ordered tip can advance without carrying a new DA certificate. It opens production
 /// credit independently of the certified anchor used for DA voting.

@@ -1,9 +1,9 @@
 //! The local choices this node has made in one view.
 //!
 //! Staging, journal replay and snapshot validation share one rule set through
-//! [`ViewSlotSnapshot`]: in particular, a local vote is accepted only before any local nullify for
-//! its view. Staging and replay apply choices in the order they were made, while snapshot
-//! validation cannot recover that order and applies them in the canonical order of
+//! [`ViewSlotSnapshot`]. For example, a local vote is accepted only before any local nullify for
+//! its view. Staging and replay apply choices in the order they were made. Snapshot validation
+//! cannot recover that order and applies them in the canonical order of
 //! `ViewSnapshot::from_durable`, so it also accepts a signed nullify followed by a vote.
 
 use crate::multimmit::{
@@ -83,7 +83,8 @@ impl<S: Scheme, D: Digest> ViewSlotSnapshot<S, D> {
     /// Applies one input and returns whether the slot changed.
     ///
     /// Repeating an earlier choice changes nothing. Proposing, voting and abstaining require an
-    /// active view; a nullify after the view exited changes nothing; the first exit proof is kept.
+    /// active view. A nullify after the view exited changes nothing, and the first exit proof is
+    /// kept.
     fn apply(&mut self, input: SlotInput<S, D>) -> Result<bool, SlotError> {
         let active = matches!(self.transition, ViewTransition::Active);
         match input {
@@ -196,8 +197,8 @@ impl<S: Scheme, D: Digest> ViewSlotSnapshot<S, D> {
         matches!(self.nullification, ViewNullification::Signed)
     }
 
-    /// Returns whether the slot is one a completed signing step can leave: a timeout signs its
-    /// novote and nullify together, so neither appears alone.
+    /// Returns whether a completed signing step can leave the slot in this state. A timeout signs
+    /// its novote and nullify together, so neither appears alone.
     pub(crate) const fn stable(&self) -> bool {
         !matches!(
             (&self.stance, self.nullification),
@@ -239,6 +240,8 @@ mod tests {
             SlotInput::Exit(other_proof),
         ];
 
+        // Apply every input to every combination of slot fields and check each result against
+        // the rule that allows it.
         let mut cases = 0;
         for transition in [ViewTransition::Active, ViewTransition::Exited(proof)] {
             for stance in [
@@ -320,7 +323,7 @@ mod tests {
                                 }
                                 (SlotInput::Exit(_), Ok(false)) => assert!(!active),
                                 (input, result) => {
-                                    panic!("unexpected slot transition: {input:?} -> {result:?}")
+                                    panic!("transitions must match a rule: {input:?} -> {result:?}")
                                 }
                             }
                             assert_eq!(actual, expected);
@@ -338,6 +341,7 @@ mod tests {
         let (machine, _) = Harness::observer().participants(6).start();
         let body = view_vote(&machine, &leader(&machine, 1), 0).body().clone();
 
+        // A vote followed by a nullify leaves a stable slot.
         let mut voted_first = ViewSlotSnapshot::<FnDsa, _>::default();
         assert!(voted_first.can_vote());
         assert_eq!(voted_first.apply(SlotInput::Vote(body.clone())), Ok(true));
@@ -345,6 +349,7 @@ mod tests {
         assert_eq!(voted_first.apply(SlotInput::Nullify), Ok(true));
         assert!(voted_first.has_voted() && voted_first.nullified() && voted_first.stable());
 
+        // A nullify blocks a later vote and alone leaves an unstable slot.
         let mut nullified_first = ViewSlotSnapshot::<FnDsa, _>::default();
         assert_eq!(nullified_first.apply(SlotInput::Nullify), Ok(true));
         assert_eq!(

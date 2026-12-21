@@ -18,13 +18,13 @@ fn extreme_accepted_artifact_ceiling_does_not_preallocate_scratch() {
     let Err(ConfigError::ArtifactByteLimitTooLarge { max, .. }) =
         Profile::new::<FnDsa>(protocol.clone(), Role::Observer, tuning(usize::MAX))
     else {
-        panic!("an overflowing artifact ceiling was accepted");
+        panic!("a profile must reject an overflowing artifact ceiling");
     };
     let profile = Profile::new::<FnDsa>(protocol, Role::Observer, tuning(max))
-        .expect("the artifact ceiling is a bound, not an eager allocation request");
+        .expect("a profile must accept the largest artifact ceiling as a bound");
 
     // The core derives its lane byte budgets from the largest accepted ceiling without overflow.
-    CoreState::<Sha256, FnDsa>::fresh(profile.clone()).expect("core lane budgets fit");
+    CoreState::<Sha256, FnDsa>::fresh(profile.clone()).expect("core lane budgets must fit");
     let machine = Machine::<Sha256, FnDsa>::new(profile);
     assert!(machine.store.id_scratch.is_empty());
     assert_eq!(machine.store.id_scratch.capacity(), 0);

@@ -54,6 +54,8 @@ fn full_publication_outbox_does_not_block_view_certificate_assembly() {
         .resources(limits)
         .profile();
     let (mut machine, _) = start_profile(profile);
+
+    // Fill the one-slot outbox.
     let filler = Arc::new(leader_artifact(&machine, 10));
     let reserved = machine
         .reserve_test_effect(DurableEffect::broadcast(filler))
@@ -61,6 +63,7 @@ fn full_publication_outbox_does_not_block_view_certificate_assembly() {
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
     assert_eq!(machine.live_snapshot_for_test().outbox().len(), 1);
 
+    // Record a proposal and a view quorum for view one directly in the view state.
     let proposed = leader(&machine, 1);
     let proposal = Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
         proposed.clone(),
@@ -82,6 +85,7 @@ fn full_publication_outbox_does_not_block_view_certificate_assembly() {
         record_view_fact(&mut machine, Observation::new(3, index as u32), artifact);
     }
 
+    // A drive still schedules V-QC aggregation while the outbox stays full.
     let driven = machine.step(Input::ProducerWake).unwrap();
     let driven = machine.settle(driven, Until::CursorAdvance);
     assert!(driven.has(Capability::is_aggregate_vqc));
@@ -113,7 +117,7 @@ fn locally_assembled_vqc_forwards_and_exits_in_one_work_quantum() {
         let effects = machine.drain_persisting(step);
         aggregate = aggregate.or_else(|| effects.iter().find_map(vqc_job));
     }
-    let aggregate = aggregate.expect("a view quorum assembles the current view's V-QC");
+    let aggregate = aggregate.expect("a view quorum must assemble the current view's V-QC");
     assert_eq!(aggregate.leader().view(), View::new(1));
 
     let messages = aggregate.messages().collect::<Vec<_>>();
@@ -165,7 +169,7 @@ fn stale_vqc_completion_releases_the_pending_view() {
             });
         }
     }
-    let aggregate = aggregate.expect("the n-f message must schedule V-QC assembly");
+    let aggregate = aggregate.expect("the fifth message must schedule V-QC assembly");
     assert!(machine.views.certificate_pending(view));
 
     // A generation advance strands the dispatched assembly. Consuming its completion must
@@ -266,9 +270,10 @@ fn timeout_atomically_authorizes_novote_and_nullify() {
         })
         .unwrap();
     machine.persist(&queued, Until::CursorAdvance);
+
+    // Let duplicate deliveries race across the last yield. No prefix of either batch may take a
+    // reservation or emit an artifact.
     let view = View::new(1);
-    // Let duplicate deliveries race across the last yield. No prefix of
-    // either batch may take a reservation or emit an artifact.
     let no = Arc::new(Artifact::NoVote(no_vote(&machine, view, 0)));
     let null = Arc::new(Artifact::Nullify(nullify(&machine, view, 0)));
     let pass = |last| {
@@ -298,6 +303,8 @@ fn timeout_atomically_authorizes_novote_and_nullify() {
             .local_artifacts()
             .is_empty()
     );
+
+    // The first delivery completes, and its duplicate is stale.
     let finished = machine.advance(&mut first, 1).unwrap();
     assert!(finished.complete);
     let stale = machine.advance(&mut duplicate, 1).unwrap();
@@ -305,7 +312,8 @@ fn timeout_atomically_authorizes_novote_and_nullify() {
     assert_eq!(stale.output.status(), &StepStatus::StaleCompletion);
     let completed = finished.output;
     let completed = machine.settle(completed, Until::CursorAdvance);
-    // Staging records both artifacts atomically; only their broadcast waits for durability.
+
+    // Staging records both artifacts atomically. Only their broadcast waits for durability.
     assert_eq!(machine.live_snapshot_for_test().local_artifacts().len(), 2);
     assert!(completed.capabilities().iter().all(|effect| {
         !durable_effect(effect)
@@ -332,6 +340,7 @@ fn post_vote_nullification_counts_existential_non_support() {
     ));
     let verified = observe(&mut machine, proposal);
     let selected = machine.verify(&verified, true, Until::CursorAdvance);
+
     // The signing request releases with the step that stages the vote choice.
     let sign = sign_job(&selected);
     machine.persist(&selected.persist_job(), Until::CursorAdvance);
@@ -345,6 +354,7 @@ fn post_vote_nullification_counts_existential_non_support() {
     let completed = machine.settle(completed, Until::CursorAdvance);
     machine.persist(&completed.persist_job(), Until::CursorAdvance);
 
+    // Three NoVotes after the local vote are enough non-support for the node to queue a Nullify.
     let evidence = (1..=3)
         .map(|signer| Artifact::NoVote(no_vote(&machine, View::new(1), signer)))
         .collect();
@@ -402,15 +412,17 @@ fn nullification_recovery_uses_the_canonical_subset_and_exits() {
     let completed = machine.settle(completed, Until::CursorAdvance);
     let retained = machine.persist(&completed.persist_job(), Until::CursorAdvance);
     Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+
     // The recovered nullification is an independently verifiable aggregate with no local
-    // signature pending behind it, so its broadcast releases with the forwarding staging
-    // instead of waiting for that barrier's acknowledgement.
+    // signature pending behind it, so its broadcast releases with the forwarding staging,
+    // before that barrier is acknowledged.
     assert!(
         release_after_enqueue(&retained)
             .iter()
             .any(|job| job.request().broadcast_one().is_some()),
         "the forwarding staging must release the recovered certificate"
     );
+
     // The exit derives in the drive that stages the forwarding it reads, so one barrier
     // carries the forwarded certificate and the transition it proves.
     let exit = retained.persist_job();
@@ -491,6 +503,7 @@ fn vqc_aggregation_retains_exact_messages_and_exits_observer() {
     let completed = machine.settle(completed, Until::CursorAdvance);
     let retained = machine.persist(&completed.persist_job(), Until::CursorAdvance);
     Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+
     // The exit derives in the drive that stages the forwarding it reads, so one barrier
     // carries the forwarded certificate and the transition it proves.
     let exit = retained.persist_job();
@@ -512,6 +525,8 @@ fn prepared_vqc_completion_requires_the_issuing_job() {
     let (mut first, _) = Harness::observer().participants(6).start();
     let (mut second, _) = Harness::observer().participants(6).start();
     let proposed = leader(&first, 1);
+
+    // Two machines issue identical V-QC aggregation jobs.
     let (first_job, _) = drive_unanimous_votes(&mut first, &proposed);
     let (second_job, _) = drive_unanimous_votes(&mut second, &proposed);
     assert_eq!(first_job.issued().id(), second_job.issued().id());
@@ -519,6 +534,8 @@ fn prepared_vqc_completion_requires_the_issuing_job() {
         first_job.issued().generation(),
         second_job.issued().generation()
     );
+
+    // A completion prepared for the other machine's job is a mismatch, and the view stays pending.
     let messages = first_job.messages().collect::<Vec<_>>();
     assert_eq!(messages, second_job.messages().collect::<Vec<_>>());
     let certificate = vqc(&first, proposed, &messages);
@@ -535,6 +552,7 @@ fn prepared_vqc_completion_requires_the_issuing_job() {
     ));
     assert!(first.views.certificate_pending(View::new(1)));
 
+    // The machine's own completion is accepted and recorded.
     let id = Artifact::Vqc(certificate.clone()).id::<Sha256>();
     let own = VqcAggregateCompletion::prepare::<Sha256>(&first_job, certificate, codec).unwrap();
     let submitted = first
@@ -562,6 +580,8 @@ fn local_vqc_emits_quorum_then_grows_to_the_full_sticky_transcript() {
         )),
     );
     machine.verify(&proposal, true, Until::CursorAdvance);
+
+    // Six view messages verify together, and the first five-message quorum aggregates promptly.
     let messages = vec![
         ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
         ViewMessage::Vote(view_vote(&machine, &proposed, 1)),
@@ -602,6 +622,8 @@ fn local_vqc_emits_quorum_then_grows_to_the_full_sticky_transcript() {
         barriers = machine.persist(&job, Until::CursorAdvance);
     }
 
+    // The full transcript cannot complete the first job. Completing the first quorum schedules one
+    // strict extension to all six messages.
     let full_certificate = vqc(&machine, proposed.clone(), &messages);
     assert!(
         VqcAggregateCompletion::prepare::<Sha256>(
@@ -636,6 +658,7 @@ fn local_vqc_emits_quorum_then_grows_to_the_full_sticky_transcript() {
     assert_eq!(improved.messages().count(), 6);
     assert_eq!(machine.views.retained_vqc_transcripts(), 1);
 
+    // The extension completes and is recorded, and the first V-QC stays the forwarded one.
     let improved = machine
         .step(Input::Crypto(CryptoCompletion::Vqc(Box::new(
             VqcAggregateCompletion::prepare::<Sha256>(
@@ -658,7 +681,7 @@ fn local_vqc_emits_quorum_then_grows_to_the_full_sticky_transcript() {
             .get(&View::new(1))
             .map(|artifact| artifact.id::<Sha256>()),
         Some(first_id),
-        "an improved same-view V-QC is attached to a later proposal, not forwarded twice",
+        "an improved same-view V-QC must be attached to a later proposal, not forwarded twice",
     );
 }
 
@@ -672,6 +695,8 @@ fn invalid_earlier_message_unblocks_sticky_vqc_choice() {
     );
     machine.verify(&proposal, true, Until::CursorAdvance);
 
+    // Signer 0's earlier NoVote is pending when a later quorum verifies, so the sticky choice
+    // waits.
     let earlier_artifact = Artifact::NoVote(no_vote(&machine, View::new(1), 0));
     let earlier = observe(&mut machine, earlier_artifact);
     let later = machine
@@ -690,6 +715,7 @@ fn invalid_earlier_message_unblocks_sticky_vqc_choice() {
     let completed_later = machine.settle(completed_later, Until::CursorAdvance);
     assert!(!completed_later.has(Capability::is_aggregate_vqc));
 
+    // Rejecting the earlier message releases the V-QC aggregation.
     let rejected_earlier = machine
         .step(Input::Verified(VerificationCompletion::new(
             earlier.issued(),
@@ -702,11 +728,9 @@ fn invalid_earlier_message_unblocks_sticky_vqc_choice() {
 
 #[test]
 fn proposal_anchor_does_not_retire_the_certificate_broadcast() {
-    // A leader block anchoring a chain's newest DA certificate is not a substitute for the
-    // certificate broadcast: peers never admit proposal anchors into their DA state, so
-    // retiring the broadcast strands every peer that missed it. Their certified tips freeze,
-    // the DA-vote window (height - certified <= pipeline depth) goes permanently false, and
-    // the chain halts at exactly the pipeline limit.
+    // Peers advance their DA state from a certificate broadcast, even when the same certificate
+    // anchors a proposal. A peer that misses the broadcast stops voting once its pipeline
+    // window fills.
     let limits = TEST_RESOURCES
         .with_max_cached_artifacts(NZUsize!(32))
         .with_max_inflight_verifications(NZUsize!(3))
@@ -716,6 +740,8 @@ fn proposal_anchor_does_not_retire_the_certificate_broadcast() {
         .resources(limits)
         .profile();
     let (mut machine, _) = start_profile(profile);
+
+    // Certify the own block and queue its certificate broadcast.
     let header = produce_own_header(&mut machine);
     let certificate = symbolic_da_certificate(header.clone(), 0);
     let completed = machine
@@ -795,10 +821,12 @@ fn proposal_anchor_does_not_retire_the_certificate_broadcast() {
 fn vote_quorum_assembles_a_vqc_despite_a_matching_proposal_parent() {
     // A V-QC retained only as a proposal parent cannot be forwarded, and view exit requires a
     // durably forwarded exit certificate. Holding a matching parent must therefore never
-    // suppress local assembly: without it the node has no exit certificate to forward and the
-    // view freezes while the process stays responsive.
+    // suppress local assembly. Without local assembly the node has no exit certificate to
+    // forward, and the view freezes while the process stays responsive.
     let profile = Harness::validator(5).participants(6).profile();
     let (mut machine, _) = start_profile(profile);
+
+    // The node has chosen a NoVote, and a matching V-QC is retained as a proposal parent.
     let round = Round::new(machine.profile().protocol().epoch(), View::new(1));
     machine
         .views
@@ -816,6 +844,7 @@ fn vote_quorum_assembles_a_vqc_despite_a_matching_proposal_parent() {
     let parent = Arc::new(Artifact::Vqc(vqc(&machine, proposed.clone(), &messages)));
     machine.views.retain_vqc_parent::<Sha256>(&parent).unwrap();
 
+    // The proposal and a view quorum are recorded directly in the view state.
     record_view_fact(
         &mut machine,
         Observation::new(2, 0),
@@ -852,6 +881,8 @@ fn vote_quorum_assembles_a_vqc_despite_a_matching_proposal_parent() {
 fn late_past_nullification_is_recovered_and_forwarded() {
     let profile = Harness::observer().participants(6).profile();
     let (mut machine, _) = start_profile(profile);
+
+    // A V-QC exits view one.
     let proposed = leader(&machine, 1);
     let messages = [
         ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
@@ -866,6 +897,7 @@ fn late_past_nullification_is_recovered_and_forwarded() {
     machine.persist(&forwarding.persist_job(), Until::CursorAdvance);
     assert_eq!(machine.inspect().view(), View::new(2));
 
+    // A late view-one nullify quorum is still recovered and forwarded.
     let shares = machine
         .step(cohort::<Sha256, _>(
             (0..3)
@@ -904,6 +936,9 @@ fn late_past_nullification_is_recovered_and_forwarded() {
 fn late_leader_cannot_preempt_an_earlier_nullification() {
     for leader_first in [false, true] {
         let (mut machine, _) = Harness::observer().participants(6).start();
+
+        // The view messages verify first, and the nullify shares and the proposal then wait in
+        // verification.
         let proposed = leader(&machine, 1);
         let messages = machine
             .step(cohort::<Sha256, _>(vec![
@@ -945,6 +980,7 @@ fn late_leader_cannot_preempt_an_earlier_nullification() {
             )),
         );
 
+        // In either completion order, only the nullification is constructed.
         let complete = |job: &VerifyJob<FnDsa, Digest>| Input::Verified(job.all_valid());
         let (first, second) = if leader_first {
             (&proposal, &nullifies)
@@ -979,6 +1015,8 @@ fn invalid_target_vote_does_not_poison_vqc_aggregation() {
         Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(0))),
     );
 
+    // Signer 0's vote carries positions invalid for the leader, leaving the quorum one message
+    // short.
     let protocol = machine.profile().protocol();
     let chains = protocol.codec_config().chains();
     let invalid = VoteBody::new(
@@ -1012,6 +1050,7 @@ fn invalid_target_vote_does_not_poison_vqc_aggregation() {
             .all(|effect| !matches!(effect, Capability::Crypto(CryptoJob::AggregateVqc(_))))
     );
 
+    // A later valid vote completes the V-QC without signer 0's vote.
     let later = Artifact::Vote(view_vote(&machine, &proposed, 3));
     record_view_fact(&mut machine, Observation::new(3, 0), later);
     let completed = machine.step(Input::ProducerWake).unwrap();
@@ -1038,6 +1077,8 @@ fn current_vqc_preempts_noncurrent_nullification_recovery() {
         .resources(limits)
         .profile();
     let (mut machine, _) = start_profile(profile);
+
+    // A view-two nullify quorum is observed before a view-one V-QC quorum.
     for signer in 0..3 {
         let share = Artifact::Nullify(nullify(&machine, View::new(2), signer));
         record_view_fact(&mut machine, Observation::new(1, signer), share);
@@ -1059,6 +1100,7 @@ fn current_vqc_preempts_noncurrent_nullification_recovery() {
         record_view_fact(&mut machine, Observation::new(3, index as u32), message);
     }
 
+    // The current view's V-QC aggregates, and the noncurrent recovery waits.
     let driven = machine.step(Input::ProducerWake).unwrap();
     let driven = machine.settle(driven, Until::CursorAdvance);
     assert!(driven.has(Capability::is_aggregate_vqc));
@@ -1079,6 +1121,8 @@ fn current_nullification_preempts_noncurrent_vqc_aggregation() {
         .resources(limits)
         .profile();
     let (mut machine, _) = start_profile(profile);
+
+    // A view-two V-QC quorum is observed before a view-one nullify quorum.
     let proposed = leader(&machine, 2);
     record_view_fact(
         &mut machine,
@@ -1100,6 +1144,7 @@ fn current_nullification_preempts_noncurrent_vqc_aggregation() {
         record_view_fact(&mut machine, Observation::new(3, signer), share);
     }
 
+    // The current view's nullification recovers, and the noncurrent aggregation waits.
     let driven = machine.step(Input::ProducerWake).unwrap();
     let driven = machine.settle(driven, Until::CursorAdvance);
     assert!(driven.has(|effect| matches!(
@@ -1113,8 +1158,8 @@ fn current_nullification_preempts_noncurrent_vqc_aggregation() {
 fn last_voter_signature_still_publishes_its_vote() {
     // The pool holds quorum-minus-one peer votes, so the machine's own signed vote completes
     // the view certificate the instant it lands. The vote publication must still release to
-    // the transport: peers holding sub-quorum pools depend on this exact vote (or on the
-    // certificate forward), and eliding it silences the committee's last voters.
+    // the transport. Peers holding sub-quorum pools depend on this exact vote or on the
+    // certificate forward, and eliding it silences the committee's last voters.
     let probe = Harness::observer().participants(6).profile();
     let leader_participant = probe.protocol().leader(View::new(1));
     let voter = Participant::new((leader_participant.get() + 1) % 6);
@@ -1133,7 +1178,7 @@ fn last_voter_signature_still_publishes_its_vote() {
     let published = machine.verify(&verification, true, Until::CursorAdvance);
     machine.persist(&published.persist_job(), Until::CursorAdvance);
 
-    // Quorum is five: four peer votes held, own vote pending.
+    // Quorum is five. Four peer votes are held, and the own vote is pending.
     let peers = (0..6u32)
         .filter(|signer| *signer != voter.get())
         .take(4)
@@ -1160,7 +1205,8 @@ fn last_voter_signature_still_publishes_its_vote() {
         .unwrap();
     let mut step = machine.settle(signed, Until::CursorAdvance);
 
-    // Drive persistence; the vote's broadcast publication must release before retirement.
+    // Drive persistence until the vote's broadcast publication releases. It must release before
+    // retirement.
     let mut vote_published = false;
     for _ in 0..64 {
         vote_published |= step.has(|effect| {
@@ -1194,16 +1240,16 @@ fn last_voter_signature_still_publishes_its_vote() {
     }
     assert!(
         vote_published,
-        "the last voter's vote publication was elided (view now {:?})",
+        "the last voter's vote publication must not be elided (view now {:?})",
         machine.inspect().view()
     );
 }
 
 #[test]
 fn wire_vqc_advances_a_voted_view_without_local_quorum() {
-    // The global n=10 freeze: a validator votes in the view, holds a sub-quorum message pool
-    // (peers' votes lost in flight), and then receives the view's V-QC assembled elsewhere.
-    // The certificate is the exit proof; the view must advance without a rescue vote.
+    // A validator votes in the view, holds a sub-quorum message pool because peers' votes were
+    // lost in flight, and then receives the view's V-QC assembled elsewhere. The certificate is
+    // the exit proof, so the view must advance without a rescue vote.
     let probe = Harness::observer().participants(6).profile();
     let leader_participant = probe.protocol().leader(View::new(1));
     let voter = Participant::new((leader_participant.get() + 1) % 6);
@@ -1211,7 +1257,7 @@ fn wire_vqc_advances_a_voted_view_without_local_quorum() {
         .participants(6)
         .start();
 
-    // Admit the view-1 proposal; the machine stages its own direct vote.
+    // Admit the view-1 proposal, and the machine stages its own direct vote.
     let proposed = leader(&machine, 1);
     let verification = observe(
         &mut machine,
@@ -1228,6 +1274,7 @@ fn wire_vqc_advances_a_voted_view_without_local_quorum() {
             if matches!(effect.as_ref().sign_one(), Some(SignRequest::Vote(request))
                 if request.leader() == proposed.digest::<Sha256>())
     ));
+
     // Persisting the queued vote commits the machine's durable vote choice for the view.
     machine.persist(&vote, Until::CursorAdvance);
     assert_eq!(machine.inspect().view(), View::new(1));
@@ -1248,7 +1295,7 @@ fn wire_vqc_advances_a_voted_view_without_local_quorum() {
     assert_eq!(machine.inspect().view(), View::new(1));
 
     // The view's V-QC arrives fully assembled from the wire. Its tally includes the local
-    // node's own vote: the assembler heard this node even though this node heard too few
+    // node's own vote, since the assembler heard this node even though this node heard too few
     // peers to assemble locally.
     let messages = [voter.get(), heard[0], heard[1], heard[2], missing[0]]
         .iter()
@@ -1273,7 +1320,7 @@ fn wire_vqc_advances_a_voted_view_without_local_quorum() {
         };
     }
     panic!(
-        "the wire V-QC never exited the voted view: view {:?}",
+        "the wire V-QC must exit the voted view: view {:?}",
         machine.inspect().view()
     );
 }
@@ -1294,6 +1341,7 @@ fn inbound_vqc_requires_rescue_vote_before_view_advance() {
     let verification = observe(&mut machine, Artifact::Vqc(certificate));
     let forwarding = machine.verify(&verification, true, Until::CursorAdvance);
     let staged = forwarding.persist_job();
+
     // Forwarding and the rescue choice derive in one drive, so one range carries both.
     assert!(matches!(
         staged.events()[0].change(),
@@ -1306,9 +1354,11 @@ fn inbound_vqc_requires_rescue_vote_before_view_advance() {
                 if request.leader() == proposed.digest::<Sha256>())
     ));
     assert_eq!(staged.events().len(), 2);
+
     // The exit is staged only behind the rescue vote, so the view is still 1 while that range
     // is the only staged work.
     assert_eq!(machine.inspect().view(), View::new(1));
+
     // The signing request released with the step that staged the rescue choice.
     let sign = sign_job(&forwarding);
     let released = machine.persist(&staged, Until::CursorAdvance);
@@ -1319,6 +1369,8 @@ fn inbound_vqc_requires_rescue_vote_before_view_advance() {
     ));
     machine.persist(&advance, Until::CursorAdvance);
     assert_eq!(machine.inspect().view(), View::new(2));
+
+    // The rescue vote's signature completes after the exit and leaves the view unchanged.
     let completed = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
@@ -1345,6 +1397,7 @@ fn timeout_signing_batch_survives_recovery_intact() {
     let elapsed = machine.settle(elapsed, Until::CursorAdvance);
     machine.persist(&elapsed.persist_job(), Until::CursorAdvance);
 
+    // Recovery rearms the view timer at its full delay and reissues the timeout batch intact.
     let snapshot = machine.live_snapshot_for_test();
     let mut restored = Machine::<Sha256, FnDsa>::restore(profile, snapshot).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
@@ -1376,6 +1429,7 @@ fn restore_derives_the_timeout_choice_from_durable_state() {
     let elapsed = machine.settle(elapsed, Until::CursorAdvance);
     machine.persist(&elapsed.persist_job(), Until::CursorAdvance);
 
+    // The snapshot holds one signing reservation and survives an encoding round trip.
     let snapshot = machine.live_snapshot_for_test();
     let reserved = snapshot
         .signing_reservations()
@@ -1387,7 +1441,7 @@ fn restore_derives_the_timeout_choice_from_durable_state() {
     let decoded = Snapshot::<FnDsa, Digest>::decode_cfg(snapshot.encode(), &config).unwrap();
     assert_eq!(decoded, snapshot);
 
-    // The snapshot carries no view projection: restore derives the timeout choice from the
+    // The snapshot carries no view projection. Restore derives the timeout choice from the
     // durable reservation and reissues exactly that reservation.
     let mut restored = Machine::<Sha256, FnDsa>::restore(profile, decoded).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
@@ -1417,6 +1471,7 @@ fn timeout_choice_recovers_at_each_durable_crash_prefix() {
     let elapsed = machine.settle(elapsed, Until::CursorAdvance);
     let timeout = elapsed.persist_job();
 
+    // A crash before the timeout's barrier recovers no timeout batch.
     let mut without_timeout =
         Machine::<Sha256, FnDsa>::restore(profile.clone(), before.clone()).unwrap();
     let recovery = without_timeout.step(Input::RecoveryComplete).unwrap();
@@ -1430,6 +1485,7 @@ fn timeout_choice_recovers_at_each_durable_crash_prefix() {
         )
     }));
 
+    // A crash after it recovers and reissues the batch.
     let mut with_timeout = Machine::<Sha256, FnDsa>::restore(profile, before).unwrap();
     for event in timeout.events() {
         with_timeout.replay(event.clone()).unwrap();
@@ -1452,14 +1508,16 @@ fn pending_proposal_parent_survives_recovery() {
     let profile = Harness::builder(role).participants(6).profile();
     let (mut machine, _) = start_profile(profile.clone());
 
+    // The view-one nullification verifies, and settling stages its forwarding barrier before the
+    // parent certificate completes.
     let nullification = symbolic_nullification(&machine, View::new(1), 0);
     let nullification = observe(&mut machine, Artifact::Nullification(nullification));
     let forwarding = machine
         .step(Input::Verified(nullification.all_valid()))
         .unwrap();
-    // Stage the forwarding barrier before the parent certificate completes.
     let forwarding = machine.settle(forwarding, Until::CursorAdvance);
 
+    // The parent V-QC completes, and the view-two proposal choice stages with it.
     let proposed = leader(&machine, 1);
     let messages = vec![
         ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
@@ -1475,10 +1533,12 @@ fn pending_proposal_parent_survives_recovery() {
 
     let entered = machine.persist(&forwarding.persist_job(), Until::CursorAdvance);
     assert_eq!(machine.inspect().view(), View::new(2));
+
     // Acknowledge the proposal barrier without letting the scheduler stage anything on top of
     // it, so the crash snapshot holds the reserved proposal and nothing later.
     machine.persist(&entered.persist_job(), Until::Step);
     let crashed = machine.live_snapshot_for_test();
+
     // The signing request released with the step that staged the proposal choice. The exit
     // derives beside the forwarding it reads, so that step is the parent's completion.
     let sign = sign_job(&proposal);
@@ -1489,6 +1549,7 @@ fn pending_proposal_parent_survives_recovery() {
     assert!(request.attach_parent());
     assert!(!machine.durable.state.vqc_forwarded(View::new(1)));
 
+    // Recovery reissues the same signing request and readies the parent.
     let mut restored = Machine::<Sha256, FnDsa>::restore(profile, crashed).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     let mut recovered = restored.persist(&recovery.persist_job(), Until::CursorAdvance);
@@ -1496,6 +1557,7 @@ fn pending_proposal_parent_survives_recovery() {
     assert_eq!(recovered_sign.issued().id(), sign.issued().id());
     assert!(restored.inspect().ready_artifacts().contains(&parent_id));
 
+    // The recovered proposal attaches its parent, so its signed completion waits on nothing.
     while let Some(job) = recovered.find(|effect| match effect {
         Capability::Journal(PersistDirective { job, .. }) => Some(job.clone()),
         _ => None,
@@ -1503,7 +1565,7 @@ fn pending_proposal_parent_survives_recovery() {
         recovered = restored.persist(&job, Until::CursorAdvance);
     }
     let SignRequest::LeaderBlock(request) = sign_request(&recovered_sign) else {
-        unreachable!("the recovered request was checked above");
+        unreachable!("the recovered request must be a leader block");
     };
     assert!(request.attach_parent());
     restored
@@ -1545,6 +1607,7 @@ fn outstanding_proposal_parent_survives_recovery() {
             request.clone(),
         )))
         .unwrap();
+
     // The signing request releases with the step that stages the choice.
     let sign = sign_job(&reserved);
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
@@ -1566,11 +1629,12 @@ fn outstanding_proposal_parent_survives_recovery() {
         })
         .expect("the signed leader block must be published");
     let Some(proposal) = publication.request().proposal() else {
-        unreachable!("the publication was selected as a proposal");
+        unreachable!("the selected publication must be a proposal");
     };
     assert!(proposal.attach_parent());
     assert!(machine.durable.state.vqc_forwarded(View::new(1)));
 
+    // Recovery readies the parent the published proposal attaches.
     let mut restored =
         Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
@@ -1592,6 +1656,8 @@ fn pending_proposal_parent_counts_against_recovery_capacity() {
         )
         .profile();
     let (mut machine, _) = start_profile(profile);
+
+    // Reserve a proposal that carries its parent, then fill the cache with broadcasts.
     let request = proposal_request_with_parent(&machine, View::new(2), view_one_vqc(&machine));
     let reserved = machine
         .reserve_test_effect(DurableEffect::sign(SignRequest::LeaderBlock(request)))
@@ -1606,6 +1672,7 @@ fn pending_proposal_parent_counts_against_recovery_capacity() {
         machine.persist(&reserved.persist_job(), Until::CursorAdvance);
     }
 
+    // A profile with a smaller cache rejects the snapshot as out of bounds.
     let constrained = Harness::builder(role)
         .participants(6)
         .resources(
@@ -1635,6 +1702,9 @@ fn timeout_cutoff_respects_verified_proposal_order() {
                 _ => None,
             })
             .unwrap();
+
+        // While a barrier is pending, the timer and the proposal arrive in either order, and the
+        // cutoff records which came first.
         let filler = Arc::new(leader_artifact(&machine, 2));
         let pending = machine
             .reserve_test_effect(DurableEffect::broadcast(filler))
@@ -1656,6 +1726,8 @@ fn timeout_cutoff_respects_verified_proposal_order() {
         }
         assert_eq!(machine.progress().timeout_cutoff_vote, proposal_first);
         assert_eq!(machine.progress().timeout_cutoff_timeout, !proposal_first);
+
+        // Releasing the barrier stages only the choice the earlier input selects.
         let released = machine.persist(&pending.persist_job(), Until::CursorAdvance);
         let choice = released.persist_job();
         let Change::OutboxQueued { effect, .. } = choice.events()[0].change() else {
@@ -1666,7 +1738,9 @@ fn timeout_cutoff_respects_verified_proposal_order() {
             Some([SignRequest::NoVote { .. }, SignRequest::Nullify { .. }]) => {
                 assert!(!proposal_first);
             }
-            other => panic!("unexpected timeout choice: {other:?}"),
+            other => panic!(
+                "the timeout choice must be a vote or a NoVote and Nullify batch, got {other:?}"
+            ),
         }
         assert!(choice.events().iter().all(|event| {
             !matches!(event.change(), Change::OutboxQueued { effect, .. }
@@ -1703,8 +1777,9 @@ fn outstanding_future_exit_certificate_survives_recovery() {
     let future = Artifact::Nullification(symbolic_nullification(&machine, View::new(2), 0));
     let verification = observe(&mut machine, future);
     let forwarding = machine.verify(&verification, true, Until::CursorAdvance);
-    // The independently verifiable certificate releases with the forwarding staging; only a
-    // locally signed subject would wait for the barrier acknowledgement.
+
+    // The independently verifiable certificate releases with the forwarding staging. Only a
+    // locally signed subject waits for the barrier acknowledgement.
     let broadcast = release_after_enqueue(&forwarding)
         .into_iter()
         .find(|job| job.request().broadcast_one().is_some())
@@ -1717,6 +1792,8 @@ fn outstanding_future_exit_certificate_survives_recovery() {
             .contains(&broadcast.issued().id())
     );
 
+    // After recovery, the view-one exit advances through the retained view-two exit to view
+    // three.
     let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     restored.persist(&recovery.persist_job(), Until::CursorAdvance);
@@ -1753,14 +1830,14 @@ fn consecutive_exit_certificates_advance_exactly_one_view_at_a_time() {
         Capability::Journal(PersistDirective { job, .. }) => Some(job.clone()),
         _ => None,
     }) {
-        // Staging applies the transition, so the staged view is already the new one: two
-        // separate barriers stepping to view 2 then view 3 is exactly one exit per proof.
+        // Staging applies the transition, so the staged view is already the new one. Two separate
+        // barriers stepping to view 2 and then view 3 show exactly one exit per proof.
         let advances = job
             .events()
             .iter()
             .filter(|event| matches!(event.change(), Change::ViewAdvanced { .. }))
             .count();
-        assert!(advances <= 1, "one barrier carries at most one exit");
+        assert!(advances <= 1, "one barrier must carry at most one exit");
         if advances == 1 {
             advanced.push(machine.inspect().view());
         }
@@ -1784,6 +1861,7 @@ fn retained_view_history_keeps_one_typed_exit_obligation() {
         .profile();
     let (mut machine, _) = start_profile(profile.clone());
 
+    // Exit sixteen views on nullifications, restarting every four views.
     for view in 1..=16 {
         let artifact =
             Artifact::Nullification(symbolic_nullification(&machine, View::new(view), view));
@@ -1820,6 +1898,7 @@ fn retained_view_history_keeps_one_typed_exit_obligation() {
         }
     }
 
+    // Only the latest exit keeps its replacement obligation.
     let exits = machine
         .durable
         .state
@@ -1844,6 +1923,7 @@ fn forwarding_history_remains_certificate_class_specific() {
     let (mut machine, _) = start_profile(profile.clone());
     let old = symbolic_nullification(&machine, View::new(1), 1);
 
+    // Exit views one and two on nullifications.
     for view in 1..=2 {
         let certificate = symbolic_nullification(&machine, View::new(view), view);
         let verification = observe(&mut machine, Artifact::Nullification(certificate));
@@ -1864,6 +1944,7 @@ fn forwarding_history_remains_certificate_class_specific() {
     assert_eq!(machine.inspect().view(), View::new(3));
     assert!(machine.durable.state.nullification_forwarded(View::new(1)));
 
+    // After recovery, the old view-one nullification is a duplicate.
     let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     restored.persist(&recovery.persist_job(), Until::CursorAdvance);
@@ -1877,6 +1958,8 @@ fn forwarding_history_remains_certificate_class_specific() {
     ));
     assert!(duplicate.capabilities().is_empty());
 
+    // A late view-one V-QC is still forwarded, since forwarding history is kept per certificate
+    // class.
     let late_vqc = Artifact::Vqc(view_one_vqc(&restored));
     let verification = observe(&mut restored, late_vqc);
     let completed = restored.verify(&verification, true, Until::CursorAdvance);
@@ -1888,7 +1971,7 @@ fn forwarding_history_remains_certificate_class_specific() {
                     ..
                 } if matches!(artifact.as_ref(), Artifact::Vqc(_))))
         }),
-        "late V-QC status/effects: {:?} {:?}",
+        "a late V-QC must be forwarded, got status {:?} and effects {:?}",
         completed.status(),
         completed.capabilities(),
     );
@@ -1896,9 +1979,9 @@ fn forwarding_history_remains_certificate_class_specific() {
 
 #[test]
 fn memory_plateaus_while_finality_stalls() {
-    // Perpetual operation. A node whose finality never advances still has to bound its memory, so
-    // drive far more views than the retention window and require the tracked state to stop
-    // growing rather than to grow slowly.
+    // A node whose finality never advances must still bound its memory. Drive far more views
+    // than the retention window and require the number of tracked artifacts to stay constant
+    // once it settles.
     let retention = ViewDelta::new(4);
     let profile = Harness::observer()
         .participants(6)
@@ -1925,7 +2008,7 @@ fn memory_plateaus_while_finality_stalls() {
     let settled = samples[1];
     assert!(
         samples[1..].iter().all(|cached| *cached == settled),
-        "tracked artifacts did not plateau across 200 views: {samples:?}"
+        "tracked artifacts must plateau across 200 views: {samples:?}"
     );
 }
 
@@ -1990,6 +2073,8 @@ fn omitted_parent_proposal_does_not_block_view_advance_and_retires() {
         .retention(ViewDelta::new(1))
         .profile();
     let (mut machine, _) = start_profile(profile);
+
+    // A proposal whose parent is unknown waits without a resolver request.
     let base = leader(&machine, 1);
     let orphan = LeaderBlock::new(
         base.round(),
@@ -2013,6 +2098,7 @@ fn omitted_parent_proposal_does_not_block_view_advance_and_retires() {
     assert_eq!(machine.dependencies.slots, 1);
     assert!(machine.store.artifacts.contains_key(&orphan_id));
 
+    // Two nullifications advance the view and retire the waiting proposal.
     for view in 1..=2 {
         let exit = symbolic_nullification(&machine, View::new(view), view);
         let verification = observe(&mut machine, Artifact::Nullification(exit));
@@ -2026,7 +2112,7 @@ fn omitted_parent_proposal_does_not_block_view_advance_and_retires() {
         assert_eq!(
             machine.inspect().view(),
             View::new(view + 1),
-            "the nullification for view {view} was not applied"
+            "the nullification for view {view} must be applied"
         );
     }
 
@@ -2039,8 +2125,8 @@ fn omitted_parent_proposal_does_not_block_view_advance_and_retires() {
 
 #[test]
 fn view_retention_retires_history_while_finality_stalls() {
-    // Nullified views never advance the finality floor. Retirement is keyed off the current view
-    // instead, which is what keeps a node that cannot finalize bounded.
+    // Nullified views never advance the finality floor, so retirement follows the current view.
+    // That keeps a node that cannot finalize bounded.
     let retention = ViewDelta::new(2);
     let profile = Harness::observer()
         .participants(6)
@@ -2119,6 +2205,8 @@ fn view_retention_retires_history_while_finality_stalls() {
 #[test]
 fn recovery_requests_first_missing_exit_after_retained_prefix() {
     let mut runner = active_driver(Role::Observer);
+
+    // Durably queue broadcasts of nullifications for views one, two, and four.
     for view in [1, 2, 4] {
         let proof = symbolic_nullification(runner.machine(), View::new(view), view);
         let reserved = runner
@@ -2128,6 +2216,7 @@ fn recovery_requests_first_missing_exit_after_retained_prefix() {
             .unwrap();
         runner.persist(&reserved.persist_job(), Until::Step);
     }
+
     // Publication custody is durable before the scheduled view transitions run.
     assert_eq!(runner.inspect().view(), View::new(1));
     let recovery = runner.crash_and_restore().unwrap();
@@ -2153,6 +2242,7 @@ fn recovery_requests_first_missing_exit_after_retained_prefix() {
         Capability::Resolver(ResolverCommand::Cancel(job)) if *job == request
     )));
 
+    // A resolved L-QC for view five covers the hole, enters view six, and settles the request.
     let finalized = leader(runner.machine(), 5);
     let votes = vec![view_vote(runner.machine(), &finalized, 0)];
     let certificate = lqc(runner.machine(), finalized, &votes);
@@ -2188,9 +2278,10 @@ fn invalid_resolved_exit_rearms_exact_want_and_accepts_retry() {
             }
             _ => None,
         })
-        .expect("recovery requests one exact exit proof");
+        .expect("recovery must request one exact exit proof");
     restored.persist(&recovery.persist_job(), Until::CursorAdvance);
 
+    // A forged proof is rejected, and the want is rearmed with a fresh job.
     let forged = symbolic_nullification(&restored, restored.inspect().view(), 41);
     let verifying = restored
         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
@@ -2215,6 +2306,7 @@ fn invalid_resolved_exit_rearms_exact_want_and_accepts_retry() {
         .expect("the still-needed exit want must be re-armed immediately");
     assert_ne!(retry.issued().id(), exit.issued().id());
 
+    // The authentic retry exits the view.
     let authentic = symbolic_nullification(&restored, restored.inspect().view(), 42);
     let verifying = restored
         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
@@ -2231,7 +2323,7 @@ fn invalid_resolved_exit_rearms_exact_want_and_accepts_retry() {
     assert_eq!(
         restored.inspect().resolution_jobs(),
         0,
-        "the exact exit is complete and a floor within the horizon opens no probe"
+        "the exact exit must be complete, and a floor within the horizon must open no probe"
     );
 }
 
@@ -2253,6 +2345,8 @@ fn vqc_forwarding_waits_for_the_earliest_observation_cohort() {
         ViewMessage::NoVote(no_vote(&machine, View::new(1), 3)),
         ViewMessage::NoVote(no_vote(&machine, View::new(1), 5)),
     ];
+
+    // Two V-QCs are observed in order, and the later one verifies first without forwarding.
     let early = vqc(&machine, proposed.clone(), &early_messages);
     let later = vqc(&machine, proposed, &later_messages);
     let early_job = observe(&mut machine, Artifact::Vqc(early.clone()));
@@ -2264,6 +2358,7 @@ fn vqc_forwarding_waits_for_the_earliest_observation_cohort() {
     let later_first = machine.settle(later_first, Until::CursorAdvance);
     assert!(!later_first.has(Capability::is_journal));
 
+    // The earlier V-QC then verifies and is the one forwarded.
     let selected = machine
         .step(Input::Verified(early_job.all_valid()))
         .unwrap();
@@ -2300,12 +2395,15 @@ fn cross_class_exit_selection_is_completion_order_independent() {
             ViewMessage::NoVote(no_vote(&machine, View::new(1), 4)),
             ViewMessage::NoVote(no_vote(&machine, View::new(1), 5)),
         ];
+
+        // A V-QC without the node's vote is observed before a nullification for the same view.
         let vqc = vqc(&machine, proposed.clone(), &messages);
         let vqc_job = observe(&mut machine, Artifact::Vqc(vqc));
         let certificate = symbolic_nullification(&machine, View::new(1), 0);
         let nullification_job = observe(&mut machine, Artifact::Nullification(certificate));
         let complete = |job: &VerifyJob<FnDsa, Digest>| Input::Verified(job.all_valid());
 
+        // In either completion order, the V-QC is forwarded.
         let selected = if nullification_first {
             let later = machine.step(complete(&nullification_job)).unwrap();
             let later = machine.settle(later, Until::CursorAdvance);
@@ -2326,6 +2424,7 @@ fn cross_class_exit_selection_is_completion_order_independent() {
             Change::ArtifactForwarded { artifact, .. }
                 if matches!(artifact.as_ref(), Artifact::Vqc(_))
         ));
+
         // The exit derivation reads the forwarding fact staged beside it, so one barrier
         // carries the forwarded certificate and the vote it rescues.
         assert!(matches!(
@@ -2334,11 +2433,13 @@ fn cross_class_exit_selection_is_completion_order_independent() {
                 if matches!(effect.as_ref().sign_one(), Some(SignRequest::Vote(request))
                     if request.leader() == proposed.digest::<Sha256>())
         ));
+
         // Snapshot the instant that barrier lands so recovery has to reissue the rescued vote
         // from its recovered reservation.
         machine.persist(&forwarding, Until::Step);
         let crashed = machine.live_snapshot_for_test();
 
+        // Recovery reissues the rescue vote.
         let mut restored = Machine::<Sha256, FnDsa>::restore(profile, crashed).unwrap();
         let recovery = restored.step(Input::RecoveryComplete).unwrap();
         let recovered = restored.persist(&recovery.persist_job(), Until::CursorAdvance);
@@ -2364,6 +2465,7 @@ fn earlier_unverified_vqc_claim_blocks_later_local_nullification() {
     let certificate = vqc(&machine, proposed, &messages);
     let _pending_vqc = observe(&mut machine, Artifact::Vqc(certificate));
 
+    // A later nullify quorum recovers and stages nothing while that V-QC claim is pending.
     let shares = machine
         .step(cohort::<Sha256, _>(
             (0..3)

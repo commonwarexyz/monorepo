@@ -1,11 +1,11 @@
 //! Vote bodies and chain proposals: projecting each producer chain against this node's DA
 //! choices.
 //!
-//! A leader proposes, for each chain, the highest certificate this node holds above the parent's
-//! tip and its contiguous DA-voted suffix, or under the tip-anchored policy the parent's tip and
-//! the suffix reaching the same block. A vote body answers a leader block chain by chain with the
-//! position this node's DA choices support and any extension beyond it, bounded by that chain's
-//! extension bound.
+//! For each chain, a leader proposes the highest certificate this node holds above the parent's
+//! tip, followed by its contiguous DA-voted suffix. Under the tip-anchored policy, it proposes the
+//! parent's tip instead when the suffix from the tip reaches the same block. A vote body answers a
+//! leader block chain by chain. It endorses the position this node's DA choices support and adds
+//! any extension beyond it, up to that chain's extension bound.
 
 use super::{
     chain::{ChainError, ChainState},
@@ -29,12 +29,18 @@ use std::{collections::BTreeMap, mem::take};
 
 /// A resumable vote-body construction for one leader block.
 pub(crate) struct VoteBodyPass<S: Scheme, D: Digest> {
+    /// The leader block the body answers.
     leader: LeaderBlock<S, D>,
-    // A vote decision uses one immutable DA frontier even if later validations complete while
-    // its budgeted body construction is still in progress.
+    /// Each chain's highest DA choice when the pass began.
+    ///
+    /// A vote decision uses this one immutable frontier even if later validations complete while
+    /// its budgeted body construction is still in progress.
     da_frontiers: Vec<Height>,
+    /// The index of the next chain to project.
     chain: usize,
+    /// The endorsed position of each projected chain.
     positions: Vec<Position>,
+    /// The extension of each projected chain.
     extensions: Vec<Extension<D>>,
     /// The largest extension bound of any chain, reported for tracing.
     extension_bound: usize,
@@ -77,8 +83,8 @@ pub(crate) enum VoteBuild {
     Abandoned,
 }
 
-/// The most vote-pass events one poll reports: it drives the pass once, so at most one
-/// abandonment, one start, and one completion.
+/// The most vote-pass events one poll reports. A poll drives the pass once, so it reports at most
+/// one abandonment, one start, and one completion.
 const POLL_VOTE_BUILDS: usize = 3;
 
 /// The vote-pass events of one poll, in the order they happened.
@@ -93,7 +99,7 @@ impl VoteBuilds {
         let slot = self.events.iter_mut().find(|event| event.is_none());
         debug_assert!(
             slot.is_some(),
-            "a poll reports at most {POLL_VOTE_BUILDS} vote-pass events"
+            "a poll must report at most {POLL_VOTE_BUILDS} vote-pass events"
         );
         if let Some(slot) = slot {
             *slot = Some(build);
@@ -112,7 +118,9 @@ impl IntoIterator for VoteBuilds {
 
 /// The result of advancing a vote-body pass.
 pub(crate) enum VoteBodyProgress<D: Digest> {
+    /// The pass has chains left to project.
     Pending,
+    /// The pass finished with this body and its diagnostics.
     Complete {
         body: VoteBody<D>,
         stats: VoteBuildStats,
@@ -120,9 +128,9 @@ pub(crate) enum VoteBodyProgress<D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> ChainState<S, D> {
-    /// Builds a proposal from the highest held certificate and its DA-voted suffix, bounded by the
-    /// chain's pipeline depth, anchored at `tip` instead under the tip-anchored policy when the
-    /// suffix from `tip` reaches the same block.
+    /// Builds a proposal from the highest certificate held above `tip` and its DA-voted suffix, up
+    /// to the chain's pipeline depth. Under the tip-anchored policy, the proposal anchors at `tip`
+    /// instead when the suffix from `tip` reaches the same block.
     pub(crate) fn propose_chain(
         &self,
         tip: BlockRef<D>,
@@ -144,6 +152,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         let (anchor, payloads) = match certified {
             Some((certificate, block)) => {
                 let (payloads, top) = Self::da_voted_path(&state.local_da_votes, block, depth);
+
                 // The tip's path reaches the same block only through the certified one, since
                 // each block names its parent. Anchoring there proposes the same tip without
                 // carrying the certificate.
@@ -192,17 +201,19 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         (payloads, parent)
     }
 
-    // Freeze one complete transcript together. Include a reserved vote even
-    // while its private signature is in flight. An older fork contributes
-    // nothing once a higher certified base has displaced it.
+    /// Encodes the closing reports of every payment chain for a vote on `leader`.
+    ///
+    /// The reports freeze one complete transcript. They include a reserved vote even while its
+    /// private signature is in flight. An older fork contributes nothing once a higher certified
+    /// base has displaced it.
     fn closing_reports(&self, leader: &LeaderBlock<S, D>) -> Result<Bytes, ChainError> {
         let mut reports = Vec::new();
         let expected_predecessor = match &self.epoch_state {
             EpochState::Adopted(active) => active.checkpoint.predecessor(),
             EpochState::Root => None,
             EpochState::Opening(opening) => {
-                // During opening, before adoption, no DA work is authorized and the voter inherits
-                // tips from the leader's named candidate rather than its local preference.
+                // Before adoption, DA work is disabled. The leader's candidate determines the
+                // inherited tips even if this voter prefers another candidate.
                 let id = leader.predecessor().ok_or(ChainError::Context)?;
                 let genesis = opening.genesis(id).ok_or(ChainError::Context)?;
                 for chain in self.config.chain_ids() {
@@ -292,12 +303,13 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         }
     }
 
-    /// Advances one vote-body pass by one chain: the endorsed proposal prefix, then up to the
-    /// extension bound of this node's DA choices above it.
+    /// Advances one vote-body pass by one chain, or completes the body once every chain is
+    /// projected. A chain's projection is the endorsed proposal prefix, then up to the extension
+    /// bound of this node's DA choices above it.
     ///
-    /// Each chain costs at most the pipelining depth plus the extension bound of map lookups, so a
-    /// step is cheap however deep the proposal reaches, and a body for every chain completes
-    /// within a single drive rather than trickling out one payload entry per credit.
+    /// Each chain costs at most its pipeline depth plus its extension bound in map lookups. A step
+    /// therefore stays cheap however deep the proposal reaches, and a body for every chain can
+    /// complete within a single drive.
     pub(crate) fn resume_vote_body_pass<H: Hasher<Digest = D>>(
         &self,
         pass: &mut VoteBodyPass<S, D>,
@@ -343,6 +355,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             let bound = limits.extension_bound() as usize;
             stats.extension_cap_chains += usize::from(bound > 0 && extension.len() == bound);
         }
+
         // A later DA choice can miss this vote's immutable snapshot even while body construction
         // is still yielding between chains.
         stats.late_da_chains = self
@@ -441,7 +454,9 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         self.finish_vote_body::<H>(leader, positions, extensions)
     }
 
-    // The scheduled, timeout and V-QC-triggered paths sign the same transcript.
+    /// Assembles the vote body for `leader`, with closing reports in a closing view.
+    ///
+    /// The scheduled, timeout, and V-QC-triggered paths all sign the transcript this builds.
     fn finish_vote_body<H: Hasher<Digest = D>>(
         &self,
         leader: &LeaderBlock<S, D>,

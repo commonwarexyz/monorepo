@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 #[test]
 fn da_choices_below_a_newer_certificate_still_endorse_proposed_positions() {
-    // Pipelining depth 2: the retained window below the certified floor is two heights.
+    // The chain keeps two heights of DA choices below the certified floor.
     let profile = Harness::validator(0).participants(6).profile();
     let mut chain = ChainState::<FnDsa, Digest>::new(&profile);
     let protocol = profile.protocol();
@@ -125,6 +125,8 @@ fn da_certificate_atomically_replaces_the_block_and_vote_publications() {
     }) {
         step = machine.persist(&job, Until::CursorAdvance);
     }
+
+    // Queue a block broadcast and a DA vote send for the same header.
     let genesis = machine.profile().protocol().genesis().tips()[0];
     let header = TransactionBlockHeader::new(
         machine.profile().protocol().epoch(),
@@ -155,6 +157,8 @@ fn da_certificate_atomically_replaces_the_block_and_vote_publications() {
     let vote_id = queued_effect_id(&vote_step);
     machine.persist(&vote_step.persist_job(), Until::CursorAdvance);
 
+    // The certificate retires both publications in one transition, and its acknowledgement
+    // journals nothing more.
     let certificate = Artifact::DaCertificate(symbolic_da_certificate(header, 0));
     let verification = observe(&mut machine, certificate.clone());
     let replacement = machine.verify(&verification, true, Until::CursorAdvance);
@@ -218,6 +222,7 @@ fn remote_da_certificate_retires_vote_without_rebroadcast_and_replays() {
         step = machine.persist(&job, Until::CursorAdvance);
     }
 
+    // Queue this validator's DA vote for chain 1's producer, then checkpoint.
     let genesis = machine.profile().protocol().genesis().tips()[1];
     let header = TransactionBlockHeader::new(
         machine.profile().protocol().epoch(),
@@ -240,6 +245,7 @@ fn remote_da_certificate_retires_vote_without_rebroadcast_and_replays() {
     machine.persist(&vote_step.persist_job(), Until::CursorAdvance);
     let checkpoint = machine.live_snapshot_for_test();
 
+    // The remote certificate retires the vote, queues no broadcast, and cannot be broadcast.
     let certificate = Arc::new(Artifact::DaCertificate(symbolic_da_certificate(header, 4)));
     let verification = observe(&mut machine, certificate.as_ref().clone());
     let replacement = machine.verify(&verification, true, Until::CursorAdvance);
@@ -277,8 +283,8 @@ fn remote_da_certificate_retires_vote_without_rebroadcast_and_replays() {
         Err(StepError::UnauthorizedEffect)
     ));
 
-    // A checkpoint must restore the evidence, even before any peer can
-    // resend it. Closing votes and proposal anchors both need the certificate.
+    // A checkpoint must restore the evidence, even before any peer can resend it. Closing votes
+    // and proposal anchors both need the certificate.
     let snapshot = machine.live_snapshot_for_test();
     let recovered = Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot).unwrap();
     let (_, tip) = recovered.chain.da.chains[1]
@@ -287,6 +293,7 @@ fn remote_da_certificate_retires_vote_without_rebroadcast_and_replays() {
         .unwrap();
     assert!(tip.certificate.is_some());
 
+    // Replaying the transition from the earlier checkpoint reaches the same outbox.
     let mut restored = Machine::<Sha256, FnDsa>::restore(profile, checkpoint).unwrap();
     for event in replacement_job.events() {
         restored.replay(event.clone()).unwrap();
@@ -332,7 +339,8 @@ fn durable_da_certificates_release_what_the_engine_no_longer_verifies() {
         .participants(6)
         .producers(vec![Participant::new(1), Participant::new(4)])
         .profile();
-    // Starting reports every chain's record, which releases nothing at genesis.
+
+    // Starting reports every chain's record. At genesis each record releases nothing.
     let starting = Machine::<Sha256, FnDsa>::new(profile.clone())
         .step(Input::Start)
         .unwrap();
@@ -346,8 +354,8 @@ fn durable_da_certificates_release_what_the_engine_no_longer_verifies() {
         step = machine.persist(&job, Until::CursorAdvance);
     }
 
-    // A certificate is reported only once its record is durable, and releases the heights one
-    // pipeline depth below it.
+    // Once durable, the certificate releases every height through the second. This chain uses
+    // the default pipeline window, equal to its proposal depth.
     let depth = machine.profile().codec().pipeline_depth() as u64;
     let height = depth + 2;
     let header = TransactionBlockHeader::new(
@@ -388,6 +396,7 @@ fn full_outbox_exit_replacement_uses_the_retired_slot() {
         .profile();
     let (mut machine, _) = start_profile(profile);
 
+    // Exit views 1 and 2 by nullification with room for one outbox effect.
     for view in 1..=2 {
         let artifact =
             Artifact::Nullification(symbolic_nullification(&machine, View::new(view), view));
@@ -404,6 +413,7 @@ fn full_outbox_exit_replacement_uses_the_retired_slot() {
         }
     }
 
+    // The view 2 exit took the slot the view 1 exit retired.
     let exits = machine
         .durable
         .state
@@ -435,6 +445,7 @@ fn delayed_da_vote_signing_completion_retires_after_certification() {
     let sign = sign_job(&reserved);
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
+    // The block is certified before the DA vote's signing completes.
     let certificate = observe(
         &mut machine,
         Artifact::DaCertificate(symbolic_da_certificate(header.clone(), 1)),
@@ -446,6 +457,8 @@ fn delayed_da_vote_signing_completion_retires_after_certification() {
         Height::new(1)
     );
 
+    // The late completion still closes its reservation and keeps the vote locally, with no
+    // publication left in the outbox.
     let vote = Artifact::DaVote(DaVote::new(header, role_attestation(0)));
     let vote_id = vote.id::<Sha256>();
     let completed = machine
@@ -539,7 +552,7 @@ fn certified_items_in_mixed_da_batches_do_not_exhaust_live_obligations() {
                 }
                 _ => None,
             })
-            .expect("the batch signing reservation is issued");
+            .expect("the batch signing reservation must be issued");
         machine.persist(&reserved.persist_job(), Until::CursorAdvance);
         let completed = machine
             .step(Input::SigningCompleted(SigningCompletion::new(
@@ -565,7 +578,7 @@ fn certified_items_in_mixed_da_batches_do_not_exhaust_live_obligations() {
             machine.persist(&certified.persist_job(), Until::CursorAdvance);
         }
         Machine::<Sha256, FnDsa>::restore(profile.clone(), machine.live_snapshot_for_test())
-            .expect("partially certified batches remain recoverable");
+            .expect("partially certified batches must remain recoverable");
     }
 
     let snapshot = machine.live_snapshot_for_test();
@@ -592,10 +605,12 @@ fn typed_obligation_family_bounds_match_their_retained_state() {
     let bounds = machine.obligation_family_bounds();
     let participants = machine.profile().codec().participants();
     let depth = machine.profile().codec().pipeline_depth();
+
     // The floor's own view keeps its duties too.
     let retained_views = usize::try_from(machine.profile().view_retention().get() + 2).unwrap();
 
     assert_eq!(bounds.own_messages, retained_views * 4);
+
     // Each chain bounds its own data-availability duties.
     assert_eq!(bounds.da, vec![depth * 3; participants]);
 }
@@ -619,6 +634,8 @@ fn da_frontier_cannot_monopolize_durable_progress() {
     });
     let exit = Artifact::Nullification(symbolic_nullification(&machine, View::new(1), 2));
 
+    // The certificates and the exit verify together, and the exit is forwarded within the first
+    // two durable transitions.
     let observed = machine
         .step(cohort::<Sha256, _>(
             certificates.into_iter().chain([exit]).collect(),
@@ -677,6 +694,7 @@ fn higher_da_certificate_replacement_replays_atomically() {
     )
     .unwrap();
 
+    // Certify height 1, publish its certificate, record a DA choice at height 2, and checkpoint.
     let first_certificate = symbolic_da_certificate(first, 1);
     let first_verification = observe(
         &mut machine,
@@ -697,6 +715,7 @@ fn higher_da_certificate_replacement_replays_atomically() {
     machine.persist(&da_choice_job, Until::CursorAdvance);
     let checkpoint = machine.live_snapshot_for_test();
 
+    // The height 3 certificate retires the height 1 publication and queues its own.
     let third_certificate = symbolic_da_certificate(third, 3);
     let third_verification = observe(
         &mut machine,
@@ -713,10 +732,12 @@ fn higher_da_certificate_replacement_replays_atomically() {
         panic!("the higher certificate must replace its certified ancestor");
     };
     assert_eq!(retired, &[first_publication_id]);
-    let publication = publication.expect("the replacement needs one active retry");
+    let publication = publication.expect("the replacement must queue one active retry");
     assert!(matches!(artifact.as_ref(), Artifact::DaCertificate(actual)
         if actual == &third_certificate));
 
+    // Replay from the checkpoint reaches the same outbox, and recovery releases the new
+    // publication.
     let mut restored = Machine::<Sha256, FnDsa>::restore(profile, checkpoint).unwrap();
     for event in replacement_job.events() {
         restored.replay(event.clone()).unwrap();
@@ -781,8 +802,9 @@ fn da_vote_choice_is_durable_and_sent_only_to_the_producer() {
         Change::OutboxQueued { effect, .. }
             if matches!(effect.as_ref().sign_one(), Some(SignRequest::DaVote(actual)) if actual.header() == &header)
     ));
-    // Signing carries no signature out of the process, so the request releases at staging;
-    // only the signed vote's publication waits for its record's durability.
+
+    // Signing carries no signature out of the process, so the request releases at staging. Only
+    // the signed vote's publication waits for its record's durability.
     let sign = reserved
         .find(|effect| match effect {
             Capability::Released(job) if job.request().sign_one().is_some() => Some(job.clone()),
@@ -807,7 +829,8 @@ fn da_vote_choice_is_durable_and_sent_only_to_the_producer() {
             vec![Arc::new(vote)],
         )))
         .unwrap();
-    // The completion parks; settling drains it into its staging barrier, and the self-admission
+
+    // The completion parks. Settling drains it into its staging barrier, and the self-admission
     // shows up in the artifact cache.
     assert!(matches!(completed.status(), StepStatus::Accepted));
     let completed = machine.settle(completed, Until::CursorAdvance);
@@ -815,7 +838,7 @@ fn da_vote_choice_is_durable_and_sent_only_to_the_producer() {
     let published = machine.persist(&completed.persist_job(), Until::CursorAdvance);
     assert!(
         !published.has(|effect| matches!(effect, Capability::Acknowledged { .. })),
-        "a DA share has no resolver custody"
+        "a DA share must have no resolver custody"
     );
     let send = published
         .find(|capability| match capability {
@@ -844,7 +867,7 @@ fn producer_subset_snapshots_restore_for_every_validator_role() {
             .profile();
         let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
         Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test())
-            .expect("K<n snapshot restores");
+            .expect("a snapshot with fewer producers than validators must restore");
     }
 }
 
@@ -872,8 +895,10 @@ fn durable_da_vote_enables_the_next_height_in_the_same_drain() {
     .unwrap();
 
     let routed = route_blocks(&mut machine, 1, &[first.clone(), second.clone()]);
-    // The validated parent and child form one contiguous eligible run: the machine reserves both
-    // heights in one drain, the first's in-batch vote counting as sent for the second's eligibility.
+
+    // The validated parent and child form one contiguous eligible run. The machine reserves both
+    // heights in one drain, counting the first's in-batch vote as sent for the second's
+    // eligibility.
     let opened = offer_eligible(&mut machine, 1, &routed);
     let mut choices = Vec::new();
     drain_da_choices(&mut machine, opened, &mut choices);
@@ -898,6 +923,8 @@ fn a_delayed_offer_must_extend_the_current_certified_parent() {
             candidates,
             ready_through,
         };
+
+        // Certify the offered parent or a rival before the delayed offer arrives.
         let verification = observe(
             &mut machine,
             Artifact::DaCertificate(symbolic_da_certificate(parent.clone(), 0)),
@@ -907,6 +934,9 @@ fn a_delayed_offer_must_extend_the_current_certified_parent() {
         let snapshot = machine.live_snapshot_for_test();
         assert_eq!(snapshot.certified_tips()[1], parent.block_ref::<Sha256>());
         assert!(machine.chosen_choices(chain).is_empty());
+
+        // The delayed offer reserves the child only when it extends the certified parent. On the
+        // rival path, only a fresh run above the rival reserves.
         machine.offer_da_votes(offer);
         let opened = machine.settle(poll_seed(), Until::CursorAdvance);
         let mut choices = Vec::new();
@@ -921,6 +951,7 @@ fn a_delayed_offer_must_extend_the_current_certified_parent() {
             assert_eq!(choices, path[1..]);
         }
 
+        // Replay accepts a DA vote on the delayed child only when it extends the certified parent.
         let cursor = snapshot.cursor().next().unwrap();
         let event = DomainEvent::new(
             snapshot.epoch(),
@@ -968,8 +999,8 @@ fn da_vote_offer_from_another_generation_is_stale() {
 #[test]
 fn da_votes_eligible_behind_one_barrier_reserve_as_one_batch() {
     // Four producer chains of two heights each. The first chain's first height reserves alone and
-    // leaves its barrier in flight; every block that becomes eligible behind it must arrive as one
-    // signing action carrying one consecutive run per chain, not one action per eligible block.
+    // leaves its barrier in flight. Every block that becomes eligible behind it must arrive as one
+    // signing action carrying one consecutive run per chain.
     let profile = Harness::validator(0)
         .participants(6)
         .depth(4)
@@ -985,12 +1016,13 @@ fn da_votes_eligible_behind_one_barrier_reserve_as_one_batch() {
         .map(|chain| da_run_headers(&machine, chain, 2, "coalesced"))
         .collect::<Vec<_>>();
 
-    // Route every chain's run so the machine records ancestry; the planes then offer the eligible runs.
+    // Route every chain's run so the machine records ancestry. The planes then offer the eligible
+    // runs.
     let routed = (1..=4u32)
         .map(|chain| route_blocks(&mut machine, chain, &runs[(chain - 1) as usize]))
         .collect::<Vec<_>>();
 
-    // The first chain offers only its first height, which reserves alone and leaves its barrier in
+    // The first chain offers only its first height. It reserves alone and leaves its barrier in
     // flight.
     let opened = offer_eligible(&mut machine, 1, &routed[0][..1]);
     let barrier = opened.persist_job();
@@ -1044,7 +1076,7 @@ fn a_chain_with_a_full_duty_family_does_not_hold_back_another_chains_da_votes() 
         .map(|chain| route_blocks(&mut machine, chain, &runs[(chain - 1) as usize]))
         .collect::<Vec<_>>();
 
-    // Chain one's certificates never arrived: blocks signed for it fill its duty family.
+    // Chain one's certificates never arrived, so blocks signed for it fill its duty family.
     let bound = machine.obligation_family_bounds().da[1] as u64;
     let epoch = machine.profile().protocol().epoch();
     let tip = machine.profile().protocol().genesis().tips()[1];
@@ -1068,7 +1100,7 @@ fn a_chain_with_a_full_duty_family_does_not_hold_back_another_chains_da_votes() 
     );
     assert_eq!(machine.da_credit()[1], 0);
 
-    // Both chains offer eligible votes: only chain two's are reserved, and chain one waits.
+    // Both chains offer eligible votes. Only chain two's are reserved, and chain one waits.
     stage_eligible(&mut machine, 1, &routed[0]);
     stage_eligible(&mut machine, 2, &routed[1]);
     let step = machine.settle(poll_seed(), Until::CursorAdvance);
@@ -1077,8 +1109,9 @@ fn a_chain_with_a_full_duty_family_does_not_hold_back_another_chains_da_votes() 
 
 #[test]
 fn da_vote_batch_stops_at_the_per_chain_run_limit() {
-    // One chain far enough ahead of its certified floor to offer more consecutive heights than a
-    // single batch may carry. The run limit caps the batch; the remainder follows the next barrier.
+    // One chain is far enough ahead of its certified floor to offer more consecutive heights than
+    // a single batch may carry. The run limit caps the batch, and the remainder follows the next
+    // barrier.
     let profile = Harness::validator(0)
         .participants(6)
         .depth(64)
@@ -1093,18 +1126,22 @@ fn da_vote_batch_stops_at_the_per_chain_run_limit() {
     let headers = da_run_headers(&machine, 1, DA_VOTE_RUN as u64 + 4, "run limit");
 
     let routed = route_blocks(&mut machine, 1, &headers);
+
     // The first height is eligible first and reserves alone as the barrier.
     let opened = offer_eligible(&mut machine, 1, &routed[..1]);
     let barrier = opened.persist_job();
     assert_eq!(reserved_da_runs(&barrier), vec![vec![headers[0].clone()]]);
+
     // The remaining heights become eligible while that barrier is unacknowledged.
     stage_eligible(&mut machine, 1, &routed);
     machine.settle(poll_seed(), Until::CursorAdvance);
 
+    // The acknowledgement reserves the next `DA_VOTE_RUN` heights.
     let acknowledged = machine.persist(&barrier, Until::CursorAdvance);
     let capped = acknowledged.persist_job();
     let runs = reserved_da_runs(&capped);
     assert_eq!(runs, vec![headers[1..=DA_VOTE_RUN].to_vec()]);
+
     // The batch is one action whose event stays inside the journal's decoding bounds.
     let config = DomainEventCodecConfig::from_profile(&profile);
     for event in capped.events() {
@@ -1114,6 +1151,7 @@ fn da_vote_batch_stops_at_the_per_chain_run_limit() {
         assert_eq!(decoded.encode(), encoded);
     }
 
+    // The remainder follows the capped batch's barrier.
     let remainder = machine.persist(&capped, Until::CursorAdvance);
     assert_eq!(
         reserved_da_runs(&remainder.persist_job()),
@@ -1139,6 +1177,7 @@ fn wide_da_vote_publication_survives_the_snapshot_codec() {
     let headers = da_run_headers(&machine, 1, DA_VOTE_RUN as u64, "wide publication");
     assert!(DA_VOTE_RUN > profile.codec().chains());
 
+    // The first height reserves alone, and the rest of the run coalesces behind its barrier.
     let routed = route_blocks(&mut machine, 1, &headers);
     let opened = offer_eligible(&mut machine, 1, &routed[..1]);
     let barrier = opened.persist_job();
@@ -1148,12 +1187,14 @@ fn wide_da_vote_publication_survives_the_snapshot_codec() {
     let staged = acknowledged.persist_job();
     assert_eq!(reserved_da_runs(&staged), vec![headers[1..].to_vec()]);
 
+    // Signing the run publishes one directed batch. The snapshot codec decodes it, and recovery
+    // restores it.
     let batch = acknowledged
         .find(|effect| match effect {
             Capability::Released(job) if job.request().sign_many().is_some() => Some(job.clone()),
             _ => None,
         })
-        .expect("a coalesced run releases one batch signing job");
+        .expect("a coalesced run must release one batch signing job");
     machine.persist(&staged, Until::CursorAdvance);
     let completed = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
@@ -1173,15 +1214,15 @@ fn wide_da_vote_publication_survives_the_snapshot_codec() {
     let published = machine.persist(&completed.persist_job(), Until::CursorAdvance);
     let send = published
         .find(|effect| durable_effect(effect).and_then(EffectExt::send_many))
-        .expect("a signed run publishes as one directed batch");
+        .expect("a signed run must publish as one directed batch");
     assert_eq!(send.len(), DA_VOTE_RUN - 1);
 
     let snapshot = machine.live_snapshot_for_test();
     let config = SnapshotCodecConfig::from_profile(&profile);
     let decoded = Snapshot::<FnDsa, Digest>::decode_cfg(snapshot.encode(), &config)
-        .expect("a wide directed publication stays decodable");
+        .expect("a wide directed publication must stay decodable");
     Machine::<Sha256, FnDsa>::restore(profile, decoded)
-        .expect("recovery restores the wide publication");
+        .expect("recovery must restore the wide publication");
 }
 
 #[test]
@@ -1209,10 +1250,10 @@ fn durable_da_certificate_precedes_child_vote_reservation() {
     )
     .unwrap();
 
-    // The child is votable only once a durable DA path to its parent exists. Here that path is a
-    // certificate, not a DA vote: the parent is certified below and is never itself DA-voted. The
-    // child is routed only after the certificate advances the anchor to the parent, since a routed
-    // block on a chain defers that chain's certificate advance.
+    // The child is votable only once a durable DA path to its parent exists. Here that path is the
+    // parent's certificate, and the parent itself is never DA-voted. The child is routed only after
+    // the certificate advances the anchor to the parent, since a routed block on a chain defers
+    // that chain's certificate advance.
     let competing = TransactionBlockHeader::new(
         machine.profile().protocol().epoch(),
         ChainId::new(0),
@@ -1221,8 +1262,10 @@ fn durable_da_certificate_precedes_child_vote_reservation() {
         digest(b"competing certificate"),
     )
     .unwrap();
-    // Advance both certificates durably. The parent's certificate is the one that lifts the child's
-    // DA safety floor; a competing certificate on the local chain does not stand in for it.
+
+    // Advance both certificates durably. The parent's certificate is the one that lifts the
+    // child's DA safety floor. A competing certificate on the local chain does not stand in for
+    // it.
     let competing_cert = observe(
         &mut machine,
         Artifact::DaCertificate(symbolic_da_certificate(competing, 0)),
@@ -1246,8 +1289,8 @@ fn durable_da_certificate_precedes_child_vote_reservation() {
     );
     machine.persist(&advanced_job, Until::CursorAdvance);
 
-    // Only now, with the child's durable DA safety floor lifted by the certificate, can the child,
-    // offered by its chain plane once the anchor advanced, reserve its vote.
+    // With the certificate lifting the child's durable DA safety floor, the chain plane offers the
+    // child and its vote reserves.
     let routed = route_blocks(&mut machine, 1, std::slice::from_ref(&child));
     let opened = offer_eligible(&mut machine, 1, &routed);
     let mut choices = Vec::new();
@@ -1285,28 +1328,27 @@ fn certification_lag_does_not_silence_later_da_votes() {
     )
     .unwrap();
 
-    // Every block finishes validation while the local certified floor still sits at genesis, so
-    // the third block completes beyond the pipeline window and no vote can exist for it yet.
+    // Every block validates while the local certified floor still sits at genesis. The third block
+    // completes beyond the pipeline window, so no vote can exist for it yet and only the first two
+    // are eligible.
     let routed = route_blocks(
         &mut machine,
         1,
         &[first.clone(), second.clone(), third.clone()],
     );
-    // Every block validates while the certified floor still sits at genesis, so the third completes
-    // beyond the pipeline window and no vote can exist for it yet: only the first two are eligible.
     let opened = offer_eligible(&mut machine, 1, &routed);
     let mut choices = Vec::new();
     drain_da_choices(&mut machine, opened, &mut choices);
     assert_eq!(choices, vec![first.clone(), second]);
 
-    // The cluster certifies the first height, moving the pipeline window over the third block.
-    // The vote must resume even though the block was validated before the floor advanced.
+    // The cluster certifies the first height. Persisting the certificate advances the anchor and
+    // moves the pipeline window over the third block. The vote must resume even though the block
+    // was validated before the floor advanced.
     let certificate = observe(
         &mut machine,
         Artifact::DaCertificate(symbolic_da_certificate(first, 1)),
     );
     let certified = machine.verify(&certificate, true, Until::CursorAdvance);
-    // Persist the certificate so the anchor advances the pipeline window over the third block.
     machine.drain_persisting(certified);
     let resumed_step = offer_eligible(&mut machine, 1, &routed);
     let mut resumed = Vec::new();
@@ -1335,6 +1377,9 @@ fn finalized_parent_requires_a_real_da_path_before_voting_for_its_child() {
         digest(b"held finalized child"),
     )
     .unwrap();
+
+    // An L-QC finalizes chain 1 height 1 while this node holds neither the block nor its
+    // certificate.
     let base = leader(&machine, 5);
     let mut proposals = base.proposals().to_vec();
     proposals[1] = ChainProposal::new(
@@ -1384,11 +1429,11 @@ fn finalized_parent_requires_a_real_da_path_before_voting_for_its_child() {
         genesis.height()
     );
 
-    // The chain's DA safety floor was not advanced by the leader block's finality, so the child is
-    // votable only behind a real DA vote for its parent, never on the strength of finality alone
-    // (the chain plane gates this; see its unit coverage). Once both validate, the
-    // parent's choice releases the held child into the same reservation: consecutive DA votes batch
-    // as one run, each counting as sent for the next one's eligibility.
+    // The leader block's finality leaves the chain's DA safety floor in place, so the child is
+    // votable only behind a real DA vote for its parent. The chain plane enforces this, and its
+    // unit tests cover it. Once both validate, the parent's choice releases the held child into
+    // the same reservation. Consecutive DA votes batch as one run, and each counts as sent for the
+    // next one's eligibility.
     let routed = route_blocks(&mut machine, 1, &[first.clone(), second.clone()]);
     let opened = offer_eligible(&mut machine, 1, &routed);
     let mut queued = Vec::new();
@@ -1434,9 +1479,10 @@ fn application_digest_collision_retains_distinct_header_ancestry() {
     };
     let first = make(first_parent.block_ref::<Sha256>().digest());
     let second = make(second_parent.block_ref::<Sha256>().digest());
+
     // The two children share an application digest but descend from distinct parents. The machine
-    // records each header's producer ancestry independently as it routes them to their
-    // chain plane, so a shared body digest never collapses their distinct lineages.
+    // records each header's producer ancestry independently as it routes them to their chain
+    // plane, so a shared body digest never collapses their distinct lineages.
     route_blocks(&mut machine, 1, &[first, second]);
     assert_eq!(machine.chain.da.retained_ancestry(), 4);
 }
@@ -1468,8 +1514,8 @@ fn da_fork_selection_does_not_depend_on_verification_completion_order() {
         Artifact::TransactionBlock(SignedTransactionBlock::new(later.clone(), attestation(1))),
     );
 
-    // Verify the later fork and reject the earlier one. Only the verified fork reaches the chain's
-    // chain plane, so the DA choice lands on it regardless of the order verifications complete.
+    // Verify the later fork and reject the earlier one. Only the verified fork reaches its chain
+    // plane, so the DA choice lands on it regardless of the order verifications complete.
     let verified_later = machine
         .step(Input::Verified(later_job.all_valid()))
         .unwrap();
@@ -1487,7 +1533,7 @@ fn da_fork_selection_does_not_depend_on_verification_completion_order() {
             ) => Some((*id, *observation, block.clone(), *custodied)),
             _ => None,
         })
-        .expect("the verified fork routes to its chain plane");
+        .expect("the verified fork must route to its chain plane");
 
     let rejected_earlier = machine
         .step(Input::Verified(VerificationCompletion::new(
@@ -1517,7 +1563,8 @@ fn producer_recovers_the_canonical_da_quorum_and_retains_the_certificate() {
             certificate: certificate.clone(),
         }))
         .unwrap();
-    // Recovery completions always park; settling drains the completion into its staging barrier.
+
+    // Recovery completions always park. Settling drains the completion into its staging barrier.
     assert_eq!(recovered.status(), &StepStatus::Accepted);
     let recovered = machine.settle(recovered, Until::CursorAdvance);
     assert!(matches!(
@@ -1542,6 +1589,9 @@ fn producer_recovers_the_canonical_da_quorum_and_retains_the_certificate() {
             if matches!(artifact.as_ref(), Artifact::DaCertificate(actual) if actual == &certificate))
     };
     assert_eq!(recovered.activities().iter().filter(reports).count(), 0);
+
+    // The durable record reports the acceptance and the receipt once each and releases the
+    // broadcast.
     let receipt = symbolic_da_certificate(certificate.header().clone(), 1);
     assert!(machine.pipeline.receipt(receipt.clone()).is_none());
     let published = machine.persist(&recovered.persist_job(), Until::CursorAdvance);
@@ -1578,7 +1628,8 @@ fn local_da_certificate_promotes_an_identical_pending_artifact() {
             certificate,
         }))
         .unwrap();
-    // Recovery completions always park; settling drains the completion into its staging barrier.
+
+    // Recovery completions always park. Settling drains the completion into its staging barrier.
     assert_eq!(local.status(), &StepStatus::Accepted);
     let local = machine.settle(local, Until::CursorAdvance);
     machine.persist(&local.persist_job(), Until::CursorAdvance);
@@ -1589,6 +1640,7 @@ fn local_da_certificate_promotes_an_identical_pending_artifact() {
             .contains(&certificate_id)
     );
 
+    // The pending inbound copy's late rejection is stale and leaves the certificate ready.
     let stale_worker = machine
         .step(Input::Verified(VerificationCompletion::new(
             inbound.issued(),
@@ -1628,6 +1680,7 @@ fn recovery_reissues_the_exact_durable_da_vote() {
     let reserved = validate_block(&mut machine, header.clone(), 1);
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
+    // After a restart, recovery reissues the same DA vote signing request.
     let mut restored = Machine::<Sha256, FnDsa>::restore(
         Harness::builder(role).participants(6).profile(),
         machine.live_snapshot_for_test(),
@@ -1657,6 +1710,8 @@ fn invalid_da_certificate_does_not_block_the_valid_certificate() {
         digest(b"retry certificate"),
     )
     .unwrap();
+
+    // The valid certificate waits while a forged copy for the same header is pending.
     let forged = symbolic_da_certificate(header.clone(), 0);
     let forged = observe(&mut machine, Artifact::DaCertificate(forged));
     let recovered = symbolic_da_certificate(header, 1);
@@ -1665,6 +1720,7 @@ fn invalid_da_certificate_does_not_block_the_valid_certificate() {
     let waiting = machine.chain.propose_chain(genesis).unwrap();
     assert!(matches!(waiting.anchor(), Anchor::Tip(_)));
 
+    // Rejecting the forged copy promotes the valid one.
     let advanced = machine.verify(&forged, false, Until::CursorAdvance);
     machine.persist(&advanced.persist_job(), Until::CursorAdvance);
     let promoted = machine.chain.propose_chain(genesis).unwrap();
@@ -1718,7 +1774,7 @@ fn position_finality_covers_proposed_blocks_without_local_bodies() {
     );
     machine.verify(&observed, true, Until::CursorAdvance);
 
-    // Five full-position votes reach the n-f pool; rank 3f+1 = 4 finalizes both entries.
+    // Five full-position votes reach the n - f pool. Rank 3f + 1 = 4 finalizes both entries.
     let positions = block
         .proposals()
         .iter()
@@ -1748,7 +1804,7 @@ fn position_finality_covers_proposed_blocks_without_local_bodies() {
                 Activity::LeaderFinalized { fact } => Some(fact.clone()),
                 _ => None,
             })
-            .expect("the n-f vote finalizes the leader from the pool");
+            .expect("the n-f vote must finalize the leader from the pool");
         assert!(
             fact.blocks().contains(&finalized),
             "position finality must cover the frontier block this node never ingested",
@@ -1779,7 +1835,7 @@ fn attested_headers_restart_an_in_flight_proposal_pass() {
                 .unwrap();
             entries += drive.processed;
             turns += 1;
-            assert!(turns < 1024, "proposal construction failed to resume");
+            assert!(turns < 1024, "proposal construction must resume");
             if restart_range.is_some_and(|(from, to)| (from..to).contains(&turns)) {
                 machine.views.observe_attested_header(view);
             }
@@ -1795,7 +1851,7 @@ fn attested_headers_restart_an_in_flight_proposal_pass() {
     let full = drive_to_completion(&mut control, None);
 
     // A verified header admitted mid-walk discards the in-flight pass, so the next walk starts
-    // over and processes the full entry count again instead of resuming where it left off.
+    // over and processes the full entry count again.
     let mut restarted = Machine::new(profile.clone());
     restarted.step(Input::Start).unwrap();
     let replayed = drive_to_completion(&mut restarted, Some((10, 11)));
@@ -1808,10 +1864,10 @@ fn attested_headers_restart_an_in_flight_proposal_pass() {
     assert_eq!(
         restarted.views.headers_after_seal(),
         0,
-        "a header admitted before the seal is a restart, never a miss",
+        "a header admitted before the seal must count as a restart, never a miss",
     );
 
-    // Restarts are bounded per view: a sustained header stream consumes the cap and the pass
+    // Restarts are bounded per view. A sustained header stream consumes the cap, and the pass
     // then seals after bounded work. Restarts fire at turns 10..16, the cap admits four, and
     // each capped restart discards exactly one processed entry.
     let mut flooded = Machine::new(profile.clone());
@@ -1838,7 +1894,7 @@ fn headers_admitted_after_the_seal_are_counted() {
     let start = machine.step(Input::Start).unwrap();
     machine.persist(&start.persist_job(), Until::CursorAdvance);
 
-    // Starting a six-chain leader seals its view-one proposal within the first cycles: the
+    // Starting a six-chain leader seals its view 1 proposal within the first cycles, so the
     // machine refuses to begin another pass.
     let probe = machine
         .views
@@ -1850,6 +1906,7 @@ fn headers_admitted_after_the_seal_are_counted() {
     );
     assert_eq!(machine.views.headers_after_seal(), 0);
 
+    // A header admitted after the seal counts as a quantization miss.
     let chain = ChainId::new(u32::from(leader.get() == 0));
     let genesis = machine.profile().protocol().genesis().tips()[chain.get() as usize];
     let header = TransactionBlockHeader::new(
@@ -1952,7 +2009,7 @@ fn da_voting_stops_at_the_uncertified_pipeline_boundary() {
     }
 
     // The third block validates too, but the certified floor sits at genesis, so it completes
-    // beyond the pipeline window and no vote can exist for it: only the first two are eligible.
+    // beyond the pipeline window and no vote can exist for it. Only the first two are eligible.
     let routed = route_blocks(&mut machine, 1, &headers);
     let opened = offer_eligible(&mut machine, 1, &routed);
     let mut choices = Vec::new();
@@ -1982,6 +2039,9 @@ fn a_future_certificate_retires_lower_da_work() {
         digest(b"future body"),
     )
     .unwrap();
+
+    // A height 3 certificate retires the DA work below it, so validating height 1 reserves
+    // nothing.
     let certificate = symbolic_da_certificate(future, 0);
     let verification = observe(&mut machine, Artifact::DaCertificate(certificate));
     let advanced = machine.verify(&verification, true, Until::CursorAdvance);
@@ -2005,11 +2065,14 @@ fn a_certified_base_allows_voting_for_its_child_after_a_gap() {
         digest(b"certified body"),
     )
     .unwrap();
+
+    // Certify height 3 without holding its parent.
     let certificate = symbolic_da_certificate(certified.clone(), 0);
     let verification = observe(&mut machine, Artifact::DaCertificate(certificate));
     let advanced = machine.verify(&verification, true, Until::CursorAdvance);
     machine.persist(&advanced.persist_job(), Until::CursorAdvance);
 
+    // The certified block's child reserves a DA vote across the gap.
     let child = TransactionBlockHeader::new(
         machine.profile().protocol().epoch(),
         ChainId::new(1),
@@ -2026,6 +2089,7 @@ fn a_certified_base_allows_voting_for_its_child_after_a_gap() {
     ));
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
+    // Recovery restores the DA safety height at the child.
     let mut restored =
         Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
@@ -2069,9 +2133,10 @@ fn recovery_requires_the_held_path_before_extending_a_da_vote() {
     .unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     restored.persist(&recovery.persist_job(), Until::CursorAdvance);
-    // The recovered authority re-seeds its chain plane from the durable first choice, but the
-    // child extends only once the held path to its parent is re-obtained from gossip (the plane
-    // gates this; see its unit coverage). With both re-observed, the child's vote reserves.
+
+    // The recovered authority re-seeds its chain plane from the durable first choice. The child
+    // extends only once the held path to its parent is re-obtained from gossip. The chain plane
+    // enforces this, and its unit tests cover it. With both re-observed, the child's vote reserves.
     let routed = route_blocks(&mut restored, 1, &[first, second.clone()]);
     let restored_path = offer_eligible(&mut restored, 1, &routed);
     let mut choices = Vec::new();
@@ -2100,7 +2165,7 @@ fn a_lagging_node_votes_redelivered_blocks_once_it_catches_up() {
         ));
         assert!(
             !step.has(|capability| capability.is_quarantine()),
-            "a window rejection blames no one"
+            "a window rejection must blame no one"
         );
     }
 
@@ -2122,8 +2187,8 @@ fn a_lagging_node_votes_redelivered_blocks_once_it_catches_up() {
 
 #[test]
 fn forged_fake_header_votes_cannot_squat_honest_da_votes() {
-    // Validator 0 produces chain 0. It signs its block at height one, which self-admits the block
-    // before its publication can leave.
+    // Validator 0 produces chain 0. Signing its block at height 1 self-admits the block before its
+    // publication can leave.
     let mut machine = Machine::new(Harness::validator(0).participants(6).profile());
     let start = machine.step(Input::Start).unwrap();
     machine.persist(&start.persist_job(), Until::CursorAdvance);
@@ -2140,7 +2205,7 @@ fn forged_fake_header_votes_cannot_squat_honest_da_votes() {
     let chosen = complete_custody(&mut machine, &built.custody_job());
     let sign = sign_job(&chosen);
     let Some(SignRequest::TransactionBlock(header)) = sign.request().sign_one().cloned() else {
-        panic!("the producer choice signs its block");
+        panic!("the producer choice must sign its block");
     };
     machine.persist(&chosen.persist_job(), Until::CursorAdvance);
     let signed = machine

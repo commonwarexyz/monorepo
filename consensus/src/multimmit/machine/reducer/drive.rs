@@ -31,10 +31,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Proposal and vote-body pass steps covered by one core credit.
 ///
-/// A pass step handles one producer chain: at most the pipelining depth plus the extension bound
-/// of digest comparisons and map lookups, still far cheaper than the transitions core credits are
-/// calibrated for. Metering by chain rather than by payload entry keeps a body for every chain
-/// inside one drive, so the pass cost does not grow with pipeline depth.
+/// On each chain, the proposal depth and extension bound limit the number of digest comparisons
+/// and map lookups. Charging by chain keeps the credit cost of a pass independent of path length.
 const SIGN_PASS_CHAINS_PER_CREDIT: usize = 4;
 
 /// Where one unit of component work left its component.
@@ -145,8 +143,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         (anchor.view(), Some(anchor.id::<H>()))
     }
 
-    /// Forwarding can fill the final staged slot. Only derive the successor from the
-    /// updated retirement ledgers if even a non-coalescing event can still be staged.
+    /// Stages `forwarding` and returns whether a non-coalescing event can still be staged.
+    ///
+    /// Forwarding can fill the final staged slot, so the caller derives the successor from the
+    /// updated retirement ledgers only when this returns `true`.
     fn stage_forwarding(
         &mut self,
         forwarding: Change<S, H::Digest>,
@@ -172,15 +172,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 ..
             } = &change
             else {
-                unreachable!("the finality-floor selector returns a floor change")
+                unreachable!("the finality-floor selector must return a floor advance")
             };
             let Artifact::Lqc(certificate) = proof.as_ref() else {
-                unreachable!("finality floors carry L-QCs")
+                unreachable!("a finality floor must carry an L-QC")
             };
             let floor_view = certificate.view();
-            // A late floor never carries a forwarding obligation: its view already advanced
-            // through the ordinary exit, and a retired view can never re-enter the forwarding
-            // frontier, so gating on it would freeze the floor for the rest of the epoch.
+
+            // A late floor never carries a forwarding obligation. Its view already advanced through
+            // the ordinary exit, and a retired view can never re-enter the forwarding frontier, so
+            // gating on it would freeze the floor for the rest of the epoch.
             let late = floor_view < self.durable.state.view;
             if !late && !self.durable.state.vqc_forwarded(floor_view) {
                 // The ordinary frontier stays authoritative for forwarding order, so the next
@@ -206,8 +207,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
         }
 
-        // Assembly retains only the certificate artifact; publication defers separately when
-        // the outbox is full, so a saturated outbox must not stall aggregation or leave the
+        // Assembly retains only the certificate artifact, and publication defers separately when
+        // the outbox is full. A saturated outbox therefore must not stall aggregation or leave the
         // component claiming ready work it cannot perform.
         let has_slot = self.view_proof_artifact_slots() > 0;
         self.finality
@@ -237,6 +238,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if self.profile.protocol().opening() {
             return Ok((WorkStatus::Complete, Capabilities::new()));
         }
+
+        // Stage the pending block-build signing request first when its carry room permits.
         let closing = self.profile.codec().closing(self.durable.state.view);
         if !closing
             && let Some(request) = self.chain.pending_build_sign_request()
@@ -249,8 +252,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         {
             let effect = DurableEffect::sign(request);
             if self.effect_fits(&effect, 1, &[])? {
-                // Consume the volatile build slot before staging: application observes the
-                // producer choice immediately and expects the reservation consumed.
+                // Consume the volatile build slot before staging, because application observes
+                // the producer choice immediately and expects the reservation consumed.
                 self.chain.mark_build_reserved();
                 return Ok((WorkStatus::Requeue, self.reserve_effect_prechecked(effect)?));
             }
@@ -262,6 +265,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Ok((WorkStatus::Requeue, capabilities));
         }
 
+        // Drive the producer chain with this turn's production credit and carry limit.
         capabilities.extend(self.chain.take_capabilities());
         let production_credit = !closing && self.can_reserve_build_credit();
         let carry_limit = self.profile.ordinary_producer_chain().and_then(|chain| {
@@ -305,32 +309,36 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if budget.remaining() == 0 {
             return Ok((WorkStatus::Requeue, Capabilities::new()));
         }
-        // View entry is journaled before any closing message. Even after a
-        // crash the same cursor therefore fences all new availability choices.
+
+        // View entry is journaled before any closing message, so even after a crash the same
+        // cursor fences all new availability choices.
         if self.profile.codec().closing(self.durable.state.view) {
             return Ok((WorkStatus::Complete, Capabilities::new()));
         }
-        // One DA-vote reservation is unacknowledged at a time. Blocks that become eligible while
-        // its barrier is in flight join the next reservation instead of each staging its own
-        // signing action, durable event, and barrier; the acknowledgement wakes this component,
-        // so the window is the journal's own group-commit rhythm rather than a timer, and a vote
-        // waits at most one signature barrier. The signed result supplies the sync demand.
+
+        // Wait for the previous DA-vote reservation's barrier, as
+        // [`Pipeline::da_vote_reserved_through`] describes. The acknowledgement wakes this
+        // component, so batching follows the journal's own group-commit rhythm with no timer. The
+        // signed result supplies the sync demand.
         if self.pipeline.da_vote_reserved_through > self.pipeline.acked {
             return Ok((WorkStatus::Complete, Capabilities::new()));
         }
+
         // A run is one outbox action whose completion replaces the signing reservation with one
         // publication, so the outbox funds the action while the artifact cache funds the votes.
         if self.certificate_outbox_slots() == 0 {
             return Ok((WorkStatus::Blocked, Capabilities::new()));
         }
         let resource_slots = self.certificate_artifact_slots();
+
         // The journal decodes one signing batch and its publication as at most one DA-vote run
         // per producer chain, so a reservation may never exceed that ceiling.
         let encodable = self.profile.codec().chains().saturating_mul(DA_VOTE_RUN);
         let available = resource_slots.min(budget.remaining()).min(encodable);
+
         // Each chain's run stops at the duties its family still admits, so a chain whose
-        // certificates are late holds back only its own votes; it waits for a certificate to
-        // retire its duties.
+        // certificates are late holds back only its own votes. It waits for a certificate to retire
+        // its duties.
         let credit = self.da_credit();
         let (blocks, starved) = self
             .chain
@@ -349,6 +357,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if blocks.len() > available {
             return Ok((WorkStatus::Requeue, Capabilities::new()));
         }
+
         // Each chain contributes one contiguous suffix. Its first link was checked against
         // the voted tip during selection. Check the links within the run before reserving it.
         for run in blocks.chunk_by(|a, b| a.header().chain() == b.header().chain()) {
@@ -451,10 +460,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         {
             return Ok(WorkStatus::Requeue);
         }
-        // Vote with the DA frontier the background pass has already advanced instead of reserving
-        // a fresh DA vote on the critical path, so the ordinary vote never waits on the
-        // data-availability plane. The background reservation (reserve_ready_da_votes) advances
-        // the endorsed frontier between views.
+
+        // Vote with the DA frontier the background pass has already advanced, so the ordinary vote
+        // never reserves a DA vote on the critical path or waits on the data-availability plane.
+        // The background reservation in `reserve_ready_da_votes` advances the endorsed frontier
+        // between views.
         let regular = self.views.drive_regular_sign_request::<H>(
             &self.profile,
             self.durable.state.view,
@@ -568,6 +578,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             let Some(change) = self.next_artifact_forwarding(None)? else {
                 return Ok(WorkStatus::Complete);
             };
+
             // Only the current view's proof unblocks the derivation above, and only while that
             // pass held none. Any other forwarding ends the cycle.
             let unblocks = !derived
@@ -580,14 +591,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
     }
 
-    /// Forwards each certified-only chain's unplaced DA certificate to the next view's leader, on
-    /// entry to the current view (see `ChainState::unplaced_certificates`), when this validator is
-    /// one of the view's rotating forwarders (see [`forwards_at`]).
+    /// On entry to the current view, forwards each certified-only chain's unplaced DA certificate,
+    /// as `ChainState::unplaced_certificates` reports it, to the next view's leader when this
+    /// validator is one of the view's rotating forwarders under [`forwards_at`].
     ///
-    /// The next leader rather than the current one is the recipient because the current leader
-    /// proposes as it enters the view. Every validator reads its unplaced certificates at every
-    /// entry, forwarder or not, so a certificate it starts forwarding has stayed unplaced for at
-    /// least a full view.
+    /// The recipient is the next leader because the current leader proposes as it enters the view.
+    /// Every validator reads its unplaced certificates at every entry, forwarder or not, so a
+    /// certificate it starts forwarding has stayed unplaced for at least a full view.
     fn forward_unplaced_certificates(&mut self) -> Option<Capability<S, H::Digest>> {
         let Role::Validator(me) = self.profile.role() else {
             return None;
@@ -621,8 +631,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Some(Capability::Forward(requests))
     }
 
-    /// Drives certificate assembly for a view the DA component found deferred, when it asked for
-    /// it.
+    /// Drives certificate assembly for the deferred view the DA component found, when it requested
+    /// that pass.
     fn drive_deferred_certificate(
         &mut self,
         budget: &mut Budget,
@@ -676,7 +686,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     ///
     /// Views advance one durable exit at a time, so a certificate above the current view proves
     /// the committee left views whose exit proofs every peer has already retired. Ordinary
-    /// advance can never close that gap; only a covering L-QC can.
+    /// advance can never close that gap. Only a covering L-QC can.
     pub(super) fn stranded(&self) -> bool {
         let current = self.durable.state.view;
         if self.durable.state.vqc_forwarded(current)
@@ -695,16 +705,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Returns the view whose resolution could raise a lagging finality floor.
     ///
-    /// No peer pushes an L-QC, so this is the only way a node without finality for a leader
-    /// learns the outcome. A stranded node holds exits above the view it can act in and none for
-    /// that view, so it asks for the current view: its own store cannot answer, and any peer whose
-    /// finality passed that view serves a covering L-QC. It probes until the resolution lands,
-    /// even while a local aggregate is pending, because that aggregate may wait on verification
-    /// work the node cannot complete while stranded.
+    /// No peer pushes an L-QC, so resolution is the only way a node without finality for a leader
+    /// learns the outcome.
     ///
-    /// Otherwise probe once per view when the floor lags beyond the future-view horizon
-    /// or an ordinary chain has run out of carry room. An aggregate already assembling
-    /// locally can advance the floor without a round trip.
+    /// A stranded node holds exits above the view it can act in and none for that view. It asks for
+    /// the current view because its own store cannot answer and any peer whose finality passed that
+    /// view serves a covering L-QC. It probes until the resolution lands, even while a local
+    /// aggregate is pending, because that aggregate may wait on verification work the node cannot
+    /// complete while stranded.
+    ///
+    /// Otherwise the node probes once per view when the floor lags beyond the future-view horizon
+    /// or an ordinary chain has run out of carry room. An aggregate already assembling locally can
+    /// advance the floor without a round trip, so it suppresses the probe.
     fn floor_resolution(&self) -> Option<(View, ViewRequirement)> {
         let floor = self.signing_floor_view();
         if self.finality.signing_floor_candidate(floor).is_some() {
@@ -732,7 +744,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .finality
             .signing_floor_candidate(self.signing_floor_view())?;
         let Artifact::Lqc(certificate) = proof.as_ref() else {
-            unreachable!("the finality index admits only L-QCs")
+            unreachable!("the finality index must hold only L-QCs")
         };
         let view = certificate.view();
         Some(Change::FinalityFloorAdvanced {
@@ -756,8 +768,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Ok(None);
         }
         let effect = DurableEffect::broadcast(Arc::clone(&artifact));
-        let retired =
-            self.obligations_retired_by_exit(artifact.view().expect("exit proof has a view"));
+        let retired = self
+            .obligations_retired_by_exit(artifact.view().expect("an exit proof must have a view"));
         if !self.effect_fits(&effect, 0, &retired)? {
             return Ok(None);
         }
@@ -854,8 +866,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         };
         capabilities.extend(self.reserve_change(change)?);
         self.da_order = DaOrder::ChainFirst;
+
         // A remote or leader-carried certificate can advance the anchor of the chain this node
-        // produces; tell its task so it prunes the settled pool.
+        // produces. Tell the chain's task so it prunes the settled pool.
         if let Some(height) = anchor {
             capabilities.push(Capability::ChainDa(
                 chain,
@@ -932,23 +945,27 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     /// Requests a DA certificate for every chain placed above the certificates this node holds,
-    /// and retires the requests no longer needed.
+    /// and cancels the requests it no longer needs.
     ///
-    /// Only chains whose placement implies a certificate qualify: they advance only through a
+    /// Only chains whose placement implies a certificate qualify. They advance only through a
     /// certificate that correct voters verified before voting, so a correct node holds one at or
     /// above the placed tip. Messages before GST may be lost, and peers stop sending a placed
-    /// block's certificate, so without asking a node could stay behind for good: a producer could
-    /// not retire its block duties, and a validator could not DA-vote above its window. A chain
-    /// stays behind for one view before a request goes out, so the certificate the placing leader
-    /// block carries is not fetched again.
+    /// block's certificate.
+    ///
+    /// Without a request a node could stay behind for good, so a producer could not retire its
+    /// block duties and a validator could not DA-vote above its window. A chain stays behind for
+    /// one view before a request goes out, so the certificate the placing leader block carries is
+    /// not fetched again.
     pub(super) fn drive_certificate_resolution(
         &mut self,
     ) -> Result<Capabilities<S, H::Digest>, StepError> {
         let mut capabilities = Capabilities::new();
+
         // Chains with a nonzero proposal depth use neither recovery path.
         if !self.chain.forwards_certificates() {
             return Ok(capabilities);
         }
+
         // Admit certificates waiting for capacity and those carried by authenticated proofs.
         for (chain, certificate) in self.resolution.take_held_certificates() {
             capabilities.extend(self.observe_certificate_resolution(chain, certificate)?);
@@ -964,6 +981,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     .into_capabilities(),
             );
         }
+
         // Without an explicit certificate, a placed tip justifies a fetch only if
         // neither proposals nor vote extensions can have placed an uncertified block.
         if !self.chain.implies_certificates() {
@@ -1007,7 +1025,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 if job.after() == after {
                     continue;
                 }
-                // A certificate at or below the new durable height no longer helps.
+
+                // The open request asks above an older durable height, so replace it.
                 self.cancel_certificate_resolution(chain);
             }
             if let Some(job) =
@@ -1043,8 +1062,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         artifact: ArtifactId<H::Digest>,
     ) -> Vec<ResolutionJob> {
         let failed = self.resolution.verification_failed(artifact);
-        // A rejected certificate drops its request; the next drive asks again while the chain
-        // is still behind.
+
+        // A rejected certificate drops its request, and the next drive asks again while the
+        // chain is still behind.
         let certificates = self.resolution.certificate_verification_failed(artifact);
         if !failed.is_empty() || !certificates.is_empty() {
             self.wake_components();

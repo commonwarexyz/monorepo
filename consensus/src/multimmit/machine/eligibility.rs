@@ -1,9 +1,9 @@
 //! Deterministic DA-eligibility state for one producer chain: its block store, validation
 //! scheduling, and the contiguous eligible run.
 //!
-//! A chain plane, the voter task for one producer chain, holds this state. It performs no
-//! I/O. The task that drives it, and how authority divides between it and the machine, are
-//! described in `actors/voter/chain_plane.rs`.
+//! A chain plane, the voter task for one producer chain, holds this state. The state performs no
+//! I/O. `actors/voter/chain_plane.rs` describes the task that drives it and how authority divides
+//! between the plane and the machine.
 
 use super::{
     da::DaChoice,
@@ -103,8 +103,8 @@ pub(crate) enum ValidationState {
     Pending(ValidationId),
     /// The application confirmed the payload is available and valid.
     Valid,
-    /// The application rejected the block or closed its channel. Keep the record until
-    /// settlement so another observation cannot restart this single-shot request.
+    /// The application rejected the block or closed its channel. The record stays until
+    /// settlement, so another observation cannot restart this single-shot request.
     Ineligible,
 }
 
@@ -117,21 +117,25 @@ struct BlockRecord<S: Scheme, D: Digest> {
     state: ValidationState,
 }
 
-/// One chain's contiguous eligible data-availability-vote run and how far it reaches.
+/// One chain's contiguous eligible DA-vote run and how far it reaches.
 ///
-/// `ready_through` is the greatest height the run covers, or the certified anchor when the run is
-/// empty. The machine keeps a copy of it that can only lag this plane by an in-flight message and
-/// is therefore a safe lower bound.
+/// The machine keeps a copy of `ready_through` that can only lag this plane by an in-flight
+/// message, so the copy is a safe lower bound.
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) struct EligibleRun<S: Scheme, D: Digest> {
+    /// The eligible blocks, lowest height first.
     pub(crate) run: Vec<Arc<SignedTransactionBlock<S, D>>>,
+    /// The greatest height the run covers, or the certified anchor when the run is empty.
     pub(crate) ready_through: Height,
 }
 
 /// DA-eligibility state for one producer chain: its block copies, application validations, and
 /// contiguous eligible DA-vote run.
 pub(crate) struct ChainEligibility<S: Scheme, D: Digest> {
+    /// The producer chain this plane serves.
     chain: ChainId,
+    /// The chain's pipeline window, the greatest distance above the anchor at which a block can be
+    /// eligible.
     pipeline_depth: u64,
     /// The most in-flight application validations this chain keeps at once.
     validation_items_limit: usize,
@@ -142,7 +146,9 @@ pub(crate) struct ChainEligibility<S: Scheme, D: Digest> {
     blocks: BTreeMap<Height, Vec<BlockRecord<S, D>>>,
     /// In-flight application validations issued by this plane.
     validations: BTreeMap<ValidationId, ValidationRecord<D>>,
+    /// The number of in-flight application validations.
     validation_items: usize,
+    /// The encoded bytes of the blocks under in-flight application validation.
     validation_bytes: usize,
     /// Validation identities. They are plane-local because their completions never leave the
     /// plane.
@@ -150,15 +156,18 @@ pub(crate) struct ChainEligibility<S: Scheme, D: Digest> {
     /// The greatest DA-certified block on this chain, as the machine last reported it. The eligible
     /// run extends from here and every retained block sits strictly above it.
     anchor: BlockRef<D>,
-    /// A read-copy of the machine's durable DA choices above the anchor, synced by the machine. The
-    /// machine remains the sole minter; this copy only lets eligibility skip the already-voted
-    /// prefix and verify its parent linkage without a round trip. It can only lag the machine,
-    /// never lead it.
+    /// A read-copy of the machine's durable DA choices above the anchor, synced by the machine.
+    ///
+    /// The machine remains the only minter. This copy lets eligibility skip the already-voted
+    /// prefix and verify its parent linkage without a round trip. It can lag the machine but never
+    /// lead it.
     chosen: BTreeMap<Height, DaChoice<D>>,
-    /// The contiguous height through which every height above the anchor is a local DA choice. A
-    /// lower bound: an entry below the true run only lengthens a scan, never hides an eligible block.
+    /// The greatest height through which every height above the anchor holds a local DA choice.
+    ///
+    /// It is a lower bound. A value below the true run only lengthens a scan and never hides an
+    /// eligible block.
     chosen_run: Height,
-    /// The process generation this plane serves; stamped on offers so the machine drops stale ones.
+    /// The process generation this plane serves. Offers carry it so the machine drops stale ones.
     generation: Generation,
 }
 
@@ -207,8 +216,8 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// The machine has already minted the observation identity and recorded producer ancestry, so a
     /// block reaches this plane structurally valid and producer-verified. An equivocating
     /// producer's competing blocks all arrive here, ordered by observation within a height.
-    /// `custodied` marks the local producer's own block, which is valid without an application
-    /// check. Blocks at or below the certified anchor are settled and dropped.
+    /// `custodied` marks the local producer's own block, and such a block is valid without an
+    /// application check. Blocks at or below the certified anchor are settled and dropped.
     pub(crate) fn observe<H: Hasher<Digest = D>>(
         &mut self,
         id: ArtifactId<D>,
@@ -227,6 +236,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             ValidationState::Ready
         };
         let records = self.blocks.entry(header.height()).or_default();
+
         // A different producer signature over the same header still names the same
         // application request. Only the first envelope needs validation.
         if records.iter().any(|record| record.block.header() == header) {
@@ -248,8 +258,8 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// Returns the next application-validation job this chain is ready to dispatch, if any, marking
     /// its block pending. The task calls this until it returns `None`.
     ///
-    /// A block is dispatched only once its parent is certified at the anchor or is itself
-    /// pending or valid here, so descendants that arrive first never occupy the slots their missing
+    /// A block is dispatched only once its parent is certified at the anchor or is itself pending
+    /// or valid here. Descendants that arrive first therefore never occupy the slots their missing
     /// parent needs. Lower heights dispatch first.
     pub(crate) fn ready_validation(&mut self) -> Option<ValidationJob<S, D>> {
         if self.validation_items >= self.validation_items_limit {
@@ -281,7 +291,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         self.blocks
             .get_mut(&height)
             .and_then(|records| records.get_mut(index))
-            .expect("the selected block remains retained")
+            .expect("the selected block must remain retained")
             .state = ValidationState::Pending(id);
         self.validations.insert(
             id,
@@ -294,7 +304,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         Some(ValidationJob::new(Issued::new(id, self.generation), block))
     }
 
-    /// Whether the parent of `header` is certified at the anchor or retained here.
+    /// Returns whether the parent of `header` is certified at the anchor or pending or valid here.
     fn parent_available(&self, header: &TransactionBlockHeader<D>) -> bool {
         let Some(parent_height) = header.height().get().checked_sub(1).map(Height::new) else {
             return false;
@@ -342,8 +352,8 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// Advances the certified anchor and drops every block, validation, and choice it settles.
     ///
     /// Retained blocks always sit strictly above the anchor, so a parent lookup needs only the
-    /// anchor and the retained set. In-flight validations for settled blocks are released; their
-    /// stale completions are dropped as no longer live.
+    /// anchor and the retained set. In-flight validations for settled blocks are released, and
+    /// their later completions are dropped as stale. Returns the released validations.
     pub(crate) fn advance_anchor(&mut self, anchor: BlockRef<D>) -> Vec<ValidationId> {
         if anchor.height() <= self.anchor.height() {
             return Vec::new();
@@ -356,7 +366,10 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             .map(|(id, _)| *id)
             .collect();
         for id in &settled {
-            let record = self.validations.remove(id).expect("validation was listed");
+            let record = self
+                .validations
+                .remove(id)
+                .expect("a listed validation must still be in flight");
             self.validation_items -= 1;
             self.validation_bytes -= record.bytes;
         }
@@ -369,7 +382,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// Replaces the read-copy of the machine's durable DA choices above the anchor.
     ///
     /// The machine sends the retained choices whenever it mints one, so the plane skips the
-    /// voted prefix and checks its parent linkage locally. The copy only ever lags the machine.
+    /// voted prefix and checks its parent linkage locally.
     pub(crate) fn note_chosen(&mut self, choices: impl IntoIterator<Item = DaChoice<D>>) {
         self.chosen.clear();
         for choice in choices {
@@ -383,7 +396,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         self.chase_chosen_run();
     }
 
-    /// Extends the contiguous DA-choice cursor over every height it now covers.
+    /// Advances the DA-choice cursor over every consecutive height the read-copy holds.
     fn chase_chosen_run(&mut self) {
         while let Some(next) = self.chosen_run.get().checked_add(1).map(Height::new) {
             if !self.chosen.contains_key(&next) {
@@ -405,7 +418,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         self.chosen_run = anchor.height();
     }
 
-    /// Computes the contiguous eligible DA-vote run this chain now offers.
+    /// Returns the contiguous eligible DA-vote run, up to `cap` blocks.
     ///
     /// The run starts at the lowest unvoted height above the anchor whose path from the anchor is
     /// fully DA-voted and validated, and extends with consecutive valid children while they stay
@@ -435,7 +448,11 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         .take(cap)
     }
 
-    /// Compare cached identities before allocating the voter message or cloning any blocks.
+    /// Returns an offer of the eligible run, up to `cap` blocks, or `None` when the run matches
+    /// `previous`.
+    ///
+    /// The run's cached block identities are compared with `previous` before the offer is
+    /// allocated or any block is cloned. An offer replaces `previous` with its run.
     pub(crate) fn offer(
         &self,
         cap: usize,
@@ -467,6 +484,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         })
     }
 
+    /// Returns the eligible run, up to `cap` blocks, and how far it reaches.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn eligible_run(&self, cap: usize) -> EligibleRun<S, D> {
         let mut ready_through = self.anchor.height();
@@ -480,7 +498,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         EligibleRun { run, ready_through }
     }
 
-    /// Whether `height` sits within `pipeline_depth` of the certified anchor.
+    /// Returns whether `height` sits within `pipeline_depth` of the certified anchor.
     const fn within_pipeline(&self, height: Height) -> bool {
         height.get().saturating_sub(self.anchor.height().get()) <= self.pipeline_depth
     }
@@ -509,7 +527,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         Some(parent.digest())
     }
 
-    /// Whether the voted header is backed by a locally valid block.
+    /// Returns whether the voted header is backed by a locally valid block.
     fn has_valid_block(&self, header: &TransactionBlockHeader<D>) -> bool {
         self.blocks.get(&header.height()).is_some_and(|records| {
             records.iter().any(|record| {
@@ -523,11 +541,15 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct EligibilitySnapshot<D: Digest> {
+    /// The generation the plane serves.
     generation: Generation,
+    /// The certified anchor.
     anchor: BlockRef<D>,
     /// Retained block identities by height, in observation order.
     blocks: BTreeMap<Height, Vec<ArtifactId<D>>>,
+    /// The read-copy's DA choices, lowest height first.
     chosen: Vec<BlockRef<D>>,
+    /// The DA-choice cursor.
     chosen_run: Height,
 }
 
@@ -559,25 +581,25 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         self.chosen_run = self.anchor.height();
     }
 
-    /// Invariant checks for the focused test harness: retained blocks stay above the anchor, the
-    /// validation accounting matches the in-flight set, and the DA-choice read-copy stays above the
-    /// anchor with a contiguous run cursor.
+    /// Asserts the plane's invariants: retained blocks and the DA-choice read-copy stay above the
+    /// anchor, the choice cursor stays within the pipeline window, and the validation accounting
+    /// matches the in-flight set and its bound.
     pub(crate) fn assert_invariants(&self) {
         assert!(
             self.blocks
                 .keys()
                 .all(|height| *height > self.anchor.height()),
-            "retained blocks stay above the certified anchor"
+            "retained blocks must stay above the certified anchor"
         );
         assert!(
             self.chosen
                 .keys()
                 .all(|height| *height > self.anchor.height()),
-            "the DA-choice read-copy stays above the certified anchor"
+            "the DA-choice read-copy must stay above the certified anchor"
         );
         assert!(
             self.chosen_run >= self.anchor.height(),
-            "the DA-choice cursor never dips below the anchor"
+            "the DA-choice cursor must not fall below the anchor"
         );
         assert!(
             self.chosen_run
@@ -585,21 +607,21 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
                 .saturating_sub(self.anchor.height().get())
                 <= self.pipeline_depth
                 || self.chosen.is_empty(),
-            "the voted run stays within the pipeline window of the anchor"
+            "the voted run must stay within the pipeline window of the anchor"
         );
         let items = self.validations.len();
         let bytes: usize = self.validations.values().map(|record| record.bytes).sum();
         assert_eq!(
             items, self.validation_items,
-            "validation item count matches"
+            "the validation item count must match the in-flight set"
         );
         assert_eq!(
             bytes, self.validation_bytes,
-            "validation byte total matches"
+            "the validation byte total must match the in-flight set"
         );
         assert!(
             self.validation_items <= self.validation_items_limit,
-            "in-flight validations stay within the per-chain slot bound"
+            "in-flight validations must stay within the per-chain slot bound"
         );
         let pending = self
             .blocks
@@ -609,7 +631,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             .count();
         assert_eq!(
             pending, self.validation_items,
-            "every pending block has exactly one in-flight validation"
+            "every pending block must have exactly one in-flight validation"
         );
     }
 }
@@ -636,9 +658,16 @@ mod tests {
     use rand::TryRng as _;
     use std::sync::Arc;
 
+    /// Epoch shared by the anchor and the competing headers.
     const EPOCH: Epoch = Epoch::new(7);
+
+    /// Width of the eligible height range above the anchor.
     const PIPELINE: u64 = 8;
+
+    /// Maximum concurrent validations in the fixture.
     const ITEMS: usize = 64;
+
+    /// Byte budget shared by pending validations.
     const BYTES: usize = 1 << 20;
 
     fn hash(bytes: &[u8]) -> Digest {
@@ -719,7 +748,7 @@ mod tests {
         DaChoice::for_test(header.clone(), header.block_ref::<Sha256>())
     }
 
-    /// Builds `count` consecutive headers on `chain`, rooted at `anchor`.
+    /// Builds `count` consecutive headers above `anchor` on its chain.
     fn run(
         anchor: BlockRef<Digest>,
         count: u64,
@@ -760,9 +789,12 @@ mod tests {
             let mut v = eligibility(a);
             let header = header(1, 1, a.digest(), b"body");
             observe(&mut v, 1, &header, false);
-            let job = v.ready_validation().expect("the block enters validation");
+            let job = v
+                .ready_validation()
+                .expect("the block must enter validation");
             assert_eq!(complete(&mut v, &job, verdict), Some(verdict));
 
+            // A concluded rejection ends validation of the header, whichever envelope carries it.
             observe(&mut v, 2, &header, false);
             v.observe::<Sha256>(
                 ArtifactId::new(hash(b"another signature")),
@@ -774,6 +806,7 @@ mod tests {
             assert!(v.eligible_run(4).run.is_empty());
             v.assert_invariants();
 
+            // A new generation drops the record, so the header can be validated again.
             v.reconfigure(Generation::new(1), a);
             observe(&mut v, 4, &header, false);
             assert!(v.ready_validation().is_some());
@@ -788,15 +821,18 @@ mod tests {
         let second = header(1, 1, a.digest(), b"second fork");
         observe(&mut v, 1, &first, false);
         observe(&mut v, 2, &second, false);
-        let job_a = v.ready_validation().expect("a fork enters validation");
-        let job_b = v.ready_validation().expect("its sibling enters validation");
+        let job_a = v.ready_validation().expect("a fork must enter validation");
+        let job_b = v
+            .ready_validation()
+            .expect("its sibling must enter validation");
         let (valid, invalid) = if job_a.block_arc().header() == &second {
             (job_a, job_b)
         } else {
             (job_b, job_a)
         };
-        // Complete the surviving fork valid after the losing fork is rejected; the offer is the same
-        // regardless of the order the verdicts arrive.
+
+        // The later-observed fork completes valid before the earlier one is rejected. The run
+        // holds the valid fork although verdicts arrive out of observation order.
         assert_eq!(
             complete(&mut v, &valid, BlockValidity::Valid),
             Some(BlockValidity::Valid)
@@ -828,6 +864,8 @@ mod tests {
         }
         validate_all(&mut v);
 
+        // Offers compare cached identities, so neither a changed nor an unchanged offer rehashes a
+        // block.
         let mut previous = Vec::new();
         CountingHasher::reset();
         let offer = v.offer(4, &mut previous).unwrap();
@@ -882,16 +920,16 @@ mod tests {
         observe(&mut v, 2, &headers[1], false);
         let first = v
             .ready_validation()
-            .expect("the first block acquires the only slot");
+            .expect("the first block must acquire the only slot");
         assert_eq!(first.block_arc().header().height(), Height::new(1));
         assert!(
             v.ready_validation().is_none(),
-            "the per-chain slot bound holds without a fatal transition"
+            "the per-chain slot bound must hold without a fatal transition"
         );
         complete(&mut v, &first, BlockValidity::Valid);
         let second = v
             .ready_validation()
-            .expect("releasing the slot resumes the next block");
+            .expect("releasing the slot must resume the next block");
         assert_eq!(second.block_arc().header().height(), Height::new(2));
         v.assert_invariants();
     }
@@ -900,6 +938,8 @@ mod tests {
     fn a_held_run_is_offered_in_height_order() {
         let mut rng = test_rng();
         for _ in 0..64 {
+            // Observe a run of random length in shuffled order. Once validated, it is offered in
+            // height order.
             let a = anchor(1);
             let mut v = eligibility(a);
             let count = (rng.try_next_u32().unwrap() % 4 + 1) as u64;
@@ -932,6 +972,7 @@ mod tests {
         let mut anchor_height = 0u64;
         let mut nonempty = false;
 
+        // Drive random observations, choices, anchor advances, and re-seeds.
         for _ in 0..400 {
             match rng.try_next_u32().unwrap() % 4 {
                 // Observe the next block, then validate whatever became ready.
@@ -942,6 +983,7 @@ mod tests {
                         validate_all(&mut v);
                     }
                 }
+
                 // Grow the voted prefix by one contiguous choice above the anchor.
                 1 => {
                     let next = chosen.max(anchor_height) + 1;
@@ -953,6 +995,7 @@ mod tests {
                         chosen = next;
                     }
                 }
+
                 // Advance the certified anchor over a validated, chosen height.
                 2 => {
                     if chosen > anchor_height {
@@ -963,6 +1006,7 @@ mod tests {
                         }
                     }
                 }
+
                 // Re-seed the choice read-copy from the retained prefix, re-chasing the cursor.
                 _ => {
                     let prefix = (anchor_height + 1..=chosen)
@@ -972,12 +1016,13 @@ mod tests {
                 }
             }
 
+            // The cursor-indexed run must match a full scan from the anchor.
             let indexed = heights(&v.eligible_run(PIPELINE as usize).run);
             v.reset_chosen_run_for_test();
             let scanned = heights(&v.eligible_run(PIPELINE as usize).run);
             assert_eq!(
                 indexed, scanned,
-                "the choice cursor changed the eligible frontier"
+                "the choice cursor must not change the eligible frontier"
             );
             nonempty |= !indexed.is_empty();
             v.assert_invariants();
@@ -997,16 +1042,24 @@ mod tests {
         for (index, header) in headers.iter().enumerate() {
             observe(&mut v, index as u32 + 1, header, false);
         }
-        // Validate only the first two heights; the third stays pending.
-        let first = v.ready_validation().expect("first enters validation");
+
+        // Validate only the first two heights, so the third stays pending.
+        let first = v
+            .ready_validation()
+            .expect("the first height must enter validation");
         complete(&mut v, &first, BlockValidity::Valid);
-        let second = v.ready_validation().expect("second enters validation");
+        let second = v
+            .ready_validation()
+            .expect("the second height must enter validation");
         complete(&mut v, &second, BlockValidity::Valid);
         let run = v.eligible_run(8);
         assert_eq!(heights(&run.run), vec![Height::new(1), Height::new(2)]);
         assert_eq!(run.ready_through, Height::new(2));
 
-        let third = v.ready_validation().expect("third enters validation");
+        // Validating the third height extends the reach.
+        let third = v
+            .ready_validation()
+            .expect("the third height must enter validation");
         complete(&mut v, &third, BlockValidity::Valid);
         assert_eq!(v.eligible_run(8).ready_through, Height::new(3));
         v.assert_invariants();
@@ -1029,9 +1082,10 @@ mod tests {
         let settled = v.advance_anchor(headers[1].block_ref::<Sha256>());
         assert!(
             settled.is_empty(),
-            "no validation was in flight over the settled prefix"
+            "the settled prefix must have no validation in flight"
         );
         v.assert_invariants();
+
         // Only the heights above the new anchor remain eligible.
         assert_eq!(
             heights(&v.eligible_run(8).run),

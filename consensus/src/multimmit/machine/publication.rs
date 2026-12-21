@@ -17,8 +17,8 @@ use crate::{
 };
 use commonware_cryptography::Hasher;
 
-/// Outstanding data-availability publications per pipeline-window slot of a chain: a block, a DA
-/// vote, and a DA certificate.
+/// Outstanding DA publications per pipeline-window slot of a chain: a block, a DA vote, and a DA
+/// certificate.
 const DA_PUBLICATIONS_PER_SLOT: usize = 3;
 
 /// Outstanding own-message publications per retained view: a leader block, a vote or no-vote, a
@@ -27,11 +27,12 @@ const OWN_MESSAGES_PER_VIEW: usize = 4;
 
 /// Outstanding discharges per bounded family, or the bound on them.
 pub(crate) struct ObligationCounts {
-    /// Data-availability duties, by chain index.
+    /// DA duties, by chain index.
     ///
     /// Each chain has its own bound, so a chain whose duties cannot retire (its certificates are
     /// late or lost) holds back signing for that chain alone.
     pub(crate) da: Vec<usize>,
+    /// Own-message duties across every retained view.
     pub(crate) own_messages: usize,
 }
 
@@ -58,15 +59,16 @@ enum Successor {
 impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Returns the most outstanding discharges each bounded family may hold.
     ///
-    /// Own messages are counted from the durable retired view, so the retained window is the
+    /// Own messages are counted from the durable retired view. The retained window is therefore the
     /// larger of this profile's view retention and the views the durable state still holds below
-    /// the current one. The two agree in steady state; the durable window is larger after a
-    /// restart with a smaller view retention, until the next exit compacts it. A floor retires
-    /// the messages of the views below it but not of its own view (an L-QC that sets the floor
-    /// is still published), so the duties span the retired view through the current one: one
-    /// view more than the window.
+    /// the current one. The two agree in steady state. After a restart with a smaller view
+    /// retention, the durable window is larger until the next exit compacts it.
     ///
-    /// Data-availability duties are bounded per chain, by three per slot of its pipeline window.
+    /// A floor retires the messages of the views below it but not of its own view, since an L-QC
+    /// that sets the floor is still published. The duties therefore span the retired view through
+    /// the current one, one view more than the window.
+    ///
+    /// DA duties are bounded per chain, at three per slot of its pipeline window.
     pub(crate) fn obligation_family_bounds(&self) -> ObligationCounts {
         let da = self
             .profile
@@ -95,10 +97,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Returns whether queuing `discharges` keeps every family within its bound.
     ///
-    /// Outstanding duties count the queued publications and the signing reservations whose
-    /// signed items will become publications, so a reservation that fits leaves room for its
-    /// publication: a reservation leaves the count when its signing completes, before its
-    /// publication enters it.
+    /// Outstanding duties count the queued publications and the signing reservations whose signed
+    /// items will become publications. A reservation leaves the count when its signing completes,
+    /// before its publication enters it, so a reservation that fits leaves room for its
+    /// publication.
     pub(super) fn discharges_fit(&self, discharges: &[Discharge]) -> bool {
         self.family_fits(discharges.iter().map(|discharge| discharge.until()))
     }
@@ -113,8 +115,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         )
     }
 
-    /// Returns the duty an item signed for `request` will carry, or `None` when it already
-    /// holds. It is the duty [`Self::discharge_kind`] derives from the signed item.
+    /// Returns the duty an item signed for `request` will carry, or `None` when its fact already
+    /// holds. It matches the duty [`Self::discharge_kind`] derives from the signed item.
     fn request_discharge(&self, request: &SignRequest<S, H::Digest>) -> Option<DischargeKind> {
         let certified = |chain| {
             self.durable
@@ -143,9 +145,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
     }
 
-    /// Returns how many more data-availability duties each chain's family admits, by chain index.
+    /// Returns how many more DA duties each chain's family admits, by chain index.
     ///
-    /// A DA vote carries at most one duty, so this many more votes fit on the chain.
+    /// A DA vote carries at most one duty, so this many more votes fit on the chain. With a carry
+    /// horizon, the credit of a chain other than a payment chain is also capped at the heights
+    /// between its DA safety height and its safe ordered height plus the horizon.
     pub(super) fn da_credit(&self) -> Vec<usize> {
         let bounds = self.obligation_family_bounds();
         let Some(counts) = self.obligation_counts(core::iter::empty()) else {
@@ -200,8 +204,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             da: vec![0; chains],
             own_messages: 0,
         };
-        // A batch can outlive its certified items. Family limits count outstanding duties;
-        // the artifact cache independently bounds every payload retained by the whole batch.
+
+        // A batch can outlive its certified items. Family limits count outstanding duties, and the
+        // artifact cache separately bounds every payload the whole batch retains.
         let queued = self
             .durable
             .state
@@ -228,6 +233,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     let count = counts.da.get_mut(chain.index())?;
                     *count = count.saturating_add(1);
                 }
+
                 // Exit publications are already bounded by the durable outbox. Their proofs may
                 // outlive compacted forwarding history until a higher exit replaces them.
                 DischargeKind::ExitReplacedAfter { .. } => {}
@@ -280,8 +286,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Returns the discharge of an own message in `view`, or `None` once the durably retired
     /// view covers it.
     ///
-    /// The durable floor rather than the profile's is used, so replay reaches the same decision
-    /// after the view retention changes across a restart.
+    /// It uses the durable floor, not the profile's view retention, so replay reaches the same
+    /// decision after the view retention changes across a restart.
     fn own_message_discharge(&self, view: View) -> Option<DischargeKind> {
         (self.durable.state.retired_view <= view && !self.view_nullified(view, Successor::Current))
             .then_some(DischargeKind::ViewRetired { view })
@@ -330,6 +336,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         (!discharges.is_empty()).then_some(discharges)
     }
 
+    /// Returns whether `until` holds in the durable state extended by `successor`.
     fn discharge_satisfied(&self, until: DischargeKind, successor: Successor) -> bool {
         let certified = |chain: ChainId| match successor {
             Successor::Da(successor, height) if successor == chain => height,
@@ -358,6 +365,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
     }
 
+    /// Returns the queued publications whose every discharge holds given `successor`.
     fn obligations_satisfied(&self, successor: Successor) -> Vec<EffectId> {
         self.durable
             .state
@@ -423,6 +431,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .is_none()
     }
 
+    /// Removes the `retired` publications from the outbox and releases them. The identifiers must
+    /// be strictly ascending.
     pub(super) fn retire_publication_obligations(
         &mut self,
         retired: &[EffectId],

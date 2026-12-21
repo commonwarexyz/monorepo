@@ -1,5 +1,5 @@
 //! Per-chain path limits: certified-only chains, per-chain extension bounds, the forwarding of
-//! unplaced certificates, and payment chains, whose votes only their producer pools.
+//! unplaced certificates, and payment chains whose DA votes only their producer pools.
 
 use super::fixtures::{
     Harness, TestMachine, attestation, da_run_headers, digest, drain_da_choices,
@@ -76,7 +76,7 @@ fn certified_only_chain_proposes_only_its_highest_certificate() {
         first.block_ref::<Sha256>().digest(),
     );
 
-    // The pipeline window of a certified-only chain is one block: the first block is DA-voted at
+    // The pipeline window of a certified-only chain is one block. The first block is DA-voted at
     // once, and the second only after the first is certified.
     let first_choice = validate_block(&mut machine, first.clone(), 1);
     machine.persist(&first_choice.persist_job(), Until::CursorAdvance);
@@ -94,7 +94,7 @@ fn certified_only_chain_proposes_only_its_highest_certificate() {
         Some(Height::new(2))
     );
 
-    // Even the endorsed policy, which appends the DA-voted suffix, names only the certificate.
+    // The endorsed policy appends the DA-voted suffix, yet it still names only the certificate.
     assert_eq!(machine.chain.proposal_policy, ProposalPolicy::Endorsed);
     let proposal = machine.chain.propose_chain(genesis).unwrap();
     assert_eq!(proposal.anchor(), &Anchor::Certificate(certificate.clone()));
@@ -113,6 +113,8 @@ fn vote_bodies_extend_each_chain_to_its_own_bound() {
     let profile = profile(0);
     let protocol = profile.protocol();
     let mut chain = ChainState::<FnDsa, Digest>::new(&profile);
+
+    // Record a DA choice at height 1 on chain 0 and on the certified-only chain.
     let headers = [ChainId::new(0), RECEIPTS]
         .into_iter()
         .map(|id| {
@@ -129,6 +131,8 @@ fn vote_bodies_extend_each_chain_to_its_own_bound() {
         .reconcile_choices::<Sha256>(headers.clone())
         .unwrap();
 
+    // A vote on a genesis leader block extends chain 0 by its choice and leaves the certified-only
+    // chain without an extension.
     let codec = protocol.codec_config();
     let proposals = protocol
         .genesis()
@@ -172,12 +176,15 @@ fn unplaced_certificates_are_forwarded_after_a_full_view() {
         certificate
     };
     let certificate = certify(&mut chain, RECEIPTS);
+
     // A pipelined chain is placed through its proposals, so its certificates are never forwarded.
     certify(&mut chain, ChainId::new(0));
 
-    // First seen unplaced: the leader may still receive it in time.
+    // The first check only records the certificate as unplaced, since the leader may still
+    // receive it in time.
     assert!(chain.unplaced_certificates(&genesis).is_empty());
-    // Still unplaced a view later: forwarded, and again at every later entry.
+
+    // A view later it is still unplaced, so it is forwarded, and again at every later entry.
     assert_eq!(
         chain.unplaced_certificates(&genesis),
         vec![certificate.clone()]
@@ -235,8 +242,8 @@ fn view_entry_forwards_an_unplaced_certificate_to_the_next_leader() {
     let held: Step<FnDsa, Digest> = machine.verify(&verification, true, Until::CursorAdvance);
     machine.persist(&held.persist_job(), Until::CursorAdvance);
 
-    // Entering view 2 records the unplaced certificate; entering view 3 forwards it to the
-    // leader of view 4, who proposes after this node's send arrives.
+    // Entering view 2 records the unplaced certificate. Entering view 3 forwards it to the leader
+    // of view 4, who proposes after this node's send arrives.
     assert!(forwarded(&nullify(&mut machine, 1)).is_empty());
     let requests = forwarded(&nullify(&mut machine, 2));
     assert_eq!(requests.len(), 1);
@@ -279,7 +286,7 @@ fn a_producer_does_not_forward_its_own_certificate() {
     machine.persist(&recovered.persist_job(), Until::CursorAdvance);
 
     // The certificate stays unplaced across every view entry, yet only the producer's own
-    // durable publication carries it: forwarding would release it before that record.
+    // durable publication carries it. Forwarding would release it before that record.
     for view in 1..=6 {
         assert!(
             !forwarded(&nullify(&mut machine, view))
@@ -287,7 +294,7 @@ fn a_producer_does_not_forward_its_own_certificate() {
                 .any(|request| {
                     request.artifact().as_ref() == &Artifact::DaCertificate(certificate.clone())
                 }),
-            "the producer forwarded its own certificate on entering view {}",
+            "the producer must not forward its own certificate on entering view {}",
             view + 1
         );
     }
@@ -323,7 +330,9 @@ fn forwarding_resumes_after_restart() {
 
 #[test]
 fn a_widened_window_snapshot_restores() {
+    // Use a wider window than the proposal depth so restore must preserve both limits.
     const WINDOW: u64 = 4;
+
     let mut limits = vec![PathLimits::new(2, 1); 6];
     limits[RECEIPTS.get() as usize] = PathLimits::new(0, 0)
         .with_pipeline_window(WINDOW as u32)
@@ -336,6 +345,8 @@ fn a_widened_window_snapshot_restores() {
     let start = machine.step(Input::Start).unwrap();
     machine.persist(&start.persist_job(), Until::CursorAdvance);
     let genesis = machine.profile().protocol().genesis().tips()[RECEIPTS.get() as usize];
+
+    // The node DA-votes a run of certified-only blocks as long as the widened window.
     let mut headers = Vec::new();
     let mut parent = genesis.digest();
     for height in 1..=WINDOW {
@@ -386,13 +397,16 @@ fn forwarders_rotate_through_every_validator() {
                 })
                 .collect::<Vec<_>>()
         };
+
+        // Every view has the same number of forwarders.
         for view in 0..(period + 1) * n {
             assert_eq!(
                 forwarders(view).len(),
                 width,
-                "n = {participants}, view {view}"
+                "every view must have the same forwarder count: n = {participants}, view {view}"
             );
         }
+
         // Within one pass over the schedule, every validator forwards within a rotation period.
         for pass in 0..=period {
             for start in 0..=n - period {
@@ -404,10 +418,12 @@ fn forwarders_rotate_through_every_validator() {
                 }
                 assert!(
                     seen.iter().all(|seen| *seen),
-                    "n = {participants}, pass {pass}"
+                    "every validator must forward within a rotation period: n = {participants}, \
+                     pass {pass}"
                 );
             }
         }
+
         // Every validator forwards before every schedule position within a rotation period of
         // passes, so a lone correct holder reaches every scheduled leader.
         for position in 0..n {
@@ -419,7 +435,8 @@ fn forwarders_rotate_through_every_validator() {
             }
             assert!(
                 seen.iter().all(|seen| *seen),
-                "n = {participants}, position {position}"
+                "every validator must forward before each position within a rotation period of \
+                 passes: n = {participants}, position {position}"
             );
         }
     }
@@ -442,6 +459,7 @@ fn only_the_views_forwarders_send_an_unplaced_certificate() {
             let entered = view + 1;
             let requests = forwarded(&nullify(&mut machine, view));
             let recipient = machine.profile().protocol().leader(View::new(entered + 1));
+
             // A forwarder sends once the certificate has stayed unplaced for a full view, and
             // never to itself.
             let expected = entered >= 3
@@ -450,7 +468,7 @@ fn only_the_views_forwarders_send_an_unplaced_certificate() {
             assert_eq!(
                 requests.len(),
                 usize::from(expected),
-                "{participant} entering {entered}"
+                "validator {participant} must forward exactly when expected on entering view {entered}"
             );
             if let Some(request) = requests.first() {
                 assert_eq!(request.recipient(), recipient);
@@ -462,8 +480,9 @@ fn only_the_views_forwarders_send_an_unplaced_certificate() {
             }
         }
     }
-    // At most f + 1 = 2 forwarders per view, and the recipient-is-self entries (validator 5
-    // entering view 10, validator 0 entering view 11) send nothing.
+
+    // Each view has at most f + 1 = 2 forwarders. A forwarder whose recipient is itself sends
+    // nothing, as validator 5 entering view 10 and validator 0 entering view 11 show.
     assert!(sent.iter().all(|senders| senders.len() <= 2));
     assert!(forwards_at(View::new(10), Participant::new(5), 6));
     assert!(!sent[10].contains(&5));
@@ -513,6 +532,7 @@ fn verified_header(machine: &mut TestMachine, chain: u32) -> TransactionBlockHea
 #[test]
 fn payment_chain_votes_reach_only_their_producer() {
     let limits = PathLimits::new(0, 0).with_pipeline_window(4).unwrap();
+
     // Validator 5 does not produce chain 1, so it drops chain 1's votes like any other chain's.
     let (mut machine, _) = start_profile(payment_profile(5, limits, true));
     assert!(machine.profile().protocol().payment_chain(RECEIPTS));
@@ -530,7 +550,7 @@ fn payment_chain_votes_reach_only_their_producer() {
         .profile()
         .protocol()
         .producer(RECEIPTS)
-        .expect("chain 1 has a producer");
+        .expect("chain 1 must have a producer");
     let (mut machine, _) = start_profile(payment_profile(producer.get(), limits, true));
     let payment = verified_header(&mut machine, RECEIPTS.get());
     let vote = DaVote::new(payment, role_attestation(2));
@@ -631,7 +651,7 @@ fn a_validator_sends_its_payment_chain_share_to_the_producer_only() {
             Capability::Released(job) if job.request().sign_one().is_some() => Some(job.clone()),
             _ => None,
         })
-        .expect("the staged DA choice releases signing");
+        .expect("the staged DA choice must release signing");
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
     // The node's own share is published to the chain's producer and never pooled here.
@@ -667,6 +687,7 @@ fn a_producer_drops_a_recovered_certificate_for_a_header_it_did_not_sign() {
     let unsigned = header(machine.profile(), own, 1, genesis.digest());
     let certificate = symbolic_da_certificate(unsigned.clone(), 0);
 
+    // The recovered certificate is neither journaled nor stored.
     let recovered = machine
         .step(Input::Crypto(CryptoCompletion::DaCertificate {
             block: unsigned.block_ref::<Sha256>(),

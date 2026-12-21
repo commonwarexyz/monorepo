@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 /// A process generation.
 ///
-/// Every start or recovery advances the generation, which invalidates volatile work issued by
-/// earlier processes: a completion is current only if it carries the generation that issued it.
+/// Every start or recovery advances the generation. This invalidates volatile work issued by
+/// earlier processes, since a completion is current only if it carries the generation that issued
+/// it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Generation(u64);
 
@@ -124,7 +125,7 @@ impl<Id: Copy + Ord, J> JobTable<Id, J> {
             let (_, job) = self
                 .jobs
                 .remove(&issued.id())
-                .expect("the job was found above");
+                .expect("the job found above must still be present");
             return Admit::Abandoned(job);
         }
         if issued.generation() != current {
@@ -193,7 +194,7 @@ mod tests {
     #[test]
     fn job_table_admits_only_current_jobs() {
         let old = Generation::new(1);
-        let current = old.next().expect("the generation advances");
+        let current = old.next().expect("the generation must advance");
         let mut jobs = JobTable::new();
         jobs.insert(Issued::new(TestId(0), old), "abandoned");
         jobs.insert(Issued::new(TestId(1), current), "current");
@@ -204,6 +205,7 @@ mod tests {
             jobs.admit(Issued::new(TestId(2), current), current),
             Admit::Stale
         ));
+
         // A completion from an earlier generation leaves the current job in place.
         assert!(matches!(
             jobs.admit(Issued::new(TestId(1), old), current),
@@ -213,6 +215,7 @@ mod tests {
             jobs.admit(Issued::new(TestId(1), current), current),
             Admit::Current(&"current")
         ));
+
         // A job left by an earlier generation is removed even for a stale completion.
         assert!(matches!(
             jobs.admit(Issued::new(TestId(0), old), current),
@@ -220,6 +223,7 @@ mod tests {
         ));
         assert!(jobs.get(TestId(0)).is_none());
 
+        // Retention drops the jobs it does not select, and the last generation has no successor.
         jobs.retain(|job| *job != "current");
         assert_eq!(jobs.len(), 0);
         assert_eq!(Generation::new(u64::MAX).next(), None);

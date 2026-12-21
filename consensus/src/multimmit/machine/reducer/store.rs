@@ -43,12 +43,13 @@ pub(crate) struct ArtifactEntry<S: Scheme, D: Digest> {
     pub(crate) artifact: Arc<Artifact<S, D>>,
     /// The dependencies this artifact provides to waiting artifacts.
     pub(crate) provisions: Arc<[Dependency<D>]>,
-    /// The earliest observation of this artifact, which orders it against its peers.
+    /// The earliest observation of this artifact. It orders the artifact against its peers.
     pub(crate) observation: Observation,
     /// The artifact's admission progress.
     pub(crate) state: ArtifactState<D>,
-    /// Local artifacts survive rejected dependencies. Their reports wait for the
-    /// covering signature or producer certificate record, even after a delayed promotion.
+    /// For a local artifact, the journal cursor its reports wait for. That cursor records the
+    /// covering signature or producer certificate, so reports wait for it even after a delayed
+    /// promotion. A local artifact survives rejected dependencies.
     pub(crate) local_exposure: Option<Cursor>,
     /// Set while the artifact's view is above the current view and it sits in the future index.
     pub(crate) future: bool,
@@ -61,9 +62,10 @@ pub(crate) struct ArtifactEntry<S: Scheme, D: Digest> {
 /// Where an artifact entering the store sits against the retention floors.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FloorPosition {
-    /// Above every floor: the sweep of its view or height reaches it once that retires.
+    /// Above every floor. The sweep of its view or height reaches it once that view or height
+    /// retires.
     Above,
-    /// At or below a floor whose sweep already passed, so it queues for the next pass instead.
+    /// At or below a floor whose sweep already passed, so it queues for the next retirement pass.
     Retired,
 }
 
@@ -80,6 +82,7 @@ pub(crate) type VerifiedBlocks<D> = [Option<ArtifactId<D>>; VERIFIED_BLOCKS_PER_
 
 /// Retained artifacts with the indexes admission and retirement keep over them.
 pub(crate) struct ArtifactStore<S: Scheme, D: Digest> {
+    /// Retained artifacts by identifier.
     pub(in crate::multimmit::machine) artifacts: BTreeMap<ArtifactId<D>, ArtifactEntry<S, D>>,
     /// Retained view-scoped artifacts by view, so retirement visits only the views it retires.
     pub(in crate::multimmit::machine) by_view: BTreeMap<View, BTreeSet<ArtifactId<D>>>,
@@ -89,8 +92,8 @@ pub(crate) struct ArtifactStore<S: Scheme, D: Digest> {
         BTreeMap<(ChainId, Height), BTreeSet<ArtifactId<D>>>,
     /// Highest view whose retained artifacts retirement has already examined.
     ///
-    /// Views at or below it are swept exactly once when they retire; an artifact that stays
-    /// retained past that sweep is re-examined only when its own state changes.
+    /// Views at or below it are swept exactly once when they retire. An artifact that stays
+    /// retained past that sweep is examined again only when its own state changes.
     pub(in crate::multimmit::machine) swept_view: Option<View>,
     /// Per-chain highest height whose retained artifacts retirement has already examined.
     pub(in crate::multimmit::machine) swept_floors: Vec<Option<Height>>,
@@ -100,7 +103,7 @@ pub(crate) struct ArtifactStore<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) vqcs: BTreeMap<CertificateId<D>, ArtifactId<D>>,
     /// Retained artifacts above the current view, by view.
     pub(in crate::multimmit::machine) future: BTreeSet<(View, ArtifactId<D>)>,
-    /// Verified producer blocks by chain position, which bounds the forks retained at one height.
+    /// Verified producer blocks by chain position. It bounds the forks retained at one height.
     pub(in crate::multimmit::machine) verified_blocks:
         BTreeMap<(ChainId, Height), VerifiedBlocks<D>>,
     /// The data-availability vote each signer holds at a chain position above the durable
@@ -108,9 +111,9 @@ pub(crate) struct ArtifactStore<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) vote_slots: BTreeMap<VoteSlotKey, ArtifactId<D>>,
     /// Artifacts promoted to [`ArtifactState::Ready`] since the last drain, in promotion order.
     ///
-    /// Admission telemetry needs the set of newly ready artifacts, and the retained map holds
-    /// hundreds of entries: tracking promotions as they happen keeps every step and poll off a
-    /// full scan. Entries are drained by both, so a promotion is never reported twice.
+    /// Admission telemetry needs the set of newly ready artifacts. Tracking promotions as they
+    /// happen spares every step and poll a scan of the whole retained map. Steps and polls both
+    /// drain these entries, so a promotion is never reported twice.
     pub(in crate::multimmit::machine) newly_ready: Vec<(Observation, ArtifactId<D>)>,
     /// Reused canonical encoding buffer for machine-validated local artifacts.
     pub(in crate::multimmit::machine) id_scratch: Vec<u8>,
@@ -140,7 +143,7 @@ impl<S: Scheme, D: Digest> ArtifactStore<S, D> {
     /// Retains `entry` under `id` and records it in the retirement and future indices.
     ///
     /// An artifact at a [`FloorPosition::Retired`] position missed the sweep of its view or
-    /// height, so it is queued for the next retirement pass instead.
+    /// height, so it is queued for the next retirement pass.
     pub(super) fn insert(
         &mut self,
         id: ArtifactId<D>,
@@ -158,7 +161,7 @@ impl<S: Scheme, D: Digest> ArtifactStore<S, D> {
             self.retirement_pending.push(id);
         }
         if entry.future {
-            let view = view.expect("future artifacts have a view");
+            let view = view.expect("a future artifact must have a view");
             self.future.insert((view, id));
         }
         self.artifacts.insert(id, entry);
@@ -196,7 +199,7 @@ impl<S: Scheme, D: Digest> ArtifactStore<S, D> {
             _ => {}
         }
         if entry.future {
-            let view = view.expect("future artifacts have a view");
+            let view = view.expect("a future artifact must have a view");
             self.future.remove(&(view, id));
         }
         Some(entry)
@@ -211,7 +214,7 @@ impl<S: Scheme, D: Digest> ArtifactStore<S, D> {
         let free = blocks.iter_mut().find(|held| held.is_none());
         debug_assert!(
             free.is_some(),
-            "a verified block beyond the bound is dropped"
+            "a verified block must fit the per-position bound"
         );
         if let Some(free) = free {
             *free = Some(id);
@@ -243,7 +246,7 @@ impl<S: Scheme, D: Digest> ArtifactStore<S, D> {
     /// Records `id` as the data-availability vote held at `key`.
     pub(super) fn claim_vote_slot(&mut self, key: VoteSlotKey, id: ArtifactId<D>) {
         let previous = self.vote_slots.insert(key, id);
-        debug_assert!(previous.is_none(), "a vote slot holds one vote");
+        debug_assert!(previous.is_none(), "a vote slot must be free when claimed");
     }
 
     /// Drops the ready V-QC index entries a forgotten artifact `id` provided.

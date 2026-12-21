@@ -65,6 +65,7 @@ fn pool_finality_precedes_lqc_assembly_and_grows_monotonically() {
         Vote::new(body, attestation(signer))
     };
 
+    // Four votes leave the leader unfinalized. The fifth finalizes it and schedules L-QC assembly.
     let mut aggregate = None;
     for signer in 0..5 {
         let artifact = Artifact::Vote(vote(&machine, signer, signer < 4));
@@ -92,13 +93,14 @@ fn pool_finality_precedes_lqc_assembly_and_grows_monotonically() {
                 .count(),
             1
         );
+
         // Finalization stages ordering barriers before the drive derives aggregation, so the
         // releasing completion is folded through every barrier it stages.
         let effects = machine.drain_persisting(step);
         aggregate = effects.aggregate_lqc();
     }
 
-    let aggregate = aggregate.expect("the n-f vote must schedule L-QC assembly");
+    let aggregate = aggregate.expect("the fifth vote must schedule L-QC assembly");
     assert_eq!(
         aggregate
             .votes()
@@ -119,6 +121,8 @@ fn pool_finality_precedes_lqc_assembly_and_grows_monotonically() {
     assert_eq!(fact.votes(), 5);
     let initial_blocks = fact.blocks().to_vec();
 
+    // A sixth vote advances the final tips and reports the stronger fact without a second
+    // aggregation.
     let last = Artifact::Vote(vote(&machine, 5, true));
     let last = observe(&mut machine, last);
     let grown = machine.verify(&last, true, Until::CursorAdvance);
@@ -218,6 +222,7 @@ fn pool_stickiness_follows_observation_not_verification_completion() {
     );
     machine.verify(&proposal, true, Until::CursorAdvance);
 
+    // Signer 0's earlier vote is observed before its later vote and four other votes.
     let earlier = Artifact::Vote(view_vote(&machine, &proposed, 0));
     let earlier = observe(&mut machine, earlier);
     let mut extensions = vec![Extension::empty(); 6];
@@ -240,12 +245,14 @@ fn pool_stickiness_follows_observation_not_verification_completion() {
         })
         .collect::<Vec<_>>();
 
+    // Every other observation verifies first, but the pool waits for the earliest one.
     machine.verify(&later, true, Until::CursorAdvance);
     for vote in &others {
         machine.verify(vote, true, Until::CursorAdvance);
     }
     assert_eq!(machine.inspect().pools()[0].votes(), 0);
 
+    // Resolving the earliest observation releases the pool with signer 0's earlier vote.
     let completed = machine.verify(&earlier, true, Until::CursorAdvance);
     let effects = machine.drain_persisting(completed);
     let aggregate = effects
@@ -308,6 +315,7 @@ fn completion_permutations_preserve_sticky_selection() {
         );
         machine.verify(&verification, true, Until::CursorAdvance);
 
+        // Signer 0 votes twice with different positions on chain 0.
         let earlier_body = VoteBody::for_leader(
             DigestedLeader::new::<Sha256>(&proposed),
             vec![Position::new(1)],
@@ -331,6 +339,7 @@ fn completion_permutations_preserve_sticky_selection() {
             Artifact::Vote(Vote::new(later_body, attestation(0))),
         );
 
+        // Either completion order selects the earlier observed vote.
         let jobs = [earlier, later];
         let mut aggregate = None;
         for index in completion_order {
@@ -379,6 +388,7 @@ fn context_invalid_vote_does_not_poison_the_sticky_slot() {
     );
     machine.verify(&proposal, true, Until::CursorAdvance);
 
+    // Signer 0's earlier vote is invalid in context, and its later vote is valid.
     let invalid_body = VoteBody::new(
         proposed.round(),
         proposed.digest::<Sha256>(),
@@ -397,11 +407,14 @@ fn context_invalid_vote_does_not_poison_the_sticky_slot() {
         Artifact::Vote(Vote::new(valid_body.clone(), attestation(0))),
     );
 
+    // The valid vote waits for the earlier observation. That observation then fails without
+    // taking the slot.
     machine.verify(&valid, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().pools()[0].votes(), 0);
     machine.verify(&invalid, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().pools()[0].votes(), 1);
 
+    // The L-QC aggregate carries signer 0's valid vote.
     for signer in 1..5 {
         let vote = Artifact::Vote(view_vote(&machine, &proposed, signer));
         let verification = observe(&mut machine, vote);
@@ -432,7 +445,7 @@ fn authenticated_peer_artifact_cannot_rewrite_a_local_vote_choice() {
 
     // A peer can relay any authenticated artifact, including an equivocation signed by this
     // process's identity in a Twins execution. Network admission must not reinterpret it as a new
-    // local signing decision; only the journal can establish that decision.
+    // local signing decision. Only the journal can establish that decision.
     let conflicting = Artifact::NoVote(no_vote(&machine, View::new(2), 0));
     let conflicting = observe(&mut machine, conflicting);
     let completed = machine.verify(&conflicting, true, Until::CursorAdvance);
@@ -457,6 +470,7 @@ fn independent_finality_pools_aggregate_in_parallel() {
         .resources(limits)
         .profile();
     let (mut machine, _) = start_profile(profile);
+
     // Same-view twins keep both pools within the retained diagnostic window, so neither
     // aggregation can be retired as moot while the other is still scheduling.
     let base = leader(&machine, 2);
@@ -504,9 +518,10 @@ fn independent_finality_pools_aggregate_in_parallel() {
         panic!("the final votes must share one verification cohort");
     };
     let completed = machine.verify(job, true, Until::CursorAdvance);
-    // Ordering interleaves with aggregation scheduling and may pause on header resolution, so
-    // count aggregation jobs across a bounded number of scheduler turns instead of expecting
-    // both in one pass.
+
+    // Ordering interleaves with aggregation scheduling and may pause on header resolution, so the
+    // two aggregation jobs can span several scheduler turns. Count them across a bounded number of
+    // turns.
     let mut jobs = 0;
     let mut effects = completed.into_capabilities();
     for _ in 0..32 {
@@ -552,6 +567,7 @@ fn inbound_lqc_finalizes_without_parent_resolution() {
         .collect::<Vec<_>>();
     let certificate = Artifact::Lqc(lqc(&machine, proposed, &votes));
     let certificate_id = certificate.id::<Sha256>();
+
     // A certificate is identified by its artifact identifier.
     let Artifact::Lqc(inner) = &certificate else {
         unreachable!()
@@ -572,6 +588,7 @@ fn inbound_lqc_finalizes_without_parent_resolution() {
     assert_eq!(inspection.pools()[0].votes(), 5);
     assert!(inspection.pools()[0].finalized());
 
+    // A further poll requests no parent resolution.
     let retried = machine.poll(NonZeroUsize::MIN).unwrap();
     assert!(
         retried
@@ -717,6 +734,8 @@ fn inbound_lqc_reserves_its_votes_before_verification() {
         .unwrap();
         votes[0] = Vote::new(certificate_body, attestation(0));
 
+        // The L-QC is observed before signer 0's raw vote, so the pool waits for the L-QC in
+        // either completion order.
         let certificate = Artifact::Lqc(lqc(&machine, proposed.clone(), &votes));
         let certificate = observe(&mut machine, certificate);
         let raw = Artifact::Vote(view_vote(&machine, &proposed, 0));
@@ -800,6 +819,8 @@ fn vqc_constituents_preserve_finality_observation_order() {
             )
         };
 
+        // A V-QC designates one leader with three votes at position 0, and two conflicting
+        // votes name the other leader.
         let designated_votes = (0..3)
             .map(|signer| vote_at(&designated, signer, 0))
             .collect::<Vec<_>>();
@@ -828,6 +849,7 @@ fn vqc_constituents_preserve_finality_observation_order() {
         .unwrap();
         let certificate = observe(&mut machine, Artifact::Vqc(certificate));
 
+        // Later direct votes at position 1 for both leaders wait behind the V-QC.
         for proposed in [&designated, &other] {
             let leader = observe(
                 &mut machine,
@@ -846,6 +868,8 @@ fn vqc_constituents_preserve_finality_observation_order() {
             "later direct votes must wait for every earlier V-QC constituent"
         );
 
+        // A valid V-QC settles both leaders at its constituents' position 0. An invalid one
+        // leaves the direct votes at position 1.
         machine.verify(&certificate, certificate_valid, Until::CursorAdvance);
         let positions = machine
             .inspect()
@@ -890,6 +914,8 @@ fn aggregate_vote_witnesses_freeze_the_exact_finality_quorum() {
     );
     machine.verify(&signed, true, Until::CursorAdvance);
 
+    // The V-QC and its five vote witnesses are observed before a sixth vote. The sixth vote and
+    // the V-QC verify first.
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &proposed, signer))
         .collect::<Vec<_>>();
@@ -911,6 +937,7 @@ fn aggregate_vote_witnesses_freeze_the_exact_finality_quorum() {
     machine.verify(&certificate, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().pools()[0].votes(), 6);
 
+    // The witnesses then complete, and the L-QC aggregate holds exactly the V-QC's five voters.
     let mut aggregate = None;
     for witness in witnesses {
         let completed = machine.verify(&witness, true, Until::CursorAdvance);
@@ -943,6 +970,7 @@ fn matching_aggregate_witness_survives_an_earlier_mismatch() {
     );
     machine.verify(&signed, true, Until::CursorAdvance);
 
+    // A one-vote V-QC selects signer 0's vote.
     let selected = view_vote(&machine, &proposed, 0);
     let certificate = vqc(
         &machine,
@@ -952,6 +980,7 @@ fn matching_aggregate_witness_survives_an_earlier_mismatch() {
     let certificate = observe(&mut machine, Artifact::Vqc(certificate));
     machine.verify(&certificate, true, Until::CursorAdvance);
 
+    // A mismatching vote from signer 0 is observed before the matching one but completes after it.
     let mut extensions = vec![Extension::empty(); 1];
     extensions[0] = Extension::new(vec![digest(b"mismatching witness")], 1).unwrap();
     let mismatch = Vote::new(
@@ -998,6 +1027,8 @@ fn finality_equivocation_detail_is_bounded_after_verification() {
         .unwrap();
         Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(0)))
     };
+
+    // Three same-view proposals with different parents verify, and only two pools are kept.
     let step = machine
         .step(cohort::<Sha256, _>(vec![
             proposal(b"first parent"),
@@ -1030,6 +1061,8 @@ fn finality_owner_reservation_waits_for_the_earliest_claim() {
     let (mut machine, _) = start_profile(profile);
     let config = machine.profile().codec();
 
+    // The earlier claim is a V-QC whose conflicting votes name a later leader, and the later claim
+    // is that leader's proposal.
     let earlier = leader(&machine, 1);
     let earlier_digest = earlier.digest::<Sha256>();
     let later = LeaderBlock::new(
@@ -1077,6 +1110,7 @@ fn finality_owner_reservation_waits_for_the_earliest_claim() {
         Artifact::LeaderBlock(SignedLeaderBlock::new(later, attestation(owner.get()))),
     );
 
+    // The later claim verifies first but waits for the earlier reservation.
     let completed = machine.verify(&later_claim, true, Until::CursorAdvance);
     assert_eq!(
         completed.status(),
@@ -1087,9 +1121,10 @@ fn finality_owner_reservation_waits_for_the_earliest_claim() {
     );
     assert!(
         machine.inspect().pools().is_empty(),
-        "a later verdict cannot consume an unresolved earlier reservation"
+        "a later verdict must not consume an unresolved earlier reservation"
     );
 
+    // Resolving the earlier claim installs both pools.
     machine.verify(&earlier_claim, true, Until::CursorAdvance);
     let inspection = machine.inspect();
     let earlier_pool = inspection
@@ -1102,7 +1137,7 @@ fn finality_owner_reservation_waits_for_the_earliest_claim() {
         .pools()
         .iter()
         .find(|pool| pool.leader() == later_digest)
-        .expect("the later valid detail may install only after the aggregate resolves");
+        .expect("the later valid detail must install once the aggregate resolves");
     assert_eq!(later_pool.votes(), 2);
 }
 
@@ -1130,6 +1165,7 @@ fn rejected_finality_owner_reservation_releases_the_next_verdict() {
     let earlier = observe(&mut machine, earlier);
     let later = observe(&mut machine, later);
 
+    // The later claim verifies first and waits. Rejecting the earlier claim releases it.
     machine.verify(&later, true, Until::CursorAdvance);
     assert!(machine.inspect().pools().is_empty());
 
@@ -1177,11 +1213,13 @@ fn lqc_output_waits_for_earlier_owner_claim() {
             .unwrap();
     }
 
+    // The later L-QC validates but waits for the earlier owner claim.
     let blocked = finality
         .validate_finality_claim::<Sha256>(later_id, later_observation, &later, &profile, None)
         .unwrap();
     assert!(blocked.is_empty());
 
+    // Rejecting the earlier claim releases the L-QC at its own observation.
     let released = finality
         .reject_finality_claim::<Sha256>(earlier_id, earlier_observation, &earlier, &profile)
         .unwrap();
@@ -1226,6 +1264,7 @@ fn later_duplicate_completion_preserves_an_earlier_finality_observation() {
     let first_observation = Observation::new(2, 0);
     let duplicate_observation = Observation::new(3, 0);
 
+    // A blocking proposal claims first, then the L-QC.
     finality
         .claim_finality::<Sha256>(
             blocker_id,
@@ -1243,6 +1282,7 @@ fn later_duplicate_completion_preserves_an_earlier_finality_observation() {
         )
         .unwrap();
 
+    // The L-QC and a later duplicate of it both wait behind the blocker.
     let blocked = finality
         .validate_finality_claim::<Sha256>(
             certificate_id,
@@ -1272,6 +1312,7 @@ fn later_duplicate_completion_preserves_an_earlier_finality_observation() {
         .unwrap();
     assert!(duplicate.is_empty());
 
+    // Rejecting the blocker releases the L-QC once, at its first observation.
     let released = finality
         .reject_finality_claim::<Sha256>(blocker_id, blocker_observation, &blocker, &profile)
         .unwrap();
@@ -1320,6 +1361,8 @@ fn retiring_pending_finality_claim_releases_later_certificate() {
             .claim_finality::<Sha256>(artifact_id, observation, artifact, &profile)
             .unwrap();
     }
+
+    // The later L-QC waits behind the earlier owner claim until retiring view one removes it.
     let blocked = finality
         .validate_finality_claim::<Sha256>(later_id, later_observation, &later, &profile, None)
         .unwrap();
@@ -1345,6 +1388,7 @@ fn finality_facts_list_each_pool_direct_then_certified() {
     let profile = Harness::observer().participants(6).profile();
     let (machine, _) = start_profile(profile.clone());
     let mut finality = FinalityState::new(&profile);
+
     // An L-QC certifies its leader and settles its votes into the direct pool.
     for view in [2, 1] {
         let proposed = leader(&machine, view);
@@ -1392,6 +1436,8 @@ fn only_an_lqc_becomes_the_finality_proof() {
         .cloned()
         .map(ViewMessage::Vote)
         .collect::<Vec<_>>();
+
+    // A V-QC is refused as a finality proof, and an L-QC is retained once.
     let certificate = Arc::new(Artifact::Vqc(vqc(&machine, proposed.clone(), &messages)));
     assert_eq!(
         finality.retain_proof::<Sha256>(&certificate, None),
@@ -1413,7 +1459,9 @@ fn only_an_lqc_becomes_the_finality_proof() {
 
 #[test]
 fn byzantine_leader_variants_do_not_starve_a_correct_owner() {
+    // Give one faulty leader more variants than the pool budget can hold.
     const MAX_POOLS: usize = 19;
+
     let limits = TEST_RESOURCES
         .with_max_inflight_verifications(NZUsize!(3))
         .with_max_future_view_distance(12)
@@ -1427,6 +1475,8 @@ fn byzantine_leader_variants_do_not_starve_a_correct_owner() {
     let (mut machine, _) = start_profile(profile);
     let protocol = machine.profile().protocol().clone();
 
+    // The owner of views one and seven verifies more distinct proposals than there are finality
+    // pools, and the pool count stays within the limit.
     let byzantine = protocol.leader(View::new(1));
     let mut byzantine_digests = BTreeSet::new();
     for index in 0..=MAX_POOLS {
@@ -1470,6 +1520,7 @@ fn byzantine_leader_variants_do_not_starve_a_correct_owner() {
     assert_eq!(byzantine_digests.len(), MAX_POOLS + 1);
     assert!(View::new(7) > machine.inspect().view());
 
+    // A correct owner's view-two proposal still gets a pool, and its votes finalize it.
     let correct = protocol.leader(View::new(2));
     assert_ne!(correct, byzantine);
     let proposed = leader(&machine, 2);
@@ -1526,7 +1577,9 @@ fn byzantine_leader_variants_do_not_starve_a_correct_owner() {
 
 #[test]
 fn finality_primaries_rotate_across_correct_owners_and_views() {
+    // Bound the pools while several correct leaders compete for primary slots.
     const MAX_POOLS: usize = 23;
+
     let limits = TEST_RESOURCES
         .with_max_inflight_verifications(NZUsize!(3))
         .with_max_future_view_distance(16)
@@ -1557,6 +1610,7 @@ fn finality_primaries_rotate_across_correct_owners_and_views() {
         digest
     };
 
+    // Two Byzantine owners, a stale correct owner, and an equivocation each take a pool.
     let first_byzantine = leader(&machine, 8);
     let mut equivocation_proposals = first_byzantine.proposals().to_vec();
     equivocation_proposals[0] = ChainProposal::new(
@@ -1590,6 +1644,7 @@ fn finality_primaries_rotate_across_correct_owners_and_views() {
         3
     );
 
+    // A later correct leader displaces the stale correct owner's pool.
     let later_correct_leader = leader(&machine, 2);
     let later_correct = admit(&mut machine, later_correct_leader);
     let leaders = machine
@@ -1604,6 +1659,7 @@ fn finality_primaries_rotate_across_correct_owners_and_views() {
     assert!(leaders.contains(&later_correct));
     assert!(!leaders.contains(&stale_correct));
 
+    // A later view of the same owner displaces that owner's earlier pool.
     assert_eq!(
         protocol.leader(View::new(2)),
         protocol.leader(View::new(13))
@@ -1628,6 +1684,7 @@ fn lqc_completion_must_match_the_selected_vote_transcript() {
     let proposed = leader(&machine, 2);
     let (vqc_aggregate, aggregate) = drive_unanimous_votes(&mut machine, &proposed);
 
+    // A completion for a different transcript parks and then surfaces a mismatch.
     let wrong_votes = (1..=5)
         .map(|signer| view_vote(&machine, &proposed, signer))
         .collect::<Vec<_>>();
@@ -1639,15 +1696,16 @@ fn lqc_completion_must_match_the_selected_vote_transcript() {
         ))))
         .unwrap();
     assert_eq!(parked.status(), &StepStatus::Accepted);
-    // The mismatch surfaces exactly once when the parked completion drains; the aggregation
-    // job survives for the corrected transcript.
+
+    // The mismatch surfaces exactly once when the parked completion drains. The aggregation job
+    // survives for the corrected transcript.
     assert!(matches!(
         machine.poll(NonZeroUsize::MIN),
         Err(StepError::CompletionMismatch)
     ));
 
     // Resolve the earlier V-QC aggregation before admitting the L-QC. The observation frontier
-    // intentionally prevents a later derived certificate from overtaking this crypto job.
+    // keeps a later derived certificate from overtaking this crypto job.
     let view_messages = vqc_aggregate.messages().collect::<Vec<_>>();
     let view_certificate = vqc(&machine, vqc_aggregate.leader().clone(), &view_messages);
     let completed_vqc = machine
@@ -1663,10 +1721,12 @@ fn lqc_completion_must_match_the_selected_vote_transcript() {
     let completed_vqc = machine.settle(completed_vqc, Until::CursorAdvance);
     let retained_vqc = machine.persist(&completed_vqc.persist_job(), Until::CursorAdvance);
     let forwarding = retained_vqc.persist_job();
+
     // Fold the forwarding acknowledgement's own release here so the next window holds only
     // the L-QC staging effects.
     machine.persist(&forwarding, Until::CursorAdvance);
 
+    // The corrected transcript completes and is journaled as a view certificate.
     let selected = aggregate.votes().cloned().collect::<Vec<_>>();
     let certificate = lqc(&machine, proposed, &selected);
     let completed = machine
@@ -1686,8 +1746,9 @@ fn lqc_completion_must_match_the_selected_vote_transcript() {
         job.events()[0].change(),
         Change::ViewCertificateCreated { artifact } if matches!(artifact.as_ref(), Artifact::Lqc(_))
     ));
-    // The corrected transcript is retained finality evidence rather than a message this node
-    // owes its peers, so neither staging nor persistence releases a publication for it.
+
+    // The corrected transcript is finality evidence this node retains for itself, so neither
+    // staging nor persistence releases a publication for it.
     assert!(
         completed.capabilities().iter().all(|effect| {
             !durable_effect(effect)
@@ -1715,6 +1776,7 @@ fn canceled_lqc_completion_is_not_committed_after_forwarding() {
     let proposed = leader(&machine, 2);
     let (vqc_aggregate, lqc_aggregate) = drive_unanimous_votes(&mut machine, &proposed);
 
+    // Both aggregations complete before the machine runs.
     let messages = vqc_aggregate.messages().collect::<Vec<_>>();
     let certificate = vqc(&machine, proposed.clone(), &messages);
     machine
@@ -1742,6 +1804,7 @@ fn canceled_lqc_completion_is_not_committed_after_forwarding() {
         .unwrap();
 
     machine.poll(NonZeroUsize::MIN).unwrap();
+
     // Isolate the crypto completion boundary before the component drives can forward the
     // certificate, so cancellation interrupts a prepared L-QC awaiting its second phase.
     let deferred = core::iter::from_fn(|| machine.scheduler.pop()).collect::<Vec<_>>();
@@ -1752,6 +1815,8 @@ fn canceled_lqc_completion_is_not_committed_after_forwarding() {
     machine.poll(NonZeroUsize::MIN).unwrap();
     assert!(machine.completions.prepared_lqc.is_some());
 
+    // A verified replacement L-QC releases the aggregation reservation, and the prepared L-QC is
+    // then dropped without advancing the journal cursor.
     let replacement_votes = (1..=5)
         .map(|signer| view_vote(&machine, &proposed, signer))
         .collect::<Vec<_>>();
@@ -1780,11 +1845,11 @@ fn finality_state_retains_its_lqc_after_artifact_cache_compaction() {
     machine
         .finality
         .retain_proof::<Sha256>(&proof, None)
-        .expect("finality admits only authenticated L-QCs to the view state");
+        .expect("finality must retain an authenticated L-QC");
 
     let change = machine
         .next_finality_floor_change()
-        .expect("the admitted L-QC raises the signing floor");
+        .expect("the admitted L-QC must raise the signing floor");
     assert!(matches!(
         change,
         Change::FinalityFloorAdvanced { proof: retained, .. }
@@ -1813,7 +1878,7 @@ fn covered_finality_update_does_not_retain_its_lqc() {
 
     machine
         .apply_finality(Observation::new(2, 0), proof, None)
-        .expect("the covered L-QC remains valid finality evidence");
+        .expect("the covered L-QC must remain valid finality evidence");
 
     assert_eq!(machine.finality.retained_finality_proofs(), 0);
     assert_eq!(machine.views.retained_parents(), retained_parents);
@@ -1865,12 +1930,12 @@ fn stale_lqc_completion_returns_the_pool_to_the_ready_set() {
             aggregate = effects.aggregate_lqc();
         }
     }
-    let aggregate = aggregate.expect("the n-f vote must schedule L-QC assembly");
+    let aggregate = aggregate.expect("the fifth vote must schedule L-QC assembly");
     assert_eq!(machine.finality.lqc_aggregate_jobs.len(), 1);
     assert!(machine.finality.ready_lqcs.is_empty());
 
-    // A generation advance strands the dispatched aggregation. Consuming its completion must
-    // return the pool to the ready set, not leave it pending behind a job nobody will complete.
+    // A generation advance strands the dispatched aggregation, so no current job will complete the
+    // pool. Consuming the stale completion must return the pool to the ready set.
     let votes = aggregate.votes().cloned().collect::<Vec<_>>();
     let assembled = lqc(&machine, aggregate.leader().clone(), &votes);
     let profile = machine.profile().clone();
@@ -1911,6 +1976,8 @@ fn finality_floor_preserves_an_lqc_aggregation_reservation() {
     );
     machine.verify(&proposal, true, Until::CursorAdvance);
 
+    // The quorum schedules both aggregations. Finishing the V-QC job leaves only the L-QC
+    // reservation.
     let mut vqc_job = None;
     let mut lqc_job = None;
     for signer in 0..5 {
@@ -1933,6 +2000,7 @@ fn finality_floor_preserves_an_lqc_aggregation_reservation() {
     assert_eq!(machine.finality.aggregate_reservations(), 1);
     assert_eq!(machine.views.certificate_reservations(), 0);
 
+    // Fill the artifact cache to one below its limit, counting the L-QC reservation.
     let limit = machine.profile().resources().max_cached_artifacts();
     let mut filler_view = 10;
     while machine.durable.artifact_references.len() < limit - 2 {
@@ -1949,6 +2017,8 @@ fn finality_floor_preserves_an_lqc_aggregation_reservation() {
         limit - 1
     );
 
+    // A competing view-one L-QC advances the finality floor while the cache keeps the reserved
+    // slot.
     let competing = leader(&machine, 1);
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &competing, signer))
@@ -1985,6 +2055,7 @@ fn finality_floor_preserves_an_lqc_aggregation_reservation() {
     assert!(machine.signing_floor().is_none());
     assert_eq!(machine.durable.artifact_references.len(), limit - 1);
 
+    // The reserved L-QC aggregation still completes and is journaled within the cache limit.
     let votes = lqc_job.votes().cloned().collect::<Vec<_>>();
     let assembled = lqc(&machine, lqc_job.leader().clone(), &votes);
     let completed = machine

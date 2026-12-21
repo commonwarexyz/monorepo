@@ -1,26 +1,32 @@
 //! Durable events, the outbox, snapshots, and replay validation.
 //!
 //! ```text
-//! change -> DomainEvent (cursor n) -> apply to DurableState -> journal batch -> ack (cursor n)
-//!                                                                                 |
-//!                  outbox releases for events <= n  <-----------------------------+
-//!                  snapshot at an acknowledged cursor with nothing staged  <-------+
+//! Stage event n             Journal accepts batch       Journal acknowledges n
+//!   |                         |                          |
+//!   + apply to DurableState   + forward certificates      + publish signed artifacts
+//!   + request signatures                                 + publish the producer's DA certificate
+//!   + release other queued publications
 //! ```
+//!
+//! A publication or forward that could expose a local signature also waits for the journal
+//! to acknowledge the event that recorded it. The node can request the signature earlier
+//! because signing alone keeps it private.
 //!
 //! # Events
 //!
 //! Every durable change is a [`DomainEvent`] with the epoch and the next contiguous [`Cursor`].
 //! The machine applies an event to [`DurableState`] when it stages it, through the same function
 //! replay uses, so live staging and recovery cannot diverge. Each process lifetime starts with a
-//! [`Change::GenerationAdvanced`] event; completions issued under an older generation are stale.
+//! [`Change::GenerationAdvanced`] event. Completions issued under an older generation are stale.
 //!
 //! # Outbox and obligations
 //!
-//! External actions that must survive a crash, signing requests and publications, wait in the
-//! durable outbox under a stable [`EffectId`]. A signing action is released only once its event is
-//! acknowledged, and its completion atomically replaces it with the publication of the signed
-//! artifacts. A publication stays queued, and is sent again after recovery, until a later durable
-//! fact discharges it (see [`DischargeKind`]).
+//! The outbox tracks each signing request and publication by a stable [`EffectId`]. Completing
+//! a signing request replaces it with a publication in the same event. A publication stays
+//! queued until a later durable fact ([`DischargeKind`]) discharges it.
+//!
+//! After a restart, the machine reissues recovered requests and publications when the journal
+//! acknowledges the new generation.
 //!
 //! # Snapshots
 //!
@@ -29,10 +35,10 @@
 //!
 //! # Replay
 //!
-//! Replay checks each event against the restored state before applying it, and any mismatch is a
-//! [`ReplayError`] rather than a repair. A [`Change::ViewAdvanced`] carries the retention floor it
-//! applied, so replay reproduces the writer's retirements even when the restoring profile retains
-//! fewer views; the first exit staged after recovery compacts to the restoring profile's floor.
+//! Replay checks each event against the restored state before applying it, and rejects any mismatch
+//! with a [`ReplayError`]. A [`Change::ViewAdvanced`] carries the retention floor it applied, so
+//! replay reproduces the writer's retirements even when the restoring profile retains fewer views.
+//! The first exit staged after recovery compacts to the restoring profile's floor.
 
 mod apply;
 mod codec;

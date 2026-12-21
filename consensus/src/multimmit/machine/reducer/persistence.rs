@@ -57,8 +57,11 @@ pub(crate) enum DeferredRelease<S: Scheme, D: Digest> {
 /// and forwarded nullifications to count.
 #[derive(Clone, Debug)]
 pub(crate) struct FrozenAcknowledgement<S: Scheme, D: Digest> {
+    /// View proofs and DA certificates for the resolver to retain once the batch is durable.
     pub(crate) retention: Vec<Arc<Artifact<S, D>>>,
+    /// Outbox entries the batch retires, sorted and deduplicated.
     pub(crate) retirements: Vec<EffectId>,
+    /// The number of nullifications the batch forwards.
     pub(crate) forwarded_nullifications: usize,
     /// Blocks whose DA certificates the batch records, reported once they are durable.
     pub(crate) certified: Vec<BlockRef<D>>,
@@ -66,24 +69,29 @@ pub(crate) struct FrozenAcknowledgement<S: Scheme, D: Digest> {
 
 /// One group-commit batch of staged events awaiting durability.
 ///
-/// Staged events are already applied to machine state; the batch exists only to make them
-/// durable and to release their external effects once the journal sync acknowledges. While a
-/// barrier is in flight, new events absorb into the open batch at the back of the staging
-/// queue, so batch sizes scale with storage latency instead of forcing one sync per event.
+/// Staged events are already applied to machine state. The batch only makes them durable and
+/// releases their external effects once the journal sync acknowledges. While a barrier is in
+/// flight, new events absorb into the open batch at the back of the staging queue, so batch sizes
+/// scale with storage latency and events share syncs.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingPersistence<S: Scheme, D: Digest> {
+    /// The journal append for this batch.
     pub(crate) job: PersistJob<S, D>,
+    /// Whether the batch is still open or already issued to the journal.
     phase: BatchPhase<S, D>,
     /// Ready local artifacts and proofs covered by this batch, in reporting order.
     reports: Vec<Activity<S, D>>,
 }
 
+/// Where a batch is in the journal pipeline.
 #[derive(Clone, Debug)]
 enum BatchPhase<S: Scheme, D: Digest> {
+    /// Held by the core, with its encoded size and the forwards released once it is enqueued.
     Staged {
         bytes: usize,
         release_after_enqueue: Vec<DurableJob<S, D>>,
     },
+    /// Handed to the journal, with the acknowledgement work frozen at issue.
     Issued(FrozenAcknowledgement<S, D>),
 }
 
@@ -111,22 +119,23 @@ pub(crate) struct Pipeline<S: Scheme, D: Digest> {
     /// Group-commit batches of staged, already-applied events awaiting durability, in cursor
     /// order. The back batch stays open for absorption until it fills or the pipeline drains.
     pub(in crate::multimmit::machine) staged: VecDeque<PendingPersistence<S, D>>,
-    /// Cursor of the last acknowledged (synced) journal event; the durable state's cursor leads
-    /// it by the staged pipeline, since application happens at staging.
+    /// Cursor of the last acknowledged (synced) journal event. The durable state's cursor leads
+    /// it by the staged pipeline because application happens at staging.
     pub(in crate::multimmit::machine) acked: Cursor,
     /// Identity of the most recently applied persistence boundary.
     ///
-    /// Only that boundary may be duplicated at the acknowledgement frontier. An older id is an
-    /// out-of-order completion and remains fatal, so one retained identity keeps this state
-    /// bounded while preventing a forged cursor from being classified as stale.
+    /// Only that boundary may be duplicated at the acknowledgement frontier. An older identifier is
+    /// an out-of-order completion and is fatal, so one retained identity keeps this state bounded
+    /// and still keeps a forged cursor from being classified as stale.
     pub(in crate::multimmit::machine) last_barrier: Option<BarrierAck>,
     /// Cursor of the latest event that records a fresh local signature.
     ///
-    /// Capabilities that reference one of our signatures (directly or inside an aggregate) release
-    /// only once `acked` reaches this floor, so no fresh signature leaves the process before
-    /// its record is durable. Capabilities free of such references release at staging.
+    /// Capabilities that reference one of this node's signatures, directly or inside an aggregate,
+    /// release only once `acked` reaches this floor, so no fresh signature leaves the process
+    /// before its record is durable. Capabilities free of such references release at staging.
     pub(in crate::multimmit::machine) own_exposure: Cursor,
-    /// Later proofs must not overtake a withheld prefix of history records.
+    /// Exposure floor for proof reports. It only rises, so a later proof never overtakes a
+    /// withheld prefix of history records.
     proven_floor: Cursor,
     /// Publications awaiting their exposure floor, in cursor order.
     pub(in crate::multimmit::machine) deferred_releases: VecDeque<(Cursor, DeferredRelease<S, D>)>,
@@ -134,10 +143,10 @@ pub(crate) struct Pipeline<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) next_barrier: u64,
     /// Cursor of the newest staged data-availability vote reservation.
     ///
-    /// The DA component keeps at most one unacknowledged reservation, so blocks that become
-    /// eligible while that barrier is in flight join the next one instead of each reserving
-    /// its own signing action, durable event, and barrier. A reservation therefore waits at
-    /// most one barrier, and a cursor at or below `acked` never defers.
+    /// The DA component keeps at most one unacknowledged reservation. Blocks that become eligible
+    /// while that barrier is in flight join the next one, so they share one signing action, durable
+    /// event, and barrier. A reservation therefore waits at most one barrier, and a cursor at or
+    /// below `acked` never defers.
     pub(in crate::multimmit::machine) da_vote_reserved_through: Cursor,
 }
 
@@ -147,8 +156,9 @@ impl<S: Scheme, D: Digest> Pipeline<S, D> {
     }
 
     fn defer_at(&mut self, floor: Cursor, release: DeferredRelease<S, D>) {
-        // A certificate can require its own later record, while the next
-        // aggregate may only depend on a signature in an earlier batch.
+        // Floors can arrive out of order because a certificate can require its own later record
+        // while the next aggregate depends only on a signature in an earlier batch. Insert by
+        // floor to keep the queue in cursor order.
         let queue = &mut self.deferred_releases;
         if queue.back().is_some_and(|(last, _)| *last > floor) {
             let index = queue.partition_point(|(cursor, _)| *cursor <= floor);
@@ -158,8 +168,11 @@ impl<S: Scheme, D: Digest> Pipeline<S, D> {
         }
     }
 
-    /// A receipt is itself a portable DA certificate. The recovery task may form
-    /// it as soon as staging confirms the anchor, before that advance is durable.
+    /// Releases `receipt` once the staged advance it confirms is durable, or holds it in the
+    /// covering batch.
+    ///
+    /// A receipt is itself a portable DA certificate. The recovery task may form it as soon as
+    /// staging confirms the anchor, before that advance is durable.
     pub(in crate::multimmit::machine) fn receipt(
         &mut self,
         receipt: DaCertificate<S, D>,
@@ -181,8 +194,10 @@ impl<S: Scheme, D: Digest> Pipeline<S, D> {
         self.report(floor, Activity::Receipt { receipt })
     }
 
-    /// A promotion may wait on a dependency long after its signing turn. Find the
-    /// covering batch even if a later signature has since advanced the exposure floor.
+    /// Releases `report` once `floor` is durable, or holds it in the covering batch.
+    ///
+    /// A promotion may wait on a dependency long after its signing turn, so the covering batch is
+    /// found by `floor` even if a later signature has since advanced the exposure floor.
     pub(in crate::multimmit::machine) fn report(
         &mut self,
         floor: Cursor,
@@ -201,7 +216,7 @@ impl<S: Scheme, D: Digest> Pipeline<S, D> {
             .staged
             .iter_mut()
             .find(|batch| batch.job.last_cursor() >= floor)
-            .expect("a pending report has a covering batch");
+            .expect("a pending report must have a covering batch");
         batch.reports.push(report);
         None
     }
@@ -223,7 +238,7 @@ impl<S: Scheme, D: Digest> Pipeline<S, D> {
 /// Which staged batch one event joins.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum BatchTarget {
-    /// The open batch at the back, which is not yet emitted and still has room.
+    /// The open batch at the back. It is not yet emitted and still has room.
     Open,
     /// A new batch behind every staged one.
     New,
@@ -240,18 +255,18 @@ enum StagedRelease<S: Scheme, D: Digest> {
 }
 
 impl<H: Hasher, S: Scheme> Machine<H, S> {
-    /// Stages one durable change: applies it immediately and queues it for group commit.
+    /// Stages one durable change by applying it immediately and queueing it for group commit.
     ///
     /// Staging is application. Every event mutates machine state through [`Self::apply_event`],
     /// the same transition function recovery replays, exactly once and in cursor order, so all
     /// later derivations see every staged event.
     ///
-    /// External release splits by what durability protects. An effect referencing one of our
-    /// signatures releases only once [`Pipeline::acked`] reaches its exposure floor: for the
-    /// publication of a fresh signature that floor is this very event, so the record is always
-    /// durable before the signature leaves. Forwarded certificates release after their own batch
-    /// enters the journal; other independently verifiable work can release in the returned step.
-    /// A crash that forgets either publication is indistinguishable from network reordering.
+    /// External release splits by what durability protects. An effect referencing one of this
+    /// node's signatures releases only once [`Pipeline::acked`] reaches its exposure floor. For the
+    /// publication of a fresh signature that floor is this event, so the record is durable before
+    /// the signature leaves. Forwarded certificates release after their own batch enters the
+    /// journal, and other independently verifiable work can release in the returned step. A crash
+    /// that forgets either publication is indistinguishable from network reordering.
     pub(super) fn reserve_change(
         &mut self,
         change: Change<S, H::Digest>,
@@ -269,6 +284,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let carry_was_full = self.durable.carry_full;
         let retired_before = self.durable.state.retired_view;
         let bytes = event.encode_size();
+
+        // Join the open batch when it has room, or open a new one within the staging bound.
         let target = if self.pipeline.staged.back().is_some_and(|open| {
             matches!(open.phase, BatchPhase::Staged { bytes: held, .. }
                 if open.job.events().len() < MAX_BATCH_EVENTS
@@ -282,13 +299,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Err(StepError::PersistenceCapacity);
         }
         if let Err(source) = self.apply_event(&event) {
-            // The machine derived a change its own validator rejects: internal corruption.
+            // A change the machine derived and its own validator rejects is internal corruption.
             return Err(StepError::DurableTransition {
                 change: event.change().kind(),
                 source,
             });
         }
 
+        // Prune the resolver and wake the components the applied transition affects.
         let mut capabilities = Capabilities::new();
         if self.durable.state.retired_view > retired_before {
             capabilities.push(Capability::Resolver(ResolverCommand::Prune(
@@ -311,8 +329,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(capabilities)
     }
 
-    /// Classifies each change at staging. A forward has two prerequisites: its
-    /// own append must be enqueued and any local signature it exposes must be durable.
+    /// Chooses how the batch staging `event` releases its work, and releases or defers the outbox
+    /// entries the change queues.
+    ///
+    /// A forward has two prerequisites: its own append must be enqueued and any local signature it
+    /// exposes must be durable.
     fn release_policy(
         &mut self,
         event: &DomainEvent<S, H::Digest>,
@@ -326,6 +347,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.pipeline.defer(DeferredRelease::Outbox(*publication));
                 StagedRelease::Urgent
             }
+
             // Peers retire shares on receipt. The producer must be able to recover
             // its certificate without collecting those shares a second time.
             Change::DaCertificateAdvanced {
@@ -381,7 +403,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         view_before: View,
         capabilities: &mut Capabilities<S, H::Digest>,
     ) {
-        // A late finality floor leaves the view where the ordinary exit put it; re-arming the
+        // A late finality floor leaves the view where the ordinary exit put it. Re-arming the
         // timer for it would push out the deadline the running view already earned.
         let entered = matches!(
             event.change(),
@@ -428,13 +450,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .pipeline
                 .staged
                 .back_mut()
-                .expect("an appendable persistence batch remains staged");
+                .expect("the open batch must remain staged at the back");
             let BatchPhase::Staged {
                 bytes: held,
                 release_after_enqueue: jobs,
             } = &mut open.phase
             else {
-                unreachable!("only a staged tail admits events");
+                unreachable!("the open batch must not be issued yet");
             };
             open.job.push_event(event, urgent);
             if let Some(job) = release_after_enqueue {
@@ -461,14 +483,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    /// Hands one cut batch to the driver while keeping the group-commit window open.
+    /// Returns the index of the next batch to hand to the journal, keeping the group-commit window
+    /// open.
     ///
     /// Eligible batches emit in cursor order, one per poll, so the caller needs exactly one journal
     /// command slot before entering the reducer. The open batch at the back emits only when it is
-    /// the sole staged batch: while any barrier is in flight it keeps absorbing background events,
-    /// so batch sizes scale with storage latency and an idle machine still emits immediately.
-    /// Urgent work and publications awaiting enqueue make every earlier batch eligible; repeated
-    /// polls hand that prefix to the journal without allowing a later range to overtake it.
+    /// full or the sole staged batch. While any barrier is in flight it keeps absorbing background
+    /// events, so batch sizes scale with storage latency and an idle machine still emits
+    /// immediately.
+    ///
+    /// Urgent work and publications awaiting enqueue make every earlier batch eligible. Repeated
+    /// polls hand that prefix to the journal without letting a later range overtake it.
     pub(super) fn next_staged_index(&self) -> Option<usize> {
         // Issuance and acknowledgement both consume a prefix. A forced tail must be
         // reachable even when ordinary work has filled every in-flight slot.
@@ -484,8 +509,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         (index < MAX_INFLIGHT_BARRIERS && ready).then_some(index)
     }
 
-    /// Freeze only the obligations that the acknowledgement must still honor
-    /// if later events retire the corresponding outbox entries before sync.
+    /// Freezes the obligations the acknowledgement must still honor if later events retire the
+    /// matching outbox entries before sync.
     fn freeze_persistence(job: &PersistJob<S, H::Digest>) -> FrozenAcknowledgement<S, H::Digest> {
         let mut retention = Vec::new();
         let mut retirements = Vec::new();
@@ -559,8 +584,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
     }
 
-    /// An independent peer proof travels with its append. A local proof that
-    /// still needs a sync transfers both custody and send to the covering ack.
+    /// Returns whether a forward releases with its append.
+    ///
+    /// An independent peer proof travels with its append. A local proof that still needs a sync
+    /// transfers both custody and send to the covering acknowledgement.
     fn forward_on_enqueue(&mut self, release: &DurableJob<S, H::Digest>) -> bool {
         let id = release.issued().id();
         let Some(ids) = self.durable.effect_ids.get(&id) else {
@@ -592,7 +619,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             ..
         } = &mut batch.phase
         else {
-            unreachable!("the selected batch is staged");
+            unreachable!("the selected batch must not be issued yet");
         };
         let mut release_after_enqueue = std::mem::take(release_after_enqueue);
         let job = batch.job.clone();
@@ -606,7 +633,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Acknowledges the oldest in-flight barrier and releases its external effects.
     ///
-    /// The barrier's events were applied at staging; durability only opens the gate for the
+    /// The barrier's events were applied at staging. Durability only opens the gate for the
     /// actions they authorized to leave the process.
     pub(super) fn complete_persistence(
         &mut self,
@@ -640,10 +667,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .pipeline
             .staged
             .pop_front()
-            .expect("persistence job was just matched");
+            .expect("the matched batch must still be staged");
         let starts_generation = pending.starts_generation();
         let BatchPhase::Issued(acknowledgement) = pending.phase else {
-            unreachable!("only issued batches are acknowledged");
+            unreachable!("an acknowledged batch must have been issued");
         };
         self.pipeline.acked = completion.cursor();
         self.pipeline.last_barrier = Some(completion);
@@ -684,7 +711,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .pipeline
                 .deferred_releases
                 .pop_front()
-                .expect("the deferred front was just inspected");
+                .expect("the inspected deferred release must still be queued");
             match release {
                 DeferredRelease::Forward(requests) => {
                     capabilities.push(Capability::Forward(requests))
@@ -697,6 +724,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
         self.wake_pending_crypto();
         self.wake_components();
+
         // Acknowledgement may unblock the next batch in the pipeline.
         capabilities.extend(self.emit_staged());
         if !retirements.is_empty() {
@@ -748,9 +776,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.validate_finality(*id, *observation, artifact, None)?;
             self.chain.observe::<H>(*id, *observation, artifact)?;
             self.views.observe::<H>(*id, *observation, artifact, None)?;
-            // Certificates installed from leader blocks are volatile until a durable advance, so
-            // a restart installs them again: a leader block's, which were verified with it, and
-            // a V-QC's or L-QC's, which are admitted like any observed certificate.
+
+            // Certificates installed from leader blocks are volatile until a durable advance, so a
+            // restart installs them again. A leader block's anchors were verified with the block,
+            // and the certificates a V-QC or L-QC carries are admitted like any observed
+            // certificate.
             match artifact.as_ref() {
                 Artifact::LeaderBlock(block) => {
                     let anchors = block.block().proposals().iter().filter_map(|proposal| {
@@ -776,8 +806,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 artifact,
             });
         }
-        // Recovery never reports, so a restarted engine reports the history of the leaders its
-        // retained state still proves once more.
+
+        // Recovery never reports, so a restarted engine reports once more the history of the
+        // leaders its retained state still proves.
         self.report_finality_histories();
         let histories = self.views.take_histories();
         let placed = self.place_facts(&histories, &[]);
@@ -827,8 +858,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Retains an effect's artifacts and signing reservations and caches its identifiers for
     /// later release.
     ///
-    /// `ids` must be the effect's own visited identifiers; callers that already computed them
-    /// for validation pass them through so each artifact is hashed exactly once.
+    /// `ids` must be the effect's own visited identifiers. Taking them as an argument lets a
+    /// caller that already computed them for validation hash each artifact exactly once.
     pub(crate) fn admit_durable_effect(
         &mut self,
         id: EffectId,
@@ -853,8 +884,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         id: EffectId,
         effect: &DurableEffect<S, H::Digest>,
     ) -> Result<(), ReplayError> {
-        // Every retained effect's identifiers are cached when it is retained (and on restore), so
-        // a missing entry is a ledger inconsistency, not something to recompute around.
+        // Every retained effect's identifiers are cached at admission and on restore, so a
+        // missing entry is a ledger inconsistency.
         let ids = self
             .durable
             .effect_ids
@@ -891,7 +922,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if let DurableEffect::Sign(sign) = &effect {
             self.chain
                 .issue_signing(Issued::new(id, self.durable.state.generation), sign)
-                .expect("a released DA signing effect has an exact durable reservation");
+                .expect("a released signing effect must match its durable reservation exactly");
         }
         Some(DurableJob::new(
             Issued::new(id, self.durable.state.generation),
@@ -909,8 +940,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Stages one capacity-checked effect.
     ///
-    /// Callers that consume a volatile reservation (build or vote slots) check capacity while
-    /// the reservation is still outstanding, consume it, and only then stage: application runs
+    /// Callers that consume a volatile reservation (build or vote slots) check capacity while the
+    /// reservation is still outstanding, consume it, and only then stage, because application runs
     /// at staging and expects the consumed slot to exist.
     pub(super) fn reserve_effect_prechecked(
         &mut self,
@@ -939,7 +970,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     ///
     /// Artifact creation is unique by identifier, and staging applies the same transition replay
     /// does, so creating a held artifact again would journal an event no restart could re-derive.
-    /// A completion that rediscovers a held artifact is redundant, not a fault.
+    /// A completion that rediscovers a held artifact is redundant and is ignored.
     pub(super) fn already_held(&self, id: ArtifactId<H::Digest>) -> bool {
         self.durable.state.local.contains_key(&id)
     }

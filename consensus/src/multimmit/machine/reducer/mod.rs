@@ -1,7 +1,7 @@
 //! The [`Machine`](machine::Machine) and its input reduction, one file per concern.
 //!
 //! - `machine`: the `Machine` struct, construction, restore, and inspection.
-//! - `step`: entry points: input steps, resumable input passes, work polls, and replay.
+//! - `step`: the entry points for input steps, resumable input passes, work polls, and replay.
 //! - `observe`: admission of observed artifacts and their prechecks.
 //! - `dependencies`: verification verdicts, dependency waits, and readiness.
 //! - `completions`: completions of work the machine issued.
