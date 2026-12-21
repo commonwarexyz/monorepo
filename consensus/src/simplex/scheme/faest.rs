@@ -6,8 +6,16 @@
 //! Signing is deterministic. Each variant uses a distinct fixed `rho` in `H3` to separate signing
 //! randomness even if two variants share key bytes.
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_faest::impl_certificate_faest;
-use commonware_utils::N3f1;
+use crate::simplex::{
+    scheme::{CertificateVerifier, Namespace},
+    types::Subject,
+};
+use commonware_cryptography::Digest;
+use commonware_cryptography_faest::{Variant, impl_certificate_faest};
+use commonware_utils::{Array, N3f1};
 
 impl_certificate_faest!(Subject<'a, D>, Namespace, N3f1);
+
+impl<D: Digest, N: Array, V: Variant> CertificateVerifier<D> for Scheme<N, V> {
+    const TRANSFERABLE: bool = true;
+}
