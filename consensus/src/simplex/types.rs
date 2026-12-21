@@ -18,7 +18,6 @@ use std::{fmt::Debug, hash::Hash};
 
 /// Calls `f` with the fixed-size encoding of `digest`. The byte view can omit fields.
 /// Encodings of up to 128 bytes fit on the stack.
-#[commonware_macros::stability(ALPHA)]
 pub(super) fn with_encoded_digest<D: Digest, T>(digest: &D, f: impl FnOnce(&[u8]) -> T) -> T {
     let mut scratch = [0; 128];
     if D::SIZE > scratch.len() {

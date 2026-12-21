@@ -1,8 +1,9 @@
 use super::{
-    Buffer, CheckPayload, ExpectedCommitment, Variant,
+    Buffer, Carrier, CheckPayload, ExpectedCommitment, Variant,
     acks::{PendingAck, PendingAcks},
     cache,
     certified::Certified,
+    counted::{self, Message as CountedMessage, Range},
     delivery::PendingVerification,
     durability::{self, DispatchGate, Interrupted, SyncPool, observe},
     floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
@@ -11,7 +12,7 @@ use super::{
     staged::Staged,
     stream::Stream,
     subscriptions::{Key as SubscriptionKey, KeyFor as SubscriptionKeyFor, Subscriptions},
-    variant::NoBuffer,
+    variant::{NoBuffer, NoCarrier},
 };
 use crate::{
     Block, Epochable, Heightable, Reporter,
@@ -28,7 +29,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_actor::mailbox;
-use commonware_codec::{Decode, Encode, Read};
+use commonware_codec::{Decode, Encode, Error as CodecError, Read};
 use commonware_cryptography::{
     Digested, Digestible,
     certificate::{Provider, Roster, ScopeCfg, Scoped, Verifier},
@@ -60,8 +61,14 @@ use futures::{
     try_join,
 };
 use rand_core::CryptoRng;
-use std::{collections::BTreeMap, future::Future, num::NonZeroUsize};
-use tracing::{Instrument as _, Span, debug, info_span, warn};
+use std::{
+    collections::BTreeMap,
+    future::{Future, poll_fn},
+    num::NonZeroUsize,
+    pin::pin,
+    task::Poll,
+};
+use tracing::{Instrument as _, Span, debug, error, info_span, warn};
 
 // Resolver request keys are expressed in the variant commitment type, which
 // may differ from the block digest for coded variants.
@@ -77,6 +84,47 @@ struct ResolverDelivery<V: Variant> {
     delivery: Delivery<ResolverRequestFor<V>, Annotation>,
     value: Bytes,
     response: oneshot::Sender<Outcome>,
+}
+
+/// The retry timer, resolver receiver and counted receiver share the lowest priority in the actor
+/// loop.
+enum Low<M, C> {
+    Retry,
+    Resolver(Option<M>),
+    Counted(Option<C>),
+}
+
+/// Polls the sources in `order` (0: retry timer, 1: resolver, 2: counted receiver), returns the
+/// event of the first ready one and moves that source to the end of `order`, so of the ready
+/// sources the one served longest ago goes first. An absent source is not polled.
+async fn next_low<M, C>(
+    order: &mut [u8; 3],
+    timer: Option<impl Future<Output = ()>>,
+    resolver: impl Future<Output = Option<M>>,
+    counted: Option<impl Future<Output = Option<C>>>,
+) -> Low<M, C> {
+    let (mut timer, mut resolver, mut counted) = (pin!(timer), pin!(resolver), pin!(counted));
+    poll_fn(|cx| {
+        for (position, source) in (*order).into_iter().enumerate() {
+            let low = match source {
+                0 => timer
+                    .as_mut()
+                    .as_pin_mut()
+                    .map(|t| t.poll(cx).map(|()| Low::Retry)),
+                1 => Some(resolver.as_mut().poll(cx).map(Low::Resolver)),
+                _ => counted
+                    .as_mut()
+                    .as_pin_mut()
+                    .map(|c| c.poll(cx).map(Low::Counted)),
+            };
+            if let Some(Poll::Ready(low)) = low {
+                order[position..].rotate_left(1);
+                return Poll::Ready(low);
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// The [Actor] is responsible for receiving uncertified blocks from the broadcast mechanism,
@@ -167,6 +215,9 @@ where
 
     // Prunable cache
     cache: cache::Manager<E, V, P::Verifier>,
+
+    // Counted pages, present when the actor runs with a counted channel
+    counted: Option<counted::State<N, V::Commitment>>,
 
     // Height of the highest stored finalization
     finalized_height: Gauge,
@@ -398,6 +449,7 @@ where
                 cache,
                 finalizations_by_height,
                 finalized_blocks,
+                counted: None,
                 finalized_height,
                 processed_height,
             },
@@ -484,11 +536,55 @@ where
         R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
         Buf: Buffer<V, Name = N>,
     {
+        self.start_with(application, buffer, resolver, NoCarrier)
+    }
+
+    /// Start the actor with a counted channel, which repairs gaps below the tip by counted pages
+    /// (see [`crate::simplex::marshal::counted`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the scheme is transferable.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn start_counted<R, Buf, S, Rx, Bl>(
+        self,
+        application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        buffer: Buf,
+        resolver: (handler::Receiver<V::Commitment>, R),
+        counted: crate::simplex::marshal::counted::Network<S, Rx, Bl>,
+    ) -> Handle<()>
+    where
+        R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
+        Buf: Buffer<V, Name = N>,
+        S: commonware_p2p::Sender<Name = N>,
+        Rx: commonware_p2p::Receiver<Name = N>,
+        Bl: commonware_p2p::Blocker<Name = N>,
+        P::Verifier: Roster<Name = N>,
+    {
+        assert!(
+            !is_transferable::<V::Commitment, P::Verifier>(),
+            "counted pages need a non-transferable scheme"
+        );
+        self.start_with(application, buffer, resolver, counted)
+    }
+
+    fn start_with<R, Buf, Car>(
+        self,
+        application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        buffer: Buf,
+        resolver: (handler::Receiver<V::Commitment>, R),
+        carrier: Car,
+    ) -> Handle<()>
+    where
+        R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
+        Buf: Buffer<V, Name = N>,
+        Car: Carrier<P::Verifier, N, V::Commitment>,
+    {
         let mut actor = Box::new(self);
         spawn_cell!(
             actor.context,
             actor
-                .run(application, buffer, resolver)
+                .run(application, buffer, resolver, carrier)
                 .unwrap_or_else(|Interrupted| ())
         )
     }
@@ -506,15 +602,17 @@ where
     }
 
     /// Stop on shutdown, reader exit, an interrupted sync or a dropped acknowledgement.
-    async fn run<R, Buf>(
+    async fn run<R, Buf, Car>(
         mut self: Box<Self>,
         mut application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         mut buffer: Buf,
         (mut resolver_rx, mut resolver): (handler::Receiver<V::Commitment>, R),
+        mut carrier: Car,
     ) -> Result<(), Interrupted>
     where
         R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
         Buf: Buffer<V, Name = N>,
+        Car: Carrier<P::Verifier, N, V::Commitment>,
     {
         // Start the reader before recovery can block on storage.
         let mut reader_task = self
@@ -522,6 +620,8 @@ where
             .take()
             .expect("reader task must start exactly once")
             .start();
+        // The counted channel allocates its state only when it exists.
+        self.counted = carrier.retry().map(counted::State::new);
 
         // Create a local pool for waiter futures.
         let mut waiters = AbortablePool::<Result<V::Block, SubscriptionKeyFor<V>>>::default();
@@ -530,7 +630,7 @@ where
         // installation, gap repair, and the initial dispatch all run before any
         // mailbox message arrives, so without this root their work would emit as
         // orphan traces.
-        (self, application, buffer, resolver, waiters) = async move {
+        (self, application, buffer, resolver, waiters, carrier) = async move {
             // Get tip and send to application
             let tip = self.get_latest().await;
             if let Some((height, digest, round)) = tip {
@@ -564,22 +664,37 @@ where
             (self, repaired) = self
                 .try_repair_gaps(&mut buffer, &mut resolver, &mut application)
                 .await?;
-            if repaired {
+
+            // Open the first counted page without waiting for an input.
+            let scheduled;
+            (self, scheduled) = self
+                .run_scheduler(&mut buffer, &mut resolver, &mut application, &mut carrier)
+                .await?;
+            if repaired || scheduled {
                 self = self.sync_finalized().await?;
             }
 
             // Attempt to dispatch the next finalized block to the application, if it is ready.
             self = self.try_dispatch_blocks(&mut application).await;
 
-            Ok((self, application, buffer, resolver, waiters))
+            Ok((self, application, buffer, resolver, waiters, carrier))
         }
         .instrument(info_span!("marshal.actor.start"))
         .await?;
 
         let mut syncs = SyncPool::new();
+        // The retry timer, the resolver receiver and the counted receiver share the last place of
+        // the loop, served longest ago first.
+        let mut order = [0u8, 1, 2];
         select_loop! {
             self.context,
             on_start => {
+                let deadline = self
+                    .counted
+                    .as_ref()
+                    .and_then(|state| state.pages.next_deadline(state.retry));
+                let counted_open = self.counted.is_some();
+
                 // Every arm that buffers stream metadata syncs it before yielding, so a raised
                 // round floor or acknowledged height is durable before the next event is handled.
                 assert!(
@@ -669,21 +784,54 @@ where
                     .instrument(span)
                     .await?;
             },
-            // Handle resolver messages last (batched up to max_repair, sync once)
-            Some(message) = resolver_rx.recv() else {
-                debug!("handler closed, shutting down");
-                break;
-            } => {
-                self = self
-                    .handle_resolver_message(
-                        message,
-                        &mut resolver_rx,
-                        &mut resolver,
-                        &mut syncs,
-                        &mut buffer,
-                        &mut application,
-                    )
+            // Handle the retry timer, resolver messages (batched up to max_repair, sync once) and
+            // counted messages last, in turn
+            low = next_low(
+                &mut order,
+                deadline.map(|deadline| self.context.as_present().sleep_until(deadline)),
+                resolver_rx.recv(),
+                counted_open.then(|| carrier.recv()),
+            ) => {
+                match low {
+                    Low::Retry => self.retry_counted(&mut carrier),
+                    Low::Resolver(None) => {
+                        debug!("handler closed, shutting down");
+                        break;
+                    }
+                    Low::Resolver(Some(message)) => {
+                        self = self
+                            .handle_resolver_message(
+                                message,
+                                &mut resolver_rx,
+                                &mut resolver,
+                                &mut syncs,
+                                &mut buffer,
+                                &mut application,
+                            )
+                            .await?;
+                    }
+                    Low::Counted(None) => {
+                        warn!("counted channel closed, repairing by the parent walk alone");
+                        self.counted = None;
+                    }
+                    Low::Counted(Some((peer, message))) => {
+                        self = self.handle_counted(peer, message, &mut carrier).await;
+                    }
+                }
+            },
+            on_end => {
+                // Open pages and schedule bodies. A body found locally is a buffered write, so
+                // start a sync that covers it before yielding.
+                let scheduled;
+                (self, scheduled) = self
+                    .run_scheduler(&mut buffer, &mut resolver, &mut application, &mut carrier)
                     .await?;
+                if scheduled {
+                    let round = self.floor.witnessed();
+                    self = self
+                        .start_finalized_sync(round, &mut syncs, &mut buffer, &mut application, &mut resolver)
+                        .await?;
+                }
             },
         }
         Ok(())
@@ -699,6 +847,251 @@ where
             Err(e) => panic!("failed to sync stream metadata: {e}"),
         };
         Ok(self)
+    }
+
+    /// Asks again for the open counted read whose retry is due.
+    fn retry_counted<Car>(&mut self, carrier: &mut Car)
+    where
+        Car: Carrier<P::Verifier, N, V::Commitment>,
+    {
+        let now = self.context.current();
+        let Some(state) = self.counted.as_mut() else {
+            return;
+        };
+        if let Some((range, recipients)) = state.pages.on_retry(now, state.retry) {
+            carrier.send(recipients, &CountedMessage::Request { range });
+        }
+    }
+
+    /// Serves a request or applies an answer on the counted channel.
+    async fn handle_counted<Car>(
+        mut self: Box<Self>,
+        peer: N,
+        message: Result<CountedMessage<V::Commitment>, CodecError>,
+        carrier: &mut Car,
+    ) -> Box<Self>
+    where
+        Car: Carrier<P::Verifier, N, V::Commitment>,
+    {
+        let message = match message {
+            Ok(message) => message,
+            Err(err) => {
+                debug!(?err, "malformed counted message");
+                carrier.block(peer, "malformed counted message");
+                return self;
+            }
+        };
+        match message {
+            CountedMessage::Request { range } => self.serve_counted(peer, range, carrier).await,
+            CountedMessage::Page { range, commitments } => {
+                if let Some(state) = self.counted.as_mut() {
+                    state.pages.on_answer(&peer, range, commitments);
+                }
+            }
+        }
+        self
+    }
+
+    /// Answers a counted read for `range` if every height of it is final, durable and stored,
+    /// and stays silent otherwise.
+    async fn serve_counted<Car>(&mut self, peer: N, range: Range, carrier: &mut Car)
+    where
+        Car: Carrier<P::Verifier, N, V::Commitment>,
+    {
+        let (start, last) = (range.start(), range.last());
+        if !counted::servable(last, self.tip, self.dispatch_gate.barrier()) {
+            return;
+        }
+        if !self
+            .finalized_blocks
+            .next_gap(start)
+            .0
+            .is_some_and(|end| end >= last)
+        {
+            return;
+        }
+        let cached = self
+            .counted
+            .as_ref()
+            .and_then(|state| state.window.get_range(start, last));
+        let commitments = match cached {
+            Some(commitments) => commitments,
+            None => self.read_commitments(range).await,
+        };
+        carrier.send(vec![peer], &CountedMessage::Page { range, commitments });
+    }
+
+    /// Reads the commitments of a stored range from its blocks. Each block above the
+    /// start names the commitment of the height below it, and the last block is restored for its
+    /// own. Reads at most `range.len()` blocks. The commitments enter the window if it has room.
+    async fn read_commitments(&mut self, range: Range) -> Vec<V::Commitment> {
+        let (start, last) = (range.start(), range.last());
+        let mut commitments = Vec::with_capacity(range.len());
+        let mut top = None;
+        for height in range.heights() {
+            if height == start && start != last {
+                continue;
+            }
+            let stored = self
+                .get_finalized_block(height)
+                .await
+                .expect("served range must be stored");
+            if height != start {
+                commitments.push(V::stored_parent_commitment(&stored));
+            }
+            if height == last {
+                top = Some(stored);
+            }
+        }
+        let top = V::restore_across(top.expect("last block was read"), &self.strategy).await;
+        commitments.push(V::commitment(&top));
+        if let Some(state) = self.counted.as_mut() {
+            for (height, commitment) in range.heights().zip(&commitments) {
+                state.window.insert(height, *commitment);
+            }
+        }
+        commitments
+    }
+
+    /// Returns whether `block` can be stored at `height`. Its height must match, and above
+    /// height 0 its parent digest is the inner digest of its parent commitment.
+    fn fits_height(block: &V::Block, height: Height) -> bool {
+        block.height() == height
+            && (height.is_zero()
+                || block.parent() == V::commitment_to_inner(V::parent_commitment(block)))
+    }
+
+    /// Drops a counted page after a block fails [`Self::fits_height`].
+    fn drop_page(&mut self, height: Height) {
+        if let Some(state) = &mut self.counted {
+            state.pages.drop_containing(height);
+        }
+    }
+
+    /// At the end of a turn, drops finished pages, opens pages over
+    /// the lowest gaps and schedules the bodies of decided pages. Does nothing while a floor is
+    /// pending.
+    ///
+    /// Returns whether it stored a block. Such a write is buffered, and the caller must start a
+    /// sync that covers it before yielding.
+    async fn run_scheduler<Buf, R, Car>(
+        mut self: Box<Self>,
+        buffer: &mut Buf,
+        resolver: &mut R,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        carrier: &mut Car,
+    ) -> Result<(Box<Self>, bool), Interrupted>
+    where
+        Buf: Buffer<V>,
+        R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+        Car: Carrier<P::Verifier, N, V::Commitment>,
+    {
+        if self.counted.is_none() || self.floor.blocks_progress() {
+            return Ok((self, false));
+        }
+
+        // Keep each page until all of its heights are stored or processed.
+        let processed = self.floor.processed_height();
+        let blocks = &self.finalized_blocks;
+        let state = self.counted.as_mut().expect("counted state exists");
+        state.pages.prune(|range| {
+            range.last() <= processed
+                || blocks
+                    .next_gap(range.start().max(processed.next()))
+                    .0
+                    .is_some_and(|end| end >= range.last())
+        });
+
+        self.open_pages(carrier);
+        self.schedule_bodies(buffer, resolver, application).await
+    }
+
+    /// Opens counted pages while the queue has room.
+    fn open_pages<Car>(&mut self, carrier: &mut Car)
+    where
+        Car: Carrier<P::Verifier, N, V::Commitment>,
+    {
+        let processed = self.floor.processed_height();
+        loop {
+            let state = self.counted.as_ref().expect("counted state exists");
+            if !state.pages.has_room() {
+                return;
+            }
+            let Some((m, g)) = counted::next_page(processed, self.tip, &state.pages, |height| {
+                self.finalized_blocks.next_gap(height)
+            }) else {
+                return;
+            };
+            let Some(bounds) = self.epocher.containing(m) else {
+                return;
+            };
+            let Some(verifier) = self.provider.verifier(bounds.epoch()) else {
+                return;
+            };
+            let Some((participants, me)) = carrier.roster(&verifier) else {
+                return;
+            };
+            let me = me.map(|me| me.index().get() as usize);
+            let now = self.context.current();
+            let state = self.counted.as_mut().expect("counted state exists");
+            let Some((range, recipients)) =
+                state.pages.open(m, g, bounds.last(), participants, me, now)
+            else {
+                return;
+            };
+            debug!(start = %range.start(), last = %range.last(), "opened counted page");
+            carrier.send(recipients, &CountedMessage::Request { range });
+        }
+    }
+
+    /// Schedules the bodies of decided pages for the lowest `max_repair` missing heights. A body
+    /// found locally is stored at once, the others are fetched by height. Returns whether it
+    /// stored a block.
+    async fn schedule_bodies<Buf, R>(
+        mut self: Box<Self>,
+        buffer: &mut Buf,
+        resolver: &mut R,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Result<(Box<Self>, bool), Interrupted>
+    where
+        Buf: Buffer<V>,
+        R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    {
+        let Some(end) = self.counted.as_ref().and_then(|s| s.pages.schedule_end()) else {
+            return Ok((self, false));
+        };
+        let window = counted::window(
+            self.floor.processed_height(),
+            end,
+            self.max_repair.get(),
+            |height| self.finalized_blocks.next_gap(height),
+        );
+        let mut wrote = false;
+        for height in window {
+            let state = self.counted.as_mut().expect("counted state exists");
+            let Some(commitment) = state.pages.take(height) else {
+                continue;
+            };
+            if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
+                if !Self::fits_height(&block, height) {
+                    error!(%height, "counted page names a block of another height or parent");
+                    self.drop_page(height);
+                    break;
+                }
+                self.block_subscriptions.notify(&block);
+                let finalization = self.cache.get_finalization_for(block.digest()).await;
+                let stored;
+                (self, stored) = self
+                    .store_finalization(height, &block, finalization, application)
+                    .await?;
+                wrote |= stored;
+                continue;
+            }
+            self.floor
+                .fetch_if_permitted(resolver, Request::finalized_by_height(commitment, height))
+                .ignore();
+        }
+        Ok((self, wrote))
     }
 
     /// Handles one ready application acknowledgement and drains any queued acks
@@ -1868,6 +2261,46 @@ where
                     response.send_lossy(Outcome::Invalid);
                     return Ok(self);
                 };
+
+                // With a non-transferable scheme, a block fetched by height can have been named by
+                // a counted page alone. Check its height and parent link before any subscriber
+                // sees it. The block matches the requested commitment, so its sender is not at
+                // fault. Only the demands that the block does not fit are released, and the
+                // resolver fetches the key again for its other subscribers, whose annotations
+                // decide how the next response is decoded.
+                if !is_transferable::<V::Commitment, P::Verifier>() {
+                    let misfits: Vec<Height> = annotations
+                        .iter()
+                        .filter_map(|annotation| match annotation {
+                            Annotation::Finalized(handler::Finalized::ByHeight { height })
+                                if !Self::fits_height(&block, *height) =>
+                            {
+                                Some(*height)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !misfits.is_empty() {
+                        error!(
+                            ?misfits,
+                            ?commitment,
+                            "fetched block does not fit its height"
+                        );
+                        for height in &misfits {
+                            self.drop_page(*height);
+                        }
+                        resolver.retain(move |key, annotation| {
+                            !(*key == Key::Block(commitment)
+                                && matches!(
+                                    annotation,
+                                    Annotation::Finalized(handler::Finalized::ByHeight { height })
+                                        if misfits.contains(height)
+                                ))
+                        });
+                        response.send_lossy(Outcome::Unresolved);
+                        return Ok(self);
+                    }
+                }
                 response.send_lossy(Outcome::Resolved(Resolution::Complete));
 
                 // This block may match the pending floor request. Whether it
@@ -2680,6 +3113,9 @@ where
             _ => height,
         };
         self.dispatch_gate.defer(lowest);
+        if let Some(state) = self.counted.as_mut() {
+            state.window.insert(height, V::commitment(block));
+        }
 
         // The tip is the newest stored finalization, so a block repaired without its finalization
         // leaves it unchanged.
@@ -2918,8 +3354,9 @@ where
 
         // With a transferable scheme, also request finalizations for up to
         // `max_repair` lowest missing heights to shrink gaps in parallel.
-        // Otherwise, peer finalizations cannot be verified, so gap repair relies
-        // solely on the hash-chain walk above.
+        // Otherwise, peer finalizations cannot be verified, so this pass relies
+        // solely on the hash-chain walk above. Counted pages, if the actor has a
+        // counted channel, repair from the lowest missing height in the scheduler.
         if is_transferable::<V::Commitment, P::Verifier>() {
             let missing_items = self
                 .finalized_blocks
@@ -3258,6 +3695,10 @@ where
 
     /// Prunes below `height` while keeping the evidence needed to recognize stale floors.
     async fn prune_finalized_archives(mut self: Box<Self>, height: Height) -> Box<Self> {
+        if let Some(state) = self.counted.as_mut() {
+            state.window.prune(height);
+        }
+
         // The newest finalization at or below the processed height stays queryable by height after
         // its block is pruned. Restart reads its round through [`Self::derive_cutoff`] to seed the
         // witnessed round and to raise the persisted round floor when it is missing or lower.
@@ -3307,6 +3748,9 @@ where
     /// processed height onto the floor block, after which that finalization is the newest one
     /// at or below the processed height (see [`Self::prune_finalized_archives`]).
     async fn prune_after_floor(mut self: Box<Self>, height: Height) -> Box<Self> {
+        if let Some(state) = self.counted.as_mut() {
+            state.window.prune(height);
+        }
         (
             self.cache,
             self.finalized_blocks,
@@ -3322,5 +3766,46 @@ where
         )
         .unwrap_or_else(|e| panic!("failed to prune data below floor: {e}"));
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::executor::block_on;
+
+    /// With all three sources always ready, each is served once in every three turns. Fails if
+    /// one source is always served first.
+    #[test]
+    fn test_ready_sources_are_served_in_turn() {
+        let source = |low: Low<(), ()>| match low {
+            Low::Retry => 0,
+            Low::Resolver(_) => 1,
+            Low::Counted(_) => 2,
+        };
+        let mut order = [0u8, 1, 2];
+        let mut served = Vec::new();
+        for _ in 0..9 {
+            served.push(source(block_on(next_low(
+                &mut order,
+                Some(future::ready(())),
+                future::ready(Some(())),
+                Some(future::ready(Some(()))),
+            ))));
+        }
+        for turn in served.chunks(3) {
+            let mut turn = turn.to_vec();
+            turn.sort();
+            assert_eq!(turn, vec![0, 1, 2], "{served:?}");
+        }
+
+        // An absent source is never polled.
+        let low = block_on(next_low(
+            &mut [0, 2, 1],
+            None::<future::Ready<()>>,
+            future::ready(Some(())),
+            None::<future::Ready<Option<()>>>,
+        ));
+        assert_eq!(source(low), 1);
     }
 }

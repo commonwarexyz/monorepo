@@ -354,9 +354,10 @@ impl<D: Digest> Request<D> {
 
     /// Fetch a finalized-chain block by commitment when its height is known.
     ///
-    /// `commitment` must be the payload of a verified finalization or the parent
-    /// commitment of an archived finalized block. Deliveries take variant-specific
-    /// commitment material from it instead of recomputing it from the block bytes.
+    /// `commitment` must be the payload of a verified finalization, the parent
+    /// commitment of an archived finalized block, or the commitment at that height in a
+    /// decided counted page. Deliveries take variant-specific commitment material from it
+    /// instead of recomputing it from the block bytes.
     pub const fn finalized_by_height(commitment: D, height: Height) -> Self {
         Self {
             kind: RequestKind::FinalizedByHeight { commitment, height },
