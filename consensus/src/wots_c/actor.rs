@@ -6,7 +6,10 @@
 //! Lease extension can proceed while a network request or journal sync is
 //! pending. Forest preparation runs on a separate CPU task.
 
-use super::{Authority, Catalog, Error, ForestId, Initial, Manifest, Session, signing::Writer};
+use super::{
+    Authority, Catalog, Error, ForestId, Initial, Manifest, Session, requests::Requests,
+    signing::Writer,
+};
 use bytes::Buf as _;
 use commonware_actor::mailbox::{self, UnreliablePolicy};
 use commonware_codec::{DecodeExt, Encode, FixedSize, ReadExt, Write};
@@ -48,9 +51,6 @@ pub(super) const FOUND: u8 = 1;
 
 /// Wire tag broadcasting a newly prepared local [`Manifest`] to peers.
 pub(super) const ANNOUNCE: u8 = 2;
-
-/// Maximum number of `GET` attempts sent to a single peer for one `(peer, ForestId)`.
-const MAX_FETCH_ATTEMPTS: u8 = 3;
 
 /// Configuration and admission limits for one epoch's refresh service.
 ///
@@ -115,7 +115,7 @@ impl Config {
     }
 }
 
-type Reply = oneshot::Sender<Result<(), Error>>;
+pub(super) type Reply = oneshot::Sender<Result<(), Error>>;
 type Prepared<E, V> = commonware_utils::channel::mpsc::Receiver<(Manifest<E, V>, Reply)>;
 
 enum Message<P: PublicKey, E: EpochConfig, V: Variant> {
@@ -163,7 +163,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// artifact) within that source's discovery budget.
     ///
     /// Returns [`Error::Invalid`] for an unknown issuer or a known owner mismatch, [`Error::Busy`]
-    /// if the actor's admission queue is saturated, [`Error::Missing`] if
+    /// if the queue is full or P2P repeatedly refuses a send, [`Error::Missing`] if
     /// `source` fails to supply a valid manifest within the retry budget, or
     /// [`Error::Closed`] if the actor has stopped. A timeout is inconclusive
     /// and callers may retry against another supplier. A canceled request can
@@ -204,39 +204,6 @@ impl<E: EpochConfig, V: Variant> Publisher<E, V> {
     }
 }
 
-/// Fixed window limiting new manifest discoveries per source.
-///
-/// Charge the peer supplying the artifact before sending a `GET`. A faulty issuer
-/// cannot exhaust the budget an honest relay needs to serve its manifests.
-#[derive(Clone)]
-struct Budget {
-    start: SystemTime,
-    used: usize,
-}
-
-impl Budget {
-    fn reserve(&mut self, now: SystemTime, config: &Config) -> Result<(), SystemTime> {
-        if now.duration_since(self.start).unwrap_or_default() >= config.interval {
-            self.start = now;
-            self.used = 0;
-        }
-        if self.used == config.burst.get() {
-            return Err(self.start.checked_add(config.interval).unwrap_or(now));
-        }
-        self.used += 1;
-        Ok(())
-    }
-}
-
-struct Pending<P> {
-    peer: P,
-    id: ForestId,
-    issuer: Participant,
-    replies: Vec<Reply>,
-    attempts: u8,
-    deadline: SystemTime,
-}
-
 fn encode_manifest_frame<E: EpochConfig, V: Variant>(
     tag: u8,
     manifest: &Manifest<E, V>,
@@ -271,12 +238,7 @@ pub struct Actor<
     public: fixed::Journal<C, Manifest<E, V>>,
     writer: Option<Writer<C, E, V>>,
     strategy: T,
-    // One entry per (supplier, forest), in arrival order. Budget waiters
-    // keep their place ahead of fresh requests when a window replenishes.
-    pending: Vec<Pending<P>>,
-    waiting: usize,
-    budgets: Vec<Budget>,
-    previews: BTreeMap<Participant, (ForestId, Manifest<E, V>)>,
+    requests: Requests<P, E, V>,
     // The journal also reconstructs the evidence needed to block issuers on restart.
     issued: BTreeSet<(Participant, u32)>,
     faults: BTreeMap<P, &'static str>,
@@ -320,13 +282,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             },
         )
         .await?;
-        let budgets = vec![
-            Budget {
-                start: context.current(),
-                used: 0,
-            };
-            catalog.members.len() + 1
-        ];
+        let requests = Requests::new(catalog.members.len(), context.current());
         let (sender, inbox) = mailbox::new_unreliable(context.child("mailbox"), config.capacity);
         let mailbox = Mailbox {
             sender,
@@ -341,10 +297,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             public,
             writer: None,
             strategy,
-            pending: Vec::new(),
-            waiting: 0,
-            budgets,
-            previews: BTreeMap::new(),
+            requests,
             issued: BTreeSet::new(),
             faults: BTreeMap::new(),
         };
@@ -461,14 +414,6 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         })
     }
 
-    fn peer_waiting(&self, peer: &P) -> usize {
-        self.pending
-            .iter()
-            .filter(|pending| &pending.peer == peer)
-            .map(|pending| pending.replies.len())
-            .sum()
-    }
-
     /// Index only authenticated, durable manifests. Each serial is reserved
     /// before preparation. A second ID at that serial implicates the issuer,
     /// even when an honest archive supplies both proofs.
@@ -494,7 +439,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             self.public = journal.sync().await?;
             self.index(id, manifest);
         }
-        self.complete(id);
+        self.requests.installed(id, &self.mailbox.catalog);
         Ok(self)
     }
 
@@ -508,7 +453,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             while let Some((peer, reason)) = self.faults.pop_first() {
                 block!(blocker, peer, reason, "invalid forest refresh");
             }
-            let next = self.pending.iter().map(|p| p.deadline).min();
+            let next = self.requests.deadline();
             let timeout = next.map(|t| self.context.sleep_until(t));
             let timer = async move {
                 match timeout {
@@ -525,7 +470,13 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                     sender.send(Recipients::All, frame, false);
                     reply.send_lossy(Ok(()));
                 },
-                _ = timer => self.retry(&mut sender),
+                _ = timer => {
+                    let members = &self.mailbox.catalog.members;
+                    self.requests.retry(self.context.current(), &self.config, members, |peer, id| {
+                        let recipient = Recipients::One(peer.clone());
+                        !sender.send(recipient, (GET, id).encode(), true).is_empty()
+                    });
+                },
                 request = self.inbox.recv() => {
                     self = self.handle(request.ok_or(Error::Closed)?).await?;
                     // The biased mailbox arm must also service replies when
@@ -562,24 +513,17 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                     return Ok(self);
                 }
                 let members = &self.mailbox.catalog.members;
-                let source = members.position(&peer);
-                if self.waiting >= self.config.capacity.get()
-                    && (source.is_none() || self.peer_waiting(&peer) >= self.mailbox.parallelism)
-                {
+                if !self.requests.has_capacity(
+                    &peer,
+                    members,
+                    self.config.capacity.get(),
+                    self.mailbox.parallelism,
+                ) {
                     reply.send_lossy(Err(Error::Busy));
                     return Ok(self);
                 }
-                // Only the registered issuer can send a preview. A bad preview
-                // must not consume the relay's budget for fetching the real proof.
-                if self
-                    .previews
-                    .get(&issuer)
-                    .is_some_and(|(key, _)| *key == id)
-                    && self.budgets[usize::from(issuer)]
-                        .reserve(self.context.current(), &self.config)
-                        .is_ok()
-                {
-                    let (_, manifest) = self.previews.remove(&issuer).expect("matched preview");
+                let now = self.context.current();
+                if let Some(manifest) = self.requests.take_preview(issuer, id, now, &self.config) {
                     if self.mailbox.catalog.check(id, &manifest).is_ok() {
                         self = self.retain(id, manifest).await?;
                         reply.send_lossy(Ok(()));
@@ -591,35 +535,10 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                     self.faults
                         .insert(owner.clone(), "invalid forest announcement");
                 }
-                self.queue(peer, issuer, id, reply);
+                self.requests.queue(peer, issuer, id, reply, now);
             }
         }
         Ok(self)
-    }
-
-    fn queue(&mut self, peer: P, issuer: Participant, id: ForestId, reply: Reply) {
-        if let Some(pending) = self
-            .pending
-            .iter_mut()
-            .find(|p| p.peer == peer && p.id == id)
-        {
-            // Until we authenticate the manifest we cannot tell which claim is wrong.
-            if pending.issuer != issuer {
-                reply.send_lossy(Err(Error::Busy));
-                return;
-            }
-            pending.replies.push(reply);
-        } else {
-            self.pending.push(Pending {
-                peer,
-                id,
-                issuer,
-                replies: vec![reply],
-                attempts: 0,
-                deadline: self.context.current(),
-            });
-        }
-        self.waiting += 1;
     }
 
     async fn receive(
@@ -672,31 +591,19 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 // GET names the forest, not the issuer claimed by the artifact.
                 // Authenticate the matching response under its actual owner.
                 // complete() reports a proven mismatch to each waiter.
-                let expected = self.pending.iter().position(|p| {
-                    p.peer == peer
-                        && p.id == id
-                        && p.attempts > 0
-                        && p.replies.iter().any(|tx| !tx.is_closed())
-                });
-                if let Some(index) = expected {
+                if self.requests.expects(&peer, id) {
                     if self.mailbox.catalog.check(id, &manifest).is_ok() {
                         self = self.retain(id, manifest).await?;
                     } else {
-                        let pending = self.pending.remove(index);
+                        self.requests.reject(&peer, id);
                         self.faults.insert(peer, "invalid forest signature");
-                        // Consume the attempt. Replaying a bad signature over
-                        // the same ID cannot keep forcing SLH verification.
-                        self.waiting -= pending.replies.len();
-                        for reply in pending.replies {
-                            reply.send_lossy(Err(Error::Missing(id)));
-                        }
                     }
                 } else if tag == ANNOUNCE
                     && self.mailbox.catalog.members.get(usize::from(issuer)) == Some(&peer)
                 {
                     // A peer cannot force a signature check or a durable write
                     // by announcing a succession of unrelated delegations.
-                    self.previews.insert(issuer, (id, manifest));
+                    self.requests.announce(id, manifest);
                 }
             }
             _ => {
@@ -704,59 +611,5 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             }
         }
         Ok(self)
-    }
-
-    fn complete(&mut self, id: ForestId) {
-        self.pending.retain_mut(|pending| {
-            if pending.id != id {
-                return true;
-            }
-            self.waiting -= pending.replies.len();
-            for reply in pending.replies.drain(..) {
-                reply.send_lossy(if self.mailbox.catalog.contains(pending.issuer, id) {
-                    Ok(())
-                } else {
-                    Err(Error::Invalid)
-                });
-            }
-            false
-        });
-    }
-
-    fn retry(&mut self, sender: &mut impl Sender<Name = P>) {
-        let now = self.context.current();
-        let members = &self.mailbox.catalog.members;
-        self.pending.retain_mut(|pending| {
-            if pending.deadline > now {
-                return true;
-            }
-            self.waiting -= pending.replies.len();
-            pending.replies.retain(|tx| !tx.is_closed());
-            if pending.replies.is_empty() {
-                return false;
-            }
-            if pending.attempts >= MAX_FETCH_ATTEMPTS {
-                for reply in pending.replies.drain(..) {
-                    reply.send_lossy(Err(Error::Missing(pending.id)));
-                }
-                return false;
-            }
-            self.waiting += pending.replies.len();
-            if pending.attempts == 0 {
-                let index = members.position(&pending.peer).unwrap_or(members.len());
-                if let Err(next) = self.budgets[index].reserve(now, &self.config) {
-                    pending.deadline = next;
-                    return true;
-                }
-            }
-            sender.send(
-                Recipients::One(pending.peer.clone()),
-                (GET, pending.id).encode(),
-                true,
-            );
-            pending.attempts += 1;
-            pending.deadline = now.checked_add(self.config.retry).unwrap_or(now);
-            true
-        });
     }
 }

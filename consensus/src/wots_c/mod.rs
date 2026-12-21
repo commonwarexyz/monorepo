@@ -98,6 +98,7 @@ mod catalog;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
 mod gate;
+mod requests;
 mod scheme;
 mod signing;
 mod wire;

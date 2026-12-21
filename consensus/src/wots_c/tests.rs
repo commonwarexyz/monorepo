@@ -41,9 +41,14 @@ use commonware_runtime::{
     deterministic,
 };
 use commonware_utils::{
-    NZDuration, NZU64, NZUsize, Participant, TestRng, non_empty, non_empty_vec,
+    NZDuration, NZU64, NZUsize, Participant, TestRng, channel::oneshot, non_empty, non_empty_vec,
+    ordered::Set,
 };
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 type P = ed25519::PublicKey;
 type E = Epoch2p4Roots2;
@@ -1087,6 +1092,49 @@ fn archive_admission_replenishes_after_competing_requests() {
             assert!(destination.contains(issuer, id));
         }
     });
+}
+
+#[test]
+fn local_backpressure_does_not_spend_get_attempts() {
+    let config = config("send");
+    let peer = id(1);
+    let members = Set::try_from([peer.clone()]).unwrap();
+    let forest = Digest([2; 32]);
+    let mut now = SystemTime::UNIX_EPOCH;
+    let mut requests = requests::Requests::<P, E, DefaultVariant>::new(1, now);
+    let (tx, mut rx) = oneshot::channel();
+    requests.queue(peer.clone(), Participant::new(0), forest, tx, now);
+
+    // A refused first send cannot solicit a reply. A refused retry must
+    // still allow a delayed reply to a previously accepted GET.
+    for (accepted, solicited) in [
+        (false, false),
+        (true, true),
+        (false, true),
+        (true, true),
+        (true, true),
+    ] {
+        let mut called = false;
+        requests.retry(now, &config, &members, |_, _| {
+            called = true;
+            accepted
+        });
+        assert!(called);
+        assert_eq!(requests.expects(&peer, forest), solicited);
+        now += config.retry;
+    }
+    requests.retry(now, &config, &members, |_, _| panic!("fourth GET"));
+    assert!(matches!(rx.try_recv(), Ok(Err(Error::Missing(id))) if id == forest));
+    assert!(requests.deadline().is_none());
+
+    let (tx, mut rx) = oneshot::channel();
+    requests.queue(peer.clone(), Participant::new(0), forest, tx, now);
+    for _ in 0..3 {
+        requests.retry(now, &config, &members, |_, _| false);
+        now += config.retry;
+    }
+    assert!(matches!(rx.try_recv(), Ok(Err(Error::Busy))));
+    assert!(requests.deadline().is_none());
 }
 
 #[test]
