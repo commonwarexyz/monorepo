@@ -20,11 +20,11 @@ use crate::{
     },
     merkle::{Family, Location, hasher::Hasher as MerkleHasher},
     qmdb::{
-        any::operation::{Operation as AnyOperation, OperationCodec, Update},
-        operation::Operation,
+        any::operation::{Operation as AnyOperation, Update, read_key_prefix},
+        operation::{KeyConfig, Operation},
     },
 };
-use commonware_codec::Copying;
+use commonware_codec::{Copying, Read};
 use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner, reschedule};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
@@ -727,7 +727,7 @@ where
     F: Family,
     C: Contiguous<Item = AnyOperation<F, U>>,
     U: Update,
-    U::ValueEncoding: OperationCodec<F, U>,
+    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
     type Work = Range<u64>;
     type Output = ();
@@ -777,7 +777,7 @@ where
     C: Contiguous<Item = AnyOperation<F, U>>,
     H: MerkleHasher<F> + 'static,
     U: Update,
-    U::ValueEncoding: OperationCodec<F, U>,
+    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
     type Work = ChunkHasher<F, H>;
     type Output = Chunk<F, H::Digest>;
@@ -833,13 +833,14 @@ async fn replay_keys<F, U>(
 where
     F: Family,
     U: Update,
-    U::ValueEncoding: OperationCodec<F, U>,
+    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
     // Each pass reads the log in order, so its pages need no cache space.
     log.replay_encoded(chunk, buffer, ReadOptions::DONT_CACHE, |loc, bytes, cfg| {
         visit(bytes);
         if loc >= floor
-            && let Some((key, delete)) = U::ValueEncoding::read_key(&mut Copying(bytes), cfg)?
+            && let Some((key, delete)) =
+                read_key_prefix::<U::Key>(&mut Copying(bytes), cfg.key_config())?
         {
             push(loc, key.as_ref(), delete);
         }
@@ -1247,7 +1248,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     where
         E: Spawner + crate::Context,
         U: Update,
-        U::ValueEncoding: OperationCodec<F, U>,
+        AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
         C: Contiguous<Item = AnyOperation<F, U>> + 'static,
     {
         build(
@@ -1277,7 +1278,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     where
         E: Spawner + crate::Context,
         U: Update,
-        U::ValueEncoding: OperationCodec<F, U>,
+        AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
         C: Contiguous<Item = AnyOperation<F, U>> + 'static,
         H: MerkleHasher<F> + 'static,
     {

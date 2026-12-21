@@ -14,9 +14,10 @@ use crate::{
         any::{
             Config,
             db::Db,
-            operation::{Operation, OperationCodec, update::Update},
+            operation::{Operation, update::Update},
         },
         metrics::Metrics,
+        operation::KeyConfig,
         sync,
     },
 };
@@ -47,12 +48,11 @@ where
     F: merkle::Family,
     E: Context + Spawner,
     U: Update,
-    U::ValueEncoding: OperationCodec<F, U>,
     I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     C: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     let hasher = qmdb::hasher::<H>();
 
@@ -97,9 +97,8 @@ where
     I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
-    U::ValueEncoding: OperationCodec<F, U>,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     type Family = F;
     type Context = E;
@@ -145,9 +144,8 @@ where
     I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
-    U::ValueEncoding: OperationCodec<F, U>,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     async fn from_sync_result(
         context: E,

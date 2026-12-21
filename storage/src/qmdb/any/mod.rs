@@ -126,12 +126,13 @@ use crate::{
     qmdb::{
         Error as QmdbError,
         any::operation::{
-            Operation, OperationCodec, Update,
+            Operation, Update,
             update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
         },
         metrics::Metrics,
-        operation::{Committable as _, Key},
+        operation::{Committable as _, Key, KeyConfig},
         single_operation_root,
+        value::ValueEncoding,
     },
     translator::Translator,
 };
@@ -206,12 +207,12 @@ where
     F: Family,
     E: Context + Spawner,
     K: Key,
-    V: OperationCodec<F, UnorderedUpdate<K, V>>,
+    V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, UnorderedUpdate<K, V>>> + 'static,
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, UnorderedUpdate<K, V>>: Codec,
+    Operation<F, UnorderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an unordered `Any` authenticated db from the given config. Uncommitted log
     /// operations are discarded. `Some(max_size)` selects the latest retained commit with at most
@@ -233,12 +234,12 @@ where
     F: Family,
     E: Context + Spawner,
     K: Key,
-    V: OperationCodec<F, OrderedUpdate<K, V>>,
+    V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, OrderedUpdate<K, V>>> + 'static,
     I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, OrderedUpdate<K, V>>: Codec,
+    Operation<F, OrderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an ordered `Any` authenticated db from the given config. Uncommitted log
     /// operations are discarded. `Some(max_size)` selects the latest retained commit with at most
@@ -273,8 +274,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
-    U::ValueEncoding: OperationCodec<F, U>,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     // Keep the selected commit unpublished until every variant-owned reconstruction constraint has
     // been checked against the same retained prefix.
@@ -383,7 +383,6 @@ pub(crate) mod test {
             ProofExt as _,
             any::{Config, MerkleConfig, db::Db},
             chain::Bounds,
-            value::ValueEncoding,
         },
         translator::{OneCap, TwoCap},
     };

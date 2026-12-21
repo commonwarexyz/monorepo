@@ -34,10 +34,11 @@ use crate::{
         self,
         any::{
             Db as AnyDb,
-            operation::{Operation, OperationCodec, update::Update},
+            operation::{Operation, update::Update},
         },
         current::{db, grafting},
         metrics::Metrics as AnyMetrics,
+        operation::KeyConfig,
         sync::{Database, DatabaseConfig as Config, Hooks, Request, source},
     },
     translator::Translator,
@@ -86,12 +87,11 @@ where
     F: Graftable,
     E: Context + Spawner,
     U: Update,
-    U::ValueEncoding: OperationCodec<F, U>,
     I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     J: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     // Match the startup layout, which opens the Any layer under `any`.
     let any_context = context.child("any");
@@ -204,9 +204,8 @@ where
     I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     U: Update,
-    U::ValueEncoding: OperationCodec<F, U>,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     type Family = F;
     type Context = E;
@@ -254,9 +253,8 @@ where
     I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     U: Update,
-    U::ValueEncoding: OperationCodec<F, U>,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     async fn from_sync_result(
         context: E,

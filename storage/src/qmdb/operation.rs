@@ -36,6 +36,25 @@ pub trait Key: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug 
 
 impl<T> Key for T where T: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
 
+/// The settings for a primary key within an operation's decoder configuration.
+/// Fixed operations use unit settings. Variable operations pair key and value settings.
+pub trait KeyConfig<K: Key> {
+    /// Borrow the same settings that a full read uses for the primary key.
+    fn key_config(&self) -> &K::Cfg;
+}
+
+impl<K: Key<Cfg = ()>> KeyConfig<K> for () {
+    fn key_config(&self) -> &() {
+        self
+    }
+}
+
+impl<K: Key, V> KeyConfig<K> for (K::Cfg, V) {
+    fn key_config(&self) -> &K::Cfg {
+        &self.0
+    }
+}
+
 /// An operation that may be a commit. Commits declare an inactivity floor.
 pub trait Committable<F: Family> {
     /// The inactivity floor if this operation is a commit.

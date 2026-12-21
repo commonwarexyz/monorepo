@@ -335,11 +335,12 @@ use crate::{
         any::{
             self, Config as AnyConfig,
             operation::{
-                Operation, OperationCodec, Update,
+                Operation, Update,
                 update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
             },
         },
-        operation::Key,
+        operation::{Key, KeyConfig},
+        value::ValueEncoding,
     },
     translator::Translator,
 };
@@ -414,12 +415,12 @@ where
     F: merkle::Graftable,
     E: Context + Spawner,
     K: Key,
-    V: OperationCodec<F, UnorderedUpdate<K, V>>,
+    V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, UnorderedUpdate<K, V>>> + 'static,
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, UnorderedUpdate<K, V>>: Codec,
+    Operation<F, UnorderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an unordered `Current` authenticated db from the given config.
     ///
@@ -442,12 +443,12 @@ where
     F: merkle::Graftable,
     E: Context + Spawner,
     K: Key,
-    V: OperationCodec<F, OrderedUpdate<K, V>>,
+    V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, OrderedUpdate<K, V>>> + 'static,
     I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, OrderedUpdate<K, V>>: Codec,
+    Operation<F, OrderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an ordered `Current` authenticated db from the given config.
     ///
@@ -480,8 +481,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
-    U::ValueEncoding: OperationCodec<F, U>,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     // TODO: Re-evaluate assertion placement after `generic_const_exprs` is stable.
     const {

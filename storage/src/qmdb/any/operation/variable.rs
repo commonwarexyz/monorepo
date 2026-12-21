@@ -24,13 +24,6 @@ where
 {
     type ReadCfg = (<S::Key as Read>::Cfg, <V as Read>::Cfg);
 
-    fn read_key(
-        buf: &mut impl Buf,
-        cfg: &Self::ReadCfg,
-    ) -> Result<Option<(S::Key, bool)>, CodecError> {
-        super::read_key_prefix(buf, &cfg.0)
-    }
-
     fn write_operation(op: &Operation<F, S>, buf: &mut impl BufMut) {
         match op {
             Operation::Delete(k) => {

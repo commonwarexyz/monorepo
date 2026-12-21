@@ -25,13 +25,6 @@ pub type Unordered<F, K, V> = Operation<F, update::Unordered<K, V>>;
 pub trait OperationCodec<F: Family, S: Update<ValueEncoding = Self>>: ValueEncoding {
     type ReadCfg: Clone + Send + Sync + 'static;
 
-    /// Read only the tag and primary key. Returns `(key, is_delete)` for updates and
-    /// deletes, or `None` for commits. The rest of the operation stays unread.
-    fn read_key(
-        buf: &mut impl Buf,
-        cfg: &<Operation<F, S> as Read>::Cfg,
-    ) -> Result<Option<(S::Key, bool)>, CodecError>;
-
     fn write_operation(op: &Operation<F, S>, buf: &mut impl BufMut);
     fn read_operation(
         buf: &mut impl Buf,
@@ -40,7 +33,7 @@ pub trait OperationCodec<F: Family, S: Update<ValueEncoding = Self>>: ValueEncod
 }
 
 // Both encodings put the primary key immediately after the update or delete tag.
-fn read_key_prefix<K: Read>(
+pub(in crate::qmdb) fn read_key_prefix<K: Read>(
     buf: &mut impl Buf,
     cfg: &K::Cfg,
 ) -> Result<Option<(K, bool)>, CodecError> {
@@ -161,18 +154,17 @@ impl<F: Family, S: Update> fmt::Display for Operation<F, S> {
 mod tests {
     use super::*;
     use crate::qmdb::{
-        operation::Operation as _,
+        operation::{KeyConfig, Operation as _},
         value::{FixedEncoding, VariableEncoding},
     };
-    use commonware_codec::{Decode, Encode, EncodeSize, FixedSize, RangeCfg, Read};
+    use commonware_codec::{Codec, Decode, EncodeSize, FixedSize, RangeCfg, Read};
     use commonware_utils::sequence::FixedBytes;
 
     type F = crate::merkle::mmr::Family;
 
     fn roundtrip<S: Update>(value: &Operation<F, S>, cfg: &<Operation<F, S> as Read>::Cfg)
     where
-        S::ValueEncoding: OperationCodec<F, S>,
-        Operation<F, S>: Encode + PartialEq + fmt::Debug,
+        Operation<F, S>: Codec<Cfg: KeyConfig<S::Key>> + PartialEq + fmt::Debug,
     {
         // Full decoding must preserve the operation and its encoding.
         let mut encoded = value.encode();
@@ -183,7 +175,7 @@ mod tests {
         // Index replay must stop after the primary key, or after the tag for a commit.
         let prefix = 1 + value.key().map_or(0, EncodeSize::encode_size);
         let len = encoded.len();
-        let key = S::ValueEncoding::read_key(&mut encoded, cfg).unwrap();
+        let key = read_key_prefix::<S::Key>(&mut encoded, cfg.key_config()).unwrap();
         assert_eq!(key, value.key().cloned().map(|k| (k, value.is_delete())));
         assert_eq!(len - encoded.len(), prefix);
     }
