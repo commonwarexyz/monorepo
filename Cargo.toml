@@ -379,6 +379,9 @@ opt-level = 3
 [profile.test.package.commonware-cryptography-wots-c]
 opt-level = 3
 
+[profile.test.package.commonware-simd]
+opt-level = 3
+
 [profile.test.package.commonware-stream-wots-c]
 opt-level = 3
 
