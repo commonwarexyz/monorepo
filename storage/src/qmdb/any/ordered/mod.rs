@@ -13,6 +13,7 @@ use crate::{
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
+use commonware_runtime::Error as RuntimeError;
 use commonware_utils::{futures::try_join_all, range::contains_cyclic};
 use core::{
     borrow::Borrow,
@@ -205,7 +206,10 @@ where
         &self,
         writes: &[W],
         deletes: &[D],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, K, V, C, I, H, N, S, W, D> {
+    ) -> impl Future<Output = Result<(), RuntimeError>>
+    + Send
+    + 'static
+    + use<F, E, K, V, C, I, H, N, S, W, D> {
         let creates = writes
             .iter()
             .map(Borrow::borrow)
@@ -2027,7 +2031,7 @@ mod test {
         fn prefetch(
             &self,
             positions: &[u64],
-        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+        ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<C> {
             self.inner.prefetch(positions)
         }
 
