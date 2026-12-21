@@ -383,7 +383,8 @@ fn retired_timeout_cannot_consume_a_refilled_signing_key() {
             .unwrap(),
         );
         let scheme = Suite::signer(&parameters, session).unwrap();
-        let metrics = Metrics::new(&ctx.child("metrics"), 1);
+        let metrics_context = ctx.child("metrics");
+        let metrics = Metrics::new(&metrics_context, 1);
         let mut crypto = CryptoExecutor::<TestTypes<Suite>>::new(
             Arc::new(scheme),
             Sequential,
