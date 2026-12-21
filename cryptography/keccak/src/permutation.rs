@@ -442,7 +442,7 @@ pub fn permute_hybrid<S: ArmV9>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::{check_consistent, dispatch, test_dispatch};
+    use commonware_simd::{check_consistent, dispatch};
     use core::array;
 
     #[test]
@@ -561,8 +561,7 @@ mod tests {
             }
         }
         permute(&mut expected.extra);
-        check_consistent(|| batch);
-        assert_eq!(test_dispatch(batch), expected);
+        assert_eq!(check_consistent(|| batch), expected);
         assert_eq!(dispatch(batch), expected);
     }
 }

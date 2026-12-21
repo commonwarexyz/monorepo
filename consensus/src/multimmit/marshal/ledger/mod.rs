@@ -62,7 +62,7 @@ use commonware_cryptography::Hasher;
 use commonware_macros::select;
 use commonware_resolver::{Outcome, Resolver};
 use commonware_runtime::Spawner;
-use commonware_storage::Context;
+use commonware_storage::{Context, Error as _};
 use commonware_utils::{
     Array,
     channel::{mpsc, oneshot},
@@ -165,7 +165,7 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     OpenedProofs(Result<Opened<E, Part<S, H::Digest>>, StoreError>),
     Canceled,
     BufferClosed,
-    Served,
+    Served(Result<(), Error>),
     Task(commonware_runtime::Error),
 }
 
@@ -796,7 +796,11 @@ where
                 self.subscribing.clear();
             }
             Event::Canceled => {}
-            Event::Served => self.serving -= 1,
+            Event::Served(result) => {
+                result?;
+                self.serving -= 1;
+                self.metrics.served.inc();
+            }
             Event::Task(error) => return Err(failed(Cause::Task(error))),
         }
         Ok(())
@@ -939,7 +943,11 @@ fn failed(cause: Cause) -> Error {
     Error::Failed(Failure::from(cause))
 }
 
-/// Wraps a storage failure.
+/// An interrupted operation stops the ledger without reporting a failure.
 fn storage(error: StoreError) -> Error {
-    failed(Cause::Storage(error))
+    if error.is_closed_or_aborted() {
+        Error::Closed
+    } else {
+        failed(Cause::Storage(error))
+    }
 }

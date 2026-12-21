@@ -19,8 +19,10 @@ commonware_macros::stability_scope!(ALPHA, cfg(feature = "std") {
 commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     pub mod archive;
     mod bitmap;
+    mod error;
     mod view;
     pub use crate::bitmap::{BitMap as AuthenticatedBitMap, MerkleizedBitMap, UnmerkleizedBitMap};
+    pub use crate::error::Error;
     pub mod freezer;
     pub mod index;
     pub mod journal;

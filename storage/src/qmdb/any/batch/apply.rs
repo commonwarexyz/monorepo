@@ -1,6 +1,6 @@
 //! Apply merkleized batches to the journal, key index, and activity bitmap.
 
-use super::{DiffEntry, MerkleizedBatch};
+use super::{DiffEntry, DiffSlice, MerkleizedBatch};
 use crate::{
     Context,
     index::{PROBE_CHUNK, SortedUpdate, Unordered as UnorderedIndex},
@@ -69,16 +69,49 @@ fn apply_diff<F: Family, I: UnorderedIndex<Value = Location<F>>, const N: usize>
     }
 }
 
+/// The entries of several diffs, each sorted by key, in key order. A key that more than one diff
+/// holds is yielded once per diff, in the order the diffs were given.
+struct Merged<'a, K, F: Family> {
+    /// The entries each diff has left to yield.
+    diffs: Vec<&'a DiffSlice<K, F>>,
+}
+
+impl<'a, K: Ord, F: Family> Iterator for Merged<'a, K, F> {
+    type Item = &'a (K, DiffEntry<F>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Among the diffs whose next key is smallest, take the one given first.
+        let (_, next) = self
+            .diffs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, diff)| Some((&diff.first()?.0, i)))
+            .min()?;
+        let (entry, rest) = self.diffs[next].split_first()?;
+        if rest.is_empty() {
+            // Removing in place keeps the order the remaining diffs were given in.
+            self.diffs.remove(next);
+        } else {
+            self.diffs[next] = rest;
+        }
+        Some(entry)
+    }
+}
+
 impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H, U, S> {
-    /// Each diff replaces the locations left by the previous one. The
-    /// retained ancestors run newest first, so replay the pending prefix
-    /// in reverse before the tip.
+    /// Applies the diffs the database does not hold yet: those of the `pending` nearest ancestors,
+    /// then this batch's own.
+    ///
+    /// An entry records the location its key held before that diff, so the diffs that change a
+    /// key apply oldest first. `ancestor_diffs` lists ancestors newest first, so its first
+    /// `pending` diffs are taken in reverse.
     ///
     /// ```text
-    /// chain       A -> B -> C -> D
-    /// database         ^
-    /// ancestors       [C, B, A]
-    /// replay           C -> D
+    /// chain            A -> B -> C -> D (this batch)
+    /// database holds   A, B
+    /// ancestor_diffs   [C, B, A]
+    /// pending          1
+    /// applied here     C, then D
     /// ```
     fn apply_to_index<I: UnorderedIndex<Value = Location<F>>, const N: usize>(
         &self,
@@ -96,9 +129,10 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
             .iter()
             .rev()
             .chain(iter::once(&self.diff));
-        for diff in diffs {
-            if I::APPLIES_SORTED_IN_PARALLEL {
-                // The index applies the diff across the strategy while the bitmap is updated.
+        if I::APPLIES_SORTED_IN_PARALLEL {
+            for diff in diffs {
+                // The index applies the diff across the strategy while the bitmap is updated. A
+                // sorted batch names each key at most once, so the diffs are not merged.
                 let updates: Vec<_> = diff
                     .iter()
                     .map(|(key, entry)| SortedUpdate {
@@ -120,13 +154,26 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
                         }
                     },
                 );
-            } else {
+            }
+        } else if pending == 0 || I::LOOKUP_WARMS_UPDATE {
+            for diff in diffs {
                 for chunk in diff.chunks(PROBE_CHUNK) {
                     probe_index(index, chunk.iter().map(|(key, _)| key));
                     for (key, entry) in chunk {
                         apply_diff(index, bitmap, key.as_ref(), entry);
                     }
                 }
+            }
+        } else {
+            // An entry inserts, replaces or removes only its own key's location and bits, so
+            // entries of different keys apply in any order. An index that gains nothing from the
+            // probe descends by key, and its updates are cheaper when successive keys are close,
+            // so the diffs' entries apply in one key-ordered sequence.
+            let merged = Merged {
+                diffs: diffs.map(|diff| diff.as_slice()).collect(),
+            };
+            for (key, entry) in merged {
+                apply_diff(index, bitmap, key.as_ref(), entry);
             }
         }
 
@@ -236,5 +283,51 @@ where
             .operations_applied
             .inc_by(*batch.bounds.tip.size - db_size);
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::mmr;
+
+    fn active(loc: u64) -> DiffEntry<mmr::Family> {
+        DiffEntry::Active {
+            loc: Location::new(loc),
+            parent_loc: None,
+        }
+    }
+
+    #[test]
+    fn test_merged_yields_key_order_and_older_diff_first() {
+        // Three diffs, oldest first. Key 2 is in all of them. The oldest ends there, and key 5 is
+        // in the two that remain.
+        let oldest = vec![(2u64, active(10))];
+        let middle = vec![(1u64, active(20)), (2, active(21)), (5, active(22))];
+        let newest = vec![(2u64, active(30)), (5, active(31)), (9, active(32))];
+        let merged = Merged {
+            diffs: vec![oldest.as_slice(), middle.as_slice(), newest.as_slice()],
+        };
+        let order: Vec<_> = merged
+            .map(|(key, entry)| (*key, *entry.loc().unwrap()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (1, 20),
+                (2, 10),
+                (2, 21),
+                (2, 30),
+                (5, 22),
+                (5, 31),
+                (9, 32)
+            ]
+        );
+
+        // Empty diffs yield nothing and do not end the merge early.
+        let merged = Merged {
+            diffs: vec![&[][..], oldest.as_slice(), &[][..]],
+        };
+        assert_eq!(merged.count(), 1);
     }
 }

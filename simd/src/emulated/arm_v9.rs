@@ -24,7 +24,8 @@ super::common::impl_clmul!(EmulatedArmV9);
 
 impl ArmV9 for EmulatedArmV9 {
     #[commonware_macros::stability(ALPHA)]
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha512_h(self, [v1, v0]: [u64; 2], [f, g]: [u64; 2], [d, e]: [u64; 2]) -> [u64; 2] {
         const fn t1(v: u64, x: u64, y: u64, z: u64) -> u64 {
             let sum = x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41);
@@ -37,7 +38,8 @@ impl ArmV9 for EmulatedArmV9 {
     }
 
     #[commonware_macros::stability(ALPHA)]
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha512_h2(self, [t1, t0]: [u64; 2], [c, _]: [u64; 2], [a, b]: [u64; 2]) -> [u64; 2] {
         const fn next(t: u64, x: u64, y: u64, z: u64) -> u64 {
             let sum = x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39);
@@ -51,7 +53,8 @@ impl ArmV9 for EmulatedArmV9 {
     }
 
     #[commonware_macros::stability(ALPHA)]
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha512_su0(self, a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
         let next = [a[1], b[0]];
         array::from_fn(|i| {
@@ -61,7 +64,8 @@ impl ArmV9 for EmulatedArmV9 {
     }
 
     #[commonware_macros::stability(ALPHA)]
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha512_su1(self, a: [u64; 2], b: [u64; 2], c: [u64; 2]) -> [u64; 2] {
         array::from_fn(|i| {
             let x = b[i];
@@ -70,29 +74,34 @@ impl ArmV9 for EmulatedArmV9 {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_xor_rotate_right<const N: u32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!(N < 32);
         array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32x4_xor_rotate_right<const N: u32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
         self.u32_xor_rotate_right::<N>(a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_xor_rotate_right<const N: u32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         assert!(N < 64);
         array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_bcax(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
         array::from_fn(|i| a[i] ^ (b[i] & !c[i]))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_leading_zeros(self, value: Self::U64) -> Self::U64 {
         value.map(|v| u64::from(v.leading_zeros()))
     }
@@ -100,121 +109,146 @@ impl ArmV9 for EmulatedArmV9 {
 
 impl Neon for EmulatedArmV9 {
     #[commonware_macros::stability(ALPHA)]
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         super::neon::EmulatedNeon.u64_ext(a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         super::neon::EmulatedNeon.sha256_h(abcd, efgh, wk)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_h2(self, efgh: Self::U32x4, abcd: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         super::neon::EmulatedNeon.sha256_h2(efgh, abcd, wk)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_su0(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
         super::neon::EmulatedNeon.sha256_su0(a, b)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_su1(self, a: Self::U32x4, b: Self::U32x4, c: Self::U32x4) -> Self::U32x4 {
         super::neon::EmulatedNeon.sha256_su1(a, b, c)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_table(self, table: Self::U8) -> Self::U8Table {
         super::neon::EmulatedNeon.u8_table(table)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_clmul_lo(self, a: Self::U8, b: Self::U8) -> Self::U16 {
         super::neon::EmulatedNeon.u8_clmul_lo(a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_clmul_hi(self, a: Self::U8, b: Self::U8) -> Self::U16 {
         super::neon::EmulatedNeon.u8_clmul_hi(a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8 {
         super::neon::EmulatedNeon.u16_narrow_pair(low, high)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
         super::neon::EmulatedNeon.u16_widen_madd_lo(acc, a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
         super::neon::EmulatedNeon.u16_widen_madd_hi(acc, a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
         super::neon::EmulatedNeon.u16_doubling_mul_high(a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         super::neon::EmulatedNeon.u32_eq(a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         super::neon::EmulatedNeon.u64_eq(a, b)
     }
 
     type U32Half = [u32; 2];
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_narrow(self, value: Self::U64) -> Self::U32Half {
         super::neon::EmulatedNeon.u64_narrow(value)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_half_splat(self, value: u32) -> Self::U32Half {
         super::neon::EmulatedNeon.u32_half_splat(value)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_half_add(self, a: Self::U32Half, b: Self::U32Half) -> Self::U32Half {
         super::neon::EmulatedNeon.u32_half_add(a, b)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_half_shl<const N: u32>(self, value: Self::U32Half) -> Self::U32Half {
         super::neon::EmulatedNeon.u32_half_shl::<N>(value)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_mul(self, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         super::neon::EmulatedNeon.u32_widen_mul(a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         super::neon::EmulatedNeon.u32_widen_madd(acc, a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
         super::neon::EmulatedNeon.u32_widen_madd_lo(acc, a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
         super::neon::EmulatedNeon.u32_widen_madd_hi(acc, a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         super::neon::EmulatedNeon.u32_doubling_mul_high(a, b)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
         super::neon::EmulatedNeon.aes_enc(state, round_key)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
         super::neon::EmulatedNeon.aes_mix_columns(state)
     }

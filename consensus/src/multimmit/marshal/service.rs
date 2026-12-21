@@ -363,7 +363,10 @@ where
                         buffer,
                     },
                 )?;
-                ledger.run().await
+                match ledger.run().await {
+                    Err(Error::Closed) => Ok(()),
+                    result => result,
+                }
             });
         (
             mailbox,

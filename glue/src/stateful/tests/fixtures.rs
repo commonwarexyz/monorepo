@@ -340,7 +340,7 @@ pub(crate) async fn marshal_fixture_with_floor(
 
 /// Initializes a started marshal actor that delivers blocks to `reporter`.
 pub(crate) async fn marshal_fixture_with_reporter<R>(
-    context: deterministic::Context,
+    context: impl CryptoRng + Spawner + Metrics + Clock + Storage,
     prefix: &str,
     scheme: TestScheme,
     max_pending_acks: NonZeroUsize,
