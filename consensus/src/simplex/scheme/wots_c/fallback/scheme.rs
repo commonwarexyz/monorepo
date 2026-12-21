@@ -48,8 +48,8 @@ pub struct Scheme<
     epoch: Epoch,
     policy: Policy,
     committee_size: NonZeroU32,
-    pub(super) wots: Wots<P, V, E>,
-    pub(super) fallback: Arc<Fallback<P, K>>,
+    pub(in super::super) wots: Wots<P, V, E>,
+    pub(in super::super) fallback: Arc<Fallback<P, K>>,
     pub(super) assigned: Option<SharedSigner<P, V, E>>,
 }
 
@@ -82,6 +82,18 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
     /// verification-only instances have no signing counter.
     pub fn next_slot(&self) -> Option<u64> {
         self.wots.next_slot()
+    }
+
+    /// Restores a local WOTS+C slot. Only a counter needs to retain the
+    /// journal section after the view retires.
+    pub(in super::super) fn recover_slot(&self, slot: u32) -> Option<u64> {
+        if let Some(signer) = &self.assigned {
+            signer.lock().mark_spent(slot);
+            return None;
+        }
+        let slot = u64::from(slot);
+        self.wots.recover_slot(slot);
+        Some(slot)
     }
 
     fn new(
@@ -292,18 +304,10 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> StatefulSigner
         let proof = signature
             .get()
             .expect("the journaled signature must decode");
-        let Proof::Wots(vote) = proof else {
-            return None;
-        };
-
-        // Only a counter needs to pin a journal section after its view retires.
-        if let Some(signer) = &self.assigned {
-            signer.lock().mark_spent(vote.slot);
-            return None;
+        match proof {
+            Proof::Wots(vote) => self.recover_slot(vote.slot),
+            Proof::Fallback(_) => None,
         }
-        let slot = u64::from(vote.slot);
-        self.wots.recover_slot(slot);
-        Some(slot)
     }
 }
 

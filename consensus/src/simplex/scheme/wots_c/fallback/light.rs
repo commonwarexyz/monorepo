@@ -29,12 +29,12 @@ use std::{fmt::Debug, marker::PhantomData};
 /// Fallback votes and the ordered keys authenticated by the checkpoint.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct FallbackProof<P: PublicKey, F: PublicKey> {
-    keys: BiMap<P, F>,
-    certificate: individual::Certificate<F::Signature>,
+    pub(in super::super) keys: BiMap<P, F>,
+    pub(in super::super) certificate: individual::Certificate<F::Signature>,
 }
 
 impl<P: PublicKey, F: PublicKey> FallbackProof<P, F> {
-    fn max_encode_size(participants: u32) -> usize {
+    pub(in super::super) fn max_encode_size(participants: u32) -> usize {
         Map::<P, F>::max_encode_size(participants as usize, F::SIZE)
             + individual::Certificate::<F::Signature>::max_encode_size(participants)
     }
@@ -133,14 +133,14 @@ pub struct LightVerifier<
 > {
     epoch: Epoch,
     policy: Policy,
-    wots: super::super::LightVerifier<P, V, E>,
+    pub(in super::super) wots: super::super::LightVerifier<P, V, E>,
     keys: [u8; 32],
     fallback_ns: Namespace,
     _key: PhantomData<F>,
 }
 
 impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V, E, F> {
-    fn verify_fallback<D: Digest>(
+    pub(in super::super) fn verify_fallback<D: Digest>(
         &self,
         subject: Subject<'_, D>,
         proof: &FallbackProof<P, F>,

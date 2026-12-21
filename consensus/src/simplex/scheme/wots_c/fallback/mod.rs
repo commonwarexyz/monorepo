@@ -79,7 +79,8 @@ use commonware_utils::ordered::BiMap;
 pub use light::{FallbackProof, LightVerifier, Prover};
 pub use proof::{Certificate, Proof};
 pub use scheme::Scheme;
-use stateless::{Part, Scheme as Fallback};
+use stateless::Part;
+pub(super) use stateless::Scheme as Fallback;
 use std::fmt::Debug;
 
 mod stateless {
@@ -105,7 +106,9 @@ mod stateless {
     );
 
     impl<P: commonware_utils::Array, K: Key> Scheme<P, K> {
-        pub(super) const fn keys(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
+        pub(in super::super) const fn keys(
+            &self,
+        ) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
             &self.generic.participants
         }
     }
@@ -114,7 +117,7 @@ mod stateless {
 const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK";
 
 /// The fallback key commitment follows the same identity order as the WOTS+C roots.
-fn key_commitment<P: PublicKey, F: PublicKey>(keys: &BiMap<P, F>) -> [u8; 32] {
+pub(super) fn key_commitment<P: PublicKey, F: PublicKey>(keys: &BiMap<P, F>) -> [u8; 32] {
     Sha256::hash(&[
         b"_COMMONWARE_CONSENSUS_SIMPLEX_FALLBACK_KEYS",
         &keys.encode(),
@@ -150,13 +153,13 @@ pub enum Policy {
 }
 
 #[derive(Clone, Copy)]
-struct Route {
+pub(super) struct Route {
     policy: Policy,
-    assigned: Option<u32>,
+    pub(super) assigned: Option<u32>,
 }
 
 impl Route {
-    fn new<E: EpochConfig, D: Digest>(
+    pub(super) fn new<E: EpochConfig, D: Digest>(
         policy: Policy,
         epoch: Epoch,
         subject: Subject<'_, D>,

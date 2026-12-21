@@ -119,6 +119,8 @@ use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 
+pub mod quasi;
+
 /// Binds each subtree parent to its position and the epoch label.
 const DOMAIN_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_NODE";
 
@@ -827,6 +829,23 @@ impl<V: Variant, E: EpochConfig> Write for VoteSignature<V, E> {
     }
 }
 
+fn try_path<V: Variant, E: EpochConfig, T>(
+    mut next: impl FnMut() -> Result<PublicKey<V>, T>,
+) -> Result<E::Path<PublicKey<V>>, T> {
+    // The array builder needs every element even after the first read fails.
+    let mut error = None;
+    let path = E::build_path(|_| {
+        if error.is_some() {
+            return PublicKey::zero();
+        }
+        next().unwrap_or_else(|e| {
+            error = Some(e);
+            PublicKey::zero()
+        })
+    });
+    error.map_or(Ok(path), Err)
+}
+
 impl<V: Variant, E: EpochConfig> Read for VoteSignature<V, E> {
     type Cfg = ();
 
@@ -840,22 +859,7 @@ impl<V: Variant, E: EpochConfig> Read for VoteSignature<V, E> {
             ));
         }
         let signature = Signature::read(buf)?;
-        let mut err = None;
-        let path = E::build_path(|_| {
-            if err.is_some() {
-                return PublicKey::zero();
-            }
-            match PublicKey::read(buf) {
-                Ok(node) => node,
-                Err(e) => {
-                    err = Some(e);
-                    PublicKey::zero()
-                }
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
+        let path = try_path::<V, E, _>(|| PublicKey::read(buf))?;
         Ok(Self {
             slot,
             signature,
@@ -875,22 +879,7 @@ impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for VoteSignature<V, E
         let max_slot = (E::SLOTS - 1) as u32;
         let slot = u.int_in_range(0..=max_slot)?;
         let signature = u.arbitrary()?;
-        let mut err = None;
-        let path = E::build_path(|_| {
-            if err.is_some() {
-                return PublicKey::zero();
-            }
-            match u.arbitrary() {
-                Ok(node) => node,
-                Err(e) => {
-                    err = Some(e);
-                    PublicKey::zero()
-                }
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
+        let path = try_path::<V, E, _>(|| u.arbitrary())?;
         Ok(Self {
             slot,
             signature,
@@ -2522,17 +2511,23 @@ pub struct LightClientVerifier<P: IdentityPublicKey, V: Variant, E: EpochConfig,
     _phantom: PhantomData<(P, V, E)>,
 }
 
-type LightVoteCheckItem<'a, P, V, E> = (
+// A shared upper path leaves each signer with only an identity and a label.
+type LightVoteCheckItem<'a, P, V, E, R = E> = (
     u32,
-    &'a SignerProof<P, E>,
+    &'a SignerProof<P, R>,
     [u8; 32],
     &'a VoteSignature<V, E>,
 );
 
 /// Recovers a validator leaf per vote. A failed key recovery or invalid path shape leaves its
 /// position empty.
-fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
-    chunk: &[LightVoteCheckItem<'_, P, V, E>],
+fn recover_validator_leaves_chunk<
+    P: IdentityPublicKey,
+    V: Variant,
+    E: EpochConfig,
+    R: EpochConfig,
+>(
+    chunk: &[LightVoteCheckItem<'_, P, V, E, R>],
 ) -> Vec<Option<(u32, [u8; 32])>> {
     // Recover one-time keys together and retain the signer order from the bitmap.
     let mut rec_inputs = Vec::with_capacity(chunk.len());
@@ -2631,7 +2626,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     ) -> bool {
         // Match the vote and proof counts to the signer bitmap before recovering keys.
         let mut items = Vec::with_capacity(certificate.signatures.len());
-        if !self.collect_light_votes::<F>(subject, certificate, proof, &mut items) {
+        if !self.collect_light_votes::<F, E>(subject, certificate, proof, &mut items) {
             return false;
         }
 
@@ -2659,7 +2654,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             .into_iter()
             .map(|(subject, certificate, proof)| {
                 let span = collect_vote_range(&mut items, |items| {
-                    self.collect_light_votes::<F>(subject, certificate, proof, items)
+                    self.collect_light_votes::<F, E>(subject, certificate, proof, items)
                 });
                 (span, &proof.validator_proof)
             })
@@ -2683,12 +2678,12 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
         })
     }
 
-    fn collect_light_votes<'a, F: Faults>(
+    fn collect_light_votes<'a, F: Faults, R: EpochConfig>(
         &self,
         subject: impl Subject<Namespace = N>,
         certificate: &'a Certificate<V, E>,
-        proof: &'a CertificateProof<P, E>,
-        out: &mut Vec<LightVoteCheckItem<'a, P, V, E>>,
+        proof: &'a CertificateProof<P, R>,
+        out: &mut Vec<LightVoteCheckItem<'a, P, V, E, R>>,
     ) -> bool {
         // The bitmap must cover the committee and identify at least a quorum. Each set bit needs
         // one vote and one proof.
@@ -2701,7 +2696,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             return false;
         }
 
-        let expected_roots_depth = roots_tree_depth::<E>();
+        let expected_roots_depth = roots_tree_depth::<R>();
         let ns = subject.namespace(&self.namespace);
         let msg = subject.message();
 

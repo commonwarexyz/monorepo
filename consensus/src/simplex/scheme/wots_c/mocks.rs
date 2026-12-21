@@ -3,6 +3,7 @@
 use super::{
     Scheme,
     fallback::{Policy, Scheme as WithFallback},
+    quasi::{Config, Scheme as Quasi},
 };
 use crate::types::Epoch;
 use commonware_cryptography::{
@@ -15,7 +16,8 @@ use commonware_cryptography_wots_c::{
     consensus::{EpochConfig, EpochRoots, EpochTree},
 };
 use commonware_math::algebra::Random;
-use commonware_utils::ordered::BiMap;
+use commonware_parallel::Sequential;
+use commonware_utils::ordered::{BiMap, Map};
 use rand_core::CryptoRng;
 use std::fmt::Debug;
 
@@ -124,5 +126,59 @@ pub fn fallback<V: Variant, E: EpochConfig, K: Signer + Debug, R: CryptoRng>(
         schemes,
         verifier: WithFallback::verifier(namespace, epoch, policy, roots, keys)
             .expect("matching committee"),
+    }
+}
+
+/// Builds an assigned QUASI committee with one decision key per view.
+///
+/// Use small layouts for simulations. The fixture prepares every validator's
+/// private trees and authenticates the complete registration before signing.
+pub fn quasi<V: Variant, E: EpochConfig, Q: EpochConfig, K: Signer + Debug, R: CryptoRng>(
+    rng: &mut R,
+    namespace: &[u8],
+    epoch: Epoch,
+    n: u32,
+) -> Fixture<Quasi<PublicKey, V, E, Q, K>> {
+    // Freeze the identity order before deriving either family of one-time keys.
+    let mut private_keys: Vec<_> = (0..n).map(|_| PrivateKey::random(&mut *rng)).collect();
+    private_keys.sort_by_key(Signer::public_key);
+    let participants: Vec<_> = private_keys.iter().map(Signer::public_key).collect();
+    let secrets: Vec<_> = (0..n).map(|_| K::random(&mut *rng)).collect();
+    let keys = BiMap::try_from(
+        participants
+            .iter()
+            .cloned()
+            .zip(secrets.iter().map(Signer::public_key))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let config = Config::<PublicKey, V, E, Q, K>::new(namespace, epoch, keys)
+        .expect("compatible layouts and committee size");
+
+    // Each member signs only its own registration.
+    let mut registrations = Vec::new();
+    let mut trees = Vec::new();
+    for (identity, name) in private_keys.iter().zip(&participants) {
+        let mut seed = [0; SEED_LEN];
+        rng.fill_bytes(&mut seed);
+        let local = config.prepare(name, seed, &Sequential).unwrap();
+        registrations.push((name.clone(), config.register(identity, &local).unwrap()));
+        trees.push(local);
+    }
+
+    // Install all local keys against the same public registry.
+    let committee = config
+        .committee(Map::try_from(registrations).unwrap(), &Sequential)
+        .unwrap();
+    let schemes = trees
+        .into_iter()
+        .zip(secrets)
+        .map(|(local, key)| committee.clone().signer(local, key).unwrap())
+        .collect();
+    Fixture {
+        participants,
+        private_keys,
+        schemes,
+        verifier: committee.verifier(),
     }
 }

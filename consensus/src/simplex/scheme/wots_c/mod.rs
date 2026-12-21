@@ -2,6 +2,7 @@
 //!
 //! [Scheme] spends keys in signing order. [fallback::Scheme] adds a registered
 //! stateless key and can assign one-time keys by view or in signing order.
+//! [quasi::Scheme] uses assigned slots and compresses decision certificates.
 //!
 //! Votes are attributable and support batch verification. Each validator registers `E::NUM_ROOTS`
 //! Merkle roots for an epoch. The full tree covers `E::SLOTS` one-time keys. A WOTS+C vote
@@ -15,6 +16,7 @@
 //! the next epoch boundary. Use [fallback] to continue voting after exhaustion.
 
 pub mod fallback;
+pub mod quasi;
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_codec::{Buf, Error};

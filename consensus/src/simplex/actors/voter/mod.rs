@@ -15518,6 +15518,165 @@ mod tests {
         });
     }
 
+    /// Both halves of a QUASI decision follow the signed vote through a crash.
+    #[test_traced("WARN")]
+    fn wots_c_quasi_recovers_one_decision_per_view() {
+        let epoch = Epoch::new(333);
+        let first = Round::new(epoch, View::new(1));
+        let fixture = || {
+            wots_c::quasi::fixture::<
+                WotsCBlake3W16,
+                TreeLayout<1, 2>,
+                TreeLayout<1, 1>,
+                commonware_cryptography::ed25519::PrivateKey,
+                _,
+            >(&mut TestRng::new(42), b"quasi_restart", epoch, 100)
+        };
+        let options = || VoterOptions {
+            stall_proposals: true,
+            timeout_retry: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        // Crash with the timeout signed and its journal sync still pending.
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        let ((), checkpoint) = runner.start_and_recover(async |context| {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = fixture();
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let pending = PendingSyncs::default();
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &DelayedSyncContext {
+                    inner: context.child("voter"),
+                    pending: pending.clone(),
+                },
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                options(),
+            )
+            .await;
+            assert!(matches!(
+                batcher.recv().await.unwrap(),
+                batcher::Message::Update { .. }
+            ));
+            pending.arm();
+            let sync = next_pending_sync(&pending);
+            mailbox.timeout(first, TimeoutReason::LeaderNullify);
+            sync.blocked.await.unwrap();
+            assert!(batcher.try_recv().is_err());
+            let conflict = Proposal::new(first, View::zero(), Sha256::hash(&[b"conflict"]));
+            assert!(Finalize::sign(&schemes[0], conflict).is_none());
+        });
+
+        // A lost unpublished vote can be signed again. A retained one is retried.
+        let (signed, checkpoint) =
+            deterministic::Runner::from(checkpoint).start_and_recover(async |context| {
+                let Fixture {
+                    participants,
+                    schemes,
+                    verifier,
+                    ..
+                } = fixture();
+                let oracle = start_test_network_with_peers(
+                    context.child("network"),
+                    participants.clone(),
+                    true,
+                )
+                .await;
+                let (_mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                    &context,
+                    &oracle,
+                    &participants,
+                    &schemes,
+                    RoundRobin::<Sha256>::default(),
+                    options(),
+                )
+                .await;
+                let Vote::Nullify(timeout) = next_wots_vote(&mut batcher).await else {
+                    panic!("expected a timeout in view 1");
+                };
+                assert_eq!(timeout.round, first);
+                assert!(timeout.verify::<_, Sha256Digest>(&mut test_rng(), &verifier, &Sequential));
+                timeout.encode()
+            });
+
+        // A durable timeout owns both keys across restart. Its exact bytes complete a quorum.
+        deterministic::Runner::from(checkpoint).start(async |mut context| {
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = fixture();
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                options(),
+            )
+            .await;
+            let Vote::Nullify(retry) = next_wots_vote(&mut batcher).await else {
+                panic!("expected the journaled timeout");
+            };
+            assert_eq!(retry.encode(), signed);
+            let conflict = Proposal::new(first, View::zero(), Sha256::hash(&[b"conflict"]));
+            assert!(Finalize::sign(&schemes[0], conflict).is_none());
+            let mut timeouts = vec![retry];
+            timeouts.extend(
+                schemes[1..67]
+                    .iter()
+                    .map(|s| Nullify::sign::<Sha256Digest>(s, first).unwrap()),
+            );
+            let skip =
+                Nullification::from_nullifies(&verifier, non_empty![@&timeouts], &Sequential)
+                    .unwrap();
+            assert!(skip.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
+            mailbox.recovered(Certificate::Nullification(skip));
+
+            // Certification of the next proposal releases its own decision key.
+            let proposal = Proposal::new(
+                Round::new(epoch, View::new(2)),
+                View::zero(),
+                Sha256::hash(&[b"next"]),
+            );
+            let (_, notarization) = build_notarization(&schemes[1..], &proposal, 67);
+            assert!(notarization.verify(&mut context, &verifier, &Sequential));
+            mailbox.recovered(Certificate::Notarization(notarization));
+            let local = loop {
+                match next_wots_vote(&mut batcher).await {
+                    Vote::Finalize(v) => break v,
+                    Vote::Notarize(_) => {}
+                    Vote::Nullify(v) if v.round == first => {}
+                    Vote::Nullify(_) => panic!("timed out before certification"),
+                }
+            };
+            assert_eq!(local.proposal, proposal);
+            assert!(local.verify(&mut context, &verifier, &Sequential));
+            let mut votes = vec![local];
+            votes.extend(
+                schemes[1..67]
+                    .iter()
+                    .map(|s| Finalize::sign(s, proposal.clone()).unwrap()),
+            );
+            let proof =
+                Finalization::from_finalizes(&verifier, non_empty![@&votes], &Sequential).unwrap();
+            assert!(matches!(&proof.certificate, wots_c::quasi::Proof::Decision(d) if d.slot == 1));
+            assert!(proof.verify(&mut context, &verifier, &Sequential));
+        });
+    }
+
     #[test_traced("WARN")]
     fn test_wots_c_peer_certificates_preserve_last_signed_vote() {
         // Keep the peer signers across the crash. Only the local signer restarts.

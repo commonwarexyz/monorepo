@@ -1,3 +1,15 @@
+["commonware_cryptography_wots_c::consensus::quasi::tests::conformance::CodecConformance<RowCertificate<ed25519::PublicKey,WotsCBlake3W512,\nLayout>>"]
+n_cases = 64
+hash = "afcc2b9bbc5fde02360798e1eb9285ced3775ee46b678cdaf48a113e11378463"
+
+["commonware_cryptography_wots_c::consensus::quasi::tests::conformance::CodecConformance<RowPath<Layout>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_wots_c::consensus::quasi::tests::conformance::CodecConformance<Share<WotsCBlake3W512,Layout>>"]
+n_cases = 64
+hash = "cc0a895264799208f3e8830992e24a22b7e5052d60a21a3366609d310849a285"
+
 ["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<Certificate<WotsCBlake3W256,Epoch2p4Roots2>>"]
 n_cases = 64
 hash = "2f542c4e827e82c4713dc3992e27067a03eefab4f8c4c35c12d6fb9e7b2c01c8"

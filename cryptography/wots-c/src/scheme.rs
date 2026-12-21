@@ -558,7 +558,7 @@ fn derive_chain_starts<V: Variant>(
 
 /// Encodes `(chain_idx, pos)` into a unique 32-bit step tweak (`chain_idx < 32`, `pos < W <= 512`).
 #[inline(always)]
-const fn chain_tweak(chain: usize, pos: u32) -> u32 {
+pub(crate) const fn chain_tweak(chain: usize, pos: u32) -> u32 {
     ((chain as u32) << 16) | pos
 }
 

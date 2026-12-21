@@ -422,6 +422,38 @@ hash = "7c8abec5fbca26917b2723ea533bdcc2a2b07e8bc7709ea50018e891b323127d"
 n_cases = 64
 hash = "128a1c57d968a3e908c5483fefe7463143d756279070092679a1003b77c68b2b"
 
+["commonware_consensus::simplex::scheme::wots_c::quasi::tests::conformance::CodecConformance<Artifact<Full,Hash>>"]
+n_cases = 64
+hash = "ec1d87db2863f4d2af1b52984d909f567ff01c6855f2f75a01d10158939fc84a"
+
+["commonware_consensus::simplex::scheme::wots_c::quasi::tests::conformance::CodecConformance<CompactProof>"]
+n_cases = 64
+hash = "bd7b050583361422978c815fba800c321374f2cddac53336737c27dcadfe5517"
+
+["commonware_consensus::simplex::scheme::wots_c::quasi::tests::conformance::CodecConformance<Decision<Fast,Split>>"]
+n_cases = 64
+hash = "c81f3a277d4c110a0272842c0c271bd7eb5d6021a73fa1594acc5295a89cc050"
+
+["commonware_consensus::simplex::scheme::wots_c::quasi::tests::conformance::CodecConformance<DecisionProof<Fast,Split>>"]
+n_cases = 64
+hash = "451726b5c62260174da295d0a4b80b3406a4c164553068a2c2b8803b7a6c42a4"
+
+["commonware_consensus::simplex::scheme::wots_c::quasi::tests::conformance::CodecConformance<FullCertificate>"]
+n_cases = 64
+hash = "f756d8c75d069a739d42ee49fb5d438f38fdd24e30df3024336d3adc962a0dca"
+
+["commonware_consensus::simplex::scheme::wots_c::quasi::tests::conformance::CodecConformance<Registration<PublicKey,Fast,Votes,Split>>"]
+n_cases = 64
+hash = "9d1b4a26e987259e99eadbaa9e9b0d0cf7f4e3ac8c886e764a803c2602e4a72b"
+
+["commonware_consensus::simplex::scheme::wots_c::quasi::tests::conformance::CodecConformance<Signature>"]
+n_cases = 64
+hash = "e74721ef34df611d988b9cc8b76676b3e03a5e4a06f1dd0b8926e4b58fa3f1e0"
+
+["commonware_consensus::simplex::scheme::wots_c::quasi::tests::conformance::CodecConformance<SignedDecision<Fast,Votes,Split>>"]
+n_cases = 64
+hash = "61515b5c45707feb4f50c97e59512ea1e0703b5cf1b89b4587db54aa6ccbdef9"
+
 ["commonware_consensus::simplex::types::tests::conformance::CodecConformance<Activity<Scheme,Sha256Digest>>"]
 n_cases = 65536
 hash = "e65856d6552c849b4a0aca45f794e17968cf18cda7f93e7d1ecab3dbd3958b51"

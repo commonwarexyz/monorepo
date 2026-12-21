@@ -599,6 +599,10 @@
 //! Counter            next slot throughout the window              either key
 //! ```
 //!
+//! [scheme::wots_c::quasi] adapts QUASI to the Assigned schedule. Notarizations retain
+//! full signatures. Finalize and Nullify votes add one share each, and their certificates
+//! carry just the shares and paths. The original votes remain individual fault evidence.
+//!
 //! ### [scheme::bls12381_threshold]
 //!
 //! [scheme::bls12381_threshold] employs threshold cryptography (BLS12-381 threshold signatures with a `2f+1` of `3f+1` quorum)
