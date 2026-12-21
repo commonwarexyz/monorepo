@@ -344,9 +344,6 @@ pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::
 /// holds one instance of each role scheme for an epoch. Every role must be constructed over the
 /// same ordered set of [`Self::Name`] identities.
 ///
-/// Each role uses fixed-width signatures. Sealing needs the exact size of every
-/// missing producer signature before it can fence the epoch partition.
-///
 /// # Security
 ///
 /// - Key registration for [`Self::Ordinary`] must rule out rogue-key attacks when bundling
@@ -358,6 +355,9 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     type Name: Array;
 
     /// Signs blocks and view messages and bundles the attestations for V-QCs and L-QCs.
+    ///
+    /// Sealing needs the exact width of each missing producer signature to check the
+    /// export size before fencing the epoch partition.
     type Ordinary: for<'a> Bundler<
             Name = Self::Name,
             Signature: FixedSize,
@@ -368,7 +368,6 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     type Da: for<'a> certificate::Scheme<
             Name = Self::Name,
             Faults = Available,
-            Signature: FixedSize,
             Subject<'a, RoleDigest> = &'a DaSubject,
         >;
 
@@ -376,7 +375,6 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     type Nullify: for<'a> certificate::Scheme<
             Name = Self::Name,
             Faults = NullifyFaults,
-            Signature: FixedSize,
             Subject<'a, RoleDigest> = &'a NullifySubject,
         >;
 
