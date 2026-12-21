@@ -8,8 +8,9 @@
 //! # Persistence
 //!
 //! Only the operations and the frontier are durable. The frontier is one metadata record holding
-//! the durable boundary and the digests pinned there. Startup replays the retained operations to
-//! rebuild the Merkle digests kept in memory.
+//! the durable boundary and the digests pinned there. Startup and region fills hash each
+//! item's stored encoding. Verifiers re-encode the items returned with a proof, so decoding
+//! and re-encoding an item must reproduce its stored bytes.
 //!
 //! ```text
 //!             pins     resident nodes, at or above the resident height
@@ -1921,7 +1922,7 @@ pub(crate) async fn pinned_nodes_from_frontier<F, E, C, H, S>(
 where
     F: Family,
     E: Context,
-    C: Contiguous<Item: EncodeShared>,
+    C: Contiguous,
     H: Hasher,
     S: Strategy,
 {

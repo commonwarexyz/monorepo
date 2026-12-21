@@ -101,7 +101,9 @@ use crate::{
     view::{Latest, Publisher},
 };
 use bytes::Bytes;
-use commonware_codec::{Codec, CodecShared, Copying, Encode as _, varint::MAX_U32_VARINT_SIZE};
+use commonware_codec::{
+    Codec, CodecShared, Copying, Encode as _, Read, varint::MAX_U32_VARINT_SIZE,
+};
 use commonware_runtime::{
     Blob, Buf, Error as RError, Handle, IoBuf, Metrics, ReadOptions, Storage,
     buffer::paged::{CacheRef, Replay as BlobReplay, Sealed, Writer},
@@ -873,6 +875,14 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
     /// Errors while mutating storage to repair a section end the replay. Dropping a pending call
     /// also ends it. The next call returns [Error::ReplayInterrupted] and [Self::finish] fails.
     pub async fn next(&mut self) -> Option<Result<(u64, u64, u32, V), Error>> {
+        self.next_as::<V>(|cfg| cfg).await
+    }
+
+    /// Read a projection of one complete frame under the same recovery rules as [Self::next].
+    pub(crate) async fn next_as<T: Read>(
+        &mut self,
+        config: impl FnOnce(&V::Cfg) -> &T::Cfg,
+    ) -> Option<Result<(u64, u64, u32, T), Error>> {
         if self.in_progress {
             self.in_progress = false;
             self.repairing = false;
@@ -882,12 +892,15 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
 
         // Leave this set if the future is dropped at any await in the replay.
         self.in_progress = true;
-        let result = self.next_inner().await;
+        let result = self.next_inner::<T>(config).await;
         self.in_progress = false;
         result
     }
 
-    async fn next_inner(&mut self) -> Option<Result<(u64, u64, u32, V), Error>> {
+    async fn next_inner<T: Read>(
+        &mut self,
+        config: impl FnOnce(&V::Cfg) -> &T::Cfg,
+    ) -> Option<Result<(u64, u64, u32, T), Error>> {
         // A failed storage repair may have dropped its writer. Stop after its error.
         if self.repairing {
             self.repairing = false;
@@ -974,9 +987,9 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
                     return self.fail(Error::OffsetOverflow);
                 }
             };
-            match decode_item::<V>(
+            match decode_item::<T>(
                 Limited::new(&mut current.reader, item_size),
-                &self.journal.codec_config,
+                config(&self.journal.codec_config),
                 self.journal.compression.is_some(),
             ) {
                 Ok(decoded) => {
@@ -999,7 +1012,7 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
     }
 
     /// Records a yielded error, which is fatal to the journal.
-    const fn fail(&mut self, err: Error) -> Option<Result<(u64, u64, u32, V), Error>> {
+    const fn fail<T>(&mut self, err: Error) -> Option<Result<(u64, u64, u32, T), Error>> {
         self.errored = true;
         Some(Err(err))
     }
