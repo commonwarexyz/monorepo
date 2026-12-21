@@ -91,11 +91,11 @@ use crate::{
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read,
-    ReadExt, Write, types::lazy::Lazy, varint::UInt,
+    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeSize, Error as CodecError, FixedSize,
+    RangeCfg, Read, ReadExt, Write, types::lazy::Lazy, varint::UInt,
 };
 use commonware_cryptography::{
-    Hasher as _, PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
+    Digest as _, Hasher as _, PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
     certificate::{
         AssemblyError, Attestation, Attester, Namespace, Signers, Subject, Verification,
     },
@@ -1861,9 +1861,12 @@ fn max_validator_proof_hashes(max_participants: usize, signers: usize) -> usize 
         })
 }
 
+// Proofs encode each sibling in 32 bytes regardless of the hash family.
+type Sibling = [u8; 32];
+
 #[inline]
-fn hash_root_leaf<V: Variant>(root_idx: u32, root: &[u8]) -> [u8; 32] {
-    V::Hasher::hash(&[DOMAIN_LC_ROOT_LEAF, &root_idx.to_le_bytes(), &root[..V::N]]).into()
+fn hash_root_leaf<V: Variant>(root_idx: u32, root: &[u8]) -> V::Digest {
+    V::Hasher::hash(&[DOMAIN_LC_ROOT_LEAF, &root_idx.to_le_bytes(), &root[..V::N]])
 }
 
 #[inline]
@@ -1871,10 +1874,10 @@ fn hash_upper_node<V: Variant>(
     domain: &[u8],
     height: u8,
     node_idx: u32,
-    left: &[u8; 32],
-    right: &[u8; 32],
-) -> [u8; 32] {
-    V::Hasher::hash(&[domain, &[height], &node_idx.to_le_bytes(), left, right]).into()
+    left: &V::Digest,
+    right: &V::Digest,
+) -> V::Digest {
+    V::Hasher::hash(&[domain, &[height], &node_idx.to_le_bytes(), left, right])
 }
 
 #[inline]
@@ -1882,8 +1885,8 @@ fn hash_validator_leaf<P: IdentityPublicKey, V: Variant>(
     participant_idx: u32,
     identity: &P,
     label: &Label,
-    roots_root: &[u8; 32],
-) -> [u8; 32] {
+    roots_root: &V::Digest,
+) -> V::Digest {
     // Length-prefix the identity separately from its label and root commitment.
     let id_bytes = identity.encode();
     let mut prefix = [0u8; 10];
@@ -1900,18 +1903,17 @@ fn hash_validator_leaf<P: IdentityPublicKey, V: Variant>(
         label,
         roots_root,
     ])
-    .into()
 }
 
 #[inline]
-fn hash_empty_validator_leaf<V: Variant>(leaf_idx: u32) -> [u8; 32] {
-    V::Hasher::hash(&[DOMAIN_LC_EMPTY_LEAF, &leaf_idx.to_le_bytes()]).into()
+fn hash_empty_validator_leaf<V: Variant>(leaf_idx: u32) -> V::Digest {
+    V::Hasher::hash(&[DOMAIN_LC_EMPTY_LEAF, &leaf_idx.to_le_bytes()])
 }
 
 #[inline]
 fn hash_super_root<V: Variant, E: EpochConfig>(
     participants: NonZeroU32,
-    validator_tree_root: &[u8; 32],
+    validator_tree_root: &V::Digest,
 ) -> EpochSuperRoot {
     let params = const { parameters::<V, E>() };
     EpochSuperRoot(
@@ -1932,10 +1934,10 @@ fn hash_super_root<V: Variant, E: EpochConfig>(
 ///            unused   parents      leaves
 ///   root = nodes[1]
 /// ```
-fn build_binary_tree<V: Variant>(domain: &[u8], leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
+fn build_binary_tree<V: Variant>(domain: &[u8], leaves: &[V::Digest]) -> Vec<V::Digest> {
     let m = leaves.len();
     debug_assert!(m.is_power_of_two());
-    let mut nodes = vec![[0u8; 32]; 2 * m];
+    let mut nodes = vec![V::Digest::EMPTY; 2 * m];
     nodes[m..].copy_from_slice(leaves);
     let depth = m.trailing_zeros() as usize;
 
@@ -1953,13 +1955,13 @@ fn build_binary_tree<V: Variant>(domain: &[u8], leaves: &[[u8; 32]]) -> Vec<[u8;
     nodes
 }
 
-fn extract_single_proof(tree: &[[u8; 32]], leaf_idx: usize) -> Vec<[u8; 32]> {
+fn extract_single_proof<V: Variant>(tree: &[V::Digest], leaf_idx: usize) -> Vec<Sibling> {
     let m = tree.len() / 2;
     let depth = m.trailing_zeros() as usize;
     let mut path = Vec::with_capacity(depth);
     let mut k = m + leaf_idx;
     for _ in 0..depth {
-        path.push(tree[k ^ 1]);
+        path.push(tree[k ^ 1].into());
         k >>= 1;
     }
     path
@@ -1967,24 +1969,25 @@ fn extract_single_proof(tree: &[[u8; 32]], leaf_idx: usize) -> Vec<[u8; 32]> {
 
 fn eval_single_proof<V: Variant>(
     domain: &[u8],
-    mut cur: [u8; 32],
+    mut cur: V::Digest,
     mut idx: u32,
-    path: &[[u8; 32]],
-) -> [u8; 32] {
-    for (h, sib) in path.iter().enumerate() {
+    path: &[Sibling],
+) -> Option<V::Digest> {
+    for (h, &bytes) in path.iter().enumerate() {
+        let sib = V::Digest::decode_fixed(bytes).ok()?;
         let is_right = (idx & 1) == 1;
         idx >>= 1;
         cur = if is_right {
-            hash_upper_node::<V>(domain, (h + 1) as u8, idx, sib, &cur)
+            hash_upper_node::<V>(domain, (h + 1) as u8, idx, &sib, &cur)
         } else {
-            hash_upper_node::<V>(domain, (h + 1) as u8, idx, &cur, sib)
+            hash_upper_node::<V>(domain, (h + 1) as u8, idx, &cur, &sib)
         };
     }
-    cur
+    Some(cur)
 }
 
 /// Generates a canonical deduplicated Merkle multiproof for strictly ascending leaf `indices`.
-fn prove_validator_multiproof(tree: &[[u8; 32]], indices: &[u32]) -> Vec<[u8; 32]> {
+fn prove_validator_multiproof<V: Variant>(tree: &[V::Digest], indices: &[u32]) -> Vec<Sibling> {
     let m = tree.len() / 2;
     let depth = m.trailing_zeros() as usize;
     let mut cur: Vec<u32> = indices.to_vec();
@@ -2005,7 +2008,7 @@ fn prove_validator_multiproof(tree: &[[u8; 32]], indices: &[u32]) -> Vec<[u8; 32
                 next.push(idx >> 1);
                 i += 2;
             } else {
-                proof.push(tree[level_start + ((idx as usize) ^ 1)]);
+                proof.push(tree[level_start + ((idx as usize) ^ 1)].into());
                 next.push(idx >> 1);
                 i += 1;
             }
@@ -2019,9 +2022,9 @@ fn prove_validator_multiproof(tree: &[[u8; 32]], indices: &[u32]) -> Vec<[u8; 32
 /// is missing, the paths do not converge or the proof has too few or too many siblings.
 fn verify_validator_multiproof<V: Variant>(
     depth: usize,
-    leaves: &[Option<(u32, [u8; 32])>],
-    proof: &[[u8; 32]],
-) -> Option<[u8; 32]> {
+    leaves: &[Option<(u32, V::Digest)>],
+    proof: &[Sibling],
+) -> Option<V::Digest> {
     // An empty set or a failed vote cannot authenticate the committee root.
     if leaves.is_empty() {
         return None;
@@ -2048,11 +2051,11 @@ fn verify_validator_multiproof<V: Variant>(
                 next.push((idx >> 1, parent));
                 i += 2;
             } else {
-                let sib = proof_iter.next()?;
+                let sib = V::Digest::decode_fixed(*proof_iter.next()?).ok()?;
                 let parent = if (idx & 1) == 0 {
-                    hash_upper_node::<V>(DOMAIN_LC_SUPER_NODE, height, idx >> 1, &hash, sib)
+                    hash_upper_node::<V>(DOMAIN_LC_SUPER_NODE, height, idx >> 1, &hash, &sib)
                 } else {
-                    hash_upper_node::<V>(DOMAIN_LC_SUPER_NODE, height, idx >> 1, sib, &hash)
+                    hash_upper_node::<V>(DOMAIN_LC_SUPER_NODE, height, idx >> 1, &sib, &hash)
                 };
                 next.push((idx >> 1, parent));
                 i += 1;
@@ -2159,7 +2162,7 @@ pub struct SignerProof<P: IdentityPublicKey, E: EpochConfig> {
     pub label: Label,
 
     /// Sibling hashes from the indexed subtree root to the commitment to all registered roots.
-    roots_path: Vec<[u8; 32]>,
+    roots_path: Vec<Sibling>,
 
     /// Fixes the expected depth of the path between registered roots.
     _epoch: PhantomData<E>,
@@ -2167,7 +2170,7 @@ pub struct SignerProof<P: IdentityPublicKey, E: EpochConfig> {
 
 impl<P: IdentityPublicKey, E: EpochConfig> SignerProof<P, E> {
     /// Returns a proof if `roots_path` has one sibling per level of the signer's root tree.
-    pub fn new(identity: P, label: Label, roots_path: Vec<[u8; 32]>) -> Option<Self> {
+    pub fn new(identity: P, label: Label, roots_path: Vec<Sibling>) -> Option<Self> {
         if roots_path.len() != roots_tree_depth::<E>() {
             return None;
         }
@@ -2180,7 +2183,7 @@ impl<P: IdentityPublicKey, E: EpochConfig> SignerProof<P, E> {
     }
 
     /// Returns the Merkle path from the vote's subtree root `R_r` to this validator's root hash.
-    pub fn roots_path(&self) -> &[[u8; 32]] {
+    pub fn roots_path(&self) -> &[Sibling] {
         &self.roots_path
     }
 }
@@ -2212,7 +2215,7 @@ impl<P: IdentityPublicKey, E: EpochConfig> Read for SignerProof<P, E> {
 }
 
 impl<P: IdentityPublicKey, E: EpochConfig> FixedSize for SignerProof<P, E> {
-    const SIZE: usize = P::SIZE + crate::LABEL_LEN + roots_tree_depth::<E>() * 32;
+    const SIZE: usize = P::SIZE + crate::LABEL_LEN + roots_tree_depth::<E>() * Sibling::SIZE;
 }
 
 #[cfg(feature = "arbitrary")]
@@ -2243,7 +2246,7 @@ pub struct CertificateProof<P: IdentityPublicKey, E: EpochConfig> {
     /// Per-signer openings in ascending participant order matching `certificate.signers`.
     pub signers: Vec<SignerProof<P, E>>,
     /// Siblings needed to reconstruct the validator tree from all signing leaves.
-    pub validator_proof: Vec<[u8; 32]>,
+    pub validator_proof: Vec<Sibling>,
 }
 
 impl<P: IdentityPublicKey, E: EpochConfig> Write for CertificateProof<P, E> {
@@ -2393,8 +2396,8 @@ pub struct EpochSuperTree<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
     commitment: EpochCommitment,
     identities: Vec<P>,
     labels: Vec<Label>,
-    root_trees: Vec<Vec<[u8; 32]>>,
-    validator_tree: Vec<[u8; 32]>,
+    root_trees: Vec<Vec<V::Digest>>,
+    validator_tree: Vec<V::Digest>,
     _phantom: PhantomData<(V, E)>,
 }
 
@@ -2421,7 +2424,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
 
         // Commit each validator's roots in subtree order, then bind the result to its identity.
         let built = strategy.map_collect_vec(&entries, |&(idx, id, roots)| {
-            let root_leaves: Vec<[u8; 32]> = roots
+            let root_leaves: Vec<_> = roots
                 .roots()
                 .iter()
                 .enumerate()
@@ -2501,13 +2504,13 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             signers.push(SignerProof {
                 identity: self.identities[idx].clone(),
                 label: self.labels[idx],
-                roots_path: extract_single_proof(&self.root_trees[idx], root_idx),
+                roots_path: extract_single_proof::<V>(&self.root_trees[idx], root_idx),
                 _epoch: PhantomData,
             });
         }
 
         // Combine the validator paths so shared siblings appear only once.
-        let validator_proof = prove_validator_multiproof(&self.validator_tree, &indices);
+        let validator_proof = prove_validator_multiproof::<V>(&self.validator_tree, &indices);
         Some(CertificateProof {
             signers,
             validator_proof,
@@ -2545,7 +2548,7 @@ type LightVoteCheckItem<'a, P, V, E> = (
 /// position empty.
 fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
     chunk: &[LightVoteCheckItem<'_, P, V, E>],
-) -> Vec<Option<(u32, [u8; 32])>> {
+) -> Vec<Option<(u32, V::Digest)>> {
     // Recover one-time keys together and retain the signer order from the bitmap.
     let mut rec_inputs = Vec::with_capacity(chunk.len());
     for &(_, signer_proof, msg_digest, vote) in chunk {
@@ -2575,7 +2578,7 @@ fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConf
                 hash_root_leaf::<V>(root_idx as u32, &r_r[..V::N]),
                 root_idx as u32,
                 signer_proof.roots_path(),
-            );
+            )?;
             let leaf = hash_validator_leaf::<P, V>(
                 idx,
                 &signer_proof.identity,
@@ -2623,7 +2626,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             1usize << (validator_tree_depth(participants) - 1)
         };
         commonware_codec::util::max_items_size(n, SignerProof::<P, E>::SIZE)
-            + commonware_codec::util::max_items_size(max_hashes, 32)
+            + commonware_codec::util::max_items_size(max_hashes, Sibling::SIZE)
     }
 
     /// Upper bound on the encoded size of a [LightCertificate] for `participants` validators.
@@ -2688,7 +2691,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             .collect()
     }
 
-    fn verify_leaves(&self, leaves: &[Option<(u32, [u8; 32])>], proof: &[[u8; 32]]) -> bool {
+    fn verify_leaves(&self, leaves: &[Option<(u32, V::Digest)>], proof: &[Sibling]) -> bool {
         let depth = validator_tree_depth(self.commitment.participants.get());
         verify_validator_multiproof::<V>(depth, leaves, proof).is_some_and(|root| {
             hash_super_root::<V, E>(self.commitment.participants, &root) == self.commitment.root
@@ -3137,8 +3140,8 @@ macro_rules! impl_certificate_wots_c {
 mod tests {
     use super::*;
     use crate::{
-        LABEL_LEN, WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W512, WotsCSha3W16, WotsCSha256W256,
-        WotsCSha256W512,
+        LABEL_LEN, WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W512, WotsCSha3W16, WotsCSha256W16,
+        WotsCSha256W256, WotsCSha256W512,
     };
     use bytes::Bytes;
     use commonware_codec::{Decode as _, Encode as _};
@@ -3864,9 +3867,13 @@ mod tests {
         assert!(EpochCommitment::decode((0u32, root).encode()).is_err());
     }
 
-    #[test]
-    fn light_client_verifies_64_validator_certificate_from_epoch_super_root() {
-        type V = WotsCBlake3W16;
+    #[rstest]
+    #[case::blake3(PhantomData::<WotsCBlake3W16>)]
+    #[case::sha256(PhantomData::<WotsCSha256W16>)]
+    #[case::sha3(PhantomData::<WotsCSha3W16>)]
+    fn light_client_verifies_64_validator_certificate_from_epoch_super_root<V: Variant>(
+        #[case] _variant: PhantomData<V>,
+    ) {
         type E = TreeLayout<4, 4>;
 
         /// Committee size for the multiproof and bitmap checks.
