@@ -100,7 +100,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
 
 impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> {
     /// Authenticate both commitments with the epoch, allocation policy and suites.
-    pub fn checkpoint(&self) -> (EpochCommitment, V::Digest) {
+    pub fn checkpoint(&self) -> (EpochCommitment<V::Digest>, V::Digest) {
         (
             self.wots.commitment(),
             roster_commitment::<V::Hasher>(&self.roster),
@@ -157,7 +157,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
         base: &[u8],
         epoch: Epoch,
         policy: Policy,
-        checkpoint: (EpochCommitment, V::Digest),
+        checkpoint: (EpochCommitment<V::Digest>, V::Digest),
     ) -> Option<Self> {
         if E::SLOTS < 2 {
             return None;
