@@ -63,6 +63,8 @@ pub trait CertificateReader: Send + Sync {
     > + Send;
 }
 
+type BlockReadResult<R> = Result<Option<<R as BlockReader>::Block>, <R as BlockReader>::Error>;
+
 /// Reads finalized [blocks](Block) by height while the [Blocks] store accepts writes.
 ///
 /// - Reads must not wait for writes or block mutations.
@@ -82,10 +84,7 @@ pub trait BlockReader: Send + Sync {
     /// # Returns
     ///
     /// `Ok(Some(block))` if readable, `Ok(None)` on a miss, or `Err` on read failure.
-    fn get(
-        &self,
-        height: Height,
-    ) -> impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send;
+    fn get(&self, height: Height) -> impl Future<Output = BlockReadResult<Self>> + Send;
 }
 
 /// Durable store for [Finalizations](Finalization) keyed by height and block digest.
@@ -229,11 +228,7 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     fn prepare_read_by_digest(
         &self,
         _digest: <Self::Block as Digestible>::Digest,
-    ) -> Lookup<
-        impl Future<Output = Result<Option<Self::Block>, <Self::Reader as BlockReader>::Error>>
-        + Send
-        + 'static,
-    > {
+    ) -> Lookup<impl Future<Output = BlockReadResult<Self::Reader>> + Send + 'static> {
         Lookup::Fallback::<std::future::Ready<_>>
     }
 
