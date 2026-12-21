@@ -77,6 +77,10 @@
 //!                          CCCCCCCC     CCCCCCCC
 //! ```
 //!
+//! When Linux reports sibling hardware threads, the first pass prefers unused
+//! physical cores within each cache. If pools must share cores, each pool still
+//! prefers a thread on a core it does not yet use.
+//!
 //! Homes taken while a pool cannot join a split are temporary. They keep work local
 //! during overload without preventing a later split. A new share keeps the homes it
 //! can accommodate and lets the other groups float. Earlier homes stay fixed.
@@ -166,7 +170,7 @@ cfg_if::cfg_if! {
     if #[cfg(all(target_os = "linux", not(miri)))] {
         use std::{
             cmp::Reverse,
-            collections::VecDeque,
+            collections::{BTreeMap, VecDeque},
             sync::{OnceLock, Weak},
         };
 
@@ -343,14 +347,26 @@ cfg_if::cfg_if! {
                     taken
                 });
 
-                // Spares return to the pools using their cache. The last pool in a
-                // split regains its independent placement even if others never fit.
-                let split = ordered.len() >= 2;
+                // The last pool in a split regains its independent placement.
+                if let [last] = ordered.as_mut_slice() {
+                    last.share = None;
+                    return;
+                }
+
+                // Offer every pool its spare siblings first. Otherwise the first
+                // pool in a cache could take the second thread of a peer's core.
+                for plan in &mut ordered {
+                    for core in plan.topology.domains.iter().flat_map(|domain| &domain.cores) {
+                        plan.include_spares(core, &mut taken);
+                    }
+                }
+
+                // Return any unclaimed CPUs to a pool that uses their cache.
                 for plan in ordered {
-                    plan.share = split.then(|| {
-                        plan.include_spares(&mut taken);
-                        plan.reserved
-                    });
+                    for domain in &plan.topology.domains {
+                        plan.include_spares(&domain.cpus, &mut taken);
+                    }
+                    plan.share = Some(plan.reserved);
                 }
             }
 
@@ -416,7 +432,8 @@ cfg_if::cfg_if! {
                         continue;
                     };
                     let domain = &self.topology.domains[usize::from(home)];
-                    self.reserved.reserve(domain.cpus_in(self.allowed), width, taken)?;
+                    let cpus = domain.candidates(self.allowed, taken, &self.reserved);
+                    self.reserved.reserve(cpus, width, taken)?;
                 }
                 Some(())
             }
@@ -450,7 +467,8 @@ cfg_if::cfg_if! {
                     if domain.cpus_in(&free).count() < width {
                         break;
                     }
-                    self.reserved.reserve(domain.cpus_in(&free), width, taken)?;
+                    let cpus = domain.candidates(&free, taken, &self.reserved);
+                    self.reserved.reserve(cpus, width, taken)?;
                 }
                 Some(())
             }
@@ -465,23 +483,22 @@ cfg_if::cfg_if! {
                 // CPUs missing from the cache snapshot are still eligible.
                 let (free, mut domains) = self.available(taken);
                 domains.sort_by_key(|domain| !domain.intersects(&self.reserved));
+                let (occupied, reserved) = (*taken, self.reserved);
                 let cpus = domains
                     .into_iter()
-                    .flat_map(|domain| domain.cpus_in(&free))
+                    .flat_map(|domain| domain.candidates(&free, &occupied, &reserved))
                     .chain(free.cpus().filter(|&cpu| self.topology.domain_of(cpu).is_none()));
                 self.reserved.reserve(cpus, remaining, taken)
             }
 
-            fn include_spares(&mut self, taken: &mut CpuSet) {
-                for domain in &self.topology.domains {
-                    if !domain.intersects(&self.reserved) {
-                        continue;
-                    }
-                    for cpu in domain.cpus_in(self.allowed) {
-                        if !taken.contains(cpu) {
-                            self.reserved.set(cpu);
-                            taken.set(cpu);
-                        }
+            fn include_spares(&mut self, cpus: &[usize], taken: &mut CpuSet) {
+                if !cpus.iter().any(|&cpu| self.reserved.contains(cpu)) {
+                    return;
+                }
+                for &cpu in cpus {
+                    if self.allowed.contains(cpu) && !taken.contains(cpu) {
+                        self.reserved.set(cpu);
+                        taken.set(cpu);
                     }
                 }
             }
@@ -491,6 +508,9 @@ cfg_if::cfg_if! {
         pub(crate) struct Domain {
             /// The domain's CPUs, in discovery order.
             cpus: Box<[usize]>,
+
+            /// CPUs grouped by physical core, empty when no siblings were found.
+            cores: Vec<Vec<usize>>,
         }
 
         impl Domain {
@@ -498,7 +518,56 @@ cfg_if::cfg_if! {
             fn new(cpus: Vec<usize>) -> Self {
                 Self {
                     cpus: cpus.into_boxed_slice(),
+                    cores: Vec::new(),
                 }
+            }
+
+            /// Keep discovery order when the core layout is incomplete or has no siblings.
+            fn group_cores(&mut self, siblings: impl Fn(usize) -> Option<String>) {
+                let mut indices = BTreeMap::new();
+                let mut cores = Vec::<Vec<usize>>::new();
+                for &cpu in &self.cpus {
+                    let Some(list) = siblings(cpu).filter(|list| !list.is_empty()) else {
+                        return;
+                    };
+                    let index = *indices.entry(list).or_insert_with(|| {
+                        cores.push(Vec::new());
+                        cores.len() - 1
+                    });
+                    cores[index].push(cpu);
+                }
+                if cores.len() < self.cpus.len() {
+                    self.cores = cores;
+                }
+            }
+
+            /// Try one eligible thread per core before reusing a core. The final pass
+            /// includes every eligible CPU. Reservation skips those already taken.
+            fn candidates<'a>(
+                &'a self,
+                allowed: &'a CpuSet,
+                taken: &CpuSet,
+                reserved: &CpuSet,
+            ) -> impl Iterator<Item = usize> + 'a {
+                let mut idle = Vec::new();
+                let mut shared = Vec::new();
+                for core in &self.cores {
+                    if core.iter().any(|&cpu| reserved.contains(cpu)) {
+                        continue;
+                    }
+                    let Some(&cpu) = core
+                        .iter()
+                        .find(|&&cpu| allowed.contains(cpu) && !taken.contains(cpu))
+                    else {
+                        continue;
+                    };
+                    if core.iter().any(|&cpu| taken.contains(cpu)) {
+                        shared.push(cpu);
+                    } else {
+                        idle.push(cpu);
+                    }
+                }
+                idle.into_iter().chain(shared).chain(self.cpus_in(allowed))
             }
 
             fn cpus_in<'a>(&'a self, mask: &'a CpuSet) -> impl Iterator<Item = usize> + 'a {
@@ -706,7 +775,17 @@ cfg_if::cfg_if! {
                         lists.push((id, list));
                     }
                 }
-                Self::from_lists(&lists)
+
+                // Linux reports the same CPU list for every thread of a physical core.
+                let mut topology = Self::from_lists(&lists)?;
+                for domain in &mut topology.domains {
+                    domain.group_cores(|cpu| {
+                        let path =
+                            format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list");
+                        std::fs::read_to_string(path).ok().map(|list| list.trim().to_owned())
+                    });
+                }
+                Some(topology)
             }
 
             /// Builds the tables from `(cpu, shared_cpu_list)` pairs, with one domain per distinct
@@ -2301,7 +2380,7 @@ mod tests {
             allowed: &'a CpuSet,
             workers: usize,
         ) -> Allocation<'a> {
-            let width = Groups::group_width(topology, allowed).unwrap();
+            let width = Groups::group_width(topology, allowed).unwrap_or(workers);
             Allocation {
                 topology,
                 allowed,
@@ -2319,6 +2398,84 @@ mod tests {
                 plan.share.unwrap().cpus().collect::<Vec<_>>(),
                 expected.into_iter().collect::<Vec<_>>()
             );
+        }
+
+        /// Four cores per cache, with both threads of each core discovered together.
+        fn smt_topology(caches: usize) -> Topology {
+            let lists: Vec<_> = (0..caches)
+                .flat_map(|cache| {
+                    [0, 4, 1, 5, 2, 6, 3, 7].map(|cpu| (cache * 8 + cpu, cache.to_string()))
+                })
+                .collect();
+            let mut topology = Topology::from_lists(&lists).unwrap();
+            for (cache, domain) in topology.domains.iter_mut().enumerate() {
+                domain.group_cores(|cpu| {
+                    let core = cache * 8 + cpu % 4;
+                    Some(format!("{core},{}", core + 4))
+                });
+            }
+            topology
+        }
+
+        #[test]
+        fn split_spreads_workers_across_cores() {
+            let topology = smt_topology(1);
+            let allowed = cpu_set(0..8);
+
+            // Both pools need hardware threads on some of the same cores.
+            for widths in [[5, 3], [3, 5], [4, 4]] {
+                let mut plans = widths.map(|n| allocation(&topology, &allowed, n));
+                Allocation::split(&mut plans);
+                let a = plans[0].share.unwrap();
+                let b = plans[1].share.unwrap();
+                assert_eq!(a.intersection(&b).1, 0);
+                for plan in plans {
+                    let cpus = plan.share.unwrap();
+                    assert_eq!(cpus.cpus().count(), plan.workers());
+                    let cores = cpu_set(cpus.cpus().map(|cpu| cpu % 4));
+                    assert_eq!(cores.cpus().count(), plan.workers().min(4));
+                }
+            }
+        }
+
+        #[test]
+        fn split_uses_the_allowed_thread_of_each_core() {
+            let topology = smt_topology(1);
+            let allowed = cpu_set([0, 4, 5, 6, 7]);
+            let mut plans = [3, 2].map(|n| allocation(&topology, &allowed, n));
+
+            // Only core 0 has both threads available. Each pool needs one of them.
+            Allocation::split(&mut plans);
+            assert_share(&plans[0], [0, 5, 6]);
+            assert_share(&plans[1], [4, 7]);
+        }
+
+        #[test]
+        fn split_keeps_spare_threads_with_their_cores() {
+            let topology = smt_topology(1);
+            let allowed = cpu_set(0..8);
+            let mut plans = [2, 2].map(|n| allocation(&topology, &allowed, n));
+            Allocation::split(&mut plans);
+            assert_share(&plans[0], [0, 1, 4, 5]);
+            assert_share(&plans[1], [2, 3, 6, 7]);
+        }
+
+        #[test]
+        fn split_spreads_homes_and_remainders_across_cores() {
+            let topology = smt_topology(2);
+            let allowed = cpu_set(0..16);
+            let mut plans = [11, 2].map(|n| allocation(&topology, &allowed, n));
+            plans[1].groups[0].1 = Some(1);
+
+            // B needs two cores in its home. A fills cache 0 and needs three more
+            // CPUs in cache 1, so the pools only need to share one core.
+            //
+            //               cache 0     cache 1
+            //   thread 0     AAAA        BBAA
+            //   thread 1     AAAA        ABAA
+            Allocation::split(&mut plans);
+            assert_share(&plans[0], (0..8).chain([10, 11, 12, 14, 15]));
+            assert_share(&plans[1], [8, 9, 13]);
         }
 
         #[test]
