@@ -49,13 +49,13 @@ impl IngressLimits {
     ///
     /// These cohorts stay small enough that a view-critical verdict never waits out a large
     /// batch's cryptography.
-    pub(crate) const VIEW_COHORT_ITEMS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+    pub(crate) const VIEW_COHORT_ITEMS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
     /// Small bounds that tests start from and override field by field.
     #[cfg(test)]
     pub(crate) const TEST: Self = Self {
         cohort_items: NonZeroUsize::new(8).unwrap(),
-        view_cohort_items: Self::VIEW_COHORT_ITEMS,
+        view_cohort_items: NonZeroUsize::new(4).unwrap(),
         lane_items: NonZeroUsize::new(16).unwrap(),
         lane_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
     };

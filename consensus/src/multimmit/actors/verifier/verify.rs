@@ -44,14 +44,51 @@ where
     P: Array,
     S: Scheme<Name = P>,
 {
+    let verdicts = batch_verdicts::<H, P, S>(core::slice::from_ref(job), rng, scheme, strategy);
+    complete::<H, P, S>(job, verdicts.into_iter(), rng, scheme, strategy)
+}
+
+/// Pools cryptographic checks across jobs. Ticket indices, derivations and DA conflicts
+/// belong to the originating job and are evaluated only against that job's inputs.
+pub(super) fn verify_many<H, P, S>(
+    jobs: &[VerifyJob<S, H::Digest>],
+    rng: &mut impl CryptoRng,
+    scheme: &Generic<S>,
+    strategy: &impl Strategy,
+) -> Vec<VerificationCompletion<S, H::Digest>>
+where
+    H: Hasher,
+    P: Array,
+    S: Scheme<Name = P>,
+{
+    let mut verdicts = batch_verdicts::<H, P, S>(jobs, rng, scheme, strategy).into_iter();
+    jobs.iter()
+        .map(|job| {
+            let results = verdicts.by_ref().take(job.items().len());
+            complete::<H, P, S>(job, results, rng, scheme, strategy)
+        })
+        .collect()
+}
+
+fn complete<H, P, S>(
+    job: &VerifyJob<S, H::Digest>,
+    authentications: impl Iterator<Item = Authentication<H>>,
+    rng: &mut impl CryptoRng,
+    scheme: &Generic<S>,
+    strategy: &impl Strategy,
+) -> VerificationCompletion<S, H::Digest>
+where
+    H: Hasher,
+    P: Array,
+    S: Scheme<Name = P>,
+{
     let items = job.items();
     let mut derivations = Derivations::<S, H> {
         vqcs: Vec::new(),
         lqcs: Vec::new(),
         da_equivocators: Vec::new(),
     };
-    let verdicts = batch_verdicts::<H, P, S>(items, rng, scheme, strategy)
-        .into_iter()
+    let verdicts = authentications
         .zip(items)
         .enumerate()
         .map(|(index, (authentication, item))| {
@@ -92,13 +129,13 @@ where
     )
 }
 
-/// Checks every item in `items`, in order.
+/// Checks all items in job order.
 ///
 /// The producer verifies the assembled DA certificate. If that signature check fails, it
 /// verifies the votes individually to identify invalid shares. Checking just the structure
 /// here avoids verifying each share twice on the successful path.
 fn batch_verdicts<H, P, S>(
-    items: &[VerificationItem<S, H::Digest>],
+    jobs: &[VerifyJob<S, H::Digest>],
     rng: &mut impl CryptoRng,
     scheme: &Generic<S>,
     strategy: &impl Strategy,
@@ -108,11 +145,12 @@ where
     P: Array,
     S: Scheme<Name = P>,
 {
-    let mut valid = Vec::with_capacity(items.len());
-    let mut batched = Vec::with_capacity(items.len());
-    let mut artifacts = Vec::with_capacity(items.len());
-    let mut known = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
+    let count = jobs.iter().map(|job| job.items().len()).sum();
+    let mut valid = Vec::with_capacity(count);
+    let mut batched = Vec::with_capacity(count);
+    let mut artifacts = Vec::with_capacity(count);
+    let mut known = Vec::with_capacity(count);
+    for (index, item) in jobs.iter().flat_map(VerifyJob::items).enumerate() {
         if let Artifact::DaVote(vote) = item.artifact() {
             valid.push(scheme.precheck_da_vote(vote).then_some(None).ok_or(()));
             continue;
@@ -291,6 +329,33 @@ mod tests {
         (0..job.items().len())
             .map(|index| completion.take_da_equivocator(index))
             .collect()
+    }
+
+    #[test]
+    fn coalescing_keeps_tickets_and_conflicts_local_to_each_job() {
+        let committee = committee();
+        let first = share(&committee, 0, b"first");
+        let second = share(&committee, 0, b"second");
+        let jobs = [
+            job(vec![(first.clone(), vec![])]),
+            job(vec![(second, vec![]), (first, vec![])]),
+        ];
+        let mut rng = test_rng();
+        let results =
+            verify_many::<Sha256, _, _>(&jobs, &mut rng, &committee.verifier, &Sequential);
+        assert_eq!(results.len(), jobs.len());
+        for (job, mut actual) in jobs.iter().zip(results) {
+            let mut expected =
+                verify::<Sha256, _, _>(job, &mut rng, &committee.verifier, &Sequential);
+            assert_eq!(actual.issued(), job.issued());
+            assert_eq!(actual.verdicts(), expected.verdicts());
+            for index in 0..job.items().len() {
+                assert_eq!(
+                    actual.take_da_equivocator(index),
+                    expected.take_da_equivocator(index)
+                );
+            }
+        }
     }
 
     #[test]
