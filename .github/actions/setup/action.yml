@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ""
   additional-cache-key:
-    description: "An additional cache key appended to the workflow-name prefix and automatic job-based cache key."
+    description: "Build inputs that distinguish cache entries within a job, one value per line."
     required: false
     default: ""
   rust-cache-enabled:
@@ -155,15 +155,12 @@ runs:
         if [ -n "$ADDITIONAL_CACHE_KEY" ]; then
           raw="${raw}-${ADDITIONAL_CACHE_KEY}"
         fi
-        key="$(printf '%s' "$raw" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-')"
-        # GitHub Actions rejects cache keys over 512 characters, and rust-cache appends the job
-        # name, OS, architecture, and hashes to this prefix. Hash long keys to stay bounded.
-        if [ "${#key}" -gt 256 ]; then
-          if command -v sha256sum >/dev/null 2>&1; then
-            hash="$(printf '%s' "$raw" | sha256sum | cut -c1-32)"
-          else
-            hash="$(printf '%s' "$raw" | shasum -a 256 | cut -c1-32)"
-          fi
+        # Keep the first line readable. Hash the full list whenever normalization would
+        # lose information (including +sha vs -sha), or to leave room for rust-cache's
+        # job, platform and hash suffixes under GitHub's 512-character limit.
+        key="$(printf '%s' "${raw%%$'\n'*}" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-')"
+        if [ "$key" != "$raw" ] || [ "${#key}" -gt 256 ]; then
+          hash="$(printf '%s' "$raw" | shasum -a 256 | cut -c1-32)"
           key="${key:0:200}-${hash}"
         fi
         echo "key=${key}" >> "$GITHUB_OUTPUT"

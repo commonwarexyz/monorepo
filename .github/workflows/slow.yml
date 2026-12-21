@@ -77,7 +77,9 @@ jobs:
     - name: Run setup
       uses: ./.github/actions/setup
       with:
-        additional-cache-key: ${{ matrix.package }}-${{ matrix.test_flags || 'default' }}
+        additional-cache-key: |-
+          ${{ matrix.package }}
+          ${{ matrix.test_flags }}
         rust-cache-save: ${{ startsWith(matrix.partition || '1/1', '1/') }}
         kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
@@ -166,7 +168,7 @@ jobs:
       uses: ./.github/actions/setup
       with:
         additional-toolchain: nightly-tools
-        additional-cache-key: ${{ matrix.fuzz_dir }}-${{ matrix.platform.os || 'ubuntu-latest' }}
+        additional-cache-key: ${{ matrix.fuzz_dir }}
         rust-cache-save: ${{ startsWith(matrix.partition || '1/1', '1/') }}
         kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
@@ -261,7 +263,7 @@ jobs:
       with:
         toolchain: nightly-tools
         components: miri
-        additional-cache-key: miri-${{ matrix.group }}
+        additional-cache-key: ${{ matrix.group }}
         rust-cache-save: ${{ matrix.partition == 1 }}
         kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
