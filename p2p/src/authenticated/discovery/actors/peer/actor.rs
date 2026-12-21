@@ -214,12 +214,13 @@ where
             .context
             .child("receiver")
             .spawn(move |context| async move {
+                let signatures = &self.info_verifier.signatures;
                 let cfg = types::PayloadConfig {
                     max_bit_vec: self.max_bit_vec,
                     max_peers: self.max_peers,
                     max_data_length: self.max_message_size,
-                    max_signature_size: self.info_verifier.max_signature_size(),
-                    keyed: self.info_verifier.keyed_signature_size(),
+                    max_signature_size: signatures.max_named_size(),
+                    keyed: signatures.keyed_size(),
                 };
 
                 // Taking this handle on the first greeting keeps the per-frame
@@ -362,7 +363,7 @@ mod tests {
     };
     use commonware_codec::{Decode, Encode, FixedSize};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer,
+        Blake3, ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey, Signature as Ed25519Signature},
     };
     use commonware_macros::select;
@@ -401,7 +402,11 @@ mod tests {
 
     /// Returns the suite of a peer named by its key.
     fn keyed_suite() -> Suite {
-        SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+        SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
+            sake::X25519,
+            sake::KeyedVersion::V1,
+            cups::Version::V1,
+        )
     }
 
     fn default_peer_config(
@@ -1261,7 +1266,7 @@ mod tests {
                 .map(|(_, _, sender, receiver)| (sender, receiver))
         });
         let remote = Sake::new(
-            Identity::new(name).with(signer, sake::X25519),
+            Identity::new(name).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(10),
             Duration::from_secs(10),
         );
@@ -1356,7 +1361,7 @@ mod tests {
         ((mailbox, relay), known, tracker_receiver, handle)
     }
 
-    /// Returns a legacy keyed record of the holder of `signer` under `name`, signed now.
+    /// Returns a keyed record of the holder of `signer` under `name`, signed now.
     fn record(
         context: &deterministic::Context,
         name: PublicKey,
@@ -1530,7 +1535,7 @@ mod tests {
             let local = PrivateKey::from_seed(2);
             let suite = |key| {
                 if named {
-                    SakeCupsSuite::named(key, sake::X25519, 1, cups::Version::V1)
+                    SakeCupsSuite::named::<_, _, Blake3>(key, sake::X25519, 1, cups::Version::V1)
                 } else {
                     keyed_suite()
                 }
@@ -1583,16 +1588,16 @@ mod tests {
     }
 
     /// Checks that a named connection accepts a `NamedGreeting` signed by the connection suite's
-    /// key with matching scheme, and rejects a wrong key, wrong scheme, or legacy `Greeting`.
+    /// key with matching scheme, and rejects a wrong key, wrong scheme, or keyed `Greeting`.
     #[rstest]
     #[case::suite_key(true, 0, false)]
     #[case::name_key(false, 0, false)]
     #[case::wrong_scheme(true, 1, false)]
-    #[case::legacy_greeting(false, 0, true)]
+    #[case::keyed_greeting(false, 0, true)]
     fn test_greeting_is_verified_under_the_connection_suite(
         #[case] suite_key: bool,
         #[case] scheme: u8,
-        #[case] legacy: bool,
+        #[case] keyed: bool,
     ) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             // The remote peer is named by a key it does not authenticate with.
@@ -1600,9 +1605,18 @@ mod tests {
             let key = PrivateKey::from_seed(1);
             let local = PrivateKey::from_seed(2);
             let name = name_signer.public_key();
-            let suite = SakeCupsSuite::named(key.public_key(), sake::X25519, 0, cups::Version::V1);
-            let dial_suite =
-                SakeCupsSuite::named(local.public_key(), sake::X25519, 0, cups::Version::V1);
+            let suite = SakeCupsSuite::named::<_, _, Blake3>(
+                key.public_key(),
+                sake::X25519,
+                0,
+                cups::Version::V1,
+            );
+            let dial_suite = SakeCupsSuite::named::<_, _, Blake3>(
+                local.public_key(),
+                sake::X25519,
+                0,
+                cups::Version::V1,
+            );
             let (mut remote, connection) = connect(
                 &context,
                 name.clone(),
@@ -1616,7 +1630,7 @@ mod tests {
                 start(&context, local, name.clone(), suite.clone(), connection);
 
             let signer = if suite_key { key } else { name_signer };
-            if legacy {
+            if keyed {
                 let greeting = record(&context, name, &signer);
                 send(&mut remote, types::Payload::Greeting(greeting)).await;
             } else {
@@ -1687,7 +1701,12 @@ mod tests {
             let name = PrivateKey::from_seed(100).public_key();
             let key_a = PrivateKey::from_seed(10);
             let suite = |scheme| {
-                SakeCupsSuite::named(key_a.public_key(), sake::X25519, scheme, cups::Version::V1)
+                SakeCupsSuite::named::<_, _, Blake3>(
+                    key_a.public_key(),
+                    sake::X25519,
+                    scheme,
+                    cups::Version::V1,
+                )
             };
             let suite_a = suite(1);
             track(&known, 1, vec![(name.clone(), suite_a.clone())]);
@@ -1741,7 +1760,12 @@ mod tests {
 
             let name = PrivateKey::from_seed(100).public_key();
             let key = PrivateKey::from_seed(10);
-            let suite = SakeCupsSuite::named(key.public_key(), sake::X25519, 2, cups::Version::V1);
+            let suite = SakeCupsSuite::named::<_, _, Blake3>(
+                key.public_key(),
+                sake::X25519,
+                2,
+                cups::Version::V1,
+            );
             track(&known, 2, vec![(name.clone(), suite.clone())]);
 
             // A message for set 1, which this node does not track, files nothing. Records in it
@@ -1782,7 +1806,12 @@ mod tests {
 
             // Set 1 names only this node.
             let local = PrivateKey::from_seed(2).public_key();
-            let suite = SakeCupsSuite::named(local.clone(), sake::X25519, 1, cups::Version::V1);
+            let suite = SakeCupsSuite::named::<_, _, Blake3>(
+                local.clone(),
+                sake::X25519,
+                1,
+                cups::Version::V1,
+            );
             track(&known, 1, vec![(local, suite)]);
 
             // The remote sends a validly signed record of a stranger for set 1.

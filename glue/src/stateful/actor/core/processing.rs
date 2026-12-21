@@ -233,15 +233,18 @@ where
     /// The floor prefetch the processor starts reads throughout, including while a proposal
     /// builds or a block finalizes.
     pub async fn run(self) {
-        // The floor prefetch never completes, so serving decides when this returns.
         let warm = self.processor.warm();
         select! {
-            _ = warm => {},
+            error = warm => {
+                if !error.is_closed_or_aborted() {
+                    panic!("floor prefetch failed: {error}");
+                }
+            },
             _ = self.serve() => {},
         }
     }
 
-    /// Serves requests for [`Self::run`].
+    /// [`Self::run`] drives floor prefetches alongside this request loop.
     #[boxed]
     async fn serve(mut self) {
         let mut pending_prune = None;
@@ -409,9 +412,7 @@ where
             },
         }
 
-        // Shutdown and mailbox closure can race the last flush or proposal.
-        // Observe ready failures without waiting or releasing any receipts.
-        let _ = durability.completion().now_or_never();
+        // A proposal can fail while the actor is handling its last message.
         verifications.check_builds();
     }
 }
@@ -2563,6 +2564,31 @@ mod tests {
                 .expect("proposal should remain active");
             assert!(proposal.await.is_none());
             actor.abort();
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::closed(RuntimeError::Closed)]
+    #[case::aborted(RuntimeError::Aborted)]
+    #[should_panic(expected = "floor prefetch failed")]
+    #[case::failed(RuntimeError::ReadFailed)]
+    fn floor_prefetch_error_stops_processing(#[case] error: RuntimeError) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Hold the block's sync open while the floor read runs.
+            let (mut mailbox, control, _subscriber, _marshal, actor) =
+                spawn_processing(&context, "prefetch-error", None).await;
+            let (release, read) = oneshot::channel();
+            *control.prefetch.lock() = Some(Handle::from_receiver(read));
+            let block = TestBlock::child(&TestBlock::new(0, 0), 1);
+            let (ack, waiter) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(block), ack));
+            control.prefetched_at_least(1).await;
+            let _flush = control.next_flush().await;
+
+            // An interruption stops processing without acknowledging the block.
+            release.send(Err(error)).unwrap();
+            actor.await.unwrap();
+            assert!(waiter.await.is_err());
         });
     }
 
@@ -5611,12 +5637,12 @@ mod tests {
         });
     }
 
-    /// A ready failure must win even if the actor could take another block or exit.
+    /// A live actor sees the failed flush before reading its mailbox. A stop cancels the wait.
     #[rstest::rstest]
     #[case::mailbox_closed(false, false)]
     #[case::next_block(true, false)]
     #[case::shutdown(false, true)]
-    fn flush_failure_precedes_ingress_or_exit(#[case] report: bool, #[case] stop: bool) {
+    fn flush_failure_races_ingress_or_shutdown(#[case] report: bool, #[case] stop: bool) {
         let config = deterministic::Config::new()
             .with_timeout(Some(Duration::from_secs(10)))
             .with_catch_panics(true);
@@ -5641,8 +5667,12 @@ mod tests {
             }
             flush.send(Err(RuntimeError::WriteFailed)).unwrap();
 
-            // No further mutation or acknowledgement may pass the failure.
-            assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+            // Neither exit may apply another block or release the receipt.
+            if stop {
+                actor.await.expect("shutdown cancels the flush wait");
+            } else {
+                assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+            }
             assert_eq!(control.applied.load(Ordering::Relaxed), 1);
             assert!(receipt.await.is_err());
         });

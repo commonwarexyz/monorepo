@@ -70,6 +70,20 @@
 //! * When marshal's pending acknowledgement window fills, record the newest retained block as
 //!   the sync target and acknowledge the retained blocks.
 //!
+//! Each QMDB target specifies a range of operations. The joiner needs the Merkle hashes
+//! that summarize the operations before that range. A boundary proof authenticates those
+//! hashes. Suppose the next target starts at operation 10 instead of 5.
+//!
+//! ```text
+//! hashes at 5 + operations 5 through 9  -> compute hashes at 10 locally
+//! missing hashes or operations          -> request a boundary proof at 10
+//! ```
+//!
+//! If the boundary keeps moving before the proof arrives, sync can stall even when the
+//! joiner keeps up with new operations. To finish, it must reach the latest recorded
+//! target before the next update replaces it. Peers must retain enough history to
+//! answer its requests. See [`PruneConfig::retained_qmdb_blocks`].
+//!
 //! Once state sync converges at anchor `a`, the actor publishes that state for serving.
 //! It acknowledges retained blocks through `a` without running application hooks, then
 //! applies any remaining blocks in height order. It publishes this suffix when it starts

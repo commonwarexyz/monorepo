@@ -357,12 +357,12 @@ fn state_sync_crash_during_sync() {
     run_state_sync_crash_during_sync(
         SingleDbEngine::new(NUM_VALIDATORS)
             .with_state_sync()
-            .with_slow_state_sync(),
+            .with_slow_initial_sync(),
     );
     run_state_sync_crash_during_sync(
         MultiDbEngine::new(NUM_VALIDATORS)
             .with_state_sync()
-            .with_slow_state_sync(),
+            .with_slow_initial_sync(),
     );
 }
 
@@ -377,7 +377,7 @@ fn state_sync_partitioned_restart_stays_stuck_until_network_heals_single_db(
         SingleDbEngine::new(NUM_VALIDATORS)
             .with_elector(elector)
             .with_state_sync()
-            .with_slow_state_sync(),
+            .with_slow_initial_sync(),
     );
 }
 
@@ -392,7 +392,7 @@ fn state_sync_partitioned_restart_stays_stuck_until_network_heals_multi_db(
         MultiDbEngine::new(NUM_VALIDATORS)
             .with_elector(elector)
             .with_state_sync()
-            .with_slow_state_sync(),
+            .with_slow_initial_sync(),
     );
 }
 
@@ -600,9 +600,7 @@ where
 fn run_state_sync<D>(engine: D)
 where
     D: EngineDefinition<Name = ed25519::PublicKey>,
-    BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
-    LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
-    ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
+    LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
     state_sync_plan(engine).run().unwrap();
 }
@@ -610,9 +608,7 @@ where
 fn run_state_sync_with_storage_faults<D>(engine: D)
 where
     D: EngineDefinition<Name = ed25519::PublicKey>,
-    BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
-    LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
-    ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
+    LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
     // The late joiner is not running during the fault window, and a restart would start it
     // before its delay round.
@@ -627,17 +623,14 @@ where
 fn state_sync_plan<D>(engine: D) -> PlanBuilder<D>
 where
     D: EngineDefinition<Name = ed25519::PublicKey>,
-    BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
-    LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
-    ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
+    LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
     let delay = delay_first(&engine.participants(), 80);
     PlanBuilder::new(engine)
         .seeds(STATE_SYNC_SEEDS)
         .crash(delay)
-        .exit_condition(ProcessedHeightAtLeast::new(150))
-        .property(LateJoinerStateSyncHandoff)
-        .property(BlockAgreementAtHeight::new(150))
+        .timeout(Duration::from_secs(60))
+        .exit_condition(LateJoinerStateSyncHandoff(150))
 }
 
 fn state_sync_partitioned_restart_schedule<N>(participants: &[N], late_joiner: N) -> Schedule<N>
@@ -786,9 +779,7 @@ fn run_state_sync_deterministic<D>(engine: D)
 where
     D: EngineDefinition<Name = ed25519::PublicKey>,
     D::State: PartialEq,
-    BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
-    LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
-    ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
+    LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
     // Run the same state sync plan twice.
     let first = state_sync_plan(engine.clone()).run().unwrap();
@@ -806,9 +797,7 @@ where
 fn run_state_sync_random_crashes<D>(engine: D)
 where
     D: EngineDefinition<Name = ed25519::PublicKey>,
-    BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
-    LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
-    ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
+    LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
     let delay = delay_first(&engine.participants(), 80);
     PlanBuilder::new(engine)
@@ -819,9 +808,7 @@ where
             downtime: Duration::from_secs(1),
             count: 1,
         })
-        .exit_condition(ProcessedHeightAtLeast::new(150))
-        .property(LateJoinerStateSyncHandoff)
-        .property(BlockAgreementAtHeight::new(150))
+        .exit_condition(LateJoinerStateSyncHandoff(150))
         .timeout(Duration::from_secs(60))
         .run()
         .unwrap();
@@ -830,18 +817,15 @@ where
 fn run_state_sync_lossy<D>(engine: D, link: Link)
 where
     D: EngineDefinition<Name = ed25519::PublicKey>,
-    BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
-    LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
-    ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
+    LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
     let delay = delay_first(&engine.participants(), 30);
     PlanBuilder::new(engine)
         .seeds(0..5)
         .crash(delay)
         .link(link)
-        .exit_condition(ProcessedHeightAtLeast::new(60))
-        .property(LateJoinerStateSyncHandoff)
-        .property(BlockAgreementAtHeight::new(60))
+        .timeout(Duration::from_secs(1800))
+        .exit_condition(LateJoinerStateSyncHandoff(60))
         .run()
         .unwrap();
 }
@@ -851,10 +835,8 @@ where
 fn run_state_sync_crash_during_sync<D>(engine: D)
 where
     D: EngineDefinition<Name = ed25519::PublicKey>,
-    BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     CrashDuringStateSyncRecovery: Property<ed25519::PublicKey, D::State>,
-    LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
-    ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
+    LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
     let late_joiner = engine.participants()[0].clone();
     PlanBuilder::new(engine)
@@ -873,10 +855,9 @@ where
                 )
                 .at(Duration::from_secs(7), Action::Restart(late_joiner)),
         ))
-        .exit_condition(ProcessedHeightAtLeast::new(130))
+        .timeout(Duration::from_secs(60))
+        .exit_condition(LateJoinerStateSyncHandoff(130))
         .property(CrashDuringStateSyncRecovery)
-        .property(LateJoinerStateSyncHandoff)
-        .property(BlockAgreementAtHeight::new(130))
         .run()
         .unwrap()
         .into_iter()
@@ -889,9 +870,7 @@ where
 fn run_state_sync_partitioned_restart_stays_stuck_until_network_heals<D>(engine: D)
 where
     D: EngineDefinition<Name = ed25519::PublicKey>,
-    BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
-    LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
-    ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
+    LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
     let participants = engine.participants();
     let late_joiner = participants[0].clone();
@@ -906,9 +885,7 @@ where
             late_joiner,
         )))
         .timeout(Duration::from_secs(20))
-        .exit_condition(ProcessedHeightAtLeast::new(100))
-        .property(LateJoinerStateSyncHandoff)
-        .property(BlockAgreementAtHeight::new(100))
+        .exit_condition(LateJoinerStateSyncHandoff(100))
         .run()
         .unwrap();
 }

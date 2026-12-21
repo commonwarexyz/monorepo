@@ -14413,6 +14413,82 @@ mod tests {
         failed_certification_replayed_after_restart(secp256r1::fixture);
     }
 
+    /// Only a durable timeout vote can reach the batcher, even when shutdown races the sync.
+    #[rstest]
+    #[case::durable(Ok(()))]
+    #[case::closed(Err(Error::Closed))]
+    #[case::aborted(Err(Error::Aborted))]
+    #[case::failed(Err(Error::WriteFailed))]
+    fn shutdown_during_vote_sync(#[case] result: Result<(), Error>) {
+        let runner = deterministic::Runner::new(
+            deterministic::Config::new()
+                .with_catch_panics(true)
+                .with_timeout(Some(Duration::from_secs(15))),
+        );
+        runner.start(|mut context| async move {
+            // Hold the first view open until the voter can sign its timeout.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, b"vote_sync", 5);
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let pending = PendingSyncs::default();
+            let handle = Arc::new(Mutex::new(None));
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &DelayedSyncContext {
+                    inner: context.child("voter"),
+                    pending: pending.clone(),
+                },
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    stall_proposals: true,
+                    actor_handle: Some(handle.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let handle = handle.lock().take().unwrap();
+            let batcher::Message::Update { current, .. } = batcher.recv().await.unwrap() else {
+                panic!("expected initial view");
+            };
+
+            // Signal shutdown while the nullify vote is waiting for its journal write.
+            pending.arm();
+            let sync = next_pending_sync(&pending);
+            mailbox.timeout(
+                Round::new(Epoch::new(333), current),
+                TimeoutReason::LeaderTimeout,
+            );
+            sync.blocked.await.unwrap();
+            let _ = context.child("stop").stop(0, None).now_or_never();
+            let durable = result.is_ok();
+            let failed = matches!(result, Err(Error::WriteFailed));
+            sync.release.send(result).unwrap();
+
+            // Check the batcher after the voter can no longer publish.
+            if failed {
+                assert!(matches!(handle.await, Err(Error::Exited)));
+            } else {
+                handle.await.unwrap();
+            }
+            let vote = batcher.recv().await;
+            if durable {
+                assert!(matches!(
+                    vote,
+                    Some(batcher::Message::Constructed(Vote::Nullify(n))) if n.view() == current
+                ));
+            } else {
+                assert!(vote.is_none(), "published a vote without a durable journal");
+            }
+        });
+    }
+
     /// Tests that nullify votes and nullification certificates are correctly
     /// replayed from the journal after a restart.
     ///

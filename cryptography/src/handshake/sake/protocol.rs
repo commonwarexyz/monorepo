@@ -1,8 +1,8 @@
 use super::{Error, X25519};
 use crate::{
-    Kem, PublicKey, Signature, Signer, Verifier,
+    Blake3, Kem, PublicKey, Signature, Signer,
     handshake::signed,
-    transcript::{self, Summary, Transcript},
+    transcript::{self, Hasher, Summary, Transcript},
 };
 use commonware_codec::{
     Buf, Encode, Error as CodecError, FixedSize, Mode, Read, ReadExt, Write, mode, modes,
@@ -26,26 +26,23 @@ pub enum Version {
     V0,
     /// Commits both identities before every signature and uses injective transcript framing.
     V1,
-    /// Uses the namespace and framing of [Version::V1] and commits mode 2, the scheme byte, and
-    /// the [Names] of the dialer and the listener, followed by the same handshake fields as V1. A
-    /// handshake then completes only between peers that agree on the scheme and on who dialed
-    /// whom by name.
+    /// Uses the namespace and framing of [Version::V1]. Before the V1 fields, both peers commit
+    /// mode `2`, the scheme byte and the [Names] in dialer-first order. The signatures bind both
+    /// names to their roles and to the same registry entry.
     ///
-    /// The scheme byte is an index into the application's protocol registry. An entry of the
-    /// registry is one combination of signature key type, KEM, and record protocol:
+    /// Each entry fixes the signature key type, KEM, transcript hasher and record protocol.
     ///
     /// ```text
-    /// Context::namespace    separates applications or networks (arbitrary bytes)
-    /// Version::V2(scheme)   separates registry entries within one application (1 byte)
+    /// application namespace    separates applications or networks (arbitrary bytes)
+    /// Version::V2(scheme)      separates entries within one application (1 byte)
     ///
-    /// Example entries under one namespace:
-    ///   0   Ed25519 + X25519 + record v1
-    ///   1   ML-DSA  + ML-KEM + record v1
+    /// scheme    signature   KEM       transcript   records
+    ///   0       Ed25519     X25519    BLAKE3       v1
+    ///   1       ML-DSA      ML-KEM    SHA3-256     v1
     /// ```
     ///
-    /// _Give each entry its own byte. A change of any primitive makes a new entry with its own
-    /// byte. The byte does not name a key, so a new key of the same type keeps the byte of its
-    /// entry._
+    /// Assign each entry a distinct byte. Changing any primitive requires a new byte. Rotating a
+    /// key within the same entry keeps its byte.
     V2(u8),
 }
 
@@ -93,7 +90,12 @@ impl Version {
 
     /// Commits the scheme byte of [Version::V2] and then the names of the dialer and the
     /// listener, each as its own packet. Earlier versions commit nothing.
-    fn commit_names(self, transcript: &mut Transcript, dialer: &[u8], listener: &[u8]) {
+    fn commit_names(
+        self,
+        transcript: &mut Transcript<impl Hasher>,
+        dialer: &[u8],
+        listener: &[u8],
+    ) {
         if let Self::V2(scheme) = self {
             transcript
                 .commit(&[scheme][..])
@@ -105,7 +107,7 @@ impl Version {
     /// Returns the statement signed by the dialer and leaves both identities in the transcript.
     fn syn_summary(
         self,
-        transcript: &mut Transcript,
+        transcript: &mut Transcript<impl Hasher>,
         time_ms: u64,
         dialer: &impl PublicKey,
         listener: &impl PublicKey,
@@ -284,32 +286,32 @@ impl Read for Ack {
 
 /// State maintained by the dialer during handshake.
 /// Retains the decapsulation key, peer identity, and protocol transcript.
-pub struct DialState<P, K: Kem = X25519> {
+pub struct DialState<P, K: Kem = X25519, H: Hasher = Blake3> {
     dk: K::DecapsulationKey,
     peer_identity: P,
-    transcript: Transcript,
+    transcript: Transcript<H>,
     ok_timestamps: Range<u64>,
 }
 
 /// State maintained by the listener during handshake.
 /// Retains the secret transcript until the dialer's confirmation is verified.
-pub struct ListenState {
-    transcript: Transcript,
+pub struct ListenState<H: Hasher = Blake3> {
+    transcript: Transcript<H>,
 }
 
-/// Inputs that start a dialer or listener: the namespace, timing bounds, identities, and
-/// [Version]. `K` is the KEM both peers run.
-pub struct Context<S, P, K: Kem = X25519> {
+/// Local inputs for starting a handshake. Both peers must agree on the namespace, [Version], KEM
+/// `K` and transcript hasher `H`.
+pub struct Context<S, P, K: Kem = X25519, H: Hasher = Blake3> {
     kem: PhantomData<fn() -> K>,
     version: Version,
-    transcript: Transcript,
+    transcript: Transcript<H>,
     current_time: u64,
     ok_timestamps: Range<u64>,
     my_identity: S,
     peer_identity: P,
 }
 
-impl<S, P, K: Kem> Context<S, P, K> {
+impl<S, P, K: Kem, H: Hasher> Context<S, P, K, H> {
     /// Creates a context from the application namespace, the local time, the accepted range of
     /// peer timestamps (both in milliseconds), the local signer, the expected peer identity, and
     /// the [Version].
@@ -322,7 +324,7 @@ impl<S, P, K: Kem> Context<S, P, K> {
         version: Version,
     ) -> Self {
         let transcript = modes![version].map_or_else(
-            || Transcript::new(namespace, version.transcript()).fork(version.namespace()),
+            || Transcript::<H>::new(namespace, version.transcript()).fork(version.namespace()),
             |modes| signed::start_transcript(namespace, version.namespace(), modes.encode()),
         );
         Self {
@@ -342,11 +344,11 @@ impl<S, P, K: Kem> Context<S, P, K> {
 ///
 /// `names` holds the dialer's own name and the name it dials. [Version::V2] commits them, and
 /// [Version::V0] and [Version::V1] ignore them.
-pub fn dial_start<S: Signer, P: PublicKey, K: Kem>(
+pub fn dial_start<S: Signer, P: PublicKey, K: Kem, H: Hasher>(
     rng: impl CryptoRng,
-    ctx: Context<S, P, K>,
+    ctx: Context<S, P, K, H>,
     names: Names<'_>,
-) -> (DialState<P, K>, Syn<<S as Signer>::Signature, K>) {
+) -> (DialState<P, K, H>, Syn<S::Signature, K>) {
     let Context {
         version,
         current_time,
@@ -387,10 +389,10 @@ pub fn dial_start<S: Signer, P: PublicKey, K: Kem>(
 /// Completes a handshake as the dialer.
 /// Verifies the listener's [SynAck] and returns the [Ack] to send and the confirmed secret
 /// transcript. The caller must send [Ack] before using the transcript for application data.
-pub fn dial_end<P: PublicKey, K: Kem>(
-    state: DialState<P, K>,
-    msg: SynAck<<P as Verifier>::Signature, K>,
-) -> Result<(Ack, Transcript), Error> {
+pub fn dial_end<P: PublicKey, K: Kem, H: Hasher>(
+    state: DialState<P, K, H>,
+    msg: SynAck<P::Signature, K>,
+) -> Result<(Ack, Transcript<H>), Error> {
     let DialState {
         dk,
         peer_identity,
@@ -434,12 +436,13 @@ pub fn dial_end<P: PublicKey, K: Kem>(
 ///
 /// `names` holds the listener's own name and the name the dialer claims. [Version::V2] commits
 /// them, and [Version::V0] and [Version::V1] ignore them.
-pub fn listen_start<S: Signer, P: PublicKey, K: Kem>(
+#[allow(clippy::type_complexity)]
+pub fn listen_start<S: Signer, P: PublicKey, K: Kem, H: Hasher>(
     rng: impl CryptoRng,
-    ctx: Context<S, P, K>,
+    ctx: Context<S, P, K, H>,
     names: Names<'_>,
-    msg: Syn<<P as Verifier>::Signature, K>,
-) -> Result<(ListenState, SynAck<<S as Signer>::Signature, K>), Error> {
+    msg: Syn<P::Signature, K>,
+) -> Result<(ListenState<H>, SynAck<S::Signature, K>), Error> {
     let Context {
         version,
         current_time,
@@ -491,7 +494,7 @@ pub fn listen_start<S: Signer, P: PublicKey, K: Kem>(
 
 /// Completes the handshake as the listener.
 /// Verifies the dialer's confirmation and returns the confirmed secret transcript.
-pub fn listen_end(state: ListenState, msg: Ack) -> Result<Transcript, Error> {
+pub fn listen_end<H: Hasher>(state: ListenState<H>, msg: Ack) -> Result<Transcript<H>, Error> {
     let confirmation_d2l = state.transcript.fork(LABEL_CONFIRMATION_D2L).summarize();
     if msg.confirmation != confirmation_d2l {
         return Err(Error::InvalidConfirmation);
@@ -711,7 +714,7 @@ mod test {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
             let listener_crypto = PrivateKey::random(&mut rng);
-            let wrong = Transcript::new(b"wrong", version.transcript()).summarize();
+            let wrong = Transcript::<Blake3>::new(b"wrong", version.transcript()).summarize();
             let start = |rng: &mut _| {
                 let (d_state, msg1) = dial_start(
                     &mut *rng,

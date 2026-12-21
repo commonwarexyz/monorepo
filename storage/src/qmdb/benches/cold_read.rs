@@ -529,7 +529,9 @@ async fn read_phase<E: Ctx + Spawner>(ctx: &E, mut db: AnyDb<E>, args: &Args) ->
                     );
                     let keys = db.prefetch(next_keys);
                     async move {
-                        join!(keys, floor);
+                        let (keys, floor) = join!(keys, floor);
+                        keys.unwrap();
+                        floor.unwrap();
                     }
                 });
                 let warm = ctx.child("warm").spawn(move |_| async move {

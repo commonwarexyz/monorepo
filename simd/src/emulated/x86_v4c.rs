@@ -244,6 +244,19 @@ impl X86V4C for EmulatedX86V4C {
             product
         })
     }
+
+    #[commonware_macros::stability(ALPHA)]
+    fn u8_gf_affine<const XOR: i32>(self, value: Self::U8, matrix: Self::U64) -> Self::U8 {
+        assert!((0..256).contains(&XOR));
+        core::array::from_fn(|i| {
+            let mut result = XOR as u8;
+            for (bit, row) in matrix[i / 8].to_be_bytes().into_iter().enumerate() {
+                result ^= (((value[i] & row).count_ones() & 1) as u8) << bit;
+            }
+            result
+        })
+    }
+
     fn u64_madd52lo(self, acc: Self::U64, a: Self::U64, b: Self::U64) -> Self::U64 {
         const MASK: u64 = (1 << 52) - 1;
         core::array::from_fn(|i| {
@@ -778,6 +791,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Each 64-bit matrix acts on its own group of eight bytes.
+    #[commonware_macros::stability(ALPHA)]
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn gfni_affine() {
+        // Rotate the identity matrix by one more row for each group of eight bytes.
+        let simd = EmulatedX86V4C;
+        let input = core::array::from_fn(|i| (i as u8).wrapping_mul(37));
+        let rows = core::array::from_fn(|i| 0x0102_0408_1020_4080u64.rotate_left(8 * i as u32));
+
+        // Rotating rows left rotates the bits of each result byte right, before the final XOR.
+        let expected = core::array::from_fn(|i| input[i].rotate_right((i / 8) as u32) ^ 0x63);
+        assert_eq!(simd.u8_gf_affine::<0x63>(input, rows), expected);
     }
 
     #[test]
