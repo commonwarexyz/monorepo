@@ -940,6 +940,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
             .await
     }
 
+    /// If `wait` is set, marshal takes the snapshot once no floor request is pending.
     async fn get_floor(&self, span: Span, wait: bool) -> Option<Floor> {
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetFloor {
