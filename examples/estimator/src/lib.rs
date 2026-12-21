@@ -5,11 +5,6 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
-use commonware_cryptography::{
-    Signer,
-    ed25519::{self, PublicKey},
-};
-use commonware_p2p::Recipients;
 use reqwest::blocking::Client;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -44,12 +39,6 @@ pub type Latencies = BTreeMap<Region, BTreeMap<Region, Behavior>>;
 #[derive(serde::Deserialize)]
 struct CloudPing {
     pub data: BTreeMap<Region, BTreeMap<Region, f64>>,
-}
-
-/// State of a peer during validation
-struct PeerState {
-    received: BTreeMap<u32, BTreeSet<PublicKey>>,
-    current_index: usize,
 }
 
 #[derive(Clone)]
@@ -637,11 +626,11 @@ pub fn calculate_threshold(thresh: &Threshold, peers: usize) -> usize {
 }
 
 /// Check if a command would advance given current state (shared validation logic)
-pub fn can_command_advance(
+pub fn can_command_advance<P>(
     cmd: &Command,
     is_proposer: bool,
     peers: usize,
-    received: &BTreeMap<u32, BTreeSet<PublicKey>>,
+    received: &BTreeMap<u32, BTreeSet<P>>,
 ) -> bool {
     match cmd {
         Command::Propose(_, _) => true, // Propose always advances (proposer check handled by caller)
@@ -674,127 +663,38 @@ pub fn can_command_advance(
     }
 }
 
-/// Validate a DSL task file can be executed
+/// Check for a stall with instantaneous delivery and unlimited bandwidth.
 pub fn validate(commands: &[(usize, Command)], peers: usize, proposer: usize) -> bool {
-    // Initialize peer states
-    let mut peer_states: Vec<PeerState> = (0..peers)
-        .map(|_| PeerState {
-            received: BTreeMap::new(),
-            current_index: 0,
-        })
-        .collect();
-    let keys: Vec<PublicKey> = (0..peers)
-        .map(|i| ed25519::PrivateKey::from_seed(i as u64).public_key())
-        .collect();
-    let mut messages: Vec<(usize, Recipients<PublicKey>, u32)> = Vec::new();
-
-    // Run the simulation until completion or stall
+    // Conditions only gain votes, so immediate delivery preserves reachability.
+    let mut next = vec![0; peers];
+    let mut received = vec![BTreeMap::<u32, BTreeSet<usize>>::new(); peers];
     loop {
-        let mut did_progress = false;
-        for p in 0..peers {
-            let state = &mut peer_states[p];
-            if state.current_index >= commands.len() {
-                continue;
-            }
-
-            loop {
-                // Check if the peer is done
-                if state.current_index >= commands.len() {
+        let mut progress = false;
+        for (from, index) in next.iter_mut().enumerate() {
+            while let Some((_, command)) = commands.get(*index) {
+                if !can_command_advance(command, from == proposer, peers, &received[from]) {
                     break;
                 }
-
-                // Execute the next command
-                let cmd = &commands[state.current_index].1;
-                let is_proposer = p == proposer;
-                let identity = keys[p].clone();
-
-                // Check if command can advance using shared logic
-                let advanced = can_command_advance(cmd, is_proposer, peers, &state.received);
-
-                // If command advances, execute side effects (message sending, state updates)
-                if advanced {
-                    match cmd {
-                        Command::Propose(id, _) => {
-                            if is_proposer {
-                                messages.push((p, Recipients::All, *id));
-                                state.received.entry(*id).or_default().insert(identity);
-                            }
-                        }
-                        Command::Broadcast(id, _) => {
-                            messages.push((p, Recipients::All, *id));
-                            state.received.entry(*id).or_default().insert(identity);
-                        }
-                        Command::Reply(id, _) => {
-                            let proposer_key = keys[proposer].clone();
-                            if is_proposer {
-                                state.received.entry(*id).or_default().insert(identity);
-                            } else {
-                                messages.push((p, Recipients::One(proposer_key), *id));
-                            }
-                        }
-                        Command::Collect(_, _, _) | Command::Wait(_, _, _) => {
-                            // No side effects for collect/wait - just advancement
-                        }
-                        Command::Or(_, _) | Command::And(_, _) => {
-                            // No direct side effects for compound commands
-                            // Side effects come from their sub-commands when they execute
+                match command {
+                    Command::Propose(..) if from != proposer => {}
+                    Command::Propose(id, _) | Command::Broadcast(id, _) => {
+                        for inbox in &mut received {
+                            inbox.entry(*id).or_default().insert(from);
                         }
                     }
+                    Command::Reply(id, _) => {
+                        received[proposer].entry(*id).or_default().insert(from);
+                    }
+                    _ => {}
                 }
-
-                // If the peer advanced, continue
-                if advanced {
-                    state.current_index += 1;
-                    did_progress = true;
-                } else {
-                    break;
-                }
+                *index += 1;
+                progress = true;
             }
         }
 
-        // Deliver messages
-        let pending = std::mem::take(&mut messages);
-        if !pending.is_empty() {
-            did_progress = true;
-        }
-        for (from, recipients, id) in pending {
-            let from_key = keys[from].clone();
-            match recipients {
-                Recipients::All => {
-                    for (to, state) in peer_states.iter_mut().enumerate() {
-                        if to != from {
-                            state
-                                .received
-                                .entry(id)
-                                .or_default()
-                                .insert(from_key.clone());
-                        }
-                    }
-                }
-                Recipients::One(to_key) => {
-                    let to = keys
-                        .iter()
-                        .position(|k| k == &to_key)
-                        .expect("key not found");
-                    peer_states[to]
-                        .received
-                        .entry(id)
-                        .or_default()
-                        .insert(from_key);
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        // Check if all peers are done
-        if peer_states
-            .iter()
-            .all(|state| state.current_index >= commands.len())
-        {
-            return true;
-        }
-        if !did_progress {
-            return false;
+        // A full pass without progress leaves every unfinished peer waiting.
+        if !progress {
+            return next.iter().all(|&index| index == commands.len());
         }
     }
 }

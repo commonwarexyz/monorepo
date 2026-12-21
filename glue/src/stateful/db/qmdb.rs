@@ -16,18 +16,38 @@
 //!
 //! Batch reads consult the database at the time of the read for data their batch chain does not
 //! hold, and return a `StaleRead` error once the database is at no state of that chain.
+//! Methods that use the batch's own [`Reader`] report failures through [`BatchError`].
+//! Storage methods that take a database explicitly return the storage error directly.
 
 use super::{
-    BatchContext, InitError, ManagedDb, Merkleized as MerkleizedTrait, Shared, StateSyncDb,
+    Closed, InitError, ManagedDb, Merkleized as MerkleizedTrait, Reader, StateSyncDb,
     SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, validate_initialization,
 };
-use commonware_runtime::Handle;
-use commonware_storage::qmdb::{
-    Error,
-    sync::{self, MerkleizedBatch as _},
+use commonware_cryptography::Digest;
+use commonware_runtime::{Error as RuntimeError, Handle};
+use commonware_storage::{
+    merkle::{Family, Location},
+    qmdb::{
+        Error,
+        chain::Bounds,
+        sync::{self, MerkleizedBatch as _},
+    },
 };
 use commonware_utils::channel::{mpsc, ring};
 use std::{future::Future, ops::Deref, sync::Arc};
+use thiserror::Error as ThisError;
+
+/// Why a batch operation that reads its database failed.
+#[derive(Debug, ThisError)]
+pub enum BatchError<F: Family> {
+    /// The database is closed.
+    #[error(transparent)]
+    Closed(#[from] Closed),
+
+    /// The database refused the operation.
+    #[error(transparent)]
+    Database(#[from] Error<F>),
+}
 
 /// A QMDB database that glue can manage and state-sync.
 pub trait Qmdb: sync::Database<Config: Send> + Sync {
@@ -38,6 +58,9 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
     type MerkleizedBatch: sync::MerkleizedBatch<Family = Self::Family, Digest = Self::Digest>
         + Send
         + Sync;
+
+    /// Owned immutable snapshot of applied state, served to peers (see [`ManagedDb::Snapshot`]).
+    type Snapshot: Clone + Send + Sync + 'static;
 
     /// Batch rooted at the applied state.
     fn new_batch(&self) -> Self::Batch;
@@ -61,12 +84,46 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
     fn start_sync(
         self,
     ) -> impl Future<Output = Result<(Self, Handle<()>), Error<Self::Family>>> + Send;
+
+    /// Capture a snapshot of the applied state (see [`ManagedDb::snapshot`]).
+    /// Immediately after [`Self::start_sync`], capture must not wait for its handle.
+    fn snapshot(
+        self,
+    ) -> impl Future<Output = Result<(Self, Self::Snapshot), Error<Self::Family>>> + Send;
+
+    /// Warm what a child of `batch` reads to raise the inactivity floor (see
+    /// [`ManagedDb::prefetch_floor`]). The default implementation reads nothing.
+    fn prefetch_floor(
+        &self,
+        _batch: &Arc<Self::MerkleizedBatch>,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        async { Ok(()) }
+    }
+}
+
+/// Returns how many operations that a database holding `size` operations counts as active the
+/// floor raise of a child of the batch with `bounds` may pass, starting from the batch's floor.
+///
+/// A floor raise appends an operation at the tip for every operation it decides, and every other
+/// operation it passes that the database counts as active was superseded by a write of the raising
+/// batch or of an ancestor the database has not applied. The count is therefore the operations
+/// appended between the database and `bounds`'s tip, plus those of a child that appends no more
+/// operations than the batch.
+pub(super) fn floor_candidates<F: Family, D: Digest>(
+    bounds: &Bounds<F, D>,
+    size: Location<F>,
+) -> usize {
+    let tip = *bounds.tip.size;
+    let pending = tip.saturating_sub(*size);
+    let appended = tip - *bounds.base.size;
+    let candidates = pending.saturating_add(appended);
+    usize::try_from(candidates).unwrap_or(usize::MAX)
 }
 
 /// A [`Qmdb`] batch before merkleization, reading through to its database's applied state.
 pub struct Unmerkleized<D: Qmdb> {
     pub(super) batch: D::Batch,
-    pub(super) db: Shared<D>,
+    pub(super) db: Reader<D>,
 }
 
 impl<D: Qmdb> Deref for Unmerkleized<D> {
@@ -79,12 +136,12 @@ impl<D: Qmdb> Deref for Unmerkleized<D> {
 
 impl<D: Qmdb> UnmerkleizedTrait for Unmerkleized<D> {
     type Merkleized = Merkleized<D>;
-    type Error = Error<D::Family>;
+    type Error = BatchError<D::Family>;
 
-    async fn merkleize(self) -> Result<Merkleized<D>, Error<D::Family>> {
+    async fn merkleize(self) -> Result<Merkleized<D>, BatchError<D::Family>> {
         let Self { batch, db } = self;
         let inner = {
-            let guard = db.read().await;
+            let guard = db.read().await?;
             guard.merkleize(batch).await?
         };
         Ok(Merkleized { inner, db })
@@ -94,7 +151,7 @@ impl<D: Qmdb> UnmerkleizedTrait for Unmerkleized<D> {
 /// A [`Qmdb`] batch after merkleization, reading through to its database's applied state.
 pub struct Merkleized<D: Qmdb> {
     pub(super) inner: Arc<D::MerkleizedBatch>,
-    pub(super) db: Shared<D>,
+    pub(super) db: Reader<D>,
 }
 
 impl<D: Qmdb> Merkleized<D> {
@@ -143,6 +200,7 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
     type Error = Error<D::Family>;
     type Config = D::Config;
     type SyncTarget = sync::Target<D::Family, D::Digest>;
+    type Snapshot = D::Snapshot;
 
     async fn init(
         context: D::Context,
@@ -163,12 +221,9 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
         D::initial_target()
     }
 
-    fn new_batch(database: BatchContext<'_, Self>) -> Unmerkleized<D> {
-        let (database, shared) = database.into_parts();
-        Unmerkleized {
-            batch: Qmdb::new_batch(database),
-            db: shared,
-        }
+    async fn new_batch(db: Reader<Self>) -> Result<Unmerkleized<D>, Closed> {
+        let batch = Qmdb::new_batch(&*db.read().await?);
+        Ok(Unmerkleized { batch, db })
     }
 
     fn matches_sync_target(batch: &Merkleized<D>, target: &Self::SyncTarget) -> bool {
@@ -179,12 +234,29 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
         Qmdb::apply_batch(self, batch.inner).await
     }
 
-    async fn finalize(self) -> Result<(Self, Handle<()>), Error<D::Family>> {
-        Qmdb::start_sync(self).await
+    async fn snapshot(self) -> Result<(Self, D::Snapshot), Error<D::Family>> {
+        Qmdb::snapshot(self).await
+    }
+
+    async fn finalize(self) -> Result<(Self, D::Snapshot, Handle<()>), Error<D::Family>> {
+        // With no intervening append, capture has no pages left to flush.
+        //
+        // start_sync   write [full pages | partial page] together -> sync pending
+        // snapshot            share        copy
+        let (db, handle) = Qmdb::start_sync(self).await?;
+        let (db, snapshot) = Qmdb::snapshot(db).await?;
+        Ok((db, snapshot, handle))
     }
 
     async fn prune(self, target: &Self::SyncTarget) -> Result<Self, Error<D::Family>> {
         sync::Database::prune_to_target(self, target).await
+    }
+
+    fn prefetch_floor(
+        &self,
+        batch: &Merkleized<D>,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        Qmdb::prefetch_floor(self, &batch.inner)
     }
 
     fn sync_target(&self) -> Self::SyncTarget {

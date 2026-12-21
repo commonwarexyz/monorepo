@@ -1,7 +1,11 @@
-//! Fixed-size retained bytes for checking storage decode ownership.
+//! Test values that track storage decoding and buffer ownership.
 
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, Error, FixedSize, Read, Write, util::at_least};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 /// A fixed-size byte view for checking shared decoding.
 #[derive(Clone, Debug)]
@@ -43,5 +47,28 @@ impl Read for View {
             bytes: buf.copy_to_bytes(Self::SIZE),
             source,
         })
+    }
+}
+
+/// Count attempts to decode a value, even when the caller drops it immediately.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayValue(pub(crate) u8);
+
+impl FixedSize for ReplayValue {
+    const SIZE: usize = 1024;
+}
+
+impl Write for ReplayValue {
+    fn write(&self, buf: &mut impl BufMut) {
+        [self.0; Self::SIZE].write(buf);
+    }
+}
+
+impl Read for ReplayValue {
+    type Cfg = Arc<AtomicUsize>;
+
+    fn read_cfg(buf: &mut impl Buf, decodes: &Self::Cfg) -> Result<Self, Error> {
+        decodes.fetch_add(1, Ordering::Relaxed);
+        Ok(Self(<[u8; Self::SIZE]>::read_cfg(buf, &())?[0]))
     }
 }

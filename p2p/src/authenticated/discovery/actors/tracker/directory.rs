@@ -295,12 +295,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         }
     }
 
-    /// Using a list of peer information, each verified under the key its name is, update the
-    /// records.
-    ///
-    /// A record is kept under every legacy keyed suite its peer is accepted under
-    /// ([crate::authenticated::discovery::Records::scheme] returns `None`). A record of a peer
-    /// with no such suite is dropped.
+    /// Store each verified record under every keyed suite accepted for its peer.
+    /// Drop the record if the peer has no such suite.
     pub fn update_keyed(&mut self, infos: Vec<types::Info<N>>) {
         for info in infos {
             let peer = info.name.clone();
@@ -560,21 +556,25 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     }
 
     /// Returns the bit vector to send to `peer` for a random tracked set.
-    pub fn get_random_bit_vec(&mut self, peer: &N) -> Option<types::BitVec> {
+    pub fn get_random_bit_vec(
+        &mut self,
+        peer: &N,
+        peer_start: Option<u64>,
+    ) -> Option<types::BitVec> {
         let (&index, _) = self.peer_sets.iter().choose(&mut self.context)?;
-        Some(self.bit_vec(index, peer))
+        Some(self.bit_vec(index, peer, peer_start))
     }
 
     /// Only the peer itself can sign a fresh record. Clear its bit in the copy sent to it
     /// so that other peers keep seeing the record as known.
-    fn bit_vec(&self, index: u64, peer: &N) -> types::BitVec {
+    fn bit_vec(&self, index: u64, peer: &N, peer_start: Option<u64>) -> types::BitVec {
         let primary = &self.peer_sets[&index].primary;
         let mut bits = primary.knowledge();
         if let Some(position) = primary.position(peer)
             && self
                 .peers
                 .get(peer)
-                .is_some_and(|record| record.outdated(primary.suite(position)))
+                .is_some_and(|record| record.outdated(primary.suite(position), peer_start))
         {
             bits.set(position as u64, false);
         }
@@ -917,11 +917,11 @@ fn local_record<N: Array, S: Clone + PartialEq + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::discovery::{Records, actors::tracker::ingress, types};
+    use crate::authenticated::discovery::{Records, Signatures, actors::tracker::ingress, types};
     use commonware_actor::mailbox;
     use commonware_codec::{Copying, DecodeExt as _, Encode as _, FixedSize};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, Verifier as _, ed25519,
+        Blake3, ChaCha20Poly1305, Signer, Verifier as _, ed25519,
         secp256r1::standard::{PrivateKey, PublicKey, Signature},
     };
     use commonware_cryptography_ml_dsa as ml_dsa;
@@ -929,10 +929,10 @@ mod tests {
     use commonware_stream::{
         SakeCups, SakeCupsSuite,
         cups::{self, Cups},
-        sake::{Sake, X25519},
+        sake::{Identity, Sake, X25519},
     };
     use commonware_utils::{
-        NZUsize, SystemTimeExt, TryCollect,
+        NZUsize, NonEmptyBytes, SystemTimeExt, TryCollect,
         bitmap::BitMap,
         hostname,
         ordered::{Map, Set as OrderedSet},
@@ -3002,16 +3002,17 @@ mod tests {
             let keys = |seed: u64, ml_dsa: MlDsa| -> Keys {
                 let ed25519 = ed25519::PrivateKey::from_seed(seed);
                 let handshake = Sake::new(
-                    ed25519.public_key(),
+                    Identity::new(ed25519.public_key())
+                        .with::<Blake3>(ed25519, X25519)
+                        .with::<Blake3>(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
-                )
-                .with(ed25519, X25519)
-                .with(ml_dsa, X25519);
+                );
                 Cups::new(handshake)
             };
-            let suite =
-                |key: &MlDsa| SakeCupsSuite::named(key.public_key(), X25519, 1, cups::Version::V1);
+            let suite = |key: &MlDsa| {
+                SakeCupsSuite::named::<_, _, Blake3>(key.public_key(), X25519, 1, cups::Version::V1)
+            };
 
             // Sets 5 and 6 register the local node under its old and new key, which share scheme
             // byte 1. The local node holds one of them.
@@ -3024,7 +3025,7 @@ mod tests {
                 ingress: test_socket().into(),
                 timestamp: 0,
                 namespace: NAMESPACE.to_vec(),
-                keys: Arc::new(keys(1, held)),
+                keys: Arc::new(keys(1, held).handshake.identity().clone()),
             };
             let config = Config {
                 allow_private_ips: true,
@@ -3219,7 +3220,7 @@ mod tests {
         });
     }
 
-    /// Checks that a legacy keyed record is not stored under a named suite. A set that registers
+    /// Checks that a keyed record is not stored under a named suite. A set that registers
     /// a named suite keeps asking for the peer, and shares the named record it receives as named.
     #[test]
     fn test_keyed_record_is_not_held_under_a_named_suite() {
@@ -3340,7 +3341,7 @@ mod tests {
         });
     }
 
-    /// Checks that a legacy keyed record survives a rollover between keyed suites. A record held
+    /// Checks that a keyed record survives a rollover between keyed suites. A record held
     /// under the suite of set 0 carries over when set 1 registers the peer under another keyed
     /// suite, so the peer stays known, dialable and sharable once set 0 is evicted.
     #[test]
@@ -3380,8 +3381,8 @@ mod tests {
         });
     }
 
-    /// Checks that a bootstrapper's verified legacy keyed record carries over when the first
-    /// tracked peer set registers the bootstrapper under a different legacy keyed suite.
+    /// Checks that a bootstrapper's verified keyed record carries over when the first
+    /// tracked peer set registers the bootstrapper under a different keyed suite.
     #[test]
     fn test_bootstrapper_keyed_record_is_retained_on_first_tracked_set() {
         deterministic::Runner::default().start(|context| async move {
@@ -3412,12 +3413,12 @@ mod tests {
                 |_, _| true,
             );
 
-            // Receive a verified legacy record for the bootstrapper while only its fallback suite
+            // Receive a verified keyed record for the bootstrapper while only its fallback suite
             // is active.
             directory.update_keyed(vec![create_info(&boot_signer, verified_socket, 10)]);
             assert_eq!(directory.peers[&boot].ingress(), Some(&verified));
 
-            // The first tracked set replaces the fallback suite 1 with legacy keyed suite 2.
+            // The first tracked set replaces the fallback suite 1 with keyed suite 2.
             let _ = directory.track(0, suited_set(&[&local, &boot], 2)).unwrap();
             let record = directory.peers.get(&boot).unwrap();
             assert_eq!(record.suites(), [2]);
@@ -3432,28 +3433,22 @@ mod tests {
     struct SharedScheme;
 
     impl Records<PublicKey, u8> for SharedScheme {
-        fn max_signature_size(&self) -> usize {
-            <Signature as FixedSize>::SIZE
+        fn signatures(&self) -> Signatures<PublicKey> {
+            Signatures::NamedOnly {
+                max_named_size: Signature::SIZE,
+            }
         }
 
-        fn sign(&self, _: &u8, _: &[u8], _: &[u8]) -> Option<IoBuf> {
+        fn sign(&self, _: &u8, _: NonEmptyBytes<'_>, _: &[u8]) -> Option<IoBuf> {
             None
         }
 
-        fn verify(&self, _: &PublicKey, _: &u8, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+        fn verify(&self, _: &PublicKey, _: &u8, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
             false
         }
 
         fn scheme(&self, _: &u8) -> Option<u8> {
             Some(7)
-        }
-
-        fn keyed_signature_size(&self) -> Option<usize> {
-            None
-        }
-
-        fn verify_keyed(&self, _: &PublicKey, _: &[u8], _: &[u8], _: &[u8]) -> bool {
-            false
         }
     }
 
@@ -3550,10 +3545,8 @@ mod tests {
         });
     }
 
-    /// Checks that a bootstrapper keeps the suite of the last set that names it once that set is
-    /// evicted, with its connection and the record learned under that suite. This holds whether
-    /// the set names it as a primary or a secondary peer, and under a legacy keyed or a named
-    /// suite.
+    /// Evicting the last set that names a bootstrapper keeps its suite, link and record
+    /// for both peer roles and both record formats.
     #[rstest]
     #[case::primary_keyed(false, 6)]
     #[case::secondary_keyed(true, 6)]
@@ -3775,14 +3768,16 @@ mod tests {
     struct Seeded(Arc<std::sync::atomic::AtomicUsize>);
 
     impl Records<PublicKey, u8> for Seeded {
-        fn max_signature_size(&self) -> usize {
-            <Signature as FixedSize>::SIZE
+        fn signatures(&self) -> Signatures<PublicKey> {
+            Signatures::NamedOnly {
+                max_named_size: Signature::SIZE,
+            }
         }
 
-        fn sign(&self, suite: &u8, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
+        fn sign(&self, suite: &u8, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
             self.scheme(suite)?;
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let signature = PrivateKey::from_seed(u64::from(*suite)).sign(namespace, message);
+            let signature = PrivateKey::from_seed(u64::from(*suite)).sign(namespace.get(), message);
             Some(signature.encode().into())
         }
 
@@ -3790,7 +3785,7 @@ mod tests {
             &self,
             _: &PublicKey,
             suite: &u8,
-            namespace: &[u8],
+            namespace: NonEmptyBytes<'_>,
             message: &[u8],
             signature: &[u8],
         ) -> bool {
@@ -3799,19 +3794,11 @@ mod tests {
             }
             let key = PrivateKey::from_seed(u64::from(*suite)).public_key();
             Signature::decode(Copying(signature))
-                .is_ok_and(|signature| key.verify(namespace, message, &signature))
+                .is_ok_and(|signature| key.verify(namespace.get(), message, &signature))
         }
 
         fn scheme(&self, suite: &u8) -> Option<u8> {
             matches!(suite, 1 | 2 | 11).then_some(suite % 10)
-        }
-
-        fn keyed_signature_size(&self) -> Option<usize> {
-            None
-        }
-
-        fn verify_keyed(&self, _: &PublicKey, _: &[u8], _: &[u8], _: &[u8]) -> bool {
-            false
         }
     }
 
@@ -3858,7 +3845,7 @@ mod tests {
                 keys.verify(
                     &info.name,
                     &suite,
-                    &types::named_namespace(NAMESPACE),
+                    NonEmptyBytes::new(&types::named_namespace(NAMESPACE)).unwrap(),
                     msg.as_ref(),
                     info.signature.as_ref(),
                 )
@@ -3907,32 +3894,10 @@ mod tests {
 
     /// Checks that the shared map holds exactly the tracked sets, keyed by index, each with the
     /// suite it registers for every name. A set is present once tracked and absent once evicted.
-    /// A set that names only the local node is present, a set of a legacy suite is present, and
+    /// A set that names only the local node is present, a set of a keyed suite is present, and
     /// a set holds its secondary names. A bootstrapper no set names is in no set.
     #[test]
     fn test_known_suites_follow_the_tracked_sets() {
-        struct NamedSuite;
-        impl Records<PublicKey, u8> for NamedSuite {
-            fn max_signature_size(&self) -> usize {
-                <Signature as FixedSize>::SIZE
-            }
-            fn sign(&self, _: &u8, _: &[u8], _: &[u8]) -> Option<IoBuf> {
-                None
-            }
-            fn verify(&self, _: &PublicKey, _: &u8, _: &[u8], _: &[u8], _: &[u8]) -> bool {
-                false
-            }
-            fn scheme(&self, suite: &u8) -> Option<u8> {
-                (*suite != 0).then_some(*suite)
-            }
-            fn keyed_signature_size(&self) -> Option<usize> {
-                None
-            }
-            fn verify_keyed(&self, _: &PublicKey, _: &[u8], _: &[u8], _: &[u8]) -> bool {
-                false
-            }
-        }
-
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let local = PrivateKey::from_seed(0);
@@ -3946,12 +3911,12 @@ mod tests {
                 ingress: test_socket().into(),
                 timestamp: 0,
                 namespace: NAMESPACE.to_vec(),
-                keys: Arc::new(NamedSuite),
+                keys: Arc::new(types::Parity(types::Keyed(local.clone()))),
             };
             let known = KnownSuites::default();
             let mut directory = Directory::init(
                 context.child("directory"),
-                vec![(bootstrapper.clone(), test_socket().into(), 2u8)],
+                vec![(bootstrapper.clone(), test_socket().into(), 1u8)],
                 myself,
                 known.clone(),
                 Config {
@@ -3985,19 +3950,19 @@ mod tests {
             // Before any set is tracked, the map is empty.
             assert!(snapshot().is_empty());
 
-            // Set 3 names the bootstrapper under named suite 2.
-            directory.track(3, suited_set(&[&bootstrapper], 2)).unwrap();
-            assert_eq!(snapshot(), expected(&[(3, &[(&bootstrapper, 2)])]));
+            // Set 3 names the bootstrapper under named suite 1.
+            directory.track(3, suited_set(&[&bootstrapper], 1)).unwrap();
+            assert_eq!(snapshot(), expected(&[(3, &[(&bootstrapper, 1)])]));
 
             // Set 4 names only the local node.
             let local = local.public_key();
-            directory.track(4, suited_set(&[&local], 2)).unwrap();
+            directory.track(4, suited_set(&[&local], 1)).unwrap();
             assert_eq!(
                 snapshot(),
-                expected(&[(3, &[(&bootstrapper, 2)]), (4, &[(&local, 2)])])
+                expected(&[(3, &[(&bootstrapper, 1)]), (4, &[(&local, 1)])])
             );
 
-            // Set 5 names a primary and a secondary under legacy suite 0 and evicts set 3.
+            // Set 5 names a primary and a secondary under keyed suite 0 and evicts set 3.
             let primary = Map::try_from([(peer.clone(), 0)]).unwrap();
             let secondary = Map::try_from([(other.clone(), 0)]).unwrap();
             directory
@@ -4005,7 +3970,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 snapshot(),
-                expected(&[(4, &[(&local, 2)]), (5, &[(&peer, 0), (&other, 0)])])
+                expected(&[(4, &[(&local, 1)]), (5, &[(&peer, 0), (&other, 0)])])
             );
         });
     }
@@ -4349,7 +4314,7 @@ mod tests {
 
             // The relay asks the owner even before the lagging node requests a record.
             assert!(knows(&relay, 0, &peer));
-            let sent = relay.bit_vec(0, &peer);
+            let sent = relay.bit_vec(0, &peer, None);
             assert!(!bit(&relay, &sent, &peer));
 
             // The lagging node refuses the relay's first answer because it already knows Y.
@@ -4368,7 +4333,7 @@ mod tests {
             let fresh = owner.infos(&sent).unwrap().pop().unwrap();
             assert_eq!(fresh.timestamp(), 300);
             relay.update_peers(vec![(fresh, 1)]);
-            assert!(bit(&relay, &relay.bit_vec(0, &peer), &peer));
+            assert!(bit(&relay, &relay.bit_vec(0, &peer, None), &peer));
 
             // The same request now returns X at 300 under the old key.
             let refreshed = relay.infos(&request).unwrap().pop().unwrap();
@@ -4376,6 +4341,123 @@ mod tests {
             assert!(lagging.update(1, refreshed));
             assert!(!lagging.want(&1, 1));
             assert_eq!(lagging.ingress(), Some(&Ingress::Socket(x)));
+        });
+    }
+
+    /// The bootstrapper changes keys while the old link stays up. Its new key also
+    /// signed a record before the last restart.
+    ///
+    /// ```text
+    ///   address       X at 100     Y at 200
+    ///   old key                    greeting on the live link
+    ///   new key       replay  ->   reply from the owner
+    /// ```
+    #[rstest]
+    #[case::named_before_eviction(1, false, false)]
+    #[case::named_after_eviction(1, true, false)]
+    #[case::keyed_after_eviction(2, true, false)]
+    #[case::named_during_promotion(1, false, true)]
+    fn test_bootstrapper_refreshes_a_replay_after_key_eviction(
+        #[case] old: u8,
+        #[case] delayed: bool,
+        #[case] promote: bool,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut relay, local, peer) = paired_directory(&context, 1);
+            relay.myself.keys = Arc::new(types::Parity(types::Keyed(PrivateKey::from_seed(0))));
+            let x = test_socket();
+            let y = SocketAddr::from(([8, 8, 8, 8], 9090));
+            let myself = |socket: SocketAddr, timestamp| Myself {
+                name: peer.clone(),
+                ingress: socket.into(),
+                timestamp,
+                namespace: NAMESPACE.to_vec(),
+                keys: Arc::new(Seeded(Arc::default())),
+            };
+            let replay = myself(x, 100).sign(&11).unwrap();
+            let mut owner = suited_directory(context.child("owner"), myself(y, 200), 1);
+
+            // A secondary reaches its bootstrapper under the configured key.
+            let configured = if promote { 2 } else { old };
+            relay
+                .peers
+                .insert(peer.clone(), Record::bootstrapper(y, configured));
+            let (mut link, pair) = relay.dial(&peer).unwrap();
+            assert_eq!(pair.peer, configured);
+            assert_eq!(
+                relay.connect(&peer, configured, true),
+                ConnectResult::Session
+            );
+
+            // The greeting can reach the tracker before the previous link closes.
+            let previous = if promote {
+                relay.track(0, suited_set(&[&peer], old)).unwrap();
+                context.sleep(Duration::from_secs(1)).await;
+                let (replacement, pair) = relay.dial(&peer).unwrap();
+                assert_eq!(pair.peer, old);
+                assert_eq!(relay.connect(&peer, old, true), ConnectResult::Replacement);
+                Some(std::mem::replace(&mut link, replacement))
+            } else {
+                None
+            };
+            let greeting = if old == 1 {
+                owner.greeting(&old).unwrap()
+            } else {
+                Signed::Keyed(create_info(&PrivateKey::from_seed(1), y, 200))
+            };
+            let mut peer_start = None;
+            let mut greet = |relay: &mut Directory<_, _, u8>| {
+                peer_start = Some(greeting.timestamp());
+                match greeting.clone() {
+                    Signed::Keyed(info) => relay.update_keyed(vec![info]),
+                    info @ Signed::Named(_) => relay.update_peers(vec![(info, old)]),
+                }
+            };
+            if !delayed {
+                greet(&mut relay);
+            }
+
+            if let Some(previous) = previous {
+                relay.release(previous.metadata().clone(), previous.id());
+            }
+
+            // The next set retires that key. Only the replay is shareable.
+            let set = || {
+                TrackedPeers::new(
+                    Map::try_from([(peer.clone(), 11)]).unwrap(),
+                    Map::try_from([(local.clone(), 1)]).unwrap(),
+                )
+            };
+            assert!(relay.track(1, set()).unwrap().is_empty());
+            relay.update_peers(vec![(replay, 11)]);
+            if delayed {
+                assert!(bit(&relay, &relay.bit_vec(1, &peer, None), &peer));
+                greet(&mut relay);
+            }
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(dialed(&mut relay, &peer), (x.into(), 11));
+            assert!(knows(&relay, 1, &peer));
+            let sent = relay.bit_vec(1, &peer, peer_start);
+            assert!(!bit(&relay, &sent, &peer));
+
+            // Once the owner learns the set, its reply ends the refresh on the old link.
+            owner.track(1, set()).unwrap();
+            let fresh = owner.infos(&sent).unwrap().pop().unwrap();
+            assert_eq!(fresh.timestamp(), 200);
+            relay.update_peers(vec![(fresh, 11)]);
+            assert!(bit(&relay, &relay.bit_vec(1, &peer, peer_start), &peer));
+
+            // A relay can forward a later record signed by the retired key.
+            // It must not make the owner send its current record again.
+            relay.update_keyed(vec![create_info(&PrivateKey::from_seed(1), x, 300)]);
+            let sent = relay.bit_vec(1, &peer, peer_start);
+            assert!(owner.infos(&sent).unwrap().is_empty());
+
+            // A disconnect leaves the new key and the refreshed address in place.
+            relay.release(link.metadata().clone(), link.id());
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(relay.acceptable(&peer).peer(), [11]);
+            assert_eq!(dialed(&mut relay, &peer), (y.into(), 11));
         });
     }
 
@@ -4414,7 +4496,7 @@ mod tests {
                 (0, first.is_some(), expected[0]),
                 (1, second.is_some(), expected[1]),
             ] {
-                let sent = directory.bit_vec(index, &peer);
+                let sent = directory.bit_vec(index, &peer, second.map(|(_, time)| time));
                 assert_eq!(bit(&directory, &sent, &peer), expected);
                 assert_eq!(
                     bit(&directory, &sent, &other),
@@ -4422,7 +4504,7 @@ mod tests {
                 );
                 assert_eq!(knows(&directory, index, &peer), known);
                 assert_eq!(
-                    directory.bit_vec(index, &other).bits,
+                    directory.bit_vec(index, &other, None).bits,
                     directory.peer_sets[&index].primary.knowledge()
                 );
             }
@@ -4448,9 +4530,9 @@ mod tests {
                     suite,
                 )]);
             }
-            assert!(directory.peers[&peer].outdated(&1));
+            assert!(directory.peers[&peer].outdated(&1, None));
             assert_eq!(
-                directory.bit_vec(0, &peer).bits,
+                directory.bit_vec(0, &peer, None).bits,
                 directory.peer_sets[&0].primary.knowledge()
             );
         });
@@ -4484,12 +4566,10 @@ mod tests {
         });
     }
 
-    /// Checks that a legacy record kept while no tracked set names its peer is held again when
-    /// a set names the peer under another legacy suite. A legacy record verifies under the key
-    /// the name encodes, whatever the legacy suite, so the set knows the peer and an older
-    /// record is refused.
+    /// A reserved peer keeps its keyed record across a gap in membership. A later keyed
+    /// suite uses the same verification key, so an older record cannot replace it.
     #[test]
-    fn test_peer_named_again_under_another_legacy_suite_keeps_its_record() {
+    fn test_peer_named_again_under_another_keyed_suite_keeps_its_record() {
         deterministic::Runner::default().start(|context| async move {
             let (mut directory, local, peer) = paired_directory(&context, 1);
             let peer_signer = PrivateKey::from_seed(1);
@@ -4497,12 +4577,12 @@ mod tests {
             let x = SocketAddr::from(([8, 8, 8, 8], 1000));
             let y = SocketAddr::from(([8, 8, 4, 4], 2000));
 
-            // The peer is dialed at Y under legacy suite 1, and the dial stays reserved.
+            // The peer is dialed at Y under keyed suite 1, and the dial stays reserved.
             directory.track(0, pair_set(&local, 1, &peer, 1)).unwrap();
             directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, y, 200)), 1)]);
             let _reservation = directory.dial(&peer).expect("peer must reserve");
 
-            // Set 1 does not name the peer and evicts set 0. Set 2 names it under legacy
+            // Set 1 does not name the peer and evicts set 0. Set 2 names it under keyed
             // suite 2, which holds the record kept through the gap.
             directory.track(1, pair_set(&local, 1, &other, 1)).unwrap();
             directory.track(2, pair_set(&local, 2, &peer, 2)).unwrap();

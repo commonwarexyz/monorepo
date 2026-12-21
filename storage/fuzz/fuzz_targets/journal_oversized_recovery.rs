@@ -10,7 +10,7 @@
 
 use arbitrary::Arbitrary;
 use commonware_codec::{Buf, Copying, DecodeExt as _, FixedSize, Read, ReadExt as _, Write};
-use commonware_cryptography::Crc32;
+use commonware_cryptography_crc::Crc32;
 use commonware_runtime::{
     Blob as _, BufMut, Handle, ReadOptions, Runner, Storage as _, Supervisor as _,
     buffer::paged::{CacheRef, page_len},
@@ -401,7 +401,7 @@ fn fuzz(input: FuzzInput) {
     let runner = deterministic::Runner::new(cfg);
     let ((durable, model, flushed_all), checkpoint) =
         runner.start_and_recover(move |context| async move {
-            let fault_config = context.storage_fault_config();
+            let oracle = context.storage();
             let remove_rate =
                 Probability::new(u64::from(first_phase_input.remove_failure) % 101, 100).unwrap();
             let pending = PendingSyncs::default();
@@ -507,17 +507,17 @@ fn fuzz(input: FuzzInput) {
                         // section deleted while its value section survives, an orphan image the
                         // recovery assertions must observe being cleaned.
                         let min = u64::from(op >> 4) % SECTIONS;
-                        *fault_config.write() = deterministic::FaultConfig {
+                        oracle.set_config(deterministic::FaultConfig {
                             remove_rate: Some(remove_rate),
                             ..Default::default()
-                        };
+                        });
                         let result = drive_pending_syncs(&pending, oversized.prune(min)).await;
-                        *fault_config.write() = deterministic::FaultConfig::default();
+                        oracle.set_config(deterministic::FaultConfig::default());
                         match result {
                             Ok((journal, did_prune)) => {
                                 oversized = journal;
+                                prune_floor = prune_floor.max(min);
                                 if did_prune {
-                                    prune_floor = prune_floor.max(min);
                                     counts.retain(|&section, _| section >= min);
                                     durable.retain(|&section, _| section >= min);
                                     model.retain(|&section, _| section >= min);
@@ -549,7 +549,7 @@ fn fuzz(input: FuzzInput) {
                 let durable = durable.entry(covered_section).or_default();
                 *durable = (*durable).max(covered);
             }
-            *fault_config.write() = deterministic::FaultConfig {
+            oracle.set_config(deterministic::FaultConfig {
                 write_rate: Some(WriteConfig {
                     failure_rate: Probability::new(0, 1).unwrap(),
                     retention_rate: Probability::new(u64::from(retention_percent), 100).unwrap(),
@@ -563,7 +563,7 @@ fn fuzz(input: FuzzInput) {
                 // the prune between the two journals' section removals.
                 remove_rate: Some(remove_rate),
                 ..Default::default()
-            };
+            });
             let mut flushed_all = false;
             match first_phase_input.final_op % 4 {
                 1 => {
@@ -665,7 +665,9 @@ fn fuzz(input: FuzzInput) {
     let recovery_model = model.clone();
     let ((expected, sizes), checkpoint) = deterministic::Runner::from(checkpoint)
         .start_and_recover(move |context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let cfg = config();
 
             // Read the sidecar floors with the production parser before recovery reconciles
@@ -742,7 +744,9 @@ fn fuzz(input: FuzzInput) {
         });
 
     deterministic::Runner::from(checkpoint).start(move |context| async move {
-        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        context
+            .storage()
+            .set_config(deterministic::FaultConfig::default());
         let cfg = config();
         let mut oversized = init_tracked(context.child("reopened"), cfg.clone())
             .await

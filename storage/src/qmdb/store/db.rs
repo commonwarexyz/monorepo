@@ -4,7 +4,7 @@ use crate::{
     journal::{
         authenticated::{Backing as _, BackingRecovery as _},
         contiguous::{
-            Contiguous, Many,
+            Contiguous, Many, Mutable as _,
             variable::{Config as JournalConfig, Journal},
         },
     },
@@ -14,6 +14,7 @@ use crate::{
         any::{
             BITMAP_CHUNK_BYTES,
             batch::PendingRead,
+            operation::UpdateKey,
             read_many_map,
             unordered::{Update, variable::Operation},
         },
@@ -21,7 +22,7 @@ use crate::{
         delete_known_loc,
         floor::{Action, Entry, Limits, Policy, Proportional, Walk},
         metrics::Metrics,
-        operation::{Committable as _, Key, Operation as _},
+        operation::{Committable as _, Key},
         selection_error, update_known_loc, validate_initialization_bound,
         validate_initialization_commit,
         value::{VariableEncoding, VariableValue},
@@ -43,6 +44,9 @@ use tracing::{debug, warn};
 type Error = crate::qmdb::Error<crate::mmr::Family>;
 
 /// Configuration for initializing a [Db].
+///
+/// Initialization holds the key and location of every keyed operation above the inactivity floor
+/// in memory while it rebuilds the index.
 #[derive(Clone)]
 pub struct Config<T: Translator, C, S: Strategy> {
     /// Configuration for the variable-size operations log journal.
@@ -51,18 +55,16 @@ pub struct Config<T: Translator, C, S: Strategy> {
     /// The translator used by the compressed index.
     pub translator: T,
 
-    /// Maximum number of entries in the `(location -> key)` cache used during init to resolve
-    /// index collisions without re-reading the log; `None` disables it.
-    pub init_cache: Option<NonZeroUsize>,
-
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
     /// The strategy used to parallelize batched reads.
     pub strategy: S,
 
-    /// Maximum number of tasks used to build a partitioned index during initialization.
-    /// Other indexes build on the calling task.
+    /// Tasks used to rebuild the index. With one task, the caller builds it inline.
+    ///
+    /// The index decodes only the keys it needs. A value above the configured limit
+    /// can fail to decode on lookup even after a successful open.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -299,8 +301,9 @@ where
         self.active_keys == 0
     }
 
-    /// Return [start, end) where `start` and `end - 1` are the Locations of the oldest and newest
-    /// retained operations respectively.
+    /// Return the readable operation range `[start, end)`. `start` is the log's pruning boundary.
+    /// A reopened log starts at its oldest retained operation, which can be below the last prune
+    /// location.
     pub fn bounds(&self) -> std::ops::Range<Location> {
         let bounds = self.log.bounds();
         Location::new(bounds.start)..Location::new(bounds.end)
@@ -315,9 +318,13 @@ where
     /// Update state gauges from the current database state.
     fn update_metrics(&self) {
         let bounds = self.log.bounds();
+
+        // Pruning to zero releases nothing, so its target is the log's retained start.
+        let retained_start = self.log.prune_target(0);
         self.metrics.update(
             bounds.end,
             bounds.start,
+            retained_start,
             *self.inactivity_floor_loc,
             bounds.end - 1,
         );
@@ -354,24 +361,14 @@ where
         // appends are durable. Commit so the justification survives the prune.
         self.log = self.log.commit().await?;
 
-        // Prune the log. The log will prune at section boundaries, so the actual oldest retained
-        // location may be less than requested.
-        let pruned;
-        (self.log, pruned) = self.log.prune(*prune_loc).await?;
-        if !pruned {
-            return Ok(self);
-        }
-
+        // Prune the log, then move the bitmap to the boundary it reports. The log raises that
+        // boundary even when it keeps every blob.
+        (self.log, _) = self.log.prune(*prune_loc).await?;
         let bounds = self.log.bounds();
         self.bitmap.prune_to_bit(bounds.start);
         let log_size = Location::new(bounds.end);
-        let oldest_retained_loc = Location::new(bounds.start);
-        debug!(
-            ?log_size,
-            ?oldest_retained_loc,
-            ?prune_loc,
-            "pruned inactive ops"
-        );
+        let boundary = Location::new(bounds.start);
+        debug!(?log_size, ?boundary, ?prune_loc, "pruned inactive ops");
         self.update_metrics();
 
         Ok(self)
@@ -381,8 +378,8 @@ where
     /// `Some(max_size)` selects the latest retained commit with at most `max_size` operations.
     /// `None` selects the latest retained state.
     ///
-    /// All index variants take a [Spawner] context. The unpartitioned index rebuilds on the
-    /// calling task.
+    /// All index variants take a [Spawner] context. Init spawns tasks only when
+    /// `init_concurrency` is more than one.
     #[boxed]
     pub async fn init(
         context: E,
@@ -453,8 +450,8 @@ where
         let mut index = I::new(context.child("index"), cfg.translator);
 
         // Replay the log from the floor, collecting each replayed location's activity status.
-        // The log is shared so a parallel build can hand each worker its own reader, and sole
-        // ownership is recovered once the build has dropped every worker clone.
+        // The log is shared so a parallel build can hand each task its own reader, and sole
+        // ownership is recovered once the build has dropped every clone.
         let log = Arc::new(log);
         let (active_keys, activity) = index
             .build_index(
@@ -463,7 +460,6 @@ where
                 &log,
                 cfg.init_concurrency,
                 cfg.init_buffer,
-                cfg.init_cache,
             )
             .await?;
         let log = Arc::into_inner(log).expect("index build retained a log reference");
@@ -671,12 +667,13 @@ where
             candidates.sort_unstable_by_key(|(loc, _)| *loc);
             positions.clear();
             positions.extend(candidates.iter().map(|(loc, _)| **loc));
-            let read = self.log.read_many(&positions).await?;
+            let keys = self
+                .log
+                .read_many_as::<UpdateKey<K>>(&positions, |cfg| &cfg.0)
+                .await?;
 
-            // A read update resolves its key when the batch writes that key. A collision sibling
-            // the batch leaves alone is passed over.
-            for ((loc, index), op) in candidates.iter().zip(read) {
-                let key = op.into_key().expect("index operation has key");
+            // Only a full key match resolves a write. Other keys can share the bucket.
+            for ((loc, index), UpdateKey(key)) in candidates.iter().zip(keys) {
                 if diff.contains_key(&key) {
                     resolved.insert(key, *loc);
                     buckets[*index].pending -= 1;
@@ -810,6 +807,8 @@ where
 mod test {
     use super::*;
     use crate::{
+        index,
+        journal::Error as JournalError,
         qmdb::{
             any::{
                 batch::tests::{CountedValue, Evict, Growing},
@@ -827,6 +826,7 @@ mod test {
         translator::{OneCap, TwoCap},
         utils::task_metrics::{SPAWNED, tasks},
     };
+    use commonware_codec::Error as CodecError;
     use commonware_cryptography::{
         Hasher as _, Sha256,
         blake3::{Blake3, Digest},
@@ -844,7 +844,7 @@ mod test {
         telemetry::traces::collector::TraceStorage,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, test_rng};
-    use core::{future::Future, hash::BuildHasher, ops::Range};
+    use core::{future::Future, hash::BuildHasher, marker::PhantomData, ops::Range};
     use futures::FutureExt as _;
     use rand::RngExt as _;
     use rstest::rstest;
@@ -853,8 +853,8 @@ mod test {
         collections::BTreeSet,
         num::{NonZeroU16, NonZeroUsize},
         sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
+            Arc, OnceLock,
+            atomic::{AtomicU8, AtomicUsize, Ordering},
         },
     };
 
@@ -867,11 +867,15 @@ mod test {
     type PartitionedStore =
         partitioned::Db<deterministic::Context, Digest, Vec<u8>, TwoCap, 1, Sequential>;
 
-    /// The configuration type of [TestStore] and [PartitionedStore].
-    type TestConfig =
-        Config<TwoCap, <Operation<crate::mmr::Family, Digest, Vec<u8>> as Read>::Cfg, Sequential>;
+    /// Store configuration for digest keys and variable-length values.
+    type TestConfig<T> =
+        Config<T, <Operation<crate::mmr::Family, Digest, Vec<u8>> as Read>::Cfg, Sequential>;
 
-    fn test_config() -> TestConfig {
+    fn test_config() -> TestConfig<TwoCap> {
+        test_config_full(TwoCap, 1)
+    }
+
+    fn test_config_full<T: Translator>(translator: T, tasks: usize) -> TestConfig<T> {
         Config {
             log: JournalConfig {
                 partition: "journal".into(),
@@ -882,19 +886,10 @@ mod test {
                 items_per_section: NZU64!(7),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
-            translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
+            translator,
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
-            init_concurrency: NZUsize!(1),
-        }
-    }
-
-    /// [test_config] with `tasks` index-build tasks.
-    fn test_config_with_tasks(tasks: usize) -> TestConfig {
-        Config {
             init_concurrency: NZUsize!(tasks),
-            ..test_config()
         }
     }
 
@@ -978,6 +973,11 @@ mod test {
                 }
             };
             assert_gauges(["db_pruning_boundary 0", "db_retained 4"]);
+
+            // Pruning inside the first blob moves only the pruning boundary.
+            let db = db.prune(Location::new(1)).await.unwrap();
+            assert_eq!(db.bounds().start, Location::new(1));
+            assert_gauges(["db_pruning_boundary 1", "db_retained 4"]);
 
             let floor = db.inactivity_floor();
             let db = db.prune(floor).await.unwrap();
@@ -1123,14 +1123,19 @@ mod test {
                 assert!(value <= 10);
                 (db, _) = apply_entries(db, (0..KEYS).map(|i| (key(i), Some(vec![value])))).await;
             }
+
+            // The log reopens at the start of the section holding the pruning boundary, whose
+            // first operation is a write.
+            let retained_start = *prune_loc - *prune_loc % cfg.log.items_per_section;
+            assert!(retained_start > *target_floor && retained_start < *target);
+            assert!(!db.log.read(retained_start).await.unwrap().is_commit());
             let db = db.prune(prune_loc).await.unwrap();
             let bounds = db.bounds();
-            assert!(bounds.start > *target_floor && bounds.start < *target);
-            assert!(!db.log.read(*bounds.start).await.unwrap().is_commit());
+            assert_eq!(bounds.start, prune_loc);
             _ = db.sync().await.unwrap();
 
             // One cap precedes the retained operations. The other includes just the first write.
-            for cap in [Location::new(1), bounds.start + 1] {
+            for cap in [Location::new(1), Location::new(retained_start + 1)] {
                 assert!(matches!(
                     TestStore::init(context.child("no_commit"), cfg.clone(), Some(cap)).await,
                     Err(Error::NoRetainedCommit(found)) if found == cap
@@ -1143,7 +1148,11 @@ mod test {
             let db = TestStore::init(context.child("unchanged"), cfg, None)
                 .await
                 .unwrap();
-            assert_eq!(db.bounds(), bounds);
+
+            // The store's plain log relaxes its pruning boundary to its oldest retained item on
+            // reopen. The bounded reopen above is rejected because even that start lies past the
+            // target's inactivity floor.
+            assert_eq!(db.bounds(), Location::new(retained_start)..bounds.end);
             for i in 0..KEYS {
                 assert_eq!(db.get(&key(i)).await.unwrap(), Some(vec![value]));
             }
@@ -1176,7 +1185,6 @@ mod test {
                 page_cache: CacheRef::new(NZU16!(1024), NZUsize!(8)),
             },
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -1595,9 +1603,8 @@ mod test {
             assert_eq!(*db.inactivity_floor_loc, 299);
             let floor = db.inactivity_floor_loc;
 
-            // All blobs prior to the inactivity floor are pruned, so the oldest retained location
-            // is the first in the last retained blob.
-            assert_eq!(db.log.bounds().start, *floor - *floor % 7);
+            // Pruning to the inactivity floor leaves the log readable from the floor.
+            assert_eq!(db.log.bounds().start, *floor);
 
             db.destroy().await.unwrap();
         });
@@ -1766,6 +1773,46 @@ mod test {
         });
     }
 
+    /// Rebuilding the index and resolving writes both leave value decoding to lookups.
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_store_restart_and_write_resolution_skip_values(
+        #[values(1, 4)] tasks: usize,
+        #[values(None, Some(3))] compression: Option<u8>,
+    ) {
+        deterministic::Runner::default().start(|mut context| async move {
+            // End with a synced commit so recovery has no pending values to decode.
+            let mut cfg = test_config_full(TwoCap, tasks);
+            cfg.log.compression = compression;
+            let db = PartitionedStore::init(context.child("seed"), cfg.clone(), None)
+                .await
+                .unwrap();
+            let keys: Vec<_> = (0..128).map(|_| Digest::random(&mut context)).collect();
+            let batch = keys.iter().map(|&key| (key, Some(vec![7; 64]))).collect();
+            let db = db.apply_batch_with(batch, &mut Hold).await.unwrap();
+            drop(db.sync().await.unwrap());
+
+            // The stricter limit distinguishes key-only replay from a full decode.
+            cfg.log.codec_config.1 = ((..=0).into(), ());
+            let db = PartitionedStore::init(context.child("reopen"), cfg, None)
+                .await
+                .unwrap();
+            assert_eq!(db.active_keys, keys.len());
+            assert!(matches!(
+                db.get(&keys[0]).await,
+                Err(Error::Journal(JournalError::Codec(
+                    CodecError::InvalidLength(64)
+                )))
+            ));
+
+            // Hold the floor so only write resolution reads the old updates.
+            let writes = keys.iter().map(|&key| (key, Some(Vec::new()))).collect();
+            let db = db.apply_batch_with(writes, &mut Hold).await.unwrap();
+            assert_eq!(db.active_keys, keys.len());
+            assert_eq!(db.get(&keys[0]).await.unwrap(), Some(Vec::new()));
+        });
+    }
+
     /// A partitioned store rebuilds the same state at every build concurrency as the
     /// unpartitioned store rebuilds serially.
     #[test_traced("WARN")]
@@ -1799,14 +1846,18 @@ mod test {
             );
             drop(serial);
 
+            // A build on more than one task spawns tasks to replay the log and to sort its records.
+            let spawned = |metrics: String| {
+                tasks(&metrics, SPAWNED, "index_decoder") + tasks(&metrics, SPAWNED, "index_sorter")
+            };
             for concurrency in [1, 2, 3, 4, 8] {
-                let cfg = test_config_with_tasks(concurrency);
-                let before = tasks(&context.encode(), SPAWNED, "index_worker");
+                let cfg = test_config_full(TwoCap, concurrency);
+                let before = spawned(context.encode());
                 let reopen = context
                     .child("partitioned")
                     .with_attribute("index", concurrency);
                 let db = PartitionedStore::init(reopen, cfg, None).await.unwrap();
-                let after = tasks(&context.encode(), SPAWNED, "index_worker");
+                let after = spawned(context.encode());
                 assert_eq!(after > before, concurrency > 1, "concurrency={concurrency}");
                 assert_eq!(db.active_keys, active_keys);
                 assert_eq!(db.inactivity_floor(), floor);
@@ -1814,6 +1865,75 @@ mod test {
                 assert_eq!(db.get_many(&keys).await.unwrap(), expected);
                 assert_bitmap_consistent(&db).await;
             }
+        });
+    }
+
+    /// Clones made before the first lookup choose independent seeds.
+    #[derive(Clone, Default)]
+    struct LazyTranslator {
+        seed: OnceLock<u8>,
+        next: Arc<AtomicU8>,
+    }
+
+    impl Translator for LazyTranslator {
+        type Key = u16;
+
+        fn transform(&self, key: &[u8]) -> u16 {
+            let seed = self
+                .seed
+                .get_or_init(|| self.next.fetch_add(1, Ordering::Relaxed));
+            u16::from_be_bytes([*seed, OneCap.transform(key)])
+        }
+    }
+
+    impl BuildHasher for LazyTranslator {
+        type Hasher = <TwoCap as BuildHasher>::Hasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            TwoCap.build_hasher()
+        }
+    }
+
+    /// Reads and deletes after a restart must use the translator that rebuilt the index.
+    #[rstest]
+    #[case::unordered(PhantomData::<index::unordered::Index<_, _>>)]
+    #[case::ordered(PhantomData::<index::ordered::Index<_, _>>)]
+    #[case::partitioned_unordered(PhantomData::<index::partitioned::unordered::Index<_, _, 1>>)]
+    #[case::partitioned_ordered(PhantomData::<index::partitioned::ordered::Index<_, _, 1>>)]
+    #[test_traced("WARN")]
+    fn test_store_reopened_translator<I>(
+        #[case] _index: PhantomData<I>,
+        #[values(1, 3)] tasks: usize,
+    ) where
+        I: IndexFactory<Translator = LazyTranslator, Value = Location>
+            + IndexBuild<crate::mmr::Family>,
+    {
+        deterministic::Runner::default().start(move |context| async move {
+            let open = |ctx| {
+                let cfg = test_config_full(LazyTranslator::default(), tasks);
+                super::Db::<_, Digest, Vec<u8>, I, _>::init(ctx, cfg, None)
+            };
+
+            // Keep the update above the floor through the first restart.
+            let key = Digest::from([7; 32]);
+            let db = open(context.child("seed")).await.unwrap();
+            let batch = db.new_batch().write(key, Some(vec![1])).finalize();
+            let db = db.apply_batch_with(batch, &mut Hold).await.unwrap();
+            drop(db.commit().await.unwrap());
+
+            // Delete through the rebuilt index while the old update remains above the floor.
+            let db = open(context.child("read")).await.unwrap();
+            assert_eq!(db.get(&key).await.unwrap(), Some(vec![1]));
+            let batch = db.new_batch().write(key, None).finalize();
+            let db = db.apply_batch_with(batch, &mut Hold).await.unwrap();
+            assert!(db.is_empty());
+            drop(db.commit().await.unwrap());
+
+            // A missed delete would leave the update live in the journal.
+            let db = open(context.child("reopen")).await.unwrap();
+            assert!(db.is_empty());
+            assert_eq!(db.get(&key).await.unwrap(), None);
+            db.destroy().await.unwrap();
         });
     }
 
@@ -1834,7 +1954,7 @@ mod test {
             let db = db.apply_batch(changes).await.unwrap();
             drop(db.commit().await.unwrap());
 
-            let open = |ctx| PartitionedStore::init(ctx, test_config_with_tasks(4), None);
+            let open = |ctx| PartitionedStore::init(ctx, test_config_full(TwoCap, 4), None);
             let db = open(context.child("partitioned")).await.unwrap();
             assert_eq!(
                 db.get_many(&keys).await.unwrap(),
@@ -2326,7 +2446,7 @@ mod test {
 
             let floor = db.inactivity_floor();
             let db = db.prune(floor).await.unwrap();
-            assert_eq!(db.log.bounds().start, *final_floor - *final_floor % 7);
+            assert_eq!(db.log.bounds().start, *final_floor);
             assert_eq!(db.index.items(), 857);
 
             db.destroy().await.unwrap();
@@ -2450,12 +2570,11 @@ mod test {
                     write_buffer: NZUsize!(64 * 1024),
                     replay_buffer: NZUsize!(64 * 1024),
                     compression: None,
-                    codec_config: (((0..=64).into(), ()), ((0..=10000).into(), ())),
+                    codec_config: (((0..=64).into(), ()), ((0..=2).into(), ())),
                     items_per_section: NZU64!(7),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 },
                 translator: TwoCap,
-                init_cache: Some(NZUsize!(1024)),
                 init_buffer: NZUsize!(1 << 21),
                 strategy: Sequential,
                 init_concurrency: NZUsize!(1),
@@ -2489,6 +2608,15 @@ mod test {
                     .unwrap();
             assert_eq!(db.get(&short).await.unwrap(), Some(vec![1]));
             assert_eq!(db.get(&long).await.unwrap(), Some(vec![2]));
+
+            // Resolve both colliding keys with the journal's key length limit.
+            let writes = [(short.clone(), None), (long.clone(), Some(vec![3]))];
+            let db = db
+                .apply_batch_with(writes.into_iter().collect(), &mut Hold)
+                .await
+                .unwrap();
+            assert_eq!(db.get(&short).await.unwrap(), None);
+            assert_eq!(db.get(&long).await.unwrap(), Some(vec![3]));
             db.destroy().await.unwrap();
         });
     }
@@ -2511,7 +2639,6 @@ mod test {
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
             translator: OneCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -2658,21 +2785,8 @@ mod test {
             type CountedStore =
                 Db<deterministic::Context, Digest, Vec<u8>, CountingTranslator, Sequential>;
             let lookups = Arc::new(AtomicUsize::new(0));
-            let cfg = test_config();
-            let db = CountedStore::init(
-                context,
-                Config {
-                    log: cfg.log,
-                    translator: CountingTranslator(lookups.clone()),
-                    init_cache: cfg.init_cache,
-                    init_buffer: cfg.init_buffer,
-                    strategy: cfg.strategy,
-                    init_concurrency: cfg.init_concurrency,
-                },
-                None,
-            )
-            .await
-            .unwrap();
+            let cfg = test_config_full(CountingTranslator(lookups.clone()), 1);
+            let db = CountedStore::init(context, cfg, None).await.unwrap();
 
             // Seed three keys in one translated-key bucket at 1..4 with a held floor.
             let writes = (0..3).map(|i| {
@@ -3351,6 +3465,44 @@ mod test {
         });
     }
 
+    /// A prune that removes no blob still moves the boundary, and the bitmap's pruned prefix
+    /// follows it.
+    #[test_traced("WARN")]
+    fn test_store_prune_within_blob_advances_bitmap() {
+        deterministic::Runner::default().start(|context| async move {
+            // Seed 600 keys and rewrite them while holding the floor, then apply an empty batch
+            // without limits so the floor rises to at least 1024.
+            let db = open(context.child("seed"), "prune-within-blob").await;
+            let writes = seed(600);
+            let (db, _) = apply(db, writes.clone(), &mut Hold).await;
+            let rewrites: Vec<_> = writes
+                .iter()
+                .map(|(key, _)| (*key, Some(digest(500))))
+                .collect();
+            let (db, _) = apply(db, rewrites, &mut Hold).await;
+            let mut policy = Bounded {
+                entries: usize::MAX,
+                skips: u64::MAX,
+            };
+            let (db, _) = apply(db, [], &mut policy).await;
+            assert!(*db.inactivity_floor() >= 1024);
+            let db = db.commit().await.unwrap();
+
+            // Position 1022 starts the blob holding the chunk boundary at 1024. Pruning to it
+            // removes the blobs below, and pruning to 1024 removes none but still moves the
+            // boundary and the bitmap's pruned prefix.
+            let db = db.prune(Location::new(1022)).await.unwrap();
+            assert_eq!(db.log.bounds().start, 1022);
+            assert_eq!(db.bitmap.pruned_bits(), 512);
+            let db = db.prune(Location::new(1024)).await.unwrap();
+            assert_eq!(db.log.bounds().start, 1024);
+            assert_eq!(db.bitmap.pruned_bits(), 1024);
+            assert_bitmap_consistent(&db).await;
+
+            db.destroy().await.unwrap();
+        });
+    }
+
     /// Pruning past a whole bitmap chunk drops it, and reopening rebuilds the same unpruned bits
     /// and values.
     #[test_traced("WARN")]
@@ -3374,12 +3526,12 @@ mod test {
             let (db, _) = apply(db, [], &mut policy).await;
             assert_eq!((*db.inactivity_floor(), *db.bounds().end), (603, 904));
 
-            // Pruning to the floor retains the log section starting at 602 and drops the bitmap's
-            // first 512-bit chunk.
+            // Pruning to the floor leaves the log readable from 603 and drops the bitmap's first
+            // 512-bit chunk.
             let db = db.commit().await.unwrap();
             let floor = db.inactivity_floor();
             let db = db.prune(floor).await.unwrap();
-            assert_eq!(db.log.bounds().start, 602);
+            assert_eq!(db.log.bounds().start, 603);
             assert_eq!(db.bitmap.pruned_bits(), 512);
             assert_bitmap_consistent(&db).await;
             let bits: Vec<_> = (512..904).map(|loc| db.bitmap.get_bit(loc)).collect();

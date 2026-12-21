@@ -56,7 +56,7 @@ mod handler;
 mod logger;
 
 use clap::{Arg, Command, value_parser};
-use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 use commonware_p2p::{
     Manager as _,
     authenticated::{self, discovery},
@@ -65,7 +65,7 @@ use commonware_runtime::{Quota, Runner as _, Supervisor as _, tokio};
 use commonware_stream::{
     Entry as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{NZU32, NZUsize, TryCollect, ordered::Set, sync::Mutex};
 use std::{
@@ -150,19 +150,16 @@ fn main() {
 
     // Configure the handshake and the registry entry every peer runs: peers named by their
     // Ed25519 keys at SAKE V1 and CUPS V1.
-    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
-        Sake::new(
-            signer.public_key(),
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
-        .with(signer.clone(), sake::X25519),
-    );
-    let legacy =
-        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+        Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ));
+    let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
 
     // Configure bootstrappers (if provided)
-    let suite = legacy.suite(&());
+    let suite = keyed.suite(&());
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -204,7 +201,7 @@ fn main() {
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, legacy.peers(recipients));
+        oracle.track(0, keyed.peers(recipients));
 
         // Initialize chat
         let message_rate = Quota::per_second(NZU32!(128));

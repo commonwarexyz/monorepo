@@ -1,228 +1,64 @@
-//! A mutable cursor over a single translated key's values.
-//!
-//! A [Cursor] iterates and edits the value run for one translated key. That run lives in one of two
-//! representations, an inline sorted-array [Partition] or a spilled `BTreeMap` (see the parent
-//! module). The iteration protocol (the [State] machine, the must-call-`next` guards, and the
-//! metric bookkeeping) is identical for both representations, so it is written once here. [Backing]
-//! holds the only thing that differs, the positional store operations.
+//! A cursor borrows one partition exclusively. Edits to a collision chain leave the
+//! head's slot in place. Deleting the last value can merge leaves, so reinsertion
+//! must locate the key again.
 
 use super::{
+    IndexState,
     handle::{CounterHandle, GaugeHandle},
     partition::Partition,
 };
 use crate::index::Cursor as CursorTrait;
 use commonware_runtime::telemetry::metrics::{Counter, Gauge};
-use std::{
-    collections::{BTreeMap, HashMap, btree_map, hash_map},
-    ops::Range,
-};
 
 const MUST_CALL_NEXT: &str = "must call Cursor::next()";
 const NO_ACTIVE_ITEM: &str = "no active item in Cursor";
 
-/// Position of a [Cursor] within its key's value run (offset 0 is the run's first value).
+/// A cursor starts before its first item. An edit determines where iteration resumes.
+///
+/// ```text
+/// NeedNext(i) -- next --> Active(i) -- delete --> NeedNext(i)
+///      |                      |
+///      | end                  +-- insert --> NeedNext(i + 2)
+///      v
+///     Done -- append --> Done
+/// ```
 enum State {
-    /// Before the first `next()` or after an `insert()`/`delete()`: the next `next()` returns the
-    /// value at run offset `from`.
     NeedNext { from: usize },
-    /// `next()` returned the value at run offset `offset`; `update`/`delete`/`insert` are valid.
     Active { offset: usize },
-    /// `next()` returned `None`; only `insert()` (which appends) is valid.
     Done,
 }
 
-/// The store holding a [Cursor]'s value run, abstracting the inline and spilled representations
-/// behind a common positional interface. All offsets are relative to the start of the key's run.
-enum Backing<'a, K: Ord + Copy, V> {
-    /// Inline sorted-array partition: the key's values occupy the contiguous index range `run`.
-    ///
-    /// `run.start` is fixed for the cursor's lifetime: the cursor borrows the partition exclusively
-    /// and only ever adds or removes its own key's values, so nothing shifts the entries before the
-    /// run. `run.end` is adjusted by one on each insert/remove to stay aligned with the array.
-    Soa {
-        partition: &'a mut Partition<K, V>,
-        key: K,
-        run: Range<usize>,
-    },
-    /// Spilled partition: the key's values live in the side-table's `BTreeMap`, re-resolved on each
-    /// access (spilling is the rare case, so the extra descent is off the hot path).
-    Spilled {
-        spilled: &'a mut HashMap<usize, BTreeMap<K, Vec<V>>>,
-        partition: usize,
-        key: K,
-    },
-}
-
-impl<K: Ord + Copy, V> Backing<'_, K, V> {
-    /// The number of values in the run (zero if the key is absent).
-    fn len(&self) -> usize {
-        match self {
-            Self::Soa { run, .. } => run.len(),
-            Self::Spilled {
-                spilled,
-                partition,
-                key,
-            } => spilled
-                .get(partition)
-                .and_then(|inner| inner.get(key))
-                .map_or(0, Vec::len),
-        }
-    }
-
-    /// The value at run offset `off`. The caller ensures `off < len()`.
-    fn get(&self, off: usize) -> &V {
-        match self {
-            Self::Soa { partition, run, .. } => partition.value_at(run.start + off),
-            Self::Spilled {
-                spilled,
-                partition,
-                key,
-            } => &spilled
-                .get(partition)
-                .and_then(|inner| inner.get(key))
-                .expect("active cursor must reference a present key")[off],
-        }
-    }
-
-    /// Overwrite the value at run offset `off`. The caller ensures `off < len()`.
-    fn set(&mut self, off: usize, value: V) {
-        match self {
-            Self::Soa { partition, run, .. } => partition.set(run.start + off, value),
-            Self::Spilled {
-                spilled,
-                partition,
-                key,
-            } => {
-                spilled
-                    .get_mut(partition)
-                    .and_then(|inner| inner.get_mut(key))
-                    .expect("active cursor must reference a present key")[off] = value;
-            }
-        }
-    }
-
-    /// Insert `value` at run offset `off`, returning whether this created the key (its first value).
-    fn insert(&mut self, off: usize, value: V) -> bool {
-        match self {
-            Self::Soa {
-                partition,
-                key,
-                run,
-            } => {
-                #[allow(unstable_name_collisions)]
-                let created = run.is_empty(); // empty run => key absent => this creates it
-                partition.insert_at(run.start + off, *key, value);
-                run.end += 1;
-                created
-            }
-            Self::Spilled {
-                spilled,
-                partition,
-                key,
-            } => match spilled.entry(*partition).or_default().entry(*key) {
-                btree_map::Entry::Occupied(mut run) => {
-                    run.get_mut().insert(off, value);
-                    false
-                }
-                btree_map::Entry::Vacant(run) => {
-                    run.insert(vec![value]);
-                    true
-                }
-            },
-        }
-    }
-
-    /// Remove the value at run offset `off`, returning whether that emptied (and so removed) the key.
-    fn remove(&mut self, off: usize) -> bool {
-        match self {
-            Self::Soa { partition, run, .. } => {
-                partition.remove(run.start + off);
-                run.end -= 1;
-                #[allow(unstable_name_collisions)]
-                run.is_empty()
-            }
-            Self::Spilled {
-                spilled,
-                partition,
-                key,
-            } => {
-                let hash_map::Entry::Occupied(mut part) = spilled.entry(*partition) else {
-                    unreachable!("active cursor must reference a present partition")
-                };
-                let btree_map::Entry::Occupied(mut run) = part.get_mut().entry(*key) else {
-                    unreachable!("active cursor must reference a present key")
-                };
-                run.get_mut().remove(off);
-                if !run.get().is_empty() {
-                    return false;
-                }
-                // Removed the key's last value; drop the key, and de-spill the partition (back to an
-                // empty sorted array) if that was its last key.
-                run.remove();
-                if part.get().is_empty() {
-                    part.remove();
-                }
-                true
-            }
-        }
-    }
-}
-
-/// A [crate::index::Cursor] over a single translated key's values.
-///
-/// Both representations (the inline sorted array and the spilled `BTreeMap`) share one iteration
-/// protocol, described in the module docs.
+/// A [crate::index::Cursor] over one translated key's values.
 pub struct Cursor<'a, K: Ord + Copy, V, G = Gauge, C = Counter> {
-    backing: Backing<'a, K, V>,
+    partition: &'a mut Partition<K, V>,
+    index: &'a mut IndexState<G, C>,
+    key: K,
+    // Only deleting the last value can invalidate the head's slot.
+    slot: Option<usize>,
     state: State,
-    keys: &'a mut G,
-    items: &'a mut G,
-    pruned: &'a mut C,
 }
 
 impl<'a, K: Ord + Copy, V, G, C> Cursor<'a, K, V, G, C> {
-    /// A cursor over a key's values held inline in a sorted-array partition. `run` is the (non-empty)
-    /// index range of `key`'s values within the partition.
-    pub(super) const fn soa(
+    pub(super) const fn new(
         partition: &'a mut Partition<K, V>,
+        index: &'a mut IndexState<G, C>,
         key: K,
-        run: Range<usize>,
-        keys: &'a mut G,
-        items: &'a mut G,
-        pruned: &'a mut C,
+        slot: usize,
     ) -> Self {
         Self {
-            backing: Backing::Soa {
-                partition,
-                key,
-                run,
-            },
+            partition,
+            index,
+            key,
+            slot: Some(slot),
             state: State::NeedNext { from: 0 },
-            keys,
-            items,
-            pruned,
         }
     }
 
-    /// A cursor over a key's values held in a spilled partition's `BTreeMap`.
-    pub(super) const fn spilled(
-        spilled: &'a mut HashMap<usize, BTreeMap<K, Vec<V>>>,
-        partition: usize,
-        key: K,
-        keys: &'a mut G,
-        items: &'a mut G,
-        pruned: &'a mut C,
-    ) -> Self {
-        Self {
-            backing: Backing::Spilled {
-                spilled,
-                partition,
-                key,
-            },
-            state: State::NeedNext { from: 0 },
-            keys,
-            items,
-            pruned,
+    fn active(&self) -> usize {
+        match self.state {
+            State::NeedNext { .. } => panic!("{MUST_CALL_NEXT}"),
+            State::Done => panic!("{NO_ACTIVE_ITEM}"),
+            State::Active { offset } => offset,
         }
     }
 }
@@ -233,24 +69,35 @@ impl<K: Ord + Copy + Send + Sync, V: Send + Sync, G: GaugeHandle, C: CounterHand
     type Value = V;
 
     fn next(&mut self) -> Option<&V> {
-        let off = match self.state {
+        let offset = match self.state {
             State::Done => return None,
             State::NeedNext { from } => from,
             State::Active { offset } => offset + 1,
         };
-        if off >= self.backing.len() {
-            self.state = State::Done;
-            return None;
-        }
-        self.state = State::Active { offset: off };
-        Some(self.backing.get(off))
+
+        // Offset zero names the head. The remaining offsets start at one.
+        let value = if offset == 0 {
+            self.slot
+                .map(|slot| &*self.partition.head_mut(self.key, slot))
+        } else {
+            self.partition
+                .tail(self.key)
+                .and_then(|tail| tail.get(offset - 1))
+        };
+        self.state = if value.is_some() {
+            State::Active { offset }
+        } else {
+            State::Done
+        };
+        value
     }
 
     fn update(&mut self, value: V) {
-        match self.state {
-            State::NeedNext { .. } => panic!("{MUST_CALL_NEXT}"),
-            State::Done => panic!("{NO_ACTIVE_ITEM}"),
-            State::Active { offset } => self.backing.set(offset, value),
+        let offset = self.active();
+        if offset == 0 {
+            *self.partition.head_mut(self.key, self.slot.unwrap()) = value;
+        } else {
+            self.partition.tail_mut(self.key)[offset - 1] = value;
         }
     }
 
@@ -258,38 +105,37 @@ impl<K: Ord + Copy + Send + Sync, V: Send + Sync, G: GaugeHandle, C: CounterHand
         match self.state {
             State::NeedNext { .. } => panic!("{MUST_CALL_NEXT}"),
             State::Active { offset } => {
-                // Place immediately after the current value (never a new key, so the return is
-                // ignored); `next()` then returns the value after the inserted one, skipping both
-                // the current and the inserted.
-                self.backing.insert(offset + 1, value);
-                self.items.inc();
+                // Skip the inserted value when iteration resumes.
+                self.partition.tail_mut(self.key).insert(offset, value);
+                self.index.items.inc();
                 self.state = State::NeedNext { from: offset + 2 };
             }
-            State::Done => {
-                // Append at the run end, re-creating the key if it was emptied.
-                let end = self.backing.len();
-                if self.backing.insert(end, value) {
-                    self.keys.inc();
-                }
-                self.items.inc();
+            // A surviving head already owns the slot. Only a deleted key needs
+            // to go through tree insertion again.
+            State::Done if self.slot.is_some() => {
+                self.partition.tail_mut(self.key).push_back(value);
+                self.index.items.inc();
             }
+            State::Done => self.index.insert(self.partition, self.key, value),
         }
     }
 
     fn delete(&mut self) {
-        let offset = match self.state {
-            State::NeedNext { .. } => panic!("{MUST_CALL_NEXT}"),
-            State::Done => panic!("{NO_ACTIVE_ITEM}"),
-            State::Active { offset } => offset,
-        };
-        if self.backing.remove(offset) {
-            // Removed the key's last value; the key is gone.
-            self.keys.dec();
+        // Promote the first extra value before removing the key's slot.
+        let offset = self.active();
+        if offset != 0 {
+            self.partition.remove_extra(self.key, offset - 1).unwrap();
+        } else if let Some(next) = self.partition.remove_extra(self.key, 0) {
+            *self.partition.head_mut(self.key, self.slot.unwrap()) = next;
+        } else {
+            self.partition.heads_mut().remove(&self.key).unwrap();
+            self.slot = None;
+            self.index.keys.dec();
         }
-        self.items.dec();
-        self.pruned.inc();
 
-        // The value after the deleted one shifted into `offset`.
+        // Resume at the value that moved into the deleted position.
+        self.index.items.dec();
+        self.index.pruned.inc();
         self.state = State::NeedNext { from: offset };
     }
 }

@@ -78,17 +78,15 @@ pub async fn link_peers<N: Array, E: Clock>(
             {
                 continue;
             }
-            let link = match &action {
-                Action::Link(link) => link,
+            match &action {
+                Action::Link(link) => oracle.add_link(v1.clone(), v2.clone(), link.clone()).await,
                 Action::Update(link) => {
-                    oracle.remove_link(v1.clone(), v2.clone()).await.ok();
-                    link
+                    oracle
+                        .update_link(v1.clone(), v2.clone(), link.clone())
+                        .await
                 }
-            };
-            oracle
-                .add_link(v1.clone(), v2.clone(), link.clone())
-                .await
-                .unwrap();
+            }
+            .unwrap();
         }
     }
 }

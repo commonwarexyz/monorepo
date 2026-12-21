@@ -945,7 +945,7 @@ pub trait Attributable {
 pub mod coding {
     //! Types and utilities for working with [`Commitment`]s.
 
-    use commonware_codec::{Encode, FixedArray, FixedSize, Read, ReadExt, Write};
+    use commonware_codec::{EncodeFixed, FixedArray, FixedSize, Read, ReadExt, Write};
     use commonware_coding::{Config as CodingConfig, Scheme};
     use commonware_cryptography::{Digest, Digestible, Hasher};
     use commonware_math::algebra::Random;
@@ -1051,6 +1051,14 @@ pub mod coding {
                 &self.0[offset..offset + T::SIZE],
             ))
             .expect("fields are validated on decode and typed construction")
+        }
+
+        /// A digest's byte view can differ from its wire encoding. The codec must
+        /// write exactly `T::SIZE` bytes even when the slot is wider.
+        fn write_field<T: EncodeFixed>(slot: &mut [u8], value: &T) {
+            let mut out = &mut slot[..T::SIZE];
+            value.write(&mut out);
+            assert!(out.is_empty());
         }
 
         /// Validates a typed digest field and its canonical zero padding.
@@ -1191,12 +1199,15 @@ pub mod coding {
         ) -> Self {
             const { Self::assert_layout() };
 
+            // Short digest encodings need zero padding.
             let mut buf = [0u8; COMMITMENT_SIZE];
-            buf[Self::BLOCK_OFFSET..Self::BLOCK_OFFSET + B::Digest::SIZE].copy_from_slice(&block);
-            buf[Self::ROOT_OFFSET..Self::ROOT_OFFSET + C::Commitment::SIZE].copy_from_slice(&root);
-            buf[Self::CONTEXT_OFFSET..Self::CONTEXT_OFFSET + H::Digest::SIZE]
-                .copy_from_slice(&context);
-            buf[Self::CONFIG_OFFSET..].copy_from_slice(&config.encode());
+            Self::write_field(&mut buf[Self::BLOCK_OFFSET..Self::ROOT_OFFSET], &block);
+            Self::write_field(&mut buf[Self::ROOT_OFFSET..Self::CONTEXT_OFFSET], &root);
+            Self::write_field(
+                &mut buf[Self::CONTEXT_OFFSET..Self::CONFIG_OFFSET],
+                &context,
+            );
+            Self::write_field(&mut buf[Self::CONFIG_OFFSET..], &config);
             Self(buf, PhantomData)
         }
     }
@@ -1229,10 +1240,11 @@ pub mod coding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::coding::{COMMITMENT_SIZE, Commitment};
+    use crate::types::coding::{COMMITMENT_DIGEST_SIZE, COMMITMENT_SIZE, Commitment};
     use commonware_codec::{DecodeExt, Encode, EncodeSize, FixedSize};
     use commonware_coding::{Config as CodingConfig, ReedSolomon};
     use commonware_cryptography::{Digest as DigestTrait, Digestible, Hasher};
+    use commonware_cryptography_crc::{Crc32, Digest as Crc32Digest};
     use commonware_math::algebra::Random;
     use commonware_parallel::Strategy;
     use commonware_utils::{Array, NZU16, NZU64, Span, test_rng};
@@ -2270,23 +2282,25 @@ mod tests {
 
     #[test]
     fn test_coding_commitment_fallible_digest() {
-        #[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        struct Digest([u8; Self::SIZE]);
+        // The codec prefixes the digest bytes with a reserved zero byte.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        struct Digest([u8; 31]);
 
         impl Random for Digest {
             fn random(mut rng: impl rand_core::CryptoRng) -> Self {
-                let mut buf = [0u8; Self::SIZE];
+                let mut buf = [0u8; 31];
                 rng.fill_bytes(&mut buf);
                 Self(buf)
             }
         }
 
         impl commonware_cryptography::Digest for Digest {
-            const EMPTY: Self = Self([0u8; Self::SIZE]);
+            const EMPTY: Self = Self([0u8; 31]);
         }
 
         impl Write for Digest {
             fn write(&self, buf: &mut impl BufMut) {
+                buf.put_u8(0);
                 buf.put_slice(&self.0);
             }
         }
@@ -2299,13 +2313,11 @@ mod tests {
             type Cfg = ();
 
             fn read_cfg(
-                _: &mut impl commonware_codec::Buf,
+                buf: &mut impl commonware_codec::Buf,
                 _: &Self::Cfg,
             ) -> Result<Self, commonware_codec::Error> {
-                Err(commonware_codec::Error::Invalid(
-                    "Digest",
-                    "read not implemented",
-                ))
+                commonware_codec::util::ensure_zeros(buf, 1)?;
+                Ok(Self(<[u8; 31]>::read(buf)?))
             }
         }
 
@@ -2329,60 +2341,47 @@ mod tests {
             }
         }
 
-        impl core::fmt::Debug for Digest {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "Digest({})", commonware_formatting::Hex(self.as_ref()))
-            }
-        }
-
         impl Span for Digest {}
         impl Array for Digest {}
 
-        let digest = Digest::random(test_rng());
+        // Check typed construction and wire decoding independently.
+        type Encoded =
+            Commitment<TestBlock<Digest>, ReedSolomon<TestHasher<Digest>>, TestHasher<Digest>>;
+        let mut rng = test_rng();
+        let [block, root, context] = core::array::from_fn(|_| Digest::random(&mut rng));
         let config = CodingConfig {
             minimum_shards: NZU16!(1),
             extra_shards: NZU16!(1),
         };
-        type Sha256Digest = commonware_cryptography::sha256::Digest;
-        type InvalidBlockCommitment =
-            Commitment<TestBlock<Digest>, ReedSolomon<TestHasher<Digest>>, TestHasher<Digest>>;
-        let commitment = InvalidBlockCommitment::from((digest, digest, digest, config));
-        assert!(InvalidBlockCommitment::decode(commitment.encode()).is_err());
+        let commitment = Encoded::from((block, root, context, config));
+        let bytes = commitment.encode();
+        for value in [commitment, Encoded::decode(bytes.clone()).unwrap()] {
+            assert_eq!(value.block(), block);
+            assert_eq!(value.root(), root);
+            assert_eq!(value.context(), context);
+            assert_eq!(value.config(), config);
+        }
 
-        type InvalidRootCommitment = Commitment<
-            TestBlock<Sha256Digest>,
-            ReedSolomon<TestHasher<Digest>>,
-            TestHasher<Sha256Digest>,
-        >;
-        let commitment =
-            InvalidRootCommitment::from((Sha256Digest::EMPTY, digest, Sha256Digest::EMPTY, config));
-        assert!(InvalidRootCommitment::decode(commitment.encode()).is_err());
-
-        type InvalidContextCommitment = Commitment<
-            TestBlock<Sha256Digest>,
-            ReedSolomon<TestHasher<Sha256Digest>>,
-            TestHasher<Digest>,
-        >;
-        let commitment = InvalidContextCommitment::from((
-            Sha256Digest::EMPTY,
-            Sha256Digest::EMPTY,
-            digest,
-            config,
-        ));
-        assert!(InvalidContextCommitment::decode(commitment.encode()).is_err());
+        // Corrupt each field separately so all three decoders must run.
+        for (i, digest) in [block, root, context].iter().enumerate() {
+            let start = i * COMMITMENT_DIGEST_SIZE;
+            assert_eq!(
+                &bytes[start..start + Digest::SIZE],
+                digest.encode().as_ref()
+            );
+            let mut invalid = bytes.to_vec();
+            invalid[start] = 1;
+            assert!(Encoded::decode(invalid).is_err());
+        }
     }
 
     #[test]
     fn test_coding_commitment_supports_short_digest_types() {
-        type CrcCommitment = Commitment<
-            TestBlock<commonware_cryptography::crc32::Digest>,
-            ReedSolomon<commonware_cryptography::Crc32>,
-            commonware_cryptography::Crc32,
-        >;
+        type CrcCommitment = Commitment<TestBlock<Crc32Digest>, ReedSolomon<Crc32>, Crc32>;
 
-        let block = commonware_cryptography::crc32::Digest::from(1);
-        let root = commonware_cryptography::crc32::Digest::from(2);
-        let context = commonware_cryptography::crc32::Digest::from(3);
+        let block = Crc32Digest::from(1);
+        let root = Crc32Digest::from(2);
+        let context = Crc32Digest::from(3);
         let config = CodingConfig {
             minimum_shards: NZU16!(1),
             extra_shards: NZU16!(1),
@@ -2401,27 +2400,23 @@ mod tests {
 
     #[test]
     fn test_coding_commitment_rejects_non_zero_digest_padding() {
-        type CrcCommitment = Commitment<
-            TestBlock<commonware_cryptography::crc32::Digest>,
-            ReedSolomon<commonware_cryptography::Crc32>,
-            commonware_cryptography::Crc32,
-        >;
+        type CrcCommitment = Commitment<TestBlock<Crc32Digest>, ReedSolomon<Crc32>, Crc32>;
 
         let config = CodingConfig {
             minimum_shards: NZU16!(1),
             extra_shards: NZU16!(1),
         };
         let commitment = CrcCommitment::from((
-            commonware_cryptography::crc32::Digest::from(1),
-            commonware_cryptography::crc32::Digest::from(2),
-            commonware_cryptography::crc32::Digest::from(3),
+            Crc32Digest::from(1),
+            Crc32Digest::from(2),
+            Crc32Digest::from(3),
             config,
         ));
         let encoded = commitment.encode();
         for offset in [
-            commonware_cryptography::crc32::Digest::SIZE,
-            32 + commonware_cryptography::crc32::Digest::SIZE,
-            64 + commonware_cryptography::crc32::Digest::SIZE,
+            Crc32Digest::SIZE,
+            32 + Crc32Digest::SIZE,
+            64 + Crc32Digest::SIZE,
         ] {
             let mut malformed = encoded.to_vec();
             malformed[offset] = 1;

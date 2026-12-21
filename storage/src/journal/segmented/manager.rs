@@ -3,13 +3,13 @@
 //! This module provides `Manager`, a reusable component that handles
 //! section-based blob storage, pruning, syncing, and metrics.
 
-use crate::journal::Error;
+use crate::journal::{Error, durability::join_syncs};
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob, Error as RError, Handle, Metrics, Storage,
     buffer::{
         Write,
-        paged::{CHECKSUM_SIZE, CacheRef, Recovery as PagedRecovery},
+        paged::{CHECKSUM_SIZE, CacheRef, Recovery as PagedRecovery, Writer},
     },
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
@@ -22,6 +22,9 @@ use std::{
     sync::Arc,
 };
 use tracing::debug;
+
+/// Receipts in ascending section order. Clean sections have no entry.
+pub(super) type SectionSyncs = Vec<(u64, Handle<()>)>;
 
 /// List stored blob names, treating a missing partition as an empty journal.
 pub(super) async fn stored_names<E: Storage>(
@@ -104,12 +107,15 @@ pub trait SectionBuffer: Sized + Send + Sync {
 
     /// Wait for any started sync to complete without starting a new sync.
     fn wait_for_sync(self) -> impl Future<Output = Result<Self, RError>> + Send;
+}
 
+/// A buffer that can still release an unvalidated suffix during recovery.
+pub trait Truncate: SectionBuffer {
     /// Shorten the buffer. A shorter length is durable when this returns.
     fn truncate(self, len: u64) -> impl Future<Output = Result<Self, RError>> + Send;
 }
 
-impl<B: Blob> SectionBuffer for PagedRecovery<B> {
+impl<B: Blob, Phase: Send + Sync> SectionBuffer for Writer<B, Phase> {
     fn size(&self) -> u64 {
         Self::size(self)
     }
@@ -129,7 +135,9 @@ impl<B: Blob> SectionBuffer for PagedRecovery<B> {
     async fn wait_for_sync(self) -> Result<Self, RError> {
         Self::wait_for_sync(self).await
     }
+}
 
+impl<B: Blob> Truncate for PagedRecovery<B> {
     async fn truncate(self, len: u64) -> Result<Self, RError> {
         Self::truncate(self, len).await
     }
@@ -156,7 +164,9 @@ impl<B: Blob> SectionBuffer for Write<B> {
     async fn wait_for_sync(self) -> Result<Self, RError> {
         Self::wait_for_sync(self).await
     }
+}
 
+impl<B: Blob> Truncate for Write<B> {
     async fn truncate(self, len: u64) -> Result<Self, RError> {
         if len < self.size() {
             return self.resize(len).await?.sync().await;
@@ -178,16 +188,16 @@ pub trait BufferFactory<B: Blob>: Clone + Send + Sync {
     ) -> impl Future<Output = Result<Self::Buffer, RError>> + Send;
 }
 
-/// Factory for creating cached sections whose repair permission belongs to the journal.
+/// Open paged sections for replay and tail repair.
 #[derive(Clone)]
-pub struct AppendFactory {
+pub struct RecoveryFactory {
     /// The size of the write buffer.
     pub write_buffer: NonZeroUsize,
     /// The page cache for read caching.
     pub page_cache_ref: CacheRef,
 }
 
-impl<B: Blob> BufferFactory<B> for AppendFactory {
+impl<B: Blob> BufferFactory<B> for RecoveryFactory {
     type Buffer = PagedRecovery<B>;
 
     async fn create(&self, blob: B, size: u64) -> Result<Self::Buffer, RError> {
@@ -198,6 +208,18 @@ impl<B: Blob> BufferFactory<B> for AppendFactory {
             self.page_cache_ref.clone(),
         )
         .await
+    }
+}
+
+/// Open new sections after the journal has finished recovery.
+#[derive(Clone)]
+pub struct LiveFactory(pub RecoveryFactory);
+
+impl<B: Blob> BufferFactory<B> for LiveFactory {
+    type Buffer = Writer<B>;
+
+    async fn create(&self, blob: B, size: u64) -> Result<Self::Buffer, RError> {
+        Ok(self.0.create(blob, size).await?.into())
     }
 }
 
@@ -242,7 +264,7 @@ pub struct Config<F> {
 /// [SectionBuffer::wait_for_sync] before dropping its buffer. This resolves the sync's shared
 /// completion first, so caller-held sync handles report the sync's true result.
 pub struct Manager<E: Storage + Metrics, F: BufferFactory<E::Blob>> {
-    context: E,
+    pub(super) context: E,
     partition: String,
     factory: F,
 
@@ -255,13 +277,34 @@ pub struct Manager<E: Storage + Metrics, F: BufferFactory<E::Blob>> {
     /// Unopened sections above `ceiling` in ascending order, so removal can run newest-first.
     discarded: Vec<u64>,
 
-    /// A section number before which all sections have been pruned during
-    /// the current execution. Not persisted across restarts.
+    /// Lowest allowed section, even when no blob exists there. Clear and reopen reset it.
     oldest_retained_section: u64,
 
     tracked: Gauge,
     synced: Counter,
     pruned: Counter,
+}
+
+impl<E: Storage + Metrics> Manager<E, RecoveryFactory> {
+    /// Transfer each cache lease to an append-only writer once all repairs are durable.
+    pub fn publish(self) -> Manager<E, LiveFactory> {
+        Manager {
+            context: self.context,
+            partition: self.partition,
+            factory: LiveFactory(self.factory),
+            blobs: self
+                .blobs
+                .into_iter()
+                .map(|(section, blob)| (section, blob.into()))
+                .collect(),
+            ceiling: self.ceiling,
+            discarded: self.discarded,
+            oldest_retained_section: self.oldest_retained_section,
+            tracked: self.tracked,
+            synced: self.synced,
+            pruned: self.pruned,
+        }
+    }
 }
 
 impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
@@ -384,21 +427,33 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         assert!(previous.is_none(), "section {section} was not taken");
     }
 
-    /// Sync every `selected` section that needs a sync. Clean sections stay in place. An error
-    /// drops the extracted sections.
-    async fn sync_selected(&mut self, selected: impl Fn(u64) -> bool) -> Result<(), Error> {
+    /// Extract the writers of `sections` that need a sync, looking up each section. Returns them
+    /// with the number of selected sections present, including clean sections left in place.
+    fn extract_dirty(&mut self, sections: &BTreeSet<u64>) -> (Vec<(u64, F::Buffer)>, u64) {
         let mut count = 0;
-        let futures: Vec<_> = self
-            .blobs
-            .extract_if(.., |&section, blob| {
-                if !selected(section) {
-                    return false;
-                }
-                count += 1;
-                blob.needs_sync()
-            })
-            .map(|(section, blob)| async move { blob.sync().await.map(|blob| (section, blob)) })
-            .collect();
+        let mut dirty = Vec::new();
+        for &section in sections {
+            let Entry::Occupied(entry) = self.blobs.entry(section) else {
+                continue;
+            };
+            count += 1;
+            if entry.get().needs_sync() {
+                dirty.push(entry.remove_entry());
+            }
+        }
+        (dirty, count)
+    }
+
+    /// Sync the extracted `dirty` writers and restore them. `count` is the number of selected
+    /// sections. An error drops the extracted sections.
+    async fn sync_extracted(
+        &mut self,
+        dirty: Vec<(u64, F::Buffer)>,
+        count: u64,
+    ) -> Result<(), Error> {
+        let futures = dirty
+            .into_iter()
+            .map(|(section, blob)| async move { blob.sync().await.map(|blob| (section, blob)) });
         let blobs = try_join_all(futures).await.map_err(Error::Runtime)?;
         self.blobs.extend(blobs);
 
@@ -415,8 +470,8 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
             self.prune_guard(section)?;
         }
 
-        self.sync_selected(|section| sections.contains(&section))
-            .await?;
+        let (dirty, count) = self.extract_dirty(&sections);
+        self.sync_extracted(dirty, count).await?;
         Ok(self)
     }
 
@@ -430,80 +485,98 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
     /// the started sync resurfaces from the buffer on the section's next sync or flushing
     /// operation.
     pub async fn start_sync(
-        mut self,
+        self,
         sections: impl crate::Sections,
     ) -> Result<(Self, Handle<()>), Error> {
-        // Validate the entire selection before extracting any writer.
         let sections = sections.sections().collect::<BTreeSet<_>>();
-        for &section in &sections {
+        let (manager, writes) = self.start_syncs(&sections).await?;
+        let handles: Vec<_> = writes.into_iter().map(|(_, handle)| handle).collect();
+        Ok((manager, Handle::from_future(join_syncs(handles))))
+    }
+
+    /// Return one receipt per dirty section, in section order. An oversized journal pairs
+    /// each receipt with the other writer for the same section.
+    pub(super) async fn start_syncs(
+        mut self,
+        sections: &BTreeSet<u64>,
+    ) -> Result<(Self, SectionSyncs), Error> {
+        // Validate the entire selection before extracting any writer.
+        for &section in sections {
             self.prune_guard(section)?;
         }
 
-        // Extract only writers with sync work. Restore them once every sync has started.
-        let mut count = 0;
-        let futures: Vec<_> = self
-            .blobs
-            .extract_if(.., |section, blob| {
-                if !sections.contains(section) {
-                    return false;
-                }
-                count += 1;
-                blob.needs_sync()
-            })
-            .map(|(section, blob)| async move {
-                blob.start_sync()
-                    .await
-                    .map(|(blob, handle)| ((section, blob), handle))
-            })
-            .collect();
-        let (blobs, handles): (Vec<_>, Vec<_>) = try_join_all(futures)
-            .await
-            .map_err(Error::Runtime)?
-            .into_iter()
-            .unzip();
-        self.blobs.extend(blobs);
+        // Restore the writers only once every sync has started.
+        let (dirty, count) = self.extract_dirty(sections);
+        let futures = dirty.into_iter().map(|(section, blob)| async move {
+            blob.start_sync()
+                .await
+                .map(|(blob, handle)| (section, blob, handle))
+        });
+        let started = try_join_all(futures).await.map_err(Error::Runtime)?;
+        let mut writes = Vec::with_capacity(started.len());
+        for (section, blob, handle) in started {
+            self.blobs.insert(section, blob);
+            writes.push((section, handle));
+        }
 
-        // Count every selected section, including reused syncs and clean sections left in place,
-        // matching `sync` and `sync_all`.
+        // Count every selected section, including reused syncs and clean sections left in place.
         self.synced.inc_by(count);
-        let handle = Handle::from_future(async move { try_join_all(handles).await.map(|_| ()) });
-        Ok((self, handle))
+        Ok((self, writes))
     }
 
     /// Sync all sections to storage.
     pub async fn sync_all(mut self) -> Result<Self, Error> {
-        self.sync_selected(|_| true).await?;
+        let mut count = 0;
+        let dirty = self
+            .blobs
+            .extract_if(.., |_, blob| {
+                count += 1;
+                blob.needs_sync()
+            })
+            .collect();
+        self.sync_extracted(dirty, count).await?;
         Ok(self)
     }
 
-    /// Prune all sections less than `min`. Returns true if any were pruned.
-    pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
-        // Remove sections below `min`, oldest first.
+    /// Remove sections below `min` and raise the floor even when none exist.
+    /// Return true only if a blob was removed.
+    pub async fn prune(self, min: u64) -> Result<(Self, bool), Error> {
+        self.prune_into(min, None).await
+    }
+
+    /// Remove blobs inline or collect their names for an ordered batch across journals.
+    pub(super) async fn prune_into(
+        mut self,
+        min: u64,
+        mut batch: Option<&mut Vec<(String, Vec<u8>)>>,
+    ) -> Result<(Self, bool), Error> {
+        // Release the oldest sections first. Settle each writer's sync before dropping it
+        // so its outstanding receipts report the actual result.
         let mut pruned = false;
         while let Some(entry) = self.blobs.first_entry()
             && *entry.key() < min
         {
-            // Remove blob from map
             let (section, blob) = entry.remove_entry();
             let blob = blob.wait_for_sync().await?;
             let size = blob.size();
 
-            // Remove blob from storage
-            self.context
-                .remove(&self.partition, Some(&section.to_be_bytes()))
-                .await?;
+            if let Some(names) = &mut batch {
+                names.push((self.partition.clone(), section.to_be_bytes().to_vec()));
+            } else {
+                self.context
+                    .remove(&self.partition, Some(&section.to_be_bytes()))
+                    .await?;
+            }
             drop(blob);
             pruned = true;
 
-            debug!(section, size, "pruned blob");
+            debug!(section, size, "released section");
             self.tracked.dec();
             self.pruned.inc();
         }
 
-        // Reject pruned sections for the rest of this execution.
-        if pruned {
-            self.oldest_retained_section = min;
-        }
+        // Even an empty range must exclude late writes until clear or reopen.
+        self.oldest_retained_section = self.oldest_retained_section.max(min);
 
         Ok((self, pruned))
     }
@@ -601,6 +674,30 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         Ok(self)
     }
 
+    /// Remove unopened suffix sections newest-first and lift the ceiling that held them. Callers
+    /// run this before shortening or clearing the opened prefix.
+    async fn remove_discarded(&mut self) -> Result<(), Error> {
+        for section in take(&mut self.discarded).into_iter().rev() {
+            self.context
+                .remove(&self.partition, Some(&section.to_be_bytes()))
+                .await?;
+            debug!(section, "removed unopened blob");
+        }
+        self.ceiling = u64::MAX;
+        Ok(())
+    }
+
+    /// Returns the byte size of the given section.
+    pub fn size(&self, section: u64) -> Result<u64, Error> {
+        self.prune_guard(section)?;
+        Ok(self.blobs.get(&section).map_or(0, |blob| blob.size()))
+    }
+}
+
+impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F>
+where
+    F::Buffer: Truncate,
+{
     /// Truncate by removing all sections after `section` and resizing the target section. A
     /// shorter section length is durable when this returns.
     pub async fn truncate_pending(mut self, section: u64, size: u64) -> Result<Self, Error> {
@@ -632,19 +729,6 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         // Shorten the target section once every later section is gone.
         self.truncate_section(section, size).await?;
         Ok(self)
-    }
-
-    /// Remove unopened suffix sections newest-first and lift the ceiling that held them. Callers
-    /// run this before shortening or clearing the opened prefix.
-    async fn remove_discarded(&mut self) -> Result<(), Error> {
-        for section in take(&mut self.discarded).into_iter().rev() {
-            self.context
-                .remove(&self.partition, Some(&section.to_be_bytes()))
-                .await?;
-            debug!(section, "removed unopened blob");
-        }
-        self.ceiling = u64::MAX;
-        Ok(())
     }
 
     /// Truncate only the given section without affecting other sections. A shorter length is
@@ -705,12 +789,6 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         let blobs = try_join_all(futures).await.map_err(Error::Runtime)?;
         self.blobs.extend(blobs);
         Ok(self)
-    }
-
-    /// Returns the byte size of the given section.
-    pub fn size(&self, section: u64) -> Result<u64, Error> {
-        self.prune_guard(section)?;
-        Ok(self.blobs.get(&section).map_or(0, |blob| blob.size()))
     }
 }
 
@@ -1042,7 +1120,9 @@ pub(super) mod tests {
             }
             Ok(self)
         }
+    }
 
+    impl<B: Blob> Truncate for TestBuffer<B> {
         async fn truncate(self, _len: u64) -> Result<Self, RError> {
             Ok(self)
         }

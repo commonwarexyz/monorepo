@@ -402,10 +402,10 @@ fn test_validator_recovers_from_interrupted_apply() {
 
                 // Storage starts failing to sync while the validator applies the close, so the
                 // close may or may not become durable before the crash.
-                *context.storage_fault_config().write() = FaultConfig {
+                context.storage().set_config(FaultConfig {
                     sync_rate: Some(Probability::new(1 + seed % 3, 4).unwrap()),
                     ..Default::default()
-                };
+                });
                 let posted = proposal.summary().digest();
                 drop(validator.apply(proposal, &posted).await);
                 let TestDeployment {
@@ -418,7 +418,7 @@ fn test_validator_recovers_from_interrupted_apply() {
             });
         let (persisted, operator, schemes, ledger) = state;
         let behind = deterministic::Runner::from(checkpoint).start(|mut context| async move {
-            *context.storage_fault_config().write() = FaultConfig::default();
+            context.storage().set_config(FaultConfig::default());
             let posted = *ledger.parent();
             let mut validator = TestValidator::init(
                 context.child("recovered"),
