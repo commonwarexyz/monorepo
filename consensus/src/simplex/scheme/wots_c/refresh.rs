@@ -67,7 +67,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
     ///
     /// Use the engine's digest type `D` on both broadcast receivers. Frames with
     /// unknown roots may be overtaken by frames that can already be verified.
-    pub fn votes<D: Digest, R: Receiver<Name = P>>(
+    pub(crate) fn votes<D: Digest, R: Receiver<Name = P>>(
         mailbox: &Mailbox<P, E, V>,
         receiver: R,
     ) -> Gate<R, E, V> {
@@ -94,7 +94,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
 
     /// Collects each certificate's missing forests and requests them from the
     /// sender. The engine still checks the complete certificate.
-    pub fn certificates<D: Digest, R: Receiver<Name = P>>(
+    pub(crate) fn certificates<D: Digest, R: Receiver<Name = P>>(
         mailbox: &Mailbox<P, E, V>,
         receiver: R,
     ) -> Gate<R, E, V> {

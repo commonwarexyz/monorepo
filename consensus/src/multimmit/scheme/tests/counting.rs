@@ -236,6 +236,14 @@ impl<R: certificate::Scheme> certificate::Scheme for Counted<R> {
         self.inner.is_stateful()
     }
 
+    fn requires_external_evidence() -> bool {
+        R::requires_external_evidence()
+    }
+
+    async fn signing_ready(&self) -> bool {
+        self.inner.signing_ready().await
+    }
+
     fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
         self.inner.recover_signature(signature)
     }

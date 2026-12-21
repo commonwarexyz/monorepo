@@ -453,7 +453,8 @@ where
     /// Validates `config`, recovers the engine's durable state, and builds its actors.
     ///
     /// Stores open and recover before any actor exists, so nothing accepts ingress until
-    /// [`Self::start`]. Refreshable WOTS+C requires [`Self::open_with_refresh`].
+    /// [`Self::start`]. All three roles must be self-contained. For refreshable
+    /// WOTS+C, use [`Self::open_with_refresh`] to bind the shared catalog.
     ///
     /// # Errors
     ///
@@ -744,18 +745,17 @@ where
     C: Strategy,
     B: Blocker<Name = P>,
 {
-    /// Start Multimmit with manifest repair on all broadcasts and matched
-    /// resolver replies. Returns [wots_c::Error::Config] on wire bound overflow.
+    /// Start Multimmit with manifest repair on all broadcasts and matched resolver replies.
     pub fn start<Sn: Sender<Name = P>, Rx: Receiver<Name = P>>(
         mut self,
         planes: Planes<Sn, Rx>,
-    ) -> Result<Running<H::Digest>, wots_c::Error> {
+    ) -> Running<H::Digest> {
         let resolver = &mut self.engine.actors.resolver;
         let (planes, check) = resolver
             .scheme
-            .with_refresh::<H, _, _>(&self.mailbox, planes)?;
+            .with_refresh::<H, _, _>(&self.mailbox, planes);
         resolver.preflight = Some(check);
-        Ok(self.engine.start(planes))
+        self.engine.start(planes)
     }
 }
 

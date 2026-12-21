@@ -56,7 +56,7 @@ pub enum ProposalPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// The signing suite requires a matching live source of verification material.
-    #[error("missing or mismatched refresh service, use Engine::open_with_refresh")]
+    #[error("engine requires a live role and matching refresh service")]
     Refresh,
     /// The closing configuration and the epoch's initial chain facts disagree.
     #[error("invalid epoch configuration")]

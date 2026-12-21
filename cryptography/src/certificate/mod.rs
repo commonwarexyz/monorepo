@@ -499,7 +499,8 @@ pub trait Scheme: Roster {
     /// Returns whether this instance has signing state that must survive restarts and pruning.
     ///
     /// Clones must share the same state so they cannot spend a slot twice. Wrappers must forward
-    /// `is_stateful`, `signing_ready` (when available), and `recover_signature` to the underlying scheme.
+    /// `is_stateful`, `recover_signature` and, when available, `signing_ready` and
+    /// `requires_external_evidence` to the underlying scheme.
     fn is_stateful(&self) -> bool {
         false
     }
@@ -2420,6 +2421,16 @@ mod tests {
 
         fn is_stateful(&self) -> bool {
             self.inner.is_stateful()
+        }
+
+        #[commonware_macros::stability(ALPHA)]
+        fn requires_external_evidence() -> bool {
+            S::requires_external_evidence()
+        }
+
+        #[commonware_macros::stability(ALPHA)]
+        async fn signing_ready(&self) -> bool {
+            self.inner.signing_ready().await
         }
 
         fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {

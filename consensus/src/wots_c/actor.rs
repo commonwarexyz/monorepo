@@ -590,7 +590,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 }
                 // GET names the forest, not the issuer claimed by the artifact.
                 // Authenticate the matching response under its actual owner.
-                // complete() reports a proven mismatch to each waiter.
+                // Requests::installed reports a proven mismatch to each waiter.
                 if self.requests.expects(&peer, id) {
                     if self.mailbox.catalog.check(id, &manifest).is_ok() {
                         self = self.retain(id, manifest).await?;

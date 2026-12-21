@@ -653,12 +653,39 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
                         multimmit::config::Error::Refresh
                     ))
                 ));
+                let mut reserved = engine_config();
+                reserved.scheme = M::reserve(&scheme, 1, false).await.unwrap().unwrap();
+                assert!(matches!(
+                    multimmit::Engine::open_with_refresh(
+                        node.child("reserved"),
+                        reserved,
+                        mail.clone()
+                    )
+                    .await,
+                    Err(multimmit::OpenError::Config(
+                        multimmit::config::Error::Refresh
+                    ))
+                ));
+                let mut other = engine_config();
+                let foreign = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster.clone()).unwrap();
+                other.scheme = M::verifier(protocol.parameters(), foreign).unwrap();
+                assert!(matches!(
+                    multimmit::Engine::open_with_refresh(
+                        node.child("mismatched"),
+                        other,
+                        mail.clone()
+                    )
+                    .await,
+                    Err(multimmit::OpenError::Config(
+                        multimmit::config::Error::Refresh
+                    ))
+                ));
             }
             let engine =
                 multimmit::Engine::open_with_refresh(node.child("engine"), engine_config(), mail)
                     .await
                     .unwrap();
-            engines.push(engine.start(planes).unwrap());
+            engines.push(engine.start(planes));
         }
         for engine in &mut engines {
             engine.ready().await.unwrap();
@@ -726,6 +753,16 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
 
 #[test]
 fn live_simplex_finalizes_across_refresh() {
+    run_simplex(true);
+}
+
+#[test]
+#[should_panic(expected = "refreshable schemes require Engine::new_with_refresh")]
+fn simplex_refuses_ungated_refresh_signers() {
+    run_simplex(false);
+}
+
+fn run_simplex(with_refresh: bool) {
     runner().start(|ctx| async move {
         let Committee {
             peers,
@@ -778,36 +815,66 @@ fn live_simplex_finalizes_across_refresh() {
                 },
             );
             application.start();
+            let engine_config = || consensus_simplex::Config {
+                scheme: scheme.clone(),
+                elector: elector.clone(),
+                blocker: control.clone(),
+                automaton: app.clone(),
+                relay: app.clone(),
+                reporter: reporter.clone(),
+                strategy: Sequential,
+                partition: format!("simplex_{i}"),
+                mailbox_size: NZUsize!(128),
+                epoch: EPOCH,
+                floor: consensus_simplex::Floor::Genesis(mocks::application::genesis::<Sha256>(
+                    EPOCH,
+                )),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
+                certification_timeout: Duration::from_secs(2),
+                timeout_retry: NZDuration!(Duration::from_secs(2)),
+                fetch_timeout: NZDuration!(Duration::from_millis(500)),
+                fetch_retry_delay: Duration::from_millis(50),
+                view_retention: ViewDelta::new(10),
+                skip: consensus_simplex::SkipPolicy::Disabled,
+                views_per_section: NZU64!(8),
+                replay_buffer: NZUsize!(65536),
+                write_buffer: NZUsize!(65536),
+                page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(32)),
+                forward: consensus_simplex::ForwardPolicy::Disabled,
+                track_historical_votes: false,
+            };
+            if !with_refresh {
+                let _engine =
+                    consensus_simplex::Engine::new(node.child("ungated"), engine_config());
+                return;
+            }
+            if i == 0 {
+                assert!(mocks::wrapped::Scheme::<S>::requires_external_evidence());
+                let mut other = engine_config();
+                let foreign = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+                other.scheme = S::verifier(foreign).unwrap();
+                assert!(matches!(
+                    consensus_simplex::Engine::new_with_refresh(
+                        node.child("mismatched"),
+                        other,
+                        mailbox.clone()
+                    ),
+                    Err(Error::Config)
+                ));
+                let mut wrong_epoch = engine_config();
+                wrong_epoch.epoch = Epoch::new(EPOCH.get() + 1);
+                assert!(matches!(
+                    consensus_simplex::Engine::new_with_refresh(
+                        node.child("wrong_epoch"),
+                        wrong_epoch,
+                        mailbox.clone()
+                    ),
+                    Err(Error::Config)
+                ));
+            }
             let engine = consensus_simplex::Engine::new_with_refresh(
                 node.child("engine"),
-                consensus_simplex::Config {
-                    scheme,
-                    elector,
-                    blocker: control,
-                    automaton: app.clone(),
-                    relay: app,
-                    reporter,
-                    strategy: Sequential,
-                    partition: format!("simplex_{i}"),
-                    mailbox_size: NZUsize!(128),
-                    epoch: EPOCH,
-                    floor: consensus_simplex::Floor::Genesis(
-                        mocks::application::genesis::<Sha256>(EPOCH),
-                    ),
-                    leader_timeout: NZDuration!(Duration::from_secs(1)),
-                    certification_timeout: Duration::from_secs(2),
-                    timeout_retry: NZDuration!(Duration::from_secs(2)),
-                    fetch_timeout: NZDuration!(Duration::from_millis(500)),
-                    fetch_retry_delay: Duration::from_millis(50),
-                    view_retention: ViewDelta::new(10),
-                    skip: consensus_simplex::SkipPolicy::Disabled,
-                    views_per_section: NZU64!(8),
-                    replay_buffer: NZUsize!(65536),
-                    write_buffer: NZUsize!(65536),
-                    page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(32)),
-                    forward: consensus_simplex::ForwardPolicy::Disabled,
-                    track_historical_votes: false,
-                },
+                engine_config(),
                 mailbox,
             )
             .unwrap();

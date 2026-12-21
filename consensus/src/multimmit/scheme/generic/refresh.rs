@@ -142,12 +142,15 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         &self,
         mailbox: &Mailbox<P, E, V>,
         planes: Planes<Sn, R>,
-    ) -> Result<RefreshInputs<Sn, R, E, V>, Error> {
-        let public = self.public_for(mailbox)?;
+    ) -> RefreshInputs<Sn, R, E, V> {
+        // Engine construction bound every role to this catalog. The gates
+        // need only public keys, even when the engine has signing authority.
+        let public = Scheme::verifier(self.parameters(), Arc::clone(mailbox.catalog()))
+            .expect("engine validated the refresh catalog");
         let cfg = self.codec_config();
         let sizes = cfg
             .encoded_bounds::<Scheme<P, E, V>, H::Digest>()
-            .ok_or(Error::Config)?;
+            .expect("validated profile must have encoded protocol bounds");
         let epoch = self.parameters.epoch();
         let envelope = move |max_frame_bytes| EnvelopeConfig {
             epoch,
@@ -246,6 +249,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             };
             mailbox.preflight(peer, refs)
         });
-        Ok((gated, check))
+        (gated, check)
     }
 }

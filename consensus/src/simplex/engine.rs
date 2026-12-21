@@ -336,12 +336,14 @@ impl<
 commonware_macros::stability_scope!(ALPHA {
     use crate::{simplex::scheme::wots_c::refresh, wots_c};
     use commonware_cryptography::PublicKey;
-    use std::sync::Arc;
     use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
+    use std::sync::Arc;
 
-    type RefreshConfig<P, G, V, L, B, D, A, R, F, T> = Config<refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>;
+    type RefreshConfig<P, G, V, L, B, D, A, R, F, T> =
+        Config<refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>;
 
-    impl<E, P, G, V, L, B, D, A, R, F, T> Engine<E, refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>
+    impl<E, P, G, V, L, B, D, A, R, F, T>
+        Engine<E, refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>
     where
         E: Clock + CryptoRng + Spawner + Storage + Metrics,
         P: PublicKey,
@@ -379,7 +381,10 @@ commonware_macros::stability_scope!(ALPHA {
     }
 
     impl<E, P, G, V, L, B, D, A, R, F, T>
-        wots_c::WithRefresh<Engine<E, refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>, wots_c::Mailbox<P, G, V>>
+        wots_c::WithRefresh<
+            Engine<E, refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>,
+            wots_c::Mailbox<P, G, V>,
+        >
     where
         E: Clock + CryptoRng + Spawner + Storage + Metrics,
         P: PublicKey,
@@ -402,7 +407,10 @@ commonware_macros::stability_scope!(ALPHA {
         ) -> Handle<()> {
             self.engine.start(
                 (votes.0, refresh::Scheme::votes::<D, _>(&self.mailbox, votes.1)),
-                (certificates.0, refresh::Scheme::certificates::<D, _>(&self.mailbox, certificates.1)),
+                (
+                    certificates.0,
+                    refresh::Scheme::certificates::<D, _>(&self.mailbox, certificates.1),
+                ),
                 resolver,
             )
         }
