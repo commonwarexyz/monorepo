@@ -23,7 +23,7 @@ inputs:
     description: "Rust targets to install for the additional toolchain."
     required: false
     default: ""
-  additional-cache-key:
+  additional-cache-keys:
     description: "Build inputs that distinguish cache entries within a job, one value per line."
     required: false
     default: ""
@@ -149,11 +149,11 @@ runs:
       shell: bash
       env:
         WORKFLOW_NAME: ${{ github.workflow }}
-        ADDITIONAL_CACHE_KEY: ${{ inputs.additional-cache-key }}
+        ADDITIONAL_CACHE_KEYS: ${{ inputs.additional-cache-keys }}
       run: |
         raw="${WORKFLOW_NAME}"
-        if [ -n "$ADDITIONAL_CACHE_KEY" ]; then
-          raw="${raw}-${ADDITIONAL_CACHE_KEY}"
+        if [ -n "$ADDITIONAL_CACHE_KEYS" ]; then
+          raw="${raw}-${ADDITIONAL_CACHE_KEYS}"
         fi
         # Keep the first line readable. Hash the full list whenever normalization would
         # lose information (including +sha vs -sha), or to leave room for rust-cache's
