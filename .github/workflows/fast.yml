@@ -516,9 +516,9 @@ jobs:
       if: ${{ !matrix.sde && !matrix.qemu && !matrix.no-std }}
       run: just test-docs ${{ matrix.flags }} -p ${{ matrix.package }}
 
-  # All ten full-crate SIMD release rows (eight x86_64 partitions and two aarch64 CPUs) run the
-  # exact same 16-crate release test binaries under different target runners, so build and archive
-  # them once per OS.
+  # All thirteen full-crate SIMD release rows (eleven x86_64 partitions and two aarch64 CPUs) run
+  # the exact same 16-crate release test binaries under different target runners, so build and
+  # archive them once per OS.
   Tests-SIMD-Build:
     name: "Tests-SIMD (os: ${{ matrix.os }}) (build)"
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-latest-16' || matrix.os }}
@@ -578,7 +578,8 @@ jobs:
         overwrite: true
 
   # SDE and QEMU emulate x86_64 SIMD slowly on runners that do not match the listed CPU features,
-  # so the x86_64 rows split their tests in two.
+  # so the x86_64 rows split their tests across partitions (four for icx, three for skx, and two
+  # each for EPYC-Rome and Broadwell).
   Tests-SIMD:
     name: "Tests-SIMD (os: ${{ matrix.os }}, cpu: ${{ matrix.sde && format('native, else sde -{0}', matrix.sde) || format('native, else qemu -cpu {0}', matrix.qemu) }} [${{ matrix.cpu-features }}])${{ matrix.partition && format(' (partition: {0})', matrix.partition) || '' }}"
     needs: Tests-SIMD-Build
@@ -592,23 +593,38 @@ jobs:
             sde: icx
             simd-backend: x86_v4c
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
-            partition: 1/2
+            partition: 1/4
           - os: ubuntu-latest
             sde: icx
             simd-backend: x86_v4c
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
-            partition: 2/2
+            partition: 2/4
+          - os: ubuntu-latest
+            sde: icx
+            simd-backend: x86_v4c
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
+            partition: 3/4
+          - os: ubuntu-latest
+            sde: icx
+            simd-backend: x86_v4c
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
+            partition: 4/4
           # Skylake-SP has AVX-512 without SHA-NI, IFMA, VNNI, GFNI, VAES, or VPCLMULQDQ.
           - os: ubuntu-latest
             sde: skx
             simd-backend: x86_v3
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
-            partition: 1/2
+            partition: 1/3
           - os: ubuntu-latest
             sde: skx
             simd-backend: x86_v3
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
-            partition: 2/2
+            partition: 2/3
+          - os: ubuntu-latest
+            sde: skx
+            simd-backend: x86_v3
+            cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
+            partition: 3/3
           # Zen 2 has AVX2 and SHA-NI without AVX-512, VAES, or VPCLMULQDQ.
           - os: ubuntu-latest
             qemu: EPYC-Rome
