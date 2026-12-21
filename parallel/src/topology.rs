@@ -381,18 +381,21 @@ cfg_if::cfg_if! {
                 // go last because they cannot take a home.
                 plans.sort_by_cached_key(|plan| (plan.allowed.cpus().count(), plan.workers() == 1));
 
+                // A spare sibling available to one pool may be outside the next pool's mask.
+                let same_mask = plans[1..].iter().all(|plan| plan.allowed == plans[0].allowed);
+
                 // Reserve full groups across all pools before a remainder can split one up.
                 let mut taken = CpuSet::empty();
-                if plans.iter_mut().all(|plan| plan.reserve_homes(&mut taken).is_some())
-                    && plans.iter_mut().all(|plan| plan.reserve_groups(&mut taken).is_some())
-                    && plans.iter_mut().all(|plan| plan.fill(&mut taken).is_some())
+                if plans.iter_mut().all(|p| p.reserve_homes(&mut taken, same_mask).is_some())
+                    && plans.iter_mut().all(|p| p.reserve_groups(&mut taken, same_mask).is_some())
+                    && plans.iter_mut().all(|p| p.fill(&mut taken, same_mask).is_some())
                 {
                     return Some(taken);
                 }
 
                 // With identical masks, every CPU in a home is interchangeable.
                 // Floating workers can use any remaining CPU.
-                if plans.iter().all(|plan| plan.allowed == plans[0].allowed) {
+                if same_mask {
                     return None;
                 }
 
@@ -425,14 +428,14 @@ cfg_if::cfg_if! {
             }
 
             /// Reserve one CPU per worker in the group's existing home.
-            fn reserve_homes(&mut self, taken: &mut CpuSet) -> Option<()> {
+            fn reserve_homes(&mut self, taken: &mut CpuSet, same_mask: bool) -> Option<()> {
                 self.reserved = CpuSet::empty();
                 for &(width, home) in &self.groups {
                     let Some(home) = home else {
                         continue;
                     };
                     let domain = &self.topology.domains[usize::from(home)];
-                    let cpus = domain.candidates(self.allowed, taken, &self.reserved);
+                    let cpus = domain.candidates(self.allowed, taken, &self.reserved, same_mask);
                     self.reserved.reserve(cpus, width, taken)?;
                 }
                 Some(())
@@ -452,7 +455,7 @@ cfg_if::cfg_if! {
             }
 
             /// Keep each full group in one cache while there is room.
-            fn reserve_groups(&mut self, taken: &mut CpuSet) -> Option<()> {
+            fn reserve_groups(&mut self, taken: &mut CpuSet, same_mask: bool) -> Option<()> {
                 let width = self.groups[0].0;
                 let count = self.groups.iter()
                     .filter(|&&(size, home)| size == width && home.is_none())
@@ -467,13 +470,13 @@ cfg_if::cfg_if! {
                     if domain.cpus_in(&free).count() < width {
                         break;
                     }
-                    let cpus = domain.candidates(&free, taken, &self.reserved);
+                    let cpus = domain.candidates(&free, taken, &self.reserved, same_mask);
                     self.reserved.reserve(cpus, width, taken)?;
                 }
                 Some(())
             }
 
-            fn fill(&mut self, taken: &mut CpuSet) -> Option<()> {
+            fn fill(&mut self, taken: &mut CpuSet, same_mask: bool) -> Option<()> {
                 let remaining = self.workers() - self.reserved.cpus().count();
                 if remaining == 0 {
                     return Some(());
@@ -486,7 +489,7 @@ cfg_if::cfg_if! {
                 let (occupied, reserved) = (*taken, self.reserved);
                 let cpus = domains
                     .into_iter()
-                    .flat_map(|domain| domain.candidates(&free, &occupied, &reserved))
+                    .flat_map(|domain| domain.candidates(&free, &occupied, &reserved, same_mask))
                     .chain(free.cpus().filter(|&cpu| self.topology.domain_of(cpu).is_none()));
                 self.reserved.reserve(cpus, remaining, taken)
             }
@@ -541,17 +544,18 @@ cfg_if::cfg_if! {
                 }
             }
 
-            /// Try one eligible thread per core before reusing a core. Among idle cores,
-            /// prefer those that leave a sibling available to the next pool.
+            /// Try one eligible thread per core before reusing a core. When all creators
+            /// have the same mask, prefer idle cores that leave a sibling for the next pool.
             fn candidates<'a>(
                 &'a self,
                 allowed: &'a CpuSet,
                 taken: &CpuSet,
                 reserved: &CpuSet,
+                same_mask: bool,
             ) -> impl Iterator<Item = usize> + 'a {
                 // Keep discovery order among cores with the same priority.
                 let mut idle_with_spare = Vec::new();
-                let mut idle_single = Vec::new();
+                let mut other_idle = Vec::new();
                 let mut shared = Vec::new();
                 for core in &self.cores {
                     if core.iter().any(|&cpu| reserved.contains(cpu)) {
@@ -566,17 +570,17 @@ cfg_if::cfg_if! {
                     };
                     if core.iter().any(|&cpu| taken.contains(cpu)) {
                         shared.push(cpu);
-                    } else if eligible.next().is_some() {
+                    } else if same_mask && eligible.next().is_some() {
                         idle_with_spare.push(cpu);
                     } else {
-                        idle_single.push(cpu);
+                        other_idle.push(cpu);
                     }
                 }
 
                 // Include every eligible CPU at the end. Reservation skips CPUs already taken.
                 idle_with_spare
                     .into_iter()
-                    .chain(idle_single)
+                    .chain(other_idle)
                     .chain(shared)
                     .chain(self.cpus_in(allowed))
             }
@@ -2470,6 +2474,23 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn split_spreads_workers_with_different_creator_masks() {
+            let topology = smt_topology(1);
+            let a = cpu_set([0, 1, 2, 6]);
+            let b = cpu_set([0, 2, 3, 7]);
+            let mut plans = [allocation(&topology, &a, 2), allocation(&topology, &b, 2)];
+
+            // B cannot use CPU 6. If A takes 0 and 2, B gets both threads of core 3.
+            //
+            //   core       0 1 2 3
+            //   CPUs 0-3   A A B B
+            //   CPUs 4-7   . . A B
+            Allocation::split(&mut plans);
+            assert_share(&plans[1], [2, 3, 7]);
+            assert_share(&plans[0], [0, 1, 6]);
         }
 
         #[test]
