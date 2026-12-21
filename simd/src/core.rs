@@ -809,6 +809,14 @@ pub trait X86V4C: ClMul {
     /// in `GF(2)[X]` (AES modulus `0x11b`).
     fn u8_gf_mul(self, a: Self::U8, b: Self::U8) -> Self::U8;
 
+    /// Applies one 8 by 8 binary matrix per eight bytes (VGF2P8AFFINEQB).
+    /// Let `row = matrix[i / 8].to_be_bytes()[j]`. For `0 <= j < 8`,
+    /// `bit(r[i], j) = parity(value[i] & row) XOR bit(XOR, j)`.
+    ///
+    /// - **Immediate:** `0 <= XOR < 256`. Invalid values may fail to compile or panic.
+    #[commonware_macros::stability(ALPHA)]
+    fn u8_gf_affine<const XOR: i32>(self, value: Self::U8, matrix: Self::U64) -> Self::U8;
+
     /// Let `p = (a[i] mod 2^52) * (b[i] mod 2^52)`.
     /// `r[i] = (acc[i] + (p mod 2^52)) mod 2^64`.
     fn u64_madd52lo(self, acc: Self::U64, a: Self::U64, b: Self::U64) -> Self::U64;

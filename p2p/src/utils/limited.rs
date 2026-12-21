@@ -189,6 +189,47 @@ where
         Self { sender, state }
     }
 
+    /// Sends like [`Sender::try_send`]. If `selected` is given, the wrapped sender gets only the
+    /// recipients with quota that `selected` contains. An accepted send still charges and returns
+    /// every recipient with quota. Returns [`SendError::Rejected`] if `selected` contains none.
+    pub(crate) fn submit(
+        &mut self,
+        recipients: Recipients<S::Name>,
+        selected: Option<&Recipients<S::Name>>,
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<S::Name>, SendError> {
+        // Convert before locking because the conversion can run arbitrary code
+        let message = message.into();
+
+        // Hold the lock across availability check, send, and charge so no clone can spend a
+        // recipient's quota in between
+        let mut state = self.state.lock();
+        let mut recipients = state.available(recipients).map_err(SendError::Limited)?;
+        let peers = resolved(&recipients);
+        if let Some(selected) = selected {
+            // Keep the order of the available peers and never add one
+            let kept: Vec<_> = peers
+                .iter()
+                .filter(|peer| selected.contains(peer))
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                return Err(SendError::Rejected);
+            }
+            recipients = Recipients::Some(kept);
+        }
+        match self.sender.send(recipients, message, priority) {
+            Unreliable::Outcome(Feedback::Ok | Feedback::Backoff) => {
+                state.charge(&peers);
+                state.maybe_prune();
+                Ok(peers)
+            }
+            Unreliable::Outcome(Feedback::Closed) => Err(SendError::Closed),
+            Unreliable::Rejected => Err(SendError::Rejected),
+        }
+    }
+
     /// Returns the unique `recipients` that are not rate-limited, without charging them.
     #[cfg(test)]
     pub(crate) fn available(
@@ -215,23 +256,7 @@ where
         message: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> Result<Vec<S::Name>, SendError> {
-        // Convert before locking because the conversion can run arbitrary code
-        let message = message.into();
-
-        // Hold the lock across availability check, send, and charge so no clone can spend a
-        // recipient's quota in between
-        let mut state = self.state.lock();
-        let recipients = state.available(recipients).map_err(SendError::Limited)?;
-        let peers = resolved(&recipients);
-        match self.sender.send(recipients, message, priority) {
-            Unreliable::Outcome(Feedback::Ok | Feedback::Backoff) => {
-                state.charge(&peers);
-                state.maybe_prune();
-                Ok(peers)
-            }
-            Unreliable::Outcome(Feedback::Closed) => Err(SendError::Closed),
-            Unreliable::Rejected => Err(SendError::Rejected),
-        }
+        self.submit(recipients, None, message, priority)
     }
 }
 

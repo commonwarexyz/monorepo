@@ -27,7 +27,7 @@
 //! ```text
 //!   Identity               Namespace
 //!      +-- Handshake       <prefix>_STREAM
-//!      +-- Discovery       <prefix>_TRACKER_IP for legacy records
+//!      +-- Discovery       <prefix>_TRACKER_IP for keyed records
 //!                          <prefix>_TRACKER_IP_NAMED for named records
 //! ```
 //!
@@ -137,8 +137,8 @@
 //! ### A Replacement Is Judged Once at Each End
 //!
 //! The dialer judges a replacement when it reserves the dial, and the listener before it answers
-//! the handshake. Neither judges it again when the handshake completes, whatever sets were
-//! registered meanwhile, so the dialer installs what it dialed:
+//! the handshake. A new set can change the order of the pairs during the handshake.
+//! Neither end ranks the replacement again at installation.
 //!
 //! ```text
 //!   dialer, link (a0, b0)                         listener, link (a0, b0)
@@ -148,11 +148,9 @@
 //!     installs (a1, b0), closes (a0, b0)
 //! ```
 //!
-//! The listener switches to the replacement when the handshake completes, without hearing from
-//! the dialer again. A dialer that judged the replacement again at that point, and dropped it
-//! because a set registered meanwhile ranks it behind, would leave both ends without a link. If
-//! the sets now prefer another pair, the node upgrades again as it does from any link: it dials
-//! the pairs ahead of the one it has.
+//! After the handshake the listener can install the replacement without hearing from the
+//! dialer again. If the dialer drops it just because a new set ranks it lower, both ends
+//! could lose their link. Instead each end dials any pairs now ahead of the one it has.
 //!
 //! When a replacement takes over, this end's router has installed it before the tracker asks the
 //! old connection to close, and the tracker asks only if the replacement is still pending then. A
@@ -161,7 +159,8 @@
 //! ends on its own once installed, the far end closing the old connection first, or a block or a
 //! peer suite no tracked set registers any more, which close a connection at once. Through a
 //! replacement, an end's router keeps a connection to the peer as long as the replacement stays
-//! registered until the old connection is released.
+//! registered until the old connection is released. Messages queued on a closing link can
+//! be lost, including sends routed to a withdrawn replacement before the router removes it.
 //!
 //! Each entry in [`Config::bootstrappers`] names one suite for its bootstrapper. The suite of a
 //! bootstrapper follows three rules:
@@ -189,9 +188,9 @@
 //! ([Known Limits](#known-limits)).
 //!
 //! A bootstrapper that no tracked set names listens under any key it holds, so dialers may
-//! reach it under different keys, and it never dials a peer on account of its own key. Every
-//! suite registered in a peer set or bootstrapper list must be configured on the local
-//! handshake.
+//! reach it under different keys, and it never dials a peer on account of its own key.
+//! To verify a peer's record, configure its entry and register its public key. Signing
+//! a local record also requires the private key that the local suite names.
 //!
 //! ## Records
 //!
@@ -206,16 +205,20 @@
 //! ```
 //!
 //! The node signs once per own suite, on first use, and keeps the signature.
-//! [`Records::scheme`] selects the record format. With `None`, the node signs a legacy
-//! `Info` and the receiver uses the peer's name as the verification key. While older
-//! nodes remain, keep the same name type so peers can read and verify their records.
+//! [`Network::new`] reads [`Records::signatures`] once to size frames and decode records.
+//! A keyed `Peers` reply carries neither a set index nor a signature length, so the
+//! receiver uses the same fixed width for every keyed suite.
+//!
+//! [`Records::scheme`] selects the record format for each suite. With `None`, the node
+//! signs an `Info` and the receiver verifies it under the peer's name. Keep the name type
+//! unchanged while peers still exchange keyed records.
 //!
 //! With `Some(scheme)`, the node signs a `NamedInfo` carrying the scheme byte and a
 //! length-prefixed signature over the peer name, address, timestamp, and scheme byte in a
 //! separate namespace. The byte identifies the registry entry. A later peer set may give
 //! the peer a new key under the same byte.
 //!
-//! A greeting must match the connection's suite. A legacy suite uses `Greeting`. A named
+//! A greeting must match the connection's suite. A keyed suite uses `Greeting`. A named
 //! suite uses `NamedGreeting` with its scheme byte. The self-delimited gossip encoding lets a
 //! receiver decode named entries without consulting peer sets. A `NamedPeers` message carries the
 //! index of the peer set it answers and named records only, and the receiver verifies each one
@@ -298,13 +301,14 @@
 //! it has until a newer one arrives. A bootstrapper's greeting can also
 //! [prompt a refresh](#refreshing-a-bootstrapper-address).
 //!
-//! Each legacy `Info` contains:
+//! Each keyed `Info` has four fields.
+//!
 //! - `ingress`: The [`Ingress`](crate::Ingress) of the peer, a socket address or a DNS name.
 //! - `timestamp`: A `u64` timestamp indicating when the address was attested.
 //! - `name`: The peer's name.
 //! - `signature`: Fixed-width signature over `(ingress, timestamp)` read from the name's key type.
 //!
-//! Each named `NamedInfo` adds a 1-byte `scheme` tag and a length-prefixed `signature` over
+//! A `NamedInfo` adds a 1-byte `scheme` tag and carries a length-prefixed `signature` over
 //! `(name, ingress, timestamp, scheme)` in a domain-separated namespace.
 //!
 //! If the receiver doesn't know any addresses the sender is unaware of, it sends no response. The
@@ -317,19 +321,18 @@
 //! ```text
 //!   node                                      peer
 //!     |-- BitVec { index: i } ------------------->|
-//!     |<---------------------------------- Peers --|   set i has a legacy entry (no scheme byte)
+//!     |<---------------------------------- Peers --|   set i has a keyed entry (no scheme byte)
 //!     |<---------------- NamedPeers { index: i } --|   set i has an entry with a scheme byte
 //! ```
 //!
-//! - `Payload::Peers` holds only legacy `Info` made under suites with no scheme byte (legacy
-//!   keyed suites). Each `Info` is verified under the key its name is, and one that fails closes
-//!   the connection, whichever peer it names. A valid `Info` is kept under every accepted suite
-//!   without a scheme byte for that peer, and dropped if there is none.
+//! - `Payload::Peers` holds keyed `Info` records. Each signature must verify under the peer's
+//!   name. A bad signature closes the connection, whichever peer it names. A valid record is
+//!   kept under every keyed suite accepted for that peer and dropped if there is none.
 //! - `Payload::NamedPeers` holds the index `i` of the set it answers and self-delimited named
 //!   records, nothing else. The whole message is skipped if the receiver does not track set `i`.
 //!   Otherwise each record must be covered by set `i`: that set registers a suite with a scheme
 //!   byte for its peer, the record carries that byte, and it verifies under that suite. Any other
-//!   record closes the connection. If set `i` registers a legacy suite, even a message with
+//!   record closes the connection. If set `i` registers a keyed suite, even a message with
 //!   zero records closes the connection.
 //!
 //! A network that registers no suites with a scheme byte answers with `Payload::Peers` alone and
@@ -407,12 +410,12 @@
 //! ## Known Limits
 //!
 //! - The [lookup limits](crate::authenticated::lookup#known-limits) on handshake quotas
-//!   apply here too. With SAKE, so do its limits on legacy entries and the first frame.
-//! - With SAKE, a legacy entry must use the peer name type as its public key type.
-//!   Otherwise the handshake can succeed but the node cannot sign its legacy greeting,
+//!   apply here too. With SAKE, so do its limits on keyed entries and the first frame.
+//! - With SAKE, a keyed entry must use the peer name type as its public key type.
+//!   Otherwise the handshake can succeed but the node cannot sign its keyed greeting,
 //!   so discovery drops the connection.
 //! - A `NamedPeers` message for an untracked set is skipped. A tracked set with no members
-//!   registers no suites, so it accepts only an empty reply. A nonempty legacy set rejects
+//!   registers no suites, so it accepts only an empty reply. A nonempty keyed set rejects
 //!   every `NamedPeers` reply.
 //! - A gossip record verified just before its set is evicted is dropped if its suite is no
 //!   longer accepted when the tracker applies it.
@@ -500,7 +503,9 @@
 //!
 //! ```rust
 //! use commonware_p2p::{authenticated::discovery::{self, Network}, Ingress, Manager, Sender, Recipients};
-//! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
+//! use commonware_cryptography::{
+//!     Blake3, ChaCha20Poly1305, PrivateKey as _, PublicKey as _, Signer, ed25519,
+//! };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
 //! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Identity, Sake}};
 //! use commonware_utils::{ordered::{Map, Set}, NZU32, NZUsize};
@@ -525,28 +530,26 @@
 //!
 //! // Configure the handshake and the registry entries it runs
 //! //
-//! // A legacy entry names each peer by its key. A named entry makes each name a label for the
+//! // A keyed entry names each peer by its key. A named entry makes each name a label for the
 //! // key a peer set gives it, at SAKE V2 with its scheme byte. Creating an entry the handshake
 //! // holds no key for panics.
 //! let handshake = Cups::<_, ChaCha20Poly1305>::new(
 //!     Sake::new(
-//!         Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+//!         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
 //!         Duration::from_secs(5),
 //!         Duration::from_secs(10),
 //!     ),
 //! );
-//! let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-//!     sake::X25519,
-//!     sake::Legacy::V1,
-//!     cups::Version::V1,
-//! );
-//! let named = handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+//! let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+//!     handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+//! let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+//!     handshake.named(sake::X25519, 1, cups::Version::V1);
 //!
 //! // Configure bootstrappers
 //! //
 //! // In production, it is likely that the address of bootstrappers will be some public address.
 //! let bootstrapper_addr: Ingress = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3001).into();
-//! let bootstrappers = vec![(peer1.clone(), bootstrapper_addr, legacy.suite(&()))];
+//! let bootstrappers = vec![(peer1.clone(), bootstrapper_addr, keyed.suite(&()))];
 //!
 //! // Configure namespace
 //! //
@@ -581,9 +584,9 @@
 //!     //
 //!     // In production, this would be updated as new peer sets are created (like when
 //!     // the composition of a validator set changes). Each set registers all of its peers
-//!     // under one entry: names alone for the legacy entry, the key of each name for a named one.
+//!     // under one entry. A keyed entry takes names. A named entry takes a key for each name.
 //!     let names = Set::try_from([signer.public_key(), peer1, peer2, peer3]).unwrap();
-//!     oracle.track(0, legacy.peers(names.clone()));
+//!     oracle.track(0, keyed.peers(names.clone()));
 //!     let keys = Map::from_iter_dedup(names.into_iter().map(|name| (name.clone(), name)));
 //!     oracle.track(1, named.peers(keys));
 //!
@@ -608,6 +611,7 @@ use commonware_stream::{
     sake::{Identity, Sake},
 };
 use commonware_utils::{Array, NonEmptyBytes};
+use std::sync::Arc;
 
 mod actors;
 mod config;
@@ -624,13 +628,58 @@ pub use actors::tracker::Oracle;
 pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
+/// Signature formats configured at startup. Each peer set can use any supported format.
+#[derive(Clone)]
+pub enum Signatures<N> {
+    /// Accept only named records. Reject keyed `Greeting` and `Peers` messages at decode time.
+    NamedOnly {
+        /// Maximum encoded signature size in bytes for named records.
+        max_named_size: usize,
+    },
+    /// Accept both named and keyed records.
+    Both {
+        /// Maximum encoded signature size in bytes for named records.
+        max_named_size: usize,
+        /// Fixed signature width in bytes shared by all keyed suites.
+        keyed_size: usize,
+        /// Verifies a keyed record using the peer's name as its public key.
+        verify_keyed: Arc<VerifyKeyed<N>>,
+    },
+}
+
+impl<N> Signatures<N> {
+    fn max_size(&self) -> usize {
+        self.max_named_size().max(self.keyed_size().unwrap_or(0))
+    }
+
+    const fn max_named_size(&self) -> usize {
+        match self {
+            Self::NamedOnly { max_named_size } | Self::Both { max_named_size, .. } => {
+                *max_named_size
+            }
+        }
+    }
+
+    const fn keyed_size(&self) -> Option<usize> {
+        match self {
+            Self::NamedOnly { .. } => None,
+            Self::Both { keyed_size, .. } => Some(*keyed_size),
+        }
+    }
+}
+
+/// Verifies a keyed record under the peer's name. Arguments are the name, namespace,
+/// signed message and encoded signature. Invalid names and signatures must return false.
+pub type VerifyKeyed<N> = dyn Fn(&N, NonEmptyBytes<'_>, &[u8], &[u8]) -> bool + Send + Sync;
+
 /// Signs and verifies discovery address records under the key a suite `S` gives a peer `N`.
 ///
 /// Discovery uses nonempty namespaces. Implementations must keep record signatures separate
 /// from any signatures used to authenticate connections.
 pub trait Records<N: Array, S>: Send + Sync + 'static {
-    /// Returns an upper bound on the encoded size of a signature under any suite.
-    fn max_signature_size(&self) -> usize;
+    /// Returns the signature formats of all configured suites, including those a later
+    /// peer set may use. [Network::new] reads this once before tracking any sets.
+    fn signatures(&self) -> Signatures<N>;
 
     /// Signs `message` in `namespace` with the key the own suite `own` names for the local
     /// name, returning the encoded signature bytes.
@@ -653,26 +702,9 @@ pub trait Records<N: Array, S>: Send + Sync + 'static {
         signature: &[u8],
     ) -> bool;
 
-    /// Returns the scheme byte carried in named address records signed under `suite`, or `None`
-    /// if the suite uses legacy keyed records (`Greeting` / `Peers`, verified under the peer's
-    /// name alone).
+    /// Returns the scheme byte for named records. A suite that returns `None` uses
+    /// the keyed format in [`Self::signatures`].
     fn scheme(&self, suite: &S) -> Option<u8>;
-
-    /// Returns the encoded width of a signature made by a key of the name's own type (for legacy
-    /// `Greeting` / `Peers` gossip), or `None` when peer names are not signing keys.
-    fn keyed_signature_size(&self) -> Option<usize>;
-
-    /// Returns whether `signature` verifies `message` in `namespace` under the key `name`
-    /// itself is.
-    ///
-    /// Returns `false` when peer names are not signing keys or `name` does not decode as one.
-    fn verify_keyed(
-        &self,
-        name: &N,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool;
 }
 
 /// Provides the identity that authenticates this node's connections.
@@ -716,8 +748,19 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
 
 /// CUPS selects record framing. The handshake suite selects the identity key.
 impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
-    fn max_signature_size(&self) -> usize {
-        self.max_signature_size()
+    fn signatures(&self) -> Signatures<N> {
+        let max_named_size = self.max_signature_size();
+        let Some(keyed_size) = self.keyed_signature_size() else {
+            return Signatures::NamedOnly { max_named_size };
+        };
+        let identity = self.clone();
+        Signatures::Both {
+            max_named_size,
+            keyed_size,
+            verify_keyed: Arc::new(move |name, namespace, message, signature| {
+                identity.verify_keyed(name, namespace, message, signature)
+            }),
+        }
     }
 
     fn sign(
@@ -743,20 +786,6 @@ impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
     fn scheme(&self, suite: &SakeCupsSuite) -> Option<u8> {
         suite.handshake().scheme()
     }
-
-    fn keyed_signature_size(&self) -> Option<usize> {
-        self.keyed_signature_size()
-    }
-
-    fn verify_keyed(
-        &self,
-        name: &N,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        self.verify_keyed(name, namespace, message, signature)
-    }
 }
 
 #[cfg(test)]
@@ -780,7 +809,7 @@ mod tests {
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, ed25519,
+        Blake3, ChaCha20Poly1305, Signer, ed25519,
         secp256r1::standard,
         transcript::{Transcript, Version as Framing},
     };
@@ -848,32 +877,32 @@ mod tests {
 
     /// Returns the suite [Config::test] gives a peer named by its Ed25519 key.
     fn keyed_suite() -> SakeCupsSuite {
-        SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
             sake::X25519,
-            sake::Legacy::V1,
+            sake::KeyedVersion::V1,
             cups::Version::V1,
         )
     }
 
     /// Entry of the protocol [Config::test] runs: peers named by their Ed25519 keys at SAKE V1
     /// and CUPS V1.
-    type Legacy = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
+    type KeyedEntry = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
 
     /// Returns the entry that makes [keyed_suite], from a handshake configured as
     /// [Config::test] configures every node.
-    fn legacy() -> Legacy {
+    fn keyed_entry() -> KeyedEntry {
         let signer = ed25519::PrivateKey::from_seed(0);
         Config::test(signer, local_address(0), Vec::new(), 0)
             .handshake
-            .keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+            .keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1)
     }
 
     /// Binds every peer in peers to the entry of [keyed_suite].
-    fn keyed_peers<R>(peers: R) -> Peers<Legacy, TrackedPeers<Set<ed25519::PublicKey>>>
+    fn keyed_peers<R>(peers: R) -> Peers<KeyedEntry, TrackedPeers<Set<ed25519::PublicKey>>>
     where
         R: Into<TrackedPeers<Set<ed25519::PublicKey>>>,
     {
-        legacy().peers(peers.into())
+        keyed_entry().peers(peers.into())
     }
 
     #[test]
@@ -1349,7 +1378,7 @@ mod tests {
             let config1 =
                 Config::test(signer1, socket1, vec![(pk0.clone(), socket0.into())], LIMIT);
             let data_frame: usize = Widen::widen(LIMIT + MAX_PAYLOAD_OVERHEAD);
-            assert!(data_frame < config1.max_gossip_size());
+            assert!(data_frame < config1.max_gossip_size(ed25519::Signature::SIZE));
             let (mut network0, mut oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
             let (mut network1, mut oracle1) =
@@ -1439,7 +1468,7 @@ mod tests {
                 max_message_size,
             );
             let data_frame: usize = Widen::widen(max_message_size + MAX_PAYLOAD_OVERHEAD);
-            assert!(data_frame < config.max_gossip_size());
+            assert!(data_frame < config.max_gossip_size(ed25519::Signature::SIZE));
             let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
             // Register peers
@@ -1607,6 +1636,7 @@ mod tests {
         });
     }
 
+    /// Stopping a connected network shuts down both halves of its live peers.
     #[test_traced]
     fn test_graceful_shutdown() {
         let base_port = 3000;
@@ -1715,9 +1745,14 @@ mod tests {
                 );
             }
 
-            // All peers are connected, so trigger graceful shutdown by stopping the context
+            // Exercise shutdown with live connections in both directions.
+            for half in ["sender", "receiver"] {
+                let name = format!("peer_network_spawner_peer_{half}");
+                assert!(tasks_running(&metrics_before, &name).is_some_and(|n| n > 0));
+            }
+
+            // Trigger graceful shutdown.
             context.child("shutdown").spawn(move |context| async move {
-                // Trigger graceful shutdown
                 let result = context.stop(0, Some(Duration::from_secs(5))).await;
 
                 // Shutdown should complete successfully without timeout
@@ -1733,16 +1768,8 @@ mod tests {
             // Give the runtime a tick to process task completions and update metrics
             context.sleep(Duration::from_millis(100)).await;
 
-            // Verify that all network actors stopped
-            let metrics_after = context.encode();
-            for actor in ["tracker", "router", "spawner", "listener", "dialer"] {
-                let name = format!("peer_network_{actor}");
-                assert_eq!(
-                    tasks_running(&metrics_after, &name),
-                    Some(0),
-                    "{name} should be stopped"
-                );
-            }
+            // Include the peer tasks and their children in the shutdown check.
+            assert_eq!(count_running_tasks(&context, "peer_network"), 0);
         });
     }
 
@@ -3224,16 +3251,17 @@ mod tests {
     /// it assigns to that name.
     #[test]
     fn test_identity_verifies_under_the_suite_key() {
-        // Give one public key both a legacy suite and a named suite.
+        // Give one public key both a keyed suite and a named suite.
         let signer = ed25519::PrivateKey::from_seed(0);
         let key = signer.public_key();
-        let keyed = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        let keyed = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
             sake::X25519,
-            sake::Legacy::V1,
+            sake::KeyedVersion::V1,
             cups::Version::V1,
         );
-        let labeled = SakeCupsSuite::named(key.clone(), sake::X25519, 0, cups::Version::V1);
-        let other = SakeCupsSuite::named(
+        let labeled =
+            SakeCupsSuite::named::<_, _, Blake3>(key.clone(), sake::X25519, 0, cups::Version::V1);
+        let other = SakeCupsSuite::named::<_, _, Blake3>(
             ed25519::PrivateKey::from_seed(1).public_key(),
             sake::X25519,
             0,
@@ -3241,7 +3269,7 @@ mod tests {
         );
 
         // A peer named by its key verifies under a keyed suite.
-        let identity = Identity::new(key.clone()).with(signer.clone(), sake::X25519);
+        let identity = Identity::new(key.clone()).with::<Blake3>(signer.clone(), sake::X25519);
         let signature = Records::sign(&identity, &keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |name, suite| {
             Records::verify(
@@ -3263,7 +3291,7 @@ mod tests {
         assert!(!verify(&label, &other));
 
         // A handshake signature cannot verify as an address record signature.
-        let summary = Transcript::new(GOSSIP_NAMESPACE.get(), Framing::V1).summarize();
+        let summary = Transcript::<Blake3>::new(GOSSIP_NAMESPACE.get(), Framing::V1).summarize();
         let signature = summary.sign(&signer);
         assert!(summary.verify(&key, &signature));
         let signature = signature.encode();
@@ -3277,8 +3305,10 @@ mod tests {
                 &signature
             ));
         }
-        assert!(!Records::verify_keyed(
-            &identity,
+        let Signatures::Both { verify_keyed, .. } = identity.signatures() else {
+            panic!("expected keyed and named signatures");
+        };
+        assert!(!verify_keyed(
             &key,
             GOSSIP_NAMESPACE,
             summary.as_ref(),
@@ -3287,7 +3317,11 @@ mod tests {
 
         // A secp256r1 name is not the encoding of an Ed25519 key.
         let name = standard::PrivateKey::from_seed(0).public_key();
-        let identity = Identity::new(name.clone()).with(signer, sake::X25519);
+        let identity = Identity::new(name.clone()).with::<Blake3>(signer, sake::X25519);
+        assert!(matches!(
+            identity.signatures(),
+            Signatures::NamedOnly { .. }
+        ));
         let signature =
             Records::sign(&identity, &labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |suite| {
@@ -3392,13 +3426,16 @@ mod tests {
             for (i, key) in keys.iter().enumerate() {
                 let context = context.child("peer").with_attribute("index", i);
                 let handshake = Sake::new(
-                    Identity::new(names[i].clone()).with(key.clone(), sake::X25519),
+                    Identity::new(names[i].clone()).with::<Blake3>(key.clone(), sake::X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
-                let entry =
-                    upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 0, cups::Version::V1);
+                let entry = upgrader.named::<ed25519::PublicKey, _, Blake3>(
+                    sake::X25519,
+                    0,
+                    cups::Version::V1,
+                );
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {
@@ -3467,14 +3504,17 @@ mod tests {
 
         /// Returns a set that registers every peer as named by its Ed25519 key.
         fn ed25519_set(&self) -> PeerSet<ed25519::PublicKey, SakeCupsSuite> {
-            legacy().peers(Set::from_iter_dedup(self.names())).into()
+            keyed_entry()
+                .peers(Set::from_iter_dedup(self.names()))
+                .into()
         }
 
         /// Returns a set that registers every name as a label for the peer's secp256r1 key, under
         /// the entry every peer's handshake runs with both configurations.
         fn secp256r1_set(&self) -> PeerSet<ed25519::PublicKey, SakeCupsSuite> {
-            let entry = Cups::<_, ChaCha20Poly1305>::new(self.handshake(0, true))
-                .named::<standard::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+            let entry =
+                Cups::<_, ChaCha20Poly1305>::new(self.handshake(0, true))
+                    .named::<standard::PublicKey, _, Blake3>(sake::X25519, 1, cups::Version::V1);
             let keys = self.secp256r1.iter().map(|key| key.public_key());
             entry
                 .peers(Map::from_iter_dedup(self.names().into_iter().zip(keys)))
@@ -3485,9 +3525,9 @@ mod tests {
         /// configuration if `secp256r1` is set.
         fn handshake(&self, i: usize, secp256r1: bool) -> Sake<ed25519::PublicKey> {
             let mut identity = Identity::new(self.ed25519[i].public_key())
-                .with(self.ed25519[i].clone(), sake::X25519);
+                .with::<Blake3>(self.ed25519[i].clone(), sake::X25519);
             if secp256r1 {
-                identity = identity.with(self.secp256r1[i].clone(), sake::X25519);
+                identity = identity.with::<Blake3>(self.secp256r1[i].clone(), sake::X25519);
             }
             Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10))
         }
@@ -3702,8 +3742,8 @@ mod tests {
         let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
         let multi = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
             Identity::new(name.clone())
-                .with(signer, sake::X25519)
-                .with(Secp256r1::from_seed(0), sake::X25519),
+                .with::<Blake3>(signer, sake::X25519)
+                .with::<Blake3>(Secp256r1::from_seed(0), sake::X25519),
             Duration::from_secs(5),
             Duration::from_secs(10),
         ));
@@ -3717,7 +3757,7 @@ mod tests {
         }
         .sign(&suite)
         .unwrap() else {
-            panic!("expected legacy keyed record");
+            panic!("expected keyed record");
         };
         let types::Signed::Keyed(multi_record) = types::Myself {
             name,
@@ -3728,7 +3768,7 @@ mod tests {
         }
         .sign(&suite)
         .unwrap() else {
-            panic!("expected legacy keyed record");
+            panic!("expected keyed record");
         };
         assert_eq!(stock_record.encode(), multi_record.encode());
 
@@ -3746,7 +3786,7 @@ mod tests {
                 info.signature.0.as_ref(),
             )
         };
-        let width = Records::keyed_signature_size(multi.identity()).unwrap();
+        let width = multi.identity().signatures().keyed_size().unwrap();
         let read_by_multi =
             types::Info::<ed25519::PublicKey>::decode_cfg(stock_record.encode(), &width).unwrap();
         assert!(verifies(&multi, &read_by_multi));
@@ -3830,13 +3870,16 @@ mod tests {
             for (i, key) in keys.iter().enumerate() {
                 let context = context.child("peer").with_attribute("index", i);
                 let handshake = Sake::new(
-                    Identity::new(names[i].clone()).with(key.clone(), sake::X25519),
+                    Identity::new(names[i].clone()).with::<Blake3>(key.clone(), sake::X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
-                let entry =
-                    upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 0, cups::Version::V1);
+                let entry = upgrader.named::<ed25519::PublicKey, _, Blake3>(
+                    sake::X25519,
+                    0,
+                    cups::Version::V1,
+                );
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {

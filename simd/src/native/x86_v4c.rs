@@ -967,6 +967,14 @@ impl X86V4C for NativeX86V4C {
         unsafe { _mm512_gf2p8mul_epi8(a, b) }
     }
 
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u8_gf_affine<const XOR: i32>(self, value: __m512i, matrix: __m512i) -> __m512i {
+        assert!((0..256).contains(&XOR));
+        // SAFETY: Token construction established GFNI and AVX-512F support.
+        unsafe { _mm512_gf2p8affine_epi64_epi8::<XOR>(value, matrix) }
+    }
+
     #[inline]
     fn u64_madd52lo(self, acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
         // SAFETY: Token construction established all required instruction features.

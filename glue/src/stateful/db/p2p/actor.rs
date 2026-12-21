@@ -1055,14 +1055,14 @@ mod tests {
             publisher.publish(Height::zero(), snapshot);
             let (mut actor, _mailbox) =
                 Actor::new(context.child("actor"), test_config(), subscriber);
-            let responses = requests.map(|request| {
+            let mut queue = |request| {
                 let (response, receiver) = oneshot::channel();
                 actor.handle_produce(request, response);
                 receiver
-            });
+            };
+            let responses = requests.map(&mut queue);
 
-            // Append and prune past the captured state, then publish a replacement and close
-            // the publisher.
+            // Advance the journal past the entire captured range.
             for value in 0u64..32 {
                 let batch = db
                     .new_batch()
@@ -1076,17 +1076,30 @@ mod tests {
             let boundary = db.sync_boundary();
             assert!(boundary > size);
             db = db.prune(boundary).await.unwrap();
-            let (_db, replacement) = db.snapshot().await.unwrap();
-            publisher.publish(Height::new(1), Arc::new(replacement));
-            drop(publisher);
+            let bounds = db.bounds();
+            assert!(bounds.start >= size);
 
-            // A new request declines, and the queued reads serve the captured state.
-            let (response, declined) = oneshot::channel();
-            actor.handle_produce(requests[0], response);
-            assert!(declined.await.is_err());
-            for _ in 0..2 {
+            // The replacement can serve its boundary but no longer has either old proof.
+            let current = Request::Boundary {
+                size: bounds.end,
+                start: boundary,
+            };
+            let (_db, replacement) = db.snapshot().await.unwrap();
+            let expected_current = replacement.serve(current).await.unwrap().0.encode();
+            publisher.publish(Height::new(1), Arc::new(replacement));
+            let pruned = requests.map(&mut queue);
+            let retained = queue(current);
+
+            // Closing the publisher rejects new requests. Queued reads keep their snapshots.
+            drop(publisher);
+            assert!(queue(current).await.is_err());
+            while !actor.serves.is_empty() {
                 actor.serves.next_completed().await;
             }
+            for response in pruned {
+                assert!(response.await.is_err());
+            }
+            assert_eq!(retained.await.unwrap(), expected_current);
             for (response, expected) in responses.into_iter().zip(expected) {
                 assert_eq!(response.await.unwrap(), expected);
             }

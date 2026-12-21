@@ -76,7 +76,9 @@ pub enum SplitOrigin {
     Secondary,
 }
 
-/// A function that forwards messages from [SplitOrigin] to [Recipients].
+/// Selects which of the requested peers receive a message from a [SplitOrigin].
+/// Peers that were not requested or are over quota cannot receive it. Returning `None` drops the
+/// message.
 pub trait SplitForwarder<N: Array>:
     Fn(SplitOrigin, &Recipients<N>, &IoBuf) -> Option<Recipients<N>> + Send + Sync + Clone + 'static
 {
@@ -1014,6 +1016,10 @@ impl<N: Array, E: Clock> Sender<N, E> {
     }
 
     /// Split this [Sender] into a [SplitOrigin::Primary] and [SplitOrigin::Secondary] sender.
+    ///
+    /// The two halves share quota. A send charges and returns the requested peers with quota. The
+    /// forwarder can drop any of those deliveries. If it drops all of them, the send is rejected
+    /// and charges no one.
     pub fn split_with<F: SplitForwarder<N>>(
         self,
         forwarder: F,
@@ -1091,14 +1097,15 @@ impl<N: Array, E: Clock, F: SplitForwarder<N>> crate::Sender for SplitSender<N, 
         let message = message.into().coalesce();
 
         // Determine the set of recipients that will receive the message
-        let Some(forwarded) = (self.forwarder)(self.replica, &recipients, &message) else {
+        let Some(selected) = (self.forwarder)(self.replica, &recipients, &message) else {
             return Err(SendError::Rejected);
         };
 
-        // SplitForwarder can replace every recipient. Apply rate limits to the peers it selects.
+        // The forwarder only drops deliveries. Sending to its selection directly could reach
+        // peers that were not requested or are over quota.
         self.inner
             .limited_sender
-            .try_send(forwarded, message, priority)
+            .submit(recipients, Some(&selected), message, priority)
     }
 }
 
@@ -1196,8 +1203,11 @@ mod tests {
     use commonware_runtime::{
         Quota, Runner as _, Supervisor as _, deterministic, mocks::RecordingContext,
     };
-    use commonware_utils::{NZUsize, ScriptedRng, ordered::Set, probability, sequence::FixedBytes};
+    use commonware_utils::{
+        NZU32, NZUsize, ScriptedRng, ordered::Set, probability, sequence::FixedBytes,
+    };
     use futures::task::{ArcWake, waker};
+    use rstest::rstest;
     use std::{num::NonZeroU32, pin::pin, task::Context as TaskContext, time::Duration};
 
     const MAX_MESSAGE_SIZE: u32 = 1024 * 1024;
@@ -1965,9 +1975,9 @@ mod tests {
         });
     }
 
-    /// A split sender charges only the recipients its forwarder selects.
+    /// A split sender charges the requested recipients unless its forwarder drops every delivery.
     #[test]
-    fn test_split_sender_charges_forwarded_recipients() {
+    fn test_split_sender_charges_requested_recipients() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
@@ -2031,33 +2041,30 @@ mod tests {
                 Err(SendError::Rejected)
             );
 
-            // A message addressed to both peers is only forwarded to peer_a
+            // The forwarder selects peer_a, which this send did not request, so nothing is sent
             assert_eq!(
-                twin_primary_sender.try_send(both.clone(), b"forwarded", false),
-                Ok(vec![peer_a.clone()])
+                twin_primary_sender.try_send(Recipients::One(peer_b.clone()), b"added", false),
+                Err(SendError::Rejected)
+            );
+
+            // Both peers still have quota. The send returns both, but only peer_a gets the message
+            assert_eq!(
+                twin_primary_sender.try_send(both, b"forwarded", false),
+                Ok(vec![peer_a.clone(), peer_b.clone()])
             );
             let (sender, payload) = peer_a_recv.recv().await.unwrap();
             assert_eq!(sender, twin);
             assert_eq!(payload, b"forwarded");
 
-            // Only peer_a was charged
-            assert!(
-                twin_primary_sender
-                    .inner
-                    .available(Recipients::One(peer_b.clone()))
-                    .is_ok()
-            );
-            let retry = twin_secondary_sender
-                .inner
-                .available(Recipients::One(peer_a.clone()))
-                .unwrap_err();
-
-            // The forwarder replaces peer_b with peer_a, so the send reports peer_a's retry time
-            // even though peer_b still has quota
-            assert_eq!(
-                twin_primary_sender.try_send(Recipients::One(peer_b.clone()), b"limited", false),
-                Err(SendError::Limited(retry))
-            );
+            // Both peers were charged
+            for peer in [peer_a, peer_b] {
+                assert!(
+                    twin_secondary_sender
+                        .inner
+                        .available(Recipients::One(peer))
+                        .is_err()
+                );
+            }
             context.sleep(Duration::from_millis(100)).await;
             assert!(peer_a_recv.recv().now_or_never().is_none());
             assert!(peer_b_recv.recv().now_or_never().is_none());
@@ -2611,6 +2618,89 @@ mod tests {
             );
             assert!(receiver_0.recv().now_or_never().is_none());
             assert_eq!(receiver_1.recv().await.unwrap().1, msg_2.as_slice());
+        });
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/pull/2508.
+    /// Both halves of a split sender share the same allowance for each recipient.
+    #[rstest]
+    // Forward the original broadcast unchanged.
+    #[case::pass_through(false)]
+    // A split partition includes peers outside the checked list.
+    #[case::partition(true)]
+    fn pr_2508_regression(#[case] partition: bool) {
+        deterministic::Runner::timed(Duration::from_secs(1)).start(|context| async move {
+            // Connect one sender to three peers with one send each before refill.
+            let (network, oracle) = Network::new(
+                context.child("network"),
+                Config {
+                    max_size: MAX_MESSAGE_SIZE,
+                    max_peers_per_set: NZUsize!(4),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+            );
+            network.start();
+            let peers = [1, 2, 3, 4].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
+            oracle
+                .manager()
+                .track(0, Set::try_from(peers.clone()).unwrap());
+            let [a, b, c, d] = peers;
+            let (sender, _rx) = oracle
+                .control(a.clone())
+                .register(0, Quota::per_second(NZU32!(1)))
+                .await
+                .unwrap();
+            let (mut first, mut second) = sender.split_with(move |_, peers, _| {
+                if partition && matches!(peers, Recipients::AllBut(_)) {
+                    Some(Recipients::All)
+                } else {
+                    Some(peers.clone())
+                }
+            });
+            let mut receivers = Vec::new();
+            for peer in [&b, &c, &d] {
+                let (_, rx) = oracle
+                    .control(peer.clone())
+                    .register(0, TEST_QUOTA)
+                    .await
+                    .unwrap();
+                receivers.push(rx);
+                oracle
+                    .add_link(
+                        a.clone(),
+                        peer.clone(),
+                        ingress::Link {
+                            latency: Duration::ZERO,
+                            jitter: Duration::ZERO,
+                            success_rate: probability!(1.0),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // Spend A's allowance for B. Excluding D leaves only C for the broadcast.
+            assert_eq!(first.send(Recipients::One(b.clone()), b"first", false), [b]);
+            assert_eq!(
+                second.send(Recipients::AllBut(d.clone()), b"second", false),
+                [c]
+            );
+            assert_eq!(first.send(Recipients::One(d.clone()), b"third", false), [d]);
+
+            // Once D receives the last message, all three sends have been processed.
+            for (rx, expected) in
+                receivers
+                    .iter_mut()
+                    .zip([b"first".as_slice(), b"second", b"third"])
+            {
+                let (from, data) = rx.recv().await.unwrap();
+                assert_eq!(from, a);
+                assert_eq!(data.as_ref(), expected);
+            }
+            for rx in &mut receivers {
+                assert!(rx.recv().now_or_never().is_none());
+            }
         });
     }
 }

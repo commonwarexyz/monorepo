@@ -5,6 +5,6 @@
 //! enabled ones, and only the one that is the global allocator registers.
 
 #[cfg(feature = "mailloc")]
-commonware_macros::stability_mod!(WIP, pub mod mailloc);
+pub mod mailloc;
 #[cfg(feature = "mimalloc")]
 pub mod mimalloc;

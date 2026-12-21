@@ -350,7 +350,7 @@ mod tests {
     use crate::authenticated::{dialing::Decision, stream::test_upgrader};
     use commonware_actor::mailbox;
     use commonware_cryptography::{
-        Signer as _,
+        Blake3, Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::test_traced;
@@ -428,9 +428,9 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let _ = responder.send(Decision {
@@ -601,9 +601,9 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let _ = responder.send(Decision {
@@ -695,9 +695,9 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let _ = responder.send(Decision {
@@ -794,9 +794,9 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let _ = responder.send(Decision {

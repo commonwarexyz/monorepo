@@ -281,7 +281,7 @@ mod tests {
     use bytes::Bytes;
     use commonware_codec::Encode;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer,
+        Blake3, ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::{select, test_traced};
@@ -5133,14 +5133,14 @@ mod tests {
 
     /// Entry every peer started by [`start_lookup_peer`] registers its peer sets under: peers
     /// named by their Ed25519 keys at SAKE V1 and CUPS V1.
-    type Legacy = cups::Entry<sake::Keyed<PublicKey, sake::X25519>>;
+    type KeyedEntry = cups::Entry<sake::Keyed<PublicKey, sake::X25519>>;
 
     /// Mailbox, oracle, entry, and task handles (engine, network) of a peer started by
     /// [`start_lookup_peer`].
     type LookupPeer = (
         Mailbox<Key, PublicKey, ()>,
         lookup::Oracle<PublicKey, SakeCupsSuite>,
-        Legacy,
+        KeyedEntry,
         [Handle<()>; 2],
     );
 
@@ -5161,11 +5161,12 @@ mod tests {
         let context = context.child(label);
         let public_key = signer.public_key();
         let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            Identity::new(signer.public_key()).with(signer, sake::X25519),
+            Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(5),
             Duration::from_secs(10),
         ));
-        let legacy: Legacy = upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+        let keyed: KeyedEntry =
+            upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
         let (mut network, mut oracle) = lookup::Network::new(
             context.child("network"),
             lookup::Config::local(
@@ -5179,7 +5180,7 @@ mod tests {
         );
 
         // Make peer membership and the resolver channel available when connections start.
-        oracle.track(0, legacy.peers(peers));
+        oracle.track(0, keyed.peers(peers));
         let connection = network.register(0, Quota::per_second(RATE_LIMIT));
         let network = network.start();
 
@@ -5200,7 +5201,7 @@ mod tests {
             },
         );
         let engine = engine.start(connection);
-        (mailbox, oracle, legacy, [engine, network])
+        (mailbox, oracle, keyed, [engine, network])
     }
 
     /// A delayed response must not answer a different request after the requester restarts.

@@ -50,6 +50,19 @@ impl<V: CodecShared> Read for Record<V> {
     }
 }
 
+/// The journal bounds the input to one record, so the value can be skipped in place.
+struct RecordIndex(u64);
+
+impl Read for RecordIndex {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
+        let index = UInt::read(buf)?.into();
+        buf.advance(buf.remaining());
+        Ok(Self(index))
+    }
+}
+
 impl<V: CodecShared> EncodeSize for Record<V> {
     fn encode_size(&self) -> usize {
         UInt(self.index).encode_size() + self.value.encode_size()
@@ -113,24 +126,26 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         )
         .await?;
 
-        // Initialize keys and run corruption check
+        // The first full record checks the codec and compression settings. Compressed
+        // bytes can start with a valid index when read as an uncompressed record.
+        debug!("initializing cache");
         let mut indices = BTreeMap::new();
         let mut intervals = RMap::new();
-        let journal = {
-            debug!("initializing cache");
-            while let Some(result) = replay.next().await {
-                // Extract key from record
-                let (_, offset, len, data) = result?;
-
-                // Store index
-                indices.insert(data.index, Self::frame(offset, len));
-
-                // Store index in intervals
-                intervals.insert(data.index);
-            }
-            debug!(items = indices.len(), "cache initialized");
-            replay.finish()?
+        let mut insert = |index, offset, len| {
+            indices.insert(index, Self::frame(offset, len));
+            intervals.insert(index);
         };
+        if let Some((_, offset, len, record)) = replay.next().await.transpose()? {
+            insert(record.index, offset, len);
+        }
+
+        // Subsequent frames only contribute their index and stored byte range.
+        while let Some(result) = replay.next_as::<RecordIndex>(|_| &()).await {
+            let (_, offset, len, RecordIndex(index)) = result?;
+            insert(index, offset, len);
+        }
+        debug!(items = indices.len(), "cache initialized");
+        let journal = replay.finish()?;
 
         // Initialize metrics
         let items_tracked = context.gauge("items_tracked", "Number of items tracked");
@@ -300,8 +315,8 @@ impl<E: Storage + Metrics, V: CodecShared> std::fmt::Debug for Cache<E, V> {
 impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
     /// Initialize a new `Cache` instance.
     ///
-    /// The in-memory index for `Cache` is populated during this call
-    /// by replaying the journal.
+    /// Rebuilds the index from the journal. Only the first value is decoded on open.
+    /// Other value decoding errors surface on [Self::get].
     pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
@@ -389,6 +404,7 @@ mod conformance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::codec::ReplayValue;
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Runner, Supervisor as _,
@@ -396,6 +412,50 @@ mod tests {
         deterministic::{self, Context},
     };
     use commonware_utils::{NZU16, NZU64, NZUsize};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[rstest::rstest]
+    #[test_traced]
+    fn restart_reads_indexes_across_sections(#[values(None, Some(1))] compression: Option<u8>) {
+        deterministic::Runner::default().start(|context| async move {
+            // Write out of order across sections using multi-byte indexes and small pages.
+            let decodes = Arc::new(AtomicUsize::new(0));
+            let config = || Config {
+                partition: "index-replay".into(),
+                items_per_blob: NZU64!(128),
+                compression,
+                codec_config: decodes.clone(),
+                write_buffer: NZUsize!(256),
+                replay_buffer: NZUsize!(64),
+                page_cache: CacheRef::new(NZU16!(64), NZUsize!(4)),
+            };
+            let mut cache = Cache::init(context.child("seed"), config()).await.unwrap();
+            for index in [3, 1, 130, 128, 129] {
+                cache = cache.put(index, ReplayValue(index as u8)).await.unwrap();
+            }
+            drop(cache.sync().await.unwrap());
+
+            // Only the first record goes through the value decoder during recovery.
+            decodes.store(0, Ordering::Relaxed);
+            let cache = Cache::<_, ReplayValue>::init(context.child("reopen"), config())
+                .await
+                .unwrap();
+            assert_eq!(cache.first(), Some(1));
+            assert_eq!(cache.missing_items(127, 2), [127]);
+            assert_eq!(decodes.load(Ordering::Relaxed), 1);
+
+            // Prune within a section and read through the recovered frame offsets.
+            let cache = cache.prune(129).await.unwrap();
+            assert!(!cache.has(128));
+            for index in [129, 130] {
+                assert_eq!(cache.get(index).await.unwrap().unwrap().0, index as u8);
+            }
+            assert_eq!(decodes.load(Ordering::Relaxed), 3);
+        });
+    }
 
     #[test_traced]
     fn test_prune_out_of_order_frame_pages() {

@@ -232,13 +232,18 @@ mod tests {
             );
             let messenger = Messenger::unbound();
             messenger.bind(mailbox.clone());
-            let _handle = router.start(Channels::new(messenger.clone(), 1_024, NZUsize!(2)));
+            let mut channels = Channels::new(messenger.clone(), 1_024, NZUsize!(2));
+            let (mut sender, _receiver) =
+                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
+            let _handle = router.start(channels);
             let peer = PrivateKey::from_seed(1).public_key();
+            assert_eq!(sender.available(Recipients::All), Ok(Vec::new()));
             let mut receivers = Vec::new();
             for id in ready {
                 let (relay, receiver) =
                     Relay::new(context.child("relay").with_attribute("id", id), NZUsize!(8));
                 assert!(mailbox.ready(peer.clone(), id, relay).await.is_some());
+                assert_eq!(sender.available(Recipients::All), Ok(vec![peer.clone()]));
                 receivers.push((id, receiver));
             }
             receivers.sort_by_key(|(id, _)| *id);
@@ -260,10 +265,14 @@ mod tests {
             assert!(receivers[remaining].low.recv().await.is_some());
             assert!(receivers[1 - remaining].low.try_recv().is_err());
 
+            // Neither installing a replacement nor releasing one of two links changes membership.
+            assert_eq!(sender.available(Recipients::All), Ok(vec![peer.clone()]));
+
             // With no connection left, the message is dropped.
             let _ = mailbox.release(peer.clone(), 1 - released);
             let _ = send();
             context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(sender.available(Recipients::All), Ok(Vec::new()));
             assert!(receivers.iter_mut().all(|r| r.low.try_recv().is_err()));
         });
     }

@@ -50,7 +50,7 @@
 //! transcript, so each peer's name must encode its signing key. SAKE V2 also commits both
 //! names and the scheme byte, allowing either peer to use a label. See
 //! [`sake::Suite`](commonware_stream::sake::Suite) for the matching rules and the
-//! [legacy exception](commonware_stream::sake::Sake#limits) for convertible signatures.
+//! [V0 and V1 limits](commonware_stream::sake::Sake#limits) for convertible signatures.
 //!
 //! ## Discovery
 //!
@@ -201,8 +201,8 @@
 //! ### A Replacement Is Judged Once at Each End
 //!
 //! The dialer judges a replacement when it reserves the dial, and the listener before it answers
-//! the handshake. Neither judges it again when the handshake completes, whatever sets were
-//! registered meanwhile, so the dialer installs what it dialed:
+//! the handshake. A new set can change the order of the pairs during the handshake.
+//! Neither end ranks the replacement again at installation.
 //!
 //! ```text
 //!   dialer, link (a0, b0)                         listener, link (a0, b0)
@@ -212,11 +212,9 @@
 //!     installs (a1, b0), closes (a0, b0)
 //! ```
 //!
-//! The listener switches to the replacement when the handshake completes, without hearing from
-//! the dialer again. A dialer that judged the replacement again at that point, and dropped it
-//! because a set registered meanwhile ranks it behind, would leave both ends without a link. If
-//! the sets now prefer another pair, the node upgrades again as it does from any link: it dials
-//! the pairs ahead of the one it has.
+//! After the handshake the listener can install the replacement without hearing from the
+//! dialer again. If the dialer drops it just because a new set ranks it lower, both ends
+//! could lose their link. Instead each end dials any pairs now ahead of the one it has.
 //!
 //! A replacement connects while the old connection carries traffic:
 //!
@@ -226,9 +224,10 @@
 //!   (a1, b0) up       each end installs it in its router, then its tracker closes (a0, b0)
 //! ```
 //!
-//! Only eviction of the peer's suite closes a link. The own suite leaving the tracked sets never
-//! does. When sets name compatible local keys, a pair outside the candidate list ranks
-//! last. Peers never named together in a tracked set have no assurance of connecting.
+//! Evicting the peer's suite closes a link. Evicting only the local suite leaves it open.
+//! When sets name compatible local keys, a pair outside the candidate list ranks last.
+//! Even a pair with an older accepted peer key can then replace it. Peers never named
+//! together in a tracked set have no assurance of connecting.
 //!
 //! When a replacement takes over, this end's router has installed it before the tracker asks the
 //! old connection to close. The tracker asks only if the replacement is still its pending
@@ -245,8 +244,8 @@
 //!   close a connection at once, whatever the state of a replacement.
 //!
 //! Through a replacement, an end's router keeps a connection to P as long as the replacement stays
-//! registered until the old connection is released. Messages queued on a connection when it
-//! closes may be dropped.
+//! registered until the old connection is released. Messages queued on a closing link can
+//! be lost, including sends routed to a withdrawn replacement before the router removes it.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -296,31 +295,33 @@
 //!                  Y accepts under a suite Y registers for X
 //! ```
 //!
-//! With [`SakeCups`](commonware_stream::SakeCups), the upgrader type fixes the cipher.
-//! Both ends must agree on the key type, KEM, SAKE version, V2 scheme byte if applicable,
-//! and CUPS version. A listener cannot distinguish two suites that differ only in CUPS
-//! version. To change the record version, also change the handshake suite, for example
-//! by assigning a new V2 scheme byte. Configure the new suite on every peer before
-//! registering a shared set that introduces it, using the overlap procedure above.
+//! The [`SakeCups`](commonware_stream::SakeCups) type fixes the cipher. Both peers must agree on
+//! the key type, KEM, transcript hasher, SAKE version and CUPS version. V2 peers must also agree on
+//! the scheme byte.
+//!
+//! The listener cannot distinguish suites that differ only in CUPS version. When changing the
+//! record version, also change the handshake suite, for example by assigning a new V2 scheme byte.
+//! Configure it on every peer before registering the shared set. Keep the old set during the
+//! overlap described above.
 //!
 //! A SAKE configuration mismatch can produce the same error as a wrong key.
-//! An intermediary that can convert signatures between two legacy entries
+//! An intermediary that can convert signatures between two keyed entries
 //! over the same key can make the handshake succeed under different entries at each end
 //! ([SAKE limits](commonware_stream::sake::Sake#limits)). Peers that differ only in CUPS
 //! version complete the handshake and then fail to open each other's records.
 //!
-//! Both ends log handshake failures at debug level. The dialer logs the pair it tried.
-//! The listener logs the claimed name and admission decision if it received a claim.
+//! On an upgrade error, the dialer logs the pair it tried at debug level. A timeout of
+//! the whole dial reports the peer and address. The listener can log the claimed name
+//! and admission decision once the tracker has answered.
 //!
 //! ## Known Limits
 //!
-//! - Two legacy entries of the same SAKE version (V0 or V1) and key type cannot coexist when
-//!   their KEMs have encapsulation keys of the same encoded length, so that their first
-//!   handshake frames have the same length, or when they differ only in their record protocol.
-//!   Their bytes are fixed and a listener cannot tell their handshakes apart. Such a change
-//!   needs a SAKE V2 entry with its own scheme byte.
+//! - Two keyed entries with the same SAKE version, key type and transcript hasher cannot coexist
+//!   if they differ only in record protocol or if their KEMs have equal-length encapsulation keys.
+//!   The listener cannot distinguish the handshakes. Give the new entry its own SAKE V2 scheme
+//!   byte.
 //! - A SAKE listener reads a first frame of up to the size of a V2 claim before it refuses one of
-//!   any other length, even when it accepts only legacy suites. Valid V0 and V1 peers see no
+//!   any other length, even when it accepts only keyed suites. Valid V0 and V1 peers see no
 //!   difference.
 //! - Nothing checks that `peer_connection_cooldown` exceeds the replenish interval of the peers'
 //!   handshake quotas. Where it does not, a peer with several pairs can have every dial of one
@@ -403,7 +404,9 @@
 //!
 //! ```rust
 //! use commonware_p2p::{authenticated::lookup::{self, Network}, Address, AddressableManager, Sender, Recipients};
-//! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
+//! use commonware_cryptography::{
+//!     Blake3, ChaCha20Poly1305, PrivateKey as _, PublicKey as _, Signer, ed25519,
+//! };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
 //! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Identity, Sake}};
 //! use commonware_utils::{NZU32, NZUsize, ordered::Map};
@@ -442,7 +445,7 @@
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
 //! let handshake = Cups::<_, ChaCha20Poly1305>::new(
 //!     Sake::new(
-//!         Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+//!         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
 //!         Duration::from_secs(5),
 //!         Duration::from_secs(10),
 //!     ),
@@ -450,15 +453,13 @@
 //!
 //! // Create the registry entries the handshake runs
 //! //
-//! // A legacy entry names each peer by its key. A named entry makes each name a label for the
+//! // A keyed entry names each peer by its key. A named entry makes each name a label for the
 //! // key a peer set gives it, at SAKE V2 with its scheme byte. Creating an entry the handshake
 //! // holds no key for panics.
-//! let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-//!     sake::X25519,
-//!     sake::Legacy::V1,
-//!     cups::Version::V1,
-//! );
-//! let named = handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+//! let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+//!     handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+//! let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+//!     handshake.named(sake::X25519, 1, cups::Version::V1);
 //! let p2p_cfg = lookup::Config::local(
 //!     handshake,
 //!     application_namespace,
@@ -477,7 +478,7 @@
 //!     //
 //!     // In production, this would be updated as new peer sets are created (like when
 //!     // the composition of a validator set changes). Each set registers all of its peers
-//!     // under one entry: addresses alone for the legacy entry, the address and key of each name
+//!     // under one entry: addresses alone for the keyed entry, the address and key of each name
 //!     // for a named one.
 //!     let peers: Map<_, Address> = [
 //!         (signer.public_key(), my_addr.into()),
@@ -485,7 +486,7 @@
 //!         (peer2, peer2_addr.into()),
 //!         (peer3, peer3_addr.into()),
 //!     ].try_into().unwrap();
-//!     oracle.track(0, legacy.peers(peers.clone()));
+//!     oracle.track(0, keyed.peers(peers.clone()));
 //!     let keys = Map::from_iter_dedup(
 //!         peers.into_iter().map(|(name, address)| (name.clone(), (address, name))),
 //!     );
@@ -541,7 +542,7 @@ mod tests {
     };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::Encode as _;
-    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
+    use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer, ed25519};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_runtime::{
         Clock, IoBuf, IoBufs, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink, Spawner,
@@ -554,6 +555,7 @@ mod tests {
         Admission, Entry as _, Peers, Receiver as StreamReceiver, SakeCups, SakeCupsSuite,
         Sender as StreamSender, Upgrader, cups, sake,
     };
+    use commonware_stream_wots_c::{Config as WotsConfig, WotsC};
     use commonware_utils::{
         Hostname, NZDuration, NZU32, NZUsize, NonZeroDuration, TryCollect,
         channel::mpsc,
@@ -586,26 +588,25 @@ mod tests {
 
     /// Entry every peer runs under the upgrader of [Config::test]: peers named by their Ed25519
     /// keys at SAKE V1 and CUPS V1.
-    type Legacy = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
+    type KeyedEntry = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
 
-    /// Returns the [Legacy] entry, from a handshake configured as [Config::test] configures
-    /// every node.
-    fn legacy() -> Legacy {
+    /// Returns the keyed entry used by [Config::test].
+    fn keyed_entry() -> KeyedEntry {
         let signer = ed25519::PrivateKey::from_seed(0);
         let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         Config::test(signer, address, 0).handshake.keyed(
             sake::X25519,
-            sake::Legacy::V1,
+            sake::KeyedVersion::V1,
             cups::Version::V1,
         )
     }
 
-    /// Binds every peer address in `peers` to the [Legacy] entry.
-    fn keyed_peers<R>(peers: R) -> Peers<Legacy, TrackedPeers<Map<ed25519::PublicKey, Address>>>
+    /// Binds every peer address in `peers` to the [KeyedEntry].
+    fn keyed_peers<R>(peers: R) -> Peers<KeyedEntry, TrackedPeers<Map<ed25519::PublicKey, Address>>>
     where
         R: Into<TrackedPeers<Map<ed25519::PublicKey, Address>>>,
     {
-        legacy().peers(peers.into())
+        keyed_entry().peers(peers.into())
     }
 
     #[test]
@@ -1206,6 +1207,7 @@ mod tests {
         });
     }
 
+    /// Stopping a connected network shuts down both halves of its live peers.
     #[test_traced]
     fn test_graceful_shutdown() {
         let base_port = 3000;
@@ -1310,9 +1312,14 @@ mod tests {
                 );
             }
 
-            // All peers are connected, so trigger graceful shutdown
+            // Exercise shutdown with live connections in both directions.
+            for half in ["sender", "receiver"] {
+                let name = format!("peer_network_spawner_peer_{half}");
+                assert!(tasks_running(&metrics_before, &name).is_some_and(|n| n > 0));
+            }
+
+            // Trigger graceful shutdown.
             context.child("shutdown").spawn(move |context| async move {
-                // Trigger graceful shutdown
                 let result = context.stop(0, Some(Duration::from_secs(5))).await;
 
                 // Shutdown should complete successfully without timeout
@@ -1328,16 +1335,8 @@ mod tests {
             // Give the runtime a tick to process task completions and update metrics
             context.sleep(Duration::from_millis(100)).await;
 
-            // Verify that all network actors stopped
-            let metrics_after = context.encode();
-            for actor in ["tracker", "router", "spawner", "listener", "dialer"] {
-                let name = format!("peer_network_{actor}");
-                assert_eq!(
-                    tasks_running(&metrics_after, &name),
-                    Some(0),
-                    "{name} should be stopped"
-                );
-            }
+            // Include the peer tasks and their children in the shutdown check.
+            assert_eq!(count_running_tasks(&context, "peer_network"), 0);
         });
     }
 
@@ -2740,9 +2739,9 @@ mod tests {
                 namespace,
                 max_message_size,
                 transport_peer.clone(),
-                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                     sake::X25519,
-                    sake::Legacy::V1,
+                    sake::KeyedVersion::V1,
                     cups::Version::V1,
                 ),
                 None,
@@ -2820,9 +2819,9 @@ mod tests {
                     if handshake.authenticate().await.is_err() {
                         return Vec::new().into();
                     }
-                    vec![SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                    vec![SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     )]
                     .into()
@@ -4511,6 +4510,60 @@ mod tests {
                 }
                 assert_eq!((from_a, body_a.as_ref()), (pk_b, b"honest-b".as_slice()));
                 break;
+            }
+        });
+    }
+
+    /// A lookup broadcast reaches both WOTS+C links with the same message boundaries.
+    #[test_traced]
+    fn wots_c_fanout() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
+            // Only the two secondary peers dial. Both connect to the broadcaster.
+            let keys = [10, 11, 12].map(ed25519::PrivateKey::from_seed);
+            let address = |i: usize| SocketAddr::from(([127, 0, 0, 1], 12_000 + i as u16));
+            let peer = |i: usize| (keys[i].public_key(), Address::Symmetric(address(i)));
+            let peers = TrackedPeers::new(
+                Map::try_from([peer(0)]).unwrap(),
+                Map::try_from([peer(1), peer(2)]).unwrap(),
+            );
+            let source = keys[0].public_key();
+            let mut nodes = keys.into_iter().enumerate().map(|(i, key)| {
+                let handshake: WotsC<_> = WotsC::new(key, WotsConfig::default());
+                let cfg = Config::local(
+                    handshake,
+                    b"fanout",
+                    address(i),
+                    NZUsize!(3),
+                    64,
+                    NZUsize!(8),
+                );
+                let (mut network, mut oracle) =
+                    Network::new(context.child("peer").with_attribute("index", i), cfg);
+                oracle.track(0, peers.clone());
+                let channel = network.register(0, Quota::per_second(NZU32!(100)));
+                network.start();
+                channel
+            });
+            let (mut sender, _incoming) = nodes.next().unwrap();
+            let receivers: Vec<_> = nodes.map(|(_, receiver)| receiver).collect();
+
+            // Submit two messages in one turn once both routes are installed.
+            loop {
+                if sender.available(Recipients::All).unwrap().len() == 2 {
+                    assert_eq!(sender.send(Recipients::All, b"first", false).len(), 2);
+                    break;
+                }
+                context.sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(sender.send(Recipients::All, b"second", false).len(), 2);
+
+            // Verify the authenticated sender, payload and order on each independent chain.
+            for mut receiver in receivers {
+                for expected in [b"first".as_slice(), b"second"] {
+                    let (from, bytes) = receiver.recv().await.unwrap();
+                    assert_eq!(from, source);
+                    assert_eq!(bytes.as_ref(), expected);
+                }
             }
         });
     }

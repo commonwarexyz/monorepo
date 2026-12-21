@@ -305,7 +305,14 @@ impl<N: Array> Drop for SubReceiver<N> {
     }
 }
 
-/// Sender that can send messages over any sub [Channel].
+/// Sends on an explicit subchannel. Use [MuxHandle::register] for a generic [Sender].
+///
+/// ```compile_fail
+/// use commonware_p2p::{Sender, utils::mux::GlobalSender};
+/// fn unbound<S: Sender>(sender: GlobalSender<S>) -> impl Sender {
+///     sender
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct GlobalSender<S: Sender> {
     inner: S,
@@ -931,10 +938,9 @@ mod tests {
         });
     }
 
+    /// A reply to a backup message uses the request's subchannel.
     #[test]
     fn test_backup_for_unregistered_subchannel_response() {
-        // Messages are forwarded to the backup channel if the subchannel they are for
-        // is not registered.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let mut oracle = start_network(context.child("network"));

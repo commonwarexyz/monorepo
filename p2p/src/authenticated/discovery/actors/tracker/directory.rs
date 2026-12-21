@@ -295,12 +295,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         }
     }
 
-    /// Using a list of peer information, each verified under the key its name is, update the
-    /// records.
-    ///
-    /// A record is kept under every legacy keyed suite its peer is accepted under
-    /// ([crate::authenticated::discovery::Records::scheme] returns `None`). A record of a peer
-    /// with no such suite is dropped.
+    /// Store each verified record under every keyed suite accepted for its peer.
+    /// Drop the record if the peer has no such suite.
     pub fn update_keyed(&mut self, infos: Vec<types::Info<N>>) {
         for info in infos {
             let peer = info.name.clone();
@@ -921,11 +917,11 @@ fn local_record<N: Array, S: Clone + PartialEq + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::discovery::{Records, actors::tracker::ingress, types};
+    use crate::authenticated::discovery::{Records, Signatures, actors::tracker::ingress, types};
     use commonware_actor::mailbox;
     use commonware_codec::{Copying, DecodeExt as _, Encode as _, FixedSize};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, Verifier as _, ed25519,
+        Blake3, ChaCha20Poly1305, Signer, Verifier as _, ed25519,
         secp256r1::standard::{PrivateKey, PublicKey, Signature},
     };
     use commonware_cryptography_ml_dsa as ml_dsa;
@@ -3007,15 +3003,16 @@ mod tests {
                 let ed25519 = ed25519::PrivateKey::from_seed(seed);
                 let handshake = Sake::new(
                     Identity::new(ed25519.public_key())
-                        .with(ed25519, X25519)
-                        .with(ml_dsa, X25519),
+                        .with::<Blake3>(ed25519, X25519)
+                        .with::<Blake3>(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 );
                 Cups::new(handshake)
             };
-            let suite =
-                |key: &MlDsa| SakeCupsSuite::named(key.public_key(), X25519, 1, cups::Version::V1);
+            let suite = |key: &MlDsa| {
+                SakeCupsSuite::named::<_, _, Blake3>(key.public_key(), X25519, 1, cups::Version::V1)
+            };
 
             // Sets 5 and 6 register the local node under its old and new key, which share scheme
             // byte 1. The local node holds one of them.
@@ -3223,7 +3220,7 @@ mod tests {
         });
     }
 
-    /// Checks that a legacy keyed record is not stored under a named suite. A set that registers
+    /// Checks that a keyed record is not stored under a named suite. A set that registers
     /// a named suite keeps asking for the peer, and shares the named record it receives as named.
     #[test]
     fn test_keyed_record_is_not_held_under_a_named_suite() {
@@ -3344,7 +3341,7 @@ mod tests {
         });
     }
 
-    /// Checks that a legacy keyed record survives a rollover between keyed suites. A record held
+    /// Checks that a keyed record survives a rollover between keyed suites. A record held
     /// under the suite of set 0 carries over when set 1 registers the peer under another keyed
     /// suite, so the peer stays known, dialable and sharable once set 0 is evicted.
     #[test]
@@ -3384,8 +3381,8 @@ mod tests {
         });
     }
 
-    /// Checks that a bootstrapper's verified legacy keyed record carries over when the first
-    /// tracked peer set registers the bootstrapper under a different legacy keyed suite.
+    /// Checks that a bootstrapper's verified keyed record carries over when the first
+    /// tracked peer set registers the bootstrapper under a different keyed suite.
     #[test]
     fn test_bootstrapper_keyed_record_is_retained_on_first_tracked_set() {
         deterministic::Runner::default().start(|context| async move {
@@ -3416,12 +3413,12 @@ mod tests {
                 |_, _| true,
             );
 
-            // Receive a verified legacy record for the bootstrapper while only its fallback suite
+            // Receive a verified keyed record for the bootstrapper while only its fallback suite
             // is active.
             directory.update_keyed(vec![create_info(&boot_signer, verified_socket, 10)]);
             assert_eq!(directory.peers[&boot].ingress(), Some(&verified));
 
-            // The first tracked set replaces the fallback suite 1 with legacy keyed suite 2.
+            // The first tracked set replaces the fallback suite 1 with keyed suite 2.
             let _ = directory.track(0, suited_set(&[&local, &boot], 2)).unwrap();
             let record = directory.peers.get(&boot).unwrap();
             assert_eq!(record.suites(), [2]);
@@ -3436,8 +3433,10 @@ mod tests {
     struct SharedScheme;
 
     impl Records<PublicKey, u8> for SharedScheme {
-        fn max_signature_size(&self) -> usize {
-            <Signature as FixedSize>::SIZE
+        fn signatures(&self) -> Signatures<PublicKey> {
+            Signatures::NamedOnly {
+                max_named_size: Signature::SIZE,
+            }
         }
 
         fn sign(&self, _: &u8, _: NonEmptyBytes<'_>, _: &[u8]) -> Option<IoBuf> {
@@ -3450,14 +3449,6 @@ mod tests {
 
         fn scheme(&self, _: &u8) -> Option<u8> {
             Some(7)
-        }
-
-        fn keyed_signature_size(&self) -> Option<usize> {
-            None
-        }
-
-        fn verify_keyed(&self, _: &PublicKey, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
-            false
         }
     }
 
@@ -3554,10 +3545,8 @@ mod tests {
         });
     }
 
-    /// Checks that a bootstrapper keeps the suite of the last set that names it once that set is
-    /// evicted, with its connection and the record learned under that suite. This holds whether
-    /// the set names it as a primary or a secondary peer, and under a legacy keyed or a named
-    /// suite.
+    /// Evicting the last set that names a bootstrapper keeps its suite, link and record
+    /// for both peer roles and both record formats.
     #[rstest]
     #[case::primary_keyed(false, 6)]
     #[case::secondary_keyed(true, 6)]
@@ -3779,8 +3768,10 @@ mod tests {
     struct Seeded(Arc<std::sync::atomic::AtomicUsize>);
 
     impl Records<PublicKey, u8> for Seeded {
-        fn max_signature_size(&self) -> usize {
-            <Signature as FixedSize>::SIZE
+        fn signatures(&self) -> Signatures<PublicKey> {
+            Signatures::NamedOnly {
+                max_named_size: Signature::SIZE,
+            }
         }
 
         fn sign(&self, suite: &u8, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
@@ -3808,14 +3799,6 @@ mod tests {
 
         fn scheme(&self, suite: &u8) -> Option<u8> {
             matches!(suite, 1 | 2 | 11).then_some(suite % 10)
-        }
-
-        fn keyed_signature_size(&self) -> Option<usize> {
-            None
-        }
-
-        fn verify_keyed(&self, _: &PublicKey, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
-            false
         }
     }
 
@@ -3911,45 +3894,10 @@ mod tests {
 
     /// Checks that the shared map holds exactly the tracked sets, keyed by index, each with the
     /// suite it registers for every name. A set is present once tracked and absent once evicted.
-    /// A set that names only the local node is present, a set of a legacy suite is present, and
+    /// A set that names only the local node is present, a set of a keyed suite is present, and
     /// a set holds its secondary names. A bootstrapper no set names is in no set.
     #[test]
     fn test_known_suites_follow_the_tracked_sets() {
-        struct NamedSuite;
-        impl Records<PublicKey, u8> for NamedSuite {
-            fn max_signature_size(&self) -> usize {
-                <Signature as FixedSize>::SIZE
-            }
-            fn sign(&self, _: &u8, _: NonEmptyBytes<'_>, _: &[u8]) -> Option<IoBuf> {
-                None
-            }
-            fn verify(
-                &self,
-                _: &PublicKey,
-                _: &u8,
-                _: NonEmptyBytes<'_>,
-                _: &[u8],
-                _: &[u8],
-            ) -> bool {
-                false
-            }
-            fn scheme(&self, suite: &u8) -> Option<u8> {
-                (*suite != 0).then_some(*suite)
-            }
-            fn keyed_signature_size(&self) -> Option<usize> {
-                None
-            }
-            fn verify_keyed(
-                &self,
-                _: &PublicKey,
-                _: NonEmptyBytes<'_>,
-                _: &[u8],
-                _: &[u8],
-            ) -> bool {
-                false
-            }
-        }
-
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let local = PrivateKey::from_seed(0);
@@ -3963,12 +3911,12 @@ mod tests {
                 ingress: test_socket().into(),
                 timestamp: 0,
                 namespace: NAMESPACE.to_vec(),
-                keys: Arc::new(NamedSuite),
+                keys: Arc::new(types::Parity(types::Keyed(local.clone()))),
             };
             let known = KnownSuites::default();
             let mut directory = Directory::init(
                 context.child("directory"),
-                vec![(bootstrapper.clone(), test_socket().into(), 2u8)],
+                vec![(bootstrapper.clone(), test_socket().into(), 1u8)],
                 myself,
                 known.clone(),
                 Config {
@@ -4002,19 +3950,19 @@ mod tests {
             // Before any set is tracked, the map is empty.
             assert!(snapshot().is_empty());
 
-            // Set 3 names the bootstrapper under named suite 2.
-            directory.track(3, suited_set(&[&bootstrapper], 2)).unwrap();
-            assert_eq!(snapshot(), expected(&[(3, &[(&bootstrapper, 2)])]));
+            // Set 3 names the bootstrapper under named suite 1.
+            directory.track(3, suited_set(&[&bootstrapper], 1)).unwrap();
+            assert_eq!(snapshot(), expected(&[(3, &[(&bootstrapper, 1)])]));
 
             // Set 4 names only the local node.
             let local = local.public_key();
-            directory.track(4, suited_set(&[&local], 2)).unwrap();
+            directory.track(4, suited_set(&[&local], 1)).unwrap();
             assert_eq!(
                 snapshot(),
-                expected(&[(3, &[(&bootstrapper, 2)]), (4, &[(&local, 2)])])
+                expected(&[(3, &[(&bootstrapper, 1)]), (4, &[(&local, 1)])])
             );
 
-            // Set 5 names a primary and a secondary under legacy suite 0 and evicts set 3.
+            // Set 5 names a primary and a secondary under keyed suite 0 and evicts set 3.
             let primary = Map::try_from([(peer.clone(), 0)]).unwrap();
             let secondary = Map::try_from([(other.clone(), 0)]).unwrap();
             directory
@@ -4022,7 +3970,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 snapshot(),
-                expected(&[(4, &[(&local, 2)]), (5, &[(&peer, 0), (&other, 0)])])
+                expected(&[(4, &[(&local, 1)]), (5, &[(&peer, 0), (&other, 0)])])
             );
         });
     }
@@ -4499,7 +4447,7 @@ mod tests {
             relay.update_peers(vec![(fresh, 11)]);
             assert!(bit(&relay, &relay.bit_vec(1, &peer, peer_start), &peer));
 
-            // A relay can forward a later record signed by the retired legacy key.
+            // A relay can forward a later record signed by the retired key.
             // It must not make the owner send its current record again.
             relay.update_keyed(vec![create_info(&PrivateKey::from_seed(1), x, 300)]);
             let sent = relay.bit_vec(1, &peer, peer_start);
@@ -4618,12 +4566,10 @@ mod tests {
         });
     }
 
-    /// Checks that a legacy record kept while no tracked set names its peer is held again when
-    /// a set names the peer under another legacy suite. A legacy record verifies under the key
-    /// the name encodes, whatever the legacy suite, so the set knows the peer and an older
-    /// record is refused.
+    /// A reserved peer keeps its keyed record across a gap in membership. A later keyed
+    /// suite uses the same verification key, so an older record cannot replace it.
     #[test]
-    fn test_peer_named_again_under_another_legacy_suite_keeps_its_record() {
+    fn test_peer_named_again_under_another_keyed_suite_keeps_its_record() {
         deterministic::Runner::default().start(|context| async move {
             let (mut directory, local, peer) = paired_directory(&context, 1);
             let peer_signer = PrivateKey::from_seed(1);
@@ -4631,12 +4577,12 @@ mod tests {
             let x = SocketAddr::from(([8, 8, 8, 8], 1000));
             let y = SocketAddr::from(([8, 8, 4, 4], 2000));
 
-            // The peer is dialed at Y under legacy suite 1, and the dial stays reserved.
+            // The peer is dialed at Y under keyed suite 1, and the dial stays reserved.
             directory.track(0, pair_set(&local, 1, &peer, 1)).unwrap();
             directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, y, 200)), 1)]);
             let _reservation = directory.dial(&peer).expect("peer must reserve");
 
-            // Set 1 does not name the peer and evicts set 0. Set 2 names it under legacy
+            // Set 1 does not name the peer and evicts set 0. Set 2 names it under keyed
             // suite 2, which holds the record kept through the gap.
             directory.track(1, pair_set(&local, 1, &other, 1)).unwrap();
             directory.track(2, pair_set(&local, 2, &peer, 2)).unwrap();
