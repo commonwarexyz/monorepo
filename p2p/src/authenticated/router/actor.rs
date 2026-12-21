@@ -258,7 +258,7 @@ mod tests {
                 let (_active, kill) = oneshot::channel();
                 assert!(mailbox.ready(peer.clone(), id, relay, kill).await.is_some());
                 if receivers.is_empty() {
-                    assert_eq!(peers.recv().await.unwrap(), [peer.clone()]);
+                    assert_eq!(peers.recv().await.unwrap(), std::slice::from_ref(&peer));
                 }
                 receivers.push((id, receiver));
             }
