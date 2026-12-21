@@ -284,7 +284,7 @@ impl<N: Array, G: Read> Read for Payload<N, G> {
 
 // [Payload::NamedPeers] and [Payload::NamedGreeting] are not generated here. The conformance
 // tests of [NamedPeers] and [NamedInfo] pin their bodies, and the conformance fixture of
-// [Payload] pins the legacy cases 0..=3.
+// [Payload] pins the original tags 0..=3.
 #[cfg(feature = "arbitrary")]
 impl<N: Array, G> arbitrary::Arbitrary<'_> for Payload<N, G>
 where
@@ -798,9 +798,10 @@ pub(crate) struct Keyed<P>(pub P);
 impl<P: Signer, S> Records<P::PublicKey, S> for Keyed<P> {
     fn signatures(&self) -> Signatures<P::PublicKey> {
         let size = P::Signature::SIZE;
-        Signatures {
+        Signatures::Both {
             max_named_size: size,
-            keyed: Some((size, Arc::new(Self::verify_keyed))),
+            keyed_size: size,
+            verify_keyed: Arc::new(Self::verify_keyed),
         }
     }
 
@@ -1054,13 +1055,11 @@ impl<U: Upgrader> InfoVerifier<U> {
 
     /// Verify a keyed [Info] under the public key in the peer's name.
     fn verify_keyed_info(&self, info: &Info<U::Name>) -> Result<(), Error> {
-        let (_, verify) = self
-            .signatures
-            .keyed
-            .as_ref()
-            .ok_or(Error::InvalidSignature)?;
+        let Signatures::Both { verify_keyed, .. } = &self.signatures else {
+            return Err(Error::InvalidSignature);
+        };
         let message = (info.ingress.clone(), info.timestamp).encode();
-        if !verify(
+        if !verify_keyed(
             &info.name,
             record_namespace(&self.ip_namespace),
             &message,
@@ -1152,7 +1151,11 @@ mod tests {
 
     /// Returns the keyed secp256r1 suite for [TestUpgrader].
     fn keyed_suite() -> SakeCupsSuite {
-        SakeCupsSuite::keyed::<PublicKey, _, Blake3>(X25519, sake::Legacy::V1, cups::Version::V1)
+        SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
+            X25519,
+            sake::KeyedVersion::V1,
+            cups::Version::V1,
+        )
     }
 
     /// Validates `infos` as the records of a `Peers` message.
@@ -1167,8 +1170,10 @@ mod tests {
     /// Returns whether `info` verifies under the key its name is.
     fn verify_keyed(upgrader: &TestUpgrader, info: &Info<PublicKey>) -> bool {
         let message = (info.ingress.clone(), info.timestamp).encode();
-        let (_, verify) = upgrader.identity().signatures().keyed.unwrap();
-        verify(
+        let Signatures::Both { verify_keyed, .. } = upgrader.identity().signatures() else {
+            panic!("expected keyed and named signatures");
+        };
+        verify_keyed(
             &info.name,
             NonEmptyBytes!(NAMESPACE),
             &message,
@@ -1481,25 +1486,28 @@ mod tests {
         let info = signed_peer_info(&mut test_rng());
         let greeting = Payload::<PublicKey, Signature>::Greeting(info).encode();
         let peers = Payload::<PublicKey, Signature>::Peers(Vec::new()).encode();
-        let mut cfg = PayloadConfig {
+
+        // A secp256r1 name is a label until the identity also has a secp256r1 signer.
+        let signer = PrivateKey::from_seed(0);
+        let identity = Identity::new(signer.public_key())
+            .with::<Blake3>(ed25519::PrivateKey::from_seed(1), X25519);
+        let config = |signatures: Signatures<PublicKey>| PayloadConfig {
             max_bit_vec: 8,
             max_peers: 4,
             max_data_length: 0,
-            max_signature_size: Signature::SIZE,
-            keyed: None,
+            max_signature_size: signatures.max_named_size(),
+            keyed: signatures.keyed_size(),
         };
+        let named_only = config(identity.signatures());
+        let both = config(identity.with::<Blake3>(signer, X25519).signatures());
 
-        // Change only whether the identity supplies keyed verification.
+        // Decode the same frames with each identity's configured signature widths.
         for frame in [&greeting, &peers] {
-            cfg.keyed = None;
             assert!(matches!(
-                Payload::<PublicKey, Signature>::decode_cfg(Copying(frame.as_ref()), &cfg),
+                Payload::<PublicKey>::decode_cfg(Copying(frame.as_ref()), &named_only),
                 Err(CodecError::Invalid(_, "peer names are not signing keys"))
             ));
-            cfg.keyed = Some(());
-            assert!(
-                Payload::<PublicKey, Signature>::decode_cfg(Copying(frame.as_ref()), &cfg).is_ok()
-            );
+            assert!(Payload::<PublicKey>::decode_cfg(Copying(frame.as_ref()), &both).is_ok());
         }
     }
 
@@ -2044,7 +2052,7 @@ mod tests {
             };
             let keyed_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 X25519,
-                sake::Legacy::V1,
+                sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
             let named_suite = |key: &MlDsa, scheme: u8| {
@@ -2098,7 +2106,7 @@ mod tests {
                 max_bit_vec: 8,
                 max_peers: 4,
                 max_data_length: 0,
-                max_signature_size: verifier.signatures.max_named_size,
+                max_signature_size: verifier.signatures.max_named_size(),
                 keyed: verifier.signatures.keyed_size(),
             };
 
@@ -2292,7 +2300,7 @@ mod tests {
         /// A set of a named entry that names only the verifier.
         OnlyVerifier,
         /// A set of a keyed entry that names the record's peer.
-        Legacy,
+        Keyed,
     }
 
     /// What validating a `NamedPeers` message returns.
@@ -2317,8 +2325,8 @@ mod tests {
     #[case::empty_set_without_records(Tracked::Empty, 0, Outcome::Empty)]
     #[case::only_the_verifier(Tracked::OnlyVerifier, 1, Outcome::Uncovered)]
     #[case::only_the_verifier_without_records(Tracked::OnlyVerifier, 0, Outcome::Empty)]
-    #[case::legacy(Tracked::Legacy, 1, Outcome::Uncovered)]
-    #[case::legacy_without_records(Tracked::Legacy, 0, Outcome::Uncovered)]
+    #[case::keyed(Tracked::Keyed, 1, Outcome::Uncovered)]
+    #[case::keyed_without_records(Tracked::Keyed, 0, Outcome::Uncovered)]
     fn test_named_peers_checked_against_every_tracked_set(
         #[case] tracked: Tracked,
         #[case] count: usize,
@@ -2346,7 +2354,7 @@ mod tests {
             };
             let keyed_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 X25519,
-                sake::Legacy::V1,
+                sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
 
@@ -2367,7 +2375,7 @@ mod tests {
                 Tracked::Nothing => (1, HashMap::from([(peer, named_suite(&peer_key))])),
                 Tracked::Empty => (0, HashMap::new()),
                 Tracked::OnlyVerifier => (0, HashMap::from([(me, named_suite(&ml_dsa))])),
-                Tracked::Legacy => (0, HashMap::from([(peer, keyed_suite)])),
+                Tracked::Keyed => (0, HashMap::from([(peer, keyed_suite)])),
             };
             verifier.known().write().insert(index, Arc::new(set));
 
@@ -2513,7 +2521,7 @@ mod tests {
     /// ```
     #[test]
     fn test_keyed_record_signs_fixed_bytes() {
-        type Legacy = SakeCups<ed25519::PublicKey, ChaCha20Poly1305>;
+        type KeyedHandshake = SakeCups<ed25519::PublicKey, ChaCha20Poly1305>;
 
         deterministic::Runner::default().start(|context| async move {
             // The signed bytes of the record of a peer at 1.2.3.4:5678.
@@ -2525,10 +2533,10 @@ mod tests {
             let key = ed25519::PrivateKey::from_seed(1);
             let suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 X25519,
-                sake::Legacy::V1,
+                sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
-            let handshake = |key: ed25519::PrivateKey| -> Legacy {
+            let handshake = |key: ed25519::PrivateKey| -> KeyedHandshake {
                 Cups::new(Sake::new(
                     Identity::new(key.public_key()).with::<Blake3>(key, X25519),
                     Duration::from_secs(5),

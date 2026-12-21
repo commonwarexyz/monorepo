@@ -361,7 +361,7 @@ mod tests {
                 signer.clone(),
                 SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
-                    sake::Legacy::V1,
+                    sake::KeyedVersion::V1,
                     cups::Version::V1,
                 ),
             )
@@ -377,12 +377,12 @@ mod tests {
                     reservation,
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                 ),
@@ -424,7 +424,7 @@ mod tests {
                 signer.clone(),
                 SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
-                    sake::Legacy::V1,
+                    sake::KeyedVersion::V1,
                     cups::Version::V1,
                 ),
             )
@@ -440,12 +440,12 @@ mod tests {
                     reservation,
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                 ),
@@ -509,7 +509,7 @@ mod tests {
                 signer.clone(),
                 SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
-                    sake::Legacy::V1,
+                    sake::KeyedVersion::V1,
                     cups::Version::V1,
                 ),
             )
@@ -524,12 +524,12 @@ mod tests {
                     reservation,
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                     SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1
                     ),
                 ),
@@ -751,11 +751,11 @@ mod tests {
 
     /// Returns the SAKE and CUPS versions of the keyed suite `suite`, distinct for each `suite`
     /// in 1 to 3.
-    fn versions(suite: u8) -> (sake::Legacy, cups::Version) {
+    fn versions(suite: u8) -> (sake::KeyedVersion, cups::Version) {
         match suite {
-            1 => (sake::Legacy::V0, cups::Version::V0),
-            2 => (sake::Legacy::V1, cups::Version::V1),
-            3 => (sake::Legacy::V1, cups::Version::V0),
+            1 => (sake::KeyedVersion::V0, cups::Version::V0),
+            2 => (sake::KeyedVersion::V1, cups::Version::V1),
+            3 => (sake::KeyedVersion::V1, cups::Version::V0),
             _ => unreachable!("no keyed suite {suite}"),
         }
     }

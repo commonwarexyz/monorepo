@@ -64,12 +64,11 @@ impl From<HandshakeError> for Error {
     }
 }
 
-/// The SAKE versions that leave names out of the transcript.
+/// SAKE versions supported by [Keyed] entries.
 ///
-/// A peer runs them only as the key its name encodes, so a [Keyed] entry takes one of them and
-/// gives a peer nothing but its name. [Version::V2] commits names and runs under a [Named]
-/// entry, which gives each peer its key, also when the name of the peer encodes that key. A
-/// peer therefore has one suite for each key under V2.
+/// V0 and V1 leave names out of the transcript. Each peer's name must encode its public key.
+/// [Version::V2] commits both names and requires a [Named] entry that supplies each peer's key,
+/// even when the name already encodes it.
 ///
 /// ```
 /// use commonware_cryptography::{Blake3, Signer as _, ed25519};
@@ -79,10 +78,10 @@ impl From<HandshakeError> for Error {
 /// let signer = ed25519::PrivateKey::from_seed(0);
 /// let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
 /// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
-/// let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake::Legacy::V1);
+/// let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake::KeyedVersion::V1);
 /// ```
 ///
-/// A keyed entry at V2 does not compile:
+/// A [Keyed] entry cannot use [Version::V2].
 ///
 /// ```compile_fail
 /// use commonware_cryptography::{Blake3, Signer as _, ed25519};
@@ -96,7 +95,7 @@ impl From<HandshakeError> for Error {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub enum Legacy {
+pub enum KeyedVersion {
     /// [Version::V0].
     V0,
 
@@ -104,7 +103,7 @@ pub enum Legacy {
     V1,
 }
 
-impl Legacy {
+impl KeyedVersion {
     /// Returns this version as a SAKE [Version].
     const fn version(self) -> Version {
         match self {
@@ -114,9 +113,9 @@ impl Legacy {
     }
 }
 
-impl From<Legacy> for Version {
-    fn from(legacy: Legacy) -> Self {
-        legacy.version()
+impl From<KeyedVersion> for Version {
+    fn from(keyed: KeyedVersion) -> Self {
+        keyed.version()
     }
 }
 
@@ -124,7 +123,7 @@ impl From<Legacy> for Version {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind<P> {
     /// The peer is named by the key it holds, so the suite carries no key.
-    Keyed { version: Legacy },
+    Keyed { version: KeyedVersion },
 
     /// The peer's name is a label for `key`, run at SAKE V2 with `scheme`.
     Named { key: P, scheme: u8 },
@@ -199,7 +198,7 @@ impl Id {
 /// V2 suite carries the peer's key even when its name encodes that key.
 ///
 /// Peers must agree on the key type, KEM, transcript hasher and SAKE version. A relay that can
-/// convert signatures between two legacy entries over the same key can hide a disagreement about
+/// convert signatures between two keyed entries over the same key can hide a disagreement about
 /// the entry ([Limits](Sake#limits)).
 ///
 /// In V2 both peers must also agree on the scheme byte. It identifies the key type, KEM,
@@ -270,7 +269,7 @@ impl Eq for Key {}
 impl Suite {
     /// Builds a [Keyed] suite with hasher `H` without checking for a local signer.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(_kem: K, version: Legacy) -> Self {
+    pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(_kem: K, version: KeyedVersion) -> Self {
         Self::of::<P, K, H>(Kind::Keyed { version })
     }
 
@@ -417,7 +416,7 @@ impl<P: PublicKey, K: Kem, H: Hasher> crate::Entry for Named<P, K, H> {
     }
 }
 
-/// A [Legacy] SAKE [Entry](crate::Entry) for peers named by their public keys of type `P`.
+/// A SAKE [Entry](crate::Entry) for peers named by their public keys of type `P`.
 ///
 /// The entry selects the version, KEM `K` and transcript hasher `H` (default [Blake3]). The peer
 /// set supplies only names. [Sake::keyed] checks that the local node holds the signer for the
@@ -432,7 +431,7 @@ impl<P: PublicKey, K: Kem, H: Hasher> crate::Entry for Named<P, K, H> {
 /// }
 /// ```
 pub struct Keyed<P, K, H = Blake3> {
-    version: Legacy,
+    version: KeyedVersion,
     types: EntryTypes<P, K, H>,
 }
 
@@ -679,7 +678,7 @@ impl<S: Signer, K: Kem, H: Hasher> Mode for Pair<S, K, H> {
 ///                                     key C   <---   set 3, label for key C
 /// ```
 ///
-/// The local peer claims one name under every configuration. Legacy V0/V1 record signing and
+/// The local peer claims one name under every configuration. V0/V1 record signing and
 /// verification ([Identity::sign], [Identity::verify]) also require the configuration's
 /// public key type to be `N`.
 ///
@@ -766,8 +765,8 @@ impl<S: Signer, K: Kem, H: Hasher> Mode for Pair<S, K, H> {
 /// several match. If that pair leaves the own key open, its own suite is the suite a [Named]
 /// entry makes for the key of the signer: a named suite with that key and the claimed byte.
 ///
-/// Under legacy V0 and V1 (no scheme byte on the wire), the listener reads the `Syn` and checks
-/// it under the legacy peer suites of the admitted pairs whose `Syn` size matches, in order,
+/// Under V0 and V1 (no scheme byte on the wire), the listener reads the `Syn` and checks
+/// it under the keyed peer suites of the admitted pairs whose `Syn` size matches, in order,
 /// each with the signer whose public key the local name encodes. It returns the keyed suite of
 /// the version it ran as its own suite.
 ///
@@ -781,7 +780,7 @@ impl<S: Signer, K: Kem, H: Hasher> Mode for Pair<S, K, H> {
 ///
 /// # Limits
 ///
-/// A legacy claim names neither the version nor the entry. The listener filters admitted suites
+/// A keyed claim names neither the version nor the entry. The listener filters admitted suites
 /// by `Syn` size and checks the signature under each matching configuration and version in
 /// order. Entries with indistinguishable handshakes cannot coexist.
 ///
@@ -796,7 +795,7 @@ impl<S: Signer, K: Kem, H: Hasher> Mode for Pair<S, K, H> {
 ///
 /// Such a change takes a V2 entry, whose scheme byte names it in the claim.
 ///
-/// A legacy handshake commits neither its signatures nor its entry. Two legacy entries over
+/// A keyed handshake commits neither its signatures nor its entry. Two keyed entries over
 /// one key whose signatures convert into each other without the private key complete a
 /// handshake across a party on the path that converts them, each end under its own entry. The
 /// same keys are authenticated, but the two ends do not agree on the entry. Such a change
@@ -808,8 +807,8 @@ impl<S: Signer, K: Kem, H: Hasher> Mode for Pair<S, K, H> {
 /// configuration, or when its own suite names a key no signer holds. A listener needs a
 /// configuration only for the pair it answers under. Under V2 it
 /// fails with [Error::Unsupported] before reading the `Syn` if the pair the claim selects has
-/// no configuration, whatever other pairs are admitted. A legacy suite with no configuration
-/// does not resolve. When no admitted legacy suite resolves, a listener that reads a legacy
+/// no configuration, whatever other pairs are admitted. A keyed suite with no configuration
+/// does not resolve. When no admitted keyed suite resolves, a listener that reads a keyed
 /// claim fails before reading the `Syn` with the first resolution error if any, and with
 /// [Error::UnacceptedScheme] otherwise. A `Syn` longer than the expected `Syn` size fails with
 /// [Error::Frame], and one of any other unmatched size with [Error::UnableToDecode].
@@ -890,7 +889,7 @@ impl<N: Encode> Sake<N> {
     pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
         &self,
         _kem: K,
-        version: Legacy,
+        version: KeyedVersion,
     ) -> Keyed<P, K, H> {
         let id = Id::of::<P, K, H>();
         assert!(
@@ -1038,7 +1037,7 @@ impl<N: EncodeShared + 'static> Identity<N> {
     /// Signs `message` in `namespace` with the signer whose public key `own` names for the
     /// local name, returning the encoded signature bytes.
     ///
-    /// Returns `None` for an unheld key or a legacy suite whose public key type differs from `N`.
+    /// Returns `None` for an unheld key or a keyed suite whose public key type differs from `N`.
     pub fn sign(&self, own: &Suite, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
         let signer = self.holding(&own.id, own.key(&self.name.encode()))?;
         if own.scheme().is_none() && signer.key_type() != TypeId::of::<N>() {
@@ -1052,7 +1051,7 @@ impl<N: EncodeShared + 'static> Identity<N> {
     ///
     /// The signature is checked under the configuration the suite selects and no other. Returns
     /// `false` for a missing configuration or an invalid signature.
-    /// A legacy suite also requires a name of its public key type.
+    /// A keyed suite also requires a name of its public key type.
     pub fn verify(
         &self,
         name: &N,
@@ -1442,13 +1441,12 @@ impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
             let start = mode.listen(&mut context, session, key.as_ref(), syn)?;
             (suite, value, own, start)
         } else {
-            // Legacy V0 and V1 carry no scheme byte in the prelude. Filter to legacy suites, then
+            // V0 and V1 carry no scheme byte in the prelude. Filter to keyed suites, then
             // resolve each one. A suite whose configuration is not held does not resolve.
             let mut matching = Vec::new();
             let mut unresolved = None;
             for ((suite, value), _) in pairs {
-                // A legacy connection runs under the key the local name encodes, which is the
-                // key an own suite that pairs with a legacy suite names.
+                // Both sides of a keyed connection use the keys their names encode.
                 if suite.scheme().is_some() {
                     continue;
                 }
@@ -1554,7 +1552,7 @@ mod test {
     use commonware_utils::{NZDuration, sync::Mutex};
     use futures::FutureExt as _;
     use rstest::rstest;
-    use sake::Legacy::{V0, V1};
+    use sake::KeyedVersion::{V0, V1};
     use std::{
         ops::Range,
         panic::AssertUnwindSafe,
@@ -1680,9 +1678,8 @@ mod test {
         Cups::new(sake_handshake(signer.public_key(), signer))
     }
 
-    /// Returns the suite of a peer named by its key at the given legacy SAKE version and CUPS
-    /// version.
-    fn suite(sake: sake::Legacy, cups: cups::Version) -> SakeCupsSuite {
+    /// Returns a keyed suite for the given SAKE and CUPS versions.
+    fn suite(sake: sake::KeyedVersion, cups: cups::Version) -> SakeCupsSuite {
         SakeCupsSuite::keyed::<PublicKey, _, Blake3>(X25519, sake, cups)
     }
 
@@ -2322,7 +2319,7 @@ mod test {
     /// connect under V0, whatever the type of the name. A pair with a peer whose name is not
     /// its key connects under V2, with suites that carry the keys, and a dial from such a peer
     /// under a keyed V0 suite does not resolve. `test_named_peer_requires_v2_for_keyed_peer`
-    /// covers both legacy versions and both directions.
+    /// covers both keyed versions and both directions.
     #[rstest]
     #[case(false, false)]
     #[case(true, false)]
@@ -2345,8 +2342,8 @@ mod test {
             assert_eq!(suite, keyed);
             assert_eq!(dialed.unwrap().summarize(), transcript.summarize());
 
-            // A non-key name type (Digest) carrying key bytes still completes transport V0
-            // (for lookup rollouts), while legacy record sign/verify reject the mismatched type.
+            // V0 lookup accepts a Digest containing the key bytes. Keyed discovery records
+            // also require the name and public key types to match.
             let dialer = PrivateKey::from_seed(42);
             let listener = PrivateKey::from_seed(24);
             let dialer_sake = sake_handshake(key_name(&dialer), dialer.clone());

@@ -121,7 +121,7 @@ impl Identity {
         match era {
             Era::Classical => Suite::keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
-                sake::Legacy::V0,
+                sake::KeyedVersion::V0,
                 cups::Version::V0,
             ),
             Era::MlDsa => {

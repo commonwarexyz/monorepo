@@ -857,7 +857,7 @@ mod tests {
     };
     use commonware_stream::{
         Entry as _, Handshake as _,
-        sake::{Identity, Legacy, Sake, X25519},
+        sake::{Identity, KeyedVersion, Sake, X25519},
         utils::codec::send_frame,
     };
     use commonware_utils::NonEmptyBytes;
@@ -908,7 +908,7 @@ mod tests {
             let namespace = NonEmptyBytes::new(namespace).unwrap_or(NonEmptyBytes!(NS));
             let suite = self
                 .0
-                .keyed::<ed25519::PublicKey, _, Blake3>(X25519, Legacy::V1)
+                .keyed::<ed25519::PublicKey, _, Blake3>(X25519, KeyedVersion::V1)
                 .suite(&());
             let signature = self.0.identity().sign(&suite, namespace, msg).unwrap();
             ed25519::Signature::decode(signature).unwrap()

@@ -176,7 +176,7 @@ impl Entries {
     /// Panics if `handshake` holds no key for one of the entries.
     pub fn new(handshake: &Handshake) -> Self {
         Self {
-            classical: handshake.keyed(sake::X25519, sake::Legacy::V0, cups::Version::V0),
+            classical: handshake.keyed(sake::X25519, sake::KeyedVersion::V0, cups::Version::V0),
             ml_dsa: handshake.named(KEM, ML_DSA_SCHEME, cups::Version::V1),
             fn_dsa: handshake.named(KEM, FN_DSA_SCHEME, cups::Version::V1),
             ml_kem_1024: handshake.named(MlKem1024, ML_KEM_1024_SCHEME, cups::Version::V1),

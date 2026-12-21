@@ -392,11 +392,11 @@ where
 {
     fn signatures(&self) -> discovery::Signatures<U::Name> {
         let mut signatures = self.inner.identity().signatures();
-        if let Some((_, verify)) = &mut signatures.keyed {
-            let inner = verify.clone();
+        if let discovery::Signatures::Both { verify_keyed, .. } = &mut signatures {
+            let inner = verify_keyed.clone();
             let local = self.inner.name();
             let journal = self.journal.clone();
-            *verify = Arc::new(move |name, namespace, message, signature| {
+            *verify_keyed = Arc::new(move |name, namespace, message, signature| {
                 let valid = inner(name, namespace, message, signature);
                 journal.lock().push(Event::Verified {
                     local: local.clone(),

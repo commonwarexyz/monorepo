@@ -365,7 +365,7 @@ mod tests {
         #[case] stream: &'static [u8],
     ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
-            // Register the legacy key first so the default key differs from the local name.
+            // Register the key that names this node before its other signing key.
             let signer = PrivateKey::from_seed(0);
             let peer_signer = PrivateKey::from_seed(1);
             let local = signer.public_key();
@@ -379,9 +379,9 @@ mod tests {
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             ));
-            let legacy = upgrader.keyed::<PublicKey, _, Blake3>(
+            let entry = upgrader.keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
-                sake::Legacy::V1,
+                sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
             let cfg = Config::local(
@@ -421,11 +421,11 @@ mod tests {
 
             // Check that the greeting uses the upgrader's identity and the gossip namespace.
             network.tracker.start();
-            let keyed = legacy.suite(&());
+            let keyed = entry.suite(&());
             let mut oracle = oracle;
             oracle.track(
                 0,
-                legacy.peers(Set::try_from([local.clone(), peer.clone()]).unwrap()),
+                entry.peers(Set::try_from([local.clone(), peer.clone()]).unwrap()),
             );
             let _reservation = network
                 .tracker_mailbox
@@ -471,7 +471,7 @@ mod tests {
             network.tracker.start();
             let keyed = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
-                sake::Legacy::V1,
+                sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
             assert_eq!(

@@ -20,7 +20,7 @@
 //! verified. The tests read from it which end dialed, under which pair, and in which order.
 //!
 //! Names are labels: a suite gives a peer an Ed25519 key that its name does not encode, except
-//! in the legacy tests, where a node is named by its key.
+//! in the keyed tests, where a node is named by its key.
 
 #[path = "common/logged.rs"]
 mod logged;
@@ -104,7 +104,7 @@ enum Entry {
     V1,
 }
 
-/// Returns the suite `entry` gives the peer holding the key of `seed`. A legacy suite gives the
+/// Returns the suite `entry` gives the peer holding the key of `seed`. A keyed suite gives the
 /// key the name encodes and ignores `seed`.
 fn suite(entry: Entry, seed: u64) -> Suite {
     let public = key(seed).public_key();
@@ -116,10 +116,10 @@ fn suite(entry: Entry, seed: u64) -> Suite {
             Suite::named::<_, _, Blake3>(public, MlKem768, scheme, cups::Version::V1)
         }
         Entry::V0 => {
-            Suite::keyed::<Name, _, Blake3>(sake::X25519, sake::Legacy::V0, cups::Version::V0)
+            Suite::keyed::<Name, _, Blake3>(sake::X25519, sake::KeyedVersion::V0, cups::Version::V0)
         }
         Entry::V1 => {
-            Suite::keyed::<Name, _, Blake3>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+            Suite::keyed::<Name, _, Blake3>(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1)
         }
     }
 }
@@ -393,13 +393,21 @@ impl Net {
             Entry::V0 => oracle.track(
                 index,
                 handshake
-                    .keyed::<Name, _, Blake3>(sake::X25519, sake::Legacy::V0, cups::Version::V0)
+                    .keyed::<Name, _, Blake3>(
+                        sake::X25519,
+                        sake::KeyedVersion::V0,
+                        cups::Version::V0,
+                    )
                     .peers(TrackedPeers::new(names(&primary), names(&secondary))),
             ),
             Entry::V1 => oracle.track(
                 index,
                 handshake
-                    .keyed::<Name, _, Blake3>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+                    .keyed::<Name, _, Blake3>(
+                        sake::X25519,
+                        sake::KeyedVersion::V1,
+                        cups::Version::V1,
+                    )
                     .peers(TrackedPeers::new(names(&primary), names(&secondary))),
             ),
         };
@@ -1459,10 +1467,10 @@ fn settled_nodes_never_dial_again() {
     });
 }
 
-/// With one legacy SAKE V1 suite in every set, a connected pair never dials again and a
+/// With one keyed SAKE V1 suite in every set, a connected pair never dials again and a
 /// listener admits nothing from its connected peer.
 #[test_traced]
-fn legacy_link_never_redials_and_admits_nothing_while_connected() {
+fn keyed_link_never_redials_and_admits_nothing_while_connected() {
     run(16, |context| async move {
         let named = |seed: u64| (key(seed).public_key(), vec![(Kem::X25519, seed)]);
         let mut net = Net::new(context.child("net"), vec![named(10), named(20)]);
@@ -1497,7 +1505,7 @@ fn legacy_link_never_redials_and_admits_nothing_while_connected() {
 /// Node A's bouncer admits the V1 pair alone, and a redundant V0 dial from node B is refused
 /// after its Syn and before the SynAck: the dial fails waiting for the SynAck. The link stays.
 #[test_traced]
-fn legacy_redundant_dial_is_refused_before_the_syn_ack() {
+fn keyed_redundant_dial_is_refused_before_the_syn_ack() {
     run(17, |context| async move {
         let named = |seed: u64| (key(seed).public_key(), vec![(Kem::X25519, seed)]);
         let mut net = Net::new(context.child("net"), vec![named(10), named(20)]);

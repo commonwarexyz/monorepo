@@ -410,7 +410,7 @@
 //! ## Known Limits
 //!
 //! - The [lookup limits](crate::authenticated::lookup#known-limits) on handshake quotas
-//!   apply here too. With SAKE, so do its limits on legacy entries and the first frame.
+//!   apply here too. With SAKE, so do its limits on keyed entries and the first frame.
 //! - With SAKE, a keyed entry must use the peer name type as its public key type.
 //!   Otherwise the handshake can succeed but the node cannot sign its keyed greeting,
 //!   so discovery drops the connection.
@@ -541,7 +541,7 @@
 //!     ),
 //! );
 //! let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-//!     handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+//!     handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
 //! let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
 //!     handshake.named(sake::X25519, 1, cups::Version::V1);
 //!
@@ -628,24 +628,43 @@ pub use actors::tracker::Oracle;
 pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
-/// Signature formats available to discovery for the lifetime of a network.
+/// Signature formats configured at startup. Each peer set can use any supported format.
 #[derive(Clone)]
-pub struct Signatures<N> {
-    /// Maximum encoded signature size in bytes for named records.
-    pub max_named_size: usize,
-
-    /// Fixed signature width in bytes and verifier shared by all keyed suites.
-    /// With `None`, discovery rejects `Greeting` and `Peers` when decoding.
-    pub keyed: Option<(usize, Arc<VerifyKeyed<N>>)>,
+pub enum Signatures<N> {
+    /// Accept only named records. Reject keyed `Greeting` and `Peers` messages at decode time.
+    NamedOnly {
+        /// Maximum encoded signature size in bytes for named records.
+        max_named_size: usize,
+    },
+    /// Accept both named and keyed records.
+    Both {
+        /// Maximum encoded signature size in bytes for named records.
+        max_named_size: usize,
+        /// Fixed signature width in bytes shared by all keyed suites.
+        keyed_size: usize,
+        /// Verifies a keyed record using the peer's name as its public key.
+        verify_keyed: Arc<VerifyKeyed<N>>,
+    },
 }
 
 impl<N> Signatures<N> {
     fn max_size(&self) -> usize {
-        self.max_named_size.max(self.keyed_size().unwrap_or(0))
+        self.max_named_size().max(self.keyed_size().unwrap_or(0))
+    }
+
+    fn max_named_size(&self) -> usize {
+        match self {
+            Self::NamedOnly { max_named_size } | Self::Both { max_named_size, .. } => {
+                *max_named_size
+            }
+        }
     }
 
     fn keyed_size(&self) -> Option<usize> {
-        self.keyed.as_ref().map(|(size, _)| *size)
+        match self {
+            Self::NamedOnly { .. } => None,
+            Self::Both { keyed_size, .. } => Some(*keyed_size),
+        }
     }
 }
 
@@ -730,17 +749,17 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
 /// CUPS selects record framing. The handshake suite selects the identity key.
 impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
     fn signatures(&self) -> Signatures<N> {
-        let keyed = self.keyed_signature_size().map(|size| {
-            let identity = self.clone();
-            let verify: Arc<VerifyKeyed<N>> =
-                Arc::new(move |name, namespace, message, signature| {
-                    identity.verify_keyed(name, namespace, message, signature)
-                });
-            (size, verify)
-        });
-        Signatures {
-            max_named_size: self.max_signature_size(),
-            keyed,
+        let max_named_size = self.max_signature_size();
+        let Some(keyed_size) = self.keyed_signature_size() else {
+            return Signatures::NamedOnly { max_named_size };
+        };
+        let identity = self.clone();
+        Signatures::Both {
+            max_named_size,
+            keyed_size,
+            verify_keyed: Arc::new(move |name, namespace, message, signature| {
+                identity.verify_keyed(name, namespace, message, signature)
+            }),
         }
     }
 
@@ -860,30 +879,30 @@ mod tests {
     fn keyed_suite() -> SakeCupsSuite {
         SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
             sake::X25519,
-            sake::Legacy::V1,
+            sake::KeyedVersion::V1,
             cups::Version::V1,
         )
     }
 
     /// Entry of the protocol [Config::test] runs: peers named by their Ed25519 keys at SAKE V1
     /// and CUPS V1.
-    type Legacy = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
+    type KeyedEntry = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
 
     /// Returns the entry that makes [keyed_suite], from a handshake configured as
     /// [Config::test] configures every node.
-    fn legacy() -> Legacy {
+    fn keyed_entry() -> KeyedEntry {
         let signer = ed25519::PrivateKey::from_seed(0);
         Config::test(signer, local_address(0), Vec::new(), 0)
             .handshake
-            .keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+            .keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1)
     }
 
     /// Binds every peer in peers to the entry of [keyed_suite].
-    fn keyed_peers<R>(peers: R) -> Peers<Legacy, TrackedPeers<Set<ed25519::PublicKey>>>
+    fn keyed_peers<R>(peers: R) -> Peers<KeyedEntry, TrackedPeers<Set<ed25519::PublicKey>>>
     where
         R: Into<TrackedPeers<Set<ed25519::PublicKey>>>,
     {
-        legacy().peers(peers.into())
+        keyed_entry().peers(peers.into())
     }
 
     #[test]
@@ -3243,7 +3262,7 @@ mod tests {
         let key = signer.public_key();
         let keyed = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
             sake::X25519,
-            sake::Legacy::V1,
+            sake::KeyedVersion::V1,
             cups::Version::V1,
         );
         let labeled =
@@ -3292,8 +3311,10 @@ mod tests {
                 &signature
             ));
         }
-        let (_, verify) = identity.signatures().keyed.unwrap();
-        assert!(!verify(
+        let Signatures::Both { verify_keyed, .. } = identity.signatures() else {
+            panic!("expected keyed and named signatures");
+        };
+        assert!(!verify_keyed(
             &key,
             GOSSIP_NAMESPACE,
             summary.as_ref(),
@@ -3303,7 +3324,10 @@ mod tests {
         // A secp256r1 name is not the encoding of an Ed25519 key.
         let name = standard::PrivateKey::from_seed(0).public_key();
         let identity = Identity::new(name.clone()).with::<Blake3>(signer, sake::X25519);
-        assert!(identity.signatures().keyed.is_none());
+        assert!(matches!(
+            identity.signatures(),
+            Signatures::NamedOnly { .. }
+        ));
         let signature =
             Records::sign(&identity, &labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |suite| {
@@ -3486,7 +3510,9 @@ mod tests {
 
         /// Returns a set that registers every peer as named by its Ed25519 key.
         fn ed25519_set(&self) -> PeerSet<ed25519::PublicKey, SakeCupsSuite> {
-            legacy().peers(Set::from_iter_dedup(self.names())).into()
+            keyed_entry()
+                .peers(Set::from_iter_dedup(self.names()))
+                .into()
         }
 
         /// Returns a set that registers every name as a label for the peer's secp256r1 key, under
@@ -3766,7 +3792,7 @@ mod tests {
                 info.signature.0.as_ref(),
             )
         };
-        let (width, _) = multi.identity().signatures().keyed.unwrap();
+        let width = multi.identity().signatures().keyed_size().unwrap();
         let read_by_multi =
             types::Info::<ed25519::PublicKey>::decode_cfg(stock_record.encode(), &width).unwrap();
         assert!(verifies(&multi, &read_by_multi));

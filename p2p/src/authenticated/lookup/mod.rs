@@ -50,7 +50,7 @@
 //! transcript, so each peer's name must encode its signing key. SAKE V2 also commits both
 //! names and the scheme byte, allowing either peer to use a label. See
 //! [`sake::Suite`](commonware_stream::sake::Suite) for the matching rules and the
-//! [legacy exception](commonware_stream::sake::Sake#limits) for convertible signatures.
+//! [V0 and V1 limits](commonware_stream::sake::Sake#limits) for convertible signatures.
 //!
 //! ## Discovery
 //!
@@ -305,7 +305,7 @@
 //! overlap described above.
 //!
 //! A SAKE configuration mismatch can produce the same error as a wrong key.
-//! An intermediary that can convert signatures between two legacy entries
+//! An intermediary that can convert signatures between two keyed entries
 //! over the same key can make the handshake succeed under different entries at each end
 //! ([SAKE limits](commonware_stream::sake::Sake#limits)). Peers that differ only in CUPS
 //! version complete the handshake and then fail to open each other's records.
@@ -316,12 +316,12 @@
 //!
 //! ## Known Limits
 //!
-//! - Two legacy entries with the same SAKE version, key type and transcript hasher cannot coexist
+//! - Two keyed entries with the same SAKE version, key type and transcript hasher cannot coexist
 //!   if they differ only in record protocol or if their KEMs have equal-length encapsulation keys.
 //!   The listener cannot distinguish the handshakes. Give the new entry its own SAKE V2 scheme
 //!   byte.
 //! - A SAKE listener reads a first frame of up to the size of a V2 claim before it refuses one of
-//!   any other length, even when it accepts only legacy suites. Valid V0 and V1 peers see no
+//!   any other length, even when it accepts only keyed suites. Valid V0 and V1 peers see no
 //!   difference.
 //! - Nothing checks that `peer_connection_cooldown` exceeds the replenish interval of the peers'
 //!   handshake quotas. Where it does not, a peer with several pairs can have every dial of one
@@ -453,11 +453,11 @@
 //!
 //! // Create the registry entries the handshake runs
 //! //
-//! // A legacy entry names each peer by its key. A named entry makes each name a label for the
+//! // A keyed entry names each peer by its key. A named entry makes each name a label for the
 //! // key a peer set gives it, at SAKE V2 with its scheme byte. Creating an entry the handshake
 //! // holds no key for panics.
-//! let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-//!     handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+//! let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+//!     handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
 //! let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
 //!     handshake.named(sake::X25519, 1, cups::Version::V1);
 //! let p2p_cfg = lookup::Config::local(
@@ -478,7 +478,7 @@
 //!     //
 //!     // In production, this would be updated as new peer sets are created (like when
 //!     // the composition of a validator set changes). Each set registers all of its peers
-//!     // under one entry: addresses alone for the legacy entry, the address and key of each name
+//!     // under one entry: addresses alone for the keyed entry, the address and key of each name
 //!     // for a named one.
 //!     let peers: Map<_, Address> = [
 //!         (signer.public_key(), my_addr.into()),
@@ -486,7 +486,7 @@
 //!         (peer2, peer2_addr.into()),
 //!         (peer3, peer3_addr.into()),
 //!     ].try_into().unwrap();
-//!     oracle.track(0, legacy.peers(peers.clone()));
+//!     oracle.track(0, keyed.peers(peers.clone()));
 //!     let keys = Map::from_iter_dedup(
 //!         peers.into_iter().map(|(name, address)| (name.clone(), (address, name))),
 //!     );
@@ -588,26 +588,25 @@ mod tests {
 
     /// Entry every peer runs under the upgrader of [Config::test]: peers named by their Ed25519
     /// keys at SAKE V1 and CUPS V1.
-    type Legacy = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
+    type KeyedEntry = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
 
-    /// Returns the [Legacy] entry, from a handshake configured as [Config::test] configures
-    /// every node.
-    fn legacy() -> Legacy {
+    /// Returns the keyed entry used by [Config::test].
+    fn keyed_entry() -> KeyedEntry {
         let signer = ed25519::PrivateKey::from_seed(0);
         let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         Config::test(signer, address, 0).handshake.keyed(
             sake::X25519,
-            sake::Legacy::V1,
+            sake::KeyedVersion::V1,
             cups::Version::V1,
         )
     }
 
-    /// Binds every peer address in `peers` to the [Legacy] entry.
-    fn keyed_peers<R>(peers: R) -> Peers<Legacy, TrackedPeers<Map<ed25519::PublicKey, Address>>>
+    /// Binds every peer address in `peers` to the [KeyedEntry].
+    fn keyed_peers<R>(peers: R) -> Peers<KeyedEntry, TrackedPeers<Map<ed25519::PublicKey, Address>>>
     where
         R: Into<TrackedPeers<Map<ed25519::PublicKey, Address>>>,
     {
-        legacy().peers(peers.into())
+        keyed_entry().peers(peers.into())
     }
 
     #[test]
@@ -2746,7 +2745,7 @@ mod tests {
                 transport_peer.clone(),
                 SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                     sake::X25519,
-                    sake::Legacy::V1,
+                    sake::KeyedVersion::V1,
                     cups::Version::V1,
                 ),
                 None,
@@ -2826,7 +2825,7 @@ mod tests {
                     }
                     vec![SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     )]
                     .into()

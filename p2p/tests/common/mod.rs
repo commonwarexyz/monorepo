@@ -21,19 +21,19 @@ pub const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(10);
 pub type Suite = SakeCupsSuite;
 
 /// Returns the suite of a peer named by its Ed25519 key, with X25519, SAKE V0, and CUPS V0.
-pub fn legacy_suite() -> Suite {
+pub fn v0_suite() -> Suite {
     SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
         sake::X25519,
-        sake::Legacy::V0,
+        sake::KeyedVersion::V0,
         cups::Version::V0,
     )
 }
 
 /// Returns the suite of a peer named by its Ed25519 key, with X25519, SAKE V1, and CUPS V1.
-pub fn current_suite() -> Suite {
+pub fn v1_suite() -> Suite {
     SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
         sake::X25519,
-        sake::Legacy::V1,
+        sake::KeyedVersion::V1,
         cups::Version::V1,
     )
 }
@@ -50,14 +50,14 @@ pub type Keyed = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
 /// Entry of a peer whose name is a label for its ML-DSA-65 key, with ML-KEM-768.
 pub type PostQuantum = cups::Entry<sake::Named<ml_dsa::PublicKey<MlDsa65>, MlKem768, Sha3_256>>;
 
-/// Returns the entry that makes [legacy_suite], from the handshake of `upgrader`.
-pub fn legacy_entry<N: Array>(upgrader: &SakeCups<N, ChaCha20Poly1305>) -> Keyed {
-    upgrader.keyed(sake::X25519, sake::Legacy::V0, cups::Version::V0)
+/// Returns the entry that makes [v0_suite], from the handshake of `upgrader`.
+pub fn v0_entry<N: Array>(upgrader: &SakeCups<N, ChaCha20Poly1305>) -> Keyed {
+    upgrader.keyed(sake::X25519, sake::KeyedVersion::V0, cups::Version::V0)
 }
 
-/// Returns the entry that makes [current_suite], from the handshake of `upgrader`.
-pub fn current_entry<N: Array>(upgrader: &SakeCups<N, ChaCha20Poly1305>) -> Keyed {
-    upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+/// Returns the entry that makes [v1_suite], from the handshake of `upgrader`.
+pub fn v1_entry<N: Array>(upgrader: &SakeCups<N, ChaCha20Poly1305>) -> Keyed {
+    upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1)
 }
 
 /// Returns the entry that makes [post_quantum_suite], from the handshake of `upgrader`.

@@ -3434,9 +3434,8 @@ mod tests {
 
     impl Records<PublicKey, u8> for SharedScheme {
         fn signatures(&self) -> Signatures<PublicKey> {
-            Signatures {
+            Signatures::NamedOnly {
                 max_named_size: Signature::SIZE,
-                keyed: None,
             }
         }
 
@@ -3770,9 +3769,8 @@ mod tests {
 
     impl Records<PublicKey, u8> for Seeded {
         fn signatures(&self) -> Signatures<PublicKey> {
-            Signatures {
+            Signatures::NamedOnly {
                 max_named_size: Signature::SIZE,
-                keyed: None,
             }
         }
 
@@ -4449,7 +4447,7 @@ mod tests {
             relay.update_peers(vec![(fresh, 11)]);
             assert!(bit(&relay, &relay.bit_vec(1, &peer, peer_start), &peer));
 
-            // A relay can forward a later record signed by the retired legacy key.
+            // A relay can forward a later record signed by the retired key.
             // It must not make the owner send its current record again.
             relay.update_keyed(vec![create_info(&PrivateKey::from_seed(1), x, 300)]);
             let sent = relay.bit_vec(1, &peer, peer_start);
@@ -4571,7 +4569,7 @@ mod tests {
     /// A reserved peer keeps its keyed record across a gap in membership. A later keyed
     /// suite uses the same verification key, so an older record cannot replace it.
     #[test]
-    fn test_peer_named_again_under_another_legacy_suite_keeps_its_record() {
+    fn test_peer_named_again_under_another_keyed_suite_keeps_its_record() {
         deterministic::Runner::default().start(|context| async move {
             let (mut directory, local, peer) = paired_directory(&context, 1);
             let peer_signer = PrivateKey::from_seed(1);

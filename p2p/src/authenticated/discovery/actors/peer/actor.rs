@@ -219,7 +219,7 @@ where
                     max_bit_vec: self.max_bit_vec,
                     max_peers: self.max_peers,
                     max_data_length: self.max_message_size,
-                    max_signature_size: signatures.max_named_size,
+                    max_signature_size: signatures.max_named_size(),
                     keyed: signatures.keyed_size(),
                 };
 
@@ -404,7 +404,7 @@ mod tests {
     fn keyed_suite() -> Suite {
         SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
             sake::X25519,
-            sake::Legacy::V1,
+            sake::KeyedVersion::V1,
             cups::Version::V1,
         )
     }
@@ -1593,11 +1593,11 @@ mod tests {
     #[case::suite_key(true, 0, false)]
     #[case::name_key(false, 0, false)]
     #[case::wrong_scheme(true, 1, false)]
-    #[case::legacy_greeting(false, 0, true)]
+    #[case::keyed_greeting(false, 0, true)]
     fn test_greeting_is_verified_under_the_connection_suite(
         #[case] suite_key: bool,
         #[case] scheme: u8,
-        #[case] legacy: bool,
+        #[case] keyed: bool,
     ) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             // The remote peer is named by a key it does not authenticate with.
@@ -1630,7 +1630,7 @@ mod tests {
                 start(&context, local, name.clone(), suite.clone(), connection);
 
             let signer = if suite_key { key } else { name_signer };
-            if legacy {
+            if keyed {
                 let greeting = record(&context, name, &signer);
                 send(&mut remote, types::Payload::Greeting(greeting)).await;
             } else {

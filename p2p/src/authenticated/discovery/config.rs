@@ -301,7 +301,7 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
                     ingress,
                     SakeCupsSuite::keyed::<P, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                 )

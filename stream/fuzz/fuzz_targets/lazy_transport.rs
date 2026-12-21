@@ -47,8 +47,8 @@ fn suite_of(
             .suite(&())
     };
     match sake {
-        sake::Version::V0 => keyed(sake::Legacy::V0),
-        sake::Version::V1 => keyed(sake::Legacy::V1),
+        sake::Version::V0 => keyed(sake::KeyedVersion::V0),
+        sake::Version::V1 => keyed(sake::KeyedVersion::V1),
         sake::Version::V2(scheme) => upgrader
             .named::<PublicKey, _, Blake3>(X25519, scheme, cups)
             .suite(&peer),
