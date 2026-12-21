@@ -1,7 +1,7 @@
 //! WOTS+C voting schemes for Simplex.
 //!
 //! [Scheme] spends keys in signing order. [fallback::Scheme] adds a registered
-//! stateless key and assigns two one-time keys to each view in its window.
+//! stateless key and can assign one-time keys by view or in signing order.
 //!
 //! Votes are attributable and support batch verification. Each validator registers `E::NUM_ROOTS`
 //! Merkle roots for an epoch. The full tree covers `E::SLOTS` one-time keys. A WOTS+C vote
@@ -12,7 +12,7 @@
 //! the original signature.
 //!
 //! If too few validators using [Scheme] have keys left, they cannot finalize
-//! the next epoch boundary. Use [fallback] to continue voting beyond the last assigned view.
+//! the next epoch boundary. Use [fallback] to continue voting after exhaustion.
 
 pub mod fallback;
 
