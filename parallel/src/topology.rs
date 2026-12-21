@@ -541,33 +541,44 @@ cfg_if::cfg_if! {
                 }
             }
 
-            /// Try one eligible thread per core before reusing a core. The final pass
-            /// includes every eligible CPU. Reservation skips those already taken.
+            /// Try one eligible thread per core before reusing a core. Among idle cores,
+            /// prefer those that leave a sibling available to the next pool.
             fn candidates<'a>(
                 &'a self,
                 allowed: &'a CpuSet,
                 taken: &CpuSet,
                 reserved: &CpuSet,
             ) -> impl Iterator<Item = usize> + 'a {
-                let mut idle = Vec::new();
+                // Keep discovery order among cores with the same priority.
+                let mut idle_with_spare = Vec::new();
+                let mut idle_single = Vec::new();
                 let mut shared = Vec::new();
                 for core in &self.cores {
                     if core.iter().any(|&cpu| reserved.contains(cpu)) {
                         continue;
                     }
-                    let Some(&cpu) = core
+                    let mut eligible = core
                         .iter()
-                        .find(|&&cpu| allowed.contains(cpu) && !taken.contains(cpu))
-                    else {
+                        .copied()
+                        .filter(|&cpu| allowed.contains(cpu) && !taken.contains(cpu));
+                    let Some(cpu) = eligible.next() else {
                         continue;
                     };
                     if core.iter().any(|&cpu| taken.contains(cpu)) {
                         shared.push(cpu);
+                    } else if eligible.next().is_some() {
+                        idle_with_spare.push(cpu);
                     } else {
-                        idle.push(cpu);
+                        idle_single.push(cpu);
                     }
                 }
-                idle.into_iter().chain(shared).chain(self.cpus_in(allowed))
+
+                // Include every eligible CPU at the end. Reservation skips CPUs already taken.
+                idle_with_spare
+                    .into_iter()
+                    .chain(idle_single)
+                    .chain(shared)
+                    .chain(self.cpus_in(allowed))
             }
 
             fn cpus_in<'a>(&'a self, mask: &'a CpuSet) -> impl Iterator<Item = usize> + 'a {
@@ -2426,10 +2437,18 @@ mod tests {
         #[test]
         fn split_spreads_workers_across_cores() {
             let topology = smt_topology(1);
-            let allowed = cpu_set(0..8);
+            let full = cpu_set(0..8);
+            let restricted = cpu_set([0, 1, 2, 3, 7]);
 
-            // Both pools need hardware threads on some of the same cores.
-            for widths in [[5, 3], [3, 5], [4, 4]] {
+            // With the restricted mask, only the last core has two eligible threads.
+            // Each pool needs one of them, whichever pool chooses first.
+            for (allowed, widths) in [
+                (full, [5, 3]),
+                (full, [3, 5]),
+                (full, [4, 4]),
+                (restricted, [3, 2]),
+                (restricted, [2, 3]),
+            ] {
                 let mut plans = widths.map(|n| allocation(&topology, &allowed, n));
                 Allocation::split(&mut plans);
                 let a = plans[0].share.unwrap();
@@ -2438,8 +2457,17 @@ mod tests {
                 for plan in plans {
                     let cpus = plan.share.unwrap();
                     assert_eq!(cpus.cpus().count(), plan.workers());
+                    assert!(
+                        cpus.cpus().all(|cpu| allowed.contains(cpu)),
+                        "the share must stay within the creator's mask"
+                    );
                     let cores = cpu_set(cpus.cpus().map(|cpu| cpu % 4));
-                    assert_eq!(cores.cpus().count(), plan.workers().min(4));
+                    assert_eq!(
+                        cores.cpus().count(),
+                        plan.workers().min(4),
+                        "widths {widths:?}, CPUs {:?}",
+                        cpus.cpus().collect::<Vec<_>>()
+                    );
                 }
             }
         }
