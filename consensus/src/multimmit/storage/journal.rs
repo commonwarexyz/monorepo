@@ -167,6 +167,7 @@ impl<S: Scheme, D: Digest> JournalRecord<S, D> {
     }
 
     /// Returns the encoded size of the record that persists `job`.
+    #[cfg(test)]
     pub(crate) fn encoded_size(job: &PersistJob<S, D>) -> usize {
         encoded_size(job.id(), job.generation(), job.previous(), job.events())
     }
@@ -314,7 +315,7 @@ where
         self,
         job: &PersistJob<S, D>,
     ) -> Result<(Self, BarrierAck, Handle<()>), JournalError> {
-        let (journal, result) = self.append_persist(job).await?;
+        let (journal, result, _) = self.append_persist(job).await?;
         let (journal, sync) = journal.start_sync().await?;
         Ok((journal, result, sync))
     }
@@ -336,7 +337,7 @@ where
     pub(crate) async fn append_persist(
         self,
         job: &PersistJob<S, D>,
-    ) -> Result<(Self, BarrierAck), JournalError> {
+    ) -> Result<(Self, BarrierAck, usize), JournalError> {
         if let Some(last) = self.last.as_ref()
             && last.barrier() == job.id()
             && last.generation() == job.generation()
@@ -345,15 +346,17 @@ where
             if last != &duplicate {
                 return Err(JournalError::Duplicate);
             }
+            let encoded_size = last.encode_size();
             let ack = last.ack();
-            return Ok((self, ack));
+            return Ok((self, ack, encoded_size));
         }
         if job.previous() != self.cursor {
             return Err(JournalError::Cursor);
         }
         let record = JournalRecord::from_job(job);
         validate_events(&record, &self.config)?;
-        if record.encode_size() > self.config.max_record_bytes.get() {
+        let encoded_size = record.encode_size();
+        if encoded_size > self.config.max_record_bytes.get() {
             return Err(JournalError::ByteLimit);
         }
         let section = self.section;
@@ -369,6 +372,7 @@ where
                 section,
             },
             ack,
+            encoded_size,
         ))
     }
 
@@ -732,7 +736,7 @@ mod tests {
             sync.await.unwrap();
 
             // Re-persisting the identical barrier replays the completion without appending.
-            let (journal, completion) = journal.append_persist(&first).await.unwrap();
+            let (journal, completion, _) = journal.append_persist(&first).await.unwrap();
             assert_eq!(completion.cursor(), Cursor::new(1));
 
             // A same-id barrier with different content is rejected.
