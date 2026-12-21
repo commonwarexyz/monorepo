@@ -76,17 +76,42 @@ pub trait Role: Clone + fmt::Debug + Send + Sync + 'static {
 ///
 /// Dropping a reservation before all keys are consumed burns the remaining
 /// slots permanently.
-pub(crate) struct Reservation<E: EpochConfig, V: Variant>(Mutex<Vec<Key<E, V>>>);
+pub(crate) struct Reservation<E: EpochConfig, V: Variant> {
+    issuer: Arc<Issuer<E, V>>,
+    keys: Mutex<Vec<Key<E, V>>>,
+}
 
 impl<E: EpochConfig, V: Variant> Reservation<E, V> {
-    fn new(mut keys: Vec<Key<E, V>>) -> Arc<Self> {
+    fn new(issuer: Arc<Issuer<E, V>>, mut keys: Vec<Key<E, V>>) -> Arc<Self> {
         // Reverse so `pop` hands out keys in their original allocation order.
         keys.reverse();
-        Arc::new(Self(Mutex::new(keys)))
+        Arc::new(Self {
+            issuer,
+            keys: Mutex::new(keys),
+        })
     }
 
     fn take(&self) -> Option<Key<E, V>> {
-        self.0.lock().pop()
+        self.keys.lock().pop()
+    }
+}
+
+/// A reserved job shares only its allocated keys across roles and clones.
+/// Exhaustion never falls back to the issuer's live cursor.
+#[derive(Clone)]
+enum Signing<E: EpochConfig, V: Variant> {
+    Verifier,
+    Direct(Arc<Issuer<E, V>>),
+    Reserved(Arc<Reservation<E, V>>),
+}
+
+impl<E: EpochConfig, V: Variant> Signing<E, V> {
+    fn issuer(&self) -> Option<&Issuer<E, V>> {
+        match self {
+            Self::Verifier => None,
+            Self::Direct(issuer) => Some(issuer),
+            Self::Reserved(batch) => Some(&batch.issuer),
+        }
     }
 }
 
@@ -102,8 +127,7 @@ impl<E: EpochConfig, V: Variant> Reservation<E, V> {
 pub struct Scheme<P: PublicKey, E: EpochConfig, R: Role, V: Variant = super::DefaultVariant> {
     catalog: Arc<Catalog<P, E, V>>,
     namespace: R::Namespace,
-    issuer: Option<Arc<Issuer<E, V>>>,
-    reserved: Option<Arc<Reservation<E, V>>>,
+    signing: Signing<E, V>,
 }
 
 impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> fmt::Debug for Scheme<P, E, R, V> {
@@ -133,15 +157,14 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         Ok(Self {
             namespace: R::Namespace::derive(&catalog.namespace),
             catalog,
-            issuer: None,
-            reserved: None,
+            signing: Signing::Verifier,
         })
     }
 
     /// Constructs a signing handle bound to `session`.
     pub(crate) fn with_session(session: &Session<P, E, V>) -> Result<Self, Error> {
         let mut role = Self::verifier(Arc::clone(&session.catalog))?;
-        role.issuer = Some(Arc::clone(&session.issuer));
+        role.signing = Signing::Direct(Arc::clone(&session.issuer));
         Ok(role)
     }
 
@@ -154,16 +177,18 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         count: usize,
         control: bool,
     ) -> Result<Arc<Reservation<E, V>>, Error> {
-        let issuer = self.issuer.as_ref().ok_or(Error::Config)?;
+        let Signing::Direct(issuer) = &self.signing else {
+            return Err(Error::Config);
+        };
         let keys = issuer.reserve(count, control).await?;
-        Ok(Reservation::new(keys))
+        Ok(Reservation::new(Arc::clone(issuer), keys))
     }
 
     /// Clones this handle so subsequent [`certificate::Scheme::sign`] calls
     /// consume keys exclusively from `reservation`.
     pub(crate) fn with_reservation(&self, reservation: Arc<Reservation<E, V>>) -> Self {
         let mut role = self.clone();
-        role.reserved = Some(reservation);
+        role.signing = Signing::Reserved(reservation);
         role
     }
 
@@ -175,8 +200,8 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
     /// Rejects signatures attributed to this validator that were never issued
     /// by its local durable signing history.
     fn is_recognized_self_signature(&self, signer: Participant, sig: &Signature<E, V>) -> bool {
-        self.issuer
-            .as_ref()
+        self.signing
+            .issuer()
             .is_none_or(|me| me.owner != signer || me.issued(sig.forest, sig.vote.slot))
     }
 
@@ -296,8 +321,8 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Roster for Scheme<P, E, 
     }
 
     fn me(&self) -> Option<Membership> {
-        self.issuer
-            .as_ref()
+        self.signing
+            .issuer()
             .map(|issuer| Membership::Signer(issuer.owner))
     }
 }
@@ -315,11 +340,13 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
         if R::epoch::<D>(&subject) != self.catalog.epoch {
             return None;
         }
-        let issuer = self.issuer.as_ref()?;
-        let signer = issuer.owner;
-        let (forest, key) = match &self.reserved {
-            Some(batch) => batch.take()?,
-            None => issuer.take_one(R::control::<D>(&subject)).ok()??,
+        let (signer, (forest, key)) = match &self.signing {
+            Signing::Verifier => return None,
+            Signing::Direct(issuer) => (
+                issuer.owner,
+                issuer.take_one(R::control::<D>(&subject)).ok()??,
+            ),
+            Signing::Reserved(batch) => (batch.issuer.owner, batch.take()?),
         };
         let identity = self.participants().get(signer.into())?;
         let digest = refresh::digest::<V, E>(
@@ -460,18 +487,19 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
     }
 
     async fn signing_ready(&self) -> bool {
-        match &self.issuer {
-            Some(issuer) => issuer.ready().await,
-            None => true,
+        match &self.signing {
+            Signing::Verifier => true,
+            Signing::Direct(issuer) => issuer.ready().await,
+            Signing::Reserved(batch) => !batch.keys.lock().is_empty(),
         }
     }
 
     fn is_stateful(&self) -> bool {
-        self.issuer.is_some()
+        self.signing.issuer().is_some()
     }
 
     fn recover_signature(&self, signature: &Signature<E, V>) -> Option<u64> {
-        let issuer = self.issuer.as_ref()?;
+        let issuer = self.signing.issuer()?;
         if !issuer.issued(signature.forest, signature.vote.slot) {
             return None;
         }

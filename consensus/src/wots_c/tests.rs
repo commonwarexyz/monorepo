@@ -355,6 +355,8 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
         assert_eq!(block.attestation().signature.get().unwrap().vote.slot, 2);
         assert_eq!(da.attestation().signature.get().unwrap().vote.slot, 3);
         assert!(handle.sign_novote(round(1)).is_err());
+        assert!(!handle.ordinary().signing_ready().await);
+        assert!(M::reserve(&handle, 1, true).await.is_err());
         let nullify = M::reserve(&scheme, 1, true)
             .await
             .unwrap()
