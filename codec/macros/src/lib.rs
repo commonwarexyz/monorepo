@@ -110,8 +110,8 @@ pub fn fixed_array(input: TokenStream) -> TokenStream {
         parse_quote!(#name #ty_generics: #codec::EncodeFixed),
     );
 
-    // Infer the width from the declared array, which may be a generic alias.
-    // The value may also convert to arrays of other lengths.
+    // Infer the encoded width from the declared array, even through a type alias.
+    // The value itself may convert to arrays of several lengths.
     let mut array_generics = input.generics.clone();
     array_generics
         .params

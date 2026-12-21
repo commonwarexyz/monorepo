@@ -18,6 +18,7 @@ use core::{
     marker::PhantomData,
     ops::Deref,
 };
+use private::HashSuite as _;
 #[cfg(feature = "std")]
 use std::{vec, vec::Vec};
 use thiserror::Error;
@@ -504,8 +505,8 @@ pub type WotsCSha3_192 = WotsC<Sha3, W256_192>;
 pub type WotsCSha3_256 = WotsC<Sha3, W256_256>;
 
 #[inline]
-pub(crate) fn derive_key_tweak<S: private::HashSuite>(label: &Label, counter: u64) -> [u8; 32] {
-    S::Hasher::hash(&[DOMAIN_CHAIN_KEY, label, &counter.to_le_bytes()]).into()
+fn derive_key_tweak<H: Hasher<Digest: FixedArray<32>>>(label: &Label, counter: u64) -> [u8; 32] {
+    H::hash(&[DOMAIN_CHAIN_KEY, label, &counter.to_le_bytes()]).into()
 }
 
 fn derive_chain_starts<V: Variant>(
@@ -517,7 +518,7 @@ fn derive_chain_starts<V: Variant>(
     // Every suite expands the same fields in the same order.
     let mut buf = Zeroizing::new([0; MAX_L * MAX_N]);
     let nodes = &mut buf[..V::L * V::N];
-    <V::Suite as private::HashSuite>::expand_chain_starts(
+    V::Suite::expand_chain_starts(
         &[DOMAIN_CHAIN_START, seed, label, &counter.to_le_bytes()],
         nodes,
     );
@@ -535,35 +536,28 @@ const fn chain_tweak(chain: usize, pos: u32) -> u32 {
 }
 
 #[inline]
-pub(crate) fn hash_message_digest<S: private::HashSuite>(
-    namespace: &[u8],
-    msg: &[u8],
-) -> DigestOf<S::Hasher> {
+fn hash_message_digest<H: Hasher>(namespace: &[u8], msg: &[u8]) -> H::Digest {
     let mut prefix = [0u8; 10];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(namespace.len() as u64).write(&mut cursor);
         10 - cursor.len()
     };
-    S::Hasher::hash(&[DOMAIN_STANDALONE_MSG, &prefix[..prefix_len], namespace, msg])
+    H::hash(&[DOMAIN_STANDALONE_MSG, &prefix[..prefix_len], namespace, msg])
 }
 
 #[inline]
-pub(crate) fn compute_base_key<S: private::HashSuite>(
-    label: &Label,
-    counter: u64,
-    msg_digest: &DigestOf<S::Hasher>,
-) -> DigestOf<S::Hasher> {
-    S::Hasher::hash(&[DOMAIN_BASE_KEY, label, &counter.to_le_bytes(), msg_digest])
+fn compute_base_key<H: Hasher>(label: &Label, counter: u64, msg_digest: &H::Digest) -> H::Digest {
+    H::hash(&[DOMAIN_BASE_KEY, label, &counter.to_le_bytes(), msg_digest])
 }
 
 #[inline]
-fn compute_salt_key<S: private::HashSuite>(
+fn compute_salt_key<H: SecretHasher>(
     seed: &[u8; SEED_LEN],
     label: &Label,
     counter: u64,
-) -> DigestOf<S::Hasher> {
-    S::Hasher::hash_secret(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
+) -> H::Digest {
+    H::hash_secret(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
 }
 
 /// Writes the message-specific salt and returns the chain positions it selects.
@@ -592,8 +586,8 @@ fn grind_salt<V: Variant>(
     full.zeroize();
 
     // Find the first counter that satisfies the digit constraints.
-    let base_key = compute_base_key::<V::Suite>(label, counter, msg_digest);
-    let (ctr, digest) = <V::Suite as private::HashSuite>::grind_salt(simd::Grind {
+    let base_key = compute_base_key::<V::Hasher>(label, counter, msg_digest);
+    let (ctr, digest) = V::Suite::grind_salt(simd::Grind {
         base_key: &base_key.into(),
         salt_prefix: prefix,
         n: V::N,
@@ -623,7 +617,7 @@ pub(crate) fn hash_pk_from_tips<V: Variant>(
     for (i, tip) in tips.iter().enumerate().take(l) {
         flat[i * n..(i + 1) * n].copy_from_slice(&tip[..n]);
     }
-    let pk = <V::Suite as private::HashSuite>::hash_n(
+    let pk = V::Suite::hash_n(
         &[DOMAIN_PK, label, &counter.to_le_bytes(), &flat[..l * n]],
         n,
     );
@@ -731,7 +725,7 @@ impl<V: Variant> Signature<V> {
         namespace: &[u8],
         msg: &[u8],
     ) -> Option<PublicKey<V>> {
-        let msg_digest = hash_message_digest::<V::Suite>(namespace, msg);
+        let msg_digest = hash_message_digest::<V::Hasher>(namespace, msg);
         self.recover_public_key_digest(label, counter, &msg_digest)
     }
 
@@ -813,15 +807,15 @@ fn recover_public_key_from_bytes<V: Variant>(
     let w = V::W;
 
     // Check the salt and digit constraints before evaluating the chains.
-    let base_key = compute_base_key::<V::Suite>(&label, counter, msg_digest);
-    let digest = <V::Suite as private::HashSuite>::salt_hash(&base_key, salt, n);
+    let base_key = compute_base_key::<V::Hasher>(&label, counter, msg_digest);
+    let digest = V::Suite::salt_hash(&base_key, salt, n);
     let mut digits = [0u16; MAX_L];
     if extract_digits(&digest, n, w, &mut digits[..l]) != Some(V::TARGET_SUM) {
         return None;
     }
 
     // Continue each supplied node from its public digit to the chain tip.
-    let key = derive_key_tweak::<V::Suite>(&label, counter);
+    let key = derive_key_tweak::<V::Hasher>(&label, counter);
     let mut jobs = [ChainJob {
         key,
         val: [0u8; MAX_N],
@@ -839,7 +833,7 @@ fn recover_public_key_from_bytes<V: Variant>(
             steps: (w as u32 - 1) - d,
         };
     }
-    <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
+    V::Suite::run_chains(&mut jobs[..l], n, None);
 
     // The candidate key commits to every tip, even for chains with no remaining steps.
     let mut tips = [[0u8; MAX_N]; MAX_L];
@@ -988,7 +982,7 @@ impl<V: Variant> PreparedKey<V> {
         }
 
         // The public tweak is common to all chains. Each chain starts from a separate secret node.
-        let key = derive_key_tweak::<V::Suite>(&label, counter);
+        let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, counter, &mut starts);
 
@@ -1008,7 +1002,7 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, Some((&mut table, l)));
+        V::Suite::run_chains(&mut jobs[..l], n, Some((&mut table, l)));
 
         // Commit the tips and derive the salt key for the same counter.
         let mut tips = [[0u8; MAX_N]; MAX_L];
@@ -1021,7 +1015,7 @@ impl<V: Variant> PreparedKey<V> {
             label,
             counter,
             public_key,
-            salt_key: compute_salt_key::<V::Suite>(seed, &label, counter),
+            salt_key: compute_salt_key::<V::Hasher>(seed, &label, counter),
             table,
         }
     }
@@ -1047,8 +1041,8 @@ impl<V: Variant> PreparedKey<V> {
         }
 
         // Derive independent chain starts for the two counters.
-        let key0 = derive_key_tweak::<V::Suite>(&label, c0);
-        let key1 = derive_key_tweak::<V::Suite>(&label, c1);
+        let key0 = derive_key_tweak::<V::Hasher>(&label, c0);
+        let key1 = derive_key_tweak::<V::Hasher>(&label, c1);
         let mut s0 = [[0u8; MAX_N]; MAX_L];
         let mut s1 = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, c0, &mut s0);
@@ -1083,7 +1077,7 @@ impl<V: Variant> PreparedKey<V> {
         }
         s0.zeroize();
         s1.zeroize();
-        <V::Suite as private::HashSuite>::run_two_keys_16(&mut j0, &mut j1, &mut tbl0, &mut tbl1);
+        V::Suite::run_two_keys_16(&mut j0, &mut j1, &mut tbl0, &mut tbl1);
 
         // Commit the two sets of tips under their respective counters.
         let mut tips0 = [[0u8; MAX_N]; 16];
@@ -1099,14 +1093,14 @@ impl<V: Variant> PreparedKey<V> {
                 label,
                 counter: c0,
                 public_key: pk0,
-                salt_key: compute_salt_key::<V::Suite>(seed, &label, c0),
+                salt_key: compute_salt_key::<V::Hasher>(seed, &label, c0),
                 table: tbl0,
             },
             Self {
                 label,
                 counter: c1,
                 public_key: pk1,
-                salt_key: compute_salt_key::<V::Suite>(seed, &label, c1),
+                salt_key: compute_salt_key::<V::Hasher>(seed, &label, c1),
                 table: tbl1,
             },
         )
@@ -1118,7 +1112,7 @@ impl<V: Variant> PreparedKey<V> {
         let l = V::L;
         let w = V::W;
 
-        let key = derive_key_tweak::<V::Suite>(&label, counter);
+        let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, counter, &mut starts);
 
@@ -1138,7 +1132,7 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
+        V::Suite::run_chains(&mut jobs[..l], n, None);
 
         let mut tips = [[0u8; MAX_N]; MAX_L];
         for i in 0..l {
@@ -1164,7 +1158,7 @@ impl<V: Variant> PreparedKey<V> {
         let mut starts = [[0u8; MAX_N]; MAX_L];
         for k in 0..count {
             let counter = start_counter + k as u64;
-            let key = derive_key_tweak::<V::Suite>(&label, counter);
+            let key = derive_key_tweak::<V::Hasher>(&label, counter);
             derive_chain_starts::<V>(seed, &label, counter, &mut starts);
             for (i, &start) in starts.iter().enumerate().take(l) {
                 jobs.push(ChainJob {
@@ -1179,7 +1173,7 @@ impl<V: Variant> PreparedKey<V> {
 
         // Equal-length chains can run in independent groups with stack-only schedules.
         for batch in jobs.chunks_mut(simd::KEYGEN_BATCH_CHAINS) {
-            <V::Suite as private::HashSuite>::run_chains(batch, n, None);
+            V::Suite::run_chains(batch, n, None);
         }
 
         // Separate the tips by key before hashing them with their counter.
@@ -1222,7 +1216,7 @@ impl<V: Variant> PreparedKey<V> {
     /// ```
     pub fn sign(self, namespace: &[u8], msg: &[u8]) -> Signature<V> {
         // Bind the namespace and message before deriving the salt.
-        let digest = hash_message_digest::<V::Suite>(namespace, msg);
+        let digest = hash_message_digest::<V::Hasher>(namespace, msg);
         let mut buf = [0u8; (MAX_L + 1) * MAX_N];
         let signature = &mut buf[..V::Signature::SIZE];
         self.write_signature(&digest, signature);
@@ -1259,7 +1253,7 @@ impl<V: Variant> PreparedKey<V> {
         namespace: &[u8],
         msg: &[u8],
     ) -> Signature<V> {
-        let msg_digest = hash_message_digest::<V::Suite>(namespace, msg);
+        let msg_digest = hash_message_digest::<V::Hasher>(namespace, msg);
         Self::sign_stateless_digest(seed, label, counter, &msg_digest)
     }
 
@@ -1275,11 +1269,11 @@ impl<V: Variant> PreparedKey<V> {
         // Use the same salt search as a prepared key.
         let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
         let signature = &mut sig_bytes[..V::Signature::SIZE];
-        let salt_key = Zeroizing::new(compute_salt_key::<V::Suite>(seed, &label, counter));
+        let salt_key = Zeroizing::new(compute_salt_key::<V::Hasher>(seed, &label, counter));
         let digits = grind_salt::<V>(&salt_key, &label, counter, msg_digest, &mut signature[..n]);
 
         // Advance each chain only as far as its selected digit.
-        let key = derive_key_tweak::<V::Suite>(&label, counter);
+        let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, counter, &mut starts);
         let mut jobs = [ChainJob {
@@ -1297,7 +1291,7 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
+        V::Suite::run_chains(&mut jobs[..l], n, None);
 
         // Append the selected nodes in chain order.
         for i in 0..l {
@@ -1325,14 +1319,14 @@ pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
     for (idx, (label, counter, msg_digest, sig)) in items.iter().enumerate() {
         let raw = sig.as_ref();
         let salt = &raw[..n];
-        let base_key = compute_base_key::<V::Suite>(label, *counter, msg_digest);
-        let digest = <V::Suite as private::HashSuite>::salt_hash(&base_key, salt, n);
+        let base_key = compute_base_key::<V::Hasher>(label, *counter, msg_digest);
+        let digest = V::Suite::salt_hash(&base_key, salt, n);
         let mut digits = [0u16; MAX_L];
         if extract_digits(&digest, n, w, &mut digits[..l]) != Some(V::TARGET_SUM) {
             continue;
         }
         valid_indices.push(idx);
-        let key = derive_key_tweak::<V::Suite>(label, *counter);
+        let key = derive_key_tweak::<V::Hasher>(label, *counter);
         for i in 0..l {
             let d = u32::from(digits[i]);
             let mut val = [0u8; MAX_N];
@@ -1346,7 +1340,7 @@ pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
         }
     }
 
-    <V::Suite as private::HashSuite>::run_chains(&mut jobs, n, None);
+    V::Suite::run_chains(&mut jobs, n, None);
 
     // Scatter the recovered keys back into input order. Invalid salts stay empty.
     let mut out = vec![None; items.len()];
@@ -1387,7 +1381,7 @@ pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
             (
                 item.label,
                 item.counter,
-                hash_message_digest::<V::Suite>(item.namespace, item.message),
+                hash_message_digest::<V::Hasher>(item.namespace, item.message),
                 item.signature,
             )
         })

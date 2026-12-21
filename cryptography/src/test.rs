@@ -165,7 +165,7 @@ mod tests {
         }
 
         fn update(&mut self, bytes: &[u8]) -> &mut Self {
-            assert_ne!(bytes, b"panic", "injected update failure");
+            assert_ne!(bytes, b"panic");
             self.0.update(bytes);
             self
         }

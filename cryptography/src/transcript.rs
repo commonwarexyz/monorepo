@@ -31,7 +31,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 ///
 /// Clones start with the same state. Updating or clearing one must leave the other unchanged.
 ///
-/// Implementations must wipe any temporary hashers used to derive noise.
+/// Implementations must wipe temporary hashers after deriving noise.
 pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// Start a derived state bound to the operation tag and parent summary.
     ///

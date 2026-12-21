@@ -76,7 +76,7 @@
 
 use crate::{
     scheme::{
-        Label, PreparedKey, PublicKey, SEED_LEN, Signature, Variant, private::HashSuite,
+        Label, PreparedKey, PublicKey, SEED_LEN, Signature, Variant, private::HashSuite as _,
         recover_public_keys_batch_digests,
     },
     simd::MAX_N,
@@ -321,7 +321,7 @@ fn hash_merkle_node<V: Variant>(
     left: &[u8],
     right: &[u8],
 ) -> [u8; MAX_N] {
-    <V::Suite as HashSuite>::hash_n(
+    V::Suite::hash_n(
         &[
             DOMAIN_NODE,
             label,
@@ -337,8 +337,7 @@ fn hash_merkle_node<V: Variant>(
 
 #[inline]
 fn empty_subtree_root<V: Variant>(label: &Label, root_idx: u32) -> PublicKey<V> {
-    let raw =
-        <V::Suite as HashSuite>::hash_n(&[DOMAIN_EMPTY_ROOT, label, &root_idx.to_le_bytes()], V::N);
+    let raw = V::Suite::hash_n(&[DOMAIN_EMPTY_ROOT, label, &root_idx.to_le_bytes()], V::N);
     PublicKey::decode(Copying(&raw[..V::N])).expect("an empty root must have the public key width")
 }
 

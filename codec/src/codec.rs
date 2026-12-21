@@ -402,10 +402,10 @@ pub trait EncodeFixed: Write + FixedSize {
 // Automatically implement `EncodeFixed` for types that implement `Write` and `FixedSize`.
 impl<T: Write + FixedSize> EncodeFixed for T {}
 
-/// A value whose encoding is exactly `N` bytes.
+/// A value that converts to its `N` encoded bytes.
 ///
+/// Conversion to `[u8; N]` must agree with [`EncodeFixed::encode_fixed`].
 /// `#[derive(FixedArray)]` implements this trait at the encoded width.
-/// Converting into `[u8; N]` must produce the same bytes as [`EncodeFixed::encode_fixed`].
 pub trait FixedArray<const N: usize>: EncodeFixed + Into<[u8; N]> {}
 
 impl<const N: usize> FixedArray<N> for [u8; N] {}
