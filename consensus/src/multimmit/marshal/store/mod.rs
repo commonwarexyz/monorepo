@@ -14,7 +14,7 @@ pub(super) mod proofs;
 pub(super) mod record;
 
 use commonware_runtime::buffer::paged::CacheRef;
-use commonware_storage::{journal, metadata};
+use commonware_storage::{StorageError, journal, metadata};
 use std::num::NonZeroUsize;
 
 /// A marshal storage operation failed.
@@ -40,6 +40,17 @@ pub(crate) enum Error {
     /// A storage task failed.
     #[error("{0}")]
     Runtime(#[from] commonware_runtime::Error),
+}
+
+impl StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            Self::Codec(_) | Self::Inconsistent(_) | Self::Poisoned => false,
+        }
+    }
 }
 
 /// Journal buffers and page cache shared by every log.

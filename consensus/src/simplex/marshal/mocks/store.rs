@@ -8,10 +8,9 @@ use crate::{
 };
 use commonware_cryptography::Digestible;
 use commonware_runtime::{Clock as _, Handle, deterministic};
-use commonware_storage::archive::Identifier;
+use commonware_storage::{StorageError, archive::Identifier};
 use commonware_utils::{channel::oneshot, sync::Mutex};
 use std::{
-    error::Error,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -426,13 +425,23 @@ impl<T> Held<T> {
 
 /// The error of a [`HeldReader`] read.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ReadError<E: Error> {
+pub(crate) enum ReadError<E> {
     #[error("injected read failure")]
     Injected,
-    #[error("runtime error: {0}")]
-    Runtime(#[from] commonware_runtime::Error),
+    #[error("reader closed")]
+    Closed,
     #[error(transparent)]
     Store(E),
+}
+
+impl<E: StorageError> StorageError for ReadError<E> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Injected => false,
+            Self::Closed => true,
+            Self::Store(err) => err.is_closed_or_aborted(),
+        }
+    }
 }
 
 /// Reads through a [`Held`] store's reader under its [`Controls`].
@@ -448,12 +457,12 @@ impl<R> HeldReader<R> {
     }
 
     /// Takes the injected failure, if one is armed.
-    fn fail<E: Error>(&self) -> Result<(), ReadError<E>> {
+    fn fail<E>(&self) -> Result<(), ReadError<E>> {
         if self.controls.fail_read.swap(false, Ordering::AcqRel) {
             return Err(ReadError::Injected);
         }
         if self.controls.close_read.swap(false, Ordering::AcqRel) {
-            return Err(commonware_runtime::Error::Closed.into());
+            return Err(ReadError::Closed);
         }
         Ok(())
     }

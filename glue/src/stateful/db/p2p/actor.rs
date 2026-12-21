@@ -11,7 +11,7 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::metrics::status,
 };
 use commonware_storage::{
-    is_closed_or_aborted,
+    StorageError as _,
     journal::Error as JournalError,
     merkle::{Error as MerkleError, Family},
     qmdb::{
@@ -204,7 +204,7 @@ where
             _ = self.work.next_completed() => {},
             result = self.serves.next_completed() => match result {
                 Ok(()) => {}
-                Err(err) if is_closed_or_aborted(&err) => return,
+                Err(err) if err.is_closed_or_aborted() => return,
                 Err(err) => panic!("failed to serve snapshot: {err}"),
             },
             Some(message) = mailbox_message else continue => {

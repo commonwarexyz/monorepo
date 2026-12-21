@@ -85,14 +85,13 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{
     ContextCell, Handle, Spawner, spawn_cell, telemetry::traces::TracedExt as _,
 };
-use commonware_storage::is_closed_or_aborted;
+use commonware_storage::StorageError;
 use commonware_utils::{
-    BoxedError,
     channel::{fallible::OneshotExt as _, oneshot},
     futures::Pool,
 };
-use futures::{TryFutureExt as _, future::BoxFuture, try_join};
-use std::{collections::VecDeque, error::Error, future::Future};
+use futures::{future::BoxFuture, try_join};
+use std::{collections::VecDeque, future::Future};
 use tracing::{Instrument as _, Span, debug, debug_span};
 
 /// Messages sent to the [Reader].
@@ -136,7 +135,7 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
         /// The span carried with this request.
         span: Span,
         /// Reads the selected records and encodes a matching reply.
-        read: BoxFuture<'static, Result<Option<Bytes>, BoxedError>>,
+        read: BoxFuture<'static, Result<Option<Bytes>, Interrupted>>,
         /// A channel that receives the encoded response and is dropped otherwise.
         response: oneshot::Sender<Bytes>,
     },
@@ -226,10 +225,7 @@ where
     /// Stop on interruption, context shutdown or mailbox closure.
     ///
     /// Every read is its own future, so reads overlap and no admission waits for a read.
-    async fn run(mut self)
-    where
-        Self: 'static,
-    {
+    async fn run(mut self) {
         // Only the actor can answer local lookups while a floor is pending.
         let mut pending_floors = 0u64;
 
@@ -257,8 +253,8 @@ where
 
 impl<C, B, T> Readers<C, B, T>
 where
-    C: CertificateReader + 'static,
-    B: BlockReader + 'static,
+    C: CertificateReader,
+    B: BlockReader,
     T: Strategy,
 {
     /// Admit reads in arrival order so a lookup cannot bypass an earlier floor request.
@@ -309,8 +305,6 @@ where
                 response,
             } => {
                 let span = debug_span!(parent: &span, "marshal.reader.serve");
-                let read =
-                    read.map_err(|err| read_error("prepared peer read failed", err.as_ref()));
                 reads.push(serve(response, read).instrument(span));
             }
 
@@ -348,14 +342,14 @@ where
         self.finalizations
             .get(height)
             .await
-            .map_err(|err| read_error("failed to read finalization", &err))
+            .map_err(|err| read_error("failed to read finalization", err))
     }
 
     async fn stored_block(&self, height: Height) -> Result<Option<B::Block>, Interrupted> {
         self.blocks
             .get(height)
             .await
-            .map_err(|err| read_error("failed to read finalized block", &err))
+            .map_err(|err| read_error("failed to read finalized block", err))
     }
 
     async fn get_block<V>(&self, height: Height) -> Result<Option<V::Block>, Interrupted>
@@ -406,8 +400,12 @@ where
     }
 }
 
-fn read_error(operation: &str, error: &(dyn Error + 'static)) -> Interrupted {
-    if is_closed_or_aborted(error) {
+pub(super) fn prepared<T>(read: Result<T, impl StorageError>) -> Result<T, Interrupted> {
+    read.map_err(|err| read_error("prepared peer read failed", err))
+}
+
+fn read_error(operation: &str, error: impl StorageError) -> Interrupted {
+    if error.is_closed_or_aborted() {
         return Interrupted;
     }
     panic!("{operation}: {error}");
@@ -1159,6 +1157,13 @@ mod tests {
         });
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Prepared {
+        Cached,
+        Finalized,
+        Notarized,
+    }
+
     /// The proof and both block reads can wait on storage while Marshal persists another block.
     #[rstest::rstest]
     #[case::closed(false)]
@@ -1166,7 +1171,10 @@ mod tests {
         expected = "prepared peer read failed: journal error: runtime error: io error: injected storage fault"
     )]
     #[case::failed(true)]
-    fn prepared_peer_reads_leave_the_writer_free(#[case] fail: bool) {
+    fn prepared_peer_reads_leave_the_writer_free(
+        #[case] fail: bool,
+        #[values(Prepared::Cached, Prepared::Finalized, Prepared::Notarized)] target: Prepared,
+    ) {
         runner().start(|mut context| async move {
             // Start with a verified block and its notarization in the cache.
             let Fixture { schemes, .. } =
@@ -1174,9 +1182,6 @@ mod tests {
             let [(one, first), (two, second)] = finalized_chain::<CodingHarness, 2>(&schemes);
             let proof = CodingHarness::make_notarization(first.proposal.clone(), &schemes, QUORUM);
             let prefix = "peer-reads";
-            let stores = context.child("stores");
-            let (certificates, blocks) =
-                <Prunable as Stores<CodingHarness>>::open(&stores, prefix).await;
             let config = actor_config::<CodingHarness>(
                 prefix,
                 ConstantProvider::new(schemes[0].clone()),
@@ -1187,6 +1192,9 @@ mod tests {
                 inner: context.child("delayed"),
                 pending: reads.clone(),
             };
+            let stores = delayed.child("stores");
+            let (certificates, blocks) =
+                <Prunable as Stores<CodingHarness, _>>::open(&stores, prefix).await;
             let mut marshal = start_actor::<CodingHarness, _, _, _>(
                 &delayed,
                 certificates,
@@ -1253,7 +1261,18 @@ mod tests {
             let pair = request(&marshal, handler::Key::Notarized { round });
             assert_eq!(pair.await.unwrap(), (proof, two).encode());
 
-            // Hold a prepared block read until the worker closes or returns a real I/O error.
+            // Genesis lives only in the finalized archive. Block one and its proof are cached.
+            let key = match target {
+                Prepared::Cached => key,
+                Prepared::Finalized => handler::Key::Block(CodingHarness::commitment(
+                    &CodingHarness::genesis_block(NUM_VALIDATORS as u16),
+                )),
+                Prepared::Notarized => handler::Key::Notarized {
+                    round: first.round(),
+                },
+            };
+
+            // Interrupt the selected read or fail the underlying I/O.
             let failure = reads.arm();
             let response = request(&marshal, key);
             failure.blocked.await.unwrap();

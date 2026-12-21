@@ -1274,7 +1274,7 @@ where
             Key::Notarized { round } => {
                 if let Some(read) = self.cache.prepare_notarized_read(round, buffer).await {
                     self.forward_read(response, async move {
-                        Ok(read.await?.map(|pair| pair.encode()))
+                        Ok(reader::prepared(read.await)?.map(|pair| pair.encode()))
                     });
                     return;
                 }
@@ -1316,7 +1316,7 @@ where
     fn forward_read(
         &self,
         response: oneshot::Sender<Bytes>,
-        read: impl Future<Output = Result<Option<Bytes>, BoxedError>> + Send + 'static,
+        read: impl Future<Output = Result<Option<Bytes>, Interrupted>> + Send + 'static,
     ) {
         let _ = self.reader.enqueue(reader::Message::ServePrepared {
             span: Span::current(),
@@ -1330,7 +1330,7 @@ where
     fn prepare_block_read(
         &self,
         commitment: V::Commitment,
-    ) -> Lookup<impl Future<Output = Result<Option<V::Block>, BoxedError>> + Send + 'static> {
+    ) -> Lookup<impl Future<Output = Result<Option<V::Block>, Interrupted>> + Send + 'static> {
         // If the store needs a live lookup, skip the cache scan here. The live lookup
         // searches the cache first.
         let digest = V::commitment_to_inner(commitment);
@@ -1352,12 +1352,12 @@ where
                 (V::commitment(&block) == commitment).then_some(block)
             };
             if let Lookup::Read(read) = cached
-                && let Some(block) = read.await?.and_then(restore)
+                && let Some(block) = reader::prepared(read.await)?.and_then(restore)
             {
                 return Ok(Some(block));
             }
             if let Lookup::Read(read) = finalized {
-                return Ok(read.await?.and_then(restore));
+                return Ok(reader::prepared(read.await)?.and_then(restore));
             }
             Ok(None)
         })

@@ -59,7 +59,7 @@ pub(super) fn wait(
 pub(super) type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrupted>>>;
 
 /// A storage operation or application acknowledgement was interrupted.
-pub(super) struct Interrupted;
+pub(crate) struct Interrupted;
 
 /// A report is durable only once every write it covers succeeds.
 pub(super) async fn observe(

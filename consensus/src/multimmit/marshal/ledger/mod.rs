@@ -62,7 +62,7 @@ use commonware_cryptography::Hasher;
 use commonware_macros::select;
 use commonware_resolver::{Outcome, Resolver};
 use commonware_runtime::Spawner;
-use commonware_storage::Context;
+use commonware_storage::{Context, StorageError as _};
 use commonware_utils::{
     Array,
     channel::{mpsc, oneshot},
@@ -943,7 +943,11 @@ fn failed(cause: Cause) -> Error {
     Error::Failed(Failure::from(cause))
 }
 
-/// Wraps a storage failure.
+/// An interrupted operation stops the ledger without reporting a failure.
 fn storage(error: StoreError) -> Error {
-    failed(Cause::Storage(error))
+    if error.is_closed_or_aborted() {
+        Error::Closed
+    } else {
+        failed(Cause::Storage(error))
+    }
 }

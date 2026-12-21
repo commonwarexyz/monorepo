@@ -154,7 +154,7 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::certificate::{ScopeCfg, Verifier};
-use commonware_storage::{is_closed_or_aborted, merkle::Family, qmdb};
+use commonware_storage::{StorageError as _, merkle::Family, qmdb};
 use commonware_utils::BoxedError;
 use db::DatabaseSet;
 use std::future::Future;
@@ -228,7 +228,7 @@ impl<F: Family> From<qmdb::Error<F>> for ExecutionError {
             | qmdb::Error::BelowInactivityFloor(_)
             | qmdb::Error::LocationOutOfBounds(..)
             | qmdb::Error::LocationOutOfOrder(..) => Self::Invalid(err.to_string()),
-            err if is_closed_or_aborted(&err) => Self::Closed,
+            err if err.is_closed_or_aborted() => Self::Closed,
             err => Self::Fatal(Box::new(err)),
         }
     }

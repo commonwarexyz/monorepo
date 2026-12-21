@@ -2,7 +2,7 @@
 //!
 //! The marshal actor owns both stores. [CertificateReader] and [BlockReader] serve heights while
 //! the actor writes. The reader task checks both height lookups and prepared reads for
-//! [interruptions](commonware_storage::is_closed_or_aborted).
+//! [interruptions](StorageError::is_closed_or_aborted).
 //!
 //! Here height 4 ends a section of a prunable store.
 //!
@@ -26,6 +26,7 @@ use commonware_cryptography::{
 };
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
 use commonware_storage::{
+    StorageError,
     archive::{self, Archive, Identifier, Lookup, immutable, prunable},
     translator::Translator,
 };
@@ -46,7 +47,7 @@ pub trait CertificateReader: Send + Sync {
     type Verifier: Verifier;
 
     /// Error returned when a read fails.
-    type Error: Error + Send;
+    type Error: StorageError + Send;
 
     /// Retrieve the [Finalization] at `height`.
     ///
@@ -74,7 +75,7 @@ pub trait BlockReader: Send + Sync {
     type Block: Send;
 
     /// Error returned when a read fails.
-    type Error: Error + Send;
+    type Error: StorageError + Send;
 
     /// Retrieve the finalized block at `height`.
     ///
@@ -228,8 +229,11 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     fn prepare_read_by_digest(
         &self,
         _digest: <Self::Block as Digestible>::Digest,
-    ) -> Lookup<impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send + 'static>
-    {
+    ) -> Lookup<
+        impl Future<Output = Result<Option<Self::Block>, <Self::Reader as BlockReader>::Error>>
+        + Send
+        + 'static,
+    > {
         Lookup::Fallback::<std::future::Ready<_>>
     }
 
