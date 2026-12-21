@@ -173,9 +173,7 @@ mod tests {
         );
         let finalizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| {
-                Finalize::sign(scheme, View::zero(), proposal.clone()).expect("validator must sign")
-            })
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("validator must sign"))
             .collect();
         Finalization::from_finalizes(&schemes[0], non_empty![@finalizes.iter()], &Sequential)
             .expect("votes of every validator must form a certificate")
@@ -186,9 +184,7 @@ mod tests {
         let round = Round::new(Epoch::new(epoch), View::new(1));
         let nullifies: Vec<_> = schemes
             .iter()
-            .map(|scheme| {
-                Nullify::sign::<Digest>(scheme, View::zero(), round).expect("validator must sign")
-            })
+            .map(|scheme| Nullify::sign::<Digest>(scheme, round).expect("validator must sign"))
             .collect();
         Nullification::from_nullifies(&schemes[0], non_empty![@nullifies.iter()], &Sequential)
             .expect("votes of every validator must form a certificate")
@@ -206,8 +202,8 @@ mod tests {
         let recorder = Recorder::default();
         let mut lift = Lift::<Bls, Digest, _>::new(recorder.clone(), Certificate::Classical);
         let finalization = finalization(&classical, 1);
-        let vote = Finalize::sign(&classical[0], View::zero(), finalization.proposal)
-            .expect("validator must sign");
+        let vote =
+            Finalize::sign(&classical[0], finalization.proposal).expect("validator must sign");
         let _ = lift.report(Activity::Finalize(vote));
         let nullification = nullification(&classical, 1);
         let _ = lift.report(Activity::Nullification(nullification.clone()));

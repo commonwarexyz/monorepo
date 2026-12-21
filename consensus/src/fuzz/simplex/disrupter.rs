@@ -280,7 +280,7 @@ where
                     self.last_notarized_view,
                     self.last_nullified_view,
                 );
-                if let Some(v) = Notarize::sign(&self.scheme, View::zero(), proposal) {
+                if let Some(v) = Notarize::sign(&self.scheme, proposal) {
                     let msg = Vote::<S, Sha256Digest>::Notarize(v).encode();
                     let _ = sender.send(Recipients::All, msg, true);
                 }
@@ -294,7 +294,7 @@ where
                     self.last_notarized_view,
                     self.last_nullified_view,
                 );
-                if let Some(v) = Finalize::sign(&self.scheme, View::zero(), proposal) {
+                if let Some(v) = Finalize::sign(&self.scheme, proposal) {
                     let msg = Vote::<S, Sha256Digest>::Finalize(v).encode();
                     let _ = sender.send(Recipients::All, msg, true);
                 }
@@ -308,9 +308,7 @@ where
                     self.last_nullified_view,
                 );
                 let round = Round::new(Epoch::new(EPOCH), View::new(v));
-                if let Some(v) =
-                    Nullify::<S>::sign::<Sha256Digest>(&self.scheme, View::zero(), round)
-                {
+                if let Some(v) = Nullify::<S>::sign::<Sha256Digest>(&self.scheme, round) {
                     let msg = Vote::<S, Sha256Digest>::Nullify(v).encode();
                     let _ = sender.send(Recipients::All, msg, true);
                 }
@@ -458,7 +456,7 @@ where
                     self.last_notarized_view,
                     self.last_nullified_view,
                 );
-                if let Some(vote) = Notarize::sign(&self.scheme, View::zero(), proposal) {
+                if let Some(vote) = Notarize::sign(&self.scheme, proposal) {
                     let msg = Vote::<S, Sha256Digest>::Notarize(vote).encode();
                     let _ = sender.send(recipients, msg, true);
                 }
@@ -472,7 +470,7 @@ where
                     self.last_notarized_view,
                     self.last_nullified_view,
                 );
-                if let Some(vote) = Finalize::sign(&self.scheme, View::zero(), proposal) {
+                if let Some(vote) = Finalize::sign(&self.scheme, proposal) {
                     let msg = Vote::<S, Sha256Digest>::Finalize(vote).encode();
                     let _ = sender.send(recipients, msg, true);
                 }
@@ -486,9 +484,7 @@ where
                     self.last_nullified_view,
                 );
                 let round = Round::new(Epoch::new(EPOCH), View::new(view));
-                if let Some(vote) =
-                    Nullify::<S>::sign::<Sha256Digest>(&self.scheme, View::zero(), round)
-                {
+                if let Some(vote) = Nullify::<S>::sign::<Sha256Digest>(&self.scheme, round) {
                     let msg = Vote::<S, Sha256Digest>::Nullify(vote).encode();
                     let _ = sender.send(recipients, msg, true);
                 }

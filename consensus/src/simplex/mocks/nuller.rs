@@ -1,11 +1,8 @@
 //! Byzantine participant that sends nullify and finalize messages for the same view.
 
-use crate::{
-    simplex::{
-        scheme,
-        types::{Finalize, Nullify, Vote},
-    },
-    types::View,
+use crate::simplex::{
+    scheme,
+    types::{Finalize, Nullify, Vote},
 };
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{Hasher, certificate::Scheme};
@@ -58,13 +55,13 @@ where
             match msg {
                 Vote::Notarize(notarize) => {
                     // Nullify
-                    let n = Nullify::sign(&self.scheme, View::zero(), notarize.round()).unwrap();
+                    let n = Nullify::sign(&self.scheme, notarize.round()).unwrap();
                     let msg = Vote::<S, H::Digest>::Nullify(n).encode();
                     sender.send(Recipients::All, msg, true);
 
                     // Finalize digest
                     let proposal = notarize.proposal;
-                    let f = Finalize::<S, _>::sign(&self.scheme, View::zero(), proposal).unwrap();
+                    let f = Finalize::<S, _>::sign(&self.scheme, proposal).unwrap();
                     let msg = Vote::Finalize(f).encode();
                     sender.send(Recipients::All, msg, true);
                 }

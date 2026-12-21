@@ -25,9 +25,13 @@
 //!
 //! Simplex syncs each signed vote before publication. On restart, open a fresh signer
 //! with the same tree and replay the journal. Direct callers must recover retained
-//! signatures before signing. Use [commonware_cryptography::certificate::Scheme::sign_after]
-//! with the last finalized view to spend saved keys beyond the window.
-//! [commonware_cryptography::certificate::Scheme::sign] assumes no finalization.
+//! signatures before signing.
+//!
+//! The voter passes its last finalized view to
+//! [`sign_after`](commonware_cryptography::certificate::Scheme::sign_after)
+//! to spend saved counter keys beyond the window. Calling `Notarize::sign`,
+//! `Nullify::sign` or `Finalize::sign` directly assumes no finalization, so
+//! those calls always use fallback beyond the window.
 //!
 //! # Counter votes across a stable leader change
 //!
@@ -104,7 +108,7 @@ mod stateless {
     );
 
     impl<P: commonware_utils::Array, K: Key> Scheme<P, K> {
-        pub(super) fn keys(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
+        pub(super) const fn keys(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
             &self.generic.participants
         }
     }
