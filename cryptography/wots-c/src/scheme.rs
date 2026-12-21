@@ -7,7 +7,7 @@ use alloc::{vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write, varint::UInt,
+    FixedArray, FixedSize, Read, ReadExt, Write, varint::UInt,
 };
 use commonware_cryptography::{Hasher, Secret, SecretHasher};
 use commonware_cryptography_blake3::Hasher as Blake3Hasher;
@@ -80,7 +80,7 @@ pub trait HashFamily:
     const ID: u8;
 
     /// The full digest supplies 32-byte tweaks even when chain nodes are shorter.
-    type Hasher: SecretHasher<Digest: Into<[u8; 32]> + Zeroize>;
+    type Hasher: SecretHasher<Digest: FixedArray<32> + Zeroize>;
 }
 
 /// WOTS+C security and parameter profile.

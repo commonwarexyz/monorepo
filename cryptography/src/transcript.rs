@@ -32,7 +32,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// Clones start with the same state. Updating or clearing one must leave the other unchanged.
 ///
 /// Implementations must wipe any temporary hashers used to derive noise.
-pub trait Hasher: crate::SecretHasher<Digest: Into<[u8; 32]>> + Clone {
+pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// Start a derived state bound to the operation tag and parent summary.
     ///
     /// The default feeds `tag` and then `parent` to `update`. If `update` can panic after
