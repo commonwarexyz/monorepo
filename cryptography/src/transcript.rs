@@ -318,6 +318,13 @@ impl<H: Hasher> Transcript<H> {
         self
     }
 
+    // Keep the parent guard inside this call so the compiler can build the child
+    // in the return slot without an extra copy of a large hasher like BLAKE3.
+    #[inline(never)]
+    fn start_fork(&self) -> Self {
+        Self::derive(StartTag::Fork, &self.parent(), self.version)
+    }
+
     /// Start a branch from the current summary and commit `label` as its first packet.
     ///
     /// The label separates the branch's summaries and noise from other branches.
@@ -328,7 +335,7 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
     pub fn fork(&self, label: &'static [u8]) -> Self {
-        let mut out = Self::derive(StartTag::Fork, &self.parent(), self.version);
+        let mut out = self.start_fork();
         out.commit(label);
         out
     }
