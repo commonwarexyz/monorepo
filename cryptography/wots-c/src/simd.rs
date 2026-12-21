@@ -2611,7 +2611,7 @@ mod tests {
     }
 
     impl RunGrind<'_> {
-        fn check_first_match(&self) {
+        fn check_first_match(&self) -> u32 {
             // Pair the selected counter with the scalar hash for this suite.
             let (counter, digest) = check_dispatch(self);
             let hash = match self.kind {
@@ -2645,6 +2645,7 @@ mod tests {
                     "changing bit {bit} left the digest admissible"
                 );
             }
+            counter
         }
     }
 
@@ -2934,15 +2935,24 @@ mod tests {
             });
 
             // The first matching salt counter must be independent of the batch width.
-            RunGrind {
+            // For W512, prefix 4476 hits counter 37 (lane 5 on 16- and 8-lane profiles, lane 1 on
+            // 4-lane), exercising multiple batches and non-zero lanes without long grinds.
+            let mut grind_prefix = salt_prefix;
+            if w == 512 {
+                grind_prefix[..4].copy_from_slice(&4476u32.to_le_bytes());
+            }
+            let counter = RunGrind {
                 base_key: &base_key,
-                salt_prefix: &salt_prefix,
+                salt_prefix: &grind_prefix,
                 n,
                 w,
                 target_sum: s,
                 kind: 1,
             }
             .check_first_match();
+            if w == 512 {
+                assert_eq!(counter, 37);
+            }
         }
     }
 
@@ -2991,15 +3001,24 @@ mod tests {
             });
 
             // The first matching salt counter must be independent of the batch width.
-            RunGrind {
+            // For W512, prefix 8741 hits counter 71 (lane 7 of 8, lane 3 of 4, lane 2 of 3, lane 1
+            // of 2), exercising multiple batches and non-zero lanes across every profile.
+            let mut grind_prefix = salt_prefix;
+            if w == 512 {
+                grind_prefix[..4].copy_from_slice(&8741u32.to_le_bytes());
+            }
+            let counter = RunGrind {
                 base_key: &base_key,
-                salt_prefix: &salt_prefix,
+                salt_prefix: &grind_prefix,
                 n,
                 w,
                 target_sum: s,
                 kind: 2,
             }
             .check_first_match();
+            if w == 512 {
+                assert_eq!(counter, 71);
+            }
         }
     }
 
