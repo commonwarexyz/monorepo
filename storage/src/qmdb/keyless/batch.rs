@@ -14,7 +14,6 @@ use crate::{
 use commonware_codec::EncodeShared;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
-use commonware_utils::iter::zip_eq;
 use std::sync::Arc;
 
 /// Strong ref to an ancestor [`MerkleizedBatch`] in the keyless-batch chain.
@@ -82,52 +81,31 @@ where
     }
 }
 
-/// Read the operation at `loc` from this batch's items or its retained ancestor items, or return
-/// `None` when the caller must read from the database.
+/// Read the operation at `loc` from this batch's items or its retained ancestor items.
 ///
-/// `loc` must be at or above the chain's recorded database boundary. The journal batch holds
-/// exactly the retained ancestors' chunks.
+/// `loc` must lie in `[batch.bounds.db.size, batch.bounds.tip.size)`. Every keyless batch appends
+/// its commit, so the journal batch holds one non-empty chunk per retained ancestor, oldest first.
+/// With this batch's own chunk they cover that range.
 fn read_chain_op<'a, F: Family, H: Hasher, V: ValueEncoding, S: Strategy>(
     batch: &'a MerkleizedBatch<F, H, V, S>,
     loc: u64,
-) -> Option<&'a Operation<F, V>>
+) -> &'a Operation<F, V>
 where
     Operation<F, V>: EncodeShared,
 {
-    // A chunk holds one batch's operations and ends at that batch's tip, so it covers the
-    // locations in `[end - items.len(), end)`.
-    let read = |end: u64, items: &'a [Operation<F, V>]| -> Option<&'a Operation<F, V>> {
-        let start = end - items.len() as u64;
-        (start..end)
-            .contains(&loc)
-            .then(|| &items[(loc - start) as usize])
-    };
-
-    // This batch's own chunk ends at its tip.
     let journal = &batch.journal_batch;
-    if let Some(op) = read(journal.size(), journal.items()) {
-        return Some(op);
-    }
-
-    // The parent's chunk is the newest retained ancestor chunk and ends at the parent's tip.
-    // Reads of a parent's appends are the common case, so check it before searching.
-    let ancestors = &batch.bounds.ancestors;
-    if let Some(parent) = ancestors.first()
-        && let Some(items) = journal.ancestor_items.last()
-        && let Some(op) = read(*parent.size, items)
-    {
-        return Some(op);
+    let base = *batch.bounds.base.size;
+    if loc >= base {
+        return &journal.items()[(loc - base) as usize];
     }
 
     // Ancestor tips are newest first, so the ancestors whose tip lies above `loc` form a prefix
-    // and the oldest of them owns `loc`. The journal keeps ancestor chunks oldest first and omits
-    // empty ones, so the owner's chunk is counted from the newest end. Either subtraction fails
-    // only for a location no retained chunk holds, and the database serves that location.
-    let index = ancestors
-        .partition_point(|state| loc < *state.size)
-        .checked_sub(1)?;
-    let chunk = journal.ancestor_items.len().checked_sub(index + 1)?;
-    read(*ancestors[index].size, journal.ancestor_items.get(chunk)?)
+    // and the oldest of them owns `loc`. Its chunk ends at its tip.
+    let ancestors = &batch.bounds.ancestors;
+    let newer = ancestors.partition_point(|state| loc < *state.size);
+    let items = &journal.ancestor_items[ancestors.len() - newer];
+    let start = *ancestors[newer - 1].size - items.len() as u64;
+    &items[(loc - start) as usize]
 }
 
 /// Return [`Error::BelowInactivityFloor`] for a read of `loc` below `floor`.
@@ -248,9 +226,8 @@ where
 
         if let Some(parent) = self.parent.as_ref()
             && loc_val >= parent.bounds.db.size
-            && let Some(op) = read_chain_op(parent, loc_val)
         {
-            return Ok(op.as_value().cloned());
+            return Ok(read_chain_op(parent, loc_val).as_value().cloned());
         }
 
         // Fall through to base DB.
@@ -283,42 +260,34 @@ where
         }
         super::db::check_locations(locs, self.size())?;
         check_floor(locs[0], self.floor(&*db))?;
-        let mut results = Vec::with_capacity(locs.len());
-        let mut db_indices = Vec::new();
-        let mut db_locs = Vec::new();
 
-        for (i, &loc) in locs.iter().enumerate() {
-            let loc_val = *loc;
-
-            // Check this batch's pending appends.
-            if loc_val >= self.base.size {
-                let idx = (loc_val - *self.base.size) as usize;
-                results.push(self.appends[idx].as_value().cloned());
-                continue;
-            }
-
-            // Check parent operation chain.
-            if let Some(parent) = self.parent.as_ref()
-                && loc_val >= parent.bounds.db.size
-                && let Some(op) = read_chain_op(parent, loc_val)
-            {
-                results.push(op.as_value().cloned());
-                continue;
-            }
-
-            // Need DB fallthrough, so record index for reassembly.
-            db_indices.push(i);
-            db_locs.push(loc);
-            results.push(None);
+        // The locations are strictly increasing, so they split into the database's, the parent
+        // chain's and this batch's pending appends, in that order.
+        let base = self.base.size;
+        let boundary = self
+            .parent
+            .as_ref()
+            .map_or(base, |parent| parent.bounds.db.size);
+        let chain = locs.partition_point(|loc| *loc < boundary);
+        let appends = locs.partition_point(|loc| *loc < base);
+        let mut results = if chain > 0 {
+            db.get_many(&locs[..chain]).await?
+        } else {
+            Vec::new()
+        };
+        results.reserve_exact(locs.len() - chain);
+        if let Some(parent) = self.parent.as_ref() {
+            results.extend(
+                locs[chain..appends]
+                    .iter()
+                    .map(|loc| read_chain_op(parent, **loc).as_value().cloned()),
+            );
         }
-
-        if !db_locs.is_empty() {
-            let db_results = db.get_many(&db_locs).await?;
-            for (slot, value) in zip_eq(db_indices, db_results) {
-                results[slot] = value;
-            }
-        }
-
+        results.extend(
+            locs[appends..]
+                .iter()
+                .map(|loc| self.appends[(**loc - *base) as usize].as_value().cloned()),
+        );
         Ok(results)
     }
 
@@ -491,10 +460,8 @@ where
         check_floor(loc, self.bounds.inactivity_floor)?;
         let loc_val = *loc;
 
-        if loc_val >= self.bounds.db.size
-            && let Some(op) = read_chain_op(self, loc_val)
-        {
-            return Ok(op.as_value().cloned());
+        if loc_val >= self.bounds.db.size {
+            return Ok(read_chain_op(self, loc_val).as_value().cloned());
         }
 
         // Fall through to base DB.
@@ -528,32 +495,20 @@ where
         }
         super::db::check_locations(locs, self.bounds.tip.size)?;
         check_floor(locs[0], self.bounds.inactivity_floor)?;
-        let mut results = Vec::with_capacity(locs.len());
-        let mut db_indices = Vec::new();
-        let mut db_locs = Vec::new();
 
-        for (i, &loc) in locs.iter().enumerate() {
-            let loc_val = *loc;
-
-            if loc_val >= self.bounds.db.size
-                && let Some(op) = read_chain_op(self, loc_val)
-            {
-                results.push(op.as_value().cloned());
-                continue;
-            }
-
-            db_indices.push(i);
-            db_locs.push(loc);
-            results.push(None);
-        }
-
-        if !db_locs.is_empty() {
-            let db_results = db.get_many(&db_locs).await?;
-            for (slot, value) in zip_eq(db_indices, db_results) {
-                results[slot] = value;
-            }
-        }
-
+        // The locations are strictly increasing, so the database's come first.
+        let chain = locs.partition_point(|loc| *loc < self.bounds.db.size);
+        let mut results = if chain > 0 {
+            db.get_many(&locs[..chain]).await?
+        } else {
+            Vec::new()
+        };
+        results.reserve_exact(locs.len() - chain);
+        results.extend(
+            locs[chain..]
+                .iter()
+                .map(|loc| read_chain_op(self, **loc).as_value().cloned()),
+        );
         Ok(results)
     }
 

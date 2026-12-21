@@ -2959,48 +2959,45 @@ where
 
     /// Find a cyclic neighbor in the diffs `read_diffs` yields, if one owns the query's span.
     fn find_cyclic_neighbor<const NEXT: bool>(&self, key: &K, db_size: Location<F>) -> Option<&K> {
-        // Diffs and their operation chunks are both visited newest first, so one cursor over the
-        // chunks serves every diff.
-        let mut chunks = self.chunks();
-        let find = |diff: &DiffSlice<K, F>| {
-            let end = diff.partition_point(|(candidate, _)| {
-                if NEXT {
-                    candidate <= key
-                } else {
-                    candidate < key
-                }
-            });
-
-            // Search below the query first, wrapping only when that side has no active entry.
-            // An earlier key cannot own the span past a later active key in this layer.
-            let loc = diff[..end]
-                .iter()
-                .rev()
-                .chain(diff[end..].iter().rev())
-                .find_map(|(_, entry)| entry.loc())?;
-
-            // Each diff's locations fall in its own chunk. A diff with no active entry returns
-            // before advancing the cursor, so skip ahead to the chunk holding this location.
-            let (base, items) = chunks
-                .find(|(base, _)| *loc >= *base)
-                .expect("retained diff must have retained operations");
-            let Operation::Update(data) = &items[(*loc - base) as usize] else {
-                unreachable!("an active diff entry must reference an update");
-            };
-
-            // Successor queries use [start, end). Predecessor queries use (start, end].
-            // Match the cyclic owner before the public methods suppress linear wraparound.
-            let bounds = if NEXT {
-                (Included(&data.key), Excluded(&data.next_key))
-            } else {
-                (Excluded(&data.key), Included(&data.next_key))
-            };
-            contains_cyclic(bounds, key).then_some(if NEXT { &data.next_key } else { &data.key })
-        };
-
         // Membership changes emit affected predecessors and created keys, so the newest
-        // matching layer owns the query's span in the final batch view.
-        self.read_diffs(db_size).find_map(find)
+        // matching layer owns the query's span in the final batch view. Each diff's locations
+        // fall in the chunk paired with it.
+        self.read_diffs(db_size)
+            .zip(self.chunks())
+            .find_map(|(diff, (base, items))| {
+                let end = diff.partition_point(|(candidate, _)| {
+                    if NEXT {
+                        candidate <= key
+                    } else {
+                        candidate < key
+                    }
+                });
+
+                // Search below the query first, wrapping only when that side has no active entry.
+                // An earlier key cannot own the span past a later active key in this layer.
+                let loc = diff[..end]
+                    .iter()
+                    .rev()
+                    .chain(diff[end..].iter().rev())
+                    .find_map(|(_, entry)| entry.loc())?;
+
+                let Operation::Update(data) = &items[(*loc - base) as usize] else {
+                    unreachable!("an active diff entry must reference an update");
+                };
+
+                // Successor queries use [start, end). Predecessor queries use (start, end].
+                // Match the cyclic owner before the public methods suppress linear wraparound.
+                let bounds = if NEXT {
+                    (Included(&data.key), Excluded(&data.next_key))
+                } else {
+                    (Excluded(&data.key), Included(&data.next_key))
+                };
+                contains_cyclic(bounds, key).then_some(if NEXT {
+                    &data.next_key
+                } else {
+                    &data.key
+                })
+            })
     }
 }
 
@@ -3049,6 +3046,10 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
 
     /// The operation chunks this batch holds, newest first, each with the location of its first
     /// operation: this batch's own operations, then its retained ancestors'.
+    ///
+    /// Every merkleized batch appends a commit, so each retained diff has a chunk, and the chunks
+    /// pair one for one with the diffs [`read_diffs`](Self::read_diffs) yields. The chunks can
+    /// outnumber those diffs once the database applies an ancestor.
     fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, U>])> {
         let mut base = *self.bounds.tip.size;
         iter::once(self.journal_batch.items())

@@ -185,16 +185,22 @@ impl<F: Family, D: Digest> Bounds<F, D> {
         db: &'a T,
         current: Commitment<F, D>,
     ) -> Result<Compatible<'a, T>, Error<F>> {
-        if current == self.tip || current == self.db || self.ancestors.contains(&current) {
+        if self.unapplied(current).is_some() {
             Ok(Compatible(db))
         } else {
             Err(Error::StaleRead)
         }
     }
 
-    /// Validate that this batch can be applied to the current database state.
-    pub(crate) fn validate_apply_to(&self, current: Commitment<F, D>) -> Result<(), Error<F>> {
-        validate_batch_applicable(current, self.db, self.ancestors.iter().copied())
+    /// Validate that this batch can be applied to the database at `current`, and return how many
+    /// of its retained ancestors that database has not applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StaleBatch`] unless `current` is the recorded database boundary or an
+    /// ancestor's tip.
+    pub(crate) fn validate_apply_to(&self, current: Commitment<F, D>) -> Result<usize, Error<F>> {
+        self.pending(current).ok_or(Error::StaleBatch)
     }
 
     /// Return how many batches of this chain, counting this batch and then its retained
@@ -206,32 +212,21 @@ impl<F: Family, D: Digest> Bounds<F, D> {
         if current == self.tip {
             return Some(0);
         }
+        self.pending(current).map(|pending| pending + 1)
+    }
+
+    /// Return how many of this batch's retained ancestors, newest first, a database at `current`
+    /// has not applied. Returns `None` when `current` is neither the recorded database boundary
+    /// nor an ancestor's tip.
+    ///
+    /// The base of a batch that retains no ancestor is the recorded database boundary, and the
+    /// base of any other batch is its newest ancestor's tip, so the base needs no separate check.
+    fn pending(&self, current: Commitment<F, D>) -> Option<usize> {
         if current == self.db {
-            return Some(self.ancestors.len() + 1);
+            return Some(self.ancestors.len());
         }
-        self.ancestors
-            .iter()
-            .position(|state| *state == current)
-            .map(|newer| newer + 1)
+        self.ancestors.iter().position(|state| *state == current)
     }
-}
-
-/// Validate that a batch can be applied to the database at the given [`Commitment`].
-///
-/// A batch is applicable if the database has not advanced since the batch was merkleized, or if
-/// it has advanced to one of the batch's ancestor [`Commitment`]s, given by `ancestors`.
-fn validate_batch_applicable<F: Family, D: Digest>(
-    current: Commitment<F, D>,
-    batch_db: Commitment<F, D>,
-    ancestors: impl IntoIterator<Item = Commitment<F, D>>,
-) -> Result<(), Error<F>> {
-    // A separate base check is unnecessary: the base of a batch that retains no ancestor is
-    // `batch_db`, and the base of any other batch is its first ancestor.
-    if current == batch_db || ancestors.into_iter().any(|state| state == current) {
-        return Ok(());
-    }
-
-    Err(Error::StaleBatch)
 }
 
 /// Validate that a batch can be merkleized against `db` at `current`. Returns the witness that
@@ -345,29 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_batch_applicable_accepts_valid_boundaries() {
-        let ancestors = [state(12, 12), state(16, 16)];
-        // Current matches the recorded DB state.
-        assert!(validate_batch_applicable::<F, D>(state(10, 1), state(10, 1), ancestors).is_ok());
-        // Current matches one of the ancestor states.
-        assert!(validate_batch_applicable::<F, D>(state(16, 16), state(10, 1), ancestors).is_ok());
-    }
-
-    #[test]
-    fn validate_batch_applicable_rejects_stale_batch() {
-        let ancestors = [state(12, 12), state(16, 16)];
-        let result = validate_batch_applicable::<F, D>(state(18, 18), state(10, 1), ancestors);
-        assert!(matches!(result, Err(Error::StaleBatch)));
-    }
-
-    #[test]
-    fn validate_batch_applicable_rejects_equal_size_sibling() {
-        let ancestors = [state(16, 16)];
-        let result = validate_batch_applicable::<F, D>(state(16, 99), state(10, 1), ancestors);
-        assert!(matches!(result, Err(Error::StaleBatch)));
-    }
-
-    #[test]
     fn compatible_accepts_own_states_only() {
         // Ancestors are newest-first, and the batch builds on the newest one's tip.
         let bounds = Bounds::<F, D> {
@@ -466,15 +438,43 @@ mod tests {
             ancestors: vec![state(12, 12)],
             inactivity_floor: loc(11),
         };
-        assert!(bounds.validate_apply_to(state(10, 1)).is_ok());
-        assert!(bounds.validate_apply_to(state(12, 12)).is_ok());
+        // The recorded boundary leaves the ancestor pending, and its tip leaves none.
+        assert_eq!(bounds.validate_apply_to(state(10, 1)).unwrap(), 1);
+        assert_eq!(bounds.validate_apply_to(state(12, 12)).unwrap(), 0);
 
+        // Foreign states are stale, including a sibling at a size the chain reaches.
         let result = bounds.validate_apply_to(state(11, 11));
+        assert!(matches!(result, Err(Error::StaleBatch)));
+        let result = bounds.validate_apply_to(state(12, 99));
+        assert!(matches!(result, Err(Error::StaleBatch)));
+        let result = bounds.validate_apply_to(state(16, 16));
         assert!(matches!(result, Err(Error::StaleBatch)));
 
         // The batch's own tip is readable but not applicable, since an applied batch cannot be
         // applied again.
         let result = bounds.validate_apply_to(state(14, 14));
         assert!(matches!(result, Err(Error::StaleBatch)));
+    }
+
+    /// A batch from `to_batch` is the database's own state: its tip is its recorded boundary.
+    #[test]
+    fn view_at_the_database_state_has_nothing_pending() {
+        let view = Bounds::<F, D>::from_db(state(10, 1), loc(4));
+
+        // Reads, applies and merkleizes a child at the view's state, with nothing to apply.
+        assert!(view.compatible(&(), state(10, 1)).is_ok());
+        assert_eq!(view.validate_apply_to(state(10, 1)).unwrap(), 0);
+        let (_, ancestors) = merkleizable(&(), state(10, 1), view.tip, Some(&view)).unwrap();
+        assert!(ancestors.is_empty());
+
+        // Any other state is stale.
+        assert!(matches!(
+            view.compatible(&(), state(10, 2)),
+            Err(Error::StaleRead)
+        ));
+        assert!(matches!(
+            view.validate_apply_to(state(11, 1)),
+            Err(Error::StaleBatch)
+        ));
     }
 }

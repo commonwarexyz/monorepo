@@ -410,7 +410,10 @@ where
     /// [`Self::apply_batch`] runs the same validation but consumes the database when it
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
     pub fn validate_batch(&self, batch: &MerkleizedBatch<F, H, O, S>) -> Result<(), Error<F>> {
-        batch.bounds.validate_apply_to(self.commitment())
+        batch
+            .bounds
+            .validate_apply_to(self.commitment())
+            .map(|_| ())
     }
 
     /// Apply a merkleized batch to the database, journaling a pending compact-sync import first.

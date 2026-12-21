@@ -419,7 +419,10 @@ where
         &self,
         batch: &batch::MerkleizedBatch<F, H, V, S>,
     ) -> Result<(), Error<F>> {
-        batch.bounds.validate_apply_to(self.commitment())
+        batch
+            .bounds
+            .validate_apply_to(self.commitment())
+            .map(|_| ())
     }
 
     /// Apply a [`batch::MerkleizedBatch`] to the database.

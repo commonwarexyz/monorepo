@@ -689,12 +689,19 @@ mod tests {
                     );
                     let (locations, values): (Vec<_>, Vec<_>) = expected.into_iter().unzip();
 
-                    // Reads stay exact with every handle held, after the held handles are
-                    // dropped, and after the leaf is applied.
-                    for phase in 0..3 {
+                    // Reads stay exact with every handle held, after an ancestor the leaf
+                    // retains is applied, after the held handles are dropped, and after the leaf
+                    // is applied.
+                    for phase in 0..4 {
                         if phase == 1 {
-                            held.clear();
+                            // The database then holds locations the leaf also retains.
+                            let ancestor = Arc::clone(&held[held.len() - 3]);
+                            db = db.apply_batch(ancestor).await.unwrap();
+                            let size = db.bounds().end;
+                            assert!(size > leaf.bounds.db.size && size < leaf.bounds.base.size);
                         } else if phase == 2 {
+                            held.clear();
+                        } else if phase == 3 {
                             db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
                         }
                         let child = leaf.new_batch();
