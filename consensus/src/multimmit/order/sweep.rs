@@ -494,7 +494,7 @@ fn truncate_at(deltas: &[u64], halting: impl Iterator<Item = bool>) -> Truncatio
 /// Checks that `base` and `target` are frontiers of the same chains and that `target` dominates
 /// `base`.
 fn validate_monotone<D: Digest>(base: &[BlockRef<D>], target: &[BlockRef<D>]) -> Result<(), Error> {
-    Frontier::new(target.to_vec())?.dominates(&Frontier::new(base.to_vec())?)?;
+    Frontier::validate_monotone(base, target)?;
     Ok(())
 }
 
