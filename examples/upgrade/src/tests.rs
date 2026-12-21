@@ -897,6 +897,16 @@ fn restart(seed: u64, plan: Plan, era: Era, behind: Era) {
         assert!(committees.contains(&Committee::FnDsa));
         assert!(committees.contains(&behind.committee()));
 
+        // Wait until it processes a block finalized after it restarted, which it receives only
+        // once it has registered its peer sets. It refuses every dial before then, and the
+        // observer would settle on the next pair it tries.
+        let tip = [0, 1, 2]
+            .iter()
+            .map(|&index| world.tip(index))
+            .max()
+            .unwrap();
+        world.reach(&[RESTARTED], tip + 1).await;
+
         // Start the observer where it can dial only the restarted validator. The validator
         // answers under the pair of the era the observer is in, which only an earlier set
         // names, and serves it every block it missed.
