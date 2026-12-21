@@ -82,12 +82,12 @@ const BEHIND_JOIN_EPOCH: u64 = 3;
 /// side can dial.
 ///
 /// ```text
-///   reach        the node listens on         the peer sets of the node name
-///   Both         the port its peers dial     the port every peer listens on
-///   Dials        a port no peer set names    the port every peer listens on
-///   DialsVoters  a port no peer set names    validators as primary, observers as secondary
-///   Listens      the port its peers dial     ports nobody listens on
-///   DialsOne(p)  a port no peer set names    the port p listens on now, no other
+///   reach            the node listens on         the peer sets of the node name
+///   Both             the port its peers dial     the port every peer listens on
+///   Dials            a port no peer set names    the port every peer listens on
+///   DialsValidators  a port the observer dials   validators as primary, observers as secondary
+///   Listens          the port its peers dial     ports nobody listens on
+///   DialsOne(p)      a port no peer set names    the port p listens on now, no other
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reach {
@@ -95,8 +95,8 @@ enum Reach {
     Both,
     /// The node dials its peers. They cannot dial it.
     Dials,
-    /// The node dials only validators. An observer can dial its unlisted port.
-    DialsVoters,
+    /// The node dials only validators and accepts connections from the observer.
+    DialsValidators,
     /// The peers of the node dial it. It cannot dial them.
     Listens,
     /// The node dials one peer. No other connection of the node can form.
@@ -108,7 +108,7 @@ const fn named(index: u64) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9_000 + index as u16)
 }
 
-/// Returns a port no peer set names, for the `run`-th run of the node at position `index`.
+/// Each run gets a fresh port outside the default peer sets.
 fn unnamed(index: u64, run: u64) -> SocketAddr {
     let port = 9_100 + 10 * u16::try_from(run).unwrap() + index as u16;
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
@@ -218,11 +218,11 @@ impl World {
         self.runs[index as usize] += 1;
         let listen = match reach {
             Reach::Both | Reach::Listens => named(index),
-            Reach::Dials | Reach::DialsVoters | Reach::DialsOne(_) => unnamed(index, run),
+            Reach::Dials | Reach::DialsValidators | Reach::DialsOne(_) => unnamed(index, run),
         };
         let network = match reach {
             Reach::Both | Reach::Dials => self.network(named),
-            Reach::DialsVoters => {
+            Reach::DialsValidators => {
                 let mut network = self.network(named);
                 network.secondary_observers = true;
                 network
@@ -912,7 +912,7 @@ fn restart(seed: u64, plan: Plan, era: Era, behind: Era) {
         // reserves the observer and can cause lookup to refuse the incoming handshake.
         world.stop(RESTARTED).await;
         let answered = world.handshakes(RESTARTED, OBSERVER, Role::Listener, behind);
-        world.launch(RESTARTED, Reach::DialsVoters).await;
+        world.launch(RESTARTED, Reach::DialsValidators).await;
         world.wait_for_peer_sets(RESTARTED, plan.start(era)).await;
 
         // The certificates it stored before the restart still decode as the committee of
@@ -1064,7 +1064,7 @@ fn nodes_ahead_fall_back_across_the_entry_change() {
 /// it under the old keys.
 #[test]
 fn restart_after_the_key_change_registers_the_tracked_window() {
-    restart(27, KEY_CHANGE_PLAN, Era::Rekeyed, Era::FnDsa);
+    restart(0, KEY_CHANGE_PLAN, Era::Rekeyed, Era::FnDsa);
 }
 
 /// Checks that a validator restarted after the entry change registers its tracked window again:
