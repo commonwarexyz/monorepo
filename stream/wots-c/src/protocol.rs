@@ -6,6 +6,7 @@ use commonware_codec::{
 use commonware_cryptography::{
     PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake, transcript::Transcript,
 };
+use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::{
     ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, LABEL_LEN, Label, PublicKey,
     SEED_LEN, Variant, WotsCBlake3W256Balanced,
@@ -188,7 +189,7 @@ impl<V: Variant> Offer<V> {
         namespace: &[u8],
         dialer: &P,
         listener: &P,
-    ) -> Transcript {
+    ) -> Transcript<Blake3> {
         // Equal-width profiles can still have different target sums.
         let params = const { chain_parameters::<V>() };
         let mut transcript = handshake::start_transcript(namespace, PROTOCOL, params.as_slice());
@@ -290,7 +291,7 @@ fn timestamp_within_bound(now_ms: u64, peer_ms: u64, bound: Duration) -> bool {
     now_ms.abs_diff(peer_ms) <= bound.as_millis_u64()
 }
 
-fn derive_direction_namespaces(transcript: &Transcript) -> (Vec<u8>, Vec<u8>) {
+fn derive_direction_namespaces(transcript: &Transcript<Blake3>) -> (Vec<u8>, Vec<u8>) {
     let session = transcript.fork(SESSION_ID_DOMAIN).summarize();
     (
         union(DIR_D2L_PREFIX, session.as_ref()),
@@ -837,7 +838,7 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{Blake3, ed25519};
+    use commonware_cryptography::ed25519;
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
     use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
     use commonware_math::algebra::Random;
