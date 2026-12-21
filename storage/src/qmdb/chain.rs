@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn bounds_validates_apply_to_current_state() {
         let bounds = Bounds::<F, D> {
-            base: state(10, 1),
+            base: state(12, 12),
             db: state(10, 1),
             tip: state(14, 14),
             ancestors: vec![state(12, 12)],

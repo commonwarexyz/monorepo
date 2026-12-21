@@ -2016,10 +2016,10 @@ where
 
         // A batch built on the database merkleizes only against the database at that state, so the
         // database's floor and active keys are the ones the batch builds on.
-        let (base_inactivity_floor_loc, base_active_keys) = match &parent {
-            Some(parent) => (parent.bounds.inactivity_floor, parent.total_active_keys),
-            None => (db.inactivity_floor_loc, db.active_keys),
-        };
+        let (base_inactivity_floor_loc, base_active_keys) = parent.as_ref().map_or_else(
+            || (db.inactivity_floor_loc, db.active_keys),
+            |parent| (parent.bounds.inactivity_floor, parent.total_active_keys),
+        );
         let merkleizer = Merkleizer {
             journal_batch: self.journal_batch,
             parent,

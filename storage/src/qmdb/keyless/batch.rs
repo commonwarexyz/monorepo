@@ -86,10 +86,10 @@ where
 /// `loc` must lie in `[batch.bounds.db.size, batch.bounds.tip.size)`. Every keyless batch appends
 /// its commit, so the journal batch holds one non-empty chunk per retained ancestor, oldest first.
 /// With this batch's own chunk they cover that range.
-fn read_chain_op<'a, F: Family, H: Hasher, V: ValueEncoding, S: Strategy>(
-    batch: &'a MerkleizedBatch<F, H, V, S>,
+fn read_chain_op<F: Family, H: Hasher, V: ValueEncoding, S: Strategy>(
+    batch: &MerkleizedBatch<F, H, V, S>,
     loc: u64,
-) -> &'a Operation<F, V>
+) -> &Operation<F, V>
 where
     Operation<F, V>: EncodeShared,
 {
@@ -270,11 +270,7 @@ where
             .map_or(base, |parent| parent.bounds.db.size);
         let chain = locs.partition_point(|loc| *loc < boundary);
         let appends = locs.partition_point(|loc| *loc < base);
-        let mut results = if chain > 0 {
-            db.get_many(&locs[..chain]).await?
-        } else {
-            Vec::new()
-        };
+        let mut results = db.get_many(&locs[..chain]).await?;
         results.reserve_exact(locs.len() - chain);
         if let Some(parent) = self.parent.as_ref() {
             results.extend(
@@ -498,11 +494,7 @@ where
 
         // The locations are strictly increasing, so the database's come first.
         let chain = locs.partition_point(|loc| *loc < self.bounds.db.size);
-        let mut results = if chain > 0 {
-            db.get_many(&locs[..chain]).await?
-        } else {
-            Vec::new()
-        };
+        let mut results = db.get_many(&locs[..chain]).await?;
         results.reserve_exact(locs.len() - chain);
         results.extend(
             locs[chain..]
