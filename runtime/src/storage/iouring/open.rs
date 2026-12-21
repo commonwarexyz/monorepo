@@ -334,7 +334,10 @@ impl Shared {
         if let Some(send) = start {
             let shared = self.clone();
             let submitted = self.pool().submit(move || {
-                let direct = open_direct(&shared.direct, &shared).is_some();
+                let direct = shared
+                    .pool()
+                    .retry_open(|| open_direct(&shared.direct, &shared).map_err(Into::into))
+                    .is_ok_and(|file| file.is_some());
 
                 // A transient failure leaves the descriptor undecided. The
                 // next read can retry as soon as this attempt finishes.

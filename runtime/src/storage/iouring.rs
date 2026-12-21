@@ -288,7 +288,9 @@ impl Storage {
         let path = self.storage_directory.join(partition);
         if let Some(name) = name {
             // Open the directory for the sync below before the blob can take a descriptor.
-            let dir = open_partition_dir(&path, partition, name)?;
+            let dir = self
+                .pool
+                .retry_open(|| open_partition_dir(&path, partition, name))?;
 
             // Distinguish a missing blob from other filesystem failures.
             *unlinked =
@@ -310,7 +312,7 @@ impl Storage {
 
         // Retire the removed names before the directory sync makes the removal durable.
         self.pending.forget(partition, None);
-        sync_dir(&self.storage_directory)
+        self.pool.retry_open(|| sync_dir(&self.storage_directory))
     }
 }
 
@@ -350,23 +352,25 @@ impl crate::Storage for Storage {
                         .truncate(false)
                         .open(&path)
                 };
-                let mut file = match open() {
-                    Err(error) => {
-                        // A path error can originate in either the partition or
-                        // the blob. Check the parent before classifying it, but
-                        // only retry an open that could have missed the directory.
-                        fs::create_dir_all(parent)
-                            .map_err(|_| Error::PartitionCreationFailed(partition.into()))?;
-                        if error.kind() == ErrorKind::NotFound {
-                            open()
-                        } else {
-                            Err(error)
+                let mut file = storage.pool.retry_open(|| {
+                    match open() {
+                        Err(error) => {
+                            // A path error can originate in either the partition or
+                            // the blob. Check the parent before classifying it, but
+                            // only retry an open that could have missed the directory.
+                            fs::create_dir_all(parent)
+                                .map_err(|_| Error::PartitionCreationFailed(partition.into()))?;
+                            if error.kind() == ErrorKind::NotFound {
+                                open()
+                            } else {
+                                Err(error)
+                            }
                         }
+                        Ok(file) => Ok(file),
                     }
-                    Ok(file) => Ok(file),
-                }
-                .map_err(|error| {
-                    Error::BlobOpenFailed(partition.into(), hex(name), error.into())
+                    .map_err(|error| {
+                        Error::BlobOpenFailed(partition.into(), hex(name), error.into())
+                    })
                 })?;
 
                 let raw_len = file.metadata()?.len();
@@ -396,8 +400,10 @@ impl crate::Storage for Storage {
                         // never re-runs these). The storage directory is synced unconditionally:
                         // the partition directory existing in the namespace does not imply its
                         // entry is durable.
-                        sync_dir(parent)?;
-                        sync_dir(&storage.storage_directory)?;
+                        storage.pool.retry_open(|| sync_dir(parent))?;
+                        storage
+                            .pool
+                            .retry_open(|| sync_dir(&storage.storage_directory))?;
 
                         // Retain a creation failure until the blob is removed or recreated.
                         create_header(&mut file, &storage.blob_layouts, &versions, &generation)
@@ -459,9 +465,11 @@ impl crate::Storage for Storage {
             let path = storage.storage_directory.join(partition);
 
             // Distinguish missing partitions from other filesystem failures.
-            let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
-                ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-                _ => error.into(),
+            let entries = storage.pool.retry_open(|| {
+                fs::read_dir(&path).map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
+                    _ => error.into(),
+                })
             })?;
 
             let mut blobs = Vec::new();

@@ -5,9 +5,9 @@
 //! work, including predecessor flushes and closes, needs no turn.
 //!
 //! Foreground jobs and deferred closes alternate when both are ready.
-//! Limit background reclamation so it cannot occupy every worker. An
-//! open also retires one queued file before acquiring another descriptor.
-//! A burst may still retain descriptors until the close queue drains.
+//! At most two workers take queued closes at a time. A foreground job
+//! can also close files itself. When descriptors run out, it can reclaim
+//! a queued file without waiting for another worker.
 //!
 //! Threads own only the queue. Dropping the last pool handle can happen
 //! on a ring worker, so it signals the threads without joining them.
@@ -217,14 +217,37 @@ impl Pool {
         Ok(())
     }
 
-    /// Opening a file must not let a stream of open/drop pairs accumulate
-    /// descriptors behind slow closes. Take one from the back, leaving the
-    /// oldest files to the background workers. Run it outside the lock.
+    /// Keep a stream of opens and drops from outrunning the closers.
+    /// Leave files to the background workers while they have capacity.
     pub(super) fn before_open(&self) {
-        let close = self.0.state.lock().closes.pop_back();
-        if let Some(close) = close {
-            close();
+        let mut state = self.0.state.lock();
+        if state.closes.len() <= self.0.close_limit - state.closing {
+            return;
         }
+
+        let close = state.closes.pop_back().unwrap();
+        drop(state);
+        close();
+    }
+
+    /// Give a failed descriptor acquisition one more chance after
+    /// reclaiming a queued file. Never wait for a closer, retry a mutation
+    /// or repeat a failed sync.
+    pub(super) fn retry_open<T>(
+        &self,
+        mut open: impl FnMut() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let result = open();
+        if let Err(Error::Io(error) | Error::BlobOpenFailed(_, _, error)) = &result
+            && matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+        {
+            let close = self.0.state.lock().closes.pop_back();
+            if let Some(close) = close {
+                close();
+                return open();
+            }
+        }
+        result
     }
 
     /// A blob can outlive the runner. Keep one worker for its eventual
@@ -415,6 +438,34 @@ mod tests {
             receive.await.unwrap();
             release
         }
+    }
+
+    /// Reclaim only on descriptor exhaustion. The retry can reenter
+    /// the queue and cannot loop even if another caller takes the slot.
+    #[test]
+    fn test_descriptor_pressure_retries_only_the_open() {
+        let pool = Pool::start(1, TIMEOUT);
+        let release = futures::executor::block_on(pool.pause());
+
+        for code in [libc::EIO, libc::EMFILE, libc::ENFILE] {
+            let (send, closed) = mpsc::channel::<()>();
+            pool.opened();
+            pool.close(send);
+
+            let mut attempts = 0;
+            let result: Result<(), Error> = pool.retry_open(|| {
+                attempts += 1;
+                if attempts == 2 {
+                    assert_eq!(closed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+                }
+                Err(io::Error::from_raw_os_error(code).into())
+            });
+            assert!(matches!(result, Err(Error::Io(error)) if error.raw_os_error() == Some(code)));
+            assert_eq!(attempts, if code == libc::EIO { 1 } else { 2 });
+        }
+
+        release.send(()).unwrap();
+        pool.shutdown();
     }
 
     /// A failed start must return its slot. The resident can pick up

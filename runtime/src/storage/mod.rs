@@ -32,12 +32,12 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             /// it reaches the same inode after the name is removed or reused. The open blocks the
             /// caller. When the filesystem rejects direct I/O for this file, `direct` remembers the
             /// rejection and every call returns `None`. Any other failure, such as a descriptor
-            /// limit or a permission change, returns `None` and leaves `direct` empty for the next
+            /// limit or a permission change, returns the error and leaves `direct` empty for the next
             /// call to try again.
             pub(crate) fn open_direct<'a>(
                 direct: &'a OnceCell<Option<File>>,
                 file: &File,
-            ) -> Option<&'a File> {
+            ) -> io::Result<Option<&'a File>> {
                 direct
                     .get_or_try_init(|| {
                         match std::fs::OpenOptions::new()
@@ -49,8 +49,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
                             result => result.map(Some),
                         }
                     })
-                    .ok()?
-                    .as_ref()
+                    .map(Option::as_ref)
             }
 
             /// Make what a prior process wrote crash-durable before any storage structure reads by
