@@ -18,7 +18,7 @@ use rstest::rstest;
 
 type Layout = TreeLayout<2, 3>;
 type TestScheme = Scheme<ed25519::PublicKey, WotsCBlake3W16, Layout, ed25519::PrivateKey>;
-type Light = LightVerifier<ed25519::PublicKey, WotsCBlake3W16, Layout, ed25519::PrivateKey>;
+type Light = LightVerifier<ed25519::PublicKey, WotsCBlake3W16, Layout, ed25519::PublicKey>;
 
 const EPOCH: Epoch = Epoch::new(7);
 const NS: &[u8] = b"simplex-fallback-test";
@@ -211,7 +211,7 @@ fn valid_signatures_under_the_wrong_key_are_rejected() {
             )
             .unwrap_err();
         assert_eq!(checked.invalid, [bad.signer]);
-        assert_eq!(checked.verified, [good.clone()]);
+        assert_eq!(checked.verified, std::slice::from_ref(&good));
 
         // Raw assembly has no subject. Only verification can identify a wrong key.
         for inputs in [
@@ -379,7 +379,7 @@ fn counter_counts_each_identity_once_across_both_schemes() {
         signature: Proof::Fallback(other.signature.get().unwrap().clone()).into(),
     };
     assert!(matches!(
-        verifier.assemble(non_empty![a.clone(), b.clone(), duplicate.clone(), c.clone()], &Sequential),
+        verifier.assemble(non_empty![a.clone(), b, duplicate, c.clone()], &Sequential),
         Err(AssemblyError::DuplicateSigner(i)) if i == a.signer
     ));
     assert!(matches!(

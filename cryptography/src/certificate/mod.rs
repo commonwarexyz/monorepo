@@ -1338,7 +1338,7 @@ mod tests {
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{
-        N3f1, TestRng, TryCollect, Widen, non_empty,
+        N3f1, N5f1, TestRng, TryCollect, Widen, non_empty,
         ordered::{BiMap, Quorum as _, Set},
         test_rng,
     };
@@ -1530,6 +1530,23 @@ mod tests {
             .collect();
         let verifier = Ed25519Scheme::verifier(NAMESPACE, participants);
         (signers, verifier)
+    }
+
+    #[test]
+    fn individual_certificate_verifies_against_borrowed_keys() {
+        // Three of four signatures suffice under N3f1. N5f1 requires all four.
+        let (schemes, verifier) = setup_ed25519(4);
+        let keys = BiMap::from(verifier.participants().clone());
+        let namespace = NAMESPACE.to_vec();
+        let certificate = make_certificate(&schemes[..3], SUBJECT.message);
+        assert!(certificate.verify::<N3f1, _>(&keys, &namespace, SUBJECT));
+        assert!(!certificate.verify::<N5f1, _>(&keys, &namespace, SUBJECT));
+        assert!(!certificate.verify::<N3f1, _>(&keys, &namespace, OTHER_SUBJECT));
+
+        // An empty bitmap and roster agree on length but cannot certify a subject.
+        let empty = individual::Certificate::<Signature>::new(Signers::new(0, []).unwrap(), vec![]);
+        let keys = BiMap::<u32, crate::ed25519::PublicKey>::default();
+        assert!(!empty.verify::<N3f1, _>(&keys, &namespace, SUBJECT));
     }
 
     /// Signers report a signing membership, members report a non-signing one at their
