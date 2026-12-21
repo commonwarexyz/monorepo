@@ -329,6 +329,30 @@ fn registration_requires_a_matching_full_tree_and_fallback_key() {
 }
 
 #[test]
+fn lazy_attestations_keep_adjacent_signatures_separate() {
+    let Fixture {
+        schemes, verifier, ..
+    } = committee();
+    let wots = schemes[0].sign(timeout(8)).unwrap();
+    let fallback = schemes[0].sign(timeout(9)).unwrap();
+
+    // Corrupt the slot without changing the first signature's width.
+    //
+    //   signer | tag 0 | slot | WOTS+C | path | signer | tag 1 | fallback
+    let slot = wots.signer.encode_size() + 1;
+    let mut bytes = (wots, fallback).encode_mut();
+    bytes[slot..slot + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+
+    // Framing succeeds. Only the first signature fails to decode.
+    let (first, second) =
+        <(Attestation<TestScheme>, Attestation<TestScheme>)>::decode(bytes.freeze()).unwrap();
+    let mut rng = test_rng();
+    assert!(first.signature.get().is_none());
+    assert!(!verifier.verify_attestation(&mut rng, timeout(8), &first, &Sequential));
+    assert!(verifier.verify_attestation(&mut rng, timeout(9), &second, &Sequential));
+}
+
+#[test]
 fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     type DefaultScheme = Scheme<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<2, 0>>;
     let Fixture {
@@ -349,6 +373,7 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
         let truncated = encoded.slice(..encoded.len() - 1);
         assert!(Attestation::<DefaultScheme>::decode(truncated).is_err());
         let decoded = Attestation::<DefaultScheme>::decode(encoded).unwrap();
+        assert_eq!(decoded.signature.encode_inline_size(), 0);
         assert_eq!(decoded, vote.attestation);
         let cert = verifier.assemble(non_empty![decoded], &Sequential).unwrap();
         assert!(verifier.verify_certificate(&mut rng, timeout(view), &cert, &Sequential));
@@ -357,6 +382,7 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     }
 
     // An unknown tag must fail before decoding a payload.
+    assert!(Attestation::<DefaultScheme>::decode(bytes::Bytes::from_static(&[0, 2])).is_err());
     assert!(
         <DefaultScheme as CertificateScheme>::Signature::decode(bytes::Bytes::from_static(&[2]))
             .is_err()

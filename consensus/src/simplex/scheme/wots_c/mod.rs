@@ -17,10 +17,20 @@
 pub mod fallback;
 
 use crate::simplex::{scheme::Namespace, types::Subject};
+use commonware_codec::{Buf, Error};
 use commonware_cryptography_wots_c::impl_certificate_wots_c;
 use commonware_utils::N3f1;
 
 impl_certificate_wots_c!(Subject<'a, D>, Namespace, N3f1);
+
+// The one-byte tag indexes the fixed payload widths in wire order.
+fn proof_size(buf: &impl Buf, widths: &[usize]) -> Result<usize, Error> {
+    let tag = *buf.chunk().first().ok_or(Error::EndOfBuffer)?;
+    let width = widths
+        .get(usize::from(tag))
+        .ok_or(Error::InvalidEnum(tag))?;
+    width.checked_add(1).ok_or(Error::EndOfBuffer)
+}
 
 #[cfg(feature = "mocks")]
 pub use mocks::fixture;
