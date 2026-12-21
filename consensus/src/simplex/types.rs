@@ -2449,15 +2449,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simplex::{
-        quorum,
-        scheme::{
-            Scheme, bls12381_multisig,
-            bls12381_threshold::{
-                standard as bls12381_threshold_std, vrf as bls12381_threshold_vrf,
-            },
-            ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
-        },
+    use crate::simplex::scheme::{
+        Scheme, bls12381_multisig,
+        bls12381_threshold::{standard as bls12381_threshold_std, vrf as bls12381_threshold_vrf},
+        ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
     };
     use commonware_codec::{Decode, DecodeExt, Encode};
     use commonware_cryptography::{
@@ -3086,17 +3081,17 @@ mod tests {
     {
         let mut rng = test_rng();
         let fixture = fixture(&mut rng, NAMESPACE, 5);
-        let participant_count =
-            u32::try_from(fixture.schemes.len()).expect("participant count exceeds u32::MAX");
-        let quorum_size = quorum(participant_count);
-        let subquorum = usize::try_from(quorum_size - 1).expect("quorum exceeds usize::MAX");
-        assert!(quorum_size > 1, "test requires quorum larger than one");
+        let quorum_size = fixture.verifier.participants().quorum::<N3f1>();
+        assert!(
+            quorum_size > 1,
+            "the quorum must contain at least two signers"
+        );
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(5));
         let notarizes: Vec<_> = fixture
             .schemes
             .iter()
-            .take(subquorum)
+            .take((quorum_size - 1) as usize)
             .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
             .collect();
 

@@ -791,8 +791,6 @@ pub mod scheme;
 pub mod types;
 
 use crate::types::{TermLength, View, ViewDelta};
-#[cfg(test)]
-use commonware_utils::{Faults, N3f1, NZU32};
 
 /// Defines term boundaries and optimistic lookahead.
 ///
@@ -1014,12 +1012,6 @@ cfg_if::cfg_if! {
 #[cfg(any(test, feature = "mocks"))]
 pub mod mocks;
 
-/// Convenience alias for [`N3f1::quorum`].
-#[cfg(test)]
-pub(crate) fn quorum(n: u32) -> u32 {
-    N3f1::quorum(NZU32!(n))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,10 +1069,10 @@ mod tests {
         telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{
-        NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng, Widen,
+        Faults, N3f1, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng, Widen,
         channel::{fallible::OneshotExt as _, oneshot},
         non_empty,
-        ordered::Set,
+        ordered::{Quorum as _, Set},
         probability,
         sync::Mutex,
         test_rng,
@@ -1457,7 +1449,6 @@ mod tests {
     {
         // Create context
         let n = 5;
-        let quorum = quorum(n) as usize;
         let required_containers = View::new(100);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
@@ -1470,6 +1461,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
             let strategy = strategy(&mut context);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
@@ -1777,7 +1769,6 @@ mod tests {
         // First let a quorum finalize beyond genesis so the joiner has a real
         // floor certificate and existing tip to catch.
         let n = 5;
-        let active_count = quorum(n) as usize;
         let initial_tip_target = View::new(15);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(5);
@@ -1790,6 +1781,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let active_count = schemes[0].participants().quorum::<N3f1>() as usize;
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -3446,7 +3438,6 @@ mod tests {
     {
         // Create context
         let n = 5;
-        let quorum = quorum(n) as usize;
         let required_containers = View::new(100);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(11);
@@ -3460,6 +3451,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -5322,7 +5314,7 @@ mod tests {
             );
             context.sleep(Duration::from_millis(1)).await;
 
-            let quorum = quorum(n) as usize;
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
             let notarization = |view: View, parent: View, payload: &[u8]| {
                 let proposal =
                     Proposal::new(Round::new(epoch, view), parent, Sha256::hash(&[payload]));
@@ -6865,8 +6857,6 @@ mod tests {
 
         // Create context
         let n = 10;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 7);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -6878,6 +6868,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 7);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -7330,8 +7322,6 @@ mod tests {
         L::Elector: Elector<S, Mode = Scheduled>,
     {
         let n = 4;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 3);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -7342,6 +7332,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 3);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -7541,8 +7533,6 @@ mod tests {
         L::Elector: Elector<S, Mode = Scheduled>,
     {
         let n = 4;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 3);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -7553,6 +7543,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 3);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -7757,8 +7749,6 @@ mod tests {
         L::Elector: Elector<S, Mode = Scheduled>,
     {
         let n = 4;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 3);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -7769,6 +7759,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 3);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -7997,8 +7989,6 @@ mod tests {
         L::Elector: Elector<S, Mode = Scheduled>,
     {
         let n = 4;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 3);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -8009,6 +7999,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 3);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
