@@ -18,11 +18,14 @@
 //!   but can't be used by an external observer.
 //!
 //! [`Attester::is_attributable`](commonware_cryptography::certificate::Attester::is_attributable)
-//! tells callers whether they can share evidence. [`reporter::AttributableReporter`]
-//! filters out votes and fault proofs that cannot be attributed. It can also verify
-//! peer activity before forwarding it.
-//! To observe all exported activity, implement [`crate::Reporter`] directly. Votes below
-//! the activity window are dropped before reporting. See [`crate::simplex::types::Activity`].
+//! indicates whether a third party can verify evidence against a signer.
+//! [`reporter::AttributableReporter`] can verify peer activity before forwarding it.
+//! It drops votes and fault proofs that cannot be attributed to a signer.
+//!
+//! Implement [`crate::Reporter`] directly to observe all exported [activity].
+//! Simplex drops votes below the activity window before reporting them.
+//!
+//! [activity]: crate::simplex::types::Activity
 //!
 //! # Verifiers and Schemes
 //!
@@ -35,6 +38,7 @@
 //!   hold a certificate           Verifier
 //!   verify a typed certificate   CertificateVerifier<D>
 //!   verify a vote                CertificateVerifier<D> + Attester
+//!   sign a vote                  CertificateVerifier<D> + StatefulSigner
 //!   run standard marshal         CertificateVerifier<D> + epoch decoder
 //!   run coding marshal           CertificateVerifier<D> + epoch decoder + Roster
 //!   run the voting engine        Scheme<D>

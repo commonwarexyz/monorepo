@@ -257,9 +257,9 @@ where
 
     /// Number of views behind the finalized tip to track for recent activity.
     ///
-    /// The [journal](crate::simplex#persistence) keeps the section containing the oldest active
-    /// view and all later sections. A counter signer also retains the prefix back to the vote that
-    /// spent its highest slot if that vote is older.
+    /// The [journal](crate::simplex#persistence) keeps the oldest active view's section and
+    /// all later sections. If a signer needs an older vote for recovery, retention starts
+    /// at that vote's section.
     pub view_retention: ViewDelta,
 
     /// Policy governing whether `nullify(v)` may be broadcast before the normal round deadlines.

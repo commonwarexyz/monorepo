@@ -1470,8 +1470,7 @@ mod tests {
     fn test_certificate_rejects_duplicate_signers<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, _, _) = setup_signers::<V>(&mut rng, 4);
-        let quorum = usize::try_from(schemes[0].participants().quorum::<N3f1>())
-            .expect("quorum exceeds usize::MAX");
+        let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
         let mut attestations: Vec<_> = schemes
             .iter()
             .take(quorum)
@@ -1501,8 +1500,7 @@ mod tests {
     fn test_certificate_rejects_unknown_signer<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, _, _) = setup_signers::<V>(&mut rng, 4);
-        let quorum = usize::try_from(schemes[0].participants().quorum::<N3f1>())
-            .expect("quorum exceeds usize::MAX");
+        let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
         let mut attestations: Vec<_> = schemes
             .iter()
             .take(quorum)
@@ -1534,8 +1532,7 @@ mod tests {
     fn test_certificate_rejects_malformed_signature<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, _, _) = setup_signers::<V>(&mut rng, 4);
-        let quorum = usize::try_from(schemes[0].participants().quorum::<N3f1>())
-            .expect("quorum exceeds usize::MAX");
+        let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
         let mut attestations: Vec<_> = schemes
             .iter()
             .take(quorum)

@@ -15274,12 +15274,22 @@ mod tests {
         // Jump to the last WOTS+C view without consuming the skipped keys.
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         let (signed, checkpoint) = runner.start_and_recover(async |context| {
-            let oracle = start_test_network_with_peers(context.child("network"), participants.clone(), true).await;
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
             let pending = PendingSyncs::default();
             let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
-                &DelayedSyncContext {inner: context.child("voter"), pending: pending.clone()},
-                &oracle, &participants, &schemes, RoundRobin::<Sha256>::default(), options(),
-            ).await;
+                &DelayedSyncContext {
+                    inner: context.child("voter"),
+                    pending: pending.clone(),
+                },
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                options(),
+            )
+            .await;
             advance_to_view(&mut mailbox, &mut batcher, &others, 3, last.view()).await;
 
             // The timeout owns slot 15 while sync is pending. The batcher has no vote yet.
@@ -15290,11 +15300,16 @@ mod tests {
             let conflicting = Proposal::new(last, View::new(7), Sha256::hash(&[b"conflict"]));
             assert!(Finalize::sign(&schemes[0], conflicting).is_none());
             assert!(batcher.try_recv().is_err());
+
+            // Once the vote is durable, capture the bytes the batcher receives.
             sync.release.send(Ok(())).unwrap();
             let Vote::Nullify(vote) = next_wots_vote(&mut batcher).await else {
-                panic!("expected the final WOTS+C timeout");
+                panic!("the last WOTS+C vote must be a timeout");
             };
-            assert!(matches!(vote.attestation.signature.get(), Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 15));
+            assert!(matches!(
+                vote.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 15
+            ));
             vote.encode()
         });
 
@@ -15314,13 +15329,13 @@ mod tests {
             )
             .await;
             let Vote::Nullify(retry) = next_wots_vote(&mut batcher).await else {
-                panic!("expected the recovered timeout");
+                panic!("the voter must retry the journaled timeout");
             };
             assert_eq!(retry.encode(), signed);
             let conflict = Proposal::new(last, View::new(7), Sha256::hash(&[b"conflict"]));
             assert!(Finalize::sign(&schemes[0], conflict).is_none());
 
-            // Require the restarted voter for both quorums across the cutoff.
+            // The recovered timeout completes the last WOTS+C quorum.
             let mut timeouts = vec![retry];
             timeouts.extend(
                 others[..2]
@@ -15332,6 +15347,8 @@ mod tests {
                     .unwrap();
             assert!(skip.verify::<_, Sha256Digest>(&mut test_rng(), &verifier, &Sequential));
             mailbox.recovered(Certificate::Nullification(skip));
+
+            // The same voter must complete a fallback quorum in the next view.
             let next = Round::new(epoch, View::new(9));
             let proposal = Proposal::new(next, View::new(7), Sha256::hash(&[b"fallback"]));
             let (_, notarization) = build_notarization(&others, &proposal, 3);
@@ -15340,7 +15357,7 @@ mod tests {
                 match next_wots_vote(&mut batcher).await {
                     Vote::Finalize(vote) => break vote,
                     Vote::Notarize(_) => {}
-                    Vote::Nullify(_) => panic!("timed out before fallback finalization"),
+                    Vote::Nullify(_) => panic!("the voter must vote to finalize before timing out"),
                 }
             };
             assert_eq!(local.proposal, proposal);

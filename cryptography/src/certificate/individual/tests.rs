@@ -713,8 +713,7 @@ macro_rules! certificate_tests {
         fn test_certificate_rejects_invalid_signer() {
             let mut rng = test_rng();
             let (schemes, _) = setup_signers(&mut rng, 4);
-            let quorum = usize::try_from(schemes[0].participants().quorum::<N3f1>())
-                .expect("quorum exceeds usize::MAX");
+            let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
             let mut attestations = sign_all(&schemes[..quorum]);
 
             // Corrupt signer index to be out of range.
@@ -731,8 +730,7 @@ macro_rules! certificate_tests {
         fn test_assemble_certificate_rejects_malformed_signature() {
             let mut rng = test_rng();
             let (schemes, _) = setup_signers(&mut rng, 4);
-            let quorum = usize::try_from(schemes[0].participants().quorum::<N3f1>())
-                .expect("quorum exceeds usize::MAX");
+            let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
             let mut attestations = sign_all(&schemes[..quorum]);
 
             // Replace the first signature with truncated bytes.

@@ -2,14 +2,14 @@
 
 use crate::{
     Epochable, Viewable,
-    simplex::scheme::{self, CertificateVerifier},
+    simplex::scheme::CertificateVerifier,
     types::{Attributable, Epoch, Participant, Round, View},
 };
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write};
 use commonware_cryptography::{
     Digest,
-    certificate::{AssemblyError, Attestation, Attester, ScopeCfg, Verifier},
+    certificate::{AssemblyError, Attestation, Attester, ScopeCfg, StatefulSigner, Verifier},
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, iter::NonEmpty, max, non_empty};
@@ -813,7 +813,7 @@ impl<S: Attester, D: Digest> Notarize<S, D> {
     /// Signs a notarize vote for the provided proposal.
     pub fn sign(scheme: &S, proposal: Proposal<D>) -> Option<Self>
     where
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D> + StatefulSigner,
     {
         let attestation = scheme.sign_after::<D>(
             Subject::Notarize {
@@ -834,7 +834,7 @@ impl<S: Attester, D: Digest> Notarize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::CertificateVerifier<D>,
+        S: CertificateVerifier<D>,
     {
         scheme.verify_attestation::<_, D>(
             rng,
@@ -1141,7 +1141,7 @@ impl<S: Attester> Nullify<S> {
     /// Signs a nullify vote for the given round.
     pub fn sign<D: Digest>(scheme: &S, round: Round) -> Option<Self>
     where
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D> + StatefulSigner,
     {
         let attestation = scheme.sign_after::<D>(Subject::Nullify { round }, 0)?;
 
@@ -1154,7 +1154,7 @@ impl<S: Attester> Nullify<S> {
     pub fn verify<R, D: Digest>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::CertificateVerifier<D>,
+        S: CertificateVerifier<D>,
     {
         scheme.verify_attestation::<_, D>(
             rng,
@@ -1389,7 +1389,7 @@ impl<S: Attester, D: Digest> Finalize<S, D> {
     /// Signs a finalize vote for the provided proposal.
     pub fn sign(scheme: &S, proposal: Proposal<D>) -> Option<Self>
     where
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D> + StatefulSigner,
     {
         let attestation = scheme.sign_after::<D>(
             Subject::Finalize {
@@ -1410,7 +1410,7 @@ impl<S: Attester, D: Digest> Finalize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::CertificateVerifier<D>,
+        S: CertificateVerifier<D>,
     {
         scheme.verify_attestation::<_, D>(
             rng,
@@ -1859,7 +1859,7 @@ impl<S: Attester, D: Digest> Activity<S, D> {
     /// necessary before calling this method.
     pub fn verify<R: CryptoRng>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
-        S: scheme::CertificateVerifier<D>,
+        S: CertificateVerifier<D>,
     {
         match self {
             Self::Notarize(n) => n.verify(rng, scheme, strategy),
@@ -2133,7 +2133,7 @@ impl<S: Attester, D: Digest> ConflictingNotarize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::CertificateVerifier<D>,
+        S: CertificateVerifier<D>,
     {
         self.notarize_1.verify(rng, scheme, strategy)
             && self.notarize_2.verify(rng, scheme, strategy)
@@ -2261,7 +2261,7 @@ impl<S: Attester, D: Digest> ConflictingFinalize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::CertificateVerifier<D>,
+        S: CertificateVerifier<D>,
     {
         self.finalize_1.verify(rng, scheme, strategy)
             && self.finalize_2.verify(rng, scheme, strategy)
@@ -2378,7 +2378,7 @@ impl<S: Attester, D: Digest> NullifyFinalize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::CertificateVerifier<D>,
+        S: CertificateVerifier<D>,
     {
         self.nullify.verify(rng, scheme, strategy) && self.finalize.verify(rng, scheme, strategy)
     }

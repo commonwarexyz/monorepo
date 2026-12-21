@@ -76,7 +76,7 @@ impl<S> Scheme<S> {
                 let signature = attestation
                     .signature
                     .get()
-                    .expect("fresh signature should decode");
+                    .expect("a fresh signature must decode");
                 Self::corrupt_signature(&self.inner, subject, attestation.signer, signature)
             }
         };

@@ -483,10 +483,9 @@ where
 /// scheme for signing keys of type `$private_key`.
 ///
 /// Prefix with `batch,` when `<$private_key as Signer>::PublicKey` implements [`BatchVerifier`].
-/// A scheme declared with `batch,` verifies attestations and certificates in batches, isolates
-/// invalid certificates by bisection in `Verifier::verify_certificates`, and reports
-/// `Attester::is_batchable` as `true`. Without `batch,`, the scheme verifies signatures one by one
-/// and reports `Attester::is_batchable` as `false`.
+/// This batches both attestations and certificates. `Verifier::verify_certificates` bisects
+/// failed batches to isolate bad certificates. Without `batch,` the scheme checks signatures
+/// individually. `Attester::is_batchable` reports whether batching is enabled.
 ///
 /// `$name` names the signature scheme in the generated docs. The optional `$param: $bound` adds a
 /// type parameter to `Scheme`, after the identity type, that `$private_key` may use. The other
@@ -583,12 +582,24 @@ macro_rules! impl_certificate_individual {
         }
 
         #[doc = ::core::concat!($name, " signing scheme wrapper.")]
-        #[derive(Clone, Debug)]
+        #[derive(Clone)]
         pub struct Scheme<N: commonware_utils::Array $(, $param: $bound)?> {
             /// Verification state, plus the signing material of a signer.
             generic: $crate::certificate::individual::Generic<N, $private_key, $namespace>,
             /// Index of the local participant name for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
+        }
+
+        // Generic formats the signer index without requiring Debug on the signing key.
+        impl<N: commonware_utils::Array $(, $param: $bound)?> ::core::fmt::Debug
+            for Scheme<N $(, $param)?>
+        {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.debug_struct("Scheme")
+                    .field("generic", &self.generic)
+                    .field("member", &self.member)
+                    .finish()
+            }
         }
 
         impl<N: commonware_utils::Array $(, $param: $bound)?> Scheme<N $(, $param)?> {

@@ -12,8 +12,8 @@ use std::{sync::Arc, vec::Vec};
 /// Implementing this trait signifies that the encoded representation of this type *always* has the
 /// same byte length, regardless of the specific value.
 ///
-/// This automatically provides [EncodeSize] and [MaxEncodeSize], as well as [ReadSize]
-/// for types that implement [Read].
+/// Every fixed-size type implements [EncodeSize] and [MaxEncodeSize] automatically.
+/// Those that implement [Read] also get [ReadSize].
 pub trait FixedSize {
     /// The size of the encoded value (in bytes).
     const SIZE: usize;

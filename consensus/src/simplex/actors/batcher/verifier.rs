@@ -1,6 +1,6 @@
 use crate::{
     simplex::{
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::{
             Certificate, Finalization, Kind, Notarization, Notarize, Nullification, Proposal,
             Subject, Vote,
@@ -143,7 +143,7 @@ impl<C, S: Attester> Certification<C, S> {
     where
         R: CryptoRng,
         D: Digest,
-        S: Scheme<D>,
+        S: CertificateVerifier<D>,
         C: Clone + Send + Sync + 'static,
         F: for<'a> Fn(&'a C) -> Subject<'a, D> + Send + 'static,
         G: FnOnce(C, S::Certificate) -> Certificate<S, D> + Send + 'static,
@@ -321,25 +321,17 @@ impl<D: Digest> ProposalState<D> {
     }
 }
 
-/// `Verifier` is a utility for tracking and verifying consensus messages.
+/// Collects votes for one round and assembles certificates by vote kind.
 ///
-/// For schemes where [`Attester::is_batchable()`](commonware_cryptography::certificate::Attester::is_batchable)
-/// returns `true` (such as [ed25519], [bls12381_multisig] and [bls12381_threshold]), this struct collects
-/// messages and defers verification until enough messages exist to potentially reach a quorum, enabling
-/// efficient batch verification. For schemes where `is_batchable()` returns `false` (such as [secp256r1]),
-/// signatures are verified eagerly as they arrive since there is no batching benefit.
+/// [Batchable schemes](Attester::is_batchable) wait until pending and verified votes
+/// together could form a quorum. Other schemes check each vote as it arrives.
 ///
-/// Candidate quorums use [optimistic assembly](Attester::optimistic_assemble). Verified
-/// votes are retained between attempts, and a verified quorum skips pending vote verification.
+/// [Optimistic assembly](Attester::optimistic_assemble) keeps verified votes between
+/// attempts. A verified quorum can skip all pending votes.
 ///
-/// Once polled, async construction moves the pending batch and accumulated verified votes into
-/// the worker. Do not cancel an in-flight construction unless the verifier will also be discarded.
-///
-/// [ed25519]: crate::simplex::scheme::ed25519
-/// [bls12381_multisig]: crate::simplex::scheme::bls12381_multisig
-/// [bls12381_threshold]: crate::simplex::scheme::bls12381_threshold
-/// [secp256r1]: crate::simplex::scheme::secp256r1
-pub struct Verifier<S: Scheme<D>, D: Digest> {
+/// The first poll moves both sets of votes into the worker. Cancel construction
+/// only if the verifier will also be discarded.
+pub struct Verifier<S: Attester, D: Digest> {
     /// Signing scheme used to verify votes and assemble certificates.
     scheme: Arc<S>,
 
@@ -364,14 +356,14 @@ pub struct Verifier<S: Scheme<D>, D: Digest> {
     finalize: Certification<Proposal<D>, S>,
 }
 
-impl<S: Scheme<D>, D: Digest> Verifier<S, D> {
+impl<S: Attester + CertificateVerifier<D>, D: Digest> Verifier<S, D> {
     /// Creates a new `Verifier`.
     ///
     /// # Arguments
     ///
     /// * `round` - The round being certified.
     /// * `scheme` - Scheme handle used to verify and aggregate votes.
-    /// * `quorum` - Number of votes (2f+1) required to reach a quorum.
+    /// * `quorum` - Number of distinct voters required to certify one subject.
     pub fn new(round: Rnd, scheme: impl Into<Arc<S>>, quorum: u32) -> Self {
         // Hold quorum as usize to simplify comparisons against queue lengths.
         let quorum = quorum as usize;
@@ -634,7 +626,7 @@ mod tests {
         simplex::{
             mocks::wrapped,
             scheme::{
-                bls12381_multisig,
+                Scheme, bls12381_multisig,
                 bls12381_threshold::{
                     standard as bls12381_threshold_std, vrf as bls12381_threshold_vrf,
                 },

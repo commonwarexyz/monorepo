@@ -1026,8 +1026,7 @@ mod tests {
             } = bls12381_threshold_vrf::fixture::<MinPk, _>(&mut rng, NAMESPACE, n);
             let participants = Set::try_from_iter(participants).unwrap();
             let elector: RandomElector<ThresholdScheme> = version.build(&participants);
-            let quorum =
-                usize::try_from(participants.quorum::<N3f1>()).expect("quorum exceeds usize::MAX");
+            let quorum = Widen::widen(participants.quorum::<N3f1>());
 
             // Generate deterministic round parameters
             let epoch = rng.random_range(0..1000);

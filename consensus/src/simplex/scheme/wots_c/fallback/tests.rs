@@ -29,7 +29,10 @@ type Layout = TreeLayout<2, 3>;
 type TestScheme = Scheme<ed25519::PublicKey, WotsCBlake3W16, Layout, ed25519::PrivateKey>;
 type Light = LightVerifier<ed25519::PublicKey, WotsCBlake3W16, Layout, ed25519::PublicKey>;
 
+/// A nonzero epoch shared by the registered trees and signed rounds.
 const EPOCH: Epoch = Epoch::new(7);
+
+/// The application namespace shared by the full and light verifiers.
 const NS: &[u8] = b"simplex-fallback-test";
 
 fn committee() -> Fixture<TestScheme> {
@@ -90,7 +93,7 @@ fn fallback_uses_the_selected_hash<V: Variant, H: Hasher<Digest = V::Digest>>(
     // The first fallback signature covers the raw round under the secondary namespace only.
     let vote = schemes[0].sign_after(timeout(2), 0).unwrap();
     let Proof::Fallback(signature) = vote.signature.get().unwrap() else {
-        panic!("view 2 requires fallback");
+        panic!("view 2 must use fallback");
     };
     let round = Round::new(EPOCH, View::new(2)).encode();
     let key = &roster.values()[0];
@@ -130,7 +133,7 @@ fn assigned_slots_allow_late_votes_and_exclude_conflicts() {
             .is_none()
     );
 
-    // A higher spent slot leaves earlier holes available after replay.
+    // Spending slot 15 leaves slots 14 and 1 available after replay.
     for (subject, slot) in [
         (timeout(9), None),
         (Subject::Notarize { proposal: &last }, Some(14)),
@@ -280,7 +283,7 @@ fn valid_signatures_under_the_wrong_key_are_rejected() {
         });
     }
 
-    // Both individual and optimistic verification must retain the invalid signer.
+    // Reject the bad vote individually and identify its signer during assembly.
     let good = schemes[3].sign_after(subject, 0).unwrap();
     let prover = verifier.prover(&Sequential).unwrap();
     let light = Light::new(NS, EPOCH, prover.checkpoint()).unwrap();
@@ -355,7 +358,7 @@ fn registration_requires_a_matching_full_tree_and_fallback_key() {
         .unwrap()
     };
 
-    // Neither matching only one secret nor supplying a short tree authorizes a signer.
+    // Reject a mismatched fallback key and a tree with only one active root.
     assert!(
         TestScheme::signer(
             NS,
@@ -420,7 +423,7 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     }: Fixture<SlhScheme> = fixture(&mut test_rng(), NS, EPOCH, 1);
     let mut rng = test_rng();
 
-    // A singleton needs one signature to cross the last pair of slots.
+    // In a one-member committee, each vote alone forms a certificate.
     for (view, bytes) in [(1, 4 + 528), (2, 7856)] {
         let round = Round::new(EPOCH, View::new(view));
         let vote = Nullify::sign::<Hash>(&schemes[0], round).unwrap();

@@ -419,19 +419,19 @@
 //!
 //! ### Batched Verification
 //!
-//! [`Attester::is_batchable()`](commonware_cryptography::certificate::Attester::is_batchable) controls
-//! when the batcher checks pending votes. For [scheme::ed25519], [scheme::bls12381_multisig],
-//! [scheme::bls12381_threshold] and [scheme::wots_c], verification can wait until pending and
-//! verified votes together reach quorum.
+//! The batcher can [defer verification] until pending and verified votes together reach
+//! quorum. [scheme::ed25519], [scheme::bls12381_multisig], [scheme::bls12381_threshold] and
+//! [scheme::wots_c] support this optimization.
 //!
 //! For [scheme::secp256r1], [scheme::ml_dsa], [scheme::fn_dsa], [scheme::faest] and
 //! [scheme::slh_dsa], the batcher checks each signature as it arrives.
 //!
-//! When buffered votes of one kind reach quorum, the `Batcher` asks the scheme to construct an
-//! authenticated certificate using
-//! [`Attester::optimistic_assemble`](commonware_cryptography::certificate::Attester::optimistic_assemble).
-//! Successful construction does not guarantee individual vote validity. Failed attempts retain valid
-//! votes and block identified invalid senders via [commonware_p2p::Blocker].
+//! At quorum, [optimistic assembly] can authenticate a certificate without checking every
+//! vote individually. If assembly fails, the batcher keeps valid votes and blocks the senders
+//! of invalid votes through [commonware_p2p::Blocker].
+//!
+//! [defer verification]: commonware_cryptography::certificate::Attester::is_batchable
+//! [optimistic assembly]: commonware_cryptography::certificate::Attester::optimistic_assemble
 //!
 //! _If using a p2p implementation that is not authenticated, it is not safe to employ this optimization
 //! as any attacking peer could simply reconnect from a different address. We recommend [commonware_p2p::authenticated]._
@@ -657,8 +657,8 @@
 //! resolver      ask for view 42 -> read(0, offset) <- index[42]
 //! ```
 //!
-//! The voter caches the current view's signed timeout vote and entry proof for retries.
-//! Replay restores both without signing again. Past views keep the voting decision for safety.
+//! The voter caches the current view's signed timeout vote and entry proof for retries. Replay
+//! restores both without signing again. Past views keep the voting decision for safety.
 //!
 //! ```text
 //! sign -> append vote -> sync -> publish
@@ -678,10 +678,10 @@
 //! can retain up to `views_per_section - 1` extra views in the oldest file. The journal grows
 //! while finalization stalls.
 //!
-//! Listeners and signers without a counter keep sections from the activity floor onward.
-//! Counter signers also retain the view that spent their highest slot until a
-//! higher slot is durable. If peers keep finalizing without that signer, or
-//! the signer has exhausted its slots, the journal can grow until the epoch ends.
+//! Listeners and signers without a counter keep sections from the activity floor onward. A
+//! counter signer also needs the vote that spent its highest slot. Pruning stops at that
+//! section until a higher slot is durable. If the signer stops voting or runs out of keys,
+//! the journal can grow until the epoch ends.
 //!
 //! On restart, the voter recovers signing slots even from local votes at or below the replay floor.
 //!

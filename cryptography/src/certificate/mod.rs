@@ -1,6 +1,6 @@
 //! Cryptographic primitives for generating and verifying certificates.
 //!
-//! Choose the signing trait according to what the protocol can recover after a restart.
+//! Choose a signing trait by how the protocol recovers after a restart.
 //!
 //! ```text
 //! Verifier      checks certificates
@@ -14,9 +14,9 @@
 //!    +-- Bundler         combines attestations across subjects
 //! ```
 //!
-//! A protocol that journals and replays local signatures can use any [`StatefulSigner`].
-//! This includes every [`Signer`]. A protocol without replay must require [`Signer`].
-//! Either kind of signer can implement [`Bundler`].
+//! Require [`Signer`] if the protocol cannot replay local signatures. A protocol with
+//! replay can use any [`StatefulSigner`], including every [`Signer`]. Either can also
+//! implement [`Bundler`].
 //!
 //! # Pluggable Cryptography
 //!
@@ -58,8 +58,7 @@
 //!   Authenticated peer connections allow this evidence to be used locally, but not by an external
 //!   observer.
 //!
-//! The [`Attester::is_attributable()`] associated function signals whether evidence can be safely
-//! exposed to third parties.
+//! [`Attester::is_attributable()`] tells callers whether a third party can verify the evidence.
 //!
 //! # Bundling Attestations
 //!
@@ -514,9 +513,9 @@ pub trait Signer: Attester {
 
 /// Signs for a protocol that restores signing state from its own journal.
 ///
-/// Apply each local signature on append and make the vote durable before releasing it.
-/// After a restart, apply the retained signatures before signing again.
-/// A stateless [`Signer`] skips decoding during replay.
+/// Apply each local signature when appending it to the journal. Make the vote durable
+/// before releasing it. On restart, apply all retained signatures before signing again.
+/// The blanket implementation for [`Signer`] skips decoding during replay.
 ///
 /// A signer that also bundles votes can still require recovery.
 ///
@@ -530,9 +529,10 @@ pub trait Signer: Attester {
 /// }
 /// ```
 pub trait StatefulSigner: Attester {
-    /// Signs using the caller's last finalized position, or zero if unknown.
-    /// A signer may reserve keys for earlier votes until finalization covers them.
-    /// Verifiers use only the signed subject. Wrappers forward the position.
+    /// Signs using the caller's last finalized position. Pass zero if it is unknown.
+    ///
+    /// Wrappers must forward the position so the signer can reserve keys for earlier votes.
+    /// Verification is independent of the caller's position.
     fn sign_after<D: Digest>(
         &self,
         subject: Self::Subject<'_, D>,
@@ -570,9 +570,9 @@ impl<S: Signer> StatefulSigner for S {
 
 /// Verifies pending attestations before assembling them with verified attestations.
 ///
-/// Inputs must satisfy [`Attester::optimistic_assemble`]'s requirements.
-/// Rejected attestations return `Err` even if the remaining attestations could certify,
-/// preserving fault evidence for the caller. Assembly failure also returns the pending results.
+/// Inputs must meet the requirements of [`Attester::optimistic_assemble`]. If any pending
+/// attestation fails, `Err` preserves fault evidence even when the rest form a quorum.
+/// Assembly failure also returns the pending verification results.
 pub fn verify_then_assemble<'a, S, R, D, I, J>(
     scheme: &S,
     rng: &mut R,
@@ -615,8 +615,8 @@ where
 
 /// Authenticates a candidate certificate first, verifying pending attestations only on failure.
 ///
-/// Implements [`Attester::optimistic_assemble`]'s input and result contract. A quorum consisting
-/// entirely of verified attestations is assembled without another certificate check.
+/// Follows the contract of [`Attester::optimistic_assemble`]. If all inputs are already
+/// verified, assembly skips the certificate check.
 pub fn optimistic_assemble<'a, S, R, D, I, J>(
     scheme: &S,
     rng: &mut R,
@@ -995,6 +995,7 @@ impl<S: UnboundedCodec> UnboundedCodec for Scoped<S> {
 pub trait Provider: Clone + Send + Sync + 'static {
     /// The scope type used to look up verifiers.
     type Scope: Clone + Send + Sync + 'static;
+
     /// The verifier for this scope. Consumers can require extra capabilities
     /// such as [`Roster`], [`Attester`] or [`StatefulSigner`].
     type Verifier: Verifier;

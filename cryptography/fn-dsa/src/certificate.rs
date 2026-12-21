@@ -14,8 +14,8 @@ pub type Certificate<V> = individual::Certificate<Signature<V>>;
 
 /// Generates an FN-DSA signing scheme wrapper for a specific protocol.
 ///
-/// The generated `Scheme` implements [`commonware_cryptography::certificate::Signer`].
-/// Enabling `mocks` on `commonware-cryptography` also generates a `fixture` function for tests.
+/// The generated `Scheme` implements [`commonware_cryptography::certificate::Signer`]. With
+/// `mocks` enabled on `commonware-cryptography`, the macro also generates a test `fixture`.
 ///
 /// # Parameters
 ///

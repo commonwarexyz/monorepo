@@ -14,7 +14,6 @@ use commonware_cryptography_wots_c::{
 use commonware_math::algebra::Random;
 use commonware_utils::ordered::BiMap;
 use rand_core::CryptoRng;
-use std::fmt::Debug;
 
 struct Committee<V: Variant, E: EpochConfig> {
     identities: Vec<PrivateKey>,
@@ -45,7 +44,7 @@ impl<V: Variant, E: EpochConfig> Committee<V, E> {
         let (identities, trees) = entries.into_iter().map(|(_, sk, tree)| (sk, tree)).unzip();
         Self {
             identities,
-            roots: BiMap::try_from(roots).expect("distinct identities and roots"),
+            roots: BiMap::try_from(roots).expect("identities and roots must each be unique"),
             trees,
         }
     }
@@ -64,7 +63,10 @@ pub fn fixture<V: Variant, E: EpochConfig, R: CryptoRng>(
     } = Committee::new(rng, n);
     let schemes = trees
         .into_iter()
-        .map(|tree| Scheme::signer(namespace, roots.clone(), tree).expect("registered tree"))
+        .map(|tree| {
+            Scheme::signer(namespace, roots.clone(), tree)
+                .expect("the tree must match its registered roots")
+        })
         .collect();
     Fixture {
         participants: roots.keys().iter().cloned().collect(),
@@ -75,7 +77,7 @@ pub fn fixture<V: Variant, E: EpochConfig, R: CryptoRng>(
 }
 
 /// Builds a committee with distinct identity, one-time and fallback keys.
-pub fn fallback<V: Variant, E: EpochConfig, K: Signer + Debug, R: CryptoRng>(
+pub fn fallback<V: Variant, E: EpochConfig, K: Signer, R: CryptoRng>(
     rng: &mut R,
     namespace: &[u8],
     epoch: Epoch,
@@ -103,7 +105,7 @@ pub fn fallback<V: Variant, E: EpochConfig, K: Signer + Debug, R: CryptoRng>(
         .zip(secrets)
         .map(|(tree, key)| {
             WithFallback::signer(namespace, epoch, roots.clone(), keys.clone(), tree, key)
-                .expect("registered keys")
+                .expect("both keys must belong to the same participant")
         })
         .collect();
     Fixture {
@@ -111,6 +113,6 @@ pub fn fallback<V: Variant, E: EpochConfig, K: Signer + Debug, R: CryptoRng>(
         private_keys: identities,
         schemes,
         verifier: WithFallback::verifier(namespace, epoch, roots, keys)
-            .expect("matching committee"),
+            .expect("the two rosters must contain the same identities"),
     }
 }

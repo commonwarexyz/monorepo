@@ -2,16 +2,16 @@
 //!
 //! # Roles
 //!
-//! Multimmit uses three signing roles. It does not replay local signatures to
-//! restore signing state, so each role requires [`certificate::Signer`].
+//! Each role requires [`certificate::Signer`] because Multimmit recovers without
+//! replaying local signatures.
 //!
-//! - The ordinary role signs transaction blocks, leader blocks, votes, and novotes.
-//!   Its [`Bundler`] combines attestations for V-QCs and L-QCs. Each certificate's
+//! - The ordinary role signs transaction blocks, leader blocks, votes and novotes.
+//!   It also implements [`Bundler`] to form V-QCs and L-QCs. Each certificate's
 //!   transcript identifies the [`OrdinarySubject`] each signer attested to.
-//! - The data-availability [`certificate::Signer`] signs [`DaSubject`]s and forms DA certificates
-//!   at `n - 2f` ([`Available`]).
-//! - The nullification [`certificate::Signer`] signs [`NullifySubject`]s and forms nullifications
-//!   at `2f + 1` ([`NullifyFaults`]).
+//! - The data availability role signs [`DaSubject`]s. A DA certificate requires
+//!   `n - 2f` signers ([`Available`]).
+//! - The nullification role signs [`NullifySubject`]s. A nullification requires
+//!   `2f + 1` signers ([`NullifyFaults`]).
 //!
 //! A role can only sign its own subject type. A [`Scheme`] names one scheme per role, and
 //! [`Generic`] implements Multimmit's structural checks, signing, verification, and assembly once

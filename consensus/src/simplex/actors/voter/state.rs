@@ -124,7 +124,7 @@ impl<D: Digest, N: Array> Viewable for ProposalRequest<D, N> {
 }
 
 /// Outcome of [State::try_verify].
-pub enum Verify<S: Scheme<D>, D: Digest> {
+pub enum Verify<S: certificate::Roster, D: Digest> {
     Ready(Context<D, S::Name>, Proposal<D>),
     Resolve {
         proposal: View,
@@ -830,8 +830,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         self.views.get(&view)?.forwardable_proposal().cloned()
     }
 
-    /// Restores signing state and returns the counter slot to retain, if any.
-    /// The voter syncs its own votes before publication, so certificates add no signing state.
+    /// Applies a local vote and returns its recovery sequence, if any. Peer certificates
+    /// cannot establish which signatures the local voter has already released.
     pub fn recover_artifact(&self, artifact: &Artifact<S, D>) -> Option<u64> {
         let attestation = match artifact {
             Artifact::Notarize(n) => &n.attestation,

@@ -19,13 +19,13 @@
 //! The vote in view 9 uses fallback even if the signer has 15 keys left.
 //! Each certificate needs a full quorum of the type its view requires.
 //!
-//! Register both keys for each identity before the epoch. Use a fresh tree and
-//! voter partition per epoch. The application namespace identifies the network,
-//! WOTS+C hash family and fallback suite. Both suites must be secure from the
-//! start because a node catching up can accept a certificate from a future view.
+//! Register the WOTS+C roots and one fallback public key per identity before the epoch.
+//! Use a fresh tree and voter partition each epoch. The application namespace identifies
+//! the network, WOTS+C hash family and fallback suite. Both suites must be secure from
+//! the start because a node catching up can accept a certificate from a future view.
 //!
-//! The WOTS+C hasher commits to one fallback public key per validator. Both
-//! schemes sign the encoded proposal or round under separate namespaces.
+//! The WOTS+C hasher commits to the ordered roster and derives two namespaces.
+//! Both schemes sign the encoded proposal or round under their own namespace.
 //!
 //! ```text
 //! ROSTER     + ordered (identity, fallback key) pairs -> roster digest
@@ -35,10 +35,9 @@
 //! epoch context = epoch | policy | WOTS+C parameters | roster digest | app namespace
 //! ```
 //!
-//! With `TreeLayout<4096, 5>`, each signer registers 4,096 roots and has
-//! 131,072 slots. A W512 attestation carries 324 signature bytes plus a tag
-//! and the signer index. Size network messages for a full fallback certificate
-//! with `simplex::max_payload_size`.
+//! With `TreeLayout<4096, 5>`, each signer registers 4,096 roots and has 131,072 slots.
+//! A W512 attestation carries 324 signature bytes plus a tag and the signer index. Use
+//! `simplex::max_payload_size` to allow for a full fallback certificate.
 //!
 //! Simplex syncs each signed vote before publication. On restart, open a fresh signer
 //! with the same tree and replay the journal. Direct callers must recover retained
@@ -67,28 +66,29 @@ pub use light::{FallbackProof, LightVerifier, Prover};
 pub use proof::{Certificate, Proof};
 pub use scheme::Scheme;
 use stateless::Scheme as Fallback;
-use std::fmt::Debug;
 
 mod stateless {
-    use super::{Debug, Namespace, Signer, Subject};
+    use super::{Namespace, Signer, Subject};
     use commonware_utils::N3f1;
 
-    pub trait Key: Signer + Debug {}
-    impl<T: Signer + Debug> Key for T {}
-
     commonware_cryptography::impl_certificate_individual!(
-        "Fallback", Subject<'a, D>, Namespace, N3f1, K, K: Key
+        "Fallback", Subject<'a, D>, Namespace, N3f1, K, K: Signer
     );
 
-    impl<P: commonware_utils::Array, K: Key> Scheme<P, K> {
+    impl<P: commonware_utils::Array, K: Signer> Scheme<P, K> {
         pub(super) const fn roster(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
             &self.generic.participants
         }
     }
 }
 
+/// Commits to the ordered pairs of validator identities and fallback keys.
 const ROSTER_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK_ROSTER";
+
+/// Derives the namespace for votes signed by one-time keys.
 const PRIMARY_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK_PRIMARY";
+
+/// Derives the namespace for votes signed by fallback keys.
 const SECONDARY_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK_SECONDARY";
 
 fn roster_commitment<H: Hasher>(roster: &BiMap<impl PublicKey, impl PublicKey>) -> H::Digest {

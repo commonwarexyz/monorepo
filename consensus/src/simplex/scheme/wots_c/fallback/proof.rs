@@ -1,6 +1,5 @@
 //! The signed view selects one signature type for the entire quorum.
 
-use super::super::proof_size;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, ReadSize, Write,
@@ -61,7 +60,12 @@ where
     Self: Read,
 {
     fn peek_size(buf: &impl Buf, _: &Self::Cfg) -> Result<usize, Error> {
-        proof_size(buf, &[W::SIZE, F::SIZE])
+        let width = match *buf.chunk().first().ok_or(Error::EndOfBuffer)? {
+            0 => W::SIZE,
+            1 => F::SIZE,
+            tag => return Err(Error::InvalidEnum(tag)),
+        };
+        width.checked_add(1).ok_or(Error::EndOfBuffer)
     }
 }
 

@@ -69,9 +69,9 @@ use std::sync::OnceLock;
 ///
 /// ## Traits
 ///
-/// [`Read`] uses [`ReadSize`] to retain exactly one value, including its prefix.
-/// With `std`, the first [`Self::get`] decodes it. Without `std`, the result is
-/// cached when the bytes are read. In both cases, invalid contents yield `None`.
+/// [`Read`] uses [`ReadSize`] to retain one complete encoding. An invalid size prefix or a
+/// truncated value fails the read. If the contents are invalid, [`Self::get`] returns `None`.
+/// With `std`, decoding happens on first access. Without `std`, the read caches the result.
 ///
 /// Furthermore, we implement [`Eq`], [`Ord`], [`Hash`] based on the implementation
 /// of `T` as well. These methods will force deserialization of the value, except that
@@ -187,10 +187,7 @@ impl<T: Read + Encode> From<T> for Lazy<T> {
     }
 }
 
-// # Implementing Codec.
-//
-// Reuse the original bytes when writing a deferred or pre-encoded value.
-
+// Deferred and pre-encoded values keep their original bytes for sizing and writing.
 impl<T: Read + EncodeSize> EncodeSize for Lazy<T> {
     fn encode_size(&self) -> usize {
         match &self.inner {

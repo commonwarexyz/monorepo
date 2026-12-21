@@ -1,5 +1,5 @@
-//! A checkpoint authenticates the WOTS+C tree and the fallback keys in the same order.
-//! Only a fallback certificate carries the fallback roster.
+//! The checkpoint binds both sets of keys in the same identity order. A light proof carries
+//! the fallback roster exactly when it includes a fallback signature.
 
 use super::{Certificate, Proof, Route, Scheme, namespaces, roster_commitment};
 use crate::{
@@ -22,7 +22,7 @@ use commonware_utils::{
     ordered::{BiMap, Map},
 };
 use rand_core::CryptoRng;
-use std::{fmt::Debug, marker::PhantomData};
+use std::marker::PhantomData;
 
 /// Fallback votes and the ordered keys authenticated by the checkpoint.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -88,7 +88,7 @@ pub struct Prover<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> {
     roster: BiMap<P, F>,
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E, K> {
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
     /// Builds the upper Merkle trees only when light proofs are needed.
     pub fn prover(&self, strategy: &impl Strategy) -> Option<Prover<P, V, E, K::PublicKey>> {
         Some(Prover {

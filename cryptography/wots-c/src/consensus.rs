@@ -30,16 +30,16 @@
 //! With [SlotSigner], retain each vote whose slot the protocol can still request. Recover
 //! these slots before signing again.
 //!
-//! With `std` the signer caches the active subtree and prepares leaves for the next one.
-//! [SlotSigner] also retains the previous subtree for out-of-order votes.
-//! Without `std` the signer rebuilds the requested subtree for each signature.
+//! With `std`, the signer caches the active subtree and prepares leaves for the next one.
+//! [SlotSigner] also keeps the last subtree it replaced for out-of-order votes. Without
+//! `std`, the signer rebuilds the requested subtree for each signature.
 //!
 //! # Light Clients
 //!
 //! Full validators recover a one-time key from the signed subject and [VoteSignature], then check
 //! its path against the signer's [EpochRoots]. Light clients keep an authenticated
-//! [EpochCommitment]. A full node with an [EpochSuperTree] can supply a [CertificateProof]
-//! for an ordinary [Certificate].
+//! [EpochCommitment]. A full node uses its [EpochSuperTree] to prove membership by adding a
+//! [CertificateProof] to an ordinary [Certificate].
 //!
 //! ```text
 //!   subject + signer identity + label + VoteSignature
@@ -975,7 +975,7 @@ struct SlidingState<V: Variant, E: EpochConfig> {
     next_slot: u64,
     /// Complete subtree whose successor is being prepared.
     current: FlatSubtree<V, E>,
-    /// Assigned slots can return to the previous subtree after a vote ahead.
+    /// A delayed vote can still need the subtree that `current` replaced.
     previous: Option<FlatSubtree<V, E>>,
     /// Index of the subtree immediately after `current`.
     next_root_idx: usize,
@@ -1013,7 +1013,7 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
         target_root: usize,
         assigned: bool,
     ) -> Option<&FlatSubtree<V, E>> {
-        // A delayed vote must not evict the subtree used by the next vote.
+        // Keep the current subtree ready when a delayed vote uses the previous one.
         //
         //   slot         14   16   15   17
         //   subtree       0    1    0    1
@@ -1169,8 +1169,8 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         }
     }
 
-    /// `None` reserves the next counter slot here. Only [`SlotSigner`] passes
-    /// `Some(slot)`, after marking that slot spent to prevent reuse.
+    /// Reserve the next counter slot for `None`. For `Some(slot)`, the caller must
+    /// already have marked that slot spent.
     fn sign_digest(
         &self,
         requested: Option<u32>,
@@ -1423,8 +1423,8 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         }
     }
 
-    /// Returns the local signature's slot and advances the shared counter past it.
-    /// An earlier signature never rewinds the counter. A verifier returns `None`.
+    /// Returns the signed slot and advances the counter if needed. Replaying an earlier
+    /// slot leaves the counter unchanged. A verifier returns `None`.
     ///
     /// # Panics
     ///
@@ -2746,8 +2746,8 @@ pub mod __private {
     pub use std::vec::Vec;
 }
 
-/// Generates a consensus WOTS+C [commonware_cryptography::certificate::StatefulSigner] wrapper for a
-/// protocol's `Subject`, `Namespace`, and `Faults`.
+/// Generates a WOTS+C [commonware_cryptography::certificate::StatefulSigner]
+/// for the protocol's `Subject`, `Namespace` and `Faults`.
 #[macro_export]
 macro_rules! impl_certificate_wots_c {
     ($subject:ty, $namespace:ty, $faults:ty) => {
@@ -3410,7 +3410,7 @@ mod tests {
 
     #[test]
     fn assigned_slots_across_a_subtree_boundary() {
-        // The first vote in the next subtree can precede the last vote in this one.
+        // Slots 15 and 16 lie on opposite sides of a subtree boundary.
         let TestSetup {
             verifier,
             mut seeds_roots,
@@ -3621,7 +3621,7 @@ mod tests {
         assert!(other_hash.verify(&id_pk, b"reg-blake3"));
         assert!(!other_hash.verify(&id_pk, b"reg-sha256"));
 
-        // The identity signature also binds the chain parameters and signer.
+        // Changing the chain parameters or the registered identity invalidates the signature.
         let other_profile = Registration::<WotsCBlake3W256>::decode(encoded).unwrap();
         assert!(!other_profile.verify(&id_pk, b"reg-blake3"));
         let other_pk = SlhKey::<SlhDsaBlake3_128f>::random(&mut rng).public_key();

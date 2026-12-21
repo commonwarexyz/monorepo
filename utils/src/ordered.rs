@@ -284,12 +284,18 @@ impl<T: Ord> Quorum for Set<T> {
     type Item = T;
 
     fn quorum<M: Faults>(&self) -> u32 {
-        let n = self.len().try_into().expect("too many participants");
+        let n = self
+            .len()
+            .try_into()
+            .expect("participant count must fit in u32");
         M::quorum(NZU32!(n))
     }
 
     fn max_faults<M: Faults>(&self) -> u32 {
-        let n = self.len().try_into().expect("too many participants");
+        let n = self
+            .len()
+            .try_into()
+            .expect("participant count must fit in u32");
         M::max_faults(NZU32!(n))
     }
 

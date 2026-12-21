@@ -1678,8 +1678,7 @@ mod tests {
 
     fn assemble_certificate_rejects_duplicate_signers<V: Variant>() {
         let (schemes, _) = setup_signers::<V>(4, 18);
-        let quorum = usize::try_from(schemes[0].participants().quorum::<N3f1>())
-            .expect("quorum exceeds usize::MAX");
+        let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
         let proposal = sample_proposal(Epoch::new(0), View::new(8), 4);
         let mut votes: Vec<_> = schemes
             .iter()
@@ -1709,8 +1708,7 @@ mod tests {
 
     fn assemble_certificate_rejects_unknown_signer<V: Variant>() {
         let (schemes, _) = setup_signers::<V>(4, 19);
-        let quorum = usize::try_from(schemes[0].participants().quorum::<N3f1>())
-            .expect("quorum exceeds usize::MAX");
+        let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
         let proposal = sample_proposal(Epoch::new(0), View::new(9), 4);
         let mut votes: Vec<_> = schemes
             .iter()
@@ -1742,8 +1740,7 @@ mod tests {
 
     fn assemble_certificate_rejects_malformed_signature<V: Variant>() {
         let (schemes, _) = setup_signers::<V>(4, 20);
-        let quorum = usize::try_from(schemes[0].participants().quorum::<N3f1>())
-            .expect("quorum exceeds usize::MAX");
+        let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
         let proposal = sample_proposal(Epoch::new(0), View::new(10), 4);
         let mut votes: Vec<_> = schemes
             .iter()
@@ -1865,8 +1862,7 @@ mod tests {
     fn verify_certificate_rejects_identity_components<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers::<V>(4, 27);
-        let quorum = usize::try_from(verifier.participants().quorum::<N3f1>())
-            .expect("quorum exceeds usize::MAX");
+        let quorum = Widen::widen(verifier.participants().quorum::<N3f1>());
         let proposal = sample_proposal(Epoch::new(0), View::new(12), 7);
         let votes: Vec<_> = schemes
             .iter()

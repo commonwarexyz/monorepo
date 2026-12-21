@@ -2303,7 +2303,7 @@ mod test_plan {
     use std::collections::BTreeSet;
 
     fn committee_size(participants: &[u32]) -> NonZeroU32 {
-        let n = u32::try_from(participants.len()).expect("too many participants");
+        let n = u32::try_from(participants.len()).expect("participant count must fit in u32");
         NZU32!(n)
     }
 

@@ -28,21 +28,31 @@ use commonware_utils::{
     sync::Mutex,
 };
 use rand_core::CryptoRng;
-use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 type SharedSigner<P, V, E> = Arc<Mutex<SlotSigner<P, V, E, Namespace>>>;
 
-/// A Simplex committee with a view-gated fallback key per member.
-/// Choose the fallback signer `K` and use its public key type for [super::LightVerifier].
-#[derive(Clone, Debug)]
-pub struct Scheme<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> {
+/// A Simplex committee with one fallback key per member. Use the public key type of
+/// the fallback signer `K` for [super::LightVerifier].
+#[derive(Clone)]
+pub struct Scheme<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> {
     epoch: Epoch,
     pub(super) wots: Wots<P, V, E>,
     pub(super) fallback: Arc<Fallback<P, K>>,
     pub(super) assigned: Option<SharedSigner<P, V, E>>,
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E, K> {
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> fmt::Debug for Scheme<P, V, E, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scheme")
+            .field("epoch", &self.epoch)
+            .field("committee_size", &self.participants().len())
+            .field("me", &self.me())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
     /// Builds a signer only if both keys belong to the same registered participant.
     pub fn signer(
         base: &[u8],
@@ -99,7 +109,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
     }
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Roster for Scheme<P, V, E, K> {
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Roster for Scheme<P, V, E, K> {
     type Name = P;
 
     fn me(&self) -> Option<Membership> {
@@ -111,15 +121,13 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Roster for Sch
     }
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> UnboundedCodec
-    for Scheme<P, V, E, K>
-{
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> UnboundedCodec for Scheme<P, V, E, K> {
     fn certificate_codec_config_unbounded() -> usize {
         u32::MAX as usize
     }
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Verifier for Scheme<P, V, E, K> {
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Verifier for Scheme<P, V, E, K> {
     type Subject<'a, D: Digest> = Subject<'a, D>;
     type Faults = N3f1;
     type Certificate =
@@ -179,9 +187,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Verifier for S
     }
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> StatefulSigner
-    for Scheme<P, V, E, K>
-{
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> StatefulSigner for Scheme<P, V, E, K> {
     fn sign_after<D: Digest>(
         &self,
         subject: Subject<'_, D>,
@@ -218,7 +224,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> StatefulSigner
     }
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Attester for Scheme<P, V, E, K> {
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P, V, E, K> {
     type Signature = Proof<VoteSignature<V, E>, K::Signature>;
 
     fn verify_attestation<R: CryptoRng, D: Digest>(
@@ -296,9 +302,12 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Attester for S
         if !batch.is_empty() {
             let result = self.wots.verify_attestations(rng, subject, batch, strategy);
             invalid.extend(result.invalid);
-            verified.extend(result.verified.into_iter().map(|att| Attestation {
-                signer: att.signer,
-                signature: Proof::Wots(att.signature.get().expect("verified vote").clone()).into(),
+            verified.extend(result.verified.into_iter().map(|att| {
+                let vote = att.signature.get().expect("a verified vote must decode");
+                Attestation {
+                    signer: att.signer,
+                    signature: Proof::Wots(vote.clone()).into(),
+                }
             }));
         }
         Verification::new(verified, invalid.into_iter().collect())
