@@ -165,7 +165,7 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     OpenedProofs(Result<Opened<E, Part<S, H::Digest>>, StoreError>),
     Canceled,
     BufferClosed,
-    Served,
+    Served(Result<(), Error>),
     Task(commonware_runtime::Error),
 }
 
@@ -796,7 +796,11 @@ where
                 self.subscribing.clear();
             }
             Event::Canceled => {}
-            Event::Served => self.serving -= 1,
+            Event::Served(result) => {
+                result?;
+                self.serving -= 1;
+                self.metrics.served.inc();
+            }
             Event::Task(error) => return Err(failed(Cause::Task(error))),
         }
         Ok(())

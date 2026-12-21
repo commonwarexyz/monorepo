@@ -32,7 +32,7 @@ use commonware_broadcast::buffered;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_resolver::Resolver;
 use commonware_runtime::{Handle, Spawner};
-use commonware_storage::Context;
+use commonware_storage::{Context, is_closed_or_aborted};
 use commonware_utils::{Array, channel::mpsc, sync::Mutex};
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -363,7 +363,10 @@ where
                         buffer,
                     },
                 )?;
-                ledger.run().await
+                match ledger.run().await {
+                    Err(err) if is_closed_or_aborted(&err) => Ok(()),
+                    result => result,
+                }
             });
         (
             mailbox,

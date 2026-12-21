@@ -36,7 +36,6 @@ use commonware_macros::{boxed, select};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock, Error as RuntimeError, Spawner,
-    signal::Signal,
     telemetry::metrics::{GaugeExt, histogram::Timer},
 };
 use commonware_utils::{
@@ -332,8 +331,7 @@ pub(super) enum PrepareBatchesError {
     /// The anchor advanced beyond the requested state. A verification can still
     /// compare its block with canonical history. A build needs forkable state.
     Stale,
-    /// A read found the database closed, or the application task ended on
-    /// cancellation or shutdown. The request ends without an answer.
+    /// Storage or the application task was interrupted. The request ends without a verdict.
     Closed,
 }
 
@@ -344,16 +342,6 @@ pub(super) struct Applied<T> {
 
     /// Prune that became due with this finalization.
     pub(super) prune: Option<Prune<T>>,
-}
-
-/// Panics with `failure` during normal operation. Shutdown can interrupt storage, so log the
-/// failure and stay pending if `stopped` has fired.
-async fn fail_unless_stopped<T>(stopped: Signal, failure: String) -> T {
-    if stopped.now_or_never().is_some() {
-        warn!(failure, "abandoning a failed operation during shutdown");
-        return std::future::pending().await;
-    }
-    panic!("{failure}");
 }
 
 /// Marshal and database prune targets selected from finalized history.
@@ -489,10 +477,8 @@ impl BuildFailure {
         }
     }
 
-    pub(super) fn check(&self, context: &impl Spawner) {
-        if let Some(message) = self.message.get()
-            && context.stopped().now_or_never().is_none()
-        {
+    pub(super) fn check(&self) {
+        if let Some(message) = self.message.get() {
             panic!("{message}");
         }
     }
@@ -507,7 +493,7 @@ where
     /// The database set, absent once a mutation was interrupted.
     databases: Option<A::Databases>,
     execution: Execution<E, A>,
-    build_failure: Arc<BuildFailure>,
+    pub(super) build_failure: Arc<BuildFailure>,
     pruning: Option<Pruning<SyncTargets<A, E>>>,
     publisher: Publisher<SnapshotsOf<A::Databases, E>>,
 }
@@ -674,6 +660,9 @@ where
     /// applied block. The branch anchor advances once `block`'s merkleized state is ready, and that
     /// state remains cached through the application's `finalized` hook.
     ///
+    /// Returns [`Closed`] if execution was interrupted. The caller must stop without acknowledging
+    /// the block.
+    ///
     /// Panics if `block` does not have the next height and the branch anchor as its parent, or if
     /// an uncached block fails to process or match its commitments.
     #[boxed]
@@ -683,7 +672,7 @@ where
         provider: &P,
         block: &Digested<A::Block>,
         start_barrier: bool,
-    ) -> Applied<SyncTargets<A, E>>
+    ) -> Result<Applied<SyncTargets<A, E>>, Closed>
     where
         P: BlockProvider<Block = A::Block> + Clone,
     {
@@ -707,9 +696,10 @@ where
 
         // A queued finalization becomes decisive here. A losing request may finish while
         // we wait for the winner, even when both blocks produce identical database state.
-        let flight = self.execution.begin_finalization(finalized);
-        if let Some(flight) = flight {
-            let _ = flight.await;
+        if let Some(flight) = self.execution.begin_finalization(finalized)
+            && let Err(PrepareBatchesError::Closed) = flight.await
+        {
+            return Err(Closed);
         }
         let cached = self
             .execution
@@ -747,9 +737,7 @@ where
                 &flight,
             );
 
-            let batches = A::Databases::new_batches(&self.execution.readers)
-                .await
-                .expect(DATABASES_LOST);
+            let batches = A::Databases::new_batches(&self.execution.readers).await?;
 
             // The finalized block must reproduce its committed state.
             let ancestry = self.execution.ancestry(
@@ -772,27 +760,10 @@ where
                     self.execution.prefetch_floors(&batch);
                     batch
                 }
-                Ok(Some(_)) => {
-                    fail_unless_stopped(
-                        context.stopped(),
-                        "finalize reconstruction must match block commitments".into(),
-                    )
-                    .await
-                }
-                Ok(None) => {
-                    fail_unless_stopped(
-                        context.stopped(),
-                        "finalize reconstruction must process the block".into(),
-                    )
-                    .await
-                }
-                Err(err) => {
-                    fail_unless_stopped(
-                        context.stopped(),
-                        format!("finalize reconstruction failed: {err}"),
-                    )
-                    .await
-                }
+                Ok(Some(_)) => panic!("finalize reconstruction must match block commitments"),
+                Ok(None) => panic!("finalize reconstruction must process the block"),
+                Err(ExecutionError::Closed) => return Err(Closed),
+                Err(err) => panic!("finalize reconstruction failed: {err}"),
             }
         };
 
@@ -808,7 +779,7 @@ where
             .await;
 
         // A build can fail during reconstruction or capture. Check before any member mutates.
-        self.build_failure.check(context);
+        self.build_failure.check();
 
         // A request can arrive while one member is still applying the block.
         self.publisher.begin_apply();
@@ -846,7 +817,7 @@ where
         advanced.notify_waiters();
         timer.observe(context);
 
-        Applied { barrier, prune }
+        Ok(Applied { barrier, prune })
     }
 }
 
@@ -1242,7 +1213,6 @@ where
                 PrepareBatchesError::Stale => PrepareBatchesError::Invalid,
                 other => other,
             })?;
-        let stopped = context.stopped();
         let merkleized = match app
             .process(
                 (context, consensus_context),
@@ -1266,12 +1236,10 @@ where
                 return Err(PrepareBatchesError::Invalid);
             }
             Err(ExecutionError::Closed) => {
-                debug!(block = ?digest, "block execution found the databases closed");
+                debug!(block = ?digest, "storage interrupted block execution");
                 return Err(PrepareBatchesError::Closed);
             }
-            Err(err @ ExecutionError::Fatal(_)) => {
-                fail_unless_stopped(stopped, format!("process failed: {err}")).await
-            }
+            Err(err @ ExecutionError::Fatal(_)) => panic!("process failed: {err}"),
         };
 
         if !A::Databases::matches_sync_targets(&merkleized, &sync_targets) {
@@ -1525,10 +1493,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Applied, Execution, Flight, PrepareBatchesError, Processor, Prune, Pruning,
-        fail_unless_stopped,
-    };
+    use super::{Applied, Execution, Flight, PrepareBatchesError, Processor, Prune, Pruning};
     use crate::stateful::{
         Application, ExecutionError, Finality, Input, Proposed, PruneConfig,
         actor::{core::Proposal, metrics::Metrics as StatefulMetrics},
@@ -2303,7 +2268,8 @@ mod tests {
             let Applied { barrier, .. } = self
                 .processor
                 .finalize(self.context_cell.as_present(), &self.provider, &block, true)
-                .await;
+                .await
+                .unwrap();
             assert_durable(barrier).await;
             true
         }
@@ -2352,7 +2318,8 @@ mod tests {
             let Applied { barrier, prune } = self
                 .processor
                 .finalize(self.context_cell.as_present(), &self.provider, &block, true)
-                .await;
+                .await
+                .unwrap();
             assert_durable(barrier).await;
             prune
         }
@@ -2754,7 +2721,7 @@ mod tests {
             release
                 .send(())
                 .expect("finalized hook should remain active");
-            let Applied { barrier, .. } = finalize.await;
+            let Applied { barrier, .. } = finalize.await.unwrap();
             assert_durable(barrier).await;
         });
     }
@@ -2894,7 +2861,7 @@ mod tests {
 
             // The root leaves the cache once the hook returns.
             hook_release.send(()).unwrap();
-            let Applied { barrier, .. } = finalize.await;
+            let Applied { barrier, .. } = finalize.await.unwrap();
             assert_durable(barrier).await;
             assert!(!execution.pending_contains(&winner.digest()));
             assert_eq!(execution.metrics.pending_blocks.get(), 0);
@@ -2991,7 +2958,7 @@ mod tests {
             assert!(forked.is_ok(), "finalizing winner must remain forkable");
 
             drop(read);
-            let Applied { barrier, .. } = finalize.await;
+            let Applied { barrier, .. } = finalize.await.unwrap();
             assert_durable(barrier).await;
         });
     }
@@ -3059,7 +3026,7 @@ mod tests {
             finalized_release
                 .send(())
                 .expect("finalized hook should remain active");
-            let Applied { barrier, .. } = finalize.await;
+            let Applied { barrier, .. } = finalize.await.unwrap();
             assert_durable(barrier).await;
             assert!(matches!(
                 observations.lock().as_slice(),
@@ -4651,6 +4618,38 @@ mod tests {
         });
     }
 
+    #[test]
+    fn interrupted_winner_is_not_reconstructed() {
+        deterministic::Runner::default().start(|context| async move {
+            // The winning candidate is still processing when its finalization arrives.
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let (block, _) = harness.build_child(&genesis, View::new(1)).await;
+            let mut candidate = harness.processor.app.clone();
+            candidate.failure = Some(|| ExecutionError::Closed);
+            let flight = join_flight(
+                &harness.processor.execution,
+                &candidate,
+                harness.context_cell.as_present(),
+                marshal_ancestry::from_iter([digested(block.clone()), digested(genesis)]),
+            );
+
+            // A separate reconstruction would succeed and advance the anchor.
+            let result = harness
+                .processor
+                .finalize(
+                    harness.context_cell.as_present(),
+                    &harness.provider,
+                    &digested(block),
+                    true,
+                )
+                .await;
+            assert!(result.is_err());
+            assert_eq!(flight.await.map(drop), Err(PrepareBatchesError::Closed));
+            assert_eq!(harness.processor.branch_anchor().height, Height::zero());
+        });
+    }
+
     /// A built block that the cache refuses, here because its round is not after the branch
     /// anchor's, ends its build as stale.
     #[test]
@@ -4717,36 +4716,6 @@ mod tests {
             let mut harness = Harness::new(context).await;
             harness.processor.app.misbuild = Some(Misbuild::Panic);
             let _ = harness.build(&Block::genesis(), View::new(1), false).await;
-        });
-    }
-
-    /// A failed operation panics while the actor runs.
-    #[test]
-    #[should_panic(expected = "process failed: injected")]
-    fn failure_panics_while_running() {
-        deterministic::Runner::default().start(|context| async move {
-            let () =
-                fail_unless_stopped(context.stopped(), "process failed: injected".into()).await;
-        });
-    }
-
-    /// After shutdown a failed operation stays pending until the actor drops it.
-    #[test]
-    fn failure_is_abandoned_after_shutdown() {
-        deterministic::Runner::default().start(|context| async move {
-            let stopped = context.stopped();
-            let stopper = context.child("stopper");
-            let stop = context.child("stop").spawn(|_| async move {
-                stopper.stop(0, None).await.expect("runtime must stop");
-            });
-            let _ = context.stopped().await;
-            let mut failed = Box::pin(fail_unless_stopped::<()>(
-                stopped,
-                "process failed: injected".into(),
-            ));
-            assert!(futures::poll!(&mut failed).is_pending());
-            drop(failed);
-            stop.await.expect("stop task must finish");
         });
     }
 }

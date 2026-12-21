@@ -395,6 +395,8 @@ pub(crate) struct Controls {
     pub(crate) block_lookup: Gate,
     /// Fails the next reader `get`.
     pub(crate) fail_read: Arc<AtomicBool>,
+    /// Interrupts the next reader `get` as if the storage worker closed.
+    pub(crate) close_read: Arc<AtomicBool>,
     /// Counts the reader `get` calls.
     pub(crate) reads: Arc<AtomicUsize>,
     /// Counts the readers that are alive.
@@ -427,6 +429,8 @@ impl<T> Held<T> {
 pub(crate) enum ReadError<E: Error> {
     #[error("injected read failure")]
     Injected,
+    #[error("runtime error: {0}")]
+    Runtime(#[from] commonware_runtime::Error),
     #[error(transparent)]
     Store(E),
 }
@@ -447,6 +451,9 @@ impl<R> HeldReader<R> {
     fn fail<E: Error>(&self) -> Result<(), ReadError<E>> {
         if self.controls.fail_read.swap(false, Ordering::AcqRel) {
             return Err(ReadError::Injected);
+        }
+        if self.controls.close_read.swap(false, Ordering::AcqRel) {
+            return Err(commonware_runtime::Error::Closed.into());
         }
         Ok(())
     }

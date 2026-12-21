@@ -38,7 +38,7 @@ pub enum Lookup<R> {
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("journal error: {0}")]
-    Journal(crate::journal::Error),
+    Journal(#[source] crate::journal::Error),
     #[error("ordinal error: {0}")]
     Ordinal(#[from] crate::ordinal::Error),
     #[error("metadata error: {0}")]

@@ -12,6 +12,10 @@
 //! ```
 //!
 //! A height the reader returns after `start_sync()` may not be durable yet.
+//!
+//! A failed read is fatal. To report interruption to the reader task, return
+//! [`commonware_runtime::Error::Closed`] or [`commonware_runtime::Error::Aborted`] directly or
+//! preserve it in the [`Error::source`] chain. This also applies to prepared reads.
 
 use crate::{
     Block,
@@ -36,7 +40,7 @@ use std::{error::Error, future::Future};
 /// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
 ///   completes. It may become visible earlier.
 /// - Reads started after [prune](Certificates::prune) returns must miss any height it removed.
-/// - Reads started after the store drops must miss or return an error.
+/// - A read started after the store drops reports a miss or an interruption.
 pub trait CertificateReader: Send + Sync {
     /// The type of [Digest] included in consensus certificates.
     type Commitment: Digest;
@@ -67,7 +71,7 @@ pub trait CertificateReader: Send + Sync {
 /// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
 ///   completes. It may become visible earlier.
 /// - Reads started after [prune](Blocks::prune) returns must miss any height it removed.
-/// - Reads started after the store drops must miss or return an error.
+/// - A read started after the store drops reports a miss or an interruption.
 pub trait BlockReader: Send + Sync {
     /// The type of [Block] that is read, as decoded from storage.
     type Block: Send;

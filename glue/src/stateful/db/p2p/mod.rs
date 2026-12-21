@@ -13,11 +13,14 @@
 //! the resolver blocks the sender and retries. Callers judge the validity of every other
 //! response, and a rejection has the same effect.
 //!
-//! Serving is best effort. A full queue can drop a peer request before the actor reads a
-//! snapshot. A request also fails if no snapshot is available, an operations request exceeds
-//! [`Config::max_serve_ops`], or the snapshot cannot serve it. If an apply was pending when
-//! the read began, a failed serve releases its snapshot and retries once on the latest set
-//! after a publication.
+//! A full queue can drop a request before the actor reads a snapshot. The actor also declines
+//! requests when no snapshot is published, the requested range is unavailable, or the request
+//! exceeds [`Config::max_serve_ops`]. Each request uses at most one snapshot. A storage failure
+//! is fatal.
+//!
+//! During an apply, the actor waits for the next publication before reading if the requested
+//! size exceeds [`Source::snapshot_size`](commonware_storage::qmdb::sync::Source::snapshot_size).
+//! If the source reports no size, the actor uses the current snapshot.
 //!
 //! # Message Sizes
 //!

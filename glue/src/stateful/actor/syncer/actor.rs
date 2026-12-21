@@ -217,9 +217,11 @@ mod tests {
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Clock as _, Handle, Runner as _, Spawner as _, Supervisor as _, deterministic,
-        mocks::{DelayedSyncContext, PendingSyncs},
+        Clock as _, Handle, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+        deterministic,
+        mocks::{DelayedReadContext, DelayedSyncContext, Gates, PendingSyncs},
         reschedule,
+        telemetry::metrics::has_metric_value,
     };
     use commonware_utils::{
         NZU64, NZUsize,
@@ -817,14 +819,15 @@ mod tests {
                 2,
                 plan.completed(),
             )
-            .await;
+            .await
+            .expect("marshal should answer with the floor anchor");
 
             assert_eq!(startup.anchor.height, Height::new(2));
             assert_eq!(startup.databases.committed_targets().await, 2);
         });
     }
 
-    /// Runs the one-second database sync against the floor in `plan`.
+    /// Starts Stateful in the mode selected by the persisted plan.
     fn start_syncing(
         context: &deterministic::Context,
         marshal: &MarshalFixture,
@@ -857,6 +860,74 @@ mod tests {
             },
         );
         (stateful.start(), mailbox, snapshot_subscriber)
+    }
+
+    #[test]
+    fn interrupted_recovery_read_leaves_startup_unfinished() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Keep genesis unacknowledged so recovery needs a lookup by height.
+            let prefix = "interrupted-recovery";
+            let fixture = scheme_mocks::fixture(&mut context, prefix.as_bytes(), 1);
+            let reads = Gates::default();
+            let marshal = fixtures::marshal_fixture_with_reporter(
+                DelayedReadContext {
+                    inner: context.child("marshal"),
+                    pending: reads.clone(),
+                },
+                prefix,
+                fixture.schemes[0].clone(),
+                NZUsize!(1),
+                fixtures::FixtureReporter::new(false),
+            )
+            .await;
+            assert!(marshal.mailbox.get_anchor().await.is_none());
+            let plan =
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await;
+
+            // Interrupt the block read while both actors are running.
+            let read = reads.arm();
+            let (actor, _mailbox, _subscriber) = start_syncing(&context, &marshal, plan);
+            read.blocked.await.unwrap();
+            drop(read.release);
+            actor.await.expect("recovery should stop quietly");
+
+            // The publisher clears its last snapshot on drop, so check the count.
+            assert!(has_metric_value(&context.encode(), "publications_total", 0));
+            let plan =
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await;
+            assert!(plan.completed().is_none());
+            marshal.abort().await;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "marshal must return completed state sync block")]
+    fn recovery_requires_the_recorded_completion_block() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // A marshal with only genesis cannot back a completion record at height one.
+            let prefix = "missing-completion-block";
+            let fixture = scheme_mocks::fixture(&mut context, prefix.as_bytes(), 1);
+            let marshal = fixtures::marshal_fixture(
+                context.child("marshal"),
+                prefix,
+                fixture.schemes[0].clone(),
+                None,
+                NZUsize!(1),
+                true,
+            )
+            .await;
+
+            // A confirmed miss would leave the databases without a recovery target.
+            let _ = open::<deterministic::Context, WedgeApp, TestVariant, _>(
+                context.child("databases"),
+                &marshal.mailbox,
+                1,
+                Some(Height::new(1)),
+            )
+            .await;
+        });
     }
 
     /// A floor whose flush is interrupted must leave the plan available for retry.

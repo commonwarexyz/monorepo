@@ -29,6 +29,25 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     pub mod qmdb;
     pub mod rmap;
 
+    /// Returns whether a storage operation was interrupted by a closed resource or an aborted wait.
+    ///
+    /// Wrappers must retain the runtime error as their [source](std::error::Error::source).
+    /// A codec failure always means validation failed, even if the codec attaches a runtime error.
+    pub fn is_closed_or_aborted(mut error: &(dyn std::error::Error + 'static)) -> bool {
+        loop {
+            if let Some(err) = error.downcast_ref::<commonware_runtime::Error>() {
+                return err.is_closed_or_aborted();
+            }
+            if error.is::<commonware_codec::Error>() {
+                return false;
+            }
+            let Some(source) = error.source() else {
+                return false;
+            };
+            error = source;
+        }
+    }
+
     /// Section selector for storage operations that act on one or more sections.
     pub trait Sections {
         /// Iterator over selected sections.
@@ -135,3 +154,26 @@ commonware_macros::stability_scope!(BETA {
     pub use merkle::{mmb, mmr};
     pub mod translator;
 });
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::{archive, is_closed_or_aborted, journal, metadata};
+    use commonware_codec::Error as CodecError;
+    use commonware_runtime::Error;
+
+    #[test]
+    fn storage_interruption_follows_the_cause() {
+        // An archive can reach the runtime through data or metadata.
+        let data = archive::Error::from(journal::Error::Runtime(Error::Closed));
+        let index = archive::Error::from(metadata::Error::Runtime(Error::Aborted));
+        assert!(is_closed_or_aborted(&data));
+        assert!(is_closed_or_aborted(&index));
+
+        // The codec can attach an arbitrary cause to invalid stored bytes.
+        let codec = CodecError::Wrapped("record", Box::new(Error::Closed));
+        let invalid = archive::Error::from(journal::Error::Codec(codec));
+        let failed = archive::Error::from(journal::Error::Runtime(Error::ReadFailed));
+        assert!(!is_closed_or_aborted(&invalid));
+        assert!(!is_closed_or_aborted(&failed));
+    }
+}

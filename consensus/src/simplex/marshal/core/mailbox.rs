@@ -768,7 +768,8 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 /// return before the actor handles earlier messages or the write becomes durable.
 /// [`Update::Block`](crate::simplex::marshal::Update::Block) signals durable delivery.
 ///
-/// - On a miss or read error, the lookup joins the actor's queue behind earlier messages.
+/// - A miss joins the actor's queue behind earlier messages. An interrupted read ends the
+///   lookup. A storage failure is fatal.
 /// - [Pruning](Self::prune) takes effect as each store publishes its new view. An earlier read can
 ///   still return a removed height.
 /// - After [set_floor](Self::set_floor) returns, the actor handles height lookups until it applies
@@ -809,14 +810,16 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         }
     }
 
-    /// Try the reader first. A dropped reply sends the lookup to the actor.
+    /// Once the reader accepts a lookup, only a `None` reply defers it to the actor.
     async fn read<T>(
         &self,
-        request: impl FnOnce(oneshot::Sender<T>) -> reader::Message<S, V>,
-    ) -> Option<T> {
+        request: impl FnOnce(oneshot::Sender<Option<T>>) -> reader::Message<S, V>,
+    ) -> Result<Option<T>, oneshot::error::RecvError> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.reader.enqueue(request(response));
-        receiver.await.ok()
+        if !self.reader.enqueue(request(response)).accepted() {
+            return Ok(None);
+        }
+        receiver.await
     }
 
     /// Returns the maximum number of application blocks marshal can dispatch before
@@ -840,6 +843,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                     response,
                 })
                 .await
+                .ok()?
         {
             return Some(info);
         }
@@ -883,7 +887,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                     height,
                     response,
                 })
-                .await
+                .await?
         {
             return Ok(Some(block));
         }
@@ -907,6 +911,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                 response,
             })
             .await
+            .ok()?
         {
             return Some(finalization);
         }

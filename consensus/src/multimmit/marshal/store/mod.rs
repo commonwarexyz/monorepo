@@ -29,16 +29,16 @@ pub(crate) enum Error {
     #[error("storage is unavailable after a failed or canceled mutation")]
     Poisoned,
     /// A journal operation failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Journal(#[from] journal::Error),
     /// A metadata operation failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Metadata(#[from] metadata::Error),
     /// A stored value could not be decoded.
-    #[error(transparent)]
+    #[error("{0}")]
     Codec(#[from] commonware_codec::Error),
     /// A storage task failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Runtime(#[from] commonware_runtime::Error),
 }
 
