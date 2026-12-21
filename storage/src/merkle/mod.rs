@@ -26,6 +26,8 @@ pub mod storage;
 #[cfg(feature = "std")]
 pub mod verification;
 
+#[cfg(feature = "std")]
+use crate::Error as StorageError;
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Read, Write};
 use commonware_cryptography::Digest;
@@ -439,4 +441,15 @@ pub enum Error<F: Family> {
     /// Bit offset is out of bounds.
     #[error("bit offset {0} out of bounds (size: {1})")]
     BitOutOfBounds(u64, u64),
+}
+
+#[cfg(feature = "std")]
+impl<F: Family> StorageError for Error<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
 }
