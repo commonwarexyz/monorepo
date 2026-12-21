@@ -44,8 +44,7 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
-    /// Starts with `events` acknowledged since the newest checkpoint and a checkpoint every
-    /// `interval` events.
+    /// Counts the `events` replayed since the last checkpoint toward the next checkpoint.
     pub(crate) const fn new(events: u64, interval: NonZeroU64) -> Self {
         Self {
             outstanding: 0,

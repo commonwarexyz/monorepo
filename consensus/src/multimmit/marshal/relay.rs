@@ -1,9 +1,8 @@
 //! A consensus [`Relay`](crate::Relay) that broadcasts this node's staged blocks.
 //!
-//! Consensus asks its relay to disseminate a block by header digest right after the application
-//! proposes it, and again while the block's publication is pending. Marshal already holds every
-//! block the application staged, so the relay looks the block up by digest and hands it to
-//! buffered broadcast, and the application keeps no copy.
+//! When consensus publishes a signed header, it gives the relay the header digest. The relay
+//! looks up the staged block in Marshal and hands it to buffered broadcast. The application
+//! can drop its copy because Marshal keeps recent blocks for retries.
 
 use crate::multimmit::types::{Body, ChainId, TransactionBlock};
 use commonware_actor::Feedback;

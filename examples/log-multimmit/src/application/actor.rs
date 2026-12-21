@@ -74,10 +74,10 @@ async fn or_canceled<R, T>(
 /// Delay before trying to claim a subscription slot again when marshal is full.
 const SUBSCRIPTION_RETRY: Duration = Duration::from_millis(100);
 
-/// Waits for marshal to hold the block `header` names durably, then checks it against `header`.
+/// Waits for Marshal's durable copy of a block and checks it against `header`.
 ///
-/// A peer's block waits until marshal receives and stores it. This node's own block waits until
-/// its staging is on disk. The wait is recorded in `body_wait`, when given.
+/// Local blocks wait for staging to finish. Peer blocks may also wait for the body to arrive.
+/// When supplied, `body_wait` records the time from subscription request to delivery.
 async fn verify_stored(
     clock: impl Clock,
     marshal: Marshal,
@@ -88,8 +88,8 @@ async fn verify_stored(
     let requested_at = clock.current();
     let reference = header.block_ref::<Sha256>();
 
-    // Consensus asks to verify each header only once, so the subscription retries while marshal
-    // reports [`MarshalError::Busy`].
+    // A full subscription table says nothing about the block's validity. Keep the verification
+    // request open while waiting for a slot.
     let subscribe = async {
         loop {
             match marshal.subscribe_block(reference).await {
@@ -120,10 +120,7 @@ async fn verify_stored(
     }
 }
 
-/// Answers a verification once marshal returned `block` for `header`.
-///
-/// Marshal returns the block with the exact reference `header` names, so a mismatch means the
-/// block does not match what consensus signed.
+/// Confirms custody only if the stored block has the exact header consensus asked about.
 fn verdict(
     header: &TransactionBlockHeader<Sha256Digest>,
     block: Arc<Block>,

@@ -69,10 +69,9 @@ pub(crate) struct FrozenAcknowledgement<S: Scheme, D: Digest> {
 
 /// One group-commit batch of staged events awaiting durability.
 ///
-/// Staged events are already applied to machine state. The batch only makes them durable and
-/// releases their external effects once the journal sync acknowledges. While a barrier is in
-/// flight, new events absorb into the open batch at the back of the staging queue, so batch sizes
-/// scale with storage latency and events share syncs.
+/// The machine applies events as it stages them. Work that needs a durable record waits for
+/// the journal acknowledgement. While a sync is in flight, new events can share the open
+/// batch at the back of the queue.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingPersistence<S: Scheme, D: Digest> {
     /// The journal append for this batch.

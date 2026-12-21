@@ -1,18 +1,16 @@
 # Multimmit state machine
 
-The synchronous core decides what a validator can sign, publish, and finalize. The voter runs
-the core and schedules its work. Workers return results as inputs, so a disk write, signature,
-or network response can finish without making a protocol decision.
+The synchronous core decides what a validator can sign, publish, and finalize. The voter
+feeds results into `CoreState` and executes the commands that `Machine` returns. For a vote,
+the core waits for the journal to acknowledge the signature before allowing publication.
 
 ```text
-                   observations, completions
-                +------------------------------+
-                v                              |
-     voter --> CoreState --> Machine           |
-       ^                        |              |
-       +----- capabilities -----+              |
-       |                                       |
-       +-- storage, network, crypto, app ------+
+  core                voter             signing worker      journal
+    |-- sign vote ----->|-- request --------->|                |
+    |<-- completion ----|<-- signature -------|                |
+    |-- append batch -->|-- batch containing signed vote ----->|
+    |<-- persisted -----|<-- acknowledgement after sync -------|
+    |-- publish vote -->|                                      |
 ```
 
 Start with [the engine lifecycle](#public-lifecycle) to run a node,
@@ -118,11 +116,14 @@ working state from those decisions. The journal owner persists the events the ma
 View zero contains the synthetic genesis leader and the height-zero commitment of each
 producer chain. Voting starts in view one.
 
-Each chain plane holds volatile copies of authenticated blocks and DA choices, its application
-jobs, and the resulting eligibility decisions. The producer also keeps volatile pools of DA
-shares. Recovery rebuilds these from the core. Queue order, weights, byte and item charges,
-permits, wake flags, and retry deadlines control service and can be discarded on restart.
-[Resource limits](#steady-state-resource-proof) bound these tables and queues.
+On restart the core gives each chain plane its certified anchor and durable DA choices.
+The plane checks eligibility again as it receives blocks. The producer recovers its latest
+durable DA certificate, but its share pools start empty. It can lose the chance to assemble
+a [receipt](#certificates-and-receipts) if validators have stopped sending shares.
+
+Queue order, weights, byte and item charges, permits, wake flags, and retry deadlines are
+local to one process. [Resource limits](#steady-state-resource-proof) bound these tables
+and queues.
 
 ## Finite epochs
 
@@ -532,14 +533,14 @@ heights in Meta before deleting obsolete data.
    gaps, conflicting duplicates, invalid retained artifacts, and transitions that violate the
    [invariants](#invariants). Each view advance records its retention floor. Replay uses the
    writer's floor even if the configured window shrank. The next live exit applies the new one.
-2. **Recheck application custody.** Derive a sorted, bounded set of distinct
+2. **Identify the required payloads.** Derive a sorted, bounded set of distinct
    `(Context, payload_digest)` pairs from retained producer headers. A certificate alone adds
    no payload. Leader blocks and view proofs stay outside this set. Fresh nodes and observers
    have no payload obligations.
-3. Call `Automaton::verify` for every pair before building the actors. The application must
-   recover the payload and its required ancestry. Every check must return `true`. A rejection
-   or closed channel fails recovery. No signing, production, timers, proof requests, or
-   ingress can begin before this check finishes.
+3. **Recheck custody.** Call `Automaton::verify` for each pair before building the actors.
+   The application must recover the payload and its required ancestry. Every check must
+   return `true`. A rejection or closed channel fails recovery. Signing, production, timers,
+   proof requests, and ingress all wait for these checks.
 4. **Compact a long replay.** If the suffix spans at least one checkpoint interval, sync a
    replacement checkpoint before rolling and pruning the journal. A crash before the sync
    replays the old suffix. A crash after it uses the replacement. This bounds the suffix
@@ -568,10 +569,9 @@ heights in Meta before deleting obsolete data.
    its exact parent again because a later exit can retire the original broadcast.
 5. The core updates the affected DA, view, finality, durability, and retention indexes together.
 
-Observation order determines which competing messages a pool keeps. A different issue arises
-when a leader equivocates. If a second authentic proposal becomes known before a
-[direct vote](#direct-vote), the validator withholds that vote. A later proposal cannot undo
-a signing choice it already made.
+Observation order determines which competing messages a pool keeps. If the validator verifies
+two different proposals from the leader before reserving a [direct vote](#direct-vote), it
+withholds that vote. A later proposal cannot undo a signing choice it already made.
 
 ### Objective equivocation
 
@@ -671,17 +671,19 @@ and the highest anchor on either side of the choices.
 #### Certificates and receipts
 
 The producer's DA recovery task keeps the first share from each participant for a header.
-It assembles a certificate from `n - 2f` distinct shares on the shared execution strategy.
-If verification fails, it excludes the identified bad signers and waits for a new quorum.
+It checks `n - 2f` shares together on the bulk pool. If verification identifies bad shares,
+the task excludes those signers for that header. If a check fails without identifying a bad
+share, the task marks the entire quorum as tried. It retries only with at least one unmarked
+share.
 
 `CryptoCompletion::DaCertificate` returns the result to the core. The core stages
 `Change::DaCertificateAdvanced`, advances the certified anchor, and retires covered block
 and share publications and obsolete validation work. It updates the plane's anchor and choices
 and checks the next contiguous run.
 
-A producer waits for the certificate record to become durable before reporting or publishing
-it. Peers can retire their shares once they have the certificate. If the producer lost its
-only copy in a crash after publication, it might never recover enough shares to rebuild it.
+The producer waits for the certificate record to become durable before reporting or publishing
+it. Peers can stop sending shares once they record the certificate, so the producer may have
+no way to rebuild it after a crash.
 
 On a payment chain, the task keeps collecting late shares for headers it certified within one
 pipeline window. At `n - f` distinct shares it assembles a receipt. The voter reports
@@ -842,9 +844,10 @@ vote. Only designated votes contribute to the selected leader's tips and payment
 
 #### Catching up from a covering L-QC
 
-An L-QC contains enough votes to derive a V-QC. The node reuses the bundle and the original
-observation order without another verification job. It can raise its signing and view floors
-and adopt this anchor before retrieving the earlier producer history.
+An L-QC contains enough votes to derive a V-QC. The node reuses the signature bundle without
+another verification job. It gives the derived V-QC the L-QC's place in observation order.
+It can raise its signing and view floors and adopt this anchor before retrieving the earlier
+producer history.
 
 If the node still owes the first V-QC broadcast for that current or future view, it forwards
 the derived V-QC before advancing the floor. If it already forwarded another V-QC, it attaches
@@ -1213,11 +1216,15 @@ The journal bounds both command count and unsynced bytes. Each sync covers a con
 prefix. Urgent work arriving during a sync joins the next prefix. A work pass hands off
 at most one contiguous range and starts only with a reserved command slot.
 
-The checkpoint interval bounds replay work. Whole-section pruning bounds journal growth.
-Pauses for a snapshot cut and for queuing a prune take priority over new writes. Live
-post-cut work can overlap checkpoint storage and pruning. Readers enforce checkpoint and
-journal size limits before allocating or decoding. Invalid durable input fails startup
-before the actors are constructed.
+The checkpoint interval triggers a cut. A batch can cross the threshold, and the voter
+drains outstanding appends before taking the snapshot. A crash before the snapshot syncs
+can therefore leave more than one interval to replay. [Recovery](#startup-and-recovery)
+compacts a long suffix before the next generation starts.
+
+The cut and the request to prune take priority over new writes. Once queued, checkpoint
+storage and whole-section pruning can overlap later work. Readers enforce checkpoint and
+journal size limits before allocating or decoding. Invalid durable input stops startup
+before the engine builds its actors.
 
 ### Marshal memory
 

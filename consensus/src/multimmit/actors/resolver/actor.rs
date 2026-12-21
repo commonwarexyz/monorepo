@@ -231,7 +231,7 @@ where
     )
 }
 
-/// A peer delivery whose p2p response waits until the machine settles every job it completed.
+/// A peer delivery awaiting the first rejection or the last cancellation.
 struct Verdict {
     jobs: BTreeSet<Subscriber>,
     response: oneshot::Sender<bool>,
@@ -312,7 +312,7 @@ fn usable_certificate<S: Scheme, D: Digest>(
         .then_some(certificate)
 }
 
-/// Fetches and serves view proofs for one fixed epoch.
+/// Fetches and serves view proofs and DA certificates for one epoch.
 pub(crate) struct Actor<E, H, P, S, B, T>
 where
     E: Clock + Spawner + Metrics + Rng,
@@ -698,8 +698,8 @@ where
 
     /// Starts one machine-issued DA-certificate request.
     ///
-    /// A node asks only for a certificate above every one it holds, so its own retained certificate
-    /// never answers the request and it is always fetched.
+    /// The request asks for a certificate above the node's durable height, so it goes directly
+    /// to peers.
     fn on_resolve_certificate(&mut self, request: CertificateRequest) {
         let job = request.job;
         let subscriber = Subscriber::Certificate(job);
@@ -982,8 +982,7 @@ where
 struct Verdicts(Vec<Verdict>);
 
 impl Verdicts {
-    /// Holds `response` until the machine settles every job in `jobs`, answering valid at once
-    /// when `jobs` is empty.
+    /// Tracks the jobs that can still reject this delivery. Accepts it immediately if none remain.
     fn register(&mut self, jobs: BTreeSet<Subscriber>, response: oneshot::Sender<bool>) {
         if jobs.is_empty() {
             response.send_lossy(true);

@@ -56,8 +56,8 @@ pub struct Committee {
 }
 
 impl Committee {
-    /// Builds a committee of `participants` from `seed`, with one producer chain per entry of
-    /// `producers`, running payment chains when [`PAYMENTS`] is set.
+    /// Derives the committee from `seed` with one chain per producer. With [`PAYMENTS`] enabled,
+    /// zero proposal depth and zero extension bound make those chains payment chains.
     fn new(seed: u64, participants: u32, producers: Vec<Participant>, limits: PathLimits) -> Self {
         let mut network_keys = (0..participants)
             .map(|index| ed25519::PrivateKey::from_seed(seed ^ (u64::from(index) + 1)))

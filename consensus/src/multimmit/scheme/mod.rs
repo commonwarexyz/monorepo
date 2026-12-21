@@ -19,10 +19,9 @@
 //!
 //! # Receipts
 //!
-//! A [payment chain](crate::multimmit::config::Parameters::payment_chain)'s producer turns the DA
-//! votes of `n - f` validators into a receipt. A receipt is a DA certificate whose signers the
-//! producer can count. Threshold certificates hide their signers, so an epoch with payments needs
-//! a suite whose DA role is attributable. [`Scheme::da_signers`] counts a certificate's signers.
+//! On a [payment chain](crate::multimmit::config::Parameters::payment_chain), a valid DA
+//! certificate counts as a receipt when [`Scheme::da_signers`] reports at least `n - f` distinct
+//! signers. Payments require an attributable DA scheme because a threshold signature hides them.
 //!
 //! # Namespaces
 //!

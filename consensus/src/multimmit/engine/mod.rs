@@ -1,20 +1,18 @@
 //! Compose and run Multimmit's actors for one epoch.
 //!
-//! [`Engine::open`] validates the configuration and derives this node's profile from it before
-//! touching storage, recovers durable state, and builds the ingress, verifier, voter, and resolver
-//! actors with their channels, without spawning anything. [`Engine::start`] spawns them over the
+//! [`Engine::open`] checks the static configuration before touching storage. For a finite or
+//! successor epoch, it also checks the node's signing history before recovery. It builds the
+//! actors and their channels once recovery succeeds. [`Engine::start`] spawns the actors on the
 //! four network [`Planes`] and returns a [`Running`] handle.
 //!
-//! Readiness resolves only after the startup or recovery durability barrier is acknowledged and
-//! the initial producer wake is submitted. Any mandatory actor exit stops the whole engine.
-//! Joining the engine's root task is the only evidence that its children stopped and its signing
-//! material was dropped.
+//! The engine is ready once the journal acknowledges startup or recovery and the voter submits
+//! the initial producer wake. If a required actor exits, the engine stops. Join the root task
+//! to confirm that its children have stopped and dropped their signing material.
 //!
-//! Recovery reverifies payloads before consensus authority returns. For every recovered
-//! `(Context, payload digest)` whose custody still backs producer-dependent authority, the engine
-//! completes `Automaton::verify` before any actor, timer, or publication starts. Once every call
-//! returns `true`, the core starts a new process generation and reissues its live durable
-//! obligations.
+//! Recovery checks custody of every payload still needed for signing or publication. Before
+//! starting any actor, the engine waits for `Automaton::verify` to return `true` for each distinct
+//! `(Context, payload digest)`. The core reissues outstanding work once the journal acknowledges
+//! the new process generation.
 
 use crate::{
     Automaton, Epochable as _, Relay, Reporter,
@@ -48,11 +46,10 @@ use std::{
 };
 use tracing::{debug, info};
 
-/// Durable journal events between machine checkpoints.
+/// A checkpoint is due once the journal acknowledges this many events since the last cut.
 ///
-/// A checkpoint writes a new Base, the snapshot that replay starts from. One Base per full
-/// journal section lets compaction prune whole blobs on their natural boundary, and recovery
-/// replays at most this many events after the latest Base.
+/// Outstanding batches drain before the cut, so recovery can replay more than one interval.
+/// Rolling the journal at the cut lets the node prune whole sections once the snapshot is durable.
 const CHECKPOINT_INTERVAL: NonZeroU64 = NZU64!(4096);
 
 /// Returns the thread count a view-critical execution pool needs for a committee of
@@ -84,12 +81,12 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     pub tuning: Tuning,
     /// Application commitment construction and validation.
     ///
-    /// Returning a commitment from `propose` obliges the application to verify the same context
-    /// and commitment later. It grants no custody, and the engine signs this node's block only
-    /// after that `verify` returns `true`. Returning `true` from `verify` promises durable
-    /// custody. The payload is permanently valid, available locally, and reconstructible with its
-    /// required ancestry after a crash, so recovery can verify the same context again. Keep that
-    /// custody until `Activity::CertificateRecorded` releases the corresponding heights.
+    /// After returning a commitment from `propose`, the application must be able to verify it
+    /// in the same context. The engine signs the header only after `verify` returns `true`.
+    ///
+    /// Returning `true` promises durable custody. The payload must be permanently valid,
+    /// available locally, and recoverable with its required ancestry after a crash. Keep it
+    /// until `Activity::CertificateRecorded` releases the corresponding heights.
     ///
     /// A continuing producer also retains every unplaced ordinary block through transfer. Transfer
     /// the old envelopes from `Sealed::signed_blocks` with their bodies. For carried blocks,
@@ -135,9 +132,9 @@ pub struct Planes<Sn, R> {
     /// Carries transaction-block headers, data-availability votes, and data-availability
     /// certificates.
     ///
-    /// Producers publish their blocks here and validators answer with the votes that certify a
-    /// block's availability. This is the bulk plane. Its traffic scales with application
-    /// throughput, so it is kept apart from the messages a round waits on.
+    /// Producers publish signed headers here. Validators reply with votes for the blocks they
+    /// hold. This traffic scales with application throughput, so it travels separately from the
+    /// messages a view waits for.
     pub data: (Sn, R),
     /// Carries leader proposals, votes, novotes, and nullify shares.
     ///
@@ -148,10 +145,10 @@ pub struct Planes<Sn, R> {
     /// Certificates travel apart from individual votes so a node that receives a certificate can
     /// skip the votes it covers.
     pub certificates: (Sn, R),
-    /// Carries view-proof requests and responses.
+    /// Carries requests and responses for view proofs and DA certificates.
     ///
-    /// A node that missed a view fetches the certificate or covering L-QC that crosses it from
-    /// its peers here.
+    /// A node can ask how a view ended, request a nullification for a skipped view, or fetch
+    /// a chain's latest durable DA certificate above a given height.
     pub resolver: (Sn, R),
 }
 
@@ -487,8 +484,8 @@ where
         let initial_profile = validate_static_config(&config)?;
         let mut context = ContextCell::new(context);
 
-        // Finite and successor epochs load, validate, persist, and hydrate their durable
-        // signing authority before final profile validation, recovery, or actor construction.
+        // Bind the partition to this epoch's signing authority. A restart can recover imported
+        // choices from that record, so validate the resulting profile before journal replay.
         let profile = if initial_profile.codec().closing_view().is_some()
             || initial_profile.codec().successor
         {
@@ -510,7 +507,7 @@ where
         };
         let limits = ActorLimits::from_profile::<S, _>(&profile, overrides);
 
-        // Gated startup: recover durable state before any actor exists.
+        // Finish replay and confirm application custody before building the actors.
         let recovered = Box::pin(recover(
             context.as_present_mut(),
             RecoveryConfig {

@@ -16,21 +16,23 @@
 //!
 //! # Capability families
 //!
-//! [`Capability`] is grouped by the runtime piece that executes it:
+//! Each [`Capability`] tells the voter which work to start or stop.
 //!
 //! - verification: [`Capability::Verify`] batches of decoded peer artifacts and
 //!   [`Capability::Quarantine`] participants identified by conflicting verified claims.
-//! - journal: [`Capability::Journal`] event batches, then [`Capability::Acknowledged`],
-//!   [`Capability::Released`], [`Capability::Retain`], and [`Capability::Retire`] for the
-//!   signatures, publications, and resolver custody each acknowledgement covers.
+//! - journal: [`Capability::Journal`] submits a batch. [`Capability::Acknowledged`] reports which
+//!   proofs the resolver may serve and how many nullifications the batch forwarded.
+//! - outbox: [`Capability::Released`] starts a signing job or publication. [`Capability::Retire`]
+//!   stops retries. The voter can also forward a peer's DA certificate once outside the outbox.
 //! - application: [`Capability::Application`] builds, custody, and custody cancellations for the
 //!   local producer.
 //! - crypto: [`Capability::Crypto`] nullification recovery and V-QC and L-QC aggregation.
 //! - timers: [`Capability::Timer`] view timeouts and production deadlines.
 //! - chain planes: [`Capability::Validator`] commands for one producer chain's plane and
 //!   [`Capability::ChainDa`] commands for the producer's own chain's DA recovery task.
-//! - resolver: [`Capability::Resolver`] fetches, cancellations, rejections, and prunes of view
-//!   proofs the machine is missing.
+//! - resolver: [`Capability::Retain`] makes a proof available to peers. [`Capability::Resolver`]
+//!   requests view proofs and DA certificates, cancels jobs, rejects invalid responses, and
+//!   prunes old view proofs.
 //!
 //! Workers may run capabilities concurrently, but only the machine decides protocol facts.
 //! Completions return as inputs tagged with the [`Generation`] that issued them, and the machine

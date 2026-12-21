@@ -5,9 +5,9 @@ Order blocks from independent producers in a single log with Multimmit.
 ## Usage
 
 Run the example from `examples/log-multimmit` with [Rust](https://www.rust-lang.org/tools/install).
-The local committee has six validators. Participants 0 and 1 each produce blocks on their own
-chain. Watch the two chains advance independently and compare the order in which the nodes
-deliver their blocks.
+Six validators agree on one log. Participants 0 and 1 each produce blocks on their own chain.
+The chains can advance at different rates, but all six validators deliver their blocks in
+the same order.
 
 ### Run the committee
 
@@ -20,7 +20,8 @@ mprocs
 
 Each pane shows the node's current view, finality, and outstanding work. The chain display
 compares the latest known, certified, and finalized heights. The local producer's chain appears
-in bold. The log shows each block's index, chain, height, and digest, newest first.
+in bold. Compare a log index visible in two panes. Both should show the same chain, height,
+and block digest. The newest blocks appear first.
 
 Press `Down` for older blocks, `Up` for newer ones, and `Esc` to quit. Restart a pane to
 recover the node from its own directory under `/tmp/commonware-log-multimmit`.
@@ -46,9 +47,9 @@ cargo run --release -- \
   --storage-dir "/tmp/commonware-log-multimmit/$id"
 ```
 
-Keep `--participants` and `--producers` in the same order on every node. Participant numbers
-are unique labels. A participant's position in the list determines its keys. Producer order
-determines chain order. Omit `--producers` to let every participant produce.
+Use the same ordered lists on every node. In `--participants`, each number is a unique label
+and its position determines its keys. The order of `--producers` determines chain order.
+Omit `--producers` to let every participant produce.
 
 The example derives **every participant's private keys** from a shared seed. Use it only for
 testing. Each validator uses an Ed25519 network identity and one FN-DSA-512 consensus key.
@@ -59,18 +60,18 @@ keep each signing key private and register its public key alongside the network 
 
 1. A producer builds a block of deterministic bytes, stages it with Marshal, and returns the
    body digest to consensus. It can prepare the next block while Marshal writes the first.
-2. Once the block is durable, consensus can sign the header. Marshal's relay broadcasts the
-   complete block. Validators wait for a durable copy and check it against the header before
-   voting for data availability (DA). Marshal can fetch missing blocks from peers.
+2. Once the application confirms the block is durable, consensus signs the header. After the
+   journal acknowledges the signature, consensus publishes the signed header and asks Marshal
+   to broadcast the complete block. Validators check their durable copy against the header
+   before voting for data availability (DA).
 3. A leader proposes a position on each chain. Validators can extend those positions in their
-   votes. Marshal uses the resulting proofs and the history they authenticate to order blocks
-   across chains. The application acknowledges each delivery. In terminal mode it also keeps a
-   recent history for the display.
+   votes. Marshal uses the resulting proofs and history to order blocks across chains and
+   fetches missing blocks from peers. The application acknowledges each delivery.
 
-Each node shares one authenticated connection per peer across six channels. Four carry DA
-messages, consensus messages, certificates, and requests for missing proofs. Marshal uses two
-more for block broadcast and retrieval. Each channel has its own quota. Blocking a peer
-disconnects all six.
+Each authenticated peer connection carries six channels. Consensus uses four for DA traffic,
+view messages, certificates, and requests for missing view proofs or DA certificates. Marshal
+broadcasts complete blocks on one channel and retrieves blocks, history, and proofs on another.
+Each channel has its own quota. Blocking a peer disconnects all six.
 
 ## Options
 
@@ -85,17 +86,18 @@ Run `cargo run --release -- --help` for the full list.
 | `--extension-bound` | Limit how many more blocks a vote can add per chain. The default is 16. Zero disables extensions. |
 | `--pipeline-window` | Limit how far ahead producers can build and validators can DA-vote. Defaults to the depth or one, whichever is larger. You can widen this window. |
 | `--marshal-memory-bytes` | Size Marshal's block, fetch, and record buffers. The default is 1 GiB. Retained indexes and minimum buffer sizes can take memory beyond this budget. |
-| `--compute-threads` | Set the size of the bulk verification pool. |
-| `--critical-threads` | Set the pool for signing, certificate assembly, and verification that a view waits for. The default is one thread per eight validators, with a minimum of two. |
+| `--compute-threads` | Size the pool for bulk verification and DA certificate assembly. |
+| `--critical-threads` | Size the pool for signing, assembling view and leader certificates, and verifying messages needed to advance the view. Defaults to one thread per eight validators, with at least two. |
 
 Validators count the window from their latest certificate. Producers count from the higher
 of the certified and finalized heights. At a fixed byte rate, smaller blocks mean more blocks
 in flight while the producer collects a certificate. Size the window for that delay.
 
-By default, `--proposal-policy endorsed` starts at the highest DA certificate the leader holds
-and adds the contiguous blocks it DA-voted for. With `--proposal-policy tip-anchored`, the leader
-can omit that certificate if starting at the parent tip reaches the same block within the depth
-limit. See [Proposal](https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#proposal)
+By default, `--proposal-policy endorsed` starts each chain at the parent tip or the leader's
+highest DA certificate, whichever is higher. The leader adds consecutive blocks it DA-voted
+for, up to the proposal depth. With `--proposal-policy tip-anchored`, the leader omits the
+certificate if it can reach the same block from the parent tip within that depth.
+See [Proposal](https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#proposal)
 for the effect on ordering.
 
 Use `--headless` for JSON logs with a progress report every second. Add `--debug` for debug
@@ -104,18 +106,21 @@ events or `--trace-endpoint <url>` to export traces over OTLP HTTP. In terminal 
 
 ## Payment chains
 
-Build every node with `cargo run --release --features payments --` and add these arguments to
-the commands above. Use a fresh storage directory for each node when changing the chain limits.
+In each [terminal command](#run-one-node-per-terminal), put `--features payments` before
+Cargo's `--` and append the following node arguments after it. Give each node a fresh storage
+directory when changing the chain limits.
 
 ```text
 --pipeline-depth 0 --extension-bound 0 --pipeline-window 8
 ```
 
-With payments enabled, zero depth and zero extension bound make each chain a payment chain.
+With payments enabled, zero depth and zero extension bound make both chains payment chains.
 A producer can build eight blocks ahead, but only certified blocks enter proposals. Each
-ordering sweep visits payment chains first. In this six-node committee, four DA votes certify a
-block and five give the producer a receipt. The signer bitmap lets the producer count votes.
-A block can be ordered even if the producer never collects the fifth vote.
+ordering sweep visits payment chains first.
+
+In this six-node committee, **four DA votes certify a block and five give the producer a
+receipt**. The producer counts signers in the certificate's bitmap. Validators can stop
+sending votes once they see the certificate, so a block can enter the log without a receipt.
 
 ## Remote deployment
 

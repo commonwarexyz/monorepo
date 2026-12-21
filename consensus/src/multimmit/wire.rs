@@ -580,7 +580,7 @@ impl<D: Digest> Frame<D> {
     }
 }
 
-/// Malformed-frame fuzzing over every network plane.
+/// Frame decoding and size checks for the three ingress channels.
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz {
     use super::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig};

@@ -96,7 +96,7 @@ the required blocks.
 
 ### Run a target
 
-From the workspace root, run all consensus targets through the CI recipe.
+From the workspace root, run each consensus fuzz target for up to 60 seconds.
 
 ```bash
 just fuzz consensus/fuzz 60
@@ -130,11 +130,15 @@ cargo +nightly fuzz run multimmit_twins --fuzz-dir consensus/fuzz "$crash_file"
   selects six validators below 192 and eleven otherwise. Bits 4, 5, and 6 select journal
   pressure, a signed producer fork, and an honest restart. Delivery records survive the restart.
 - `multimmit_engine_fn_dsa_512` and `multimmit_engine_fn_dsa_1024` run six engines with real
-  journals. Up to 16 actions change links or restart nodes. Halfway through, all nodes reopen
-  their stores. A restart can interrupt application custody checks. The high bit of the first
-  byte requests another interruption after all chains advance. The harness checks compatible
-  finality, signing choices, certificate quorums, and resource limits. Every engine and chain
-  must advance after links recover, within one minute of simulated time.
+  journals. Up to 16 actions change links, advance time, restart nodes, or interrupt custody
+  checks during recovery. Halfway through, all nodes reopen their stores. The high bit of the
+  first byte requests another interruption after all chains advance. The harness checks
+  compatible finality, signing choices, certificate quorums, and resource limits.
+
+  After links recover, the harness takes the highest finalized height reported for each chain.
+  Every engine must advance its view and pass that height on every chain. The harness checks
+  up to 400 times, waiting 50 ms between checks. The one-minute limit covers the entire run
+  in simulated time.
 
 The machine target models journal writes and crash points. The engine targets reopen actual
 stores. Both rely on the storage contract for the prefix that survives a crash.
@@ -145,8 +149,9 @@ stores. Both rely on the storage contract for the prefix that survives a crash.
   with and without cached messages must agree with the expected result of each mutation.
 - `multimmit_algebra` compares incremental tip selection and finality with explicit ancestry
   and vote counts across competing proposals. Further votes must preserve every settled tip.
-- `multimmit_wire` decodes raw frames and mutations of signed messages on all four network
-  planes. Accepted frames must round-trip byte for byte and fail under a limit one byte shorter.
+- `multimmit_wire` decodes raw input and mutations of signed messages on the data, consensus,
+  and certificate channels. Accepted frames must round-trip byte for byte. Each generated
+  case must also fail to decode under a limit one byte shorter than the frame.
 
 ### Ordering and delivery
 

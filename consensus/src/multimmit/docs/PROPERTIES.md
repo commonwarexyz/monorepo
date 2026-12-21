@@ -52,8 +52,8 @@ vote below its anchor can fall short on the longer path. See [Proposal] and [P-P
 - **Extension threshold.** The implementation keeps the Section 4 threshold of `n - f`.
   This is exact at `n = 5f + 1`. Theorem 5 permits a lower threshold for some larger
   committees.
-- **Portable proofs.** A direct result can fix positions before the node has a certificate
-  that proves them. Marshal waits for a durable L-QC, connected history, and the blocks.
+- **Portable proofs.** A node can finalize a leader block from `n - f` votes before it
+  assembles an L-QC. Marshal waits for a durable L-QC, connected history, and the blocks.
   Another node can recover the order from those proofs. See [P-MATTACH-1] and [P-MSYNC-1].
 - **Certificate IDs.** Leader blocks name their parent V-QC by its artifact ID. The ID binds
   the certificate kind and its canonical encoding. See [P-ADM-1].
@@ -205,11 +205,14 @@ commitment as part of its block. A closing proposal carries the frozen record.
 
 ### Votes and timeouts
 
-The core journals the stance and any nullify share. A timeout without an eligible proposal
-reserves a novote and a nullify share together. A validator that voted can still nullify after
-`2f + 1` distinct participants oppose that vote. A V-QC or nullification exits the current view.
-The receiver checks the exact parent and every intervening nullification even when it holds a
-higher V-QC.
+Before voting directly, a validator checks the proposal's exact parent and every intervening
+nullification, even when it holds a higher V-QC. A V-QC for the current view also lets a
+validator vote on the strength of the designation quorum. See [Direct vote].
+
+The core journals the vote or novote and any nullify share. A timeout without an eligible
+proposal reserves a novote and a nullify share together. A validator that voted can still
+nullify after `2f + 1` distinct participants oppose that vote. A V-QC or nullification lets
+the validator leave the view.
 
 **Focused tests**
 
@@ -372,10 +375,11 @@ Recovery rebuilds outstanding work from the durable events.
 
 ### Release of local signatures
 
-The same condition applies to proofs, receipts, resolver responses, and forwards that can expose
-the signature. A producer also waits for its DA certificate advance to become durable. The core
-matches the generation, barrier, and last cursor against the oldest issued batch. A delayed
-report retains its required cursor.
+The node can use a fresh signature locally. Before sharing it in a message, proof, receipt,
+or resolver response, the node waits for the journal to acknowledge the event that recorded
+it. A producer also waits for its DA certificate advance to become durable. The core matches
+the generation, barrier, and last cursor against the oldest issued batch. A delayed report
+retains its required cursor.
 
 Digest-only `TransactionProposed`, direct finality, and `Placed` reports can precede the
 acknowledgement. A crash can discard an unsynced vote they counted. Marshal relies on `Proven`
@@ -1037,9 +1041,9 @@ cover request lifetimes and capacity.
 
 ### `multimmit_wire`
 
-The harness decodes frames on all four planes under protocol limits. Every accepted frame
-must encode to its original bytes. This covers framing in Sections 4.1 and 4.2 and the
-decoding checks in [P-ADM-1]. The artifact campaign checks certificate validity.
+The harness decodes data, consensus, and certificate envelopes under protocol limits. Every
+accepted frame must encode to its original bytes. This covers framing in Sections 4.1 and 4.2
+and the decoding checks in [P-ADM-1]. The artifact campaign checks certificate validity.
 
 ## Keeping this document current
 

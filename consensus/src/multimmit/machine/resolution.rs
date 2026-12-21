@@ -1,13 +1,13 @@
 //! Bounded view-proof and DA-certificate requests and completions.
 //!
-//! The machine asks the resolver for a view proof (a V-QC, nullification, or covering L-QC) when
-//! it needs one it has not received. At most one request is outstanding per view, and it is
-//! cancelled once the machine no longer needs the proof, however the proof arrived.
+//! The machine requests view proofs to leave a view, check a skipped view, or learn whether
+//! a peer holds a newer L-QC. It keeps at most one request per view and cancels it when the
+//! proof arrives by any route or the need for it ends.
 //!
-//! It also asks for a DA certificate when a chain whose placement implies a certificate (no
-//! pipeline and no extensions) is placed above every certificate it holds. Messages before GST may
-//! be lost, and once peers place a block they no longer send its certificate. At most one such
-//! request is outstanding per chain.
+//! On a chain with zero proposal depth and no vote extensions, advancing the tip requires a DA
+//! certificate. If the tip stays ahead of the local certified height for a view, the machine
+//! asks peers for a newer certificate. This recovers a missed broadcast even after peers stop
+//! forwarding the certificate. At most one request is outstanding per chain.
 
 use super::{
     capability::Capabilities,
@@ -254,11 +254,10 @@ pub(crate) enum ResolutionError {
     IdentifierExhausted,
 }
 
-/// Machine-wide ownership of bounded view-proof requests.
+/// Outstanding view-proof and DA-certificate requests.
 ///
-/// Jobs remain keyed by view while an attempt is in flight or its decoded artifact is undergoing
-/// ordinary verification. Removing a failed attempt lets the same view be retried with a fresh
-/// identifier in the same process generation.
+/// A request keeps its slot by view or chain through the fetch and verification. A retry gets
+/// a fresh identifier so a late response cannot complete the new job.
 pub(crate) struct ResolutionState<S: Scheme, D: Digest> {
     /// View-proof requests, at most one per view.
     records: BTreeMap<View, ResolutionRecord<D>>,

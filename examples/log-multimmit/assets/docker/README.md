@@ -1,7 +1,7 @@
 # Build the Multimmit log example
 
-Run `just build` from `examples/log-multimmit`. Docker Buildx compiles the locked workspace
-with the `release-with-debug` profile and exports two binaries to `deploy/`.
+Run `just build` from `examples/log-multimmit`. Docker Buildx builds the example with the
+workspace lockfile and the `release-with-debug` profile. It writes two binaries to `deploy/`.
 
 | File | Use |
 | --- | --- |

@@ -30,7 +30,7 @@ pub mod benchmarks {
     };
 }
 
-/// Exercises every private network-plane envelope without exporting its concrete message union.
+/// Checks framing on the data, consensus, and certificate channels.
 pub fn fuzz_wire(input: &[u8]) {
     super::wire::fuzz::exercise(input);
 }

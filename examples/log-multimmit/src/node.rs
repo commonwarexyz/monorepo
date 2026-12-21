@@ -42,22 +42,22 @@ use tracing::info;
 /// Network namespace for this example's authenticated traffic.
 const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_LOG_MULTIMMIT_P2P";
 
-/// Channel carrying data-availability shares and certificates.
+/// Signed producer headers, data-availability votes, and their certificates.
 const DATA_CHANNEL: u64 = 0;
 
-/// Channel carrying consensus artifacts.
+/// Leader proposals, votes, novotes, and nullify shares.
 const CONSENSUS_CHANNEL: u64 = 1;
 
-/// Channel carrying certificates.
+/// View and leader quorum certificates and nullifications.
 const CERTIFICATE_CHANNEL: u64 = 2;
 
-/// Channel carrying consensus artifact recovery.
+/// Requests and responses for view proofs and newer DA certificates.
 const ENGINE_RESOLVER_CHANNEL: u64 = 3;
 
-/// Channel carrying exact block backfill.
+/// Requests and responses for blocks, history records, and proofs.
 const MARSHAL_RESOLVER_CHANNEL: u64 = 4;
 
-/// Channel carrying complete block bodies.
+/// Broadcasts of complete producer blocks.
 const MARSHAL_BROADCAST_CHANNEL: u64 = 5;
 
 /// Messages each peer may send per second on each channel.
@@ -209,7 +209,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     let marshal_broadcast = network.register(MARSHAL_BROADCAST_CHANNEL, quota);
     let network_handle = network.start();
 
-    // Start marshal to disseminate, store, and order complete blocks.
+    // Start Marshal to disseminate, store, and order complete blocks.
     let strategy = Rayon::new(ThreadPoolBuilder::new(config.tuning.compute_threads))
         .expect("verification pool must start");
     let participants = committee.codec().participants();
@@ -251,12 +251,11 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     )
     .await;
 
-    // The application builds bodies and marshal keeps them. Consensus receives only their
-    // canonical header digests, and marshal's relay broadcasts the bodies.
+    // The application gives consensus the body digest. Consensus uses the resulting header
+    // digest to tell Marshal which complete block to broadcast.
     let application_handle = application.start(marshal.clone());
 
-    // View-critical cryptography gets its own pool, so signing, certificate assembly, and the
-    // verdicts the round waits on never queue behind the data plane's bulk verification.
+    // Keep signing and view changes from waiting behind bulk verification and DA recovery.
     let critical_threads = config
         .tuning
         .critical_threads
@@ -293,7 +292,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         resolver: engine_resolver,
     });
 
-    // Run until marshal stops or the progress output ends.
+    // Run until Marshal stops or the progress display exits.
     let stopped = select! {
         result = marshal_services.marshal.wait() => Some(result),
         _ = async {

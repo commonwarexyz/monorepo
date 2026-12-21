@@ -351,12 +351,12 @@ impl<P: Array, S: Scheme, D: Digest> Lanes<P, S, D> {
         None
     }
 
-    /// Selects up to `budget` artifacts from a single plane for one observation cohort.
+    /// Selects one observation cohort from a single plane, or returns `None` if none is ready.
     ///
-    /// Each cohort holds one plane's artifacts. View-critical cohorts are also capped at
-    /// [`IngressLimits::view_cohort_items`]. A pair that starts within the budget is taken whole,
-    /// so a cohort can exceed it by one artifact. Consecutive flushes rotate across planes, and
-    /// data selections rotate across producer chains. Returns `None` when nothing is selected.
+    /// The target is `budget` artifacts, capped at [`IngressLimits::view_cohort_items`] for
+    /// view-critical traffic. A proposal and its parent stay together, so a cohort can exceed
+    /// the target by one artifact. Flushes rotate across planes and data selections rotate
+    /// across producer chains.
     pub(super) fn flush(&mut self, budget: usize) -> Option<Cohort<P, S, D>> {
         let plane = self.next_ready_plane()?;
         let budget = if plane.view_critical() {

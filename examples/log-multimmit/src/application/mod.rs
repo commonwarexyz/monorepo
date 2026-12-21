@@ -1,11 +1,10 @@
-//! The application attached to consensus.
+//! Build and verify blocks for the example log.
 //!
-//! - Propose: build a block of junk bytes, stage it with marshal, and return its body digest.
-//! - Verify: wait until marshal holds the complete block durably (this node's own block once its
-//!   staging is on disk, a peer's once marshal receives and stores it), then check it matches the
-//!   header consensus signs.
+//! The application returns the body digest as soon as Marshal accepts the block for storage.
+//! This lets the producer prepare the next block while Marshal writes the previous one.
 //!
-//! Marshal's relay, not the application, broadcasts blocks once consensus signs them.
+//! Verification waits for a durable copy and checks it against the expected header. Marshal's
+//! relay broadcasts the complete block when consensus publishes the signed header.
 
 mod actor;
 mod block;
@@ -35,8 +34,7 @@ pub type Relay = marshal::Relay<Sha256, Body, ed25519::PublicKey>;
 pub struct Production {
     /// Bytes of junk data placed in every block body.
     pub body_size: usize,
-    /// Minimum time between two blocks this producer builds. Zero builds as fast as block
-    /// custody admits.
+    /// Minimum time between builds. Zero adds no delay beyond waiting for input and capacity.
     pub interval: Duration,
     /// Payload arrival rate of each producer, independent of the others. `None` saturates input.
     pub offered_bytes_per_second: Option<NonZeroU64>,

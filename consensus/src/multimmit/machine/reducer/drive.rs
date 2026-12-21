@@ -787,8 +787,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Makes the all-vote V-QC carried by an L-QC visible to the normal forwarding selector.
     ///
-    /// Reusing the L-QC bundle preserves the original observation order without another
-    /// cryptographic job.
+    /// The derived V-QC takes the L-QC's place in observation order. Both certificates use
+    /// the same signed votes, so the bundle needs no further verification.
     fn observe_derived_vqc(
         &mut self,
         certificate: &Arc<Artifact<S, H::Digest>>,

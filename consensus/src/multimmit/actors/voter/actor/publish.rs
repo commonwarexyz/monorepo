@@ -30,9 +30,8 @@ where
 {
     /// Installs one durable publication and transmits its first attempt inline.
     ///
-    /// The inline attempt keeps fresh publications off the scheduled retry path. That path serves
-    /// overdue retries first and is bounded per turn. A rejected inline send leaves the installed
-    /// entry to that path as a scheduled retry.
+    /// Sending immediately keeps new work from waiting behind overdue retries. If the send
+    /// fails, the entry stays scheduled for the next attempt.
     pub(crate) fn install(
         &mut self,
         id: EffectId,
@@ -114,10 +113,8 @@ where
         };
         let _guard = attempt.enter();
 
-        // Relay closure withholds only the transmissions that carry a Relay obligation. A
-        // publication may bundle consensus-critical artifacts with a transaction block, and a
-        // dead relay endpoint must not silence the whole entry. Two such senders would exhaust
-        // the committee's fault budget and freeze every view.
+        // If the relay closes, withhold the corresponding header and retry it later.
+        // Transmissions that need no relay can still proceed.
         let mut relay_blocked = false;
         let mut submission = Submission {
             accepted: false,
