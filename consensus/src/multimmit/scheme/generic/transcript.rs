@@ -4,7 +4,7 @@ use super::{Error, batch::CertificateVotes};
 use crate::{
     multimmit::{
         scheme::{OrdinarySubject, RoleDigest, Scheme, Verified},
-        types::{CodecConfig, DigestedLeader, LeaderBlock, Tally, VoteBody, Vqc},
+        types::{CodecConfig, DigestedLeader, LeaderBlock, Tally, Vqc},
     },
     types::Attributable as _,
 };
@@ -80,9 +80,9 @@ where
     }
     let closing = config.closing(leader.round().view());
     let leader = DigestedLeader::new::<H>(leader);
-    let mut votes = CertificateVotes {
+    let votes = CertificateVotes {
         leader: leader.digest(),
-        designated: Vec::with_capacity(tally.signers().count()),
+        designated: tally.votes(leader, config)?,
         conflicting: Vec::new(),
     };
     let mut terms = Vec::with_capacity(config.view_quorum());
@@ -90,25 +90,21 @@ where
     // Signers and deviations are both in signer order. Outside closing views, every signer
     // without a deviation signed the same vote. Closing reports are specific to each signer.
     let mut deviations = tally.deviations().iter().peekable();
-    let mut standard: Option<(VoteBody<D>, OrdinarySubject)> = None;
-    for signer in tally.signers().iter() {
-        let shared = !closing && deviations.next_if(|d| d.signer() == signer).is_none();
-        let (body, subject) = if shared && let Some(vote) = &standard {
-            vote.clone()
+    let mut standard = None;
+    for (signer, body) in &votes.designated {
+        let signer = *signer;
+        let subject = if !closing && deviations.next_if(|d| d.signer() == signer).is_none() {
+            standard
+                .get_or_insert_with(|| OrdinarySubject::vote(body))
+                .clone()
         } else {
-            let body = tally.vote(leader, signer, config)?;
-            let subject = OrdinarySubject::vote(&body);
-            if shared {
-                standard = Some((body.clone(), subject.clone()));
-            }
-            (body, subject)
+            OrdinarySubject::vote(body)
         };
         terms.push(Term {
             signer,
             subject,
             known: None,
         });
-        votes.designated.push((signer, body));
     }
     Ok(Transcript { terms, votes })
 }
@@ -169,7 +165,7 @@ mod tests {
         multimmit::{
             epoch::fixtures::{leader, payment_committee, vote_body},
             mocks::{Committee, Mock, keys::digest},
-            types::{Extension, Position},
+            types::{Extension, Position, VoteBody},
         },
         types::View,
     };

@@ -111,6 +111,12 @@ fn compact_tally_round_trips_every_exact_vote() {
             }
             let mut encoded = tally.encode();
             let decoded = Tally::decode_for_leader(&mut encoded, &leader, config).unwrap();
+            assert_eq!(
+                decoded
+                    .votes(DigestedLeader::new::<Sha256>(&leader), config)
+                    .unwrap(),
+                votes
+            );
             assert!(!encoded.has_remaining());
             assert_eq!(decoded, tally);
             Ok(())
