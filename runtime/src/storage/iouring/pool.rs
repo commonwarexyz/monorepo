@@ -4,6 +4,10 @@
 //! promotes the next one, even if its caller has stopped polling. Other
 //! work, including predecessor flushes and closes, needs no turn.
 //!
+//! Foreground jobs and deferred closes alternate when both are ready.
+//! Limit concurrent reclamation so it cannot occupy every worker. A
+//! burst may still retain descriptors until the close queue drains.
+//!
 //! Threads own only the queue. Dropping the last pool handle can happen
 //! on a ring worker, so it signals the threads without joining them.
 
@@ -12,14 +16,25 @@ use commonware_utils::{
     channel::oneshot,
     sync::{Condvar, Mutex, MutexGuard},
 };
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::VecDeque,
-    io,
+    io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
+
+/// Bound filesystem concurrency independently of user blocking tasks.
+const LIMIT: usize = 32;
+
+/// Reclaim files in parallel without a burst of closes monopolizing the pool.
+const CLOSE_LIMIT: usize = 2;
+
+/// Retire surplus workers after a quiet period.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -33,14 +48,25 @@ struct Queue {
     drained: Condvar,
     /// Maximum simultaneous filesystem calls.
     limit: usize,
+    /// Maximum concurrent deferred closes. A foreground job can still
+    /// run while every allowed close is busy.
+    close_limit: usize,
     /// Idle lifetime of a worker beyond the first.
     keep_alive: Duration,
+    #[cfg(test)]
+    fail_growth: AtomicBool,
 }
 
 #[derive(Default)]
 struct State {
-    /// Ready jobs in submission order.
+    /// Ready caller-awaited jobs in submission order.
     jobs: VecDeque<Job>,
+    /// Physical file reclamation can be slow even after a durable unlink.
+    closes: VecDeque<Job>,
+    /// Workers currently executing deferred closes.
+    closing: usize,
+    /// Alternate when both queues are ready so neither can starve.
+    prefer_close: bool,
     /// While one directory job has the turn, its successors wait here.
     waiting: Option<VecDeque<Job>>,
     /// Live workers, including threads being started outside the lock.
@@ -56,6 +82,27 @@ struct State {
 }
 
 impl State {
+    /// Number of jobs another worker could start immediately.
+    fn ready(&self, close_limit: usize) -> usize {
+        self.jobs.len() + self.closes.len().min(close_limit - self.closing)
+    }
+
+    /// Choose a job and whether it counts against the close limit.
+    fn next(&mut self, close_limit: usize) -> Option<(Job, bool)> {
+        if self.closing < close_limit
+            && (self.prefer_close || self.jobs.is_empty())
+            && let Some(close) = self.closes.pop_front()
+        {
+            self.closing += 1;
+            self.prefer_close = false;
+            return Some((close, true));
+        }
+
+        let job = self.jobs.pop_front()?;
+        self.prefer_close = true;
+        Some((job, false))
+    }
+
     /// Let every idle worker recheck the shutdown condition.
     fn wake_all(&mut self) {
         for worker in self.idle.drain(..) {
@@ -99,11 +146,12 @@ impl Drop for Turn {
 impl Pool {
     /// Keep one worker available even when the first job is a final close.
     pub(super) fn new() -> Arc<Self> {
-        Self::start(32, Duration::from_secs(10))
+        Self::start(LIMIT, KEEP_ALIVE)
     }
 
     /// Start one resident. A backlog may grow the pool up to `limit`.
     pub(super) fn start(limit: usize, keep_alive: Duration) -> Arc<Self> {
+        assert!(limit > 0);
         let queue = Arc::new(Queue {
             state: Mutex::new(State {
                 threads: 1,
@@ -111,7 +159,10 @@ impl Pool {
             }),
             drained: Condvar::new(),
             limit,
+            close_limit: limit.saturating_sub(1).clamp(1, CLOSE_LIMIT),
             keep_alive,
+            #[cfg(test)]
+            fail_growth: AtomicBool::new(false),
         });
         queue.spawn(true).expect("failed to start storage worker");
         Arc::new(Self(queue))
@@ -183,6 +234,7 @@ impl Pool {
         state.wake_all();
         while state.busy != 0
             || !state.jobs.is_empty()
+            || !state.closes.is_empty()
             || state.threads > usize::from(state.files != 0)
         {
             self.0.drained.wait(&mut state);
@@ -200,20 +252,29 @@ impl Drop for Pool {
 }
 
 impl Queue {
-    /// Arrange the first pickup. A caller awaiting a result can also
-    /// wake a second idle worker behind a close, without starting one.
-    /// The workers themselves arrange further pickups for a backlog.
-    fn push(self: &Arc<Self>, mut state: MutexGuard<'_, State>, job: Job, observed: bool) {
-        state.jobs.push_back(job);
-        if state.jobs.len() == 1 || (observed && state.jobs.len() == 2 && !state.idle.is_empty()) {
-            self.schedule(state);
+    /// A burst of closes needs a single initial pickup. A foreground job
+    /// can wake another worker even if earlier closes are still waiting.
+    fn push(&self, mut state: MutexGuard<'_, State>, job: Job, observed: bool) {
+        if observed {
+            state.jobs.push_back(job);
+        } else {
+            state.closes.push_back(job);
+        }
+        if (observed || (state.closing < self.close_limit && state.closes.len() == 1))
+            && let Some(worker) = state.idle.pop()
+        {
+            drop(state);
+            worker.unpark();
         }
     }
 
-    /// Reserve a slot before starting a thread outside the queue lock.
-    /// A worker already waking or starting can take a job itself.
+    /// Before entering a blocking call, pass on any backlog and keep one
+    /// worker available for arrivals. Only filesystem workers grow the pool.
     fn schedule(self: &Arc<Self>, mut state: MutexGuard<'_, State>) {
-        if let Some(worker) = state.idle.pop() {
+        let picking_up = state.threads - state.busy - state.idle.len();
+        if state.ready(self.close_limit) > picking_up
+            && let Some(worker) = state.idle.pop()
+        {
             drop(state);
             worker.unpark();
         } else if state.busy == state.threads && state.threads < self.limit && !state.closed {
@@ -222,7 +283,14 @@ impl Queue {
 
             // Failure to grow leaves the job for an existing worker.
             if let Err(error) = self.spawn(false) {
-                self.state.lock().threads -= 1;
+                let mut state = self.state.lock();
+                state.threads -= 1;
+                if state.ready(self.close_limit) > 0
+                    && let Some(worker) = state.idle.pop()
+                {
+                    worker.unpark();
+                }
+                drop(state);
                 self.drained.notify_all();
                 tracing::warn!(%error, "failed to grow storage pool");
             }
@@ -231,6 +299,11 @@ impl Queue {
 
     /// Threads share no runtime state and never own a ring.
     fn spawn(self: &Arc<Self>, resident: bool) -> io::Result<()> {
+        #[cfg(test)]
+        if !resident && self.fail_growth.swap(false, Ordering::Relaxed) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+
         let queue = self.clone();
         thread::Builder::new()
             .name("iou-fs".into())
@@ -243,15 +316,19 @@ impl Queue {
         let mut state = self.state.lock();
         loop {
             let idle = Instant::now();
-            let job = loop {
-                if let Some(job) = state.jobs.pop_front() {
+            let (job, closing) = loop {
+                if let Some(job) = state.next(self.close_limit) {
                     break job;
                 }
 
-                // A running open can still publish a file. At shutdown the
-                // resident waits until the last possible close has arrived.
-                let finished = state.closed && state.files == 0 && state.busy == 0;
-                if finished || (!resident && (state.closed || idle.elapsed() >= self.keep_alive)) {
+                // Keep the last available worker while peers are busy.
+                // Once sealed, only escaped handles can submit more closes.
+                let retire = if state.closed {
+                    !resident || (state.files == 0 && state.busy == 0)
+                } else {
+                    !resident && state.threads > state.busy + 1 && idle.elapsed() >= self.keep_alive
+                };
+                if retire {
                     state.threads -= 1;
                     self.drained.notify_all();
                     return;
@@ -264,7 +341,9 @@ impl Queue {
                 if resident {
                     thread::park();
                 } else {
-                    thread::park_timeout(self.keep_alive.saturating_sub(idle.elapsed()));
+                    // The last available worker rechecks after busy peers
+                    // finish. A zero timeout would spin while they run.
+                    thread::park_timeout(self.keep_alive);
                 }
 
                 state = self.state.lock();
@@ -275,24 +354,20 @@ impl Queue {
 
             state.busy += 1;
 
-            // Each thread starting or waking already covers one pickup.
-            // Pass on enough work before entering a blocking syscall.
-            let picking_up = state.threads - state.busy - state.idle.len();
-            if state.jobs.len() <= picking_up {
-                drop(state);
-            } else {
-                self.schedule(state);
-            }
+            self.schedule(state);
 
             // A result receiver can run arbitrary wake code. Never lose a
             // worker or its slot to an observer's panic.
             if let Err(panic) = catch_unwind(AssertUnwindSafe(job)) {
-                std::mem::forget(panic);
+                mem::forget(panic);
             }
 
             state = self.state.lock();
             state.busy -= 1;
-            if state.closed && state.busy == 0 && state.jobs.is_empty() {
+            if closing {
+                state.closing -= 1;
+            }
+            if state.closed && state.busy == 0 && state.jobs.is_empty() && state.closes.is_empty() {
                 state.wake_all();
                 self.drained.notify_all();
             }
@@ -328,24 +403,50 @@ mod tests {
         }
     }
 
-    /// A single notification must suffice to grow the pool, even when
-    /// every worker blocks immediately. Surplus threads then expire.
+    /// A failed start must return its slot. The resident can pick up
+    /// queued work and retry growth before the next job blocks.
+    #[test]
+    fn test_failed_growth_preserves_queued_work() {
+        let pool = Pool::start(2, TIMEOUT);
+        pool.0.fail_growth.store(true, Ordering::Relaxed);
+
+        let (started, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        pool.submit(move || {
+            started.send(()).unwrap();
+            gate.recv_timeout(TIMEOUT).unwrap();
+        })
+        .unwrap();
+        entered.recv_timeout(TIMEOUT).unwrap();
+        assert!(!pool.0.fail_growth.load(Ordering::Relaxed));
+        assert_eq!(pool.0.state.lock().threads, 1);
+
+        // No fresh submission is needed after releasing the resident.
+        let (done, finished) = mpsc::channel();
+        pool.submit(move || done.send(()).unwrap()).unwrap();
+        release.send(()).unwrap();
+        finished.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(pool.0.state.lock().threads, 2);
+        pool.shutdown();
+    }
+
+    /// Blocking jobs grow the pool up to its limit. A waiting job
+    /// needs no further submission, and surplus threads expire.
     #[test]
     fn test_growth_and_retirement() {
         let pool = Pool::start(3, Duration::from_millis(20));
         let (send, receive) = mpsc::channel();
         let mut gates = Vec::new();
-        let mut state = pool.0.state.lock();
         for i in 0..4 {
             let send = send.clone();
             let (release, wait) = mpsc::channel();
             gates.push(release);
-            state.jobs.push_back(Box::new(move || {
+            pool.submit(move || {
                 send.send(i).unwrap();
                 wait.recv_timeout(TIMEOUT).unwrap();
-            }));
+            })
+            .unwrap();
         }
-        pool.0.schedule(state);
 
         let mut started: Vec<_> = (0..3)
             .map(|_| receive.recv_timeout(TIMEOUT).unwrap())
@@ -371,6 +472,67 @@ mod tests {
 
         pool.shutdown();
         assert_eq!(pool.0.state.lock().threads, 0);
+    }
+
+    /// A backlog of closes cannot occupy every worker. The queued close
+    /// still gets its turn after capacity becomes available.
+    #[test]
+    fn test_reclamation_leaves_room_for_the_directory() {
+        struct Close(usize, mpsc::Sender<usize>, mpsc::Receiver<()>);
+
+        impl Drop for Close {
+            fn drop(&mut self) {
+                self.1.send(self.0).unwrap();
+                self.2.recv_timeout(TIMEOUT).unwrap();
+            }
+        }
+
+        let pool = Pool::start(3, TIMEOUT);
+        let (send, receive) = mpsc::channel();
+        let mut gates = Vec::new();
+        for i in 0..3 {
+            let (release, wait) = mpsc::channel();
+            gates.push(release);
+            pool.opened();
+            pool.close(Close(i, send.clone(), wait));
+        }
+
+        // Both reclaimers are gated. The third close must wait even
+        // though another worker can run a directory operation.
+        let mut running = [
+            receive.recv_timeout(TIMEOUT).unwrap(),
+            receive.recv_timeout(TIMEOUT).unwrap(),
+        ];
+        running.sort_unstable();
+        assert_eq!(running, [0, 1]);
+        pool.directory(move |_| send.send(3).unwrap()).unwrap();
+        assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 3);
+
+        gates[0].send(()).unwrap();
+        assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 2);
+        for gate in &gates[1..] {
+            gate.send(()).unwrap();
+        }
+        pool.shutdown();
+    }
+
+    /// Under continuous demand each queue gets a turn. Once the close
+    /// limit is reached only foreground jobs can start.
+    #[test]
+    fn test_ready_queues_alternate() {
+        let mut state = State::default();
+        for _ in 0..3 {
+            state.jobs.push_back(Box::new(|| {}));
+            state.closes.push_back(Box::new(|| {}));
+        }
+
+        for expected in [false, true, false, true, false] {
+            let (_, close) = state.next(2).unwrap();
+            assert_eq!(close, expected);
+        }
+        assert!(state.next(2).is_none());
+        state.closing -= 1;
+        assert!(state.next(2).unwrap().1);
     }
 
     /// Seal admission while the first job holds its turn. The second

@@ -18,8 +18,9 @@
 //! Workers release the turn before waking the caller. Wakers must return promptly,
 //! since blocking a storage thread can delay its next job.
 //!
-//! The pool starts with one ringless worker, grows to at most 32 and retires surplus
-//! workers after 10 seconds idle. Shutdown closes admission and drains accepted work.
+//! The pool starts with one ringless worker. Workers start peers before blocking, up to
+//! a limit of 32, keeping one available for arrivals while capacity permits. Surplus
+//! workers retire after 10 idle seconds. Shutdown closes admission and drains accepted work.
 //! A blob that escapes the runner keeps one worker available for its final close.
 //!
 //! The kernel runs every resize on an io-wq thread. A later operation on the same open can
