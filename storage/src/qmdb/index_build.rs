@@ -1316,11 +1316,7 @@ mod tests {
     use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
     use core::{borrow::Borrow, ops::Range, time::Duration};
-    use futures::{
-        Stream,
-        future::{pending, ready},
-        pin_mut, stream,
-    };
+    use futures::{Stream, future::pending, pin_mut, stream};
     use rand::RngExt as _;
     use std::collections::HashMap;
 
@@ -1337,7 +1333,7 @@ mod tests {
         FailedAtStart,
     }
 
-    /// A log that records the ranges requested for encoded replay.
+    /// The index builder needs only bounds and encoded replay. Other reads fail the test.
     struct MemoryLog<K: Key = Vec<u8>> {
         ops: Vec<TestOp<K>>,
         cfg: (K::Cfg, ()),
@@ -1369,60 +1365,40 @@ mod tests {
             0..self.ops.len() as u64
         }
 
-        fn read(
-            &self,
-            position: u64,
-        ) -> impl Future<Output = Result<Self::Item, JournalError>> + Send {
-            ready(Ok(self.ops[position as usize].clone()))
+        async fn read(&self, _: u64) -> Result<Self::Item, JournalError> {
+            unreachable!()
         }
 
-        fn read_many(
+        async fn read_many(
             &self,
-            positions: &[impl Borrow<u64> + Sync],
-        ) -> impl Future<Output = Result<Vec<Self::Item>, JournalError>> + Send {
-            ready(Ok(positions
-                .iter()
-                .map(|position| self.ops[*position.borrow() as usize].clone())
-                .collect()))
+            _: &[impl Borrow<u64> + Sync],
+        ) -> Result<Vec<Self::Item>, JournalError> {
+            unreachable!()
         }
 
         async fn read_many_encoded(
             &self,
-            positions: &[impl Borrow<u64> + Sync],
+            _: &[impl Borrow<u64> + Sync],
         ) -> Result<Vec<Bytes>, JournalError> {
-            Ok(positions
-                .iter()
-                .map(|position| self.ops[*position.borrow() as usize].encode())
-                .collect())
+            unreachable!()
         }
 
-        fn try_read_sync(&self, position: u64) -> Option<Self::Item> {
-            self.ops.get(position as usize).cloned()
+        fn try_read_sync(&self, _: u64) -> Option<Self::Item> {
+            unreachable!()
         }
 
-        fn try_read_many_sync(
-            &self,
-            positions: &[impl Borrow<u64> + Sync],
-        ) -> Vec<Option<Self::Item>> {
-            positions
-                .iter()
-                .map(|position| self.try_read_sync(*position.borrow()))
-                .collect()
+        fn try_read_many_sync(&self, _: &[impl Borrow<u64> + Sync]) -> Vec<Option<Self::Item>> {
+            unreachable!()
         }
 
         async fn replay(
             &self,
-            range: Range<u64>,
+            _: Range<u64>,
             _: NonZeroUsize,
             _: ReadOptions,
         ) -> Result<impl Stream<Item = Result<Batch<Self::Item>, JournalError>> + Send, JournalError>
         {
-            Ok(stream::iter(range).map(|start| {
-                Ok(Batch {
-                    start,
-                    items: vec![self.ops[start as usize].clone()],
-                })
-            }))
+            Ok(stream::poll_fn(|_| unreachable!()))
         }
 
         async fn replay_encoded(
@@ -1729,7 +1705,7 @@ mod tests {
         check_builds(crowded_log());
     }
 
-    /// The journal pads each key to four bytes. Only three identify the key in the index.
+    /// Leading padding changes the partition if the router uses the wire bytes as the key.
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     struct PaddedKey([u8; 3]);
 
@@ -1745,8 +1721,8 @@ mod tests {
 
     impl Write for PaddedKey {
         fn write(&self, buf: &mut impl bytes::BufMut) {
-            self.0.write(buf);
             buf.put_u8(0);
+            self.0.write(buf);
         }
     }
 
@@ -1754,9 +1730,8 @@ mod tests {
         type Cfg = ();
 
         fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
-            let key = <[u8; 3]>::read_cfg(buf, &())?;
             ensure_zeros(buf, 1)?;
-            Ok(Self(key))
+            <[u8; 3]>::read_cfg(buf, &()).map(Self)
         }
     }
 
