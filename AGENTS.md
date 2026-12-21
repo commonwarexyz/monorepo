@@ -15,6 +15,17 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 - Namespace strings must be globally unique and have the form `_COMMONWARE_<CRATE>_<OPERATION>`. Changing one is a breaking change.
 - Keep unsafe code minimal, prefer safe abstractions, and document every unsafe block with `// SAFETY:`.
 
+## Storage failure invariants
+
+Apply these rules at every storage boundary. Raise any proposed exception with a maintainer.
+
+- **Storage failures are fatal.** Propagate read, write, sync and stored-data validation errors with their cause intact. The data owner panics on failures it receives, including during shutdown. This applies equally to cache fills, prefetches and peer requests. Never turn a failure into a miss, retry it through another path or log and continue.
+- **Expected absence is a result.** Decide from in-memory bounds and published state whether data is pruned, unwritten or outside a reader's view. Return `Ok(None)` or a dedicated error for these cases and for out-of-range peer requests.
+- **Do not retry storage reads.** Choose the snapshot before reading. A genuine miss may fall back to another source only when the API requires data outside that view.
+- **Shutdown is not a failure.** Use `is_closed_or_aborted` to recognize interrupted operations and stop quietly. Never vote, deliver, acknowledge or reply based on interrupted work. Cancellation does not require draining outstanding operations or polling other handles for errors. When combining concurrent operations, returning the first error is sufficient unless the API explicitly requires otherwise.
+- **Recovery may truncate only an unacknowledged torn tail.** Propagate read errors and damage to durable data.
+- **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect. Dropping a sync handle does not establish durability. A retained store must still honor its durability guarantees.
+
 ## Public API and compatibility
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).
@@ -29,6 +40,8 @@ All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stabili
 Document public APIs clearly. Use `//!` for module docs, `///` for items, and include `# Examples` or `# Safety` where relevant. Keep comments concise, above the code they explain, and use plain ASCII characters. Do not write comments that narrate a change (e.g. "used to call bar() here") or describe implementation-specific behavior on a trait definition.
 
 ## Tests and validation
+
+Tests run only on 64-bit targets. Assume a 64-bit `usize` in tests and omit pointer-width guards. Keep the width checks production code needs on supported targets.
 
 ### Toolchain policy
 
@@ -61,7 +74,7 @@ Async protocol tests must use the deterministic runtime. Use `commonware_utils::
 - Label runtime actors with `context.child(...)`; use `context.shared(true).spawn()` for CPU-intensive work in async code.
 - Per-peer gauges report current state, so remove a peer's entry when that state ends, such as when it leaves the tracked set, disconnects, or is unblocked. Per-peer counters record history and keep their entries.
 - Benchmark names use `module_path!()` and the format `module::operation/key=value key=value`.
-- When diagnosing a bug, add a failing test before claiming the cause. Mutable storage-operation failures are fatal: do not keep using that database instance or report its inconsistent state as a defect.
+- When diagnosing a bug, add a failing test before claiming the cause.
 - Storage handles and runtime writers take `self` on asynchronous methods that mutate storage and return it on success, so an error or a dropped future destroys it. A method may borrow instead when a failure leaves its receiver unchanged or permanently failed. Synchronous methods that perform no I/O borrow.
 
 ## Task-specific guides

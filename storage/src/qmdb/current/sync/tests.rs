@@ -6,7 +6,7 @@
 //! the ops root, while the harness's canonical root is the root returned by `Db::root()`.
 
 use crate::qmdb::{
-    current::tests::{fixed_config, variable_config},
+    current::tests::{BitmapPrunedBits as _, fixed_config, variable_config},
     sync::{
         Database as SyncDatabase,
         harness::{ConfigOf, SyncTestHarness},
@@ -460,10 +460,8 @@ mod harnesses {
 /// Regression test: sync a pruned MMB-backed current DB and verify the synced DB has the
 /// same canonical root, reopens cleanly, and returns the expected value.
 ///
-/// The target DB commits the same key 100 times, forcing the inactivity floor past a full
-/// 256-bit chunk boundary. The receiver derives `pruned_chunks` from `range.start` and must
-/// source the grafted pinned nodes for that region from the ops tree (zero-chunk identity).
-/// If those nodes do not match the sender's, the canonical roots diverge.
+/// The receiver must recover grafted pins from the ops tree for every pruned chunk.
+/// A missing or incorrect pin changes the canonical root.
 #[test_traced("INFO")]
 fn test_current_mmb_sync_with_pruned_full_chunk_reopens() {
     let executor = deterministic::Runner::default();
@@ -479,8 +477,6 @@ fn test_current_mmb_sync_with_pruned_full_chunk_reopens() {
             Sequential,
         >;
 
-        const COMMITS: u64 = 100;
-
         let target_suffix = context.next_u64().to_string();
         let target_context = context.child("target");
         let mut target_db: Db = Db::init(
@@ -491,9 +487,10 @@ fn test_current_mmb_sync_with_pruned_full_chunk_reopens() {
         .await
         .unwrap();
 
+        // MMB delays merges. The floor can pass a chunk before its pins exist.
         let key = Digest::from([7u8; 32]);
         let mut expected = None;
-        for round in 0..COMMITS {
+        for round in 0..500 {
             expected = Some(Digest::from([round as u8; 32]));
             let merkleized = target_db
                 .new_batch()
@@ -503,15 +500,16 @@ fn test_current_mmb_sync_with_pruned_full_chunk_reopens() {
                 .unwrap();
             target_db = target_db.apply_batch(merkleized).await.unwrap();
             target_db = target_db.commit().await.unwrap();
+            if *target_db.sync_boundary() >= 256 {
+                break;
+            }
         }
 
-        assert!(
-            *target_db.inactivity_floor() >= 256,
-            "expected inactivity floor past chunk 0"
-        );
-
+        // A zero boundary would skip pin recovery entirely.
         let boundary = target_db.sync_boundary();
+        assert!(*boundary >= 256);
         let target_db = target_db.prune(boundary).await.unwrap();
+        assert_eq!(target_db.pruned_bits(), *boundary);
 
         let sync_root = SyncDatabase::target(&target_db).root;
         let verification_root = target_db.root();
@@ -552,6 +550,7 @@ fn test_current_mmb_sync_with_pruned_full_chunk_reopens() {
                 .any(|line| line == "client_any_index_items 1")
         );
         assert_eq!(synced_db.sync_boundary(), lower_bound);
+        assert_eq!(synced_db.pruned_bits(), *boundary);
         assert_eq!(synced_db.get(&key).await.unwrap(), expected);
 
         drop(synced_db);
@@ -568,6 +567,7 @@ fn test_current_mmb_sync_with_pruned_full_chunk_reopens() {
                 .any(|line| line == "reopened_any_index_items 1")
         );
         assert_eq!(reopened.sync_boundary(), lower_bound);
+        assert_eq!(reopened.pruned_bits(), *boundary);
         assert_eq!(reopened.get(&key).await.unwrap(), expected);
 
         reopened.destroy().await.unwrap();
@@ -616,23 +616,25 @@ fn test_current_local_pinned_nodes_rejects_target_before_local_lower_bound() {
         let db = db.prune(prune_loc).await.unwrap();
 
         let bounds = db.bounds();
-        let local_start = bounds.start;
         let local_end = bounds.end;
         let sync_root = SyncDatabase::target(&db).root;
 
-        assert!(local_start > crate::merkle::Location::new(0));
-
-        // Reopen the operation journal independently to probe the persisted Merkle boundary.
+        // Reopen the operation journal independently to probe the persisted Merkle boundary. It
+        // sits where the reopened journal starts, at or below the pruning boundary.
         drop(db);
         let journal = <<Db as SyncDatabase>::Journal as crate::qmdb::sync::Journal<
             crate::merkle::mmr::Family,
         >>::new(
             context.child("journal"),
             crate::qmdb::sync::DatabaseConfig::journal_config(&config),
-            non_empty_range!(local_start, local_end),
+            non_empty_range!(bounds.start, local_end),
         )
         .await
         .unwrap();
+        let local_start = crate::merkle::Location::new(
+            crate::journal::contiguous::Contiguous::bounds(&journal).start,
+        );
+        assert!(local_start > crate::merkle::Location::new(0) && local_start <= bounds.start);
 
         let stale_target = crate::qmdb::sync::Target {
             root: sync_root,
@@ -726,8 +728,8 @@ fn test_current_sync_persist_failure_reopens_at_target() {
 
         // Failing every blob removal fails the prune that records the boundary, after the
         // frontier is written.
-        let faults = context.storage_fault_config();
-        faults.write().remove_rate = Some(probability!(1.0));
+        let faults = context.storage();
+        faults.set_remove_rate(Some(probability!(1.0)));
         let result = crate::qmdb::sync::sync::<Db, _>(crate::qmdb::sync::Config {
             context: context.child("sync"),
             db_config: local_config.clone(),
@@ -742,7 +744,7 @@ fn test_current_sync_persist_failure_reopens_at_target() {
         })
         .await;
         assert!(matches!(result, Err(crate::qmdb::sync::Error::Database(_))));
-        faults.write().remove_rate = None;
+        faults.set_remove_rate(None);
 
         // The database opens at the target and finishes the interrupted deletion.
         let reopened: Db = Db::init(context.child("reopened"), local_config, None)

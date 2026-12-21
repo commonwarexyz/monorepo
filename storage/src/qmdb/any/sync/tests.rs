@@ -1281,8 +1281,8 @@ where
 /// the pruned source are cancelled.
 ///
 /// Before each update, the source commits and prunes until an in-flight operation request starts
-/// below the source's oldest retained operation and ends beyond the new lower bound. Each round
-/// first stores a fetched batch ahead of the held journal tip.
+/// below the source's pruning boundary and ends beyond the new lower bound. Each round first
+/// stores a fetched batch ahead of the held journal tip.
 pub(crate) fn test_target_updates_keep_operations_across_pruned_floors<H: SyncTestHarness>()
 where
     Arc<AsyncRwLock<Option<DbOf<H>>>>:
@@ -1366,7 +1366,7 @@ where
                 }
 
                 // Commit and prune the source until an in-flight operation request starts below
-                // the source's oldest retained operation and ends beyond the new floor.
+                // the source's pruning boundary and ends beyond the new floor.
                 let next = loop {
                     let mut guard = source_db.write().await;
                     let db =
@@ -1524,6 +1524,16 @@ pub(crate) fn test_local_pinned_nodes_below_floor<H: SyncTestHarness>() {
     });
 }
 
+/// Cap pruning at the sync boundary. Keeping the database generic lets the harness
+/// rely on [`qmdb::any::traits::DbAny::prune`]'s `Send` bound for every journal and runtime.
+pub(crate) fn prune_for_sync<D: qmdb::any::traits::DbAny>(
+    db: D,
+    loc: Location<D::Family>,
+) -> impl Future<Output = D> + Send {
+    let loc = loc.min(db.sync_boundary());
+    db.prune(loc).map(Result::unwrap)
+}
+
 /// Implements the [`SyncTestHarness`] methods that `any` and `current` databases provide alike.
 macro_rules! db_any_harness_methods {
     () => {
@@ -1547,8 +1557,7 @@ macro_rules! db_any_harness_methods {
         }
 
         async fn prune(db: Self::Db, loc: $crate::merkle::Location<Self::Family>) -> Self::Db {
-            let loc = loc.min(db.sync_boundary());
-            db.prune(loc).await.unwrap()
+            $crate::qmdb::any::sync::tests::prune_for_sync(db, loc).await
         }
 
         fn bounds(db: &Self::Db) -> std::ops::Range<$crate::merkle::Location<Self::Family>> {

@@ -15,7 +15,7 @@ use super::{fxp::*, mp31::*, zint31::*};
 // Outputs are written into gm[] and igm[]; in both slices, exactly
 // n = 2^logn values are written. Output values are in Montgomery
 // representation.
-pub(crate) fn mp_mkgmigm(
+pub(crate) const fn mp_mkgmigm(
     logn: u32,
     g: u32,
     ig: u32,
@@ -28,20 +28,24 @@ pub(crate) fn mp_mkgmigm(
     // of 1, so we must square it a few times if logn < 10.
     let mut g = g;
     let mut ig = ig;
-    for _ in logn..10 {
+    let mut level = logn;
+    while level < 10 {
         g = mp_mmul(g, g, p, p0i);
         ig = mp_mmul(ig, ig, p, p0i);
+        level += 1;
     }
 
     let k = 10 - logn;
     let mut x1 = mp_R(p);
     let mut x2 = mp_hR(p);
-    for i in 0..(1 << logn) {
+    let mut i = 0;
+    while i < (1 << logn) {
         let v = REV10[i << k] as usize;
         gm[v] = x1;
         igm[v] = x2;
         x1 = mp_mmul(x1, g, p, p0i);
         x2 = mp_mmul(x2, ig, p, p0i);
+        i += 1;
     }
 }
 

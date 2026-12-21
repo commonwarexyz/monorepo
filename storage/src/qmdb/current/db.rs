@@ -28,7 +28,7 @@ use commonware_cryptography::{Digest, DigestOf, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Handle,
+    Error as RuntimeError, Handle,
     telemetry::metrics::{
         Counter, Gauge, GaugeExt as _, MetricsExt as _,
         histogram::{ScopedTimer, Timed},
@@ -38,10 +38,7 @@ use commonware_utils::{Widen, bitmap, sequence::prefixed_u64::U64};
 use core::{borrow::Borrow, num::NonZeroU64};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::{collections::VecDeque, sync::Arc};
 use tracing::{error, warn};
 
 /// Ops-tree roots at the grafting height for the graftable bitmap chunks not wholly below the
@@ -144,9 +141,6 @@ const NODE_PREFIX: u8 = 0;
 
 /// Prefix used for the metadata key for the number of pruned bitmap chunks.
 const PRUNED_CHUNKS_PREFIX: u8 = 1;
-
-/// `(position, digest)` pairs for a grafted tree's pinned nodes, in `Family::nodes_to_pin` order.
-type GraftedPinnedNodes<F, D> = Vec<(Position<F>, D)>;
 
 /// Metrics for the Current layer.
 pub(crate) struct Metrics<E: Context> {
@@ -335,21 +329,24 @@ where
     pub fn prefetch<Q: Borrow<U::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S, Q>
+    {
         self.any.prefetch(keys)
     }
 
-    /// Return a future that reads the first `candidates` active operations at or above the
-    /// inactivity floor into the page cache. See
+    /// Return a future that reads the first `candidates` operations at or above `floor` that this
+    /// database counts as active into the page cache. See
     /// [`any::Db::prefetch_floor`](crate::qmdb::any::Db::prefetch_floor).
     pub fn prefetch_floor(
         &self,
+        floor: Location<F>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
-        self.any.prefetch_floor(candidates)
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S>
+    {
+        self.any.prefetch_floor(floor, candidates)
     }
 
-    /// Return the retained operation range `[start, end)`.
+    /// Return the readable operation range `[start, end)`.
     ///
     /// Proofs against [`Self::root`] also require the operations' bitmap chunks to be retained.
     pub fn bounds(&self) -> std::ops::Range<Location<F>> {
@@ -557,61 +554,12 @@ where
         );
     }
 
-    /// Read the grafted tree's pinned-node digests for pruning boundary `loc`, in
-    /// `Family::nodes_to_pin` order, as `(position, digest)` pairs.
-    ///
-    /// Errors with [`Error::DataCorrupted`] if any pinned node is absent from the grafted tree.
-    fn grafted_pinned_nodes(
-        &self,
-        loc: Location<F>,
-    ) -> Result<GraftedPinnedNodes<F, H::Digest>, Error<F>> {
-        F::nodes_to_pin(loc)
-            .map(|pos| {
-                let digest = self
-                    .grafted_tree
-                    .get_node(pos)
-                    .ok_or(Error::<F>::DataCorrupted("missing grafted pinned node"))?;
-                Ok((pos, digest))
-            })
-            .collect()
-    }
-
-    /// Prune the grafted tree to match the pruned chunks of the DB's bitmap.
-    fn prune_grafted_tree_to_bitmap(&mut self) -> Result<(), Error<F>> {
-        let pruned_chunks = self.any.bitmap.pruned_chunks() as u64;
-        if pruned_chunks == 0 {
-            return Ok(());
-        }
-
-        let prune_loc = Location::<F>::new(pruned_chunks);
-        if prune_loc <= self.grafted_tree.bounds().start {
-            return Ok(());
-        }
-
-        let prune_pos = Position::try_from(prune_loc)
-            .map_err(|_| Error::<F>::DataCorrupted("prune location overflow"))?;
-        let size = self.grafted_tree.size();
-
-        let pinned: BTreeMap<_, _> = self.grafted_pinned_nodes(prune_loc)?.into_iter().collect();
-
-        let mut retained = Vec::with_capacity((*size - *prune_pos) as usize);
-        for p in *prune_pos..*size {
-            let digest = self
-                .grafted_tree
-                .get_node(Position::new(p))
-                .ok_or(Error::<F>::DataCorrupted("missing retained grafted node"))?;
-            retained.push(digest);
-        }
-
-        self.grafted_tree = Arc::new(Mem::from_pruned_with_retained(prune_pos, pinned, retained));
-        Ok(())
-    }
-
     /// Prunes historical operations prior to `prune_loc`. This does not affect the db's root or
     /// index.
     ///
     /// `prune` requires no prior commit. After a crash, the database remains recoverable;
-    /// uncommitted operations are not guaranteed to survive.
+    /// uncommitted operations are not guaranteed to survive. A reopened database may start at the
+    /// oldest operation the log still stores, below `prune_loc`.
     ///
     /// `prune_loc` must be at most [`Self::sync_boundary`]: the ops log's lower bound must not
     /// advance past the point where the grafting overlay has been pruned. The bitmap and grafted
@@ -624,8 +572,7 @@ where
     /// # Errors
     ///
     /// - Returns [Error::PruneBeyondMinRequired] if `prune_loc` > [`Self::sync_boundary`].
-    /// - Returns [Error::DataCorrupted] if internal grafted-tree state is inconsistent (a pinned
-    ///   or retained node is missing, or the prune location overflows a [Position]).
+    /// - Returns [Error::DataCorrupted] if a grafted pin is missing when saving the boundary.
     #[tracing::instrument(name = "qmdb.current.db.prune", level = "info", skip_all)]
     #[boxed]
     pub async fn prune(mut self, prune_loc: Location<F>) -> Result<Self, Error<F>> {
@@ -636,25 +583,24 @@ where
             return Err(Error::PruneBeyondMinRequired(prune_loc, sync_boundary));
         }
 
-        // The sync boundary may be advanced by applied-but-uncommitted operations, and the
-        // pruning metadata persisted below durably records it. Commit the log first so
-        // recovery can replay to that boundary: otherwise a crash before the log prune
-        // recovers the older durable floor alongside newer pruning metadata and fails to
-        // initialize the bitmap.
+        // An applied batch can raise the floor before it is durable. Commit the log
+        // first so recovery can reach the floor that permits this prune.
         self.any.log = self.any.log.commit().await?;
 
         // Prune the bitmap only to `prune_loc`, as `any::Db::prune` does. Restarts initialize
         // bounded at retained commits whose floors may precede the database's sync boundary, and
         // initialization rejects a commit whose floor the bitmap has pruned.
         self.any.prune_bitmap(prune_loc);
-        self.prune_grafted_tree_to_bitmap()?;
 
-        // Persist grafted tree pruning state before pruning the ops log. If the subsequent
-        // `any.prune_log` fails, the metadata is ahead of the log, which is safe: on recovery,
-        // `build_grafted_tree` will recompute from the (un-pruned) log and the metadata
-        // simply records peaks that haven't been pruned yet. The reverse order would be unsafe:
-        // a pruned log with stale metadata would lose peak digests permanently.
-        self = self.sync_metadata().await?;
+        // The durable pins cover whole inactive chunks. They change only when another
+        // chunk is pruned and must reach disk before the log releases its operations.
+        let chunks = Location::new(self.any.bitmap.pruned_chunks() as u64);
+        if chunks > self.grafted_tree.pruning_boundary() {
+            let tree = Arc::make_mut(&mut self.grafted_tree);
+            tree.prune(chunks)?;
+            tree.shrink_if_sparse();
+            self = self.sync_metadata().await?;
+        }
 
         #[cfg(test)]
         if let Some(halted) = &self.halt_before_prune_log {
@@ -679,13 +625,13 @@ where
         self.metadata
             .put(key, pruned_chunks_u64.to_be_bytes().to_vec());
 
-        // Write the pinned nodes of the grafted tree.
+        // Recovery reads the pins in the family's canonical order.
         let pruned_chunks = Location::<F>::new(pruned_chunks_u64);
-        for (i, (_, digest)) in self
-            .grafted_pinned_nodes(pruned_chunks)?
-            .into_iter()
-            .enumerate()
-        {
+        for (i, pos) in F::nodes_to_pin(pruned_chunks).enumerate() {
+            let digest = self
+                .grafted_tree
+                .get_node(pos)
+                .ok_or(Error::<F>::DataCorrupted("missing grafted pinned node"))?;
             let key = U64::new(NODE_PREFIX, i as u64);
             self.metadata.put(key, digest.to_vec());
         }
@@ -800,7 +746,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, C, I, H, U, const N: usize, S> Db<F, E, C, I, H, U, N, S>
 where
     F: merkle::Graftable,
@@ -1308,12 +1253,13 @@ mod tests {
         translator::{OneCap, TwoCap},
     };
     use commonware_codec::FixedSize as _;
-    use commonware_cryptography::{Crc32, Sha256, crc32, sha256};
+    use commonware_cryptography::{Sha256, sha256};
+    use commonware_cryptography_crc::{self as crc32, Crc32};
     use commonware_macros::test_traced;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Error as RuntimeError, Runner as _, Storage as _, Supervisor as _, deterministic,
-        mocks::{MutationFaultContext, MutationFaults},
+        mocks::{MutationFaultContext, MutationFaults, RecordingContext},
         reschedule,
     };
     use commonware_utils::{NZU64, bitmap::Prunable as PrunableBitMap, probability};
@@ -1480,9 +1426,9 @@ mod tests {
         );
     }
 
-    type MmrDb = fixed::Db<
+    type MmrDb<E> = fixed::Db<
         mmr::Family,
-        deterministic::Context,
+        E,
         sha256::Digest,
         sha256::Digest,
         Sha256,
@@ -2008,7 +1954,7 @@ mod tests {
     /// key, or with `fixed`, through a fixed policy that replaces or evicts every update.
     async fn prune_dropped_before_log_prune(ctx: deterministic::Context, fixed: bool) {
         // Discard unsynced data on reopen so recovery relies only on what prune durably synced.
-        ctx.storage_fault_config().write().reopen_flush_rate = probability!(0.0);
+        ctx.storage().set_reopen_flush_rate(probability!(0.0));
         let partition = if fixed {
             "prune-park-fixed"
         } else {
@@ -2123,6 +2069,44 @@ mod tests {
     fn test_current_fixed_policy_prune_dropped_before_log_prune() {
         deterministic::Runner::default()
             .start(|ctx| async move { prune_dropped_before_log_prune(ctx, true).await });
+    }
+
+    #[test_traced]
+    fn test_current_prune_reuses_durable_pins() {
+        deterministic::Runner::default().start(|ctx| async move {
+            // Keep all operations in one blob so only the grafted metadata needs a write.
+            let (ctx, recordings) = RecordingContext::new(ctx);
+            let mut cfg = fixed_config::<OneCap>("prune-metadata");
+            cfg.log.items_per_blob = NZU64!(4096);
+            let db = MmrDb::init(ctx.child("db"), cfg.clone(), None)
+                .await
+                .unwrap();
+            let db = populate_fixed_db::<mmr::Family, _>(db, 0, 512).await;
+            let db = populate_fixed_db::<mmr::Family, _>(db, 0, 512).await;
+            let db = db.sync().await.unwrap();
+            let root = db.root();
+
+            // Crossing a chunk must persist its pins without changing an outstanding view.
+            let chunk = PrunableBitMap::<N>::CHUNK_SIZE_BITS;
+            let view = Arc::clone(&db.grafted_tree);
+            recordings.clear();
+            let db = db.prune(Location::new(chunk)).await.unwrap();
+            assert!(!recordings.snapshot().writes.is_empty());
+            assert_eq!(view.pruning_boundary(), Location::new(0));
+            assert_eq!(db.grafted_tree.pruning_boundary(), Location::new(1));
+            drop(db);
+
+            // A reopened database reuses the durable pins while the log advances exactly.
+            let db = MmrDb::init(ctx.child("reopen"), cfg, None).await.unwrap();
+            assert_eq!(db.grafted_tree.pruning_boundary(), Location::new(1));
+            recordings.clear();
+            let next = Location::new(chunk + 1);
+            let db = db.prune(next).await.unwrap();
+            assert!(recordings.snapshot().writes.is_empty());
+            assert_eq!(db.bounds().start, next);
+            assert_eq!(db.root(), root);
+            db.destroy().await.unwrap();
+        });
     }
 
     #[test_traced]
@@ -2380,6 +2364,9 @@ mod tests {
     type FixedDbConfig = Config<OneCap, FConfig, Sequential>;
     type VariableDbConfig = Config<OneCap, VConfig<((), ())>, Sequential>;
 
+    /// Operations each log blob holds in the destroy configurations.
+    const LOG_ITEMS_PER_BLOB: u64 = 512;
+
     /// Partitions of the operations log, then of the frontier. Destroy removes them in that order
     /// before the grafted metadata.
     type Stages = [Vec<String>; 2];
@@ -2431,11 +2418,11 @@ mod tests {
         let mut interrupted = 0;
         loop {
             let outcome = deterministic::Runner::default().start(|ctx| async move {
-                ctx.storage_fault_config().write().reorder_rate = if reorder {
+                ctx.storage().set_reorder_rate(if reorder {
                     probability!(0.75)
                 } else {
                     probability!(0.0)
-                };
+                });
 
                 // Record the digest of empty storage and the state of a new database. A
                 // completed destroy must restore the former.
@@ -2455,7 +2442,11 @@ mod tests {
                 let boundary = db.sync_boundary();
                 let db = db.prune(boundary).await.unwrap();
                 let db = db.sync().await.unwrap();
-                let committed = (db.bounds(), db.root());
+
+                // The reopened log starts at the start of the blob holding the pruning boundary.
+                let bounds = db.bounds();
+                let start = Location::new(*bounds.start - *bounds.start % LOG_ITEMS_PER_BLOB);
+                let committed = (start..bounds.end, db.root());
                 assert!(db.pruned_bits() > 0 && committed.0.start > 0);
 
                 // Destroy fails exactly when one of its mutations was refused.
@@ -2562,7 +2553,7 @@ mod tests {
     /// frontier. Its log keeps few blobs once pruned, so destroy has few places to stop.
     fn fixed_destroy_config() -> (FixedDbConfig, Stages) {
         let mut cfg = fixed_config::<OneCap>("interrupted-destroy");
-        cfg.log.items_per_blob = NZU64!(512);
+        cfg.log.items_per_blob = NZU64!(LOG_ITEMS_PER_BLOB);
         let log = &cfg.log.partition;
         let stages = [
             vec![format!("{log}-blobs"), format!("{log}-metadata")],
@@ -2575,7 +2566,7 @@ mod tests {
     /// frontier. Its log keeps few blobs once pruned, so destroy has few places to stop.
     fn variable_destroy_config() -> (VariableDbConfig, Stages) {
         let mut cfg = variable_config::<OneCap>("interrupted-destroy");
-        cfg.log.items_per_section = NZU64!(512);
+        cfg.log.items_per_section = NZU64!(LOG_ITEMS_PER_BLOB);
         let log = &cfg.log.partition;
         let stages = [
             vec![

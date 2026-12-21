@@ -30,7 +30,7 @@ where
     /// its targets in that set.
     pub peer_provider: C,
 
-    /// The blocker that will be used to block peers that send invalid responses.
+    /// Blocks peers that send undecodable backfill messages or invalid response data.
     pub blocker: B,
 
     /// The size of the request mailbox backlog.

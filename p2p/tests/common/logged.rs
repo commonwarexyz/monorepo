@@ -6,10 +6,10 @@
 //! A test includes it with `#[path = "common/logged.rs"] mod logged;`, apart from the helpers
 //! in `common/mod.rs`, as every test that includes a module must use all of it.
 
-use commonware_p2p::authenticated::discovery::Records;
+use commonware_p2p::authenticated::discovery::{self, Records};
 use commonware_runtime::{Clock, IoBuf, IoBufs, Sink, Stream};
 use commonware_stream::{Admission, Sender as StreamSender, Upgrader};
-use commonware_utils::{Array, sync::Mutex};
+use commonware_utils::{NonEmptyBytes, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{
     future::Future,
@@ -372,20 +372,46 @@ where
     }
 }
 
+impl<U: discovery::Upgrader> discovery::HasIdentity for Logged<U>
+where
+    U::Suite: Clone,
+{
+    type Identity = Self;
+
+    fn identity(&self) -> &Self {
+        self
+    }
+}
+
 /// Signs and verifies discovery address records with `inner`, and logs each signature as
 /// [Event::Signed] and each check as [Event::Verified].
 impl<U> Records<U::Name, U::Suite> for Logged<U>
 where
-    U: Upgrader + Records<U::Name, U::Suite>,
-    U::Name: Array,
+    U: discovery::Upgrader,
     U::Suite: Clone + Send + Sync + 'static,
 {
-    fn max_signature_size(&self) -> usize {
-        self.inner.max_signature_size()
+    fn signatures(&self) -> discovery::Signatures<U::Name> {
+        let mut signatures = self.inner.identity().signatures();
+        if let discovery::Signatures::Both { verify_keyed, .. } = &mut signatures {
+            let inner = verify_keyed.clone();
+            let local = self.inner.name();
+            let journal = self.journal.clone();
+            *verify_keyed = Arc::new(move |name, namespace, message, signature| {
+                let valid = inner(name, namespace, message, signature);
+                journal.lock().push(Event::Verified {
+                    local: local.clone(),
+                    name: name.clone(),
+                    suite: None,
+                    valid,
+                });
+                valid
+            });
+        }
+        signatures
     }
 
-    fn sign(&self, own: &U::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        let signature = self.inner.sign(own, namespace, message);
+    fn sign(&self, own: &U::Suite, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
+        let signature = self.inner.identity().sign(own, namespace, message);
         self.journal.lock().push(Event::Signed {
             local: self.inner.name(),
             own: own.clone(),
@@ -398,12 +424,13 @@ where
         &self,
         name: &U::Name,
         suite: &U::Suite,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
         let valid = self
             .inner
+            .identity()
             .verify(name, suite, namespace, message, signature);
         self.journal.lock().push(Event::Verified {
             local: self.inner.name(),
@@ -415,27 +442,6 @@ where
     }
 
     fn scheme(&self, suite: &U::Suite) -> Option<u8> {
-        self.inner.scheme(suite)
-    }
-
-    fn keyed_signature_size(&self) -> Option<usize> {
-        self.inner.keyed_signature_size()
-    }
-
-    fn verify_keyed(
-        &self,
-        name: &U::Name,
-        namespace: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        let valid = self.inner.verify_keyed(name, namespace, message, signature);
-        self.journal.lock().push(Event::Verified {
-            local: self.inner.name(),
-            name: name.clone(),
-            suite: None,
-            valid,
-        });
-        valid
+        self.inner.identity().scheme(suite)
     }
 }

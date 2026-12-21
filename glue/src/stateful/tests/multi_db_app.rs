@@ -5,10 +5,10 @@ use crate::{
         reporter::MonitorReporter,
     },
     stateful::{
-        Application, Config as StatefulConfig, Finality, Input, Proposed, PruneConfig,
-        Stateful as StatefulActor, SyncPlan,
+        Application, Config as StatefulConfig, ExecutionError, Finality, Input, Proposed,
+        PruneConfig, Stateful as StatefulActor, SyncPlan,
         db::{
-            DatabaseSet, Merkleized as _, Shared, SyncEngineConfig, Unmerkleized as _,
+            DatabaseSet, Merkleized as _, Single, SnapshotsOf, SyncEngineConfig, Unmerkleized as _,
             p2p as qmdb_resolver,
         },
         probe::{self, Config as ProbeConfig, Probe},
@@ -55,7 +55,9 @@ use commonware_storage::{
     archive::prunable,
     journal::{
         authenticated::Config as MerkleConfig,
-        contiguous::{fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig},
+        contiguous::{
+            Contiguous as _, fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig,
+        },
     },
     mmr::{self, Location},
     qmdb::{any::unordered::fixed, immutable, sync::Target},
@@ -76,11 +78,14 @@ pub(super) type QmdbB<E> =
     immutable::fixed::CompactDb<mmr::Family, E, sha256::Digest, sha256::Digest, Sha256, Sequential>;
 
 /// A single QMDB database behind a lock.
-type DbA<E> = Shared<QmdbA<E>>;
-type DbB<E> = Shared<QmdbB<E>>;
+type DbA<E> = Single<QmdbA<E>>;
+type DbB<E> = Single<QmdbB<E>>;
 
 /// A full and a compact QMDB as a tuple.
 pub(crate) type MultiDatabaseSet<E> = (DbA<E>, DbB<E>);
+
+/// The set's published snapshots.
+type MultiSnapshot<E> = SnapshotsOf<MultiDatabaseSet<E>, E>;
 
 /// Builds the full and compact QMDB configurations used by multi-database tests.
 pub(super) fn qmdb_config(
@@ -99,13 +104,12 @@ pub(super) fn qmdb_config(
         },
         log: FixedLogConfig {
             partition: format!("{prefix}-qmdb-a-log-journal"),
-            items_per_blob: NZU64!(7),
+            items_per_blob: LOG_ITEMS_PER_BLOB,
             page_cache: page_cache.clone(),
             write_buffer: IO_BUFFER_SIZE,
             replay_buffer: IO_BUFFER_SIZE,
         },
         translator: TwoCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     };
@@ -248,11 +252,15 @@ impl Block {
 #[derive(Clone)]
 pub(super) struct App {
     genesis: Block,
+    handoff: Handoff,
 }
 
 impl App {
     pub(super) fn new(genesis: Block) -> Self {
-        Self { genesis }
+        Self {
+            genesis,
+            handoff: Handoff::default(),
+        }
     }
 
     /// Execute a block against two databases.
@@ -262,10 +270,40 @@ impl App {
             <DbA<E> as DatabaseSet<E>>::Unmerkleized,
             <DbB<E> as DatabaseSet<E>>::Unmerkleized,
         ),
-    ) -> (
-        <DbA<E> as DatabaseSet<E>>::Merkleized,
-        <DbB<E> as DatabaseSet<E>>::Merkleized,
-    ) {
+    ) -> Result<
+        (
+            <DbA<E> as DatabaseSet<E>>::Merkleized,
+            <DbB<E> as DatabaseSet<E>>::Merkleized,
+        ),
+        ExecutionError,
+    > {
+        Self::execute_with(
+            height,
+            batches,
+            std::future::ready(()),
+            std::future::ready(()),
+        )
+        .await
+    }
+
+    /// Like [`Self::execute`], awaiting `before_keyed` after the last batch read and write and
+    /// before the keyed database merkleizes, and `before_compact` between that merkleization
+    /// and the compact database's.
+    pub(super) async fn execute_with<E: Spawner + StorageContext>(
+        height: Height,
+        batches: (
+            <DbA<E> as DatabaseSet<E>>::Unmerkleized,
+            <DbB<E> as DatabaseSet<E>>::Unmerkleized,
+        ),
+        before_keyed: impl Future<Output = ()> + Send,
+        before_compact: impl Future<Output = ()> + Send,
+    ) -> Result<
+        (
+            <DbA<E> as DatabaseSet<E>>::Merkleized,
+            <DbB<E> as DatabaseSet<E>>::Merkleized,
+        ),
+        ExecutionError,
+    > {
         let (mut batch_a, batch_b) = batches;
 
         // DB-A: increment counter and write a height marker, mirroring the single-db app's
@@ -273,8 +311,7 @@ impl App {
         let counter = Sha256::hash(&[b"counter"]);
         let current: u64 = batch_a
             .get(&counter)
-            .await
-            .unwrap()
+            .await?
             .map_or(0, |v| digest_to_u64(&v));
         batch_a = batch_a.write(counter, Some(u64_to_digest(current + 1)));
         batch_a = batch_a.write(
@@ -288,9 +325,11 @@ impl App {
             u64_to_digest(height.get()),
         );
 
-        let merkleized_a = batch_a.merkleize().await.unwrap();
-        let merkleized_b = batch_b.merkleize().await.unwrap();
-        (merkleized_a, merkleized_b)
+        before_keyed.await;
+        let merkleized_a = batch_a.merkleize().await?;
+        before_compact.await;
+        let merkleized_b = batch_b.merkleize().await?;
+        Ok((merkleized_a, merkleized_b))
     }
 }
 
@@ -313,11 +352,13 @@ impl<E: Spawner + StorageContext> Application<E> for App {
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, E>> {
+    ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
         let mut ancestry = Box::pin(ancestry);
-        let parent = ancestry.next().await?;
+        let Some(parent) = ancestry.next().await else {
+            return Ok(None);
+        };
         let height = Height::new(parent.height().get() + 1);
-        let (merkleized_a, merkleized_b) = Self::execute(height, batches).await;
+        let (merkleized_a, merkleized_b) = Self::execute(height, batches).await?;
         let bounds_b = merkleized_b.bounds();
         let block = Block {
             context: context.1.clone(),
@@ -328,10 +369,10 @@ impl<E: Spawner + StorageContext> Application<E> for App {
             root_b: merkleized_b.root(),
             range_b: non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size),
         };
-        Some(Proposed {
+        Ok(Some(Proposed {
             block,
             merkleized: (merkleized_a, merkleized_b),
-        })
+        }))
     }
 
     async fn process(
@@ -340,18 +381,21 @@ impl<E: Spawner + StorageContext> Application<E> for App {
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _finality: Finality,
-    ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
-        let block = ancestry.peek()?.inner();
+    ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {
+        let Some(block) = ancestry.peek() else {
+            return Ok(None);
+        };
+        let block = block.inner();
         let (height, range_b) = (block.height(), block.range_b.clone());
-        let (merkleized_a, merkleized_b) = Self::execute(height, batches).await;
+        let (merkleized_a, merkleized_b) = Self::execute(height, batches).await?;
 
         // Database B's sync target covers its root and last commit but not its inactivity floor, so
         // the floor is checked here.
         let bounds_b = merkleized_b.bounds();
         if non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size) != range_b {
-            return None;
+            return Ok(None);
         }
-        Some((merkleized_a, merkleized_b))
+        Ok(Some((merkleized_a, merkleized_b)))
     }
 
     async fn capture(
@@ -366,10 +410,11 @@ impl<E: Spawner + StorageContext> Application<E> for App {
     async fn finalized(
         &mut self,
         _context: (E, Self::Context),
-        _block: &Self::Block,
+        block: &Self::Block,
         _captured: Self::Captured,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
+        self.handoff.finalized(block.height);
     }
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
@@ -393,7 +438,7 @@ pub(crate) struct MultiDbEngine {
     participants: Vec<ed25519::PublicKey>,
     schemes: Vec<MockScheme<ed25519::PublicKey>>,
     enable_state_sync: bool,
-    sync_config: SyncEngineConfig,
+    initial_sync_config: SyncEngineConfig,
     retained_marshal_blocks: usize,
     elector: RoundRobin,
 }
@@ -411,11 +456,7 @@ impl MultiDbEngine {
             participants,
             schemes,
             enable_state_sync: false,
-            sync_config: SyncEngineConfig {
-                fetch_batch_size: SYNC_BATCH_SIZE,
-                apply_batch_size: NZU64!(64),
-                max_outstanding_requests: NZUsize!(8),
-            },
+            initial_sync_config: SYNC_CONFIG,
             retained_marshal_blocks: 10,
             elector: RoundRobin::default(),
         }
@@ -426,13 +467,8 @@ impl MultiDbEngine {
         self
     }
 
-    /// Forces state sync to progress in the smallest possible batches.
-    pub(crate) fn with_slow_state_sync(mut self) -> Self {
-        self.sync_config = SyncEngineConfig {
-            fetch_batch_size: NZU64!(1),
-            apply_batch_size: NZU64!(1),
-            max_outstanding_requests: NZUsize!(1),
-        };
+    pub(crate) fn with_slow_initial_sync(mut self) -> Self {
+        self.initial_sync_config = SLOW_INITIAL_SYNC;
         self.retained_marshal_blocks = SLOW_SYNC_MARSHAL_RETENTION;
         self
     }
@@ -653,47 +689,51 @@ impl EngineDefinition for MultiDbEngine {
             .await;
         let sync_floor = plan.floor().cloned();
 
-        // QMDB state-sync resolvers (one per database).
-        let (qmdb_resolver_actor_a, qmdb_sync_resolver_a) =
-            qmdb_resolver::Actor::<_, ed25519::PublicKey, _, _, mmr::Family, QmdbA<_>>::new(
-                context.child("qmdb_resolver_a"),
-                qmdb_resolver::Config {
-                    peer_provider: oracle.manager(),
-                    blocker: oracle.control(public_key.clone()),
-                    database: None,
-                    operation_codec_config: (),
-                    mailbox_size: NZUsize!(100),
-                    me: Some(public_key.clone()),
-                    fetch_timeout: NZDuration!(Duration::from_secs(2)),
-                    fetch_retry_delay: Duration::from_millis(100),
-                    max_serve_ops: SYNC_BATCH_SIZE,
-                    priority_requests: false,
-                    priority_responses: false,
-                },
-            );
+        // Snapshot publication channel and the QMDB state-sync resolvers (one per
+        // database), each serving its member of the published snapshots.
+        let publication_context = context.child("publication");
+        let (snapshot_publisher, snapshot_subscriber) =
+            crate::stateful::db::Publisher::<MultiSnapshot<_>>::new(&publication_context);
+        let (snapshot_subscriber_a, snapshot_subscriber_b) = snapshot_subscriber.members();
+        let (qmdb_resolver_actor_a, qmdb_sync_resolver_a) = qmdb_resolver::Actor::new(
+            context.child("qmdb_resolver_a"),
+            qmdb_resolver::Config {
+                peer_provider: oracle.manager(),
+                blocker: oracle.control(public_key.clone()),
+                operation_codec_config: (),
+                mailbox_size: NZUsize!(100),
+                me: Some(public_key.clone()),
+                fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                fetch_retry_delay: Duration::from_millis(100),
+                max_serve_ops: SYNC_BATCH_SIZE,
+                priority_requests: false,
+                priority_responses: false,
+            },
+            snapshot_subscriber_a.clone(),
+        );
         qmdb_resolver_actor_a.start(qmdb_a_resolver_network);
 
-        let (qmdb_resolver_actor_b, qmdb_sync_resolver_b) =
-            qmdb_resolver::Actor::<_, ed25519::PublicKey, _, _, mmr::Family, QmdbB<_>>::new(
-                context.child("qmdb_resolver_b"),
-                qmdb_resolver::Config {
-                    peer_provider: oracle.manager(),
-                    blocker: oracle.control(public_key.clone()),
-                    database: None,
-                    operation_codec_config: (),
-                    mailbox_size: NZUsize!(100),
-                    me: Some(public_key.clone()),
-                    fetch_timeout: NZDuration!(Duration::from_secs(2)),
-                    fetch_retry_delay: Duration::from_millis(100),
-                    max_serve_ops: SYNC_BATCH_SIZE,
-                    priority_requests: false,
-                    priority_responses: false,
-                },
-            );
+        let (qmdb_resolver_actor_b, qmdb_sync_resolver_b) = qmdb_resolver::Actor::new(
+            context.child("qmdb_resolver_b"),
+            qmdb_resolver::Config {
+                peer_provider: oracle.manager(),
+                blocker: oracle.control(public_key.clone()),
+                operation_codec_config: (),
+                mailbox_size: NZUsize!(100),
+                me: Some(public_key.clone()),
+                fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                fetch_retry_delay: Duration::from_millis(100),
+                max_serve_ops: SYNC_BATCH_SIZE,
+                priority_requests: false,
+                priority_responses: false,
+            },
+            snapshot_subscriber_b,
+        );
         qmdb_resolver_actor_b.start(qmdb_b_resolver_network);
 
         // Stateful actor
         let application = App::new(genesis_block.clone());
+        let handoff = application.handoff.clone();
         let (stateful_actor, stateful_mailbox) = StatefulActor::new(
             context.child("stateful"),
             StatefulConfig {
@@ -704,7 +744,12 @@ impl EngineDefinition for MultiDbEngine {
                 mailbox_size: NZUsize!(100),
                 plan,
                 resolvers: (qmdb_sync_resolver_a, qmdb_sync_resolver_b),
-                sync_config: self.sync_config,
+                snapshot_publisher,
+                sync_config: if state_sync_resumed {
+                    SYNC_CONFIG
+                } else {
+                    self.initial_sync_config
+                },
                 prune_config: Some(PruneConfig {
                     maintenance_interval: NZUsize!(5),
                     retained_marshal_blocks: self.retained_marshal_blocks,
@@ -714,16 +759,16 @@ impl EngineDefinition for MultiDbEngine {
             },
         );
 
-        // Observe the oldest operation the full QMDB still retains, to assert pruning ran.
-        // The compact db keeps no operation history to observe.
-        let prune_observer = stateful_mailbox.clone();
-        let oldest_retained: OldestRetained = Arc::new(move || {
-            let mailbox = prune_observer.clone();
-            Box::pin(async move {
-                let (a, _b) = mailbox.subscribe_databases().await;
+        if requested {
+            handoff.watch(&context, &stateful_mailbox);
+        }
 
-                *a.read().await.bounds().start
-            })
+        // Observe the first readable operation in the full QMDB.
+        // The compact db keeps no operation history to observe.
+        let pruning_boundary: PruningBoundary = Arc::new(move || {
+            snapshot_subscriber_a
+                .latest()
+                .map(|snapshot| snapshot.bounds().start)
         });
 
         // Deferred wrapper
@@ -769,6 +814,7 @@ impl EngineDefinition for MultiDbEngine {
             mailbox_size: NZUsize!(100),
             epoch: Epoch::zero(),
             floor: simplex::config::Floor::Genesis(genesis_block.digest()),
+            views_per_section: NZU64!(16),
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
             page_cache,
@@ -795,7 +841,8 @@ impl EngineDefinition for MultiDbEngine {
                 marshal: marshal_mailbox,
                 state_sync_resumed,
                 state_sync_height,
-                oldest_retained,
+                handoff,
+                pruning_boundary,
             },
         )
     }

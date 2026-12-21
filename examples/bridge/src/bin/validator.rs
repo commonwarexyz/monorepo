@@ -12,7 +12,7 @@ use commonware_consensus::{
     types::{Epoch, ViewDelta},
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Sha256, Signer as _,
+    Blake3, ChaCha20Poly1305, Sha256, Signer as _,
     bls12381::primitives::{
         group,
         sharing::{ModeVersion, Sharing},
@@ -28,10 +28,10 @@ use commonware_runtime::{
 use commonware_stream::{
     Entry as _, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
     utils::Timeout,
 };
-use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, TryCollect, ordered::Set, union};
+use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize, TryCollect, ordered::Set, union};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
@@ -107,19 +107,16 @@ fn main() {
 
     // Configure the handshake and the registry entry every peer runs: peers named by their
     // Ed25519 keys at SAKE V1 and CUPS V1.
-    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
-        Sake::new(
-            signer.public_key(),
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
-        .with(signer.clone(), sake::X25519),
-    );
-    let legacy =
-        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+        Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ));
+    let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
 
     // Configure bootstrappers (if provided)
-    let suite = legacy.suite(&());
+    let suite = keyed.suite(&());
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -181,14 +178,11 @@ fn main() {
 
     // Configure indexer
     let indexer_upgrader = Timeout::new(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(1),
-                Duration::from_secs(60),
-            )
-            .with(signer, sake::X25519),
-        ),
+        Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+        )),
         NZDuration!(Duration::from_secs(5)),
     );
 
@@ -238,7 +232,7 @@ fn main() {
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, legacy.peers(validators.clone()));
+        oracle.track(0, keyed.peers(validators.clone()));
 
         // Register consensus channels
         //
@@ -279,6 +273,7 @@ fn main() {
                 mailbox_size: NZUsize!(1024),
                 epoch: Epoch::zero(),
                 floor: Floor::Genesis(application::genesis::<Sha256>()),
+                views_per_section: NZU64!(1024),
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 leader_timeout: NZDuration!(Duration::from_secs(1)),

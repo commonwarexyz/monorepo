@@ -6,13 +6,13 @@ use crate::{
         self, Error,
         immutable::{self, Operation},
         metrics::Metrics,
-        operation::Key,
+        operation::{Key, KeyConfig},
         sync,
         value::ValueEncoding,
     },
     translator::Translator,
 };
-use commonware_codec::EncodeShared;
+use commonware_codec::CodecShared;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
@@ -31,7 +31,7 @@ where
             Item = Operation<F, K, V>,
             Config = <C as sync::Journal<F>>::Config,
         > + 'static,
-    C::Item: EncodeShared,
+    Operation<F, K, V>: CodecShared<Cfg: KeyConfig<K>>,
     H: Hasher,
     T: Translator,
     S: Strategy,
@@ -79,7 +79,7 @@ where
             Item = Operation<F, K, V>,
             Config = <C as sync::Journal<F>>::Config,
         > + 'static,
-    C::Item: EncodeShared,
+    Operation<F, K, V>: CodecShared<Cfg: KeyConfig<K>>,
     H: Hasher,
     T: Translator,
     S: Strategy,
@@ -151,6 +151,9 @@ where
 
     async fn persist_sync_result(mut self) -> Result<Self, Error<F>> {
         self.journal = self.journal.persist_boundary().await?;
+
+        // Recording the boundary releases blobs, which the retained gauge counts.
+        self.update_metrics();
         Ok(self)
     }
 

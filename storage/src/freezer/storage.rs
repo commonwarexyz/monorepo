@@ -1,14 +1,16 @@
 use super::{Config, Error, Identifier};
 use crate::{
     Context,
-    journal::segmented::oversized::{
-        Config as OversizedConfig, Oversized, Record as OversizedRecord,
+    journal::segmented::{
+        glob::Reader,
+        oversized::{Config as OversizedConfig, Oversized, Record as OversizedRecord},
     },
 };
 use commonware_codec::{
     Buf, CodecShared, Encode as _, FixedArray, FixedSize, Read, ReadExt, Write as CodecWrite,
 };
-use commonware_cryptography::{Crc32, Hasher, crc32};
+use commonware_cryptography::Hasher;
+use commonware_cryptography_crc::{self as crc32, Crc32};
 use commonware_runtime::{
     Blob, BufMut, IoBuf, IoBufMut, ReadOptions, WriteOptions, buffer,
     telemetry::metrics::{Counter, MetricsExt as _},
@@ -42,17 +44,17 @@ impl Cursor {
     }
 
     /// Get the section of the cursor.
-    fn section(&self) -> u64 {
+    pub(crate) fn section(&self) -> u64 {
         u64::from_be_bytes(self.0[..u64::SIZE].try_into().unwrap())
     }
 
     /// Get the offset of the cursor.
-    fn offset(&self) -> u64 {
+    pub(crate) fn offset(&self) -> u64 {
         u64::from_be_bytes(self.0[u64::SIZE..u64::SIZE + u64::SIZE].try_into().unwrap())
     }
 
     /// Get the size of the value.
-    fn size(&self) -> u32 {
+    pub(crate) fn size(&self) -> u32 {
         u32::from_be_bytes(self.0[u64::SIZE + u64::SIZE..].try_into().unwrap())
     }
 }
@@ -1184,6 +1186,26 @@ impl<E: Context, K: Array, V: CodecShared> Freezer<E, K, V> {
     /// an interrupted destroy left behind.
     pub async fn destroy(self) -> Result<(), Error> {
         self.0.destroy().await
+    }
+
+    /// Capture a value section without I/O. A [Cursor] identifies the section, offset and size to
+    /// read.
+    ///
+    /// Call after [Self::sync]. Buffered values cause
+    /// [SectionNotFlushed](crate::journal::Error::SectionNotFlushed) because the reader reads
+    /// directly from the blob.
+    pub(crate) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
+        Ok(self.0.oversized.capture_values(section)?)
+    }
+
+    /// Sections that contain values.
+    pub(crate) fn sections(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.oversized.value_sections()
+    }
+
+    /// Value sections the next [Self::sync] will flush.
+    pub(crate) fn modified(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.modified_sections.iter().copied()
     }
 
     /// Get the current progress of the resize operation.

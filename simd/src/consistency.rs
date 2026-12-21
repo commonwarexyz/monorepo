@@ -1,12 +1,17 @@
 //! Consistency checks across emulated execution backends.
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use crate::native::{NativeArmV9, NativeNeon};
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use crate::native::{NativeX86V3, NativeX86V4C};
 use crate::{
     Operation, Simd,
     emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C},
 };
 use core::fmt::Debug;
 
-/// Checks that an operation produces the same result on every emulated backend.
+/// Checks that an operation produces the same result on every emulated backend and returns
+/// the [`EmulatedScalar`] output.
 ///
 /// Together, [`EmulatedScalar`], [`EmulatedX86V3`], [`EmulatedX86V4C`], [`EmulatedArmV9`],
 /// and [`EmulatedNeon`] cover every lane count and algorithm path that
@@ -43,9 +48,9 @@ use core::fmt::Debug;
 ///         output[0]
 ///     }
 /// }
-/// check_consistent(|| Add);
+/// assert_eq!(check_consistent(|| Add), 3);
 /// ```
-pub fn check_consistent<O, R>(mut operation: impl FnMut() -> O)
+pub fn check_consistent<O, R>(mut operation: impl FnMut() -> O) -> R
 where
     O: Operation<EmulatedScalar, Output = R>
         + Operation<EmulatedX86V3, Output = R>
@@ -75,4 +80,50 @@ where
         expected,
         "EmulatedNeon differs from EmulatedScalar"
     );
+    expected
 }
+
+macro_rules! define_check_dispatch {
+    ($($native:ident),* $(,)?) => {
+        /// Runs `operation` on every emulated backend and on the backend
+        /// [`dispatch`](crate::dispatch()) selects for this CPU, checks that all results match,
+        /// and returns the result.
+        ///
+        /// Pass a `Copy` operation (typically a shared reference `&Op`) so every backend runs on
+        /// the same input.
+        ///
+        /// # Panics
+        ///
+        /// Panics if any emulated backend or the dispatched backend disagrees with
+        /// [`EmulatedScalar`].
+        pub fn check_dispatch<O, R>(operation: O) -> R
+        where
+            O: Copy
+                + Operation<EmulatedScalar, Output = R>
+                + Operation<EmulatedX86V3, Output = R>
+                + Operation<EmulatedX86V4C, Output = R>
+                + Operation<EmulatedArmV9, Output = R>
+                + Operation<EmulatedNeon, Output = R>
+                $(+ Operation<$native, Output = R>)*,
+            R: PartialEq + Debug,
+        {
+            let expected = check_consistent(|| operation);
+            let output = crate::dispatch(operation);
+            assert_eq!(
+                output, expected,
+                "dispatched backend differs from EmulatedScalar"
+            );
+            output
+        }
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+define_check_dispatch!(NativeX86V4C, NativeX86V3);
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+define_check_dispatch!(NativeArmV9, NativeNeon);
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+define_check_dispatch!();

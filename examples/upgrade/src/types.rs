@@ -62,6 +62,65 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 ///
 /// `FnDsa` and `Rekeyed` are one scheme type over two sets of keys. Their certificates encode
 /// alike, so only the epoch tells them apart.
+///
+/// # Separate verifiers at the handoff
+///
+/// The BLS multisignature verifier in this example knows the committee. If Standard
+/// used only a threshold BLS group key, a shared verifier type could no longer implement
+/// `Roster`, even for later epochs. Coding needs the roster to check the shard counts.
+///
+/// Give each marshal its own indexed type. Coding starts from a local anchor, so its
+/// index needs only the committees from epoch `A` onward.
+///
+/// ```text
+///   Standard (before A)                Coding (from A)
+///   threshold BLS group key            ML-DSA, FN-DSA, rekeyed FN-DSA
+///   last processed block --derive-->   Start::Anchor
+/// ```
+///
+/// Standard takes the peer name type explicitly. Coding gets it from the roster.
+///
+/// ```
+/// use commonware_consensus::simplex::marshal::{core::Mailbox, standard::Standard};
+/// use commonware_consensus::{simplex::scheme::bls12381_threshold, types::Epoch};
+/// use commonware_cryptography::{
+///     bls12381::primitives::variant::MinSig, impl_certificate_indexed,
+/// };
+/// use commonware_upgrade::types::{Block, CodingVariant, FnDsa, MlDsa, PublicKey};
+///
+/// mod before {
+///     use super::*;
+///
+///     impl_certificate_indexed!(
+///         Epoch;
+///         Threshold => bls12381_threshold::standard::CertificateVerifier<MinSig>,
+///     );
+/// }
+///
+/// mod after {
+///     use super::*;
+///
+///     impl_certificate_indexed!(
+///         Epoch;
+///         MlDsa => MlDsa,
+///         FnDsa => FnDsa,
+///         Rekeyed => FnDsa,
+///     );
+/// }
+///
+/// type StandardMarshal = Mailbox<before::Verifier, Standard<Block>, PublicKey>;
+/// type CodingMarshal = Mailbox<after::Verifier, CodingVariant>;
+/// # use commonware_consensus::simplex::{marshal::core::CheckPayload, scheme::CertificateVerifier};
+/// # fn check<S, V>(_: &Mailbox<S, V, PublicKey>)
+/// # where
+/// #     S: CertificateVerifier<V::Commitment>,
+/// #     V: CheckPayload<S>,
+/// # {}
+/// # fn main() {
+/// #     let _: fn(&StandardMarshal) = check;
+/// #     let _: fn(&CodingMarshal) = check;
+/// # }
+/// ```
 pub mod committees {
     use super::{Bls, Epoch, FnDsa, MlDsa};
     use commonware_cryptography::impl_certificate_indexed;

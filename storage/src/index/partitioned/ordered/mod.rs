@@ -1,42 +1,17 @@
-//! A partitioned index that stores each partition as sorted struct-of-arrays (see the
-//! `self::partition` module).
+//! An ordered index partitioned by the first `P` bytes of each key. The translator
+//! maps the remaining bytes to a partition-local key. Both levels preserve order.
 //!
-//! The first `P` bytes of the (untranslated) key select a partition; the translator maps the
-//! remaining bytes to the partition-local key. Because the partitions are ordered by prefix and each
-//! partition's entries are sorted by translated key, this index is inherently ordered. It trades
-//! lookup/insert speed for memory density at scale; the unordered variant ([`super::unordered`])
-//! uses hash sub-indices instead and is faster when ordering is not required.
+//! A partition starts with parallel arrays of sorted keys and values. When a leaf
+//! fills, the [B+ tree](commonware_utils::bplus_tree::BPlusTree) splits it at
+//! the median. An insert shifts at most one bounded leaf's entries.
+//! Inserting `M` distinct translated keys into one partition costs O(M log M)
+//! even when an adversary chooses the shared prefix and insertion order.
 //!
-//! # Spilling over-full partitions
-//!
-//! Each sorted-array insert is an O(occupancy) memmove, so a partition that grows large makes
-//! inserts expensive. When a partition's array reaches `SPILL_THRESHOLD` entries it converts to a
-//! `BTreeMap` (the `spilled` field). The `BTreeMap` is a supported alternate representation whose
-//! insert, lookup, and traversal are O(log occupancy). A partition reaches that size two ways:
-//!
-//! - *Adversarial grinding.* An order-preserving translator cannot randomize keys (that would break
-//!   the ordering), so an attacker can grind the key suffix to flood one partition with distinct
-//!   translated keys. Spilling bounds flooding M keys from O(M^2) to O(M log M).
-//! - *Honest high-occupancy growth at low `P`.* With few partitions a uniform workload fills them: a
-//!   `P=1` index (256 partitions) is guaranteed to spill once it holds more than 256*511 = 130,816
-//!   entries, `P=2` past ~33M, while `P=3`'s 16.8M partitions push this past ~8.5B (so P=3 is
-//!   effectively unreachable under honest load).
-//!
-//! A partition also fills when one key collects many values, from keys that collide on the full
-//! prefix or from repeated inserts of one key. The spill covers this too. It triggers on the total
-//! value count, so a single over-full key still converts the partition and keeps inserts for the
-//! partition's other keys cheap. Values append to the end of a key's run. In the single-key case
-//! this makes inline inserts append-only, and after spilling they remain append-only in the run's
-//! `Vec`. Other inline inserts may shift later key runs, but the spill threshold bounds this cost.
-//!
-//! A lookup scans every value of its key, so a key with `M` values costs O(M) per lookup whether or
-//! not its partition has spilled. Every index that resolves collisions pays this scan, including
-//! the flat `crate::index::ordered::Index`. `M` stays near 1 only when the indexed `P + N`-byte
-//! prefix is well-distributed, so use enough prefix bytes and high-entropy keys.
-//!
-//! A caller-held cursor can temporarily grow an inline partition to or past the spill threshold.
-//! The next index mutation of that partition spills it before access. `insert_and_retain` performs
-//! the check after releasing its internal cursor.
+//! Only the first value of each translated key occupies a leaf slot. Additional
+//! values live in a separate queue for that key. A lookup can still visit every
+//! colliding value, so choose enough prefix bytes for the input distribution.
+//! With `P=3`, [`FourCap`](crate::translator::FourCap) indexes a 7-byte prefix and
+//! saves 4 bytes per entry over [`EightCap`](crate::translator::EightCap).
 
 mod cursor;
 mod handle;
@@ -45,32 +20,23 @@ mod partition;
 pub use self::cursor::Cursor;
 use self::{
     handle::{CounterHandle, GaugeHandle},
-    partition::Partition,
+    partition::{Partition, values},
 };
 use crate::{
     index::{
         Cursor as CursorTrait, Factory, Ordered, Unordered,
-        partitioned::{PartitionRange, Partitioned, partition_index_and_sub_key},
+        partitioned::{
+            PartitionRange, Partitioned, partition_index_and_sub_key, sub_keys_of_partition,
+        },
     },
     translator::{OrderedTranslator, Translator},
 };
 use commonware_runtime::{
     Metrics,
-    telemetry::metrics::{Batched, Counter, Gauge, MetricsExt as _, raw},
+    telemetry::metrics::{Batched, Counter, Gauge, GaugeValue, MetricsExt as _, raw},
 };
 use commonware_utils::{NZU32, prefetch};
-use std::{
-    collections::{BTreeMap, HashMap, btree_map, hash_map},
-    num::NonZeroU32,
-    ops::Bound,
-};
-
-/// Sorted-array length at which a partition converts to a `BTreeMap`, bounding the O(occupancy)
-/// insert memmove to O(log occupancy). A partition reaches this from adversarial distinct-key
-/// grinding or from honest growth once partitions fill: a spill is guaranteed past 256*511 = 130,816
-/// entries at `P=1`, past ~33M at `P=2`, and only past ~8.5B at `P=3` (so P=3 effectively never
-/// spills under honest load). See the module docs.
-pub(crate) const SPILL_THRESHOLD: usize = 512;
+use std::{num::NonZeroU32, sync::Arc};
 
 /// The number of updates to each of a parallel-build worker's metrics that it batches into one
 /// update of the full index's metric. Until the worker's range is installed, the full index lacks
@@ -78,53 +44,59 @@ pub(crate) const SPILL_THRESHOLD: usize = 512;
 /// build progress. Tests use batches of two so that ordinary test builds publish before install.
 const WORKER_METRICS_BATCH: NonZeroU32 = if cfg!(test) { NZU32!(2) } else { NZU32!(4096) };
 
-/// How many probes ahead `get_many` prefetches a probe's partition header.
-const HEADER_AHEAD: usize = 12;
+/// Space the header, branch, key and value loads eight probes apart.
+const SEARCH_AHEAD: usize = 8;
+const KEYS_AHEAD: usize = 2 * SEARCH_AHEAD;
+const ROOT_AHEAD: usize = 3 * SEARCH_AHEAD;
+const HEADER_AHEAD: usize = 4 * SEARCH_AHEAD;
 
-/// How many probes ahead `get_many` reads a probe's header and prefetches its keys.
-const KEYS_AHEAD: usize = 8;
+/// A few cache lines cover the root of a small tree and the top of a larger one.
+const PREFETCH_LINES: usize = 8;
 
-/// How many probes ahead `get_many` searches a probe's keys and prefetches its first value.
-const SEARCH_AHEAD: usize = 4;
-
-/// A partitioned index storing each partition as sorted struct-of-arrays, spilling an over-full
-/// partition to a `BTreeMap` to bound its O(occupancy) insert cost (see `spilled` and the module
-/// docs).
+/// An ordered index with compact sorted leaves in each prefix partition.
 pub struct Index<T: Translator, V: Send + Sync, const P: usize, G = Gauge, C = Counter> {
-    /// Translates the prefix-stripped key bytes into a partition-local key.
-    translator: T,
-
-    /// The partitions, indexed by a key's partition index. A full index holds all `2^(8*P)`, while
-    /// the index inside a [RangeIndex] build worker holds only the worker's range (addressed by
-    /// local slot). Each stores its translated keys and values as sorted arrays (the inline
-    /// representation), though an emptied partition may instead have spilled (see `spilled`).
+    /// Every range and the serving index must use the same translation,
+    /// even when the translator chooses a seed on its first use.
+    translator: Arc<T>,
+    /// A worker owns only its range of partitions and addresses them by local slot.
     partitions: Box<[Partition<T::Key, V>]>,
+    state: IndexState<G, C>,
+}
 
-    /// Partitions that have spilled out of their sorted arrays (reached `SPILL_THRESHOLD` entries),
-    /// keyed by partition index; each maps translated keys to their value runs. Empty until a
-    /// partition fills, whether from honest growth at low `P` or adversarial grinding.
-    spilled: HashMap<usize, BTreeMap<T::Key, Vec<V>>>,
-
-    /// Sorted-array length at which a partition spills to `spilled`; [SPILL_THRESHOLD] in
-    /// production, lowered by tests to exercise spilling cheaply.
-    threshold: usize,
-
-    /// Metric: distinct translated keys currently held across all partitions. During a parallel
-    /// build it also counts the keys that workers have published but not yet installed.
-    /// [Self::is_empty] reads this gauge. The build holds the full index exclusively until every
-    /// range is installed, so no caller sees a count that includes uninstalled keys.
+/// Shared by direct mutations and cursors, including cursors that recreate a deleted key.
+/// Worker gauges publish in batches. The full index is exclusively borrowed during
+/// the build, so navigation sees the final counts after all ranges are installed.
+struct IndexState<G, C> {
     keys: G,
-
-    /// Metric: stored values currently held across all partitions. During a parallel build it
-    /// also counts the values that workers have published but not yet installed.
     items: G,
-
-    /// Metric: cumulative values removed (via `remove`, cursor `delete`, or `retain`).
     pruned: C,
+    splits: C,
+}
 
-    /// Metric: cumulative partitions spilled to the side-table. Emptied partitions that de-spill
-    /// (rare) are not subtracted.
-    spills: C,
+impl<G: GaugeHandle, C: CounterHandle> IndexState<G, C> {
+    /// On a hit the caller decides whether to append the value or open a cursor.
+    fn insert_unique<K: Ord + Copy, V>(
+        &mut self,
+        partition: &mut Partition<K, V>,
+        key: K,
+        value: V,
+    ) -> Result<(), (usize, V)> {
+        let split = partition.heads_mut().try_insert(key, value)?;
+        self.keys.inc();
+        self.items.inc();
+        if split {
+            self.splits.inc();
+        }
+        Ok(())
+    }
+
+    /// Appending after cursor exhaustion can recreate a key deleted during iteration.
+    fn insert<K: Ord + Copy, V>(&mut self, partition: &mut Partition<K, V>, key: K, value: V) {
+        if let Err((_, value)) = self.insert_unique(partition, key, value) {
+            partition.tail_mut(key).push_back(value);
+            self.items.inc();
+        }
+    }
 }
 
 impl<T: Translator, V: Send + Sync, const P: usize> Index<T, V, P> {
@@ -139,228 +111,43 @@ impl<T: Translator, V: Send + Sync, const P: usize> Index<T, V, P> {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
-            translator,
+            translator: Arc::new(translator),
             partitions,
-            spilled: HashMap::new(),
-            threshold: SPILL_THRESHOLD,
-            keys: ctx.gauge("keys", "Number of translated keys in the index"),
-            items: ctx.gauge("items", "Number of items in the index"),
-            pruned: ctx.counter("pruned", "Number of items pruned"),
-            spills: ctx.counter("spills", "Number of partitions spilled to the side-table"),
+            state: IndexState {
+                keys: ctx.gauge("keys", "Number of translated keys in the index"),
+                items: ctx.gauge("items", "Number of items in the index"),
+                pruned: ctx.counter("pruned", "Number of items pruned"),
+                splits: ctx.counter("splits", "Number of ordered index leaf splits"),
+            },
         }
-    }
-
-    /// Create a new [Index] with an explicit spill threshold so tests can exercise spilling without
-    /// inserting [SPILL_THRESHOLD] keys. The threshold must be at least 1: `maybe_spill` relies on
-    /// an already-spilled partition's empty inline array staying strictly below the threshold.
-    #[cfg(test)]
-    pub(crate) fn with_threshold(ctx: impl Metrics, translator: T, threshold: usize) -> Self {
-        assert!(threshold > 0, "spill threshold must be at least 1");
-        let mut index = Self::new(ctx, translator);
-        index.threshold = threshold;
-        index
     }
 }
 
 impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHandle>
     Index<T, V, P, G, C>
 {
-    /// Visit every value held across all partitions (inline and spilled), in unspecified order.
-    fn for_each_value(&self, mut f: impl FnMut(&V)) {
-        for (p, partition) in self.partitions.iter().enumerate() {
-            for v in partition.values_iter() {
-                f(v);
-            }
-            if let Some(inner) = self.spilled_partition(p) {
-                for vals in inner.values() {
-                    for v in vals {
-                        f(v);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Spill partition `i` to the side-table if its sorted array has reached the threshold.
-    fn maybe_spill(&mut self, i: usize) {
-        if self.partitions[i].len() < self.threshold {
-            return;
-        }
-        let inner: BTreeMap<T::Key, Vec<V>> = self.partitions[i].drain_runs().into_iter().collect();
-        self.spilled.insert(i, inner);
-        self.spills.inc();
-    }
-
-    /// The `BTreeMap` of spilled partition `i`, or `None` if `i` has not spilled. The empty-map
-    /// check skips hashing `i` in the common case where no partition has ever spilled.
-    fn spilled_partition(&self, i: usize) -> Option<&BTreeMap<T::Key, Vec<V>>> {
-        if self.spilled.is_empty() {
-            return None;
-        }
-        self.spilled.get(&i)
-    }
-
-    /// The values for translated key `k` in partition `i` (empty if absent), from whichever
-    /// representation the partition currently uses.
-    fn partition_values(&self, i: usize, k: &T::Key) -> &[V] {
-        if !self.partitions[i].is_empty() {
-            return self.partitions[i].values(k);
-        }
-        self.spilled_partition(i)
-            .and_then(|inner| inner.get(k))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// Values of the smallest key in partition `i` (None if the partition is empty).
-    fn partition_first(&self, i: usize) -> Option<&[V]> {
-        self.partitions[i].first_values().or_else(|| {
-            self.spilled_partition(i)?
-                .first_key_value()
-                .map(|(_, v)| v.as_slice())
-        })
-    }
-
-    /// Values of the largest key in partition `i` (None if the partition is empty).
-    fn partition_last(&self, i: usize) -> Option<&[V]> {
-        self.partitions[i].last_values().or_else(|| {
-            self.spilled_partition(i)?
-                .last_key_value()
-                .map(|(_, v)| v.as_slice())
-        })
-    }
-
-    /// Whether the index currently holds no keys.
     fn is_empty(&self) -> bool {
-        self.keys.get() == 0
+        self.state.keys.get() == 0
     }
 
-    /// Values of the smallest key strictly greater than `k` in partition `i`.
-    fn partition_next_after(&self, i: usize, k: &T::Key) -> Option<&[V]> {
-        self.partitions[i].next_values_after(k).or_else(|| {
-            self.spilled_partition(i)?
-                .range((Bound::Excluded(*k), Bound::Unbounded))
-                .next()
-                .map(|(_, v)| v.as_slice())
-        })
-    }
-
-    /// Values of the largest key strictly less than `k` in partition `i`.
-    fn partition_prev_before(&self, i: usize, k: &T::Key) -> Option<&[V]> {
-        self.partitions[i].prev_values_before(k).or_else(|| {
-            self.spilled_partition(i)?
-                .range((Bound::Unbounded, Bound::Excluded(*k)))
-                .next_back()
-                .map(|(_, v)| v.as_slice())
-        })
-    }
-
-    /// Number of partitions currently spilled to the side-table.
     #[cfg(test)]
-    pub(crate) fn spilled_count(&self) -> usize {
-        self.spilled.len()
+    pub(crate) fn split_partitions(&self) -> usize {
+        self.partitions
+            .iter()
+            .filter(|p| !p.heads().is_leaf())
+            .count()
     }
 
-    /// Cumulative value of the `spills` metric.
-    #[cfg(test)]
-    fn spills(&self) -> usize {
-        self.spills.get() as usize
-    }
-
-    /// Mutable cursor over the values of sub-key `sub` in the partition at local slot `i`, if the
-    /// key exists (see [Unordered::get_mut]).
-    fn get_mut_slot(&mut self, i: usize, sub: &[u8]) -> Option<Cursor<'_, T::Key, V, G, C>> {
-        let k = self.translator.transform(sub);
-        self.maybe_spill(i);
-        if !self.partitions[i].is_empty() {
-            let run = self.partitions[i].run_range(&k);
-            if run.is_empty() {
-                return None;
-            }
-            return Some(Cursor::soa(
-                &mut self.partitions[i],
-                k,
-                run,
-                &mut self.keys,
-                &mut self.items,
-                &mut self.pruned,
-            ));
-        }
-
-        // Hand out a spilled cursor if the partition has spilled and holds `k`.
-        if self
-            .spilled_partition(i)
-            .is_some_and(|inner| inner.contains_key(&k))
-        {
-            return Some(Cursor::spilled(
-                &mut self.spilled,
-                i,
-                k,
-                &mut self.keys,
-                &mut self.items,
-                &mut self.pruned,
-            ));
-        }
-
-        // Partition is genuinely empty.
-        None
-    }
-
-    /// Mutable cursor over the values of sub-key `sub` in the partition at local slot `i` if the
-    /// key exists, otherwise inserts `value` for it and returns `None` (see
-    /// [Unordered::get_mut_or_insert]).
-    fn get_mut_or_insert_slot(
-        &mut self,
-        i: usize,
-        sub: &[u8],
-        value: V,
-    ) -> Option<Cursor<'_, T::Key, V, G, C>> {
-        let k = self.translator.transform(sub);
-        self.maybe_spill(i);
-        if !self.partitions[i].is_empty() {
-            let run = self.partitions[i].run_range(&k);
-            if !run.is_empty() {
-                return Some(Cursor::soa(
-                    &mut self.partitions[i],
-                    k,
-                    run,
-                    &mut self.keys,
-                    &mut self.items,
-                    &mut self.pruned,
-                ));
-            }
-            self.partitions[i].insert_at(run.end, k, value);
-            self.keys.inc();
-            self.items.inc();
-            self.maybe_spill(i);
-            return None;
-        }
-
-        // Partition i is empty. If it's because it has spilled, serve or create the key in its
-        // `BTreeMap`.
-        if let Some(inner) = self.spilled_partition(i) {
-            if inner.contains_key(&k) {
-                return Some(Cursor::spilled(
-                    &mut self.spilled,
-                    i,
-                    k,
-                    &mut self.keys,
-                    &mut self.items,
-                    &mut self.pruned,
-                ));
-            }
-            self.spilled.get_mut(&i).unwrap().insert(k, vec![value]);
-            self.keys.inc();
-            self.items.inc();
-            return None;
-        }
-
-        // Partition i is genuinely empty: start a fresh sorted array.
-        self.partitions[i].insert_at(0, k, value);
-        self.keys.inc();
-        self.items.inc();
-        self.maybe_spill(i);
-
-        None
+    /// Supplying a value inserts it on a miss. A hit always returns the original values.
+    fn cursor(&mut self, key: &[u8], value: Option<V>) -> Option<Cursor<'_, T::Key, V, G, C>> {
+        let (i, sub) = partition_index_and_sub_key::<P>(key);
+        let key = self.translator.transform(sub);
+        let partition = &mut self.partitions[i];
+        let slot = match value {
+            Some(value) => self.state.insert_unique(partition, key, value).err()?.0,
+            None => partition.heads().get_with_slot(&key)?.0,
+        };
+        Some(Cursor::new(partition, &mut self.state, key, slot))
     }
 }
 
@@ -375,9 +162,8 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
         partition_index_and_sub_key::<P>(key).0
     }
 
-    /// The range matches this index's translator and spill threshold. It allocates only `count`
-    /// partition slots, so per-worker memory is the range rather than the full `2^(8*P)`, which
-    /// is what makes a large `P` affordable.
+    /// A worker uses the full index's translator and allocates only the `count`
+    /// partition headers in its range.
     ///
     /// The range counts its metrics on [Batched] handles that publish to this index's metrics
     /// after every [WORKER_METRICS_BATCH] updates, so concurrent workers update the shared metrics
@@ -389,54 +175,42 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
             .into_boxed_slice();
         RangeIndex {
             index: Index {
-                translator: self.translator.clone(),
+                translator: Arc::clone(&self.translator),
                 partitions,
-                spilled: HashMap::new(),
-                threshold: self.threshold,
-                keys: Batched::new(&self.keys, WORKER_METRICS_BATCH),
-                items: Batched::new(&self.items, WORKER_METRICS_BATCH),
-                pruned: Batched::new(&self.pruned, WORKER_METRICS_BATCH),
-                spills: Batched::new(&self.spills, WORKER_METRICS_BATCH),
+                state: IndexState {
+                    keys: Batched::new(&self.state.keys, WORKER_METRICS_BATCH),
+                    items: Batched::new(&self.state.items, WORKER_METRICS_BATCH),
+                    pruned: Batched::new(&self.state.pruned, WORKER_METRICS_BATCH),
+                    splits: Batched::new(&self.state.splits, WORKER_METRICS_BATCH),
+                },
             },
             offset,
         }
     }
 
-    /// Moves the worker's partitions and spilled entries wholesale. Dropping the worker on return
-    /// publishes its remaining metric updates. The range started empty, so its total contribution
-    /// to this index is exactly the keys and values installed here and every prune and spill from
-    /// building the range.
-    fn install_range(&mut self, mut worker: RangeIndex<T, V, P>) {
+    /// Each partition owns its tree and collisions. Dropping the worker publishes
+    /// any remaining metric updates after the move.
+    fn install_range(&mut self, worker: RangeIndex<T, V, P>) {
         let lo = worker.offset;
-        let len = worker.index.partitions.len();
-
-        // Probe the spilled side-table by its (usually empty) key set rather than once per slot.
-        assert!(
-            self.spilled.keys().all(|&p| p < lo || p >= lo + len),
-            "install target range must be empty"
-        );
-        for (local, partition) in worker.index.partitions.iter_mut().enumerate() {
-            let global = lo + local;
+        let partitions = worker.index.partitions;
+        for (dest, partition) in self.partitions[lo..lo + partitions.len()]
+            .iter_mut()
+            .zip(partitions)
+        {
             assert!(
-                self.partitions[global].is_empty(),
+                dest.heads().is_empty(),
                 "install target range must be empty"
             );
-            self.partitions[global] = std::mem::take(partition);
-        }
-
-        // Drain only the partitions that actually spilled (remapping local -> global), rather than
-        // probing every slot in the range.
-        for (local, inner) in worker.index.spilled.drain() {
-            self.spilled.insert(lo + local, inner);
+            *dest = partition;
         }
     }
 }
 
 /// A restricted view of an [Index] covering only a contiguous range of partitions, held by one
-/// parallel index-build worker (created by [Index::new_range], folded back into a full index by
-/// [Index::install_range]). It exposes only the cursor operations, which map a key's global
-/// partition index to the worker's local slot. The other [Unordered] operations index partitions
-/// globally and are deliberately unavailable, so they cannot be miscalled on a worker.
+/// index-build task (created by [Index::new_range], folded back into a full index by
+/// [Index::install_range]). It accepts only bulk loads, which map a key's global partition index
+/// to the range's local slot. The [Unordered] operations index partitions globally and are
+/// deliberately unavailable, so they cannot be miscalled on a range.
 pub(crate) struct RangeIndex<T: Translator, V: Send + Sync, const P: usize> {
     /// The worker's partitions, addressed by local slot (`global partition - offset`).
     index: Index<T, V, P, Batched<raw::Gauge>, Batched<raw::Counter>>,
@@ -447,49 +221,17 @@ pub(crate) struct RangeIndex<T: Translator, V: Send + Sync, const P: usize> {
 
 impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeIndex<T, V, P> {
     type Value = V;
-    type Cursor<'a>
-        = Cursor<'a, T::Key, V, Batched<raw::Gauge>, Batched<raw::Counter>>
-    where
-        Self: 'a;
 
-    fn get_mut(&mut self, key: &[u8]) -> Option<Self::Cursor<'_>> {
-        let (i, sub) = partition_index_and_sub_key::<P>(key);
-        self.index.get_mut_slot(i - self.offset, sub)
-    }
-
-    fn get_mut_or_insert(&mut self, key: &[u8], value: V) -> Option<Self::Cursor<'_>> {
-        let (i, sub) = partition_index_and_sub_key::<P>(key);
-        self.index
-            .get_mut_or_insert_slot(i - self.offset, sub, value)
-    }
-
-    fn for_each_value(&self, f: impl FnMut(&V)) {
-        self.index.for_each_value(f);
-    }
-
-    // Hints the header line without reading it, so its miss overlaps the ops before
-    // `prefetch_entries` reads the header for the arrays' addresses.
-    fn prefetch_header(&self, key: &[u8]) {
-        if !prefetch::ENABLED {
-            return;
-        }
-
-        let (i, _) = partition_index_and_sub_key::<P>(key);
-        if let Some(partition) = self.index.partitions.get(i - self.offset) {
-            prefetch::prefetch(partition);
-        }
-    }
-
-    // Reads the header to hint the key and value arrays (see `Partition::prefetch_arrays`).
-    fn prefetch_entries(&self, key: &[u8]) {
-        if !prefetch::ENABLED {
-            return;
-        }
-
-        // A spilled partition's arrays are empty, so its side-table goes unhinted.
-        let (i, _) = partition_index_and_sub_key::<P>(key);
-        if let Some(partition) = self.index.partitions.get(i - self.offset) {
-            partition.prefetch_arrays();
+    fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
+        if let Some((i, entries)) = sub_keys_of_partition::<P, _>(entries) {
+            let partition = &mut self.index.partitions[i - self.offset];
+            let items = entries.len();
+            let (keys, values) = entries
+                .map(|(sub, value)| (self.index.translator.transform(sub), value))
+                .unzip();
+            let distinct = partition.fill(keys, values);
+            self.index.state.keys.inc_by(distinct as GaugeValue);
+            self.index.state.items.inc_by(items as GaugeValue);
         }
     }
 }
@@ -511,10 +253,15 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
     where
         Self: 'a;
 
+    // A warm-up probe would repeat the tree descent and leaf search for each update.
+    const LOOKUP_WARMS_UPDATE: bool = false;
+
+    // Inline the iterator so a caller taking the first value can skip the rest.
+    #[inline(always)]
     fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a V> + Send + 'a {
         let (i, sub) = partition_index_and_sub_key::<P>(key);
         let k = self.translator.transform(sub);
-        self.partition_values(i, &k).iter()
+        self.partitions[i].get(k).into_iter().flat_map(values)
     }
 
     fn get_many<'a, K: AsRef<[u8]>>(
@@ -535,26 +282,23 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
             .collect();
         order.sort_unstable();
 
-        // Pipeline the probes so their cache misses overlap. Each stage leads the next by enough
-        // probes that its loads are under way before the next stage reads them, so probe `j`'s
-        // reads are issued over four iterations:
+        // Overlap the dependent loads for probe j. Only a split tree needs
+        // to read a branch to locate the leaf's keys.
         //
-        //   visiting probe:     j-12 .......... j-8 ........... j-4 ........... j
-        //   header of probe j:  hinted -------> read, keys hinted
-        //   keys of probe j:                    hinted -------> searched, value hinted
-        //   values of probe j:                                  slot j % 4 ---> visited
+        //   j-32      j-24          j-16         j-8           j
+        //   header -> root hints -> key hints -> value hint -> visit
+        //                                        |             ^
+        //                                        +- slot j % 8-+
         //
-        // Probe `j`'s values wait in slot `j % SEARCH_AHEAD` until the search for probe
-        // `j + SEARCH_AHEAD` refills it.
+        // Fill the first slots before the visit loop starts refilling them.
         let search = |&(partition, translated, _): &(usize, T::Key, usize)| {
-            let values = self.partition_values(partition, &translated);
-            if let Some(first) = values.first() {
+            let values = self.partitions[partition].get_prefetched(translated);
+            if let Some((first, _)) = values {
                 prefetch::prefetch(first);
             }
             values
         };
-        let empty: &[V] = &[];
-        let mut slots = [empty; SEARCH_AHEAD];
+        let mut slots = [None; SEARCH_AHEAD];
         for (slot, probe) in slots.iter_mut().zip(&order) {
             *slot = search(probe);
         }
@@ -570,27 +314,33 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
                             .wrapping_add(size_of::<Partition<T::Key, V>>() - 1),
                     );
                 }
-                if let Some(&(ahead, _, _)) = order.get(j + KEYS_AHEAD) {
-                    self.partitions[ahead].prefetch_keys();
+                if let Some(&(ahead, _, _)) = order.get(j + ROOT_AHEAD) {
+                    self.partitions[ahead]
+                        .heads()
+                        .prefetch_children(PREFETCH_LINES);
+                }
+                if let Some(&(ahead, key, _)) = order.get(j + KEYS_AHEAD) {
+                    self.partitions[ahead].heads().prefetch_keys(&key);
                 }
             }
 
             // Take this probe's values before its slot is refilled, then search ahead before
             // visiting so the prefetch is not delayed by the callback.
             let slot = &mut slots[j % SEARCH_AHEAD];
-            let values = *slot;
+            let found = *slot;
             if let Some(ahead) = order.get(j + SEARCH_AHEAD) {
                 *slot = search(ahead);
             }
-            for value in values {
-                visit(key_idx, value);
+            if let Some(run) = found {
+                for value in values(run) {
+                    visit(key_idx, value);
+                }
             }
         }
     }
 
     fn get_mut<'a>(&'a mut self, key: &[u8]) -> Option<Self::Cursor<'a>> {
-        let (i, sub) = partition_index_and_sub_key::<P>(key);
-        self.get_mut_slot(i, sub)
+        self.cursor(key, None)
     }
 
     fn get_mut_or_insert<'a>(
@@ -598,46 +348,13 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         key: &[u8],
         value: Self::Value,
     ) -> Option<Self::Cursor<'a>> {
-        let (i, sub) = partition_index_and_sub_key::<P>(key);
-        self.get_mut_or_insert_slot(i, sub, value)
+        self.cursor(key, Some(value))
     }
 
     fn insert(&mut self, key: &[u8], value: Self::Value) {
         let (i, sub) = partition_index_and_sub_key::<P>(key);
         let k = self.translator.transform(sub);
-        self.maybe_spill(i);
-        if !self.partitions[i].is_empty() {
-            let run = self.partitions[i].run_range(&k);
-            let new_key = run.is_empty();
-            self.partitions[i].insert_at(run.end, k, value);
-            self.items.inc();
-            if new_key {
-                self.keys.inc();
-            }
-            self.maybe_spill(i);
-            return;
-        }
-
-        // Route into the spilled partition's `BTreeMap`.
-        if !self.spilled.is_empty()
-            && let hash_map::Entry::Occupied(mut partition) = self.spilled.entry(i)
-        {
-            match partition.get_mut().entry(k) {
-                btree_map::Entry::Occupied(mut run) => run.get_mut().push(value),
-                btree_map::Entry::Vacant(run) => {
-                    run.insert(vec![value]);
-                    self.keys.inc();
-                }
-            }
-            self.items.inc();
-            return;
-        }
-
-        // Genuinely empty partition: start a fresh sorted array.
-        self.partitions[i].insert_at(0, k, value);
-        self.items.inc();
-        self.keys.inc();
-        self.maybe_spill(i);
+        self.state.insert(&mut self.partitions[i], k, value);
     }
 
     fn insert_and_retain(
@@ -646,7 +363,6 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         value: Self::Value,
         mut should_retain: impl FnMut(&Self::Value) -> bool,
     ) {
-        let (i, _) = partition_index_and_sub_key::<P>(key);
         if let Some(mut cursor) = self.get_mut(key) {
             cursor.retain(&mut should_retain);
             if should_retain(&value) {
@@ -655,54 +371,32 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         } else if should_retain(&value) {
             self.insert(key, value);
         }
-        self.maybe_spill(i);
     }
 
     fn remove(&mut self, key: &[u8]) {
         let (i, sub) = partition_index_and_sub_key::<P>(key);
         let k = self.translator.transform(sub);
-        self.maybe_spill(i);
-        if !self.partitions[i].is_empty() {
-            let run = self.partitions[i].run_range(&k);
-            if run.is_empty() {
-                return;
-            }
-            let n = run.len();
-            self.partitions[i].remove_run(run);
-            self.keys.dec();
-            self.items.dec_by(n as i64);
-            self.pruned.inc_by(n as u64);
-            return;
-        }
-        // Partition i is empty here; if spilled, remove from its `BTreeMap` (and drop the
-        // partition entry, reverting to an empty sorted array, once its last key is gone).
-        if !self.spilled.is_empty()
-            && let hash_map::Entry::Occupied(mut partition) = self.spilled.entry(i)
-            && let Some(vals) = partition.get_mut().remove(&k)
-        {
-            let n = vals.len();
-            self.keys.dec();
-            self.items.dec_by(n as i64);
-            self.pruned.inc_by(n as u64);
-            if partition.get().is_empty() {
-                partition.remove();
-            }
+        let partition = &mut self.partitions[i];
+        if let Some(n) = partition.remove(k) {
+            self.state.keys.dec();
+            self.state.items.dec_by(n as i64);
+            self.state.pruned.inc_by(n as u64);
         }
     }
 
     #[cfg(test)]
     fn keys(&self) -> usize {
-        self.keys.get() as usize
+        self.state.keys.get() as usize
     }
 
     #[cfg(test)]
     fn items(&self) -> usize {
-        self.items.get() as usize
+        self.state.items.get() as usize
     }
 
     #[cfg(test)]
     fn pruned(&self) -> usize {
-        self.pruned.get() as usize
+        self.state.pruned.get() as usize
     }
 }
 
@@ -722,17 +416,17 @@ impl<T: OrderedTranslator, V: Send + Sync, const P: usize, G: GaugeHandle, C: Co
         // last key of the nearest lower partition, else cycle to the global last key.
         let (i, sub) = partition_index_and_sub_key::<P>(key);
         let k = self.translator.transform(sub);
-        if let Some(vals) = self.partition_prev_before(i, &k) {
-            return Some((vals.iter(), false));
+        if let Some(vals) = self.partitions[i].prev_before(k) {
+            return Some((values(vals), false));
         }
         for p in (0..i).rev() {
-            if let Some(vals) = self.partition_last(p) {
-                return Some((vals.iter(), false));
+            if let Some(vals) = self.partitions[p].last() {
+                return Some((values(vals), false));
             }
         }
         for p in (0..self.partitions.len()).rev() {
-            if let Some(vals) = self.partition_last(p) {
-                return Some((vals.iter(), true));
+            if let Some(vals) = self.partitions[p].last() {
+                return Some((values(vals), true));
             }
         }
         None
@@ -751,17 +445,17 @@ impl<T: OrderedTranslator, V: Send + Sync, const P: usize, G: GaugeHandle, C: Co
         // the first key of the nearest higher partition, else cycle to the global first key.
         let (i, sub) = partition_index_and_sub_key::<P>(key);
         let k = self.translator.transform(sub);
-        if let Some(vals) = self.partition_next_after(i, &k) {
-            return Some((vals.iter(), false));
+        if let Some(vals) = self.partitions[i].next_after(k) {
+            return Some((values(vals), false));
         }
         for p in i + 1..self.partitions.len() {
-            if let Some(vals) = self.partition_first(p) {
-                return Some((vals.iter(), false));
+            if let Some(vals) = self.partitions[p].first() {
+                return Some((values(vals), false));
             }
         }
         for p in 0..self.partitions.len() {
-            if let Some(vals) = self.partition_first(p) {
-                return Some((vals.iter(), true));
+            if let Some(vals) = self.partitions[p].first() {
+                return Some((values(vals), true));
             }
         }
         None
@@ -775,8 +469,8 @@ impl<T: OrderedTranslator, V: Send + Sync, const P: usize, G: GaugeHandle, C: Co
 
         // Scan partitions in ascending order for the global first key.
         for p in 0..self.partitions.len() {
-            if let Some(vals) = self.partition_first(p) {
-                return Some(vals.iter());
+            if let Some(vals) = self.partitions[p].first() {
+                return Some(values(vals));
             }
         }
         None
@@ -790,8 +484,8 @@ impl<T: OrderedTranslator, V: Send + Sync, const P: usize, G: GaugeHandle, C: Co
 
         // Scan partitions in descending order for the global last key.
         for p in (0..self.partitions.len()).rev() {
-            if let Some(vals) = self.partition_last(p) {
-                return Some(vals.iter());
+            if let Some(vals) = self.partitions[p].last() {
+                return Some(values(vals));
             }
         }
         None
@@ -801,21 +495,27 @@ impl<T: OrderedTranslator, V: Send + Sync, const P: usize, G: GaugeHandle, C: Co
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::translator::OneCap;
+    use crate::{
+        index::tests::{WideOneCap, new_partitioned_ordered_split as new_split_index},
+        translator::{EightCap, FourCap, OneCap, TwoCap},
+    };
     use commonware_formatting::hex;
     use commonware_macros::test_traced;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_utils::GOLDEN_RATIO;
+    use std::{
+        collections::BTreeMap,
+        ops::Bound::{Excluded, Unbounded},
+    };
 
     fn new_index(context: deterministic::Context) -> Index<OneCap, u64, 1> {
         Index::new(context, OneCap)
     }
 
-    /// Index with a tiny spill threshold: a partition spills once it holds two entries. With
-    /// `OneCap` + P=1 the key byte selects the partition and the next byte is the translated key,
-    /// so keys sharing a first byte land in one partition.
-    fn new_index_spilling(context: deterministic::Context) -> Index<OneCap, u64, 1> {
-        Index::with_threshold(context, OneCap, 2)
+    #[test]
+    fn test_partition_header() {
+        // At P=3 even one extra word per partition costs 128 MiB on a 64-bit host.
+        assert_eq!(size_of::<Partition<u32, u64>>(), 2 * size_of::<Vec<u8>>());
     }
 
     #[test_traced]
@@ -880,476 +580,266 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_spill_transition() {
+    fn test_split_borrow_and_reinsert_at_cursor() {
         deterministic::Runner::default().start(|context| async move {
-            let mut index = new_index_spilling(context);
-            // Distinct translated keys in one partition (prefix 0x10).
-            index.insert(&[0x10, 0x01], 1);
-            assert_eq!(index.spilled_count(), 0);
-            index.insert(&[0x10, 0x02], 2); // second entry crosses the threshold -> spills
-            assert_eq!(index.spilled_count(), 1);
-            index.insert(&[0x10, 0x03], 3); // routed straight into the spilled map
-            assert_eq!(index.spilled_count(), 1);
-            assert_eq!(index.keys(), 3);
-            assert_eq!(index.items(), 3);
+            let mut index = Index::<_, u64, 1>::new(context, WideOneCap::<256>);
 
-            // Values are served correctly from the spilled representation in append order.
+            // Insert into the middle of a full leaf and collide at the new boundary.
+            //
+            //   [10 20 30 40] + 25 -> [10 20] [25 30 40]
+            for key in [40, 10, 30, 20, 25] {
+                assert!(index.get_mut_or_insert(&[1, key], u64::from(key)).is_none());
+            }
+            let boundary = [1, 25];
+            index.insert(&boundary, 250);
+            assert_eq!(index.split_partitions(), 1);
+            assert_eq!(index.state.splits.get(), 1);
+            assert_eq!(index.get(&boundary).copied().collect::<Vec<_>>(), [25, 250]);
             assert_eq!(
-                index.get(&[0x10, 0x01]).copied().collect::<Vec<_>>(),
-                vec![1]
+                index.prev_translated_key(&boundary).unwrap().0.next(),
+                Some(&20)
             );
-            index.insert(&[0x10, 0x02], 22);
             assert_eq!(
-                index.get(&[0x10, 0x02]).copied().collect::<Vec<_>>(),
-                vec![2, 22]
+                index.next_translated_key(&boundary).unwrap().0.next(),
+                Some(&30)
             );
-            assert_eq!(index.items(), 4);
 
-            // A different prefix lands in its own (still inline) partition.
-            index.insert(&[0x20, 0x05], 5);
-            assert_eq!(index.spilled_count(), 1);
-            assert_eq!(
-                index.get(&[0x20, 0x05]).copied().collect::<Vec<_>>(),
-                vec![5]
-            );
-        });
-    }
-
-    #[test_traced]
-    fn test_spill_after_cursor_growth() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut index = new_index_spilling(context);
-            let key = [0x10, 0x01];
-
-            index.insert(&key, 1);
+            // Delete a head with a successor, then the last value of the leftmost key.
+            // The left leaf borrows 25 from its sibling. Recreating 10 fits without a split.
             {
-                let mut cursor = index.get_mut(&key).unwrap();
-                assert_eq!(cursor.next().copied(), Some(1));
-                assert_eq!(cursor.next(), None);
-                cursor.insert(2);
+                let mut cursor = index.get_mut_or_insert(&boundary, 99).unwrap();
+                assert_eq!(cursor.next(), Some(&25));
+                cursor.delete();
+                assert_eq!(cursor.next(), Some(&250));
+                cursor.update(251);
             }
-            assert_eq!(index.spilled_count(), 0);
-
-            // The next index mutation spills the over-full inline partition.
-            index.insert(&key, 3);
-            assert_eq!(index.spilled_count(), 1);
-            assert_eq!(index.get(&key).copied().collect::<Vec<_>>(), vec![1, 2, 3]);
-
-            // Mutations that own their cursor can spill as soon as they release it.
-            let other = [0x20, 0x01];
-            index.insert(&other, 4);
-            index.insert_and_retain(&other, 5, |_| true);
-            assert_eq!(index.spilled_count(), 2);
-            assert_eq!(index.get(&other).copied().collect::<Vec<_>>(), vec![4, 5]);
-
-            // `get_mut` spills an over-full partition before handing out a cursor, so the cursor
-            // serves the spilled representation.
-            let third = [0x30, 0x01];
-            index.insert(&third, 6);
             {
-                let mut cursor = index.get_mut(&third).unwrap();
-                assert_eq!(cursor.next().copied(), Some(6));
+                let mut cursor = index.get_mut(&[1, 10]).unwrap();
+                assert_eq!(cursor.next(), Some(&10));
+                cursor.delete();
                 assert_eq!(cursor.next(), None);
-                cursor.insert(7);
+                cursor.insert(11);
+                cursor.insert(12);
             }
-            assert_eq!(index.spilled_count(), 2);
-            {
-                let mut cursor = index.get_mut(&third).unwrap();
-                assert_eq!(cursor.next().copied(), Some(6));
-                assert_eq!(cursor.next().copied(), Some(7));
-                assert_eq!(cursor.next(), None);
+            assert_eq!(index.state.splits.get(), 1);
+            assert_eq!(index.get(&[1, 10]).copied().collect::<Vec<_>>(), [11, 12]);
+            assert_eq!(index.get(&boundary).copied().collect::<Vec<_>>(), [251]);
+            assert_eq!((index.keys(), index.items(), index.pruned()), (5, 6, 2));
+
+            // A full drain must leave one empty leaf ready for a fresh insertion.
+            for key in [25, 30, 10, 40, 20] {
+                index.remove(&[1, key]);
             }
-            assert_eq!(index.spilled_count(), 3);
-            assert_eq!(index.get(&third).copied().collect::<Vec<_>>(), vec![6, 7]);
-
-            // `remove` spills an over-full partition before access, even for an absent key.
-            let fourth = [0x40, 0x01];
-            index.insert(&fourth, 8);
-            {
-                let mut cursor = index.get_mut(&fourth).unwrap();
-                assert_eq!(cursor.next().copied(), Some(8));
-                assert_eq!(cursor.next(), None);
-                cursor.insert(9);
-            }
-            assert_eq!(index.spilled_count(), 3);
-            index.remove(&[0x40, 0x02]);
-            assert_eq!(index.spilled_count(), 4);
-            assert_eq!(index.get(&fourth).copied().collect::<Vec<_>>(), vec![8, 9]);
-        });
-    }
-
-    #[test_traced]
-    fn test_spill_after_get_mut_or_insert_cursor_growth() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut index = new_index_spilling(context);
-            let key = [0x10, 0x01];
-
-            index.insert(&key, 1);
-            {
-                let mut cursor = index.get_mut_or_insert(&key, 2).unwrap();
-                assert_eq!(cursor.next().copied(), Some(1));
-                assert_eq!(cursor.next(), None);
-                cursor.insert(2);
-            }
-            assert_eq!(index.spilled_count(), 0);
-
-            // The next replay-style update spills before returning another collision cursor.
-            assert!(index.get_mut_or_insert(&key, 3).is_some());
-            assert_eq!(index.spilled_count(), 1);
-            assert_eq!(index.get(&key).copied().collect::<Vec<_>>(), vec![1, 2]);
-        });
-    }
-
-    #[test_traced]
-    fn test_spill_nav() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut index = new_index_spilling(context);
-            // Partition 0x10: keys 0x01, 0x02 -> spills. Partition 0x20: key 0x05 -> inline.
-            // Partition 0x30: keys 0x07, 0x08 -> spills. Nav must cross spilled<->inline boundaries.
-            index.insert(&[0x10, 0x01], 1);
-            index.insert(&[0x10, 0x02], 2);
-            index.insert(&[0x20, 0x05], 5);
-            index.insert(&[0x30, 0x07], 7);
-            index.insert(&[0x30, 0x08], 8);
-            assert_eq!(index.spilled_count(), 2); // 0x10 and 0x30; 0x20 stays inline
-
+            assert!(matches!(&index.partitions[1], Partition::Unique(tree) if tree.is_empty()));
+            assert_eq!((index.keys(), index.items(), index.pruned()), (0, 0, 8));
+            index.insert(&boundary, 1);
             assert_eq!(index.first_translated_key().unwrap().next(), Some(&1));
-            assert_eq!(index.last_translated_key().unwrap().next(), Some(&8));
-
-            // Within a spilled partition.
-            let (mut it, wrapped) = index.next_translated_key(&[0x10, 0x01]).unwrap();
-            assert!(!wrapped);
-            assert_eq!(it.next(), Some(&2));
-            // Spilled -> inline boundary.
-            let (mut it, wrapped) = index.next_translated_key(&[0x10, 0x02]).unwrap();
-            assert!(!wrapped);
-            assert_eq!(it.next(), Some(&5));
-            // Inline -> spilled boundary.
-            let (mut it, wrapped) = index.next_translated_key(&[0x20, 0x05]).unwrap();
-            assert!(!wrapped);
-            assert_eq!(it.next(), Some(&7));
-            // Spilled -> inline boundary, backwards.
-            let (mut it, wrapped) = index.prev_translated_key(&[0x30, 0x07]).unwrap();
-            assert!(!wrapped);
-            assert_eq!(it.next(), Some(&5));
-            // Inline -> spilled boundary, backwards.
-            let (mut it, wrapped) = index.prev_translated_key(&[0x20, 0x05]).unwrap();
-            assert!(!wrapped);
-            assert_eq!(it.next(), Some(&2));
-            // Wrap-around from the global last key.
-            let (mut it, wrapped) = index.next_translated_key(&[0x30, 0x08]).unwrap();
-            assert!(wrapped);
-            assert_eq!(it.next(), Some(&1));
         });
     }
 
     #[test_traced]
-    fn test_spill_despill_on_full_drain() {
+    fn test_cursor_growth_does_not_split_a_key() {
         deterministic::Runner::default().start(|context| async move {
-            let mut index = new_index_spilling(context);
-            index.insert(&[0x10, 0x01], 1);
-            index.insert(&[0x10, 0x02], 2); // spills
-            assert_eq!(index.spilled_count(), 1);
-
-            index.remove(&[0x10, 0x01]);
-            assert_eq!(index.spilled_count(), 1); // 0x02 still present
-            index.remove(&[0x10, 0x02]);
-            assert_eq!(index.spilled_count(), 0); // last key removed -> de-spilled
-            assert_eq!(index.keys(), 0);
-
-            // The partition reverts to an inline sorted array.
-            index.insert(&[0x10, 0x09], 9);
-            assert_eq!(index.spilled_count(), 0);
-            assert_eq!(
-                index.get(&[0x10, 0x09]).copied().collect::<Vec<_>>(),
-                vec![9]
-            );
-        });
-    }
-
-    #[test_traced]
-    fn test_spill_full_lifecycle() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut index = new_index_spilling(context);
-
-            // Empty.
-            assert_eq!(index.spilled_count(), 0);
-            assert_eq!(index.keys(), 0);
-            assert_eq!(index.items(), 0);
-
-            // Empty -> inline: one entry stays below the threshold (2).
-            index.insert(&[0x10, 0x01], 1);
-            assert_eq!(index.spilled_count(), 0);
-
-            // Inline -> spilled: a second distinct key crosses the threshold.
-            index.insert(&[0x10, 0x02], 2);
-            assert_eq!(index.spilled_count(), 1);
-            assert_eq!(index.spills(), 1);
-            assert_eq!(index.keys(), 2);
-            assert_eq!(index.items(), 2);
-
-            // Spilled -> empty, draining both keys through a cursor over the spilled representation
-            // (the cursor de-spill path); the partition reverts only once its last key is gone.
+            // A cursor can append many collisions without growing a full leaf.
+            let mut index = new_split_index(context);
+            index.insert(&[1, 1], 0);
+            index.insert(&[1, 3], 300);
             {
-                let mut cursor = index.get_mut(&[0x10, 0x01]).unwrap();
-                assert_eq!(cursor.next().copied(), Some(1));
-                cursor.delete();
-            }
-            assert_eq!(index.spilled_count(), 1); // 0x02 still present
-            {
-                let mut cursor = index.get_mut(&[0x10, 0x02]).unwrap();
-                assert_eq!(cursor.next().copied(), Some(2));
-                cursor.delete();
-            }
-            assert_eq!(index.spilled_count(), 0); // de-spilled back to empty
-            assert_eq!(index.spills(), 1); // cumulative: a de-spill does not decrement it
-            assert_eq!(index.keys(), 0);
-            assert_eq!(index.items(), 0);
-
-            // Empty -> inline -> spilled a second time: a de-spilled partition is fully reusable.
-            index.insert(&[0x10, 0x03], 3);
-            assert_eq!(index.spilled_count(), 0);
-            index.insert(&[0x10, 0x04], 4);
-            assert_eq!(index.spilled_count(), 1);
-            assert_eq!(index.spills(), 2); // a fresh spill of the same partition counts again
-            assert_eq!(
-                index.get(&[0x10, 0x03]).copied().collect::<Vec<_>>(),
-                vec![3]
-            );
-            assert_eq!(
-                index.get(&[0x10, 0x04]).copied().collect::<Vec<_>>(),
-                vec![4]
-            );
-
-            // Spilled -> empty again, this time via `remove` (the other de-spill path).
-            index.remove(&[0x10, 0x03]);
-            assert_eq!(index.spilled_count(), 1); // 0x04 still present
-            index.remove(&[0x10, 0x04]);
-            assert_eq!(index.spilled_count(), 0);
-            assert_eq!(index.spills(), 2); // still cumulative after a second spill + de-spill
-            assert_eq!(index.keys(), 0);
-            assert_eq!(index.items(), 0);
-
-            // Every removed value was counted once: 2 via cursor delete + 2 via remove.
-            assert_eq!(index.pruned(), 4);
-        });
-    }
-
-    /// A worker publishes its spills to the full index in batches and counts a spill whose
-    /// partition later de-spills. Installing the worker counts no spill twice.
-    #[test_traced]
-    fn test_worker_spills_count_once() {
-        deterministic::Runner::default().start(|context| async move {
-            // The expected counts below follow batches of two updates.
-            assert_eq!(WORKER_METRICS_BATCH.get(), 2);
-
-            // The full index that build workers install into. It spills once a partition holds
-            // two entries.
-            let mut full = new_index_spilling(context.child("full"));
-            assert_eq!(full.spills(), 0);
-
-            // The build worker covers the whole partition range (offset 0, so the inner index's
-            // globally-addressed methods are usable directly). Partition 0x10 spills. One spill
-            // fills only half a batch, so the full index counts none yet.
-            let mut worker = full.new_range(0, full.partition_count());
-            worker.get_mut_or_insert(&[0x10, 0x01], 1);
-            worker.get_mut_or_insert(&[0x10, 0x02], 2); // second key in partition 0x10 -> spills
-            assert_eq!(full.spills(), 0);
-
-            // Partition 0x20 spills and then de-spills once fully drained. Its spill completes the
-            // batch, so both spills reach the full index.
-            worker.index.insert(&[0x20, 0x01], 3);
-            worker.index.insert(&[0x20, 0x02], 4); // partition 0x20 spills too...
-            worker.index.remove(&[0x20, 0x01]);
-            worker.index.remove(&[0x20, 0x02]); // ...then fully drains, de-spilling
-            assert_eq!(worker.index.spilled_count(), 1);
-            assert_eq!(worker.index.spills(), 2); // cumulative: the de-spilled partition counts
-            assert_eq!(full.spills(), 2);
-
-            // Installing moves the spilled partition without counting its spill again, and the
-            // full index's counts match what the worker inserted and removed.
-            full.install_range(worker);
-            assert_eq!(full.spilled_count(), 1);
-            assert_eq!(full.spills(), 2);
-            assert_eq!(full.keys(), 2);
-            assert_eq!(full.items(), 2);
-            assert_eq!(full.pruned(), 2);
-        });
-    }
-
-    /// A worker publishes each metric to the full index once a batch of updates to that metric
-    /// fills, and installing publishes the rest, so the full index counts every update once.
-    #[test_traced]
-    fn test_worker_publishes_metrics_in_batches() {
-        deterministic::Runner::default().start(|context| async move {
-            // The expected counts below follow batches of two updates.
-            assert_eq!(WORKER_METRICS_BATCH.get(), 2);
-            let mut full = new_index_spilling(context.child("full"));
-            let mut worker = full.new_range(0, full.partition_count());
-            let metrics = |full: &Index<OneCap, u64, 1>| {
-                (full.keys(), full.items(), full.pruned(), full.spills())
-            };
-
-            // A key and two colliding values under its translated key fill a batch of `items`
-            // updates but not of `keys` updates, so only `items` publishes.
-            worker.get_mut_or_insert(&[0x10, 0x01], 1);
-            {
-                let mut cursor = worker.get_mut_or_insert(&[0x10, 0x01, 0xFF], 2).unwrap();
-                while cursor.next().is_some() {}
-                cursor.insert(2);
-                cursor.insert(3);
-            }
-            assert_eq!(metrics(&full), (0, 2, 0, 0));
-
-            // A second key fills the batch of `keys` updates and a second batch of `items`
-            // updates.
-            worker.get_mut_or_insert(&[0x20, 0x01], 4);
-            assert_eq!(metrics(&full), (2, 4, 0, 0));
-
-            // Partition 0x10 holds three entries, so the next access spills it. After the spill and
-            // the deletion of the first key's three values, one update of each metric remains
-            // unpublished.
-            {
-                let mut cursor = worker.get_mut(&[0x10, 0x01]).unwrap();
-                while cursor.next().is_some() {
-                    cursor.delete();
+                let mut cursor = index.get_mut_or_insert(&[1, 1, 2], 99).unwrap();
+                assert_eq!(cursor.next(), Some(&0));
+                assert_eq!(cursor.next(), None);
+                for value in 1..1000 {
+                    cursor.insert(value);
                 }
             }
-            assert_eq!(metrics(&full), (2, 2, 2, 0));
+            index.insert_and_retain(&[1, 1], 1000, |_| true);
+            assert_eq!(index.state.splits.get(), 0);
 
-            // Installing publishes the remaining updates.
-            full.install_range(worker);
-            assert_eq!(metrics(&full), (1, 1, 3, 1));
+            // Only a new translated key can split the leaf. A lookup from the
+            // next leaf must still return the entire collision chain.
+            index.insert(&[1, 2], 200);
+            assert_eq!(index.state.splits.get(), 1);
+            let (prev, wrapped) = index.prev_translated_key(&[1, 2]).unwrap();
+            assert!(!wrapped);
+            assert!(prev.copied().eq(0..=1000));
+            index.retain(&[1, 1], |v| *v == 1000);
+            assert!(index.get(&[1, 1]).copied().eq([1000]));
+            assert_eq!((index.keys(), index.items(), index.pruned()), (3, 3, 1000));
         });
     }
 
-    /// A worker's value walk must visit every value it holds exactly once, whichever
-    /// representation each partition uses (inline sorted arrays or the spilled side-table),
-    /// since the index build derives the activity bitmap and active-key counts from it.
     #[test_traced]
-    fn test_range_for_each_value_visits_all_values_once() {
+    fn test_neighbors_across_sparse_leaves() {
         deterministic::Runner::default().start(|context| async move {
-            let full = new_index_spilling(context.child("full"));
+            let mut index = Index::<_, u64, 1>::new(context, WideOneCap::<256>);
 
-            // Two distinct keys spill partition 0x80 (threshold 2), then a translated-key
-            // collision appends a second value to a spilled run. Partition 0x81 holds one key
-            // and stays inline.
-            let mut worker = full.new_range(0x80, 2);
-            assert!(worker.get_mut_or_insert(&[0x80, 0x01], 1).is_none());
-            assert!(worker.get_mut_or_insert(&[0x80, 0x02, 0xAA], 2).is_none());
-            assert!(worker.get_mut_or_insert(&[0x80, 0x02, 0xBB], 3).is_some());
-            {
-                let mut cursor = worker.get_mut(&[0x80, 0x02, 0xBB]).unwrap();
-                cursor.next();
-                cursor.insert(3);
+            // Fill two partitions in opposite orders with gaps and colliding values.
+            let mut expected = BTreeMap::new();
+            for i in 0..120u8 {
+                for key in [[5, 2 * i], [240, 238 - 2 * i]] {
+                    let value = u64::from(u16::from_be_bytes(key));
+                    index.insert(&key, value);
+                    index.insert(&key, value + 1);
+                    expected.insert(key, [value, value + 1]);
+                }
             }
-            assert!(worker.get_mut_or_insert(&[0x81, 0x07], 4).is_none());
-            assert_eq!(worker.index.spilled_count(), 1);
+            assert_eq!(index.split_partitions(), 2);
 
-            let mut seen = Vec::new();
-            worker.for_each_value(|v| seen.push(*v));
-            seen.sort_unstable();
-            assert_eq!(seen, vec![1, 2, 3, 4]);
+            // Delete leaf minima and whole groups of neighbors. Compare every probe
+            // with strict ordered ranges, including missing keys and both wraps.
+            for stride in [1, 3, 7, 29] {
+                if stride > 1 {
+                    expected.retain(|key, _| {
+                        if key[1] % stride == 0 {
+                            return true;
+                        }
+                        index.remove(key);
+                        false
+                    });
+                }
+                for p in [0, 5, 80, 240, 255] {
+                    for k in 0..=255u8 {
+                        let key = [p, k];
+                        let prev = expected.range(..key).next_back();
+                        let next = expected.range((Excluded(key), Unbounded)).next();
+                        let (actual, wrapped) = index.prev_translated_key(&key).unwrap();
+                        assert_eq!(wrapped, prev.is_none());
+                        assert!(
+                            actual
+                                .copied()
+                                .eq(*prev.unwrap_or_else(|| expected.last_key_value().unwrap()).1)
+                        );
+                        let (actual, wrapped) = index.next_translated_key(&key).unwrap();
+                        assert_eq!(wrapped, next.is_none());
+                        assert!(
+                            actual.copied().eq(*next
+                                .unwrap_or_else(|| expected.first_key_value().unwrap())
+                                .1)
+                        );
+                    }
+                }
+            }
+            assert_eq!(index.split_partitions(), 0);
+            assert_eq!((index.keys(), index.items()), (2, 4));
         });
     }
 
-    /// A worker with a nonzero offset must land its partitions AND its spilled entries at the
-    /// global slots `offset + local` when installed. The multi-worker equivalence tests never
-    /// spill inside a worker range (their per-partition load stays below the spill threshold), so
-    /// this is the only coverage of the spilled remap off offset zero.
+    /// A range load must preserve the insertion order of colliding values
+    /// in both single-leaf and multi-leaf partitions.
+    #[test_traced]
+    fn test_range_load_matches_inserts() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut loaded = new_split_index(context.child("loaded"));
+            let mut inserted = new_split_index(context.child("inserted"));
+
+            // Partition 0x80 fits in a single leaf. Partition 0x81 spans several.
+            let loads: [&[(&[u8], u64)]; 4] = [
+                &[
+                    (&[0x80, 0x00], 9),
+                    (&[0x80, 0x01], 1),
+                    (&[0x80, 0x01, 0xAA], 2),
+                ],
+                &[
+                    (&[0x81, 0x00], 11),
+                    (&[0x81, 0x01], 4),
+                    (&[0x81, 0x02], 5),
+                    (&[0x81, 0x02, 0xAA], 6),
+                    (&[0x81, 0x02, 0xBB], 12),
+                    (&[0x81, 0x03], 7),
+                    (&[0x81, 0x04], 8),
+                ],
+                &[],
+                &[(&[0x82], 13)],
+            ];
+            // Workers publish both gauges after every two nonempty loads.
+            // Empty loads do nothing. Installation publishes the last partial batch.
+            assert_eq!(WORKER_METRICS_BATCH.get(), 2);
+            let published = [(0, 0), (7, 10), (7, 10), (7, 10)];
+            let mut range = loaded.new_range(0x80, 3);
+            for (entries, counts) in loads.into_iter().zip(published) {
+                range.load(entries.iter().copied());
+                assert_eq!((loaded.keys(), loaded.items()), counts);
+                for &(key, value) in entries {
+                    inserted.insert(key, value);
+                }
+            }
+            loaded.install_range(range);
+            assert_eq!((loaded.keys(), loaded.items(), loaded.pruned()), (8, 11, 0));
+            assert_eq!(loaded.keys(), inserted.keys());
+            assert_eq!(loaded.items(), inserted.items());
+            assert_eq!(loaded.split_partitions(), 1);
+            assert_eq!(loaded.state.splits.get(), 0);
+            for &(key, _) in loads.iter().copied().flatten() {
+                assert_eq!(
+                    loaded.get(key).collect::<Vec<_>>(),
+                    inserted.get(key).collect::<Vec<_>>()
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "load target must be empty")]
+    fn test_range_load_into_loaded_partition_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            let index = Index::<OneCap, u64, 1>::new(context, OneCap);
+            let mut range = index.new_range(0x80, 1);
+            let entries: [(&[u8], u64); 1] = [(&[0x80, 0x01], 1)];
+            range.load(entries.into_iter());
+            range.load(entries.into_iter());
+        });
+    }
+
     #[test_traced]
     fn test_install_range_nonzero_offset() {
         deterministic::Runner::default().start(|context| async move {
-            // The full index spills once a partition holds two entries, as does the worker
-            // (`new_range` copies the threshold).
-            let mut full = new_index_spilling(context.child("full"));
-
-            // A worker covering global partitions [0x80, 0x82): two distinct keys spill partition
-            // 0x80, and a third key stays inline in partition 0x81.
+            // Split the first partition and leave its neighbor in one leaf.
+            let mut full = new_split_index(context);
             let mut worker = full.new_range(0x80, 2);
-            worker.get_mut_or_insert(&[0x80, 0x01], 1);
-            worker.get_mut_or_insert(&[0x80, 0x02], 2);
-            worker.get_mut_or_insert(&[0x81, 0x07], 3);
-            assert_eq!(worker.index.spilled_count(), 1);
-            assert_eq!(worker.index.keys(), 3);
+            let entries: [(&[u8], u64); 4] = [
+                (&[0x80, 1], 1),
+                (&[0x80, 2], 2),
+                (&[0x80, 2, 1], 4),
+                (&[0x80, 3], 3),
+            ];
+            worker.load(entries.into_iter());
+            worker.load([(&[0x81, 7][..], 5)].into_iter());
+            assert_eq!(worker.index.split_partitions(), 1);
 
-            // Installing must remap both the inline partition and the spilled entry to the
-            // worker's global range.
+            // The tree and its collision queues move to the global slot together.
             full.install_range(worker);
-            assert_eq!(full.spilled_count(), 1);
-            assert_eq!(full.keys(), 3);
-            assert_eq!(full.items(), 3);
-            assert_eq!(
-                full.get(&[0x80, 0x01]).copied().collect::<Vec<_>>(),
-                vec![1]
-            );
-            assert_eq!(
-                full.get(&[0x80, 0x02]).copied().collect::<Vec<_>>(),
-                vec![2]
-            );
-            assert_eq!(
-                full.get(&[0x81, 0x07]).copied().collect::<Vec<_>>(),
-                vec![3]
-            );
-
-            // Nothing may land at the worker's local slots (global partitions 0x00 and 0x01),
-            // which is exactly where a remap that dropped the offset would file these entries.
-            assert!(full.get(&[0x00, 0x01]).next().is_none());
-            assert!(full.get(&[0x01, 0x07]).next().is_none());
-        });
-    }
-
-    #[test_traced]
-    fn test_spill_get_mut_or_insert() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut index = new_index_spilling(context);
-            index.insert(&[0x10, 0x01], 1);
-            index.insert(&[0x10, 0x02], 2); // second distinct key crosses the threshold -> spills
-            assert_eq!(index.spilled_count(), 1);
-            assert_eq!(index.keys(), 2);
-            assert_eq!(index.items(), 2);
-
-            // Existing key in a spilled partition: returns a cursor over its values; the passed
-            // value is not inserted.
-            {
-                let mut cursor = index.get_mut_or_insert(&[0x10, 0x01], 99).unwrap();
-                assert_eq!(cursor.next().copied(), Some(1));
-                assert!(cursor.next().is_none());
-            }
-            assert_eq!(index.keys(), 2);
-            assert_eq!(index.items(), 2);
-            assert_eq!(
-                index.get(&[0x10, 0x01]).copied().collect::<Vec<_>>(),
-                vec![1]
-            );
-
-            // Absent key in a spilled partition: inserts it as a new key and returns None (the
-            // partition stays spilled).
-            assert!(index.get_mut_or_insert(&[0x10, 0x03], 3).is_none());
-            assert_eq!(index.spilled_count(), 1);
-            assert_eq!(index.keys(), 3);
-            assert_eq!(index.items(), 3);
-            assert_eq!(
-                index.get(&[0x10, 0x03]).copied().collect::<Vec<_>>(),
-                vec![3]
+            assert_eq!(full.split_partitions(), 1);
+            assert_eq!((full.keys(), full.items()), (4, 5));
+            assert!(full.get(&[0x80, 1]).copied().eq([1]));
+            assert!(full.get(&[0x80, 2]).copied().eq([2, 4]));
+            assert!(full.get(&[0x80, 3]).copied().eq([3]));
+            assert!(full.get(&[0x81, 7]).copied().eq([5]));
+            assert!(full.get(&[0, 1]).next().is_none());
+            assert!(full.get(&[1, 7]).next().is_none());
+            assert!(
+                full.next_translated_key(&[0x80, 1])
+                    .unwrap()
+                    .0
+                    .copied()
+                    .eq([2, 4])
             );
         });
     }
 
     #[test_traced]
     #[should_panic(expected = "must call Cursor::next()")]
-    fn test_spill_cursor_delete_before_next_panics() {
+    fn test_split_cursor_delete_before_next_panics() {
         deterministic::Runner::default().start(|context| async move {
-            let mut index = new_index_spilling(context);
-            index.insert(&[0x10, 0x01], 1);
-            index.insert(&[0x10, 0x02], 2); // spills
-            let mut cursor = index.get_mut(&[0x10, 0x01]).unwrap(); // cursor over the spilled partition
-            cursor.delete();
+            let mut index = new_split_index(context);
+            for key in 1..=3 {
+                index.insert(&[1, key], u64::from(key));
+            }
+            index.get_mut(&[1, 1]).unwrap().delete();
         });
     }
 
     #[test_traced]
-    fn test_soa_basic() {
+    fn test_basic() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             assert_eq!(index.keys(), 0);
@@ -1389,7 +879,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_cursor_find() {
+    fn test_cursor_find() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             let key = b"test_key";
@@ -1423,7 +913,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_get_many_and_partitions() {
+    fn test_get_many_and_partitions() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             // "ab"/"abX" share a partition+translated key; "zz" is a different partition.
@@ -1443,56 +933,49 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_get_many_matches_get() {
-        deterministic::Runner::default().start(|context| async move {
-            // Enough probes to fill every stage of the `get_many` pipeline, over inline, spilled,
-            // and empty partitions, with translated-key collisions, misses, and repeated probes.
-            for (label, threshold) in [("inline", SPILL_THRESHOLD), ("spilling", 12)] {
-                let mut index =
-                    Index::<_, u64, 1>::with_threshold(context.child(label), OneCap, threshold);
+    fn test_get_many_matches_get() {
+        // Compare the batched search with both scalar and SIMD point lookups.
+        check_get_many_matches_get(TwoCap);
+        check_get_many_matches_get(FourCap);
+        check_get_many_matches_get(EightCap);
+    }
 
-                // Fill only partitions 0..128, so the probes below also reach empty partitions.
-                // Their sizes range over 1..=32, largest first so the probes that fill the
-                // pipeline's slots hit. The low threshold spills some and leaves others inline, and
-                // translated keys repeat every 24 entries, so the largest hold collisions.
-                let mut value = 0u64;
-                for partition in 0..128u8 {
-                    for j in 0..32 - partition % 32 {
-                        index.insert(&[partition, j * 7 % 24], value);
-                        value += 1;
+    fn check_get_many_matches_get(translator: impl Translator) {
+        deterministic::Runner::default().start(move |context| async move {
+            // Fill one partition with a split tree, one with a single leaf, and leave
+            // the rest empty. Every eighth key has a second value.
+            let mut index = Index::<_, u64, 1>::new(context, translator);
+            for (p, n) in [(0, 600u16), (1, 32)] {
+                for i in 0..n {
+                    let [hi, lo] = i.to_be_bytes();
+                    index.insert(&[p, hi, lo], u64::from(i));
+                    if i % 8 == 0 {
+                        index.insert(&[p, hi, lo], u64::from(i) + 1000);
                     }
                 }
-                if threshold < SPILL_THRESHOLD {
-                    assert!((1..128).contains(&index.spilled_count()));
-                } else {
-                    assert_eq!(index.spilled_count(), 0);
-                }
-
-                // Probe keys spread over every partition, then repeat the first 50 probes.
-                let mut probes: Vec<[u8; 2]> = (0..1_500u64)
-                    .map(|i| {
-                        let h = i.wrapping_mul(GOLDEN_RATIO).to_be_bytes();
-                        [h[0], h[1] % 32]
-                    })
-                    .collect();
-                probes.extend_from_within(..50);
-
-                // Each probe visits exactly the values `get` returns for it, and the probes include
-                // both misses and collisions.
-                let mut visits = vec![Vec::new(); probes.len()];
-                index.get_many(&probes, |idx, value| visits[idx].push(*value));
-                for (probe, visited) in probes.iter().zip(&visits) {
-                    let expected: Vec<u64> = index.get(probe).copied().collect();
-                    assert_eq!(visited, &expected, "probe {probe:?}");
-                }
-                assert!(visits.iter().any(Vec::is_empty));
-                assert!(visits.iter().any(|v| v.len() > 1));
             }
+            assert_eq!(index.split_partitions(), 1);
+
+            // Include missing and repeated probes in every stage of the pipeline.
+            let mut probes: Vec<_> = (0..1500u64)
+                .map(|i| {
+                    let h = i.wrapping_mul(GOLDEN_RATIO).to_be_bytes();
+                    [h[0] % 3, h[1] % 3, h[2]]
+                })
+                .collect();
+            probes.extend_from_within(..50);
+            let mut visits = vec![Vec::new(); probes.len()];
+            index.get_many(&probes, |idx, value| visits[idx].push(*value));
+            for (probe, visited) in probes.iter().zip(&visits) {
+                assert!(index.get(probe).eq(visited), "probe {probe:?}");
+            }
+            assert!(visits.iter().any(Vec::is_empty));
+            assert!(visits.iter().any(|v| v.len() > 1));
         });
     }
 
     #[test_traced]
-    fn test_soa_insert_and_retain() {
+    fn test_insert_and_retain() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             // Keep both: new value appends to the run.
@@ -1517,7 +1000,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_remove() {
+    fn test_remove() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             index.insert(b"k", 1u64);
@@ -1539,7 +1022,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_ordered() {
+    fn test_ordered() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             assert!(index.first_translated_key().is_none());
@@ -1594,7 +1077,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_ordered_exhaustive_traversal() {
+    fn test_ordered_exhaustive_traversal() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
 
@@ -1612,7 +1095,7 @@ mod tests {
             let value_of = |k: &[u8; 2]| ((k[0] as u64) << 8) | k[1] as u64;
             let n = keys.len();
 
-            // Insert scrambled to exercise sorted-array maintenance regardless of insertion order.
+            // Traversal must yield sorted keys even when insertion order is scrambled.
             let mut scrambled = keys.clone();
             scrambled.reverse();
             scrambled.rotate_left(5);
@@ -1631,7 +1114,7 @@ mod tests {
             );
 
             // For every key, `next` is its successor and `prev` its predecessor, wrapping at the
-            // ends. This walks run_starting_at / run_ending_at across every partition boundary.
+            // ends. Check both directions at every partition boundary.
             for i in 0..n {
                 let next = value_of(&keys[(i + 1) % n]);
                 let (mut it, wrapped) = index.next_translated_key(&keys[i]).unwrap();

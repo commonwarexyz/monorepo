@@ -124,9 +124,8 @@ fn normalize_at_outer_boundary() {
     }
 
     for input in [0, 1, u32::MAX, 0xdead_beef] {
-        check_consistent(|| Root(input));
+        assert_eq!(check_consistent(|| Root(input)), expected(input));
         assert_eq!(dispatch(Root(input)), expected(input));
-        assert_eq!(test_dispatch(Root(input)), expected(input));
     }
 }
 
@@ -385,15 +384,13 @@ fn hex_byte_kernels() {
     ];
     for input in inputs {
         let encoded = hex_encode_reference(&input);
-        assert_eq!(test_dispatch(HexEncode(input)), encoded);
+        assert_eq!(check_consistent(|| HexEncode(input)), encoded);
         assert_eq!(dispatch(HexEncode(input)), encoded);
-        check_consistent(|| HexEncode(input));
 
         assert_eq!(test_dispatch(HexDecode(encoded)), Ok(input));
         assert_eq!(dispatch(HexDecode(encoded)), Ok(input));
         let upper = encoded.map(|c| c.to_ascii_uppercase());
-        assert_eq!(test_dispatch(HexDecode(upper)), Ok(input));
-        check_consistent(|| HexDecode(upper));
+        assert_eq!(check_consistent(|| HexDecode(upper)), Ok(input));
 
         #[cfg(target_arch = "x86_64")]
         if let Some(simd) = x86_v3 {
@@ -410,9 +407,8 @@ fn hex_byte_kernels() {
             let mut input = valid;
             input[position] = c;
             let expected = hex_decode_reference(&input);
-            assert_eq!(test_dispatch(HexDecode(input)), expected);
+            assert_eq!(check_consistent(|| HexDecode(input)), expected);
             assert_eq!(dispatch(HexDecode(input)), expected);
-            check_consistent(|| HexDecode(input));
             #[cfg(target_arch = "x86_64")]
             if let Some(simd) = x86_v3 {
                 assert_eq!(simd.execute(HexDecode(input)), expected);
@@ -424,6 +420,5 @@ fn hex_byte_kernels() {
     let mut input = valid;
     input[40] = b'g';
     input[17] = b'/';
-    assert_eq!(test_dispatch(HexDecode(input)), Err(17));
-    check_consistent(|| HexDecode(input));
+    assert_eq!(check_consistent(|| HexDecode(input)), Err(17));
 }
