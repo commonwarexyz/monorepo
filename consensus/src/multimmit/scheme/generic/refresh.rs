@@ -12,7 +12,7 @@ use crate::{
         actors::resolver::{ResolverKey, usable_certificate},
         machine::ViewRequirement,
         scheme::wots_c::Scheme,
-        types::{Anchor, Artifact, ClosingReport, DaCertificate, ViewProof, VoteBody},
+        types::{Anchor, Artifact, DaCertificate, ViewProof, VoteBody},
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig},
     },
     types::Attributable as _,
@@ -111,19 +111,13 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         let Some(bytes) = body.reports() else {
             return Ok(());
         };
-        let cfg = self.codec_config();
-        ClosingReport::<Scheme<P, E, V>, D>::read_chains(
-            &mut bytes.clone(),
-            cfg,
-            self.parameters.payment_windows(),
-            |_, _, report| {
-                if let Some(cert) = report.base().certificate() {
-                    refs.certificate(cert.certificate())
-                        .map_err(|_| CodecError::Invalid("Report", "signature count"))?;
-                }
-                Ok(())
-            },
-        )
+        self.read_reports::<D>(bytes, |_, report| {
+            if let Some(cert) = report.base().certificate() {
+                refs.certificate(cert.certificate())
+                    .map_err(|_| CodecError::Invalid("Report", "signature count"))?;
+            }
+            Ok(())
+        })
         .map_err(|_| Error::Invalid)
     }
 

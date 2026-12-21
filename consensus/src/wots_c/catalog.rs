@@ -193,7 +193,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
 
     /// Returns whether verification roots for `(signer, id)` are currently installed.
     pub fn contains(&self, signer: Participant, id: ForestId) -> bool {
-        self.lookup(signer, id).is_some()
+        self.check_reference(signer, id).is_ok()
     }
 
     /// Only an unknown forest can be repaired. A forest already bound to a

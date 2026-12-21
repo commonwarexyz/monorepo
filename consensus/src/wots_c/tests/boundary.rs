@@ -1,0 +1,305 @@
+//! Cold recovery of a Marshal boundary signed after both committees rotated.
+
+use super::*;
+use crate::{
+    Epochable as _,
+    multimmit::{
+        config::Protocol as EpochProtocol,
+        epoch::{
+            Candidate, PriorParticipation, Selected,
+            fixtures::{leader_for, quorum_for, vote_body_for},
+        },
+        marshal::{
+            OutputIndex,
+            boundary::{Archive, Client, Request},
+            handoff::Handoff,
+        },
+        scheme::Generic,
+        types::{ClosingReport, DigestedLeader, Lqc, PaymentReport, ReportBase},
+    },
+};
+use commonware_cryptography_wots_c::{Variant, WotsCBlake3W16, consensus::EpochConfig};
+use commonware_p2p::simulated::Oracle;
+use commonware_resolver::p2p;
+use commonware_runtime::deterministic::Context;
+
+const ARCHIVE: u64 = 1;
+const READER: u64 = 2;
+
+type Suite<V> = multi::Scheme<P, E, V>;
+
+struct Proof<V: Variant> {
+    lqc: Lqc<Suite<V>, Digest>,
+    verifier: Generic<Suite<V>>,
+    reader: Mailbox<P, E, V>,
+    forest: ForestId,
+}
+
+fn protocol<V: Variant>(epoch: u64, payments: bool) -> EpochProtocol<Digest> {
+    let base = keys::test_config(
+        epoch,
+        NS,
+        1,
+        vec![Participant::new(0)],
+        PathLimits::new(0, 0),
+    );
+    let parameters = base
+        .parameters()
+        .as_ref()
+        .clone()
+        .with_payments(payments)
+        .with_closing_view::<Suite<V>, Digest>(NZU64!(5))
+        .unwrap();
+    EpochProtocol::from_parameters(Arc::new(parameters), base.genesis().clone()).unwrap()
+}
+
+/// Start an independent signer so the archive and reader only see public material.
+async fn issuer<V: Variant>(
+    mut ctx: Context,
+    protocol: &EpochProtocol<Digest>,
+) -> (Generic<Suite<V>>, Registration<E, V>) {
+    let epoch = protocol.epoch().get();
+    let authority = Authority::from_seed(epoch);
+    let initial = Initial::<E, V>::generate(&mut ctx, &Sequential);
+    let registration = initial.registration(&authority);
+    let catalog = Catalog::new(
+        Protocol::Multimmit,
+        NS,
+        protocol.epoch(),
+        vec![(id(epoch), registration.clone())],
+    )
+    .unwrap();
+    let (actor, _) = Actor::open(
+        ctx.child("issuer"),
+        config(&format!("issuer_{epoch}")),
+        catalog,
+        Sequential,
+    )
+    .await
+    .unwrap();
+    let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
+    actor.start_local();
+    (
+        Suite::<V>::signer(protocol.parameters(), session).unwrap(),
+        registration,
+    )
+}
+
+#[test]
+fn invalid_closing_reports_do_not_trigger_manifest_repair() {
+    runner().start(|ctx| async move {
+        let protocol = protocol::<DefaultVariant>(8, true);
+        let (signer, _) = issuer::<DefaultVariant>(ctx, &protocol).await;
+        let reserved = M::reserve(&signer, 2, true).await.unwrap().unwrap();
+        let leader = leader_for::<M>(&protocol, 5);
+        let body = vote_body_for(
+            protocol.codec_config(),
+            DigestedLeader::new::<Sha256>(&leader),
+            None,
+        );
+        let base = ReportBase::Inherited(protocol.genesis().tips()[0]);
+        let report = PaymentReport::new(base, vec![], 0).unwrap();
+        let bytes = ClosingReport::<M, Digest>::new(vec![report]).encode();
+        let valid = reserved
+            .sign_vote(body.clone().with_reports(bytes.clone()))
+            .unwrap();
+        assert!(signer.references::<Sha256>(&Artifact::Vote(valid)).is_ok());
+
+        let mut trailing = bytes.to_vec();
+        trailing.push(0);
+        let invalid = reserved
+            .sign_vote(body.with_reports(trailing.into()))
+            .unwrap();
+        assert!(matches!(
+            signer.references::<Sha256>(&Artifact::Vote(invalid)),
+            Err(Error::Invalid)
+        ));
+    });
+}
+
+/// Only the archive has the replacement manifest. The reader knows the roster.
+async fn proof<V: Variant>(
+    ctx: Context,
+    oracle: &Oracle<P, Context>,
+    protocol: &EpochProtocol<Digest>,
+    view: u64,
+) -> Proof<V> {
+    let epoch = protocol.epoch().get();
+    let (signer, registration) = issuer::<V>(ctx.child("signing"), protocol).await;
+    let public = signer.ordinary().catalog();
+    // Consume the initial forest so neither half can verify against the roster alone.
+    drop(
+        Suite::<V>::reserve(&signer, E::SLOTS, true)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let reserved = Suite::<V>::reserve(&signer, 1, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let verifier = Suite::<V>::verifier(protocol.parameters(), public.clone()).unwrap();
+    let reports = protocol
+        .codec_config()
+        .closing(View::new(view))
+        .then(|| ClosingReport::<Suite<V>, Digest>::new(vec![]).encode());
+    let lqc = quorum_for(
+        &[reserved],
+        &verifier,
+        leader_for(protocol, view),
+        reports.as_slice(),
+    );
+    let refs = verifier
+        .references::<Sha256>(&Artifact::Lqc(lqc.clone()))
+        .unwrap();
+    let manifests = public.export(&refs).unwrap();
+    let [manifest] = manifests.as_slice() else {
+        panic!("expected one replacement forest")
+    };
+
+    let endpoint = |name: &'static str, peer: P| {
+        let local = Catalog::new(
+            Protocol::Multimmit,
+            NS,
+            protocol.epoch(),
+            vec![(id(epoch), registration.clone())],
+        )
+        .unwrap();
+        let context = ctx.child(name);
+        async move {
+            let (actor, mailbox) = Actor::open(
+                context,
+                config(&format!("{name}_{epoch}")),
+                local,
+                Sequential,
+            )
+            .await
+            .unwrap();
+            let control = oracle.control(peer);
+            let channel = control.register(epoch, BOUNDED_QUOTA).await.unwrap();
+            actor.start(channel, control);
+            mailbox
+        }
+    };
+    let archive = endpoint("archive", id(ARCHIVE)).await;
+    archive.install(manifest.as_ref().clone()).await.unwrap();
+    let reader = endpoint("reader", id(READER)).await;
+    assert!(!reader.catalog().contains(manifest.issuer(), manifest.id()));
+    Proof {
+        lqc,
+        verifier,
+        reader,
+        forest: manifest.id(),
+    }
+}
+
+#[test]
+fn boundary_resolver_repairs_both_epochs_from_the_archive() {
+    runner().start(|mut ctx| async move {
+        let peers = [id(ARCHIVE), id(READER)];
+        let oracle = start_network(&ctx, peers.to_vec(), 32768).await;
+        link_all(&oracle, &peers).await;
+
+        let old = protocol::<DefaultVariant>(8, false);
+        let closing = proof::<DefaultVariant>(ctx.child("closing"), &oracle, &old, 5).await;
+        let candidate = Candidate::verify::<Sha256, _>(
+            &old,
+            &closing.verifier,
+            &closing.lqc,
+            &mut ctx,
+            &Sequential,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        let next = protocol::<WotsCBlake3W16>(9, false);
+        let opening = next
+            .clone()
+            .open_successor(
+                &[None],
+                PriorParticipation::fresh(1),
+                std::slice::from_ref(&candidate),
+                |_| true,
+            )
+            .unwrap();
+        // Different signature widths require the successor's own codec and catalog.
+        let witness = proof::<WotsCBlake3W16>(ctx.child("witness"), &oracle, &opening, 1).await;
+        let selected = Selected::verify::<Sha256, _>(
+            &opening,
+            &witness.verifier,
+            &witness.lqc,
+            &mut ctx,
+            &Sequential,
+        )
+        .unwrap();
+        let handoff = Handoff::open::<Sha256, _, _>(
+            ctx.child("handoff"),
+            "server",
+            selected,
+            OutputIndex::new(candidate.through()),
+            |_| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        let archive = Archive::new(NZUsize!(1));
+        assert!(archive.publish(&handoff));
+
+        let current = M::verifier(old.parameters(), closing.reader.catalog().clone()).unwrap();
+        let successor =
+            Suite::<WotsCBlake3W16>::verifier(next.parameters(), witness.reader.catalog().clone())
+                .unwrap();
+        let request = Request::<Sha256, _, _>::new(&old, &current, &successor).unwrap();
+        let check = both(
+            request.closing_preflight(&closing.reader).unwrap(),
+            request.witness_preflight(&witness.reader).unwrap(),
+        );
+        assert!(
+            request
+                .verify(
+                    closing.lqc.encode(),
+                    witness.lqc.encode(),
+                    &mut ctx,
+                    &Sequential
+                )
+                .is_err()
+        );
+
+        let endpoint = |peer: P, producer: Archive, preflight| {
+            let context = ctx.child("resolver").with_attribute("peer", peer.clone());
+            let oracle = &oracle;
+            async move {
+                let control = oracle.control(peer.clone());
+                let channel = control.register(0, BOUNDED_QUOTA).await.unwrap();
+                let (client, consumer) = Client::new();
+                let (_, resolver) = crate::repair::start(
+                    context,
+                    p2p::Config {
+                        peer_provider: oracle.manager(),
+                        blocker: control,
+                        consumer,
+                        producer,
+                        mailbox_size: NZUsize!(8),
+                        me: Some(peer),
+                        fetch_timeout: NZDuration!(Duration::from_millis(100)),
+                        fetch_retry_delay: Duration::from_millis(50),
+                        priority_requests: false,
+                        priority_responses: false,
+                    },
+                    channel,
+                    preflight,
+                );
+                (client, resolver)
+            }
+        };
+        let _server = endpoint(peers[0].clone(), archive, None).await;
+        let (mut client, mut resolver) =
+            endpoint(peers[1].clone(), Archive::new(NZUsize!(1)), Some(check)).await;
+        client
+            .acquire(&mut ctx, "reader", &mut resolver, &request, &Sequential)
+            .await
+            .unwrap();
+        assert!(closing.reader.catalog().manifest(closing.forest).is_some());
+        assert!(witness.reader.catalog().manifest(witness.forest).is_some());
+        assert!(oracle.blocked().await.unwrap().is_empty());
+    });
+}

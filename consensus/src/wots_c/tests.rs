@@ -1,3 +1,5 @@
+mod boundary;
+
 use super::*;
 use crate::{
     multimmit::{

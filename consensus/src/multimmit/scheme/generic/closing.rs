@@ -16,12 +16,37 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::{EncodeSize, Error as CodecError};
-use commonware_cryptography::Hasher;
+use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
 use std::collections::BTreeSet;
 
 impl<S: Scheme> Generic<S> {
+    /// Walk exactly one transcript, enforcing the same framing and chain order
+    /// during manifest discovery and signature verification.
+    pub(super) fn read_reports<D: Digest>(
+        &self,
+        bytes: &Bytes,
+        mut visit: impl FnMut(usize, PaymentReport<S, D>) -> Result<(), CodecError>,
+    ) -> Result<(), CodecError> {
+        let mut buf = bytes.clone();
+        ClosingReport::<S, D>::read_chains(
+            &mut buf,
+            self.codec_config(),
+            self.parameters.payment_windows(),
+            |chain, offset, report| {
+                if report.base().chain() != chain {
+                    return Err(CodecError::Invalid("ClosingReport", "wrong chain"));
+                }
+                visit(offset, report)
+            },
+        )?;
+        if !buf.is_empty() {
+            return Err(CodecError::Invalid("ClosingReport", "trailing bytes"));
+        }
+        Ok(())
+    }
+
     /// Checks a vote body's closing reports and visits each authenticated path with its exact tip.
     ///
     /// Report structure and native evidence are checked independently of the set of acquired
@@ -42,42 +67,29 @@ impl<S: Scheme> Generic<S> {
             return Some(());
         }
         let bytes = body.reports()?;
-        let mut buf = bytes.clone();
-        ClosingReport::<S, H::Digest>::read_chains(
-            &mut buf,
-            config,
-            self.parameters.payment_windows(),
-            |chain, offset, report| {
-                let base = report.base();
-                if base.chain() != chain {
-                    return Err(CodecError::Invalid("ClosingReport", "wrong chain"));
-                }
-                if let Some(cert) = base.certificate() {
-                    // A different signature over the same header still needs verification.
-                    let encoded = bytes.slice(offset..offset + base.encode_size());
-                    if !verified.contains(&encoded) {
-                        if !self.verify_da_certificate(rng, cert, strategy) {
-                            return Err(CodecError::Invalid(
-                                "ClosingReport",
-                                "invalid certificate",
-                            ));
-                        }
-                        verified.insert(encoded);
+        self.read_reports::<H::Digest>(bytes, |offset, report| {
+            let base = report.base();
+            if let Some(cert) = base.certificate() {
+                // A different signature over the same header still needs verification.
+                let encoded = bytes.slice(offset..offset + base.encode_size());
+                if !verified.contains(&encoded) {
+                    if !self.verify_da_certificate(rng, cert, strategy) {
+                        return Err(CodecError::Invalid("ClosingReport", "invalid certificate"));
                     }
+                    verified.insert(encoded);
                 }
-                let mut tip = base.block_ref::<H>();
-                for header in report.suffix() {
-                    if header.parent_ref() != tip || self.ensure_header(header).is_err() {
-                        return Err(CodecError::Invalid("ClosingReport", "invalid path"));
-                    }
-                    tip = header.block_ref::<H>();
+            }
+            let mut tip = base.block_ref::<H>();
+            for header in report.suffix() {
+                if header.parent_ref() != tip || self.ensure_header(header).is_err() {
+                    return Err(CodecError::Invalid("ClosingReport", "invalid path"));
                 }
-                visit(&report, tip);
-                Ok(())
-            },
-        )
-        .ok()?;
-        buf.is_empty().then_some(())
+                tip = header.block_ref::<H>();
+            }
+            visit(&report, tip);
+            Ok(())
+        })
+        .ok()
     }
 
     pub(super) fn check_reports<H: Hasher>(

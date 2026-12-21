@@ -1,20 +1,13 @@
 use super::*;
-use crate::{
-    multimmit::{
-        epoch::{
-            PriorParticipation,
-            tests::{configure, payment_committee},
-        },
-        mocks::{Committee, FnDsa, keys::digest},
-        types::{
-            Anchor, ChainId, ChainProposal, ClosingReport, Context as BlockContext, DigestedLeader,
-            Extension, LeaderBlock, Lqc, PaymentReport, Position, ReportBase, TipRecord, VoteBody,
-            genesis_history, genesis_tip_commitment,
-        },
+use crate::multimmit::{
+    epoch::{
+        PriorParticipation,
+        fixtures::{configure, leader, payment_committee, quorum},
     },
-    types::{Round, View},
+    mocks::{Committee, FnDsa, keys::digest},
+    types::{ChainId, ClosingReport, Context as BlockContext, Lqc, PaymentReport, ReportBase},
 };
-use commonware_codec::{Decode, Encode};
+use commonware_codec::Encode;
 use commonware_cryptography::{Sha256, sha256::Digest as D};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Storage as _, Supervisor as _, deterministic};
@@ -31,60 +24,7 @@ pub(in crate::multimmit::marshal) fn make_quorum(
     view: u64,
     reports: &[Bytes],
 ) -> Lqc<S, D> {
-    let genesis = c.config.genesis();
-    let pred = c.codec().successor.then_some(genesis.vqc());
-    let leader = if c.codec().closing(View::new(view)) {
-        LeaderBlock::closing::<Sha256>(
-            Round::new(c.config.epoch(), View::new(view)),
-            genesis.vqc(),
-            pred,
-            TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
-                .unwrap(),
-            c.codec(),
-        )
-        .unwrap()
-    } else {
-        let proposals = genesis
-            .tips()
-            .iter()
-            .map(|&tip| ChainProposal::new(tip.chain(), Anchor::Tip(tip), vec![], 0).unwrap())
-            .collect();
-        LeaderBlock::with_predecessor(
-            Round::new(c.config.epoch(), View::new(view)),
-            genesis.vqc(),
-            pred,
-            genesis_tip_commitment::<Sha256>(genesis),
-            proposals,
-            c.codec(),
-        )
-        .unwrap()
-    };
-    let subject = DigestedLeader::new::<Sha256>(&leader);
-    let chains = c.codec().chains();
-    let votes = c
-        .signers
-        .iter()
-        .take(c.codec().view_quorum())
-        .enumerate()
-        .map(|(i, signer)| {
-            let mut body = VoteBody::for_leader(
-                subject,
-                vec![Position::new(0); chains],
-                vec![Extension::empty(); chains],
-                c.codec(),
-            )
-            .unwrap();
-            if let Some(bytes) = reports.get(i) {
-                body = body.with_reports(bytes.clone());
-            }
-            signer.sign_vote(body).unwrap()
-        })
-        .collect::<Vec<_>>();
-    let proof = c
-        .verifier
-        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader, &votes, &Sequential)
-        .unwrap();
-    Lqc::decode_cfg(proof.encode(), &c.codec()).unwrap()
+    quorum(c, leader(c, view), reports)
 }
 
 /// Builds `count` payment headers extending the genesis tip of chain
