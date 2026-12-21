@@ -34,8 +34,8 @@
 //! ```
 //!
 //! Without fixed homes (below), groups start unhomed. The first Local call from a domain can
-//! permanently home an idle group there, if the pool's mask is known and allows a CPU in
-//! that domain for each of the group's workers. Those workers apply the request asynchronously.
+//! home an idle group there if the pool can use a CPU in that domain for each of the group's
+//! workers. Those workers apply the request asynchronously.
 //!
 //! ```text
 //!        group 0          group 1          event
@@ -64,7 +64,7 @@
 //!
 //! # Sharing a host
 //!
-//! [`RayonPools`] tries to fit whole groups in caches before distributing spare CPUs.
+//! [`RayonPools`] tries to fit whole groups across all pools before placing any remainder.
 //! With A and B already running, two workers in C can take the spare CPUs. With three,
 //! C runs independently and can overlap both A and B. Their shares stay intact.
 //!
@@ -77,6 +77,9 @@
 //!                          CCCCCCCC     CCCCCCCC
 //! ```
 //!
+//! Homes taken while a pool cannot join a split are temporary. They keep work local
+//! during overload without preventing a later split. A new share keeps the homes it
+//! can accommodate and lets the other groups float. Earlier homes stay fixed.
 //! Other threads, including the caller, may run on any of these CPUs.
 //!
 //! # Calls
@@ -147,8 +150,8 @@ use crate::{
 use commonware_utils::sync::Mutex;
 use std::{
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread::ThreadId,
 };
@@ -161,7 +164,11 @@ const SLACK_FROM: usize = 6;
 
 cfg_if::cfg_if! {
     if #[cfg(all(target_os = "linux", not(miri)))] {
-        use std::{cmp::Reverse, collections::VecDeque, sync::Weak};
+        use std::{
+            cmp::Reverse,
+            collections::VecDeque,
+            sync::{OnceLock, Weak},
+        };
 
         /// Byte size of `cpu_set_t`, as passed to the affinity syscalls.
         const CPU_SET_BYTES: usize = std::mem::size_of::<libc::cpu_set_t>();
@@ -310,7 +317,7 @@ cfg_if::cfg_if! {
             reserved: CpuSet,
         }
 
-        impl Allocation<'_> {
+        impl<'a> Allocation<'a> {
             fn workers(&self) -> usize {
                 self.groups.iter().map(|(width, _)| width).sum()
             }
@@ -354,10 +361,12 @@ cfg_if::cfg_if! {
                     return None;
                 }
 
-                // Give narrower masks first choice within each pass.
+                // Give narrower masks first choice within each pass. Reserve full
+                // groups across all pools before a remainder can split one up.
                 plans.sort_by_cached_key(|plan| plan.allowed.cpus().count());
                 let mut taken = CpuSet::empty();
                 if plans.iter_mut().all(|plan| plan.reserve_homes(&mut taken).is_some())
+                    && plans.iter_mut().all(|plan| plan.reserve_groups(&mut taken).is_some())
                     && plans.iter_mut().all(|plan| plan.fill(&mut taken).is_some())
                 {
                     return Some(taken);
@@ -410,9 +419,8 @@ cfg_if::cfg_if! {
                 Some(())
             }
 
-            /// Give each full group a chance to take a home before using spare CPUs.
-            fn fill(&mut self, taken: &mut CpuSet) -> Option<()> {
-                // Choose the cache with the most free CPUs. The previous share breaks ties.
+            /// Order caches by free capacity, breaking ties with the previous share.
+            fn available(&self, taken: &CpuSet) -> (CpuSet, Vec<&'a Domain>) {
                 let (free, _) = self.allowed.difference(taken);
                 let mut domains = self.topology.domains.iter().collect::<Vec<_>>();
                 domains.sort_by_cached_key(|domain| {
@@ -421,23 +429,39 @@ cfg_if::cfg_if! {
                         self.share.as_ref().is_none_or(|old| !domain.intersects(old)),
                     )
                 });
+                (free, domains)
+            }
 
-                // Reserve one group per cache while a whole group still fits.
-                let (width, _) = self.groups[0];
-                let mut remaining = self.workers() - self.reserved.cpus().count();
-                for domain in &domains {
-                    if remaining < width || domain.cpus_in(&free).count() < width {
+            /// Keep each full group in one cache while there is room.
+            fn reserve_groups(&mut self, taken: &mut CpuSet) -> Option<()> {
+                let width = self.groups[0].0;
+                let count = self.groups.iter()
+                    .filter(|&&(size, home)| size == width && home.is_none())
+                    .count();
+                if count == 0 {
+                    return Some(());
+                }
+
+                // Each domain contributes at most one home to a pool.
+                let (free, domains) = self.available(taken);
+                for domain in domains.into_iter().take(count) {
+                    if domain.cpus_in(&free).count() < width {
                         break;
                     }
                     self.reserved.reserve(domain.cpus_in(&free), width, taken)?;
-                    remaining -= width;
                 }
+                Some(())
+            }
+
+            fn fill(&mut self, taken: &mut CpuSet) -> Option<()> {
+                let remaining = self.workers() - self.reserved.cpus().count();
                 if remaining == 0 {
                     return Some(());
                 }
 
                 // Pack the tail into caches already in use before opening another one.
                 // CPUs missing from the cache snapshot are still eligible.
+                let (free, mut domains) = self.available(taken);
                 domains.sort_by_key(|domain| !domain.intersects(&self.reserved));
                 let cpus = domains
                     .into_iter()
@@ -874,9 +898,9 @@ pub(crate) struct Group {
     /// group qualifies, as in a pool of one worker.
     placeable: bool,
 
-    /// The requested home domain. It is set at most once, at build or by the first homing, and
-    /// read without the state lock.
-    home: OnceLock<u16>,
+    /// Readers scan homes without locking every group. The homing and group
+    /// locks order changes and claims. Domain IDs fit in u16, so u32::MAX is free.
+    home: AtomicU32,
 
     /// The work in flight on the group.
     state: Mutex<State>,
@@ -889,13 +913,22 @@ impl Group {
         Self {
             width,
             placeable: width > 1 && width == full,
-            home: OnceLock::new(),
+            home: AtomicU32::new(u32::MAX),
             state: Mutex::new(State {
                 last_used: 0,
                 submitters: Vec::new(),
                 admitted_roots: 0,
             }),
         }
+    }
+
+    fn home(&self) -> Option<u16> {
+        u16::try_from(self.home.load(Ordering::Relaxed)).ok()
+    }
+
+    fn set_home(&self, home: Option<u16>) {
+        self.home
+            .store(home.map_or(u32::MAX, u32::from), Ordering::Relaxed);
     }
 
     /// Whether any thread, the caller included, has work registered on the group, for tests
@@ -926,10 +959,12 @@ impl Group {
 ///
 /// On Linux with cache topology available, each pool joining or leaving triggers
 /// a search for disjoint CPU sets. The split respects each creator's allowed CPUs
-/// and each group's existing cache assignment. If a new pool cannot fit, it uses
-/// the ordinary placement of [`Rayon::new`] and existing pools keep their shares.
-/// When pools leave, the remaining pools can reuse their CPUs. A lone pool
-/// always uses its own placement.
+/// and established cache homes. If a new pool cannot fit, it uses the ordinary
+/// placement of [`Rayon::new`] and existing pools keep their shares. When a pool
+/// leaves, the others can reuse its CPUs. A lone pool always uses its own placement.
+///
+/// A pool waiting for a share can still take temporary homes. When it joins a
+/// split, it keeps the homes that fit and releases the rest.
 ///
 /// Workers apply requests after their start handlers return and their local queues drain.
 /// If a start handler excludes every CPU in the pool's share, that worker keeps
@@ -985,8 +1020,8 @@ impl Registry {
             true
         });
 
-        // Only the registry takes multiple homing locks. Keep each pool's homes
-        // fixed until its new share and worker requests have been published.
+        // Only the registry takes multiple homing locks. Hold each pool's lock
+        // from the snapshot through publication of its new share and requests.
         let guards: Vec<_> = live.iter().map(|pool| pool.homing.lock()).collect();
         let mut plans: Vec<_> = live
             .iter()
@@ -996,19 +1031,42 @@ impl Registry {
                     .affinity
                     .as_ref()
                     .expect("registered pools must have a CPU mask and cache topology");
+
+                // Temporary homes guide calls but cannot block a split.
+                let mut groups: Vec<_> = pool.placements().collect();
+                if let Some(temporary) = &homing.temporary {
+                    for &index in temporary {
+                        groups[index].1 = None;
+                    }
+                }
                 Allocation {
                     topology,
                     allowed,
-                    groups: pool.placements().collect(),
+                    groups,
                     share: homing.share,
                     reserved: CpuSet::empty(),
                 }
             })
             .collect();
 
-        // A new home queues its own request. Only a changed share needs another one.
+        // Keep temporary homes while the pool waits for a share. On recovery,
+        // keep the ones that fit and let the others float within the new share.
         Allocation::split(&mut plans);
         for ((pool, mut homing), plan) in live.iter().zip(guards).zip(plans) {
+            if live.len() > 1 && plan.share.is_none() {
+                homing.temporary.get_or_insert_default();
+            } else if let (Some(indices), Some(share)) = (homing.temporary.take(), &plan.share) {
+                for index in indices {
+                    let group = &pool.groups[index];
+                    let home = group.home().expect("a temporary home must still be set");
+                    if plan.topology.domains[usize::from(home)].within(share).1 < group.width {
+                        let _state = group.state.lock();
+                        group.set_home(None);
+                    }
+                }
+            }
+
+            // A new home queues its own request. Only a changed share needs another one.
             if homing.share != plan.share {
                 homing.share = plan.share;
                 pool.request_masks(&homing, None);
@@ -1025,6 +1083,15 @@ struct Homing {
     /// The CPUs assigned to this pool when several pools share a host.
     #[cfg(all(target_os = "linux", not(miri)))]
     share: Option<CpuSet>,
+
+    /// Groups that took a home while this pool waited for a share.
+    ///
+    /// ```text
+    /// waiting -> waiting   keep the list
+    ///         -> shared    release homes outside the share, keep the rest
+    ///         -> alone     keep all homes
+    /// ```
+    temporary: Option<Vec<usize>>,
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -1296,7 +1363,7 @@ impl Groups {
         let groups = {
             if let Some(partition) = &partition {
                 for (group, &(home, _)) in groups.groups.iter().zip(partition.homes.iter()) {
-                    assert!(group.home.set(home).is_ok(), "a group must be homed once");
+                    group.set_home(Some(home));
                 }
             }
             Self {
@@ -1362,15 +1429,19 @@ impl Groups {
     fn local_in(self: &Arc<Self>, domain: u16) -> Option<Lease> {
         let submitter = std::thread::current().id();
 
-        // A home never changes once set, so the scans read homes without a lock and only a claim
-        // locks its group's state.
+        // A split can release a temporary home between the scan and the claim.
+        // Check again under the same lock that protects that transition.
         let claim_home = || {
             for (index, group) in self.groups.iter().enumerate() {
-                if group.home.get() != Some(&domain) {
+                if group.home() != Some(domain) {
+                    continue;
+                }
+                let mut state = group.state.lock();
+                if group.home() != Some(domain) {
                     continue;
                 }
                 let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
-                group.state.lock().claim(tick, submitter);
+                state.claim(tick, submitter);
                 return Some(Lease::tracked(self, submitter, index, false));
             }
             None
@@ -1391,18 +1462,17 @@ impl Groups {
             return None;
         }
 
-        // Homes are set once and only on placeable groups. Once every placeable group is seen
-        // homed, no home can appear later, so a second lookup is final.
+        // If every full group has a home, check for one assigned during the scan.
         if !self
             .groups
             .iter()
-            .any(|group| group.placeable() && group.home.get().is_none())
+            .any(|group| group.placeable() && group.home().is_none())
         {
             return claim_home();
         }
 
         // A concurrent creator may assign this domain before the lock is acquired.
-        let homing = self.homing.lock();
+        let mut homing = self.homing.lock();
         if let Some(lease) = claim_home() {
             return Some(lease);
         }
@@ -1427,10 +1497,13 @@ impl Groups {
             .filter(|(_, group)| group.placeable())
         {
             let mut state = group.state.lock();
-            if group.home.get().is_some() || !state.submitters.is_empty() {
+            if group.home().is_some() || !state.submitters.is_empty() {
                 continue;
             }
-            assert!(group.home.set(domain).is_ok(), "a group must be homed once");
+            if let Some(temporary) = &mut homing.temporary {
+                temporary.push(index);
+            }
+            group.set_home(Some(domain));
             state.claim(tick, submitter);
             let lease = Lease::tracked(self, submitter, index, false);
             drop(state);
@@ -1442,9 +1515,7 @@ impl Groups {
 
     #[cfg(all(target_os = "linux", not(miri)))]
     fn placements(&self) -> impl Iterator<Item = (usize, Option<u16>)> + '_ {
-        self.groups
-            .iter()
-            .map(|group| (group.width, group.home.get().copied()))
+        self.groups.iter().map(|group| (group.width, group.home()))
     }
 
     /// Queues requests for a new home and floating workers, or for every worker on a split.
@@ -1486,7 +1557,7 @@ impl Groups {
         let home = domain.and_then(|domain| {
             self.groups
                 .iter()
-                .position(|group| group.home.get() == Some(&domain))
+                .position(|group| group.home() == Some(domain))
         });
         let submitter = std::thread::current().id();
         let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
@@ -1543,7 +1614,7 @@ impl Groups {
             return None;
         }
         let (topology, _) = self.affinity.as_ref()?;
-        let home = *self.groups[group].home.get()?;
+        let home = self.groups[group].home()?;
         if self.current_domain() == Some(home) {
             return None;
         }
@@ -1577,7 +1648,7 @@ impl Groups {
                 let home = self
                     .groups
                     .iter()
-                    .position(|group| group.home.get() == Some(&domain));
+                    .position(|group| group.home() == Some(domain));
                 if home.is_some_and(|index| self.groups[index].busy_with_others()) {
                     None
                 } else {
@@ -1616,7 +1687,7 @@ impl Groups {
                 format!(
                     "group {index}: width {} home {:?} in_flight {}",
                     group.width,
-                    group.home.get().copied(),
+                    group.home(),
                     state.in_flight(),
                 )
             })
@@ -1675,7 +1746,7 @@ mod tests {
 
         // The first call homes a group and claims it.
         let lease = groups.local().expect("an idle group must be homed");
-        assert_eq!(leased(&groups, &lease).home.get().copied(), Some(1));
+        assert_eq!(leased(&groups, &lease).home(), Some(1));
         assert_eq!(leased(&groups, &lease).state.lock().in_flight(), 1);
 
         // A second call from the same domain joins the homed group.
@@ -1716,11 +1787,11 @@ mod tests {
         let (fallback, admitted) = groups.root();
         assert!(admitted);
         assert_eq!(fallback.group(), 0);
-        assert_eq!(leased(&groups, &b).home.get().copied(), Some(1));
+        assert_eq!(leased(&groups, &b).home(), Some(1));
         drop((fallback, b));
         assert!(groups.local().is_none());
         for (group, home) in groups.groups().iter().zip([0, 1]) {
-            assert_eq!(group.home.get(), Some(&home));
+            assert_eq!(group.home(), Some(home));
             assert_eq!(group.state.lock().in_flight(), 0);
         }
         Groups::fake_domain(None);
@@ -1734,7 +1805,7 @@ mod tests {
 
         // Fix the homes as a build-time partition does.
         for (group, home) in groups.groups.iter().zip([0, 1]) {
-            group.home.set(home).unwrap();
+            group.set_home(Some(home));
         }
 
         // A domain without a group gets no home, and its job leaves the homes in place.
@@ -1744,7 +1815,7 @@ mod tests {
         assert!(admitted);
         drop(lease);
         for (group, home) in groups.groups().iter().zip([0, 1]) {
-            assert_eq!(group.home.get().copied(), Some(home));
+            assert_eq!(group.home(), Some(home));
         }
 
         // A domain with a fixed home gets its group.
@@ -1764,15 +1835,15 @@ mod tests {
         let work = groups.wide();
         Groups::fake_domain(Some(1));
         assert!(groups.local().is_none());
-        assert_eq!(groups.groups()[1].home.get().copied(), None);
+        assert_eq!(groups.groups()[1].home(), None);
         assert_eq!(groups.groups()[1].state.lock().in_flight(), 1);
 
         // Once the Wide call finishes, domain 1 homes group 1.
         drop(work);
         let lease = groups.local().unwrap();
         assert_eq!(lease.group(), 1);
-        assert_eq!(groups.groups()[0].home.get().copied(), Some(0));
-        assert_eq!(leased(&groups, &lease).home.get().copied(), Some(1));
+        assert_eq!(groups.groups()[0].home(), Some(0));
+        assert_eq!(leased(&groups, &lease).home(), Some(1));
         drop(lease);
         Groups::fake_domain(None);
     }
@@ -1808,7 +1879,7 @@ mod tests {
         let homes = groups
             .groups()
             .iter()
-            .filter(|group| group.home.get() == Some(&0))
+            .filter(|group| group.home() == Some(0))
             .count();
         assert_eq!(homes, 1, "the domain must have one home group");
     }
@@ -1987,7 +2058,7 @@ mod tests {
         // A job from domain 1 homes an idle group there.
         Groups::fake_domain(Some(1));
         let (job, _) = groups.root();
-        assert_eq!(leased(&groups, &job).home.get().copied(), Some(1));
+        assert_eq!(leased(&groups, &job).home(), Some(1));
 
         // A job without a known domain takes the other, idle group.
         Groups::fake_domain(None);
@@ -2203,7 +2274,7 @@ mod tests {
             Groups::fake_domain(Some(0));
             assert_eq!(groups.local().unwrap().group(), 0);
             Groups::fake_domain(None);
-            assert_eq!(groups.groups()[1].home.get().copied(), None);
+            assert_eq!(groups.groups()[1].home(), None);
         }
     }
 
@@ -2279,6 +2350,37 @@ mod tests {
                 assert_share(&plans[0], (0..7).chain(8..15));
                 assert_share(&plans[1], [7]);
                 assert_share(&plans[2], [15]);
+            }
+        }
+
+        #[test]
+        fn split_fits_whole_groups_across_pools_before_remainders() {
+            let lists: Vec<_> = (0..24).map(|cpu| (cpu, (cpu / 8).to_string())).collect();
+            let topology = Topology::from_lists(&lists).unwrap();
+            let allowed = cpu_set(0..24);
+
+            // The three extra workers can use one spare in each cache.
+            //
+            //   A = 7 + 3       B = 7 + 7
+            //   AAAAAAAA        ABBBBBBB        ABBBBBBB
+            for widths in [[10, 14], [14, 10]] {
+                let mut plans = widths.map(|n| allocation(&topology, &allowed, n));
+                Allocation::split(&mut plans);
+                for plan in plans {
+                    let share = plan.share.unwrap();
+                    let mut counts: Vec<_> = topology
+                        .domains
+                        .iter()
+                        .map(|domain| domain.cpus_in(&share).count())
+                        .collect();
+                    counts.sort_unstable();
+                    let expected = if plan.workers() == 10 {
+                        [1, 1, 8]
+                    } else {
+                        [0, 7, 7]
+                    };
+                    assert_eq!(counts, expected);
+                }
             }
         }
 
@@ -2783,6 +2885,9 @@ mod tests {
                 });
                 let first = Arc::new(Groups::build_in(Some(topology), builder).unwrap());
                 pools.register(&first);
+
+                // Give B the only CPU in the second cache that worker 2 can use.
+                restrict_to(&cpus[3..]);
                 let second = build_pool(&pools, topology, 1);
                 assert_masks(&second, &cpus[3..]);
 
@@ -2973,6 +3078,68 @@ mod tests {
                 drop(extra);
                 assert_masks(&first, a);
                 assert_masks(&second, b);
+            });
+        }
+
+        #[test]
+        fn pools_recover_when_an_original_pool_leaves() {
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+                let topology = cache_layout(a, b);
+                let first = build_pool(&pools, topology, a.len());
+                let second = build_pool(&pools, topology, b.len());
+                let extra = build_pool(&pools, topology, 2);
+
+                // An independent pool can run locally even in an occupied cache.
+                drop(first.local_in(0).unwrap());
+                let work = extra.local_in(0).unwrap();
+                assert_masks(&first, a);
+                assert_masks(&second, b);
+                assert_masks(&extra, a);
+
+                // The freed cache can take the extra pool without waiting for the call.
+                drop(second);
+                assert_masks(&first, a);
+                assert_masks(&extra, b);
+                assert!(extra.local_in(1).is_none());
+
+                // The group can take a new home once its old call releases it.
+                drop(work);
+                assert!(extra.local_in(0).is_none());
+                assert!(extra.local_in(1).is_some());
+            });
+        }
+
+        #[test]
+        fn pools_recover_from_startup_overflow() {
+            with_pools(|pools, cpus| {
+                let (a, b) = cpus.split_at(cpus.len() / 2);
+                let topology = cache_layout(a, b);
+
+                // The first pool fills the host. Neither newcomer has ever had a share.
+                let full = build_pool(&pools, topology, cpus.len());
+                let first = build_pool(&pools, topology, a.len());
+                let second = build_pool(&pools, topology, b.len());
+                drop(first.local_in(0).unwrap());
+                drop(second.local_in(0).unwrap());
+                assert_masks(&first, a);
+                assert_masks(&second, a);
+
+                // Another failed attempt leaves both temporary homes intact.
+                drop(build_pool(&pools, topology, 1));
+                assert_masks(&first, a);
+                assert_masks(&second, a);
+
+                // Both pools can fit once the original pool leaves.
+                drop(full);
+                assert_masks(&first, a);
+                assert_masks(&second, b);
+                assert!(second.local_in(0).is_none());
+                assert!(second.local_in(1).is_some());
+
+                // The first pool's home fit the split and outlives its share.
+                drop(second);
+                assert_masks(&first, a);
             });
         }
 
@@ -3191,16 +3358,13 @@ mod tests {
                     groups
                         .groups()
                         .iter()
-                        .all(|group| group.home.get().is_none() || group.width() == width),
+                        .all(|group| group.home().is_none() || group.width() == width),
                     "a fixed home must have the full group width"
                 );
                 if groups.pool().current_num_threads() == count {
                     assert_eq!(width, domain_width);
                     for (index, group) in groups.groups().iter().enumerate() {
-                        assert_eq!(
-                            group.home.get().copied(),
-                            topology.domain_of(cpus[index * domain_width])
-                        );
+                        assert_eq!(group.home(), topology.domain_of(cpus[index * domain_width]));
                     }
                 }
 
@@ -3233,11 +3397,7 @@ mod tests {
 
             // Each group is homed in its own domain, and its workers run on that domain's CPUs.
             assert_eq!(groups.pool().group_widths(), vec![a.len(), b.len()]);
-            let homes: Vec<_> = groups
-                .groups()
-                .iter()
-                .map(|group| group.home.get().copied())
-                .collect();
+            let homes: Vec<_> = groups.groups().iter().map(Group::home).collect();
             assert_eq!(
                 homes,
                 vec![topology.domain_of(a[0]), topology.domain_of(b[0])]
@@ -3269,10 +3429,7 @@ mod tests {
                 let lease = groups.local();
                 assert_eq!(lease.is_some(), home == &b);
                 Groups::fake_domain(None);
-                assert_eq!(
-                    groups.groups()[0].home.get().copied(),
-                    topology.domain_of(b[0])
-                );
+                assert_eq!(groups.groups()[0].home(), topology.domain_of(b[0]));
 
                 // Each worker runs broadcasts in the order they were queued, so it reads its mask
                 // after applying its requested one.
@@ -3395,12 +3552,7 @@ mod tests {
                     let lease = groups.local();
                     Groups::fake_domain(None);
                     assert!(lease.is_none());
-                    assert!(
-                        groups
-                            .groups()
-                            .iter()
-                            .all(|group| group.home.get().is_none())
-                    );
+                    assert!(groups.groups().iter().all(|group| group.home().is_none()));
                     let masks = groups.pool().broadcast(|_| allowed_cpus());
                     assert!(masks.iter().all(|mask| mask == &cpus));
 
@@ -3410,7 +3562,7 @@ mod tests {
                     Groups::fake_domain(None);
                     let lease = lease.expect("the wide domain must take a home");
                     assert_eq!(
-                        groups.groups()[lease.group()].home.get().copied(),
+                        groups.groups()[lease.group()].home(),
                         topology.domain_of(wide[0])
                     );
                 }

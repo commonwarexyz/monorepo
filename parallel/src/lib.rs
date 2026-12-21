@@ -1498,9 +1498,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
     /// host's last-level cache domains. A strategy built with [`Rayon::with_pool`] is one group
     /// that is never homed.
     ///
-    /// A group's home is the domain it requests its workers to run in. An unhomed group can take a
-    /// permanent home in the domain of a caller that finds it idle, when that domain allows a CPU
-    /// for each of its workers.
+    /// A group's home is the domain it requests its workers to run in. An idle group without a
+    /// home can take one in the caller's domain if it has a CPU there for each worker. Homes are
+    /// permanent except for those taken while a pool waits for a CPU share from [`RayonPools`].
     ///
     /// Parallel work submitted from outside the pool runs on one group or across the whole pool, as
     /// the policy learns per call site. Work on one group prefers the group homed in the caller's
