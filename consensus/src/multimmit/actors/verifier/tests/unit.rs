@@ -5,21 +5,27 @@ use crate::{
     multimmit::{
         actors::{
             util::WorkerPanicked,
-            verifier::{Config, Fatal, Message, Verifier, actor::deliver, votes::VerifiedVotes},
+            verifier::{
+                Config, Fatal, Mailbox, Message, Verifier,
+                actor::{Event, deliver},
+                scheduler::Lane,
+                verify,
+                votes::VerifiedVotes,
+            },
             voter::{self, Endpoints},
         },
         machine::{
             Generation, Issued, JobId, Observation, VerificationItem, VerificationTicket, VerifyJob,
         },
         mocks::{Committee, FnDsa},
-        types::{Artifact, ChainId},
+        types::{Artifact, ChainId, NoVote, SignedTransactionBlock},
     },
     types::{Participant, Round, View},
 };
 use commonware_cryptography::{Hasher, Sha256, ed25519};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Metrics as _, Runner as _, Supervisor as _, deterministic};
-use commonware_utils::sync::Mutex;
+use commonware_utils::{sync::Mutex, test_rng};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tracing::{Span, info_span};
 use tracing_subscriber::prelude::*;
@@ -28,7 +34,10 @@ type Digest = <Sha256 as Hasher>::Digest;
 
 type TestVerifier = Verifier<deterministic::Context, Sha256, FnDsa, Sequential, Sequential>;
 
-fn verifier(context: deterministic::Context, committee: &Committee<FnDsa>) -> TestVerifier {
+fn verifier(
+    context: deterministic::Context,
+    committee: &Committee<FnDsa>,
+) -> (TestVerifier, Mailbox<FnDsa, Digest>) {
     Verifier::new(
         context,
         Config {
@@ -39,7 +48,124 @@ fn verifier(context: deterministic::Context, committee: &Committee<FnDsa>) -> Te
             mailbox_size: NonZeroUsize::new(4).unwrap(),
         },
     )
-    .0
+}
+
+fn job(id: u64, artifacts: Vec<Artifact<FnDsa, Digest>>) -> VerifyJob<FnDsa, Digest> {
+    let job = JobId::new(id);
+    let items = artifacts
+        .into_iter()
+        .enumerate()
+        .map(|(index, artifact)| {
+            let ticket = VerificationTicket::new(
+                job,
+                artifact.id::<Sha256>(),
+                Observation::new(id, index as u32),
+            );
+            VerificationItem::new(ticket, Arc::new(artifact), Vec::new())
+        })
+        .collect();
+    VerifyJob::new(Issued::new(job, Generation::new(0)), items)
+}
+
+async fn assert_coalesced(
+    context: deterministic::Context,
+    committee: &Committee<FnDsa>,
+    lane: Lane,
+    cases: [(VerifyJob<FnDsa, Digest>, &[bool]); 2],
+) {
+    let (mut verifier, mailbox) = verifier(context.child("batcher"), committee);
+    let round = Round::new(committee.config.epoch(), View::new(1));
+    // Enqueue both before the first turn so the scheduler must pool them.
+    for (job, _) in &cases {
+        assert!(
+            mailbox
+                .verify(Span::none(), round, job.clone(), context.current())
+                .accepted()
+        );
+    }
+    let voter_context = context.child("voter");
+    let (voter, mut inbox) = voter::Mailbox::<ed25519::PublicKey, FnDsa, Digest>::new(
+        &voter_context,
+        &context,
+        NonZeroUsize::new(cases.len()).unwrap(),
+    );
+    let completions = voter.into_endpoints().completions;
+    let first = verifier.next().await.unwrap();
+    verifier.handle(first, &completions).unwrap();
+    let event = verifier.next().await.unwrap();
+    let Event::Completed((actual_lane, batch)) = &event else {
+        panic!("expected one coalesced batch");
+    };
+    assert_eq!(*actual_lane, Some(lane));
+    assert_eq!(batch.len(), cases.len());
+    verifier.handle(event, &completions).unwrap();
+    let mut rng = test_rng();
+    for (job, expected) in cases {
+        let completion = inbox.completions.try_recv().unwrap().completion;
+        assert_eq!(
+            completion,
+            verify::<Sha256, _>(&job, &mut rng, &committee.verifier, &Sequential)
+        );
+        let valid = completion
+            .verdicts()
+            .iter()
+            .map(|v| v.valid())
+            .collect::<Vec<_>>();
+        assert_eq!(valid, expected);
+    }
+}
+
+#[test]
+fn coalesced_votes_preserve_tickets_and_attribute_invalid_signatures() {
+    deterministic::Runner::default().start(|context| async move {
+        let committee = Committee::<FnDsa>::builder(40, 6).build();
+        let round = Round::new(committee.config.epoch(), View::new(1));
+        let vote =
+            |signer| Artifact::NoVote(committee.novote(Participant::new(signer), round.view()));
+        let forged = |signer| {
+            // Keep the signature decodable, but bind it to the wrong view.
+            let other = committee.novote(Participant::new(signer), View::new(2));
+            Artifact::NoVote(NoVote::new(round, other.attestation().clone()).unwrap())
+        };
+        assert_coalesced(
+            context,
+            &committee,
+            Lane::Vote,
+            [
+                (job(7, vec![vote(0), forged(1)]), &[true, false]),
+                (
+                    job(8, vec![forged(2), vote(3), vote(4)]),
+                    &[false, true, true],
+                ),
+            ],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn coalesced_bulk_skips_structural_da_votes_without_shifting_verdicts() {
+    deterministic::Runner::default().start(|context| async move {
+        let committee = Committee::<FnDsa>::builder(40, 6).build();
+        let chain = ChainId::new(0);
+        let valid = committee.signed_block(chain, Sha256::hash(&[b"valid"]));
+        let forged = SignedTransactionBlock::new(
+            committee.transaction_header(chain, Sha256::hash(&[b"other"])),
+            valid.attestation().clone(),
+        );
+        let da = |signer| {
+            Artifact::DaVote(committee.da_vote(Participant::new(signer), valid.header().clone()))
+        };
+        let first = job(7, vec![da(0), Artifact::TransactionBlock(forged)]);
+        let second = job(8, vec![Artifact::TransactionBlock(valid.clone()), da(1)]);
+        assert_coalesced(
+            context,
+            &committee,
+            Lane::Bulk,
+            [(first, &[true, false]), (second, &[true, true])],
+        )
+        .await;
+    });
 }
 
 /// Records the parent span name of every verifier worker span.
@@ -71,18 +197,9 @@ where
 fn verification_dispatch_wait_is_observed_when_first_polled() {
     deterministic::Runner::default().start(|context| async move {
         let committee = Committee::<FnDsa>::builder(40, 6).build();
-        let mut verifier = verifier(context.child("batcher"), &committee);
+        let (mut verifier, _) = verifier(context.child("batcher"), &committee);
         let artifact = Artifact::Vqc(committee.vqc(View::new(1)));
-        let id = JobId::new(0);
-        let ticket = VerificationTicket::new(id, artifact.id::<Sha256>(), Observation::new(0, 0));
-        let job = VerifyJob::new(
-            Issued::new(id, Generation::new(0)),
-            vec![VerificationItem::new(
-                ticket,
-                Arc::new(artifact),
-                Vec::new(),
-            )],
-        );
+        let job = job(0, vec![artifact]);
         let verification = verifier.verification(
             Sequential,
             Message {
@@ -132,7 +249,7 @@ fn verification_trace_levels_preserve_round_prerequisites() {
         tracing::subscriber::with_default(subscriber, || {
             deterministic::Runner::default().start(|context| async move {
                 let committee = Committee::<FnDsa>::builder(40, 6).build();
-                let mut verifier = verifier(context.child("batcher"), &committee);
+                let (mut verifier, _) = verifier(context.child("batcher"), &committee);
                 let proposal = committee.leader_block(View::new(1));
                 let bulk = Artifact::TransactionBlock(
                     committee.signed_block(ChainId::new(0), Sha256::hash(&[b"bulk"])),
@@ -155,20 +272,7 @@ fn verification_trace_levels_preserve_round_prerequisites() {
                 // child of the round span, and each completion hands the round span back.
                 let root = info_span!(parent: None, "test.round");
                 for (index, artifacts) in cases.into_iter().enumerate() {
-                    let id = JobId::new(index as u64);
-                    let items = artifacts
-                        .into_iter()
-                        .enumerate()
-                        .map(|(item, artifact)| {
-                            let ticket = VerificationTicket::new(
-                                id,
-                                artifact.id::<Sha256>(),
-                                Observation::new(item as u64, 0),
-                            );
-                            VerificationItem::new(ticket, Arc::new(artifact), Vec::new())
-                        })
-                        .collect();
-                    let job = VerifyJob::new(Issued::new(id, Generation::new(0)), items);
+                    let job = job(index as u64, artifacts);
                     let before = spans.0.lock().len();
                     let (completion_parent, result) = verifier
                         .verification(

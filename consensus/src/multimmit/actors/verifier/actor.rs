@@ -203,6 +203,14 @@ where
         Ok(())
     }
 
+    fn worker_rng(&mut self) -> StdRng {
+        let master = self.rng.get_or_insert_with(|| {
+            let mut rng_ctx = self.context.child("rng");
+            StdRng::from_rng(&mut rng_ctx)
+        });
+        StdRng::from_rng(master)
+    }
+
     fn verification_batch<St: Strategy>(
         &mut self,
         strategy: St,
@@ -238,11 +246,7 @@ where
         let verified_votes = Arc::clone(&self.verified_votes);
         let metrics = Arc::clone(&self.metrics);
         let clock = Arc::clone(&self.context);
-        let master = self.rng.get_or_insert_with(|| {
-            let mut rng_ctx = self.context.child("rng");
-            StdRng::from_rng(&mut rng_ctx)
-        });
-        let mut rng = StdRng::from_rng(master);
+        let mut rng = self.worker_rng();
         futures::future::Either::Right(async move {
             let submitted = clock.current();
             let mut spans = Vec::with_capacity(pending.len());
@@ -257,7 +261,7 @@ where
             let (_, outcome) = offload(strategy, weight, worker, move |strategy: St| {
                 queue.observe_between(submitted, clock.current());
                 let timer = metrics.kinds[kind].latency.timer(clock.as_ref());
-                let completions = verify_many::<H, _, _>(&jobs, &mut rng, &scheme, &strategy);
+                let completions = verify_many::<H, _>(&jobs, &mut rng, &scheme, &strategy);
                 if has_vote {
                     let mut cache = verified_votes.lock();
                     for ((job, completion), round) in jobs.iter().zip(&completions).zip(&rounds) {
@@ -332,11 +336,7 @@ where
         let verified_votes = Arc::clone(&self.verified_votes);
         let metrics = Arc::clone(&self.metrics);
         let clock = Arc::clone(&self.context);
-        let master = self.rng.get_or_insert_with(|| {
-            let mut rng_ctx = self.context.child("rng");
-            StdRng::from_rng(&mut rng_ctx)
-        });
-        let mut rng = StdRng::from_rng(master);
+        let mut rng = self.worker_rng();
         async move {
             let submitted = clock.current();
             dispatch.observe_between(issued_at, submitted);
@@ -351,7 +351,7 @@ where
                     }
                     observe_transcripts(&metrics, &job);
                 }
-                let completion = verify::<H, _, _>(&job, &mut rng, &scheme, &strategy);
+                let completion = verify::<H, _>(&job, &mut rng, &scheme, &strategy);
                 if has_vote {
                     verified_votes.lock().record_job(
                         &job,

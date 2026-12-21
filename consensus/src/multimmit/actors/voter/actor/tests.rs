@@ -707,7 +707,7 @@ fn blocking_wait_admits_ready_inputs_in_priority_order() {
         driver.timers.set_heartbeat(now);
         let job = verification_job(&committee, driver.tasks.generation(), 4321);
         let completion =
-            verify::<Sha256, _, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
+            verify::<Sha256, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
         assert!(
             completions
                 .completed(Completed {
@@ -896,7 +896,7 @@ fn critical_verification_resumes_in_order_and_stale_completions_keep_live_permit
         for (issuer, id) in [(Generation::new(generation.get() + 1), 1), (generation, 3)] {
             let job = verification_job(&committee, issuer, id);
             let completion =
-                verify::<Sha256, _, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
+                verify::<Sha256, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
             driver
                 .handle_runtime_event(RuntimeEvent::Verification(Completed {
                     span: Span::none(),
@@ -1136,7 +1136,7 @@ impl Startup<'_> {
                         machine.enqueue(Input::TimerFired(timer)).unwrap();
                     }
                     Capability::Verify(job) => {
-                        let completion = verify::<Sha256, _, _>(
+                        let completion = verify::<Sha256, _>(
                             &job,
                             &mut test_rng(),
                             &self.committee.verifier,

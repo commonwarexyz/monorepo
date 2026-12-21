@@ -16,7 +16,6 @@ use crate::{
 };
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
-use commonware_utils::Array;
 use rand_core::CryptoRng;
 use std::sync::Arc;
 
@@ -33,70 +32,52 @@ struct Derivations<S: Scheme, H: Hasher> {
 /// Executes `job` and returns its completion.
 ///
 /// V-QC and L-QC verdicts also require a coherent application-block ancestry transcript.
-pub(crate) fn verify<H, P, S>(
+pub(crate) fn verify<H: Hasher, S: Scheme>(
     job: &VerifyJob<S, H::Digest>,
     rng: &mut impl CryptoRng,
     scheme: &Generic<S>,
     strategy: &impl Strategy,
-) -> VerificationCompletion<S, H::Digest>
-where
-    H: Hasher,
-    P: Array,
-    S: Scheme<Name = P>,
-{
-    let verdicts = batch_verdicts::<H, P, S>(core::slice::from_ref(job), rng, scheme, strategy);
-    complete::<H, P, S>(job, verdicts.into_iter(), rng, scheme, strategy)
+) -> VerificationCompletion<S, H::Digest> {
+    let verdicts = batch_verdicts::<H, S>(core::slice::from_ref(job), rng, scheme, strategy);
+    complete::<H, S>(job, &mut verdicts.into_iter(), rng, scheme, strategy)
 }
 
 /// Pools cryptographic checks across jobs. Ticket indices, derivations and DA conflicts
 /// belong to the originating job and are evaluated only against that job's inputs.
-pub(super) fn verify_many<H, P, S>(
+pub(super) fn verify_many<H: Hasher, S: Scheme>(
     jobs: &[VerifyJob<S, H::Digest>],
     rng: &mut impl CryptoRng,
     scheme: &Generic<S>,
     strategy: &impl Strategy,
-) -> Vec<VerificationCompletion<S, H::Digest>>
-where
-    H: Hasher,
-    P: Array,
-    S: Scheme<Name = P>,
-{
-    let mut verdicts = batch_verdicts::<H, P, S>(jobs, rng, scheme, strategy).into_iter();
+) -> Vec<VerificationCompletion<S, H::Digest>> {
+    let mut verdicts = batch_verdicts::<H, S>(jobs, rng, scheme, strategy).into_iter();
     jobs.iter()
-        .map(|job| {
-            let results = verdicts.by_ref().take(job.items().len());
-            complete::<H, P, S>(job, results, rng, scheme, strategy)
-        })
+        .map(|job| complete::<H, S>(job, &mut verdicts, rng, scheme, strategy))
         .collect()
 }
 
-fn complete<H, P, S>(
+fn complete<H: Hasher, S: Scheme>(
     job: &VerifyJob<S, H::Digest>,
-    authentications: impl Iterator<Item = Authentication<H>>,
+    authentications: &mut impl Iterator<Item = Authentication<H>>,
     rng: &mut impl CryptoRng,
     scheme: &Generic<S>,
     strategy: &impl Strategy,
-) -> VerificationCompletion<S, H::Digest>
-where
-    H: Hasher,
-    P: Array,
-    S: Scheme<Name = P>,
-{
+) -> VerificationCompletion<S, H::Digest> {
     let items = job.items();
     let mut derivations = Derivations::<S, H> {
         vqcs: Vec::new(),
         lqcs: Vec::new(),
         da_equivocators: Vec::new(),
     };
-    let verdicts = authentications
-        .zip(items)
+    let verdicts = items
+        .iter()
         .enumerate()
-        .map(|(index, (authentication, item))| {
-            let Ok(votes) = authentication else {
-                return Verdict::new(item.ticket(), false);
-            };
+        .map(|(index, item)| {
             let valid = match item.artifact() {
                 Artifact::DaVote(vote) => {
+                    if !scheme.precheck_da_vote(vote) {
+                        return Verdict::new(item.ticket(), false);
+                    }
                     if let Some(signer) = da_equivocator(
                         &mut *rng,
                         scheme,
@@ -109,13 +90,18 @@ where
                     }
                     true
                 }
-                artifact => validate_certificate(
-                    scheme.codec_config(),
-                    index,
-                    artifact,
-                    votes,
-                    &mut derivations,
-                ),
+                artifact => authentications
+                    .next()
+                    .expect("one authentication per non-DA-vote item")
+                    .is_ok_and(|votes| {
+                        validate_certificate(
+                            scheme.codec_config(),
+                            index,
+                            artifact,
+                            votes,
+                            &mut derivations,
+                        )
+                    }),
             };
             Verdict::new(item.ticket(), valid)
         })
@@ -129,37 +115,32 @@ where
     )
 }
 
-/// Checks all items in job order.
+/// Authenticate all items except DA votes, in job order. `complete` checks DA votes
+/// in place so the batch needs neither placeholder verdicts nor a scatter index.
 ///
 /// The producer verifies the assembled DA certificate. If that signature check fails, it
 /// verifies the votes individually to identify invalid shares. Checking just the structure
 /// here avoids verifying each share twice on the successful path.
-fn batch_verdicts<H, P, S>(
+fn batch_verdicts<H: Hasher, S: Scheme>(
     jobs: &[VerifyJob<S, H::Digest>],
     rng: &mut impl CryptoRng,
     scheme: &Generic<S>,
     strategy: &impl Strategy,
-) -> Vec<Authentication<H>>
-where
-    H: Hasher,
-    P: Array,
-    S: Scheme<Name = P>,
-{
+) -> Vec<Authentication<H>> {
     let count = jobs.iter().map(|job| job.items().len()).sum();
-    let mut valid = Vec::with_capacity(count);
-    let mut batched = Vec::with_capacity(count);
     let mut artifacts = Vec::with_capacity(count);
-    let mut known = Vec::with_capacity(count);
-    for (index, item) in jobs.iter().flat_map(VerifyJob::items).enumerate() {
-        if let Artifact::DaVote(vote) = item.artifact() {
-            valid.push(scheme.precheck_da_vote(vote).then_some(None).ok_or(()));
+    let mut known = Vec::new();
+    for item in jobs.iter().flat_map(VerifyJob::items) {
+        if matches!(item.artifact(), Artifact::DaVote(_)) {
             continue;
         }
-
-        // The batch verdict replaces this placeholder.
-        valid.push(Err(()));
-        batched.push(index);
         artifacts.push(item.artifact());
+        // The scheme treats absent trailing entries as empty. Pure vote jobs
+        // never need to allocate a parallel array of empty evidence lists.
+        if item.known().is_empty() {
+            continue;
+        }
+        known.resize_with(artifacts.len() - 1, Vec::new);
         known.push(
             item.known()
                 .iter()
@@ -174,17 +155,11 @@ where
                 .collect::<Vec<_>>(),
         );
     }
-    let known = known.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    if !artifacts.is_empty() {
-        for (position, verdict) in scheme
-            .verify_artifacts_expanded::<_, H, H::Digest>(rng, &artifacts, &known, strategy)
-            .into_iter()
-            .enumerate()
-        {
-            valid[batched[position]] = verdict;
-        }
+    if artifacts.is_empty() {
+        return Vec::new();
     }
-    valid
+    let known = known.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    scheme.verify_artifacts_expanded::<_, H, H::Digest>(rng, &artifacts, &known, strategy)
 }
 
 /// DA votes can complete inline when there is no evidence to authenticate.
@@ -237,19 +212,14 @@ fn conflicting<S: Scheme, D: Digest>(vote: &DaVote<S, D>, other: &DaVote<S, D>) 
 ///
 /// A conflicting share has the same signer, chain, and height but another header. Candidates are
 /// the shares `vote`'s item already knew, then the shares of `earlier` items in job order.
-fn da_equivocator<P, S, D>(
+fn da_equivocator<S: Scheme, D: Digest>(
     rng: &mut impl CryptoRng,
     scheme: &Generic<S>,
     vote: &DaVote<S, D>,
     known: &[Arc<Artifact<S, D>>],
     earlier: &[VerificationItem<S, D>],
     strategy: &impl Strategy,
-) -> Option<Participant>
-where
-    P: Array,
-    S: Scheme<Name = P>,
-    D: Digest,
-{
+) -> Option<Participant> {
     let prior = known
         .iter()
         .chain(earlier.iter().map(VerificationItem::shared_artifact))
@@ -338,8 +308,8 @@ mod tests {
     }
 
     /// Returns a job over `shares`, each item knowing the shares paired with it.
-    fn job(shares: Vec<(Vote, Vec<Vote>)>) -> VerifyJob<FnDsa, Sha256Digest> {
-        let job = JobId::new(1);
+    fn job(id: u64, shares: Vec<(Vote, Vec<Vote>)>) -> VerifyJob<FnDsa, Sha256Digest> {
+        let job = JobId::new(id);
         let items = shares
             .into_iter()
             .enumerate()
@@ -348,7 +318,7 @@ mod tests {
                 let ticket = VerificationTicket::new(
                     job,
                     artifact.id::<Sha256>(),
-                    Observation::new(1, index as u32),
+                    Observation::new(id, index as u32),
                 );
                 let known = known
                     .into_iter()
@@ -363,7 +333,7 @@ mod tests {
     fn equivocators(job: &VerifyJob<FnDsa, Sha256Digest>) -> Vec<Option<Participant>> {
         let committee = committee();
         let mut completion =
-            verify::<Sha256, _, _>(job, &mut test_rng(), &committee.verifier, &Sequential);
+            verify::<Sha256, _>(job, &mut test_rng(), &committee.verifier, &Sequential);
         assert!(completion.verdicts().iter().all(|verdict| verdict.valid()));
         (0..job.items().len())
             .map(|index| completion.take_da_equivocator(index))
@@ -376,16 +346,14 @@ mod tests {
         let first = share(&committee, 0, b"first");
         let second = share(&committee, 0, b"second");
         let jobs = [
-            job(vec![(first.clone(), vec![])]),
-            job(vec![(second, vec![]), (first, vec![])]),
+            job(1, vec![(first.clone(), vec![])]),
+            job(2, vec![(second, vec![]), (first, vec![])]),
         ];
         let mut rng = test_rng();
-        let results =
-            verify_many::<Sha256, _, _>(&jobs, &mut rng, &committee.verifier, &Sequential);
+        let results = verify_many::<Sha256, _>(&jobs, &mut rng, &committee.verifier, &Sequential);
         assert_eq!(results.len(), jobs.len());
         for (job, mut actual) in jobs.iter().zip(results) {
-            let mut expected =
-                verify::<Sha256, _, _>(job, &mut rng, &committee.verifier, &Sequential);
+            let mut expected = verify::<Sha256, _>(job, &mut rng, &committee.verifier, &Sequential);
             assert_eq!(actual.issued(), job.issued());
             assert_eq!(actual.verdicts(), expected.verdicts());
             for index in 0..job.items().len() {
@@ -440,12 +408,15 @@ mod tests {
     #[test]
     fn a_conflicting_share_is_charged_to_the_later_item() {
         let committee = committee();
-        let job = job(vec![
-            (share(&committee, 1, b"first"), Vec::new()),
-            (share(&committee, 2, b"second"), Vec::new()),
-            (share(&committee, 1, b"second"), Vec::new()),
-            (share(&committee, 1, b"first"), Vec::new()),
-        ]);
+        let job = job(
+            1,
+            vec![
+                (share(&committee, 1, b"first"), Vec::new()),
+                (share(&committee, 2, b"second"), Vec::new()),
+                (share(&committee, 1, b"second"), Vec::new()),
+                (share(&committee, 1, b"first"), Vec::new()),
+            ],
+        );
 
         // Signer 2 never conflicts, and a repeated header is not a conflict.
         let signer = Some(Participant::new(1));
@@ -455,16 +426,19 @@ mod tests {
     #[test]
     fn a_known_conflicting_share_proves_equivocation_on_the_first_item() {
         let committee = committee();
-        let job = job(vec![
-            (
-                share(&committee, 1, b"first"),
-                vec![share(&committee, 1, b"second")],
-            ),
-            (
-                share(&committee, 2, b"first"),
-                vec![share(&committee, 1, b"second")],
-            ),
-        ]);
+        let job = job(
+            1,
+            vec![
+                (
+                    share(&committee, 1, b"first"),
+                    vec![share(&committee, 1, b"second")],
+                ),
+                (
+                    share(&committee, 2, b"first"),
+                    vec![share(&committee, 1, b"second")],
+                ),
+            ],
+        );
 
         // A known share from another signer does not implicate this one.
         assert_eq!(equivocators(&job), [Some(Participant::new(1)), None]);

@@ -208,7 +208,7 @@ impl<S: Suite> Fixture<S> {
         let job = observed.verify_job();
         let count = job.items().len();
         let verified = machine
-            .step(Input::Verified(verify::<Sha256, _, _>(
+            .step(Input::Verified(verify::<Sha256, _>(
                 &job,
                 &mut test_rng(),
                 &self.verifier,
@@ -895,7 +895,7 @@ fn assert_reused_application_digest_is_accepted(
             _ => None,
         })
         .unwrap();
-    let completion = verify::<Sha256, _, _>(
+    let completion = verify::<Sha256, _>(
         verification,
         &mut test_rng(),
         &fixture.verifier,

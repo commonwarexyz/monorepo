@@ -126,7 +126,7 @@ impl<'a> CoreDriver<'a> {
                     return;
                 }
                 let completion =
-                    verify::<Sha256, _, _>(&job, &mut test_rng(), self.verifier, &Sequential);
+                    verify::<Sha256, _>(&job, &mut test_rng(), self.verifier, &Sequential);
                 core.enqueue(Input::Verified(completion))
                     .expect("Core must accept the verification");
             }
