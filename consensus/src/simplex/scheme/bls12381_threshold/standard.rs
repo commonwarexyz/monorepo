@@ -74,8 +74,23 @@
 //! signs::<CertificateVerifier<MinSig>>();
 //! ```
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography::impl_certificate_bls12381_threshold;
-use commonware_utils::N3f1;
+use crate::simplex::{
+    scheme::{CertificateVerifier as SimplexVerifier, Namespace},
+    types::Subject,
+};
+use commonware_cryptography::{
+    Digest, bls12381::primitives::variant::Variant, impl_certificate_bls12381_threshold,
+};
+use commonware_utils::{Array, N3f1};
 
 impl_certificate_bls12381_threshold!(Subject<'a, D>, Namespace, N3f1);
+
+impl<D: Digest, N: Array, V: Variant> SimplexVerifier<D> for Scheme<N, V> {
+    #[commonware_macros::stability(ALPHA)]
+    const TRANSFERABLE: bool = true;
+}
+
+impl<D: Digest, V: Variant> SimplexVerifier<D> for CertificateVerifier<V> {
+    #[commonware_macros::stability(ALPHA)]
+    const TRANSFERABLE: bool = true;
+}

@@ -80,8 +80,8 @@ struct Inner<D: Digest, B> {
 /// The lock-in broadcast keeps the selected block in [`latest`](Self::latest) so the next
 /// proposal can build on it while marshal is still storing it.
 ///
-/// [`claim`](Self::claim) drops a gate when certification claims its round for another
-/// block, and [`retain_after`](Self::retain_after) drops it once consensus finalizes its
+/// [`claim_with`](Self::claim_with) drops sibling gates when `unique_notarization_per_view` is
+/// true, and [`retain_after`](Self::retain_after) drops a gate once consensus finalizes its
 /// round or a later one.
 #[derive(Clone)]
 pub(crate) struct Gates<D: Digest, B> {
@@ -161,7 +161,7 @@ impl<D: Digest, B: Clone> Gates<D, B> {
     /// The flag tells the relay to skip sending a block already sent or staged at or below
     /// the cutoff. Taking the proposal marks `(round, digest)` as sent.
     ///
-    /// Lock-in and [`claim`](Self::claim) consume the same entry. In Simplex the leader
+    /// Lock-in and [`claim_with`](Self::claim_with) consume the same entry. In Simplex the leader
     /// locks in its proposal before publishing the vote peers need to notarize it, so
     /// certification follows lock-in.
     pub(crate) fn take_staged(&self, round: Round, digest: D) -> Option<(Staged<B>, bool)> {
@@ -225,13 +225,16 @@ impl<D: Digest, B: Clone> Gates<D, B> {
     /// that `persist` receives here or that the lock-in broadcast already took. A later stage
     /// of the same block only leaves entries that pruning discards.
     ///
-    /// Consensus certifies at most one block per round, so the gates registered for the
-    /// round's other blocks can never be claimed. Dropping them here closes their senders, so
-    /// the tasks behind them can stop.
-    pub(crate) fn claim(
+    /// When `unique_notarization_per_view` is true (consensus permits at most one notarized
+    /// block per view), gates registered for other blocks of `round` are dropped immediately so
+    /// their tasks can stop. When `unique_notarization_per_view` is false (consensus can
+    /// notarize and certify multiple payloads in one view), sibling gates remain until claimed
+    /// or pruned by [`retain_after`](Self::retain_after).
+    pub(crate) fn claim_with(
         &self,
         round: Round,
         digest: D,
+        unique_notarization_per_view: bool,
         persist: impl FnOnce(B, oneshot::Sender<Handle<()>>),
     ) -> Option<oneshot::Receiver<GateOutcome>> {
         let (gate, staged) = {
@@ -247,10 +250,12 @@ impl<D: Digest, B: Clone> Gates<D, B> {
                 inner.proposals.remove(&(round, digest)),
             );
 
-            // No certification can claim the round's other gates.
-            inner
-                .certifications
-                .retain(|(gate_round, _), _| *gate_round != round);
+            if unique_notarization_per_view {
+                // No certification can claim the round's other gates.
+                inner
+                    .certifications
+                    .retain(|(gate_round, _), _| *gate_round != round);
+            }
             claimed
         };
         if let Some(Staged { block, ack }) = staged {
@@ -782,7 +787,7 @@ mod tests {
             // stays pending, so only the first stage can resolve a gate.
             let mut restage = Box::pin(gates.stage(round(1), digest, 7, |_| {}, "test"));
             let gate = gates
-                .claim(round(1), digest, |block, ack| {
+                .claim_with(round(1), digest, true, |block, ack| {
                     assert_eq!(block, 7);
                     assert!((&mut restage).now_or_never().is_none());
                     ack.send_lossy(Handle::ready(Ok(())));
@@ -833,7 +838,7 @@ mod tests {
 
         // Certification claims round 2 for the certified block. No proposal is staged, so the
         // persist closure must not run.
-        let gate = gates.claim(round(2), certified, |_, _| {
+        let gate = gates.claim_with(round(2), certified, true, |_, _| {
             unreachable!("a claim must not persist a proposal that was never staged")
         });
 
@@ -949,7 +954,7 @@ mod tests {
             // Certification claims a block that a prepare broadcast sent.
             assert_eq!(stage(2).await.expect("digest published"), digest);
             assert!(gates.send_staged(round(2), digest).is_some());
-            gates.claim(round(2), digest, |_, ack| {
+            gates.claim_with(round(2), digest, true, |_, ack| {
                 ack.send_lossy(Handle::ready(Ok(())));
             });
             assert_eq!(stage(2).await.expect("digest published"), digest);

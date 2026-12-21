@@ -95,6 +95,13 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 ///         Epoch;
 ///         Threshold => bls12381_threshold::standard::CertificateVerifier<MinSig>,
 ///     );
+///
+///     impl<D: commonware_cryptography::Digest>
+///         commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
+///     {
+///         #[commonware_macros::stability(ALPHA)]
+///         const TRANSFERABLE: bool = true;
+///     }
 /// }
 ///
 /// mod after {
@@ -106,6 +113,13 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 ///         FnDsa => FnDsa,
 ///         Rekeyed => FnDsa,
 ///     );
+///
+///     impl<D: commonware_cryptography::Digest>
+///         commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
+///     {
+///         #[commonware_macros::stability(ALPHA)]
+///         const TRANSFERABLE: bool = true;
+///     }
 /// }
 ///
 /// type StandardMarshal = Mailbox<before::Verifier, Standard<Block>, PublicKey>;
@@ -132,6 +146,13 @@ pub mod committees {
         FnDsa => FnDsa,
         Rekeyed => FnDsa,
     );
+
+    impl<D: commonware_cryptography::Digest>
+        commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
+    {
+        #[commonware_macros::stability(ALPHA)]
+        const TRANSFERABLE: bool = true;
+    }
 }
 
 /// Who signs the certificates of an epoch: a certificate scheme over one set of validator keys.

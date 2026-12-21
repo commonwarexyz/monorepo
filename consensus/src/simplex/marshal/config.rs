@@ -33,10 +33,17 @@ pub enum Start<S: Verifier, C: Digest, B> {
     Anchor(B),
     /// Start from a finalized commitment.
     ///
-    /// If the round is still uncovered, marshal verifies the finalization. When its
-    /// block is missing, a gap-free chain from the processed height through a later
-    /// finalization can prove that the block was already processed. Marshal checks
-    /// again as blocks and finalizations arrive.
+    /// If the round is still uncovered, marshal verifies the finalization for a transferable
+    /// scheme. With a non-transferable scheme, marshal trusts the floor, logs a warning and
+    /// skips the provider lookup. Supply the floor from a trusted source. A false floor can
+    /// redirect sync to another chain. Use the block's true round. A round that is too high
+    /// permanently denies round-bound fetches at or below it.
+    ///
+    /// If the floor block is missing, marshal checks whether it has every block from the next
+    /// delivery through a finalization in a later round. If so, the missing block must be at or
+    /// below the processed height. Marshal covers the requested round without advancing the
+    /// processed height. Otherwise, it waits for the block or a newer floor and checks again
+    /// as blocks and finalizations arrive.
     Floor(Finalization<S, C>),
 }
 
