@@ -51,12 +51,11 @@ where
     pub(crate) scheme: Generic<S>,
     /// Execution strategy for bulk CPU-heavy cryptography.
     ///
-    /// Carries data-availability certificate recovery, the one class of assembly the round does
-    /// not wait on.
+    /// Carries DA certificate recovery, the one kind of assembly no round waits on.
     pub(crate) strategy: T,
     /// Execution strategy for view-critical CPU-heavy cryptography.
     ///
-    /// Carries local signing and V-QC, L-QC, and nullification assembly: the work between a
+    /// Carries local signing and V-QC, L-QC, and nullification assembly. This work sits between a
     /// quorum arriving and the artifact it authorizes leaving this replica.
     pub(crate) critical_strategy: C,
     /// The attached application automaton.
@@ -118,8 +117,8 @@ pub(crate) struct VoterLimits {
     pub(crate) retry_initial: Duration,
     /// Maximum publication retry backoff.
     pub(crate) retry_ceiling: Duration,
-    /// Recent peer activity window for early leader timeouts; `None` disables the policy.
-    /// Must exceed the publication retry ceiling.
+    /// Recent peer activity window for early leader timeouts, or `None` to disable the policy.
+    /// It must exceed the publication retry ceiling.
     pub(crate) skip_timeout: Option<Duration>,
     /// Interval between Relay refreshes, periodic metrics, and producer-stall checks.
     pub(crate) heartbeat: Duration,
@@ -136,7 +135,7 @@ impl VoterLimits {
     /// Derives the voter's policy from `profile`'s view timeout and early-timeout window.
     ///
     /// Publication retries start at an eighth of the view timeout and back off to
-    /// [`RETRY_CEILING_VIEWS`] view timeouts; the heartbeat runs every [`HEARTBEAT_VIEWS`] view
+    /// [`RETRY_CEILING_VIEWS`] view timeouts. The heartbeat runs every [`HEARTBEAT_VIEWS`] view
     /// timeouts. `checkpoint_interval` sets how many acknowledged journal events separate two
     /// checkpoint snapshots.
     pub(crate) fn from_profile<D: Digest>(
@@ -163,6 +162,7 @@ mod tests {
 
     #[test]
     fn each_chain_validates_within_its_own_pipeline_window() {
+        // A chain's width is its own pipeline window, capped by the verification batch.
         let mut limits = vec![PathLimits::new(2, 1); 6];
         limits[1] = PathLimits::new(0, 0).with_pipeline_window(32).unwrap();
         let profile = Harness::validator(5)

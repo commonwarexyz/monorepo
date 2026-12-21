@@ -8,9 +8,9 @@ use std::time::{Duration, SystemTime};
 /// A view timer fires immediately for a leader that has been silent for the activity window,
 /// unless too few peers are active to judge silence.
 pub(crate) struct PeerActivity {
-    /// Last admitted observation per participant; empty on restart.
+    /// Last admitted observation per participant. It starts empty after a restart.
     last: Vec<Option<SystemTime>>,
-    /// This replica, which always counts as active.
+    /// This replica. It always counts as active.
     local: Option<Participant>,
     /// The activity window, or `None` when the policy is disabled.
     window: Option<Duration>,
@@ -41,7 +41,8 @@ impl PeerActivity {
         }
     }
 
-    /// Returns true for local or recently observed participants, or without an active quorum.
+    /// Returns true for this replica and recently observed participants, and for every participant
+    /// while the policy is disabled or fewer than `quorum` participants are active.
     pub(crate) fn is_active(&self, participant: Participant, now: SystemTime) -> bool {
         let Some(window) = self.window else {
             return true;
@@ -61,6 +62,7 @@ impl PeerActivity {
 mod tests {
     use super::*;
 
+    /// How long an observation keeps a peer active.
     const WINDOW: Duration = Duration::from_secs(1);
 
     fn at(millis: u64) -> SystemTime {
@@ -73,7 +75,7 @@ mod tests {
         let mut activity = PeerActivity::new(4, Some(local), Some(WINDOW), 3);
         let now = at(5_000);
 
-        // Without an active quorum, silence does not count against anyone.
+        // Below an active quorum, silence counts against no one.
         assert!(activity.is_active(Participant::new(3), now));
 
         activity.observe(Participant::new(1), now);

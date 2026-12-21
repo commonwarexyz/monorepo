@@ -25,6 +25,12 @@ use commonware_runtime::{
 };
 use commonware_utils::test_rng;
 use std::time::Duration;
+
+/// Runs one inactivity scenario and returns the node once it is in `target_view`.
+///
+/// Each of `active_peers` sends one message. With `expire`, that activity ages past the skip
+/// timeout. Views below `target_view` are then nullified, and the timer of `target_view` must fire
+/// early exactly when `expected_early` holds.
 async fn inactivity_timeout_scenario(
     context: &DeterministicContext,
     active_peers: &[usize],
@@ -52,13 +58,15 @@ async fn inactivity_timeout_scenario(
         "cold startup must retain the ordinary deadline"
     );
 
+    // Active peers announce themselves over the transport.
     let mut peers = Vec::new();
     for peer in 1..6 {
         peers.push(node.peer(peer, 1).await);
     }
     for &peer in active_peers {
         let (sender, _) = &mut peers[peer - 1];
-        // Every payload names participant two; only transport identities count as activity.
+
+        // Every payload names participant two. Only transport identities count as activity.
         sender.send(
             Recipients::One(node.me.clone()),
             node.envelope(ConsensusMessage::<FnDsa, Sha256Digest>::NoVote(
@@ -72,6 +80,8 @@ async fn inactivity_timeout_scenario(
     if expire {
         context.sleep(Duration::from_secs(3)).await;
     }
+
+    // Nullify every view below `target_view`.
     let (mut certificates, _receiver) = node.peer(1, 2).await;
     for view in 1..target_view {
         certificates.send(
@@ -86,6 +96,9 @@ async fn inactivity_timeout_scenario(
             context.sleep(Duration::from_millis(1)).await;
         }
     }
+
+    // The timer of `target_view` fires at once exactly when its leader looks inactive, and an
+    // early timeout publishes both NoVote and Nullify.
     context.sleep(Duration::from_millis(50)).await;
     let inspection = node.inspect().await;
     assert_eq!(inspection.view(), View::new(target_view));
@@ -101,7 +114,7 @@ async fn inactivity_timeout_scenario(
                 context,
                 deadline,
                 peers[0].1.recv(),
-                "early timeout did not publish both shares",
+                "an early timeout must publish both shares",
             )
             .await
             .unwrap();
@@ -160,6 +173,8 @@ fn inactivity_timeout_never_skips_the_local_leader() {
 fn inactivity_timeout_revived_leader_keeps_its_next_deadline() {
     DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
         let mut node = inactivity_timeout_scenario(&context, &[1, 3, 4, 5], false, 2, true).await;
+
+        // After the silent leader revives, the node reaches view 8 with its view timer armed.
         let (mut revived, _receiver) = node.peer(2, 0).await;
         revived.send(
             Recipients::One(node.me.clone()),
@@ -214,6 +229,9 @@ fn inactivity_timeout_recovery_starts_without_peer_history() {
         })
         .start(&context)
         .await;
+
+        // Recovery starts without peer history, so the recovered view keeps its ordinary
+        // deadline.
         context.sleep(Duration::from_millis(50)).await;
         assert_eq!(node.inspect().await.view(), View::new(2));
         let metrics = context.encode();
@@ -252,15 +270,15 @@ fn timeout_signs_and_broadcasts_an_atomic_novote_nullify_batch() {
                 &context,
                 deadline,
                 consensus_rx.recv(),
-                "timeout did not emit the atomic NoVote/Nullify batch",
+                "the timeout must emit the atomic NoVote and Nullify batch",
             )
             .await
-            .expect("network stays up");
+            .expect("the network must stay up");
             let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical envelope");
+            .expect("the node must emit canonical envelopes");
             match envelope.into_payload() {
                 ConsensusMessage::NoVote(vote) => {
                     assert!(node.committee.verifier.verify_novote(
@@ -283,8 +301,8 @@ fn timeout_signs_and_broadcasts_an_atomic_novote_nullify_batch() {
             }
         }
 
-        // The remaining threshold shares recover and durably forward one certificate.
-        let view = nullified_view.expect("the timeout emitted a nullify share");
+        // Complete the quorum and check that the node durably forwards the nullification.
+        let view = nullified_view.expect("the timeout must emit a nullify share");
         for signer in 1..node.committee.codec().nullification_quorum() {
             consensus_tx.send(
                 Recipients::One(node.me.clone()),
@@ -302,15 +320,15 @@ fn timeout_signs_and_broadcasts_an_atomic_novote_nullify_batch() {
                 &context,
                 deadline,
                 certificate_rx.recv(),
-                "nullification shares did not produce a certificate",
+                "nullification shares must produce a certificate",
             )
             .await
-            .expect("network stays up");
+            .expect("the network must stay up");
             let envelope = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical envelope");
+            .expect("the node must emit canonical envelopes");
             if matches!(
                 envelope.into_payload(),
                 CertificateMessage::Nullification(_)
@@ -318,6 +336,7 @@ fn timeout_signs_and_broadcasts_an_atomic_novote_nullify_batch() {
                 break;
             }
         }
+
         // The certificate leaves the process when its forwarding stages, so the durable
         // counter lands on the barrier acknowledgement that follows the wire message.
         let deadline = context.current() + Duration::from_secs(1);
@@ -331,7 +350,7 @@ fn timeout_signs_and_broadcasts_an_atomic_novote_nullify_batch() {
             }
             assert!(
                 context.current() < deadline,
-                "durable nullification forwarding was not counted: {metrics}"
+                "durable nullification forwarding must be counted: {metrics}"
             );
             context.sleep(Duration::from_millis(10)).await;
         };
@@ -340,7 +359,7 @@ fn timeout_signs_and_broadcasts_an_atomic_novote_nullify_batch() {
                 line.starts_with("primary_voter_nullification_recovery_latency_count ")
                     && line.ends_with(" 1")
             }),
-            "nullification recovery latency was not observed: {metrics}"
+            "nullification recovery latency must be observed: {metrics}"
         );
     });
 }

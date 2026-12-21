@@ -13,7 +13,7 @@ use std::{
     time::SystemTime,
 };
 
-/// Why one decoded message was dropped before verification.
+/// Why one decoded group was dropped before buffering.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum DropReason {
     /// The destination lane reached its item or byte bound.
@@ -27,7 +27,7 @@ pub(super) enum DropReason {
 pub(super) enum LaneId {
     /// The global latency-sensitive consensus lane.
     Consensus,
-    /// The certificate plane lane.
+    /// The certificate-plane lane.
     Certificate,
     /// One producer-chain data lane.
     Data(usize),
@@ -44,7 +44,7 @@ impl LaneId {
     }
 }
 
-/// One buffered artifact and its canonical encoded length, measured once at admission.
+/// One buffered artifact and its canonical encoded length, computed once at admission.
 pub(super) struct Entry<S: Scheme, D: Digest> {
     artifact: IdentifiedArtifact<S, D>,
     bytes: usize,
@@ -57,9 +57,11 @@ impl<S: Scheme, D: Digest> Entry<S, D> {
     }
 }
 
-/// An indivisible parent+proposal pair or one artifact.
+/// An indivisible parent-and-proposal pair, or one artifact.
 pub(super) struct Group<S: Scheme, D: Digest> {
+    /// The only artifact, or the parent certificate of a pair.
     first: Entry<S, D>,
+    /// The proposal that follows the parent in a pair.
     second: Option<Box<Entry<S, D>>>,
     /// When the network message carrying the group arrived at the ingress actor.
     received_at: SystemTime,
@@ -91,7 +93,7 @@ impl<S: Scheme, D: Digest> Group<S, D> {
 
     /// Returns the signer of every data-availability vote in the group.
     ///
-    /// Every entry is read, so the sender check holds whatever the wire bundles.
+    /// Reads every entry, so the sender check covers any artifact a frame bundles.
     pub(super) fn da_vote_signers(&self) -> impl Iterator<Item = Participant> + '_ {
         once(&self.first)
             .chain(self.second.as_deref())
@@ -110,7 +112,7 @@ impl<S: Scheme, D: Digest> Group<S, D> {
 
     /// Pairs each entry with `peer` in observation order, parent first.
     ///
-    /// Only a pair clones `peer`; a single artifact takes it.
+    /// Only a pair clones `peer`. A single artifact takes it by value.
     fn into_selected<P: Array>(self, peer: P) -> impl Iterator<Item = Selected<P, S, D>> {
         let Self {
             first,
@@ -135,9 +137,11 @@ impl<S: Scheme, D: Digest> Group<S, D> {
 /// One ingress selection and its authenticated source.
 #[derive(Debug)]
 pub(super) struct Selected<P: Array, S: Scheme, D: Digest> {
+    /// The decoded and identified artifact.
     pub(super) artifact: IdentifiedArtifact<S, D>,
+    /// The peer that sent the artifact.
     pub(super) peer: P,
-    /// The artifact's canonical encoded length, measured once at admission.
+    /// The artifact's canonical encoded length, computed once at admission.
     pub(super) bytes: usize,
     /// When the network message carrying the artifact arrived at the ingress actor.
     pub(super) received_at: SystemTime,
@@ -220,6 +224,7 @@ impl<P: Array, S: Scheme, D: Digest> Lanes<P, S, D> {
         self.items
     }
 
+    /// Returns the encoded bytes buffered across all lanes.
     pub(super) const fn bytes(&self) -> usize {
         self.bytes
     }
@@ -232,7 +237,7 @@ impl<P: Array, S: Scheme, D: Digest> Lanes<P, S, D> {
         }
     }
 
-    /// Atomically buffers one ordered group of decoded artifacts or reports why it was dropped.
+    /// Buffers every artifact of `group` in order, or none of them and returns why.
     pub(super) fn push_group(
         &mut self,
         lane: LaneId,
@@ -293,8 +298,11 @@ impl<P: Array, S: Scheme, D: Digest> Lanes<P, S, D> {
         let buffered = target
             .peers
             .get_mut(&peer)
-            .expect("ready peers retain a queue");
-        let group = buffered.groups.pop_front().expect("ready peers have work");
+            .expect("a ready peer must have a queue");
+        let group = buffered
+            .groups
+            .pop_front()
+            .expect("a ready peer's queue must be non-empty");
         let items = group.len();
         buffered.items -= items;
         buffered.bytes -= group.bytes();
@@ -346,9 +354,9 @@ impl<P: Array, S: Scheme, D: Digest> Lanes<P, S, D> {
     /// Selects up to `budget` artifacts from a single plane for one observation cohort.
     ///
     /// Each cohort holds one plane's artifacts. View-critical cohorts are also capped at
-    /// [`IngressLimits::view_cohort_items`] to keep view-critical work separate from large data
-    /// batches. Consecutive flushes rotate across planes, and data selections rotate across
-    /// producer chains. Returns `None` when nothing is selected.
+    /// [`IngressLimits::view_cohort_items`]. A pair that starts within the budget is taken whole,
+    /// so a cohort can exceed it by one artifact. Consecutive flushes rotate across planes, and
+    /// data selections rotate across producer chains. Returns `None` when nothing is selected.
     pub(super) fn flush(&mut self, budget: usize) -> Option<Cohort<P, S, D>> {
         let plane = self.next_ready_plane()?;
         let budget = if plane.view_critical() {
@@ -392,6 +400,7 @@ mod tests {
     use rand_core::Rng as _;
     use std::{num::NonZeroUsize, time::SystemTime};
 
+    /// Common arrival time for comparisons that depend only on lane order.
     const EPOCH: SystemTime = SystemTime::UNIX_EPOCH;
 
     impl<P: Array, S: Scheme, D: Digest> PartialEq<Artifact<S, D>> for Selected<P, S, D> {
@@ -440,12 +449,14 @@ mod tests {
 
     #[test]
     fn flush_serves_every_saturated_lane_within_a_bound() {
+        // Check three service intervals so a single early flush cannot mask starvation.
         const SERVICE_BOUND: usize = 16;
         const ROUNDS: usize = SERVICE_BOUND * 3;
 
         let committee = committee();
         let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
 
+        // Buffer one artifact from each of four sources across all three planes.
         let block0 = Artifact::TransactionBlock(
             committee.signed_block(ChainId::new(0), Sha256::hash(&[b"block zero"])),
         );
@@ -470,22 +481,23 @@ mod tests {
                 .unwrap();
         }
 
+        // Flush one artifact per round and refill its source, so every lane stays saturated.
         let mut last_service = [None; 4];
         let mut service_count = [0; 4];
         for round in 0..ROUNDS {
             let cohort = flushed(&mut lanes, 1);
-            assert_eq!(cohort.len(), 1, "saturated lanes always have work");
+            assert_eq!(cohort.len(), 1, "saturated lanes must always have work");
             let artifact = &cohort[0];
             let source = sources
                 .iter()
                 .position(|(_, _, _, expected)| expected == artifact)
-                .expect("selection preserves the admitted artifact identity");
+                .expect("selection must preserve the admitted artifact");
             let name = sources[source].0;
 
             if let Some(previous) = last_service[source] {
                 assert!(
                     round - previous <= SERVICE_BOUND,
-                    "{name} waited {} rounds",
+                    "{name} must be served within {SERVICE_BOUND} rounds, waited {}",
                     round - previous
                 );
             }
@@ -503,6 +515,7 @@ mod tests {
             assert_eq!(lanes.items(), sources.len());
         }
 
+        // Every source must be served, recently, and repeatedly.
         let starved = last_service
             .iter()
             .enumerate()
@@ -510,20 +523,20 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(
             starved.is_empty(),
-            "sources starved: {}",
+            "every source must be served, starved: {}",
             starved.join(", ")
         );
 
         for (source, last_service) in last_service.into_iter().enumerate() {
             let name = sources[source].0;
-            let last_service = last_service.expect("starvation checked above");
+            let last_service = last_service.expect("every source must have been served");
             assert!(
                 ROUNDS - last_service <= SERVICE_BOUND,
-                "{name} received no service in the final {SERVICE_BOUND} rounds"
+                "{name} must be served in the final {SERVICE_BOUND} rounds"
             );
             assert!(
                 service_count[source] >= ROUNDS / SERVICE_BOUND,
-                "{name} was not served repeatedly"
+                "{name} must be served repeatedly"
             );
         }
     }
@@ -539,6 +552,7 @@ mod tests {
             committee.signed_block(ChainId::new(1), Sha256::hash(&[b"rot one"])),
         );
 
+        // Flushing chain zero's block moves the chain cursor past it.
         lanes
             .push_group(
                 LaneId::Data(0),
@@ -598,13 +612,13 @@ mod tests {
             )
             .unwrap();
 
-        // One buffered plane per cohort, in rotation order, regardless of budget headroom.
+        // Each cohort holds one plane in rotation order, even with budget to spare.
         for (plane, artifact) in [
             (Plane::Consensus, novote),
             (Plane::Certificate, nullification),
             (Plane::Data, block),
         ] {
-            let cohort = lanes.flush(16).expect("a plane is buffered");
+            let cohort = lanes.flush(16).expect("a plane must still be buffered");
             assert_eq!(cohort.plane, plane);
             assert_eq!(cohort.selected, vec![artifact]);
         }
@@ -634,7 +648,7 @@ mod tests {
         assert_eq!(
             lanes
                 .flush(16)
-                .expect("the group is still buffered")
+                .expect("the group must still be buffered")
                 .selected
                 .len(),
             1
@@ -659,8 +673,8 @@ mod tests {
                 .unwrap();
         }
 
-        // The cohort budget does not lift the view-plane cap; the remainder follows in the
-        // next rotation.
+        // A data-sized budget still yields a capped view-plane cohort. The remaining two follow in
+        // the next flush.
         assert_eq!(
             flushed(&mut lanes, 16).len(),
             bounds.view_cohort_items.get()
@@ -677,6 +691,9 @@ mod tests {
         bounds.lane_bytes = NonZeroUsize::new(novote.encoded_len() * 2).unwrap();
         let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
 
+        // The lane holds two no-votes by bytes, so each of the two fault domains' shares holds
+        // one. A second no-vote from peer 0 exceeds its share, and a third peer finds the lane
+        // full.
         lanes
             .push_group(
                 LaneId::Consensus,
@@ -714,6 +731,8 @@ mod tests {
         assert_eq!(flushed(&mut lanes, 16).len(), 2);
         assert_eq!(lanes.lane_peak, (2, novote.encoded_len() * 2));
         assert_eq!(lanes.peer_peak, (1, novote.encoded_len()));
+
+        // The flush freed peer 0's share.
         lanes
             .push_group(
                 LaneId::Consensus,
@@ -732,6 +751,7 @@ mod tests {
         bounds.lane_items = NonZeroUsize::new(4).unwrap();
         let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
 
+        // A faulty peer replays one no-vote until its two-item share is full.
         lanes
             .push_group(
                 LaneId::Consensus,
@@ -753,21 +773,23 @@ mod tests {
                 Group::one(identified(replay), EPOCH),
             ),
             Err(DropReason::Peer),
-            "one of at most f faulty identities exhausted its lane share",
+            "a faulty identity must be limited to its lane share",
         );
+
+        // The correct peer is still admitted and served within one rotation.
         lanes
             .push_group(
                 LaneId::Consensus,
                 peer(1),
                 Group::one(identified(correct.clone()), EPOCH),
             )
-            .expect("a correct identity retains admission capacity");
+            .expect("a correct identity must retain admission capacity");
 
         let first = flushed(&mut lanes, 1);
         let second = flushed(&mut lanes, 1);
         assert!(
             first == vec![correct.clone()] || second == vec![correct],
-            "the correct peer was not served within one f+1 peer rotation",
+            "the correct peer must be served within one rotation of f+1 peers",
         );
     }
 
@@ -778,6 +800,7 @@ mod tests {
         let second = Artifact::NoVote(committee.novote(Participant::new(1), View::new(1)));
         let group_bytes = first.encoded_len() + second.encoded_len();
 
+        // A pair flushes in order.
         let mut ordered: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
         ordered
             .push_group(
@@ -794,6 +817,8 @@ mod tests {
             vec![first.clone(), second.clone()]
         );
 
+        // A lane item bound, a lane byte bound, or a peer byte share one short of the pair drops
+        // both artifacts.
         let cases = [
             (
                 {
@@ -847,6 +872,8 @@ mod tests {
         let parent = Artifact::Vqc(parent);
         let block = Artifact::LeaderBlock(block);
         let group_bytes = parent.encoded_len() + block.encoded_len();
+
+        // Each of the two fault domains' shares holds exactly one proposal group.
         let mut bounds = limits();
         bounds.lane_bytes = NonZeroUsize::new(group_bytes * 2).unwrap();
         let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
@@ -864,6 +891,7 @@ mod tests {
         assert_eq!(flushed(&mut lanes, 2), vec![parent, block]);
     }
 
+    // Give each data lane several peers so the schedule exercises both rotations.
     const CHAINS: usize = 4;
     const PEERS: usize = 4;
 
@@ -875,10 +903,11 @@ mod tests {
                 signature: Lazy::from(keys::signature(0)),
             },
         )
-        .expect("live view is valid");
+        .expect("a live view must be valid");
         Artifact::NoVote(novote)
     }
 
+    /// Replays `input` as pushes and flushes on small lanes, checking the accounting after each.
     fn exercise_lanes(input: &[u8]) {
         let peers: Vec<Ed25519PublicKey> = (0..PEERS as u64)
             .map(|seed| Ed25519PrivateKey::from_seed(seed).public_key())
@@ -931,13 +960,17 @@ mod tests {
                     let cohort = flushed(&mut lanes, budget);
                     assert!(
                         cohort.len() <= budget.saturating_add(1),
-                        "flush split a group"
+                        "a flush must not split a group"
                     );
                     buffered -= cohort.len();
                 }
             }
 
-            assert_eq!(lanes.items(), buffered, "lane accounting diverged");
+            assert_eq!(
+                lanes.items(),
+                buffered,
+                "lane accounting must match the buffered count"
+            );
         }
 
         // Every buffered artifact drains, in bounded cohorts.
@@ -949,7 +982,10 @@ mod tests {
             assert!(cohort.len() <= bounds.cohort_items.get().saturating_add(1));
             buffered -= cohort.len();
         }
-        assert_eq!(buffered, 0, "artifacts were lost or duplicated");
+        assert_eq!(
+            buffered, 0,
+            "every buffered artifact must drain exactly once"
+        );
         assert_eq!(lanes.items(), 0);
     }
 

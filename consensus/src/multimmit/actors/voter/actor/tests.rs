@@ -266,7 +266,7 @@ fn ready_persistence_successor_enters_the_ongoing_core_cycle() {
         );
         assert!(
             driver.persistence.ledger().outstanding() < pending,
-            "a ready FIFO successor must enter Core during the cycle that frees its admission slot"
+            "a ready FIFO successor must enter the core during the cycle that frees its admission slot"
         );
         while driver.machine.has_runnable_work() {
             driver.drive_core_cycle().await.unwrap();
@@ -314,7 +314,7 @@ fn ready_heartbeat_is_serviced_between_component_quanta() {
         let first_quanta = *driver.hooks.work_quanta.lock();
         let work_remained = driver.machine.has_runnable_work();
         let Some(event @ RuntimeEvent::Heartbeat) = driver.next_event(&mut cursor).await else {
-            panic!("the expired heartbeat is ready at the runtime boundary");
+            panic!("the expired heartbeat must be ready at the runtime boundary");
         };
         driver.handle_runtime_event(event).unwrap();
         assert!(driver.timers.heartbeat_at() > context.current());
@@ -361,8 +361,9 @@ fn released_signing_is_submitted_before_completion_poll() {
             })
             .expect("a real durable signing request must reach the executor");
         assert_eq!(driver.egress.len(), 0);
-        // The critical pool runs a job when it is submitted, so the job's start is recorded
-        // before the completion collection is polled only if release submitted it.
+
+        // The critical pool starts a job as soon as it is submitted. The job's start is therefore
+        // recorded before the completion collection is polled only if release submitted it.
         let encoded = context.encode();
         assert!(
             encoded
@@ -376,7 +377,7 @@ fn released_signing_is_submitted_before_completion_poll() {
             encoded
                 .lines()
                 .any(|line| line == "metrics_crypto_submit_wait_aggregation_count 0"),
-            "{encoded}"
+            "no aggregation must be submitted: {encoded}"
         );
         let (id, generation) = match finished.outcome.unwrap().unwrap() {
             CryptoOutcome::Signed { id, generation, .. }
@@ -396,6 +397,7 @@ fn closed_persistence_output_with_outstanding_appends_is_fatal() {
             persistence_task,
             ..
         } = fixture;
+
         // The actor stops without reporting a failure while appends are outstanding.
         persistence_task.abort();
         for _ in 0..8 {
@@ -405,7 +407,7 @@ fn closed_persistence_output_with_outstanding_appends_is_fatal() {
         assert!(driver.persistence.ledger().outstanding() > 0);
         let event = poll_fn(|cx| driver.poll_arm(Arm::Persistence, &mut Probe::Register(cx))).await;
         let Err((root, fatal)) = driver.handle_runtime_event(event) else {
-            panic!("a closed persistence output is fatal");
+            panic!("a closed persistence output must be fatal");
         };
         assert!(matches!(
             fatal,
@@ -459,29 +461,32 @@ fn chain_updates_from_another_generation_are_stale() {
             })
         };
 
+        // Results from another generation count as stale and never reach the machine.
         let stale = driver.telemetry.metrics.stale.get();
         driver.chain_update(recovered(other)).unwrap();
         assert_eq!(driver.telemetry.metrics.stale.get(), stale + 1);
         assert!(
             !driver.machine.has_runnable_work(),
-            "a certificate from another generation never reaches the machine"
+            "a certificate from another generation must not reach the machine"
         );
         driver.chain_update(offer(other)).unwrap();
         assert_eq!(driver.telemetry.metrics.stale.get(), stale + 2);
         assert!(
             !driver.machine.has_runnable_work(),
-            "the machine rejects an offer from another generation"
+            "the machine must reject an offer from another generation"
         );
+
+        // Current results reach the machine.
         driver.chain_update(offer(current)).unwrap();
         assert!(
             driver.machine.has_runnable_work(),
-            "a current offer wakes the machine"
+            "a current offer must wake the machine"
         );
         settle(&mut driver).await;
         driver.chain_update(recovered(current)).unwrap();
         assert!(
             driver.machine.has_runnable_work(),
-            "a current certificate is staged in the machine"
+            "a current certificate must be staged in the machine"
         );
         assert_eq!(driver.telemetry.metrics.stale.get(), stale + 2);
         driver.shutdown_tasks();
@@ -524,17 +529,18 @@ fn accepted_inspection_loses_to_at_most_one_ready_event() {
             );
         }
 
-        // Poll the reply first in the same task. Once the voter answers and yields,
-        // another cycle cannot advance the counter before we read it.
+        // Poll the reply first in the same task. Once the voter answers and yields, another cycle
+        // cannot advance the counter before the test reads it.
         select! {
             reply = endpoints.inspector.inspect() => assert!(reply.is_some()),
-            () = driver.run() => panic!("voter stopped before answering the inspection"),
+            () = driver.run() => panic!("the voter must answer the inspection before stopping"),
         }
+
         // One resolution can win the initial scan, and one can follow acceptance.
         let serviced = stale.get() - baseline;
         assert!(
             (1..=2).contains(&serviced),
-            "inspection lost to {serviced} ready control events",
+            "one or two ready control events must precede the inspection, saw {serviced}",
         );
     });
 }
@@ -555,6 +561,7 @@ fn blocking_wait_admits_ready_inputs_in_priority_order() {
             completions,
             ..
         } = endpoints;
+
         // Settle the persistence pipeline and the machine's timers so only the inputs armed
         // below are ready.
         driver.persisted(Output::Durable(first)).unwrap();
@@ -562,6 +569,8 @@ fn blocking_wait_admits_ready_inputs_in_priority_order() {
         driver.timers.clear();
         let now = context.current();
 
+        // Arm a crypto completion, a due publication, the heartbeat, a verification completion,
+        // and an observation.
         let permit = driver
             .tasks
             .reserve_units(TaskClass::LocalSigning, 1)
@@ -608,6 +617,7 @@ fn blocking_wait_admits_ready_inputs_in_priority_order() {
                 .accepted()
         );
 
+        // The wait admits them in its fixed priority order and records each in the cursor.
         let mut cursor = ReadinessCursor::default();
         let event = driver.wait(&mut cursor).await;
         assert!(matches!(event, RuntimeEvent::Crypto(_)));
@@ -652,6 +662,8 @@ fn certificate_control_preserves_job_identity_and_discards_late_replies() {
             ..
         } = fixture.admit_first();
         settle(&mut driver).await;
+
+        // Resolver commands reach the resolver in order with their exact job identities.
         let chain = ChainId::new(0);
         let generation = driver.tasks.generation();
         let job = CertificateJob::issue(1, generation, chain, Height::zero());
@@ -735,6 +747,8 @@ fn critical_verification_resumes_in_order_and_stale_completions_keep_live_permit
             ..
         } = fixture.admit_first();
         let generation = driver.tasks.generation();
+
+        // While the critical class is full, both jobs queue.
         let capacity = driver
             .machine
             .machine()
@@ -753,6 +767,7 @@ fn critical_verification_resumes_in_order_and_stale_completions_keep_live_permit
         assert_eq!(driver.verification.depth().0, 2);
         assert!(verifier_rx.try_recv().is_err());
 
+        // Freeing the class dispatches the queued jobs in order.
         assert!(driver.finish_task(held).unwrap());
         driver.schedule_pending_verifications().unwrap();
         for id in [1, 2] {
@@ -797,6 +812,8 @@ fn closed_verifier_returns_the_dispatch_permit() {
             Err((_, Fatal::VerificationClosed))
         ));
         assert!(driver.verification_tasks.is_empty());
+
+        // The failed dispatch returned its permit, so the whole class is free again.
         let capacity = driver
             .machine
             .machine()
@@ -867,7 +884,7 @@ fn verification_trace_uses_owning_round_at_info_level() {
         let event = events
             .iter()
             .find(|event| event.metadata.content == "verification dispatched")
-            .expect("verification reached its verifier message");
+            .expect("verification must reach its verifier message");
         let parents: Vec<_> = event
             .spans
             .iter()
@@ -876,7 +893,7 @@ fn verification_trace_uses_owning_round_at_info_level() {
         assert_eq!(
             parents,
             ["multimmit.voter.verify", "test.verification_round"],
-            "verification must use its supplied root; unrelated ambient: {unrelated_ambient}"
+            "verification must use its supplied root (unrelated ambient: {unrelated_ambient})"
         );
     }
 }
@@ -898,7 +915,7 @@ async fn wait_for_durable_barriers(context: &deterministic::Context, expected: u
     assert_eq!(
         sample(context.encode()),
         Some(expected),
-        "appends did not become durable"
+        "appends must become durable"
     );
 }
 
@@ -931,7 +948,7 @@ async fn settle<S: Sender<Name = ed25519::PublicKey>>(driver: &mut Live<TestType
     }
 }
 
-/// Artifacts in one view-critical observation batch.
+/// The most artifacts in one view-critical observation batch.
 const VIEW_COHORT_ITEMS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 type ReadyDriver = Live<TestTypes, InertSender<ed25519::PublicKey>>;
@@ -949,7 +966,7 @@ struct ReadyFixture<F = persistence::Durable<FnDsa, Sha256Digest>> {
 }
 
 impl ReadyFixture {
-    /// Fill the single completion slot without draining its ready successor.
+    /// Fills the single completion slot without draining its ready successor.
     fn admit_first(mut self) -> ReadyFixture<()> {
         self.driver.persisted(Output::Durable(self.first)).unwrap();
         assert!(!self.driver.machine.can_admit(Lane::PersistenceCompletion));
@@ -974,7 +991,7 @@ struct Startup<'a> {
 }
 
 impl Startup<'_> {
-    /// Run private work and return the real barriers for the journal actor.
+    /// Runs machine work without a voter and returns the real barriers for the journal actor.
     fn collect(
         &mut self,
         machine: &mut CoreState<Sha256, FnDsa>,
@@ -1079,7 +1096,7 @@ async fn open_ready_journal(
     .await
     .unwrap()
     else {
-        panic!("fresh stores");
+        panic!("fresh stores must recover with nothing replayed");
     };
     let capacity = NonZeroUsize::new(64).unwrap();
     let (output, persisted) = mailbox::new(context.child("persisted"), capacity);
@@ -1100,7 +1117,7 @@ async fn open_ready_journal(
     (machine, journal, persisted, persistence_task)
 }
 
-/// Run each assertion with the first durable response held and all mailboxes alive.
+/// Runs `check` with the first durable response held and all mailboxes alive.
 fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture)) {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let committee = Committee::<FnDsa>::builder(87, 6).build();
@@ -1118,7 +1135,7 @@ fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture))
             journal.append(Span::none(), Span::none(), job).unwrap();
             journal.flush().unwrap();
             let Some(Output::Durable(durable)) = persisted.recv().await else {
-                panic!("the startup barrier becomes durable");
+                panic!("the startup barrier must become durable");
             };
             startup_barriers += 1;
             machine.enqueue(Input::Persisted(durable.ack)).unwrap();
@@ -1199,8 +1216,9 @@ fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture))
             hooks,
             machine,
         };
-        // Stop as soon as the witness is present. Another view can fill the
-        // staging window and strand a synthetic input outside Live's correlation map.
+
+        // Stop as soon as the witness is present. Another view can fill the staging window and
+        // strand a synthetic input outside Live's correlation map.
         for view in 1..=3 {
             if driver.persistence.ledger().outstanding() >= 3 {
                 break;
@@ -1220,14 +1238,15 @@ fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture))
         let appended = driver.persistence.ledger().outstanding();
         assert!(
             appended >= 3,
-            "two completions and a FIFO readiness witness: got {appended}"
+            "two completions and a FIFO readiness witness must be appended, got {appended}"
         );
+
         // The actor reports in append order. Once every append is durable, every result is
         // already queued without polling or consuming any of them.
         driver.persistence.flush().unwrap();
         wait_for_durable_barriers(&context, startup_barriers + appended).await;
         let Ok(Output::Durable(first)) = driver.persistence.output().try_recv() else {
-            panic!("the first append is durable");
+            panic!("the first append must be durable");
         };
 
         let held_signing = setup.held_signing;
@@ -1284,7 +1303,7 @@ fn a_validator_recovers_only_its_own_chain_with_payment_chains() {
             assert_eq!(
                 validator.da(chain).is_some(),
                 chain == own_chain,
-                "a validator recovers only its own chain, payment chains included"
+                "a validator must recover only its own chain, payment chains included"
             );
         }
     });
@@ -1330,7 +1349,7 @@ impl CheckedSender for RecordingCheck {
             Recipients::One(recipient) => Some(recipient),
             Recipients::All => None,
             Recipients::Some(_) | Recipients::AllBut(_) => {
-                panic!("the voter never addresses a recipient subset")
+                panic!("the voter must never address a recipient subset")
             }
         };
         self.sent.lock().push(recipient);
@@ -1339,7 +1358,7 @@ impl CheckedSender for RecordingCheck {
 }
 
 /// Builds a voter driver over fresh stores at validator 0 of `committee` that transmits through
-/// `sender`. The core is never started: the driver only executes capabilities it is handed.
+/// `sender`. The core is never started, and the driver only executes the capabilities it is handed.
 async fn transmitting_driver<S: Fixture>(
     context: &deterministic::Context,
     committee: &Committee<S>,
@@ -1374,7 +1393,7 @@ async fn transmitting_driver<S: Fixture>(
     .await
     .unwrap()
     else {
-        panic!("fresh stores");
+        panic!("fresh stores must recover with nothing replayed");
     };
     let capacity = NonZeroUsize::new(64).unwrap();
     let (output, persisted) = mailbox::new(context.child("persisted"), capacity);
@@ -1464,7 +1483,7 @@ async fn transmitting_driver<S: Fixture>(
 #[test]
 fn every_da_vote_goes_to_its_producer_alone() {
     deterministic::Runner::default().start(|context| async move {
-        // Chain 3 is a payment chain and chain 2 pipelines; both route DA votes to the producer.
+        // Chain 3 is a payment chain and chain 2 pipelines. Both route DA votes to the producer.
         let (pipelined, payment) = (ChainId::new(2), ChainId::new(3));
         let mut limits = vec![PathLimits::new(2, 1); 6];
         limits[payment.get() as usize] = PathLimits::new(0, 0);
@@ -1511,7 +1530,7 @@ fn every_da_vote_goes_to_its_producer_alone() {
             assert_eq!(
                 *sender.sent.lock(),
                 vec![Some(producer(pipelined)), Some(producer(payment))],
-                "generation {generation}"
+                "generation {generation}: each DA vote must go to its producer alone"
             );
             assert_eq!(driver.egress.len(), 1);
         }
@@ -1542,11 +1561,13 @@ fn chain_tasks_follow_the_role() {
             )
         };
 
+        // An observer runs no chain tasks.
         let mut observer = tasks("observer", &profile(Role::Observer));
         assert!(observer.da(ChainId::new(0)).is_none());
         assert!(observer.plane(ChainId::new(0)).is_none());
         assert!(observer.updates().is_none());
 
+        // A validator runs a plane per chain and DA recovery for its own chain only.
         let participant = Participant::new(0);
         let profile = profile(Role::Validator(participant));
         let mut validator = tasks("validator", &profile);
@@ -1563,7 +1584,7 @@ fn chain_tasks_follow_the_role() {
             assert_eq!(
                 validator.da(chain).is_some(),
                 chain == own_chain,
-                "a producer recovers only its own chain's certificates"
+                "a producer must recover only its own chain's certificates"
             );
         }
         assert!(validator.updates().is_some());
@@ -1598,17 +1619,17 @@ fn chain_tasks_follow_the_role() {
                 ChainUpdate::DaVoteReady(update) => {
                     assert_eq!(update.generation, Generation::new(2))
                 }
-                ChainUpdate::Receipt(_) => panic!("chain tasks without payments form no receipts"),
+                ChainUpdate::Receipt(_) => panic!("chains without payments must form no receipts"),
             }
         }
 
-        // Tasks that all exit leave the result queue open rather than reporting a closed input.
+        // Tasks that all exit leave the result queue open, so it never reports a closed input.
         validator.close_commands();
         for _ in 0..16 {
             reschedule().await;
         }
         while let Some(update) = validator.updates().unwrap().recv().now_or_never() {
-            assert!(update.is_some(), "the voter's result queue stays open");
+            assert!(update.is_some(), "the voter's result queue must stay open");
         }
     });
 }
@@ -1652,6 +1673,7 @@ fn pending_checkpoint_does_not_retain_originating_round_span() {
             let roll = checkpoint_span!(None, "multimmit.voter.checkpoint.roll", origin);
             roll.follows_from(checkpoint.id());
             drop(checkpoint);
+
             // The roll span travels with the checkpoint command and parents its storage work.
             let store = context
                 .child("pending_store")
@@ -1690,7 +1712,7 @@ fn terminal_context_owns_errors_until_the_failed_work_is_released() {
                     (completed.root.clone(), Fatal::VerificationClosed)
                 } else {
                     let (_, outcome) = offload(Sequential, 1, completed.span.clone(), |_| -> () {
-                        panic!("worker failed");
+                        panic!("the offloaded worker must panic");
                     })
                     .await;
                     assert!(outcome.is_err());
@@ -1771,10 +1793,11 @@ impl CryptoServiceProbe {
     }
 }
 
-// A one-worker tokio runner: blocked crypto must leave that one executor thread free, and the
-// deterministic runtime would report a stall while its only task waits on rayon.
+// This test runs on a one-worker tokio runner because blocked crypto must leave that one executor
+// thread free. The deterministic runtime would report a stall while its only task waits on rayon.
 #[test_traced]
 fn crypto_strategy_keeps_async_executor_serviceable() {
+    // Keep crypto blocked until the executor has serviced the other inputs.
     const EXPECTED_SERVICES: usize = 4;
 
     let runner =
@@ -1786,14 +1809,16 @@ fn crypto_strategy_keeps_async_executor_serviceable() {
             thread::spawn(move || probe.observe_then_release(EXPECTED_SERVICES))
         };
 
+        // Crypto blocks on the rayon pool until the observer releases it.
         let crypto_probe = Arc::clone(&probe);
         let strategy = Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
-            .expect("compute pool starts");
+            .expect("the compute pool must start");
         let operation = offload(strategy, 1, Span::none(), move |_| {
             crypto_probe.block_crypto()
         });
         let crypto = context.child("crypto").spawn(move |_| operation);
 
+        // Each service records itself once the executor runs it.
         let control = {
             let probe = Arc::clone(&probe);
             context.child("control").spawn(move |_| async move {
@@ -1805,11 +1830,11 @@ fn crypto_strategy_keeps_async_executor_serviceable() {
         let resolver = {
             let probe = Arc::clone(&probe);
             context.child("resolver").spawn(move |_| async move {
-                resolved.await.expect("resolver control remains open");
+                resolved.await.expect("resolver control must stay open");
                 probe.record_service();
             })
         };
-        resolve.send(()).expect("resolver remains active");
+        resolve.send(()).expect("the resolver must remain active");
 
         let journal = {
             let probe = Arc::clone(&probe);
@@ -1830,7 +1855,7 @@ fn crypto_strategy_keeps_async_executor_serviceable() {
         let shutdown = {
             let probe = Arc::clone(&probe);
             context.child("shutdown").spawn(move |context| async move {
-                context.stopped().await.expect("shutdown remains active");
+                context.stopped().await.expect("shutdown must stay active");
                 probe.record_service();
             })
         };
@@ -1839,23 +1864,23 @@ fn crypto_strategy_keeps_async_executor_serviceable() {
         context
             .stop(0, Some(Duration::from_secs(4)))
             .await
-            .expect("runtime shuts down after crypto returns");
+            .expect("the runtime must shut down after crypto returns");
 
         crypto
             .await
-            .expect("crypto task completes")
+            .expect("the crypto task must complete")
             .1
-            .expect("crypto worker completes");
-        control.await.expect("control task completes");
-        resolver.await.expect("resolver task completes");
-        journal.await.expect("journal task completes");
-        timer.await.expect("timer task completes");
-        shutdown.await.expect("shutdown task completes");
-        observer.join().expect("service observer completes")
+            .expect("the crypto worker must complete");
+        control.await.expect("the control task must complete");
+        resolver.await.expect("the resolver task must complete");
+        journal.await.expect("the journal task must complete");
+        timer.await.expect("the timer task must complete");
+        shutdown.await.expect("the shutdown task must complete");
+        observer.join().expect("the service observer must complete")
     });
 
     assert!(
         serviced,
-        "crypto occupied the async executor before journal, resolver, control, and timer service"
+        "crypto must leave the async executor free for journal, resolver, control, and timer service"
     );
 }

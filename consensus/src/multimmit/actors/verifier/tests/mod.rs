@@ -53,6 +53,7 @@ impl Receiver for Silent {
     }
 }
 
+/// A verifier served by its ingress task, with the voter's completion queue exposed.
 struct Harness {
     committee: Committee<FnDsa>,
     mailbox: Mailbox<FnDsa, Sha256Digest>,
@@ -126,7 +127,7 @@ async fn stops(context: &DeterministicContext, mut task: Handle<()>) {
         context,
         Duration::from_secs(1),
         &mut task,
-        "the shared task kept running",
+        "the shared task must stop",
     )
     .await;
 }
@@ -171,7 +172,10 @@ fn machine_issued_jobs_for(
         driver.settle(&mut core);
         driver.take_held()
     };
-    assert!(!jobs.is_empty(), "observation schedules verification");
+    assert!(
+        !jobs.is_empty(),
+        "the observation must schedule verification"
+    );
     (core, jobs)
 }
 
@@ -194,8 +198,8 @@ fn executes_machine_issued_jobs_with_exact_tickets() {
             Artifact::TransactionBlock(forged),
         ];
 
-        // Drive the production Core boundary until it issues the verification job. The DA vote
-        // reaches chain 0's producer, which already verified the block it names.
+        // Drive the production Core until it issues the verification jobs. The DA vote goes to
+        // chain 0's producer, and that producer has already verified the block the vote names.
         let (mut core, jobs) = machine_issued_jobs_for(
             committee,
             producer_role(committee, 0),
@@ -218,12 +222,16 @@ fn executes_machine_issued_jobs_with_exact_tickets() {
             );
         }
 
+        // Core accepts every completion, and only the forged block is invalid.
         let mut valid = 0;
         let mut invalid = 0;
         let mut items = 0;
         while items < expected {
-            let Completed { completion, .. } =
-                harness.completions.recv().await.expect("verifier running");
+            let Completed { completion, .. } = harness
+                .completions
+                .recv()
+                .await
+                .expect("the verifier must keep running");
             items += completion.verdicts().len();
             core.enqueue(Input::Verified(completion)).unwrap();
             let status = loop {
@@ -231,7 +239,7 @@ fn executes_machine_issued_jobs_with_exact_tickets() {
                     CoreTurn::Input(serviced) => break serviced.transition.status().clone(),
                     CoreTurn::Work(_) => {}
                     CoreTurn::YieldRequired => core.resume_after_yield().unwrap(),
-                    CoreTurn::Idle => panic!("Core idled before accepting verification"),
+                    CoreTurn::Idle => panic!("Core must accept the verification before it idles"),
                 }
             };
             let StepStatus::Verified {
@@ -239,25 +247,29 @@ fn executes_machine_issued_jobs_with_exact_tickets() {
                 invalid: step_invalid,
             } = status
             else {
-                panic!("verification completion was not accepted: {status:?}");
+                panic!("the verification completion must be accepted: {status:?}");
             };
             valid += step_valid;
             invalid += step_invalid;
         }
         assert_eq!(valid, 2);
         assert_eq!(invalid, 1);
+
+        // Valid votes record their lag behind the verifying round.
         let encoded = context.encode();
         assert!(
             encoded
                 .lines()
                 .any(|line| line.starts_with("batcher_verified_vote_lag_count ")
                     && !line.ends_with(" 0")),
-            "valid votes did not record their lag behind the verifying round: {encoded}"
+            "valid votes must record their lag behind the verifying round: {encoded}"
         );
-        // Per-participant series scale as the validator count per node.
+
+        // Per-participant series would grow with the committee on every node, so the verifier
+        // registers none.
         assert!(
             !encoded.contains("batcher_latest_verified_vote"),
-            "the per-participant vote gauge family is still registered: {encoded}"
+            "the verifier must not register a per-participant vote gauge: {encoded}"
         );
     });
 }
@@ -287,8 +299,10 @@ async fn verdicts_arrive(
         async move {
             let mut items = 0;
             while items < expected {
-                let Completed { completion, .. } =
-                    completions.recv().await.expect("verifier running");
+                let Completed { completion, .. } = completions
+                    .recv()
+                    .await
+                    .expect("the verifier must keep running");
                 items += completion.verdicts().len();
             }
         },
@@ -303,22 +317,24 @@ fn view_critical_and_bulk_jobs_run_on_their_own_pools() {
     // production Core issues the jobs, so the classification under test is the machine's.
     let idle = || mocks::pending(NonZeroUsize::new(2).unwrap());
     DeterministicRunner::default().start(|context| async move {
+        // A novote job completes while the bulk pool has no workers.
         let mut harness = Harness::new(&context, 61, idle(), Sequential);
         let novote = Artifact::NoVote(harness.committee.novote(Participant::new(2), View::new(1)));
         let jobs = machine_issued_jobs(&harness.committee, vec![novote]);
         assert!(
             jobs.iter().all(VerifyJob::view_critical),
-            "a novote is view progress"
+            "a novote must be view progress"
         );
         verdicts_arrive(
             &context,
             &mut harness,
             jobs,
-            "a view-critical job queued behind bulk verification",
+            "a view-critical job must not queue behind bulk verification",
         )
         .await;
     });
     DeterministicRunner::default().start(|context| async move {
+        // A header job completes while the critical pool has no workers.
         let mut harness = Harness::new(&context, 61, Sequential, idle());
         let block = Artifact::TransactionBlock(
             harness
@@ -328,13 +344,13 @@ fn view_critical_and_bulk_jobs_run_on_their_own_pools() {
         let jobs = machine_issued_jobs(&harness.committee, vec![block]);
         assert!(
             !jobs.iter().any(VerifyJob::view_critical),
-            "a transaction-block header is not view progress"
+            "a transaction-block header must not be view progress"
         );
         verdicts_arrive(
             &context,
             &mut harness,
             jobs,
-            "a bulk job occupied the view-critical pool",
+            "a bulk job must not occupy the view-critical pool",
         )
         .await;
     });
@@ -347,9 +363,8 @@ fn an_invalid_da_share_is_admitted_and_keeps_its_sender() {
         let mut harness = Harness::new(&context, 52, Sequential, Sequential);
         let committee = &harness.committee;
 
-        // A share signed over a different header is structurally perfect and cryptographically
-        // wrong. Admission must not pay a pairing to discover that: threshold recovery checks
-        // the whole quorum with one, and only then attributes the shares.
+        // The signature covers a different header. The share passes the structural check,
+        // so recovery needs the sender's identity to attribute the failure.
         let elsewhere = committee.da_vote(
             Participant::new(1),
             committee.transaction_header(ChainId::new(0), Sha256::hash(&[b"elsewhere"])),
@@ -366,7 +381,7 @@ fn an_invalid_da_share_is_admitted_and_keeps_its_sender() {
             vec![Artifact::DaVote(invalid)],
         );
         let expected = jobs.iter().map(|job| job.items().len()).sum::<usize>();
-        assert_eq!(expected, 1, "the cohort holds exactly the one share");
+        assert_eq!(expected, 1, "the jobs must hold exactly the one share");
         for job in jobs {
             assert!(
                 harness
@@ -380,8 +395,13 @@ fn an_invalid_da_share_is_admitted_and_keeps_its_sender() {
                     .accepted()
             );
         }
-        let Completed { completion, .. } =
-            harness.completions.recv().await.expect("verifier running");
+
+        // The share passes on its structural checks.
+        let Completed { completion, .. } = harness
+            .completions
+            .recv()
+            .await
+            .expect("the verifier must keep running");
         assert_eq!(
             completion
                 .verdicts()

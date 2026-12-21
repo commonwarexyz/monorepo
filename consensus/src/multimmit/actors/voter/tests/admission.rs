@@ -34,6 +34,7 @@ use commonware_utils::{channel::oneshot, test_rng};
 use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 use tracing::Level;
 use tracing_subscriber::layer::SubscriberExt as _;
+
 #[test_traced]
 fn inspection_overflow_does_not_retain_queries() {
     DeterministicRunner::default().start(|context| async move {
@@ -80,6 +81,8 @@ fn work_quanta_refresh_round_without_reparenting_async_inputs() {
             .start(&context)
             .await;
         build.wait_started().await;
+
+        // Advance to view 2 while the first build is still pending.
         let (mut certificates, _) = node.peer(1, 2).await;
         certificates.send(
             Recipients::One(node.me.clone()),
@@ -92,6 +95,9 @@ fn work_quanta_refresh_round_without_reparenting_async_inputs() {
         while node.inspect().await.view() == View::new(1) {
             context.sleep(Duration::from_millis(1)).await;
         }
+
+        // Complete the build in view 2, then advance to view 3 once the production timer is
+        // armed.
         build.release();
         while !traces
             .get_by_level(Level::DEBUG)
@@ -111,6 +117,8 @@ fn work_quanta_refresh_round_without_reparenting_async_inputs() {
         while node.inspect().await.view() == View::new(2) {
             context.sleep(Duration::from_millis(1)).await;
         }
+
+        // Wait for the production timeout to dispatch.
         loop {
             let events = traces.get_by_level(Level::DEBUG);
             if events.iter().any(|event| {
@@ -125,6 +133,8 @@ fn work_quanta_refresh_round_without_reparenting_async_inputs() {
             context.sleep(Duration::from_millis(1)).await;
         }
 
+        // Each core cycle runs at most one machine-owned work quantum, under the current round's
+        // root span.
         let events = traces.get_by_level(Level::DEBUG);
         let mut worked_in_cycle = false;
         for event in events.iter() {
@@ -136,12 +146,18 @@ fn work_quanta_refresh_round_without_reparenting_async_inputs() {
                         .fields
                         .iter()
                         .find(|(name, _)| name == "view")
-                        .expect("work records its owning view")
+                        .expect("machine-owned work must record its owning view")
                         .1
                         .as_str();
-                    assert!(!worked_in_cycle, "one semantic quantum per actor cycle");
+                    assert!(
+                        !worked_in_cycle,
+                        "each actor cycle must run at most one semantic quantum"
+                    );
                     worked_in_cycle = true;
-                    let root = event.spans.last().expect("work has a round root");
+                    let root = event
+                        .spans
+                        .last()
+                        .expect("machine-owned work must have a round root");
                     assert_eq!(root.content, "multimmit.voter.round");
                     root.expect_field_exact("view", view).unwrap();
                 }
@@ -154,6 +170,8 @@ fn work_quanta_refresh_round_without_reparenting_async_inputs() {
                     && event.metadata.expect_field_exact("view", "3").is_ok()
             })
             .unwrap();
+
+        // Asynchronous inputs keep the round root of the view that started them.
         for (operation, view, current_view) in [
             ("multimmit.voter.produce.complete", "1", "2"),
             ("multimmit.voter.production.timeout", "2", "3"),
@@ -194,6 +212,7 @@ fn live_admission_preserves_core_local_priority_under_peer_flood() {
             .await;
         let (mut peer, _) = node.peer(1, 0).await;
 
+        // Flood the observer with peer blocks.
         for ordinal in 0..64_u64 {
             let commitment = Sha256::hash(&[
                 b"live scheduler flood".as_slice(),
@@ -207,6 +226,8 @@ fn live_admission_preserves_core_local_priority_under_peer_flood() {
             );
         }
 
+        // Wait for a cycle that services local completions beside a peer batch held to its
+        // budget.
         let deadline = context.current() + Duration::from_secs(2);
         loop {
             let services = hooks.services();
@@ -219,9 +240,10 @@ fn live_admission_preserves_core_local_priority_under_peer_flood() {
                     _ => {}
                 }
             }
-            // Peer observations are admitted only at their co-scheduling budget while local
-            // completions are serviced, so a peer flood never starves local priority. The full
-            // local-versus-peer budget split is unit-tested in the core admission scheduler.
+
+            // While local completions are serviced, peer observations are admitted only up to
+            // their co-scheduling budget, so a peer flood never starves local priority. The core
+            // admission scheduler's unit tests cover the full local and peer budget split.
             let peer_held_to_budget = cycles
                 .values()
                 .all(|&(local, peer)| local == 0 || peer <= 2);
@@ -235,7 +257,7 @@ fn live_admission_preserves_core_local_priority_under_peer_flood() {
                 () = context.sleep(Duration::from_millis(10)) => {},
                 () = context.sleep_until(deadline) => {
                     panic!(
-                        "live admission never held peer observations to their budget while \
+                        "live admission must hold peer observations to their budget while \
                          servicing local completions: {cycles:?}"
                     );
                 },
@@ -251,13 +273,14 @@ fn an_invalid_da_share_is_discarded_and_the_quorum_still_certifies() {
         let node = NodeBuilder::new(81, Role::Validator(Participant::new(0)), "primary")
             .start(&context)
             .await;
-        // One registration per peer: re-registering the same channel drops the first receiver.
+
+        // Each peer registers once, because re-registering a channel drops the first receiver.
         let (mut culprit, mut data_rx) = node.peer(1, 0).await;
         let header = next_block(&node, &mut data_rx).await;
 
         // Participant one signs over a different header and sends the result for this one. The
-        // share is structurally perfect, so admission accepts it and the quorum's single group
-        // check is what discovers it.
+        // share is well formed, so admission accepts it, and only the quorum's group check
+        // detects it.
         let elsewhere = node
             .committee
             .transaction_header(ChainId::new(0), Sha256::hash(&[b"another subject"]));
@@ -293,15 +316,15 @@ fn an_invalid_da_share_is_discarded_and_the_quorum_still_certifies() {
                 &context,
                 deadline,
                 data_rx.recv(),
-                "an invalid share stalled the honest quorum",
+                "an invalid share must not stall the honest quorum",
             )
             .await
-            .expect("network stays up");
+            .expect("the network must stay up");
             let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical envelope");
+            .expect("the node must emit canonical envelopes");
             if let DataMessage::DaCertificate(certificate) = envelope.into_payload()
                 && certificate.header() == &header
             {
@@ -322,7 +345,7 @@ fn an_invalid_da_share_is_discarded_and_the_quorum_still_certifies() {
                 &[]
             ),
             1.0,
-            "one adversarial share costs exactly one attribution pass"
+            "one adversarial share must cost exactly one attribution pass"
         );
     });
 }
@@ -334,13 +357,14 @@ fn misattributed_da_shares_are_dropped_and_the_quorum_certifies_without_fallback
         let node = NodeBuilder::new(82, Role::Validator(Participant::new(0)), "primary")
             .start(&context)
             .await;
-        // One registration per peer: re-registering the same channel drops the first receiver.
+
+        // Each peer registers once, because re-registering a channel drops the first receiver.
         let (mut sender, mut data_rx) = node.peer(1, 0).await;
         let header = next_block(&node, &mut data_rx).await;
 
-        // Participant one sends, ahead of the real votes, shares that name other signers and
-        // carry bytes signed over a different header, for enough signers to deny a quorum if
-        // they were kept. Ingress drops every one, since participant one is not their signer.
+        // Before the real votes, participant one sends shares that name other signers and carry
+        // signatures over a different header. Kept, they would cover enough signers to deny a
+        // quorum. Ingress drops each one because participant one is not its signer.
         let codec = node.committee.codec();
         let excluded = codec.participants() - codec.da_quorum() + 1;
         let elsewhere = node
@@ -377,16 +401,16 @@ fn misattributed_da_shares_are_dropped_and_the_quorum_certifies_without_fallback
         let deadline = context.current() + Duration::from_secs(5);
         loop {
             let (_, bytes) = select! {
-                result = data_rx.recv() => result.expect("network stays up"),
+                result = data_rx.recv() => result.expect("the network must stay up"),
                 () = context.sleep_until(deadline) => {
-                    panic!("misattributed shares stalled the honest quorum")
+                    panic!("misattributed shares must not stall the honest quorum")
                 },
             };
             let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical envelope");
+            .expect("the node must emit canonical envelopes");
             if let DataMessage::DaCertificate(certificate) = envelope.into_payload()
                 && certificate.header() == &header
             {
@@ -407,7 +431,7 @@ fn misattributed_da_shares_are_dropped_and_the_quorum_certifies_without_fallback
                 &[]
             ),
             0.0,
-            "no misattributed share reaches recovery"
+            "misattributed shares must never reach recovery"
         );
     });
 }
@@ -422,6 +446,8 @@ fn invalid_verification_does_not_block_its_authenticated_source() {
         let (mut peer_a, _) = node.peer(1, 0).await;
         let (mut peer_b, _) = node.peer(2, 0).await;
 
+        // Peer A relays two blocks whose attestations sign different headers, around a valid
+        // block from peer B.
         let original_a0 = node
             .committee
             .signed_block(ChainId::new(0), Sha256::hash(&[b"original a0"]));
@@ -458,6 +484,7 @@ fn invalid_verification_does_not_block_its_authenticated_source() {
             false,
         );
 
+        // A failed verification blocks neither relay, since neither is the block's signer.
         context.sleep(Duration::from_millis(50)).await;
         assert!(node.blocker.blocked().is_empty());
     });
@@ -487,6 +514,7 @@ fn relayed_double_vote_blocks_its_signer_not_the_relays() {
             .unwrap();
         let signer = 3;
 
+        // Two relays deliver conflicting votes from one signer.
         first_relay.send(
             Recipients::One(node.me.clone()),
             node.envelope(ConsensusMessage::Vote(
@@ -504,17 +532,19 @@ fn relayed_double_vote_blocks_its_signer_not_the_relays() {
             false,
         );
 
+        // Only the signer is blocked.
         let deadline = context.current() + Duration::from_secs(1);
         while node.blocker.blocked().is_empty() {
             select! {
                 () = context.sleep(Duration::from_millis(1)) => {},
-                () = context.sleep_until(deadline) => panic!("verified double vote did not block its signer"),
+                () = context.sleep_until(deadline) => panic!("a verified double vote must block its signer"),
             }
         }
         assert_eq!(
             node.blocker.blocked(),
             vec![node.committee.identities[signer].clone()],
         );
+
         // The voter counts the block under the batcher-labelled name the dashboard reads.
         assert_eq!(
             metric_sum(&context.encode(), "objective_equivocation_batcher_blocked_total", &[]),
@@ -542,6 +572,7 @@ fn application_eventual_validity_restores_correct_chain_liveness() {
         let (mut data_tx, mut data_rx) = node.peer(1, 0).await;
         let (_, mut consensus_rx) = node.peer(1, 1).await;
 
+        // A remote block's validation stays pending at the gate.
         let remote_commitment = Sha256::hash(&[b"unavailable remote payload"]);
         let remote = node
             .committee
@@ -554,21 +585,23 @@ fn application_eventual_validity_restores_correct_chain_liveness() {
         );
         validation.wait_started().await;
 
+        // The voter keeps answering control queries while validation is pending.
         let inspector = node.inspector();
         let _ = select! {
             result = inspector.inspect() => {
-                result.expect("voter responds while validation is pending")
+                result.expect("the voter must respond while validation is pending")
             },
             () = context.sleep(Duration::from_millis(100)) => {
-                panic!("remote validation blocked voter control");
+                panic!("pending remote validation must not block voter control");
             },
         };
 
+        // The eligible local build and the view timer both proceed while validation is pending.
         let local = expect_within(
             &context,
             Duration::from_millis(250),
             next_block(&node, &mut data_rx),
-            "remote validation blocked the eligible local build",
+            "pending remote validation must not block the eligible local build",
         )
         .await;
         assert_eq!(local.chain().get(), 0);
@@ -579,13 +612,13 @@ fn application_eventual_validity_restores_correct_chain_liveness() {
         while !(saw_novote && saw_nullify) {
             select! {
                 result = consensus_rx.recv() => {
-                    let (_, bytes) = result.expect("network stays up");
+                    let (_, bytes) = result.expect("the network must stay up");
                     let envelope =
                         Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                             bytes,
                             &node.envelope_cfg(node.committee.codec()),
                         )
-                        .expect("canonical envelope");
+                        .expect("the node must emit canonical envelopes");
                     match envelope.into_payload() {
                         ConsensusMessage::NoVote(vote) => {
                             assert!(node.committee.verifier.verify_novote(&mut test_rng(), &vote, &Sequential));
@@ -603,28 +636,28 @@ fn application_eventual_validity_restores_correct_chain_liveness() {
                     }
                 },
                 () = context.sleep_until(deadline) => {
-                    panic!("remote validation blocked the view timer");
+                    panic!("pending remote validation must not block the view timer");
                 },
             }
         }
 
+        // Once validation completes, the remote block receives a local DA vote.
         validation.release();
-
         let deadline = context.current() + Duration::from_secs(1);
         loop {
             let (_, bytes) = expect_before(
                 &context,
                 deadline,
                 data_rx.recv(),
-                "eventually valid remote block did not receive a local DA vote",
+                "an eventually valid remote block must receive a local DA vote",
             )
             .await
-            .expect("network stays up");
+            .expect("the network must stay up");
             let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical data envelope");
+            .expect("the node must emit canonical data envelopes");
             let DataMessage::DaVote(vote) = envelope.into_payload() else {
                 continue;
             };
@@ -634,6 +667,7 @@ fn application_eventual_validity_restores_correct_chain_liveness() {
             }
         }
 
+        // A DA certificate then certifies the remote chain.
         let certificate = da_certificate(&node.committee, &remote_header);
         data_tx.send(
             Recipients::One(node.me.clone()),
@@ -648,14 +682,14 @@ fn application_eventual_validity_restores_correct_chain_liveness() {
                 .chain_progress()
                 .iter()
                 .find(|progress| progress.chain().get() == 1)
-                .expect("remote chain is tracked");
+                .expect("the remote chain must be tracked");
             if remote_chain.certified() >= Height::new(1) {
                 assert!(remote_chain.known() >= remote_chain.certified());
                 break;
             }
             assert!(
                 context.current() < deadline,
-                "eventually valid remote chain did not certify"
+                "an eventually valid remote chain must certify"
             );
             context.sleep(Duration::from_millis(10)).await;
         }
@@ -687,6 +721,7 @@ fn same_chain_validations_overlap_without_voting_past_pending_parent() {
         .await;
         let (mut data_tx, mut data_rx) = node.peer(1, 0).await;
 
+        // Build a parent, child, and grandchild on chain one.
         let parent = node.committee.signed_block(
             ChainId::new(1),
             Sha256::hash(&[b"pipelined parent payload"]),
@@ -699,10 +734,10 @@ fn same_chain_validations_overlap_without_voting_past_pending_parent() {
             parent_header.block_ref::<Sha256>().digest(),
             Sha256::hash(&[b"pipelined child payload"]),
         )
-        .expect("the child extends its live producer chain");
+        .expect("the child must extend its live producer chain");
         let child = node.committee.signers[1]
             .sign_transaction_block(child_header.clone())
-            .expect("the producer signs its child");
+            .expect("the producer must sign its child");
         let grandchild_header = TransactionBlockHeader::new(
             node.committee.config.epoch(),
             child_header.chain(),
@@ -710,11 +745,12 @@ fn same_chain_validations_overlap_without_voting_past_pending_parent() {
             child_header.block_ref::<Sha256>().digest(),
             Sha256::hash(&[b"pipelined grandchild payload"]),
         )
-        .expect("the grandchild extends its live producer chain");
+        .expect("the grandchild must extend its live producer chain");
         let grandchild = node.committee.signers[1]
             .sign_transaction_block(grandchild_header.clone())
-            .expect("the producer signs its grandchild");
+            .expect("the producer must sign its grandchild");
 
+        // Descendants without an authenticated parent wait outside validation.
         for block in [child, grandchild] {
             data_tx.send(
                 Recipients::One(node.me.clone()),
@@ -728,6 +764,7 @@ fn same_chain_validations_overlap_without_voting_past_pending_parent() {
             "a descendant without an authenticated parent must not occupy validation capacity",
         );
 
+        // Once the parent arrives, the parent and child validate concurrently.
         data_tx.send(
             Recipients::One(node.me.clone()),
             node.envelope(DataMessage::Block(parent)).encode(),
@@ -739,12 +776,13 @@ fn same_chain_validations_overlap_without_voting_past_pending_parent() {
         child_validation.wait_started().await;
         assert_eq!(application_log.lock().verifications.len(), 2);
 
+        // The completed child frees capacity for the grandchild.
         child_validation.release();
         let deadline = context.current() + Duration::from_millis(100);
         while application_log.lock().verifications.len() < 3 {
             assert!(
                 context.current() < deadline,
-                "the completed child did not release the next same-chain request",
+                "the completed child must release the next same-chain request",
             );
             context.sleep(Duration::from_millis(1)).await;
         }
@@ -762,23 +800,24 @@ fn same_chain_validations_overlap_without_voting_past_pending_parent() {
                 child_header.height(),
                 grandchild_header.height(),
             ],
-            "validation dispatch follows producer ancestry even when descendants arrive first",
+            "validation dispatch must follow producer ancestry even when descendants arrive first",
         );
 
+        // No descendant is DA-voted while its parent is still pending.
         let deadline = context.current() + Duration::from_millis(100);
         loop {
             select! {
                 result = data_rx.recv() => {
-                    let (_, bytes) = result.expect("network stays up");
+                    let (_, bytes) = result.expect("the network must stay up");
                     let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                         bytes,
                         &node.envelope_cfg(node.committee.codec()),
                     )
-                    .expect("canonical data envelope");
+                    .expect("the node must emit canonical data envelopes");
                     if let DataMessage::DaVote(vote) = envelope.into_payload() {
                         assert!(
                             vote.header() != &child_header && vote.header() != &grandchild_header,
-                            "a descendant cannot become DA-safe before its parent",
+                            "a descendant must not become DA-safe before its parent",
                         );
                     }
                 },
@@ -786,8 +825,8 @@ fn same_chain_validations_overlap_without_voting_past_pending_parent() {
             }
         }
 
+        // Releasing the parent DA-votes the contiguous valid prefix.
         parent_validation.release();
-
         let deadline = context.current() + Duration::from_secs(1);
         let mut voted = Vec::new();
         while voted.len() < 2 {
@@ -795,15 +834,15 @@ fn same_chain_validations_overlap_without_voting_past_pending_parent() {
                 &context,
                 deadline,
                 data_rx.recv(),
-                "the contiguous valid prefix did not receive DA votes",
+                "the contiguous valid prefix must receive DA votes",
             )
             .await
-            .expect("network stays up");
+            .expect("the network must stay up");
             let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical data envelope");
+            .expect("the node must emit canonical data envelopes");
             let DataMessage::DaVote(vote) = envelope.into_payload() else {
                 continue;
             };
@@ -817,7 +856,7 @@ fn same_chain_validations_overlap_without_voting_past_pending_parent() {
         assert_eq!(
             voted,
             [parent_header.height(), child_header.height()],
-            "DA authority advances only across the contiguous valid prefix",
+            "DA authority must advance only across the contiguous valid prefix",
         );
     });
 }
@@ -845,6 +884,8 @@ fn da_certificate_cancels_superseded_local_custody() {
         custody.wait_started().await;
         let (mut data_tx, mut data_rx) = node.peer(1, 0).await;
 
+        // A DA certificate for a sibling supersedes the local block in custody, so production
+        // resumes on top of the sibling.
         let sibling = node
             .committee
             .transaction_header(ChainId::new(0), Sha256::hash(&[b"certified sibling"]));
@@ -860,7 +901,7 @@ fn da_certificate_cancels_superseded_local_custody() {
             &context,
             Duration::from_secs(1),
             next_block(&node, &mut data_rx),
-            "superseded custody prevented replacement production",
+            "superseded custody must not prevent replacement production",
         )
         .await;
         assert_eq!(replacement.height(), sibling.height().next());
@@ -892,6 +933,7 @@ fn da_certificate_cancels_all_obsolete_pipelined_validations() {
         .await;
         let (mut data_tx, mut data_rx) = node.peer(1, 0).await;
 
+        // Build three pipelined blocks on chain one.
         let first = node
             .committee
             .signed_block(ChainId::new(1), Sha256::hash(&[b"obsolete parent payload"]));
@@ -903,10 +945,10 @@ fn da_certificate_cancels_all_obsolete_pipelined_validations() {
             first_header.block_ref::<Sha256>().digest(),
             Sha256::hash(&[b"obsolete child payload"]),
         )
-        .expect("the child extends its live producer chain");
+        .expect("the child must extend its live producer chain");
         let second = node.committee.signers[1]
             .sign_transaction_block(second_header.clone())
-            .expect("the producer signs its child");
+            .expect("the producer must sign its child");
         let third_header = TransactionBlockHeader::new(
             node.committee.config.epoch(),
             second_header.chain(),
@@ -914,11 +956,12 @@ fn da_certificate_cancels_all_obsolete_pipelined_validations() {
             second_header.block_ref::<Sha256>().digest(),
             Sha256::hash(&[b"surviving grandchild payload"]),
         )
-        .expect("the grandchild extends its live producer chain");
+        .expect("the grandchild must extend its live producer chain");
         let third = node.committee.signers[1]
             .sign_transaction_block(third_header.clone())
-            .expect("the producer signs its grandchild");
+            .expect("the producer must sign its grandchild");
 
+        // The first two validate concurrently while the third waits for capacity.
         for block in [first, second, third] {
             data_tx.send(
                 Recipients::One(node.me.clone()),
@@ -933,6 +976,7 @@ fn da_certificate_cancels_all_obsolete_pipelined_validations() {
         second_validation.wait_started().await;
         assert_eq!(application_log.lock().verifications.len(), 2);
 
+        // Certifying the second block cancels both obsolete validations and starts the third.
         let certificate = da_certificate(&node.committee, &second_header);
         data_tx.send(
             Recipients::One(node.me.clone()),
@@ -946,21 +990,22 @@ fn da_certificate_cancels_all_obsolete_pipelined_validations() {
         second_validation.wait_cancelled().await;
         third_validation.release();
 
+        // The surviving block receives a DA vote.
         let deadline = context.current() + Duration::from_secs(1);
         loop {
             let (_, bytes) = expect_before(
                 &context,
                 deadline,
                 data_rx.recv(),
-                "the certified frontier did not release the surviving validation",
+                "the certified frontier must release the surviving validation",
             )
             .await
-            .expect("network stays up");
+            .expect("the network must stay up");
             let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical data envelope");
+            .expect("the node must emit canonical data envelopes");
             if let DataMessage::DaVote(vote) = envelope.into_payload()
                 && vote.header() == &third_header
             {

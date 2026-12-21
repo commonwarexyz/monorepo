@@ -41,13 +41,19 @@ struct GateWaiter {
     release: oneshot::Receiver<()>,
 }
 
+/// The storage operation an armed gate pauses.
 #[derive(Clone, Copy)]
 enum GateTarget {
+    /// The first operation in `generation` whose journal range reaches `cursor`. An append
+    /// matches only when it is the one that writes `cursor`.
     Coordinate {
         generation: Generation,
         cursor: Cursor,
     },
+    /// The sync covering the append that retires this publication. The append converts the
+    /// target into its own coordinate.
     Retires(EffectId),
+    /// The operation with this zero-based ordinal among operations of its kind.
     Ordinal(u64),
 }
 
@@ -160,7 +166,10 @@ impl TestGates {
         let (entered_sender, entered) = oneshot::channel();
         let (release, release_receiver) = oneshot::channel();
         let mut slot = slot.lock();
-        assert!(slot.is_none(), "journal test gate is already armed");
+        assert!(
+            slot.is_none(),
+            "a journal test gate slot must hold at most one armed gate"
+        );
         *slot = Some(GateWaiter {
             target,
             entered: entered_sender,
@@ -258,7 +267,10 @@ impl Hooks for TestGates {
             matches!(waiter.target, GateTarget::Retires(effect)
                 if job.events().iter().any(|event| retires(event.change(), effect)))
         }) {
-            after_sync.as_mut().expect("checked above").target = GateTarget::Coordinate {
+            after_sync
+                .as_mut()
+                .expect("the matched after-sync gate must be armed")
+                .target = GateTarget::Coordinate {
                 generation: point.generation,
                 cursor: point.result,
             };
@@ -306,24 +318,24 @@ impl TestGate {
         let _ = self
             .entered
             .take()
-            .expect("journal test gate is awaited once")
+            .expect("a journal test gate must be awaited at most once")
             .await
-            .expect("journal owner reaches the armed gate");
+            .expect("the persistence actor must reach the armed gate");
     }
 
     pub(super) async fn wait_entered_at(&mut self) -> SystemTime {
         self.entered
             .take()
-            .expect("journal test gate is awaited once")
+            .expect("a journal test gate must be awaited at most once")
             .await
-            .expect("journal owner reaches the armed gate")
+            .expect("the persistence actor must reach the armed gate")
     }
 
     pub(crate) fn release(mut self) {
         let _ = self
             .release
             .take()
-            .expect("journal test gate is released once")
+            .expect("a journal test gate must be released at most once")
             .send(());
     }
 }

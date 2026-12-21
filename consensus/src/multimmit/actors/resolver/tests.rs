@@ -57,6 +57,7 @@ struct CodecGateState {
     released: bool,
 }
 
+/// Blocks codec-pool workers until released, counting the workers that started and finished.
 #[derive(Default)]
 struct CodecGate {
     state: Mutex<CodecGateState>,
@@ -100,16 +101,20 @@ fn committee() -> Committee<FnDsa> {
     Committee::builder(7, 6).build()
 }
 
+/// Answers a resolver request for `requested` with `proof`, checking the request.
 fn resolver_response(
     request: impl AsRef<[u8]>,
     requested: View,
     proof: ViewProof<FnDsa, Digest>,
 ) -> Bytes {
     let mut request = Copying(request.as_ref());
-    let id = u64::read(&mut request).expect("resolver request id");
-    assert_eq!(u8::read(&mut request).expect("resolver request tag"), 0);
+    let id = u64::read(&mut request).expect("a resolver request must carry an id");
     assert_eq!(
-        ResolverKey::read(&mut request).expect("resolver request key"),
+        u8::read(&mut request).expect("a resolver request must carry a tag"),
+        0
+    );
+    assert_eq!(
+        ResolverKey::read(&mut request).expect("a resolver request must carry a key"),
         ResolverKey::View(requested)
     );
     assert!(request.0.is_empty());
@@ -121,6 +126,7 @@ fn resolver_response(
     response.freeze()
 }
 
+/// Records the priority of every message the wrapped sender sends.
 #[derive(Clone)]
 struct PrioritySender<S> {
     inner: S,
@@ -177,12 +183,12 @@ fn resolver_responses_are_prioritized() {
             .control(local.clone())
             .register(3, QUOTA)
             .await
-            .expect("local resolver network registered");
+            .expect("the local resolver network must register");
         let (mut peer_sender, mut peer_receiver) = oracle
             .control(peer.clone())
             .register(3, QUOTA)
             .await
-            .expect("peer resolver network registered");
+            .expect("the peer resolver network must register");
         let priorities = Arc::new(Mutex::new(Vec::new()));
         let local_sender = PrioritySender {
             inner: local_sender,
@@ -209,6 +215,7 @@ fn resolver_responses_are_prioritized() {
             (local_sender, local_receiver),
         );
 
+        // The resolver answers a request it cannot serve, and sends the answer with priority.
         let mut request = BytesMut::new();
         0u64.write(&mut request);
         0u8.write(&mut request);
@@ -217,7 +224,10 @@ fn resolver_responses_are_prioritized() {
             peer_sender.send(Recipients::One(local), request.freeze(), false),
             vec![committee.identities[0].clone()]
         );
-        let (sender, _response) = peer_receiver.recv().await.expect("peer receives response");
+        let (sender, _response) = peer_receiver
+            .recv()
+            .await
+            .expect("the peer must receive a response");
         assert_eq!(sender, committee.identities[0]);
         assert_eq!(*priorities.lock(), vec![true]);
 
@@ -240,7 +250,7 @@ fn serve_overflow_does_not_retain_queries() {
         let overflow = server.serve(View::zero());
         assert!(
             overflow.await.is_err(),
-            "a rejected query closes its receiver instead of waiting"
+            "a rejected query must close its receiver"
         );
 
         // The first query stays queued with its responder open.
@@ -248,7 +258,7 @@ fn serve_overflow_does_not_retain_queries() {
             first.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        let retained = queued.try_recv().expect("the first query is retained");
+        let retained = queued.try_recv().expect("the first query must stay queued");
         assert_eq!(retained.view, View::zero());
     });
 }
@@ -301,6 +311,8 @@ fn state_prunes_exact_exits_but_keeps_floor() {
         Some(&ViewProof::Lqc(Box::new(floor)))
     );
     assert!(state.proof(View::new(3)).is_none());
+
+    // A later exit at the prune point is refused.
     state.retain(ViewProof::Nullification(Box::new(
         committee.nullification(View::new(3)),
     )));
@@ -322,7 +334,7 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
                 .control(local.clone())
                 .register(3, QUOTA)
                 .await
-                .expect("resolver network registered");
+                .expect("the resolver network must register");
             let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
                 context.child("resolver"),
                 Config {
@@ -347,12 +359,13 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
             );
             let task = actor.start(voter.into_endpoints().resolutions, network);
 
+            // A retained proof completes the job without a fetch.
             let view = View::new(3);
             let proof = ViewProof::Vqc(Box::new(committee.vqc(view)));
             assert!(endpoints.retain(proof).accepted());
             let request = tracing::info_span!(parent: None, "test.resolver.request");
             let root = tracing::info_span!(parent: None, "test.resolver.root");
-            let root_id = root.id().expect("root enabled");
+            let root_id = root.id().expect("the root span must be enabled");
             let job = ResolutionJob::issue(7, Generation::new(11), view);
             assert!(
                 endpoints
@@ -364,26 +377,33 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
                     })
                     .accepted()
             );
-            let completion = voter_receiver.recv().await.expect("cached proof completes");
+            let completion = voter_receiver
+                .recv()
+                .await
+                .expect("the cached proof must complete the job");
             let VoterMessage::Resolution { root, .. } = &completion else {
-                panic!("expected a view-proof completion");
+                panic!("the completion must carry a view proof");
             };
             assert_eq!(root.id(), Some(root_id));
 
-            let request = spans.last("test.resolver.request").expect("request span");
+            // The process, materialize, and completion spans chain from the request span.
+            let request = spans
+                .last("test.resolver.request")
+                .expect("the request span must be recorded");
             let process = spans
                 .last("multimmit.resolver.resolve.process")
-                .expect("process span");
+                .expect("the process span must be recorded");
             let materialize = spans
                 .last("multimmit.resolver.resolve.materialize")
-                .expect("materialize span");
+                .expect("the materialize span must be recorded");
             let complete = spans
                 .last("multimmit.resolver.resolve.complete")
-                .expect("completion span");
+                .expect("the completion span must be recorded");
             assert_eq!(process.parent, Some(request.id));
             assert_eq!(materialize.parent, Some(process.id));
             assert_eq!(complete.parent, Some(materialize.id));
 
+            // The root span stays open until the machine cancels the job.
             drop(completion);
             let root_closed = || spans.last("test.resolver.root").unwrap().closed();
             assert!(!root_closed());
@@ -398,7 +418,8 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
     });
 }
 
-/// Keep the deterministic executor runnable while a Rayon worker finishes an encode.
+/// Checks the response to request `id`, rescheduling so the deterministic executor stays
+/// runnable while a Rayon worker finishes an encode.
 async fn check_peer_response(
     receiver: &mut impl commonware_p2p::Receiver,
     id: u64,
@@ -478,6 +499,8 @@ fn uncached_peer_encodes_share_a_bound_without_blocking_cached_service() {
                     vec![local.clone()]
                 );
             };
+
+            // Warm the cached encoding of one proof.
             assert!(endpoints.retain(cached.clone()).accepted());
             ask(0, ResolverKey::View(warm));
             check_peer_response(&mut receiver, 0, Some(cached.encode())).await;
@@ -509,12 +532,18 @@ fn uncached_peer_encodes_share_a_bound_without_blocking_cached_service() {
             while metric_total(&context.encode(), "resolver_serving") == 0 {
                 context.sleep(Duration::from_millis(1)).await;
             }
+
+            // A second uncached request finds the encode bound taken and gets an error, while
+            // cached and local queries still answer.
             ask(2, extra);
             check_peer_response(&mut receiver, 2, None).await;
             ask(3, ResolverKey::View(warm));
             check_peer_response(&mut receiver, 3, Some(cached.encode())).await;
             let local_reply = endpoints.server().serve(view).await.unwrap();
             let saturated = context.encode();
+
+            // Releasing the workers finishes the held encode, and the refused request succeeds on
+            // retry.
             gate.release();
             gate.wait_finished(2);
             drop(blockers);
@@ -546,11 +575,12 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
             .control(local.clone())
             .register(3, QUOTA)
             .await
-            .expect("resolver network registered");
+            .expect("the resolver network must register");
+
         // Every job is handed to the pool, so codec work queues behind the blocked workers.
         let strategy = mocks::Explorer::parallel(
             &Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
-                .expect("codec pool starts"),
+                .expect("the codec pool must start"),
         );
         let gate = Arc::new(CodecGate::default());
         let first_blocker = {
@@ -587,6 +617,7 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
         );
         let task = actor.start(voter.into_endpoints().resolutions, network);
 
+        // Two jobs wait to copy a retained proof behind the blocked workers.
         let view = View::new(3);
         let proof = ViewProof::Vqc(Box::new(committee.vqc(view)));
         assert!(endpoints.retain(proof.clone()).accepted());
@@ -607,17 +638,19 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
             );
         }
 
+        // A local query still answers.
         let response = endpoints.server().serve(view);
         let served = expect_within(
             &context,
             Duration::from_secs(1),
             response,
-            "query stalled behind codec work",
+            "a query must not stall behind codec work",
         )
         .await
-        .expect("query response");
+        .expect("the query must get a response");
         assert_eq!(served.as_deref(), Some(&proof));
 
+        // Cancellation and pruning still apply, so the proof stops being served.
         for job in jobs {
             assert!(endpoints.cancel(job).accepted());
         }
@@ -629,20 +662,21 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
                 &context,
                 deadline,
                 response,
-                "control stalled behind codec work",
+                "control must not stall behind codec work",
             )
             .await
-            .expect("query response");
+            .expect("the query must get a response");
             if served.is_none() {
                 break;
             }
         }
 
+        // Once the workers finish, the cancelled jobs never complete.
         gate.release();
         gate.wait_finished(2);
         drop((first_blocker, second_blocker));
         select! {
-            _ = voter_receiver.recv() => panic!("canceled job completed"),
+            _ = voter_receiver.recv() => panic!("a cancelled job must not complete"),
             () = context.sleep(Duration::from_millis(50)) => {},
         }
         task.abort();
@@ -660,6 +694,8 @@ fn floor_probe_bypasses_local_exits_and_fetches_a_covering_lqc() {
     check_peer_retry(ViewRequirement::FloorProbe);
 }
 
+/// Checks that a wrong-view response is counted without blocking its peer, and that a correct
+/// peer's answer to the retry completes a `requirement` job.
 fn check_peer_retry(requirement: ViewRequirement) {
     Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let committee = committee();
@@ -672,17 +708,17 @@ fn check_peer_retry(requirement: ViewRequirement) {
             .control(local.clone())
             .register(3, QUOTA)
             .await
-            .expect("local resolver network registered");
+            .expect("the local resolver network must register");
         let (mut malicious_sender, mut malicious_receiver) = oracle
             .control(malicious.clone())
             .register(3, QUOTA)
             .await
-            .expect("malicious resolver network registered");
+            .expect("the malicious resolver network must register");
         let (mut correct_sender, mut correct_receiver) = oracle
             .control(correct.clone())
             .register(3, QUOTA)
             .await
-            .expect("correct resolver network registered");
+            .expect("the correct resolver network must register");
         let blocker = RecordingBlocker::default();
         let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
             context.child("resolver"),
@@ -708,6 +744,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
         );
         let task = actor.start(voter.into_endpoints().resolutions, local_network);
 
+        // A floor probe must look past the retained local exits of the requested view.
         let requested = View::new(4);
         let mut job = ResolutionJob::issue(9, Generation::new(13), requested);
         job.requirement = requirement;
@@ -736,10 +773,11 @@ fn check_peer_retry(requirement: ViewRequirement) {
                 .accepted()
         );
 
+        // The malicious peer answers with a nullification of the wrong view.
         let (sender, request) = malicious_receiver
             .recv()
             .await
-            .expect("malicious peer receives request");
+            .expect("the malicious peer must receive the request");
         assert_eq!(sender, local);
         let wrong: ViewProof<FnDsa, Digest> =
             ViewProof::Nullification(Box::new(committee.nullification(requested.next())));
@@ -749,19 +787,22 @@ fn check_peer_retry(requirement: ViewRequirement) {
             true,
         );
 
+        // The response is counted as mismatched, and no peer is blocked.
         context.sleep(Duration::from_millis(10)).await;
         assert!(blocker.blocked().is_empty());
         let metrics = context.encode();
         assert!(
             metrics.contains("resolver_mismatched_total 1\n"),
-            "an unusable peer response is counted as mismatched: {metrics}"
+            "an unusable peer response must be counted as mismatched: {metrics}"
         );
         assert!(metrics.contains("resolver_rejected_total 0\n"), "{metrics}");
+
+        // The fetcher retries with a correct peer, and its proof completes the job.
         link_all(&oracle, &[local.clone(), correct.clone()]).await;
         let (sender, request) = correct_receiver
             .recv()
             .await
-            .expect("correct peer receives retry");
+            .expect("the correct peer must receive the retry");
         assert_eq!(sender, local);
         let expected = if requirement == ViewRequirement::FloorProbe {
             ViewProof::Lqc(Box::new(committee.lqc(requested.next())))
@@ -774,7 +815,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
             true,
         );
         let Some(VoterMessage::Resolution { completion, .. }) = voter_receiver.recv().await else {
-            panic!("correct proof completes");
+            panic!("the correct proof must complete the job");
         };
         assert_eq!(completion.issued().id(), job.issued().id());
         assert_eq!(completion.issued().generation(), job.issued().generation());
@@ -798,11 +839,12 @@ fn check_peer_retry(requirement: ViewRequirement) {
 
 #[test]
 fn control_overflow_coalesces_only_between_job_barriers() {
-    // Thousands of retained proofs make real certificate assembly dominate this queue test.
+    // The mock scheme keeps the thousands of certificates this queue test retains cheap to build.
     let committee = Committee::<Mock>::builder(7, 6).build();
     let mut expected = State::new();
     let mut overflow = ControlOverflow::default();
 
+    // Retains and prunes before the first job form one delta.
     for index in 0..1_024 {
         let view = 8 + index % 3;
         let proof = if index % 2 == 0 {
@@ -834,6 +876,7 @@ fn control_overflow_coalesces_only_between_job_barriers() {
         }),
     );
 
+    // A floor and a prune between the resolve and the cancel form a second delta.
     let floor = ViewProof::Lqc(Box::new(committee.lqc(View::new(12))));
     expected.retain(floor.clone());
     Message::handle(&mut overflow, Message::Retain { proof: floor });
@@ -846,6 +889,7 @@ fn control_overflow_coalesces_only_between_job_barriers() {
     );
     Message::handle(&mut overflow, Message::Cancel { job: first });
 
+    // A third delta of retains precedes the reject.
     let second = ResolutionJob::issue(2, Generation::new(3), View::new(14));
     for index in 0..1_024 {
         let proof = ViewProof::Vqc(Box::new(committee.vqc(View::new(14 + index % 2))));
@@ -856,6 +900,7 @@ fn control_overflow_coalesces_only_between_job_barriers() {
 
     assert_eq!(overflow.chunks.len(), 6);
 
+    // Draining keeps the job order and reproduces the retained state.
     let mut drained = Vec::new();
     overflow.drain(|message| {
         drained.push(message);
@@ -877,7 +922,9 @@ fn control_overflow_coalesces_only_between_job_barriers() {
             Message::ResolveCertificate(_)
             | Message::CancelCertificate { .. }
             | Message::RejectCertificate { .. }
-            | Message::RetainCertificate { .. } => unreachable!("no certificate controls"),
+            | Message::RetainCertificate { .. } => {
+                unreachable!("the overflow must hold no certificate controls")
+            }
         }
     }
     assert_eq!(controls, vec![(0, first), (1, first), (2, second)]);
@@ -898,6 +945,8 @@ fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
     let early = ViewProof::Vqc(Box::new(committee.vqc(View::new(8))));
     let late = ViewProof::Vqc(Box::new(committee.vqc(View::new(10))));
     let floor = ViewProof::Lqc(Box::new(committee.lqc(View::new(9))));
+
+    // Queue a retain, a cancel, and a trailing delta of retains and a prune.
     Message::handle(
         &mut overflow,
         Message::Retain {
@@ -923,7 +972,8 @@ fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
             proof: floor.clone(),
         },
     );
-    // Only the highest certificate per chain should survive a blocked drain.
+
+    // Only the highest certificate of each chain survives.
     let first_chain = ChainId::new(0);
     let second_chain = ChainId::new(1);
     for (chain, height) in [
@@ -954,7 +1004,7 @@ fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
             drained.push(message);
             None
         });
-        assert!(accepted, "a non-empty overflow made no progress");
+        assert!(accepted, "a non-empty overflow must make progress");
     }
     assert!(matches!(
         drained.as_slice(),
@@ -981,7 +1031,7 @@ fn panicked_decode_is_an_invalid_response() {
     let strategies = [
         mocks::inline(NonZeroUsize::MIN),
         Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
-            .expect("compute pool starts"),
+            .expect("compute pool must start"),
     ];
     for strategy in strategies {
         let (response, _verdict) = oneshot::channel();
@@ -1001,10 +1051,13 @@ fn panicked_decode_is_an_invalid_response() {
 /// Answers a resolver request for `key` with `value`, checking the request.
 fn resolver_value_response(request: impl AsRef<[u8]>, key: ResolverKey, value: Bytes) -> Bytes {
     let mut request = Copying(request.as_ref());
-    let id = u64::read(&mut request).expect("resolver request id");
-    assert_eq!(u8::read(&mut request).expect("resolver request tag"), 0);
+    let id = u64::read(&mut request).expect("a resolver request must carry an id");
     assert_eq!(
-        ResolverKey::read(&mut request).expect("resolver request key"),
+        u8::read(&mut request).expect("a resolver request must carry a tag"),
+        0
+    );
+    assert_eq!(
+        ResolverKey::read(&mut request).expect("a resolver request must carry a key"),
         key
     );
     assert!(request.0.is_empty());
@@ -1015,7 +1068,7 @@ fn resolver_value_response(request: impl AsRef<[u8]>, key: ResolverKey, value: B
     response.freeze()
 }
 
-/// Returns a height-`height` header on `chain`; DA certificates do not check parent links.
+/// Returns a height-`height` header on `chain`. DA certificates do not check parent links.
 fn header_at(
     committee: &Committee<FnDsa>,
     chain: ChainId,
@@ -1044,17 +1097,17 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
             .control(local.clone())
             .register(3, QUOTA)
             .await
-            .expect("local resolver network registered");
+            .expect("the local resolver network must register");
         let (mut stale_sender, mut stale_receiver) = oracle
             .control(stale.clone())
             .register(3, QUOTA)
             .await
-            .expect("stale resolver network registered");
+            .expect("the stale resolver network must register");
         let (mut correct_sender, mut correct_receiver) = oracle
             .control(correct.clone())
             .register(3, QUOTA)
             .await
-            .expect("correct resolver network registered");
+            .expect("the correct resolver network must register");
         let blocker = RecordingBlocker::default();
         let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
             context.child("resolver"),
@@ -1096,8 +1149,12 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
                 .accepted()
         );
 
-        // A peer whose certificate is not above the requested height is not used or blocked.
-        let (_, request) = stale_receiver.recv().await.expect("stale peer is asked");
+        // A certificate at the requested height is counted as mismatched, and its peer stays
+        // unblocked.
+        let (_, request) = stale_receiver
+            .recv()
+            .await
+            .expect("the stale peer must be asked");
         let stale_certificate = committee.da_certificate(header_at(&committee, chain, 3));
         let _ = stale_sender.send(
             Recipients::One(local.clone()),
@@ -1113,7 +1170,7 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
         let (_, request) = correct_receiver
             .recv()
             .await
-            .expect("correct peer is asked");
+            .expect("the correct peer must be asked");
         let expected = committee.da_certificate(header_at(&committee, chain, 4));
         let _ = correct_sender.send(
             Recipients::One(local),
@@ -1121,7 +1178,7 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
             true,
         );
         let Some(VoterMessage::Certificate { completion, .. }) = voter_receiver.recv().await else {
-            panic!("the certificate completes");
+            panic!("the certificate must complete the job");
         };
         assert_eq!(completion.job(), job);
         assert_eq!(completion.certificate(), &expected);
@@ -1143,12 +1200,12 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
             .control(local.clone())
             .register(3, QUOTA)
             .await
-            .expect("local resolver network registered");
+            .expect("the local resolver network must register");
         let (mut peer_sender, mut peer_receiver) = oracle
             .control(peer.clone())
             .register(3, QUOTA)
             .await
-            .expect("peer resolver network registered");
+            .expect("the peer resolver network must register");
         let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
             context.child("resolver"),
             Config {
@@ -1171,6 +1228,7 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
         let lower = committee.da_certificate(header_at(&committee, chain, 4));
         let retained = committee.da_certificate(header_at(&committee, chain, 5));
         assert!(endpoints.retain_certificate(retained.clone()).accepted());
+
         // A lower certificate never replaces a higher one.
         assert!(endpoints.retain_certificate(lower).accepted());
 
@@ -1190,15 +1248,23 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
                 false,
             );
         };
-        // Asked above its height, the peer answers with an error.
+
+        // A request above the retained height gets an error response.
         ask(&mut peer_sender, 1, 5);
-        let (_, response) = peer_receiver.recv().await.expect("error response");
+        let (_, response) = peer_receiver
+            .recv()
+            .await
+            .expect("the peer must receive an error response");
         let mut response = Copying(response.as_ref());
         assert_eq!(u64::read(&mut response).unwrap(), 1);
         assert_eq!(u8::read(&mut response).unwrap(), 2);
-        // Asked below it, the peer serves the retained certificate.
+
+        // A request below it gets the retained certificate.
         ask(&mut peer_sender, 2, 4);
-        let (_, response) = peer_receiver.recv().await.expect("certificate response");
+        let (_, response) = peer_receiver
+            .recv()
+            .await
+            .expect("the peer must receive the certificate");
         let mut response = Copying(response.as_ref());
         assert_eq!(u64::read(&mut response).unwrap(), 2);
         assert_eq!(u8::read(&mut response).unwrap(), 1);

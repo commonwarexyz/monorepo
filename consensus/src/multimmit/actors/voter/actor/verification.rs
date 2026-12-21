@@ -1,8 +1,9 @@
 //! Verification jobs waiting for worker capacity.
 //!
-//! View-critical jobs drain ahead of bulk header and availability work: the finalization path
+//! View-critical jobs drain ahead of bulk header and availability work. The finalization path
 //! waits on vote and certificate verdicts, while bulk verdicts only feed eligibility. The drain
-//! still interleaves, so a stream of forged certificates cannot starve bulk verification.
+//! still interleaves bulk jobs, so a stream of forged certificates cannot starve bulk
+//! verification.
 
 use super::{DigestOf, VoterTypes};
 use crate::{multimmit::machine::VerifyJob, types::Round};
@@ -11,9 +12,9 @@ use tracing::Span;
 
 /// Fast jobs tried before each bulk job in one drain.
 ///
-/// View-critical artifacts are the most forgeable class (self-certifying certificates skip the
-/// future-view gate before verification), so an exhaustive fast drain would let one peer's forged
-/// certificate stream starve header and availability verification entirely.
+/// View-critical artifacts are the easiest class to forge, because self-certifying certificates
+/// skip the future-view gate before verification. Draining every fast job first would let one
+/// peer's stream of forged certificates starve header and availability verification.
 const FAST_DRAIN: usize = 4;
 
 /// The queue a verification job waits in.
@@ -62,6 +63,7 @@ impl<T> VerificationQueue<T> {
         }
     }
 
+    /// Returns the number of waiting jobs and the limit they share.
     pub(crate) fn depth(&self) -> (usize, usize) {
         (self.fast.len() + self.bulk.len(), self.limit)
     }
@@ -125,7 +127,7 @@ impl Pass {
                     queue
                         .fast
                         .pop_front()
-                        .expect("the pass length came from this queue"),
+                        .expect("the pass must count only jobs in this queue"),
                 );
             }
             if self.bulk_due {
@@ -137,7 +139,7 @@ impl Pass {
                         queue
                             .bulk
                             .pop_front()
-                            .expect("the pass length came from this queue"),
+                            .expect("the pass must count only jobs in this queue"),
                     );
                 }
             }
@@ -162,7 +164,7 @@ impl Pass {
 mod tests {
     use super::*;
 
-    /// Drains `queue`, deferring every job for which `fits` is false; returns the try order.
+    /// Drains `queue`, deferring every job for which `fits` is false, and returns the try order.
     fn drain(queue: &mut VerificationQueue<u32>, fits: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut tried = Vec::new();
         let mut pass = queue.pass();
@@ -196,8 +198,12 @@ mod tests {
             queue.push(job, Urgency::Critical).unwrap();
         }
         queue.push(100, Urgency::Bulk).unwrap();
+
+        // A pass tries each waiting job once, even when every job is deferred.
         let tried = drain(&mut queue, |_| false);
         assert_eq!(tried, [0, 1, 100]);
+
+        // Deferred jobs keep their queue and order, so the next pass tries them the same way.
         let tried = drain(&mut queue, |job| job != 1);
         assert_eq!(tried, [0, 1, 100]);
         let tried = drain(&mut queue, |_| true);

@@ -37,6 +37,7 @@ type TestJob = PersistJob<FnDsa, Sha256Digest>;
 type DelayedContext = DelayedSyncContext<deterministic::Context>;
 type Outputs = mailbox::Receiver<Output<FnDsa, Sha256Digest>>;
 
+/// Seed for the committee shared by the journal and checkpoint fixtures.
 const SEED: u64 = 7;
 
 fn event_codec() -> DomainEventCodecConfig {
@@ -86,13 +87,13 @@ fn profile() -> Profile<Sha256Digest> {
     .unwrap()
 }
 
-/// Returns the cut of a fresh machine, which has nothing staged.
+/// Returns the checkpoint cut of a fresh machine with nothing staged.
 fn cut() -> Snapshot<FnDsa, Sha256Digest> {
     CoreState::<Sha256, FnDsa>::fresh(profile())
         .unwrap()
         .machine()
         .checkpoint_cut()
-        .expect("a fresh machine is quiescent")
+        .expect("a fresh machine must be quiescent")
 }
 
 fn origin() -> CheckpointOrigin {
@@ -221,12 +222,12 @@ impl Delayed {
     }
 }
 
-/// Receives the next output, which must be a durability.
+/// Receives the next output and requires it to be a durability.
 async fn durable(outputs: &mut Outputs) -> Durable<FnDsa, Sha256Digest> {
     match outputs.recv().await {
         Some(Output::Durable(durable)) => durable,
-        Some(_) => panic!("expected a durability"),
-        None => panic!("the actor stopped"),
+        Some(_) => panic!("the next output must be a durability"),
+        None => panic!("the actor must keep running"),
     }
 }
 
@@ -237,7 +238,11 @@ async fn wait_for_starts(pending: &PendingSyncs, expected: usize) {
         }
         reschedule().await;
     }
-    assert_eq!(pending.starts(), expected, "prefix sync did not start");
+    assert_eq!(
+        pending.starts(),
+        expected,
+        "the expected prefix sync must start"
+    );
 }
 
 async fn wait_for_pending(metrics: &Metrics, expected: usize) {
@@ -250,14 +255,16 @@ async fn wait_for_pending(metrics: &Metrics, expected: usize) {
     assert_eq!(
         usize::try_from(metrics.pending_barriers.used.get()).unwrap(),
         expected,
-        "persistence actor did not retain the expected barrier count"
+        "the persistence actor must retain the expected barrier count"
     );
 }
 
 async fn release_next(pending: &PendingSyncs) {
     let DeferredSync { release, blocked } = next_pending_sync(pending);
     blocked.await.expect("the sync handle must be polled");
-    release.send(Ok(())).expect("the sync is still waiting");
+    release
+        .send(Ok(()))
+        .expect("the sync must still be waiting");
 }
 
 async fn finish(running: Running<DelayedContext>, pending: &PendingSyncs) {
@@ -277,7 +284,7 @@ fn assert_histogram(context: &DelayedContext, name: &str, count: u64, sum: f64) 
     let actual_sum = metric_sum(&encoded, &format!("{name}_sum"), &[]);
     assert!(
         (actual_sum - sum).abs() < 1e-12,
-        "expected histogram sum {sum}, got {}",
+        "histogram sum must be {sum}, got {}",
         actual_sum
     );
 }
@@ -294,6 +301,8 @@ fn processing_spans_begin_at_dequeue() {
             let pending = stores.pending.clone();
             let baseline = stores.baseline;
             let mut running = stores.start(NZUsize!(8), gates);
+
+            // Queue two appends while the gate pauses the first one before its write.
             let callers = [
                 tracing::info_span!("test.first_persist"),
                 tracing::info_span!("test.second_persist"),
@@ -306,6 +315,8 @@ fn processing_spans_begin_at_dequeue() {
                 .client
                 .append(Span::none(), callers[1].clone(), job(epoch, 2, 1, false))
                 .unwrap();
+
+            // A processing span starts only when the actor dequeues its append.
             assert!(
                 !spans
                     .spans()
@@ -317,13 +328,15 @@ fn processing_spans_begin_at_dequeue() {
             assert_eq!(
                 processing.len(),
                 1,
-                "only the dequeued append has a processing child"
+                "only the dequeued append must have a processing child"
             );
             assert_eq!(
                 processing[0].parent,
                 callers[0].id().map(|id| id.into_u64())
             );
             assert!(!processing[0].closed());
+
+            // Both processing spans close before their shared sync completes.
             gate.release();
             wait_for_starts(&pending, baseline + 1).await;
             let processing = spans.named("multimmit.voter.journal.append.process");
@@ -333,7 +346,7 @@ fn processing_spans_begin_at_dequeue() {
                         .iter()
                         .any(|span| span.parent == caller.id().map(|id| id.into_u64())
                             && span.closed()),
-                    "append processing ends before its durability wait"
+                    "append processing must end before its durability wait"
                 );
             }
             release_next(&pending).await;
@@ -347,6 +360,8 @@ fn processing_spans_begin_at_dequeue() {
             );
             assert_eq!(pending.starts(), baseline + 1);
 
+            // The roll runs under the caller's span. Store and prune start their own root spans,
+            // and the journal prune runs under the prune span.
             let roll = tracing::info_span!("test.ready_roll");
             running
                 .client
@@ -361,7 +376,7 @@ fn processing_spans_begin_at_dequeue() {
             let first = |name| {
                 spans
                     .first(name)
-                    .unwrap_or_else(|| panic!("missing span {name}"))
+                    .unwrap_or_else(|| panic!("span {name} must be recorded"))
             };
             assert_eq!(
                 first("multimmit.voter.journal.roll.process").parent,
@@ -424,7 +439,7 @@ fn metrics_names_match_dashboard() {
                     line.strip_prefix(name)
                         .is_some_and(|suffix| suffix.starts_with(' ') || suffix.starts_with('{'))
                 }),
-                "missing exact metric {name}: {encoded}"
+                "metric {name} must be exported under its exact name: {encoded}"
             );
         }
         assert!(!encoded.contains("engine_voter_journal_"));
@@ -434,10 +449,14 @@ fn metrics_names_match_dashboard() {
 #[test]
 fn performance_gate_prefix_pipeline() {
     deterministic::Runner::default().start(|context| async move {
+        // Queue a tail behind a slow first sync, then release the two syncs independently.
         const TAIL_BARRIERS: usize = 8;
         const FIRST_SYNC_LATENCY: Duration = Duration::from_millis(25);
         const TAIL_SYNC_LATENCY: Duration = Duration::from_millis(10);
+
+        // Simulated time the urgent tail waits for its own sync to start.
         const EXPECTED_URGENT_TAIL_DELAY: Duration = Duration::from_millis(22);
+
         // The actor observes a released sync one scheduler cycle after the release.
         const ACTOR_HOP: Duration = Duration::from_millis(1);
 
@@ -450,6 +469,7 @@ fn performance_gate_prefix_pipeline() {
         let context = &running.context;
         let metrics = running.metrics.clone();
 
+        // One urgent append starts the first sync. The test holds it open for `FIRST_SYNC_LATENCY`.
         running
             .client
             .append(Span::none(), Span::none(), job(epoch, 1, 0, true))
@@ -463,10 +483,13 @@ fn performance_gate_prefix_pipeline() {
                 let started_at = context.current();
                 context.sleep(FIRST_SYNC_LATENCY).await;
                 let released_at = context.current();
-                release.send(Ok(())).expect("the first sync is waiting");
+                release
+                    .send(Ok(()))
+                    .expect("the first sync must still be waiting");
                 (started_at, released_at)
             });
 
+        // Append a tail behind the running sync, ending with one urgent barrier.
         let tail_bytes = (2..=TAIL_BARRIERS as u64 + 1)
             .map(|barrier| {
                 JournalRecord::encoded_size(&job(
@@ -507,6 +530,7 @@ fn performance_gate_prefix_pipeline() {
         urgent_append_gate.release();
         wait_for_pending(&metrics, TAIL_BARRIERS + 1).await;
 
+        // The tail waits behind the first sync without starting another one.
         assert_eq!(
             pending.starts(),
             baseline + 1,
@@ -533,6 +557,7 @@ fn performance_gate_prefix_pipeline() {
         assert_histogram(context, "owner_prefix_depth", 1, 1.0);
         assert_histogram(context, "owner_urgent_tail_latency", 0, 0.0);
 
+        // Releasing the first sync reports its prefix, then one sync captures the whole tail.
         let mut tail_start_gate = gates.arm_next_start_sync();
         let (first_sync_started_at, first_released_at) = first_release.await.unwrap();
         assert_eq!(
@@ -542,14 +567,15 @@ fn performance_gate_prefix_pipeline() {
             FIRST_SYNC_LATENCY
         );
         let tail_sync_started_at = tail_start_gate.wait_entered_at().await;
+
         // The first prefix is reported before the tail sync begins.
         let Ok(Output::Durable(first)) = running.outputs.try_recv() else {
-            panic!("the first prefix is durable");
+            panic!("the first prefix must be durable");
         };
         assert_eq!(first.ack.barrier(), BatchId::new(1));
         assert!(
             running.outputs.try_recv().is_err(),
-            "the tail is not durable yet"
+            "the tail must not be durable yet"
         );
         tail_start_gate.release();
         wait_for_starts(&pending, baseline + 2).await;
@@ -557,7 +583,7 @@ fn performance_gate_prefix_pipeline() {
         assert_eq!(
             metrics.durable_barriers.get(),
             1,
-            "only the first covered prefix is durable"
+            "only the first prefix must be durable before the tail sync"
         );
         assert_eq!(
             usize::try_from(metrics.covered_barriers.get()).unwrap(),
@@ -589,6 +615,7 @@ fn performance_gate_prefix_pipeline() {
             "nine appends must require exactly two prefix syncs"
         );
 
+        // Release the tail sync, then check every barrier's durability latency.
         let DeferredSync { release, blocked } = next_pending_sync(&pending);
         let tail_release = context
             .child("tail_release")
@@ -597,7 +624,9 @@ fn performance_gate_prefix_pipeline() {
                 let started_at = context.current();
                 context.sleep(TAIL_SYNC_LATENCY).await;
                 let released_at = context.current();
-                release.send(Ok(())).expect("the tail sync is waiting");
+                release
+                    .send(Ok(()))
+                    .expect("the tail sync must still be waiting");
                 (started_at, released_at)
             });
         let (tail_release_started_at, tail_released_at) = tail_release.await.unwrap();
@@ -617,6 +646,7 @@ fn performance_gate_prefix_pipeline() {
         assert_eq!(metrics.pending_barriers.used.get(), 0);
         assert_eq!(metrics.pending_bytes.get(), 0);
         assert_eq!(metrics.covered_barriers.get(), 0);
+
         // Every barrier becomes durable one actor hop after the release of the sync covering it,
         // so the latency sum follows the recorded append and release instants exactly.
         let appended = gates.appended_at();
@@ -641,6 +671,7 @@ fn performance_gate_prefix_pipeline() {
 #[test]
 fn performance_gate_response_retention_ceiling() {
     deterministic::Runner::default().start(|context| async move {
+        // Fill the response budget before draining any acknowledgements.
         const CAPACITY: usize = 4;
 
         let epoch = Epoch::new(8);
@@ -649,6 +680,7 @@ fn performance_gate_response_retention_ceiling() {
         let baseline = stores.baseline;
         let running = stores.start(NZUsize!(CAPACITY), TestGates::default());
 
+        // One urgent append starts a sync, and the tail fills the retention limit.
         running
             .client
             .append(Span::none(), Span::none(), job(epoch, 1, 0, true))
@@ -666,6 +698,8 @@ fn performance_gate_response_retention_ceiling() {
         }
         wait_for_pending(&running.metrics, CAPACITY).await;
 
+        // The actor stops receiving, so further appends fill the command queue until one is
+        // rejected.
         for barrier in CAPACITY as u64 + 1..=CAPACITY as u64 * 2 {
             running
                 .client
@@ -700,6 +734,7 @@ fn performance_gate_response_retention_ceiling() {
             expected_pending_bytes
         );
 
+        // Closing the mailbox drains every admitted append in order.
         let Running {
             client,
             mut outputs,
@@ -807,6 +842,8 @@ fn authorization_waits_for_signature_demand() {
         let pending = stores.pending.clone();
         let baseline = stores.baseline;
         let mut running = stores.start(NZUsize!(8), gates.clone());
+
+        // A quiet authorization record alone starts no sync.
         let mut appended = gates.arm_after_append();
         running
             .client
@@ -818,6 +855,8 @@ fn authorization_waits_for_signature_demand() {
             reschedule().await;
         }
         assert_eq!(running.metrics.start_syncs.get(), 0);
+
+        // The urgent signature record demands one sync that covers both.
         running
             .client
             .append(Span::none(), Span::none(), job(epoch, 2, 1, true))
@@ -1014,8 +1053,8 @@ fn flush_requests_never_take_append_capacity() {
         let baseline = stores.baseline;
         let mut running = stores.start(NZUsize!(2), TestGates::default());
 
-        // Without yielding, the actor drains nothing: every request collapses into one flush and
-        // both command slots stay free for appends.
+        // The actor drains nothing until the test yields. Every request collapses into one flush,
+        // and both command slots stay free for appends.
         for _ in 0..4 {
             running.client.flush().unwrap();
         }
@@ -1041,7 +1080,7 @@ fn flush_requests_never_take_append_capacity() {
             );
         }
 
-        // A satisfied flush does not linger: the next quiet record waits for its own demand.
+        // A satisfied flush clears, so the next quiet record waits for its own demand.
         running
             .client
             .append(Span::none(), Span::none(), job(epoch, 3, 2, false))
@@ -1099,7 +1138,7 @@ fn detached_flusher_shares_the_mailbox_flush_slot() {
         assert_eq!(
             pending.starts(),
             baseline + 1,
-            "a quiet record waits for its own demand"
+            "a quiet record must wait for its own demand"
         );
 
         running.flusher.flush().unwrap();
@@ -1169,6 +1208,8 @@ fn nonurgent_tail_drains_after_close_without_coalescing_delay() {
             context,
             ..
         } = running;
+
+        // Queue a quiet tail behind the running sync, then close the mailbox.
         client
             .append(Span::none(), Span::none(), job(epoch, 1, 0, true))
             .unwrap();
@@ -1185,6 +1226,8 @@ fn nonurgent_tail_drains_after_close_without_coalescing_delay() {
         for _ in 0..8 {
             reschedule().await;
         }
+
+        // Once the first sync completes, closure demands the tail's sync without delay.
         let mut start_gate = gates.arm_next_start_sync();
         let released_at = context.current();
         release_next(&pending).await;
@@ -1251,14 +1294,14 @@ fn checkpoint_prunes_only_once_no_append_is_pending() {
         wait_for_starts(&pending, baseline + 1).await;
         assert!(
             matches!(running.outputs.recv().await, Some(Output::Stored)),
-            "the snapshot write does not wait for later appends"
+            "the snapshot write must not wait for later appends"
         );
         for _ in 0..8 {
             reschedule().await;
         }
         assert!(
             running.outputs.try_recv().is_err(),
-            "the prune waits for the pending append"
+            "the prune must wait for the pending append"
         );
 
         release_next(&pending).await;
@@ -1302,18 +1345,18 @@ fn checkpoint_with_pending_appends_is_terminal() {
             error: Error::Busy,
         }) = outputs.recv().await
         else {
-            panic!("a busy checkpoint is terminal");
+            panic!("a busy checkpoint must fail the actor");
         };
         assert!(root.id().is_some());
         assert_eq!(
             root.id(),
             roll.id(),
-            "the checkpoint's span owns the failure"
+            "the checkpoint's span must own the failure"
         );
         handle.await.unwrap();
         assert!(
             outputs.recv().await.is_none(),
-            "the failed actor reports once"
+            "the failed actor must report once"
         );
         assert!(matches!(
             client.append(Span::none(), Span::none(), job(epoch, 2, 1, true)),
@@ -1358,13 +1401,13 @@ fn append_failure_is_reported_once() {
             error: Error::Journal(_),
         }) = outputs.recv().await
         else {
-            panic!("the invalid append fails the journal");
+            panic!("the invalid append must fail the journal");
         };
         assert!(root.id().is_some());
         assert_eq!(
             root.id(),
             failing.id(),
-            "the failed barrier's root owns the failure"
+            "the failed barrier's root must own the failure"
         );
         handle.await.unwrap();
         assert!(outputs.recv().await.is_none());
@@ -1397,13 +1440,13 @@ fn sync_failure_is_reported_once() {
             error: Error::Sync(_),
         }) = outputs.recv().await
         else {
-            panic!("the failed sync is terminal");
+            panic!("the failed sync must fail the actor");
         };
         assert!(root.id().is_some());
         assert_eq!(
             root.id(),
             synced.id(),
-            "the covered barrier's root owns the failure"
+            "the covered barrier's root must own the failure"
         );
         handle.await.unwrap();
         drop(client);

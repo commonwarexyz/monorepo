@@ -105,12 +105,17 @@ pub(crate) struct ViewProofAdmission {
 }
 
 impl ViewProofAdmission {
+    /// Origins registered for each proof kind and admission outcome.
     const SOURCES: [ViewProofSource; 2] = [ViewProofSource::Network, ViewProofSource::Resolver];
+
+    /// View proofs counted separately at admission.
     const KINDS: [ViewProofKind; 3] = [
         ViewProofKind::Nullification,
         ViewProofKind::Vqc,
         ViewProofKind::Lqc,
     ];
+
+    /// Outcomes registered even before a node has observed its first proof.
     const OUTCOMES: [ViewProofAdmissionOutcome; 5] = [
         ViewProofAdmissionOutcome::Scheduled,
         ViewProofAdmissionOutcome::Duplicate,
@@ -123,9 +128,9 @@ impl ViewProofAdmission {
 /// Which ordinary pass of a placement final sweep halted.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
 pub(crate) enum PlacementSweepPass {
-    /// Proposal pass: an ordinary chain fell short of its proposed tip.
+    /// The proposal pass halted because an ordinary chain fell short of its proposed tip.
     Proposal,
-    /// Extension pass: an ordinary chain was unsettled.
+    /// The extension pass halted because an ordinary chain was unsettled.
     Extension,
 }
 
@@ -138,12 +143,11 @@ pub(crate) struct PlacementSweepHalt {
 
 /// Per-producer-chain gauges.
 ///
-/// This family scales with the producer chain count, which equals the validator count, so it
-/// carries only the value that localizes a single stalled chain. Aggregate floors for the
-/// remaining chain heights live on [`Metrics`].
+/// The final height identifies which chains lag. [`Metrics`] reports the other heights as
+/// committee-wide minima to limit the number of series.
 #[derive(Clone)]
 pub(crate) struct ChainMetrics {
-    /// Final height of one producer chain, so a stalled chain is attributable to its producer.
+    /// Highest finalized block on this chain.
     pub(crate) finalized: Gauge,
 }
 
@@ -155,50 +159,60 @@ impl ChainMetrics {
     }
 }
 
+/// Metrics registered by the voter.
 #[derive(Clone)]
 pub(crate) struct Metrics {
-    /// Completions the machine discarded as stale; a sustained rate means wasted verification.
+    /// Completions discarded because their jobs or generations expired.
     pub(crate) stale: Counter,
+    /// Dependency slots held by artifacts.
     pub(crate) dependency_waiters: BudgetMetrics,
+    /// Outbox entries, including reservations.
     pub(crate) outbox_effects: BudgetMetrics,
+    /// Tickets in outstanding verification jobs.
     pub(crate) verification_artifacts: BudgetMetrics,
+    /// Resident bytes charged to the peer input lane.
     pub(crate) peer_input_bytes: BudgetMetrics,
+    /// Resident bytes charged to the local completion lane.
     pub(crate) completion_bytes: Depth,
+    /// Resident bytes charged to queued verification results.
     pub(crate) verification_bytes: Depth,
+    /// Verification jobs awaiting worker capacity.
     pub(crate) verification_queue: BudgetMetrics,
+    /// Scheduled reducer work keys.
     pub(crate) ready_work: Depth,
+    /// Peer artifacts rejected by local capacity limits.
     pub(crate) resource_rejections: Counter,
-    /// Fatal epoch failures. Any increment is an alarm.
+    /// Fatal errors that stopped this voter.
     pub(crate) fatal: Counter,
-    /// Outstanding durable publications under retry; growth means the transport is not draining.
+    /// Publications still scheduled for retry.
     pub(crate) publications: Gauge,
-    /// Journal events retained since the newest recovery base; sizes recovery replay work.
+    /// Acknowledged journal events since the latest checkpoint cut.
     pub(crate) retained_events: Gauge,
-    /// Durable batches awaiting journal acknowledgement; the fsync backlog.
+    /// Staged batches awaiting journal acknowledgement.
     pub(crate) staged_batches: BudgetMetrics,
-    /// Artifacts pinned by durable safety state; the retention depth behind the floors.
+    /// Artifacts pinned by the machine's safety state.
     pub(crate) retained_artifacts: Gauge,
-    /// Nullifications above the proposal anchor; the depth of consecutive failed views.
+    /// Consecutive nullifications above the proposal anchor.
     pub(crate) nullification_suffix: Gauge,
-    /// Retained artifacts plus local reservations. The numerator of cache saturation.
+    /// Retained artifacts plus slots reserved for local work.
     pub(crate) artifact_cache_occupancy: BudgetMetrics,
-    /// Artifact capacity still available to untrusted ingress; zero means peers are shut out.
+    /// Artifact slots still available to peer traffic.
     pub(crate) remote_artifact_capacity: Gauge,
-    /// Artifact capacity still available to local work; zero wedges local protocol progress.
+    /// Artifact slots still available to local work.
     pub(crate) local_artifact_capacity: Gauge,
-    /// Verification jobs in flight. The numerator of verify-pool saturation.
+    /// Verification jobs in flight.
     pub(crate) verification_jobs: BudgetMetrics,
-    /// Retained future-view artifacts; a full index starves re-anchoring view proofs.
+    /// Retained artifacts from future views.
     pub(crate) future_artifacts: BudgetMetrics,
-    /// Current leader-chain view. Flat means the leader chain has stopped advancing.
+    /// The view this node has entered.
     pub(crate) current_view: Gauge,
-    /// Retired leader-chain view floor; its distance from the current view is retention depth.
+    /// Highest view retired by compaction.
     pub(crate) retired_view: Gauge,
-    /// Durable L-QC signing floor. Flat means finality has stopped.
+    /// View through which an L-QC has retired consensus signing.
     pub(crate) finality_floor: Gauge,
-    /// Leader-chain proposal anchor view; lagging the current view means proposals are wedged.
+    /// View of the V-QC this node would build its next proposal on.
     pub(crate) proposal_anchor_view: Gauge,
-    /// Blocks this node has produced. Flat on a producer means local production has stalled.
+    /// Blocks produced on this node's chain.
     pub(crate) produced_blocks: Gauge,
     /// Whether the local producer is blocked at its DA pipeline limit.
     pub(crate) producer_pipeline_blocked: Gauge,
@@ -208,33 +222,31 @@ pub(crate) struct Metrics {
     pub(crate) custody_active: Gauge,
     /// Per-chain final heights.
     pub(crate) chains: Vec<ChainMetrics>,
-    /// Lowest DA-certified height across producer chains; the certification laggard.
+    /// Lowest DA-certified height across producer chains.
     pub(crate) chain_certified_floor: Gauge,
-    /// Lowest locally DA-voted height across producer chains; the local DA laggard.
+    /// Lowest locally DA-voted height across producer chains.
     pub(crate) chain_da_voted_floor: Gauge,
-    /// Lowest locally known height across producer chains; the dissemination laggard.
+    /// Lowest locally known height across producer chains.
     pub(crate) chain_known_floor: Gauge,
-    /// Producer chains finalized below the highest finalized chain; the fan-out of a stall.
+    /// Chains whose finalized height is below the maximum across chains.
     pub(crate) lagging_chains: Gauge,
-    /// Headers admitted while this node's sealed proposal view was current; late-arrival pressure.
+    /// Headers admitted after this node sealed its proposal for the current view.
     pub(crate) headers_after_seal: Gauge,
-    /// Proposal-pass restarts caused by those late header admissions; wasted proposal work.
+    /// Proposal passes restarted because headers arrived late.
     pub(crate) header_restarts: Gauge,
-    /// Leader-chain view timeouts. The primary liveness alarm.
+    /// View timeouts observed by this voter.
     pub(crate) view_timeouts: Counter,
-    /// Microseconds the voter thread spent inside core service cycles. Its rate is the thread's
-    /// busy fraction, the saturation signal for the single-threaded machine.
+    /// Microseconds the voter spent servicing the core.
     pub(crate) busy_micros: Counter,
-    /// Ingress hand-off to voter ingestion of one observation cohort. The mailbox queue on the
-    /// round's critical path.
+    /// Time from ingress handing off a cohort to the voter ingesting it.
     pub(crate) observation_wait: Histogram,
-    /// Whether the current view timer is armed. Zero with a flat view is a halted voter.
+    /// Whether the current view timer is armed.
     pub(crate) view_timer_armed: Gauge,
     /// Whether the current view timeout selected an ordinary vote.
     pub(crate) view_timeout_cutoff_vote: Gauge,
     /// Whether the current view timeout selected NoVote and Nullify.
     pub(crate) view_timeout_cutoff_timeout: Gauge,
-    /// Self-certifying view proofs classified before verification; rejections are the wedge alarm.
+    /// Admission outcomes for self-certifying view proofs before verification.
     pub(crate) view_proof_admissions: CounterFamily<ViewProofAdmission>,
     /// Local producer deadlines reached without a build.
     pub(crate) production_stalls: Counter,
@@ -242,67 +254,68 @@ pub(crate) struct Metrics {
     pub(crate) builds: Counter,
     /// Application builds declined.
     pub(crate) build_declines: Counter,
-    /// Application blocks rejected as invalid; a sustained rate means a misbehaving producer.
+    /// Blocks the application rejected as invalid.
     pub(crate) invalid_blocks: Counter,
-    /// Block validations the application ended without a verdict; each is scheduled again.
+    /// Application checks that ended without a verdict.
     pub(crate) unavailable_validations: Counter,
     /// Nullification certificates durably selected for forwarding.
     pub(crate) nullifications: Counter,
     /// Transaction-block relay broadcasts requested by durable publications.
     pub(crate) relay_attempts: Counter,
-    /// Relay broadcasts rejected by a closed application endpoint; any increment is a defect.
+    /// Relay broadcasts rejected by a closed application endpoint.
     pub(crate) relay_closed: Counter,
     /// Unplaced DA certificates of certified-only chains forwarded to an upcoming leader.
     pub(crate) forwarded_da_certificates: Counter,
     /// Protocol messages accepted by the network, by plane.
     pub(crate) transmissions: CounterFamily<Traffic>,
-    /// Protocol bytes accepted by the network, by plane. Egress budget.
+    /// Protocol bytes accepted by the network, by plane.
     pub(crate) transmitted_bytes: CounterFamily<Traffic>,
-    /// Protocol bytes resent by publication retries, by plane. Retry waste.
+    /// Protocol bytes resent by publication retries, by plane.
     pub(crate) retransmitted_bytes: CounterFamily<Traffic>,
-    /// Network observation to DA-vote signing. The data-availability arc.
+    /// Time from observing a block to signing its DA vote.
     pub(crate) da_vote_latency: Histogram,
     /// CPU latency of DA certificate recovery.
     pub(crate) da_recovery_latency: Histogram,
-    /// Recoveries whose single group check failed and fell back to attributing shares.
+    /// Failed DA recovery attempts, including failures with no identifiable signer.
     pub(crate) da_recovery_fallbacks: Counter,
     /// Receipts this producer assembled for its payment chain.
     pub(crate) receipts: Counter,
     /// CPU latency of nullification certificate recovery.
     pub(crate) nullification_recovery_latency: Histogram,
-    /// Leader-chain round latency. The consensus service objective.
+    /// Time spent in a leader-chain round.
     pub(crate) round_latency: Histogram,
     /// Leader-observed V-QC formation latency.
     pub(crate) vqc_latency: Histogram,
     /// Leader-observed L-QC formation latency.
     pub(crate) lqc_latency: Histogram,
-    /// Application build latency; separates application cost from consensus cost.
+    /// Application build latency. It separates application cost from consensus cost.
     pub(crate) build_latency: Histogram,
-    /// Application validation latency; separates application cost from consensus cost.
+    /// Application validation latency. It separates application cost from consensus cost.
     pub(crate) validation_latency: Histogram,
-    /// Chains one signed leader block anchors at a DA certificate rather than at the carried tip.
+    /// Number of chains anchored by a DA certificate in each signed leader block.
     pub(crate) proposal_certified_anchors: Histogram,
     /// Chains whose endorsed position in one of this node's votes stops short of the proposal.
     pub(crate) vote_short_chains: Histogram,
     /// Placement final sweeps that halted and deferred finalized slots, by pass.
     pub(crate) placement_sweep_halts: CounterFamily<PlacementSweepHalt>,
-    /// Proposal positions endorsed by one signed vote. Coverage per unit of bandwidth.
+    /// Proposal positions endorsed by one signed vote.
     pub(crate) vote_positions: Histogram,
     /// Extension entries carried by one signed vote, summed over chains.
     pub(crate) vote_extensions: Histogram,
-    /// Signed votes endorsing nothing; wasted bandwidth and signing capacity.
+    /// Signed votes endorsing no proposal positions.
     pub(crate) empty_votes: Counter,
-    /// Deviation records per aggregated certificate; drives redundant verification at scale.
+    /// Deviation records per assembled certificate.
     pub(crate) qc_deviations: Histogram,
-    /// Encoded certificate size; the certificate-plane bandwidth driver.
+    /// Encoded certificate size in bytes.
     pub(crate) qc_bytes: Histogram,
-    /// Queue wait of view-critical verification jobs. Rises before a straggler wedges.
+    /// Time a view-critical verification job waits in the queue.
     pub(crate) verification_wait_fast: Histogram,
     /// Queue wait of bulk verification jobs.
     pub(crate) verification_wait_bulk: Histogram,
     /// Critical-pool submission to worker entry for local signing, once per batch or singleton.
     pub(crate) crypto_submit_wait_signing: Histogram,
-    /// Critical-pool submission to worker entry for certificate assembly and nullification recovery.
+    /// Critical-pool submission to worker entry for certificate assembly and nullification
+    /// recovery.
     pub(crate) crypto_submit_wait_aggregation: Histogram,
 }
 
@@ -767,7 +780,7 @@ mod tests {
             ] {
                 assert!(
                     encoded.lines().any(|line| line.starts_with(name)),
-                    "missing metric {name}: {encoded}"
+                    "metric {name} must be exported: {encoded}"
                 );
             }
             assert_eq!(
@@ -805,13 +818,16 @@ mod tests {
     }
 
     /// Every series a node registers is scraped, shipped, and retained for every node in the
-    /// deployment, so the voter's footprint at cluster scale is a deliberate budget rather than
-    /// an accident. Raising this bound is a decision, not a formality.
+    /// deployment. The voter's series count is therefore a fixed budget, and raising it is a
+    /// deliberate decision.
     #[test]
     fn voter_series_footprint_stays_within_budget() {
+        // Include per-chain series in the budget for a committee with this many producers.
         const CHAINS: usize = 50;
-        // Includes five 213-bucket WAN histograms and two 12-bucket crypto submission histograms.
-        // Fixed resource series shared across all chains, including capacity and peaks.
+
+        // The first term includes five 213-bucket WAN histograms and two 12-bucket crypto
+        // submission histograms. The second covers the fixed resource series shared across all
+        // chains, including capacities and peaks.
         const BUDGET: usize = 1_553 + 37;
 
         deterministic::Runner::default().start(|context| async move {
@@ -855,7 +871,7 @@ mod tests {
                 .count();
             assert!(
                 series <= BUDGET,
-                "the voter registers {series} series at {CHAINS} chains, over the {BUDGET} budget"
+                "the voter must register at most {BUDGET} series at {CHAINS} chains, got {series}"
             );
         });
     }

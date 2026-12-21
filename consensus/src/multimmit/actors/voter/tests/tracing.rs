@@ -35,11 +35,11 @@ fn round_compare_fields_are_numeric() {
     });
 
     for name in ["multimmit.voter.round", "multimmit.voter.round.timeout"] {
-        let span = recorder.last(name).expect("the span was recorded");
+        let span = recorder.last(name).expect("the span must be recorded");
         for field in ["epoch", "view"] {
             assert!(
                 span.signed.contains(&field),
-                "{name} records {field} as a signed integer"
+                "{name} must record {field} as a signed integer"
             );
         }
     }
@@ -63,11 +63,12 @@ fn round_spans_track_ingress_and_publication_boundaries() {
             .await;
         let (mut peer_tx, mut peer_data_rx) = node.peer(1, 0).await;
 
+        // Publish a local block, then observe and DA-vote a remote one.
         expect_within(
             &context,
             Duration::from_secs(1),
             next_block(&node, &mut peer_data_rx),
-            "local block was not published",
+            "the local block must be published",
         )
         .await;
 
@@ -85,15 +86,15 @@ fn round_spans_track_ingress_and_publication_boundaries() {
                 &context,
                 deadline,
                 peer_data_rx.recv(),
-                "remote block was not observed and verified",
+                "the remote block must be observed and verified",
             )
             .await
-            .expect("network stays up");
+            .expect("the network must stay up");
             let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical envelope");
+            .expect("the node must emit canonical envelopes");
             if let DataMessage::DaVote(vote) = envelope.into_payload()
                 && vote.header().body_digest() == commitment
             {
@@ -101,6 +102,7 @@ fn round_spans_track_ingress_and_publication_boundaries() {
             }
         }
 
+        // Each input dispatch runs under its operation's processing span.
         let events = traces.get_by_level(Level::DEBUG);
         for operation in [
             "multimmit.voter.produce.complete",
@@ -119,6 +121,8 @@ fn round_spans_track_ingress_and_publication_boundaries() {
                 })
                 .unwrap();
         }
+
+        // Reported activity carries the verification spans and the owning round.
         events
             .expect_event(|event| {
                 event.metadata.content == "test reporter received activity"
@@ -127,7 +131,7 @@ fn round_spans_track_ingress_and_publication_boundaries() {
                             if span.content == "multimmit.voter.verify.process" {
                                 Ok(())
                             } else {
-                                Err("verification dequeue processing span is missing"
+                                Err("the verification dequeue processing span must be present"
                                     .to_string()
                                     .into())
                             }
@@ -141,7 +145,9 @@ fn round_spans_track_ingress_and_publication_boundaries() {
                             {
                                 Ok(())
                             } else {
-                                Err("verify span is missing its round fields".to_string().into())
+                                Err("the verify span must carry its round fields"
+                                    .to_string()
+                                    .into())
                             }
                         })
                         .is_ok()
@@ -153,7 +159,7 @@ fn round_spans_track_ingress_and_publication_boundaries() {
                             {
                                 Ok(())
                             } else {
-                                Err("owning round is missing its round fields"
+                                Err("the owning round must carry its round fields"
                                     .to_string()
                                     .into())
                             }
@@ -161,6 +167,8 @@ fn round_spans_track_ingress_and_publication_boundaries() {
                         .is_ok()
             })
             .unwrap();
+
+        // Publications install and relay under their round.
         events
             .expect_event(|event| {
                 event.metadata.content == "durable publication installed"
@@ -186,7 +194,7 @@ fn round_spans_track_ingress_and_publication_boundaries() {
                             {
                                 Ok(())
                             } else {
-                                Err("publish span is missing its round fields"
+                                Err("the publish span must carry its round fields"
                                     .to_string()
                                     .into())
                             }
@@ -214,9 +222,11 @@ fn ready_application_work_precedes_later_mailbox_traffic() {
             .await;
 
         build.wait_started().await;
-        // Quiesce the voter before staging the race. Every completion pool self-wakes once on
-        // its first poll, and an outstanding wake would let the voter run between the mailbox
-        // enqueue and the build task's completion, leaving no ready application work to outrank.
+
+        // Quiesce the voter before staging the race. Every completion pool wakes itself once on
+        // its first poll. An outstanding wake would let the voter run between the mailbox
+        // enqueue and the build task's completion, and then no ready application work would
+        // remain to outrank the query.
         context.sleep(Duration::from_millis(1)).await;
         let inspector = node.inspector();
         let mut inspection = pin!(inspector.inspect());
@@ -225,11 +235,12 @@ fn ready_application_work_precedes_later_mailbox_traffic() {
                 .as_mut()
                 .poll(&mut Context::from_waker(noop_waker_ref()))
                 .is_pending(),
-            "the query is queued before the build completes"
+            "the query must be queued before the build completes"
         );
-        build.release();
 
-        let inspection = inspection.await.expect("voter responds");
+        // The released build is serviced before the queued query, so the inspection sees it.
+        build.release();
+        let inspection = inspection.await.expect("the voter must respond");
         assert!(
             inspection
                 .producer()

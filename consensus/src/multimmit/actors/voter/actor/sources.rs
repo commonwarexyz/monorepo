@@ -52,7 +52,10 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    /// Length of one complete rotation over runtime inputs.
     pub(crate) const COUNT: usize = 8;
+
+    /// Scan order before rotating past the last source served.
     pub(crate) const ALL: [Self; Self::COUNT] = [
         Self::Persistence,
         Self::Completion,
@@ -103,6 +106,7 @@ enum CompletionArm {
 }
 
 impl CompletionArm {
+    /// Order in which the voter rotates through pending completions.
     const ALL: [Self; 4] = [
         Self::Verification,
         Self::Application,
@@ -263,17 +267,20 @@ impl<P: Array, S: Scheme, D: Digest> RuntimeEvent<P, S, D> {
 
 /// Adjacent observation cohorts from the same verification pool merged into one machine step.
 ///
-/// Draining queued cohorts together does not wait for new arrivals and lets one machine step
-/// and verification batch cover work that accumulated while the voter was busy.
-/// View-critical batches retain the ingress actor's small artifact bound. Whole cohorts stay
-/// intact, including indivisible parent-and-proposal groups.
+/// Draining takes only cohorts already queued, so one machine step and verification batch cover
+/// the work that accumulated while the voter was busy. View-critical batches retain the ingress
+/// actor's small artifact bound. Whole cohorts stay intact, including indivisible
+/// parent-and-proposal groups.
 pub(crate) struct ObservedBatch<P: Array, S: Scheme, D: Digest> {
+    /// Each merged artifact with the peer it came from.
     pub(crate) artifacts: Vec<(P, IdentifiedArtifact<S, D>)>,
+    /// The span of each merged cohort.
     pub(crate) spans: Vec<Span>,
+    /// The number of merged cohorts.
     pub(crate) cohorts: usize,
     /// The earliest hand-off among the merged cohorts.
     pub(crate) forwarded_at: SystemTime,
-    /// The encoded weight of every merged artifact, measured at admission.
+    /// The summed encoded size of every merged artifact, taken at admission.
     pub(crate) bytes: usize,
 }
 
@@ -353,8 +360,8 @@ impl Probe<'_, '_> {
         }
     }
 
-    /// Receives one message; `Ready(None)` means the channel closed, which [`Self::Now`] never
-    /// reports.
+    /// Receives one message. `Ready(None)` means the channel closed, and [`Self::Now`] never
+    /// reports closure.
     fn recv<R: Inbound>(&mut self, receiver: &mut R) -> Poll<Option<R::Item>> {
         match self {
             Self::Now => receiver
@@ -430,7 +437,7 @@ where
         cursor: &mut ReadinessCursor,
     ) -> Option<RuntimeEvent<T::Name, T::Scheme, DigestOf<T>>> {
         if self.pending_inspection.is_some() {
-            // The inspection stays pending during the scan, which keeps the query source closed.
+            // The inspection stays pending during the scan, so the query source stays closed.
             if matches!(
                 self.pending_inspection,
                 Some(PendingInspection::Deferred(_))
@@ -528,14 +535,16 @@ where
     /// Waits for the first enabled input to become ready.
     ///
     /// Inputs are polled in a fixed priority order: persistence results and command capacity,
-    /// application, cryptographic, and DA task completions, timers, publication retries, the
+    /// application, cryptographic, and chain task completions, timers, publication retries, the
     /// heartbeat, verification completions, resolutions, inspections, and observations.
     pub(super) async fn wait(
         &mut self,
         cursor: &mut ReadinessCursor,
     ) -> RuntimeEvent<T::Name, T::Scheme, DigestOf<T>> {
         let gates = self.gates();
-        // A fenced voter cannot rely on new ingress to fill a quiet journal prefix.
+
+        // A fenced voter cannot rely on new ingress to fill a quiet journal prefix, so it
+        // requests durability for the outstanding appends directly.
         if self.persistence.ledger().fenced()
             && self.persistence.ledger().outstanding() > 0
             && let Err(error) = self.persistence.flush()
@@ -710,9 +719,12 @@ mod tests {
             let woken = Arc::new(WakeCounter::default());
             let waiting = waker(Arc::clone(&woken));
             let mut cx = Context::from_waker(&waiting);
+
+            // A wait registers the task, and a later ready scan finds nothing.
             assert!(Probe::Register(&mut cx).recv(&mut receiver).is_pending());
             assert!(Probe::Now.recv(&mut receiver).is_pending());
 
+            // A send still wakes the waiting task after the scan.
             assert!(sender.enqueue(Item(1)).accepted());
             assert_eq!(
                 woken.0.load(Ordering::Relaxed),
@@ -721,10 +733,11 @@ mod tests {
             );
             assert_eq!(Probe::Now.recv(&mut receiver), Poll::Ready(Some(Item(1))));
 
+            // Only the registered poll reports closure.
             drop(sender);
             assert!(
                 Probe::Now.recv(&mut receiver).is_pending(),
-                "a ready scan does not report closure"
+                "a ready scan must not report closure"
             );
             assert_eq!(
                 Probe::Register(&mut cx).recv(&mut receiver),
@@ -735,6 +748,7 @@ mod tests {
 
     #[test]
     fn gates_apply_canonical_lane_exclusions() {
+        // An excluded lane closes exactly the source that feeds it.
         let open = Gates([true; Source::COUNT]);
         for (source, lane) in [
             (Source::Persistence, Lane::PersistenceCompletion),
@@ -750,6 +764,7 @@ mod tests {
             assert!(open.allows(source, Some(Lane::Timer)));
         }
 
+        // Closed gates admit only the sources left open.
         let mut closed = [false; Source::COUNT];
         closed[Source::Publication as usize] = true;
         closed[Source::Heartbeat as usize] = true;
@@ -770,6 +785,7 @@ mod tests {
 
     #[test]
     fn cursor_records_source_and_inner_rotation() {
+        // A recorded event moves the source past its own and the inner rotation past its input.
         let mut cursor = ReadinessCursor::default();
         cursor.record(Some(Source::Timer), &Event::ViewTimer);
         assert_eq!(cursor.source, Source::Resolution as usize);

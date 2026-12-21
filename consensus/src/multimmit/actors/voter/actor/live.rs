@@ -82,9 +82,10 @@ pub(crate) struct Live<T: VoterTypes, S> {
     pub(crate) limits: VoterLimits,
 
     pub(crate) inbox: Inbox<T::Name, T::Scheme, DigestOf<T>>,
-    /// A queued cohort that did not fit the last merged step; it leads the next one.
+    /// A queued cohort that did not fit the last merged step. It leads the next one.
     pub(crate) carried_observation: Option<Observed<T::Name, T::Scheme, DigestOf<T>>>,
-    /// Most artifacts one merged observation step may carry: the machine's verification batch.
+    /// The most artifacts one merged observation step may carry, equal to the machine's
+    /// verification batch.
     pub(crate) observation_batch: usize,
     pub(crate) pending_inspection: Option<PendingInspection<DigestOf<T>>>,
 
@@ -93,7 +94,7 @@ pub(crate) struct Live<T: VoterTypes, S> {
     pub(crate) crypto: CryptoExecutor<T>,
     pub(crate) app: AppExecutor<T>,
     pub(crate) verification: VerificationQueue<PendingVerification<T>>,
-    /// Verification jobs retain their affine permits until the verifier returns them.
+    /// The permit and root span of each verification job, held until the verifier returns it.
     pub(crate) verification_tasks: BTreeMap<JobId, (TaskPermit, Span)>,
     pub(crate) timers: Timers<DigestOf<T>>,
 
@@ -122,7 +123,8 @@ where
     T: VoterTypes,
     S: Sender<Name = T::Name>,
 {
-    /// Admits runtime inputs and drives the core until the runtime stops or a fatal error.
+    /// Admits runtime inputs and drives the core until the runtime stops, an input closes, or a
+    /// fatal error occurs.
     pub(crate) async fn run(mut self) {
         let mut cursor = ReadinessCursor::default();
         select_loop! {
@@ -206,18 +208,18 @@ where
                 root.in_scope(|| self.chain_update(update)).at(&root)?;
             }
             RuntimeEvent::ViewTimer => {
-                let armed = self.timers.take_view().expect("armed timer fired");
+                let armed = self.timers.take_view().expect("timer must be armed");
                 self.submit_view_timeout(armed.timer, armed.reason.as_str())
                     .at(self.telemetry.round_span())?;
             }
             RuntimeEvent::PaceTimer => {
-                let timer = self.timers.take_pace().expect("armed timer fired");
+                let timer = self.timers.take_pace().expect("timer must be armed");
                 let root = self.round_span();
                 self.track_transition(|core| core.enqueue(Input::PaceFired(timer)), &root)
                     .at(&root)?;
             }
             RuntimeEvent::ProductionTimer => {
-                let armed = self.timers.take_production().expect("armed timer fired");
+                let armed = self.timers.take_production().expect("timer must be armed");
                 let root = armed.trace.root.clone();
                 self.submit_production_timeout(armed).at(&root)?;
             }
@@ -263,7 +265,8 @@ where
             let action = span
                 .in_scope(|| {
                     self.machine.next_action(|machine| {
-                        // A pass the poll begins gets its span now, so the span covers the poll.
+                        // Open the vote-build span before the poll that begins the pass, so
+                        // the span covers the poll.
                         if !span.is_disabled() && machine.vote_build_due() {
                             let protocol = machine.profile().protocol();
                             vote_build.open(
@@ -525,10 +528,9 @@ where
         self.verification.clear();
     }
 
-    /// Returns one affine capacity permit to the task ledger, or `false` when the permit was
-    /// stale.
+    /// Returns one capacity permit to the task ledger, or `false` when the permit is stale.
     ///
-    /// Prior-generation permits are stale completions, not epoch failures.
+    /// A permit from a prior generation counts as a stale completion and is not an error.
     pub(crate) fn finish_task(&mut self, permit: TaskPermit) -> Result<bool, Fatal> {
         if self.tasks.is_stale(permit.generation()) {
             self.telemetry.metrics.stale.inc();
@@ -814,7 +816,8 @@ where
                     .record_arrival(block.header().block_ref::<T::Hasher>(), arrived_at);
             }
         }
-        // Charge the encoded input, its identifier and the kind returned on admission.
+
+        // Charge the encoded input, its identifier, and the kind returned on admission.
         let resident_bytes = artifacts
             .iter()
             .try_fold(artifact_bytes, |total, identified| {
@@ -829,7 +832,7 @@ where
                 .iter()
                 .map(|identified| identified.artifact.encoded_len())
                 .sum::<usize>(),
-            "the cohort's measured weight matches its artifacts"
+            "the cohort's measured weight must match its artifacts"
         );
         self.track_in_round(|core| core.observe(artifacts, resident_bytes))?;
         Ok(())

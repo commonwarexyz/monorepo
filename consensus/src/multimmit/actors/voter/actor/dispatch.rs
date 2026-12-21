@@ -67,8 +67,8 @@ where
                 Capability::Application(job) => self.execute_application(job, root).at(root)?,
                 Capability::Crypto(job) => self.execute_crypto(job, root).at(root)?,
                 Capability::Timer(command) => self.arm_timer(command, root),
-                // Each chain plane and DA recovery task runs on its own task; the voter hands them
-                // the machine's command and never blocks on them.
+                // Each chain plane and DA recovery task runs on its own task. The voter hands each
+                // one the machine's command and never blocks on it.
                 Capability::Validator(chain, command) => {
                     if let Some(plane) = self.chains.plane(chain) {
                         let _ = plane.command(command);
@@ -150,7 +150,8 @@ where
             DurableEffect::Sign(effect) if effect.requests().len() == 1 => {
                 let requests = Arc::clone(effect.shared());
                 let request = &requests[0];
-                // Signing detaches like assembly and recovery: the loop keeps draining ingress
+
+                // Signing detaches like assembly and recovery. The loop keeps draining ingress
                 // while the critical pool signs, and the completion re-enters as a crypto result.
                 let span = info_span!(
                     "multimmit.voter.sign",
@@ -198,9 +199,10 @@ where
                             .observe_da_vote_latency::<T::Hasher>(vote.header(), now);
                     }
                 }
-                // The batch is all-or-nothing and order preserving; any failure is fatal before a
-                // completion is constructed. Signatures are independent, so the batch fans out
-                // across the critical pool.
+
+                // The batch is all or nothing and preserves order. Any signing failure is fatal
+                // before a completion is constructed. Signatures are independent, so the batch
+                // fans out across the critical pool.
                 let permit = self.reserve_crypto(TaskClass::LocalSigning, workers)?;
                 self.crypto
                     .sign_batch(permit, id, generation, requests, span, root);
@@ -385,7 +387,7 @@ where
                 let round = job
                     .shares()
                     .first()
-                    .expect("nullification recovery jobs contain a quorum")
+                    .expect("nullification recovery jobs must contain a quorum")
                     .round();
                 let span = info_span!(
                     "multimmit.voter.recover.nullification",
@@ -467,7 +469,8 @@ where
     /// Reserves workers for `pending` and hands it to the verifier, or returns it when its task
     /// class is full.
     ///
-    /// Errors are recorded on the job's own root, which may differ from the input being served.
+    /// Errors are recorded on the job's own root. That root may differ from the root of the input
+    /// being served.
     fn try_schedule_verification(
         &mut self,
         pending: PendingVerification<T>,
@@ -508,7 +511,7 @@ where
         let (permit, root) = self
             .verification_tasks
             .remove(&job)
-            .expect("the dispatched job was just recorded");
+            .expect("the dispatched job must still be recorded");
         let _ = self.finish_task(permit).at(&root)?;
         Err((root, Fatal::VerificationClosed))
     }

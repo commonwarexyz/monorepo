@@ -1,10 +1,10 @@
 //! One producer chain's data-availability eligibility, run on its own task.
 //!
 //! Each validator runs one chain plane per producer chain. The voter routes a block to its chain's
-//! plane once the machine has assigned its observation identity and recorded its ancestry. The plane
-//! stores the block, runs application validation on the shared pool, and offers the contiguous
-//! eligible run above the certified anchor. The machine alone detects forks and records the durable
-//! one-vote-per-height DA choice; the plane only validates and offers.
+//! plane once the machine has assigned its observation identity and recorded its ancestry. The
+//! plane stores the block, runs application validation on the shared pool, and offers the
+//! contiguous eligible run above the certified anchor. The machine alone detects forks and records
+//! the durable one-vote-per-height DA choice. The plane only validates and offers.
 //!
 //! ```text
 //! voter                                        chain plane
@@ -20,10 +20,10 @@
 //!
 //! The voter never blocks on a plane. The mailbox marks a block at or below the latest anchor it
 //! sent as settled, since the plane would settle it on arrival. Commands beyond `mailbox_size` wait
-//! in a [`PlaneOverflow`], which drops settled blocks and keeps only what the plane would still act
+//! in a [`PlaneOverflow`]. It drops settled blocks and keeps only what the plane would still act
 //! on: the latest reconfiguration and choices, the anchors that still advance the plane, and the
-//! observed blocks above them. Its size is bounded by the unsettled blocks the machine routes to
-//! the chain, not by how long the plane stalls or how often the machine replays settled blocks.
+//! observed blocks above them. Its size depends only on the unsettled blocks the machine routes to
+//! the chain, so a long stall or replayed settled blocks cannot grow it.
 
 use super::actor::ChainUpdate;
 use crate::{
@@ -63,12 +63,12 @@ use std::{
 enum ChainPlaneCommand<S: Scheme, D: Digest> {
     /// A command the machine issued for this chain.
     Validator(ValidatorCommand<S, D>),
-    /// A new process generation began; drop volatile state and re-seed the anchor.
+    /// A new process generation began, so the plane drops volatile state and re-seeds the anchor.
     Reconfigure(Reconfiguration<D>),
-    /// A block at or below the latest anchor sent, which the plane settles on arrival.
+    /// A block at or below the latest anchor sent. The plane settles such a block on arrival.
     ///
-    /// The mailbox sends this in place of the block, so the plane wakes as it would have, and a
-    /// full queue drops it instead of retaining the block.
+    /// The mailbox sends this in place of the block so the plane still wakes, and a full queue
+    /// drops it without retaining the block.
     Settled,
 }
 
@@ -103,25 +103,31 @@ impl<S: Scheme, D: Digest> Policy for ChainPlaneCommand<S, D> {
 /// It delivers the reconfiguration, the anchor queued before the choices, the choices, the anchor
 /// queued after them, and then the observed blocks in arrival order. The choices keep their place
 /// relative to the anchors because the plane derives its DA-choice cursor from the anchor current
-/// when they apply. Every retained block sits above every queued anchor, so reordering it after the
-/// anchors and choices changes nothing. Draining the overflow therefore leaves the plane in the
-/// state the full command sequence would have, and a dropped block is one the plane settles before
-/// it could matter.
+/// when they apply.
+///
+/// Every retained block sits above every queued anchor, so reordering it after the anchors and
+/// choices changes nothing. Draining the overflow therefore leaves the plane in the state the full
+/// command sequence would have, and a dropped block is one the plane settles before it could
+/// matter.
 ///
 /// # Bound
 ///
-/// The overflow holds at most four control commands (a reconfiguration, two anchors, and one set of
-/// choices) plus observed blocks above the mailbox watermark and every queued anchor: the mailbox's
-/// watermark marks a block at or below the latest anchor sent before it as settled and the overflow
-/// drops it, which excludes the settled blocks the machine replays, and a later queued anchor drops
-/// the blocks it settles. The machine routes a block once while it retains it and retains it until
-/// the chain's certified anchor passes it, reporting that advance in the same step. The retained
-/// blocks are therefore blocks the machine still holds, at most its retained blocks for the chain,
-/// which the machine's artifact cache bounds however long the plane stalls.
+/// The overflow holds at most four control commands: a reconfiguration, two anchors, and one set
+/// of choices. Its other entries are observed blocks above the mailbox watermark and above every
+/// queued anchor. The watermark turns a block at or below the latest anchor sent into
+/// [`ChainPlaneCommand::Settled`], and the overflow drops that marker, so settled blocks the
+/// machine replays never accumulate. A later queued anchor drops the blocks it settles.
+///
+/// The machine routes a block once while it retains it, and retains it until the chain's certified
+/// anchor passes it, reporting that advance in the same step. The retained blocks are therefore at
+/// most the machine's retained blocks for the chain. The machine's artifact cache bounds those
+/// however long the plane stalls.
 pub(crate) struct PlaneOverflow<S: Scheme, D: Digest> {
+    /// The latest queued reconfiguration.
     reconfiguration: Option<Reconfiguration<D>>,
     /// The highest anchor queued before the queued choices, or with no choices queued.
     anchor: Option<BlockRef<D>>,
+    /// The latest queued choices.
     choices: Option<Vec<DaChoice<D>>>,
     /// The highest anchor queued after the queued choices.
     anchor_after_choices: Option<BlockRef<D>>,
@@ -177,7 +183,8 @@ impl<S: Scheme, D: Digest> PlaneOverflow<S, D> {
         }
     }
 
-    /// Returns whether a queued anchor, which the plane applies first, settles `height`.
+    /// Returns whether a queued anchor settles `height`. The plane applies queued anchors before
+    /// any observed block.
     fn settles(&self, height: Height) -> bool {
         [
             self.reconfiguration
@@ -217,8 +224,8 @@ impl<S: Scheme, D: Digest> PlaneOverflow<S, D> {
 
     /// Returns a command the queue could not take to the front of the delivery order.
     ///
-    /// Every slot ahead of the one it came from is already empty, and a returned anchor is
-    /// delivered ahead of any choices still queued, which is the slot it left.
+    /// Every slot ahead of the one it came from is already empty. A returned anchor therefore goes
+    /// in the first anchor slot and is still delivered next.
     fn unpop(&mut self, command: ChainPlaneCommand<S, D>) {
         match command {
             ChainPlaneCommand::Reconfigure(reconfiguration) => {
@@ -233,6 +240,7 @@ impl<S: Scheme, D: Digest> PlaneOverflow<S, D> {
             ChainPlaneCommand::Validator(ValidatorCommand::Observe(observed)) => {
                 self.observed.push_front(observed);
             }
+
             // The overflow never retains one, so none comes back.
             ChainPlaneCommand::Settled => {}
         }
@@ -267,8 +275,8 @@ pub(crate) struct Config<A, S: Scheme, D: Digest> {
     pub(crate) chain: ChainId,
     /// Validates block payloads.
     pub(crate) automaton: A,
-    /// Blocks the plane keeps above the anchor, and the most one offer carries: the chain's
-    /// pipeline window.
+    /// The chain's pipeline window. It bounds the blocks the plane keeps above the anchor and the
+    /// blocks one offer carries.
     pub(crate) pipeline_window: usize,
     /// Most application validations in flight at once.
     pub(crate) validation_items: usize,
@@ -299,12 +307,12 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         self.chain
     }
 
-    /// Records the anchor the plane starts above, which settles every block at or below it.
+    /// Records the anchor the plane starts above. That anchor settles every block at or below it.
     pub(crate) const fn started(&mut self, anchor: BlockRef<D>) {
         self.sent = SentAnchor(anchor.height());
     }
 
-    /// Delivers one command the machine issued for this chain; a block the plane would settle on
+    /// Delivers one command the machine issued for this chain. A block the plane would settle on
     /// arrival goes as [`ChainPlaneCommand::Settled`].
     pub(crate) fn command(&mut self, command: ValidatorCommand<S, D>) -> Feedback {
         self.send(ChainPlaneCommand::Validator(command))
@@ -326,7 +334,7 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
 /// The height of the plane's anchor once it applies every command sent so far.
 ///
 /// The plane settles a block at or below its anchor on arrival. The mailbox replaces such a block
-/// with [`ChainPlaneCommand::Settled`], which a full queue drops: this watermark is what keeps
+/// with [`ChainPlaneCommand::Settled`], and a full queue drops that marker. This watermark keeps
 /// settled blocks the machine replays out of a stalled plane's queue.
 #[derive(Clone, Copy, Default)]
 struct SentAnchor(Height);
@@ -405,8 +413,8 @@ where
 
     /// Starts the plane in process generation `generation` above certified anchor `anchor`.
     ///
-    /// The plane lives until the runtime stops or the voter drops the mailbox; later generations
-    /// reconfigure it.
+    /// The plane lives until the runtime stops or the voter drops the mailbox, and later
+    /// generations reconfigure it.
     pub(crate) fn start(self, generation: Generation, anchor: BlockRef<H::Digest>) -> Handle<()> {
         let mut running = self.into_running(generation, anchor);
         spawn_cell!(running.context, running.run())
@@ -575,7 +583,7 @@ where
     }
 
     /// Offers the voter this chain's current eligible run, unless it matches the last offer.
-    /// Breaks once the voter stopped receiving offers.
+    /// Breaks once the voter stops receiving offers.
     fn offer(&mut self) -> ControlFlow<()> {
         let Some(update) = self
             .eligibility
@@ -615,7 +623,10 @@ mod tests {
     type Command = ChainPlaneCommand<FnDsa, Sha256Digest>;
     type Overflowed = PlaneOverflow<FnDsa, Sha256Digest>;
 
+    /// Producer chain shared by the signed headers and anchor updates.
     const CHAIN: ChainId = ChainId::new(0);
+
+    /// Heights the test plane can admit above its anchor.
     const PIPELINE: u64 = 4;
 
     fn digest(height: u64, fork: u8) -> Sha256Digest {
@@ -775,7 +786,7 @@ mod tests {
                 assert!(control_commands(&overflow) <= 4);
                 assert!(
                     overflow.observed.len() <= 2 * (PIPELINE as usize + 1),
-                    "only blocks above the newest anchor are retained"
+                    "the overflow must retain only blocks above the newest anchor"
                 );
             }
             index += 3;
@@ -908,11 +919,13 @@ mod tests {
     #[test]
     fn drained_overflow_leaves_the_plane_in_the_full_sequence_state() {
         for seed in 0..1_000 {
+            // The reference plane applies the full sequence.
             let mut expected = eligibility();
             for command in adversarial(seed) {
                 apply(&mut expected, command);
             }
 
+            // The stalled plane receives the same sequence through a small queue.
             let mut rng = TestRng::new(seed ^ 0x5eed);
             let mut queue = Queue::new(rng.try_next_u32().unwrap() as usize % 4 + 1);
             let mut stalled = eligibility();
@@ -929,12 +942,12 @@ mod tests {
                 apply(&mut stalled, received);
             }
 
-            // Equal states mean every dropped block was one the plane settles anyway: an
+            // Equal states mean every dropped block was one the plane settles anyway. An
             // unsettled block dropped by the overflow would still be retained in `expected`.
             assert_eq!(
                 stalled.snapshot_for_test(),
                 expected.snapshot_for_test(),
-                "seed {seed}"
+                "seed {seed}: the drained plane must match the full sequence"
             );
         }
     }
@@ -944,6 +957,7 @@ mod tests {
         let mut queue = Queue::new(1);
         let mut expected = eligibility();
         let mut stalled = eligibility();
+
         // Applies the command to the reference plane and sends an identical copy.
         let send = |queue: &mut Queue,
                     expected: &mut ChainEligibility<FnDsa, Sha256Digest>,
@@ -953,13 +967,13 @@ mod tests {
         };
 
         // The anchor enters the ready queue and a later block overflows behind it. The plane then
-        // receives the anchor, which refills the block out of the overflow: no anchor stays queued.
+        // receives the anchor and the block refills from the overflow, so no anchor stays queued.
         send(&mut queue, &mut expected, &|| anchor(100));
         send(&mut queue, &mut expected, &|| observe(101, 0, 0));
         apply(&mut stalled, queue.recv().unwrap());
         assert!(queue.overflow.is_empty());
 
-        // The machine replays settled blocks while the plane stalls: none of them queue.
+        // The machine replays settled blocks while the plane stalls, and none of them queue.
         for index in 1..=10_000u32 {
             let height = u64::from(index % 100) + 1;
             send(&mut queue, &mut expected, &|| observe(height, 0, index));
@@ -1001,6 +1015,7 @@ mod tests {
             let mut plane = actor.into_running(Generation::new(1), anchor_at(0));
             let mut verifies = AbortablePool::default();
             let mut cancels = BTreeMap::new();
+
             // Each certificate can arrive before this node polls the previous validation.
             for height in 1..=16 {
                 plane.handle_command(observe(height, 0, 0), &mut verifies, &mut cancels);
@@ -1008,6 +1023,9 @@ mod tests {
                 assert_eq!(verifies.len(), 1);
                 plane.handle_command(anchor(height), &mut verifies, &mut cancels);
             }
+
+            // Every validation was cancelled, yet one still holds the only slot until the pool
+            // reaps it.
             assert!(cancels.is_empty());
             plane.handle_command(observe(17, 0, 0), &mut verifies, &mut cancels);
             plane.dispatch(&mut verifies, &mut cancels);

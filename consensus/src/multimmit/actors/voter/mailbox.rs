@@ -3,7 +3,7 @@
 //! The voter owns four queues, one per producer: resolution completions from the resolver,
 //! observation cohorts from the ingress actor, verification completions from the verifier, and
 //! diagnostic queries. Each queue is received separately so the voter can gate it by the core lane
-//! it feeds, and each producer holds only its own endpoint, so a stopped producer closes its queue.
+//! it feeds. Each producer holds only its own endpoint, so a stopped producer closes its queue.
 
 use crate::{
     multimmit::{
@@ -91,7 +91,7 @@ impl<P: Array, S: Scheme, D: Digest> UnreliablePolicy for Observed<P, S, D> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_: &mut Self::Overflow, _: Self) -> bool {
-        // Reject under backpressure: untrusted ingress is never buffered unboundedly.
+        // Untrusted ingress is rejected under backpressure so it never buffers without bound.
         false
     }
 }
@@ -197,7 +197,7 @@ impl<P: Array, S: Scheme, D: Digest> Clone for Observations<P, S, D> {
 }
 
 impl<P: Array, S: Scheme, D: Digest> Observations<P, S, D> {
-    /// Offers one observation cohort; the voter rejects it when the queue is full.
+    /// Offers one observation cohort. The voter rejects it when the queue is full.
     pub(crate) fn observed(&self, observed: Observed<P, S, D>) -> Unreliable<Feedback> {
         self.sender.enqueue(observed)
     }
@@ -226,7 +226,7 @@ impl<S: Scheme, D: Digest> Completions<S, D> {
 impl<P: Array, S: Scheme, D: Digest> Mailbox<P, S, D> {
     /// Creates the voter's four inbound queues, each bounded by `capacity`.
     ///
-    /// `queues` labels the observation and completion queues; `context` labels the others.
+    /// `queues` labels the observation and completion queues, and `context` labels the others.
     pub(crate) fn new<E: Metrics>(
         context: &E,
         queues: &E,
@@ -341,7 +341,7 @@ mod tests {
             ] {
                 assert!(
                     encoded.lines().any(|line| line.starts_with(name)),
-                    "missing {name}: {encoded}"
+                    "{name} must be registered: {encoded}"
                 );
             }
             assert!(!encoded.contains("engine_voter_observations"));

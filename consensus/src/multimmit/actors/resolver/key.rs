@@ -18,8 +18,8 @@ pub(crate) enum ResolverKey {
     Nullification(View),
     /// The DA certificate of `chain` the server holds durably, if it is above `after`.
     ///
-    /// The server answers with its newest certificate, not one at an exact height: lower ones are
-    /// compacted once a higher one is durable.
+    /// The server answers with its newest certificate, because it compacts lower ones once a higher
+    /// one is durable.
     Certificate {
         /// The requested chain.
         chain: ChainId,

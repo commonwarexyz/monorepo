@@ -1,8 +1,8 @@
 //! Run verification jobs on the configured strategy pools for one Multimmit epoch.
 //!
 //! The machine batches untrusted artifacts into verification jobs, and the voter reserves an
-//! execution permit for each before sending it here. Jobs run with the scheme's batch APIs on
-//! strategy pools, not shared runtime tasks:
+//! execution permit for each before sending it here. Jobs run with the scheme's batch APIs on the
+//! strategy pools:
 //!
 //! ```text
 //! machine -> voter --verify--> verifier -+- view-critical job -> critical pool -+
@@ -13,11 +13,12 @@
 //! A job carrying view progress runs on the view-critical pool, so a vote or certificate verdict
 //! never queues behind bulk header and availability verification. Before verifying certificates,
 //! a job adds the votes this verifier recently verified for their views, so their transcripts can
-//! be discharged without verifying those votes again. Completions return to the voter; only the
-//! machine admits artifacts.
+//! be discharged without verifying those votes again. Completions return to the voter, and only
+//! the machine admits artifacts.
 //!
-//! The verifier has no task of its own: the ingress loop started by
-//! [`ingress::Actor::start`](super::ingress::Actor::start) serves its inputs ahead of ingress.
+//! The verifier has no task of its own. The ingress loop started by
+//! [`ingress::Actor::start`](super::ingress::Actor::start) serves its inputs ahead of ingress
+//! traffic.
 
 mod actor;
 mod config;

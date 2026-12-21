@@ -30,9 +30,9 @@ where
 {
     /// Installs one durable publication and transmits its first attempt inline.
     ///
-    /// The inline attempt keeps fresh publications off the scheduled retry path, which
-    /// services overdue retries first and is bounded per turn. A rejected inline send
-    /// leaves the installed entry to that path, so the failure mode is a scheduled retry.
+    /// The inline attempt keeps fresh publications off the scheduled retry path. That path serves
+    /// overdue retries first and is bounded per turn. A rejected inline send leaves the installed
+    /// entry to that path as a scheduled retry.
     pub(crate) fn install(
         &mut self,
         id: EffectId,
@@ -59,7 +59,7 @@ where
         let due = self
             .egress
             .claim(id, now)
-            .expect("a freshly installed publication is claimable");
+            .expect("a freshly installed publication must be claimable");
         self.attempt_publication(due)
     }
 
@@ -71,7 +71,8 @@ where
         }
     }
 
-    /// Keeps transmission feedback and retry timing local to egress.
+    /// Transmits one due attempt and reports its relay and sender feedback to egress. Egress owns
+    /// the retry timing.
     fn attempt_publication(&mut self, due: Due<T::Name, DigestOf<T>>) {
         let Due {
             id,
@@ -84,6 +85,7 @@ where
             view,
         } = due;
         let attempt_number = retries.saturating_add(1);
+
         // Tracing needs a literal span name, so the shared fields are written once here.
         macro_rules! attempt_span {
             ($name:literal) => {
@@ -111,10 +113,11 @@ where
             attempt_span!("multimmit.voter.publish.retry")
         };
         let _guard = attempt.enter();
+
         // Relay closure withholds only the transmissions that carry a Relay obligation. A
         // publication may bundle consensus-critical artifacts with a transaction block, and a
-        // dead relay endpoint must not silence the whole entry: two such senders exhaust the
-        // committee's fault budget and freeze every view.
+        // dead relay endpoint must not silence the whole entry. Two such senders would exhaust
+        // the committee's fault budget and freeze every view.
         let mut relay_blocked = false;
         let mut submission = Submission {
             accepted: false,

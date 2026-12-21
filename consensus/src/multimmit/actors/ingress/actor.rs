@@ -1,8 +1,8 @@
 //! The ingress task: receive and decode plane traffic, buffer it in fair lanes, and forward it.
 //!
 //! One task serves the three network planes, the voter's returned observation credits, and the
-//! verifier it hosts. Each wake handles one verifier event, credit return, or decoded arrival, and
-//! then forwards buffered cohorts while the voter holds observation credit.
+//! verifier it hosts. Each wake handles one verifier event, one credit return, or a run of ready
+//! decodes, and then forwards buffered cohorts while observation credit remains.
 
 use super::{
     Config, IngressLimits, Mailbox,
@@ -117,8 +117,8 @@ where
     /// on the same task.
     ///
     /// The loop serves the verifier's job messages and finished jobs before credits and network
-    /// traffic, so a verification job the voter issues runs in the same scheduler turn, and between
-    /// any two ingress turns. The task stops when either side stops.
+    /// traffic, so a verification job the voter issues waits for at most the ingress turn already
+    /// in progress. The task stops when either side stops.
     pub(crate) fn start(
         mut self,
         verifier: Verifier<E, H, S, T, C>,
@@ -205,8 +205,8 @@ where
                 self.metrics.peaks(ingress.lanes.lane_peak, ingress.lanes.peer_peak);
             },
             on_end => {
-                // Forward buffered artifacts while the voter has observation credit. Cohorts
-                // collect ready ingress and any backlog retained while credits were in flight.
+                // Forward buffered artifacts while observation credit remains. Cohorts draw on
+                // newly ready traffic and on any backlog kept while every credit was in flight.
                 ingress.flush(self.context.as_ref(), observations, &self.metrics)?;
                 self.metrics.buffered_items.observe(ingress.lanes.items());
                 self.metrics.buffered_bytes.observe(ingress.lanes.bytes());
@@ -266,7 +266,9 @@ where
             Plane::Data => self.limits.cohort_items,
             Plane::Consensus | Plane::Certificate => self.limits.view_cohort_items,
         };
-        // Precharge full frames. A short frame cannot let the next maximum-sized one overrun.
+
+        // Each in-flight decode reserves a maximum-sized frame, so the jobs in flight fit the lane
+        // whatever the actual frame sizes.
         let capacity = cohort
             .get()
             .min(self.limits.lane_items.get())
@@ -296,9 +298,13 @@ where
     CR: Receiver<Name = P>,
     RR: Receiver<Name = P>,
 {
+    /// Data-plane receiver, decoding on the bulk strategy.
     pub(super) data: IngressReceiver<E, DR, H, S, T>,
+    /// Consensus-plane receiver, decoding on the critical strategy.
     pub(super) consensus: IngressReceiver<E, CR, H, S, C>,
+    /// Certificate-plane receiver, decoding on the critical strategy.
     pub(super) certificates: IngressReceiver<E, RR, H, S, C>,
+    /// Decoded groups awaiting forwarding.
     pub(super) lanes: Lanes<P, S, H::Digest>,
     /// The identity-key committee, for the data-availability-vote sender check.
     pub(super) participants: Arc<Set<P>>,
@@ -310,7 +316,9 @@ where
     pub(super) capacity: usize,
     /// Target artifacts in one data-plane cohort.
     pub(super) cohort_items: usize,
-    /// Leave one worker in a protocol-sized critical pool for local work.
+    /// Decode jobs the consensus and certificate planes may run at once.
+    ///
+    /// One worker of the protocol-sized critical pool stays free for local work.
     critical_jobs: usize,
 }
 
@@ -330,9 +338,10 @@ where
     ///
     /// `select!` is biased toward earlier arms, so each block lists the planes in
     /// [`Plane::rotation`] order from its starting plane. The receivers have different types, so
-    /// the three orders are written out instead of looped.
+    /// each of the three orders is written out.
     pub(super) async fn recv(&mut self) -> Option<Arrival<P, S, H::Digest>> {
         loop {
+            // The consensus and certificate planes share the critical pool's job budget.
             let credit =
                 self.consensus.jobs.len() + self.certificates.jobs.len() < self.critical_jobs;
             let (plane, step) = match self.next {
@@ -402,15 +411,15 @@ where
                 }
                 IngressOutcome::Ready { peer, lane, group } => {
                     metrics.decoded.get_or_create(&Traffic::from(plane)).inc();
-                    debug_assert_eq!(lane.plane(), plane, "a plane fills only its own lanes");
+                    debug_assert_eq!(lane.plane(), plane, "a plane must fill only its own lanes");
                     if group
                         .da_vote_signers()
                         .any(|signer| self.participants.get(usize::from(signer)) != Some(&peer))
                     {
                         // Honest data-availability votes are sent only by their own signer, so a
-                        // vote whose claimed signer is not the sender is not honest traffic.
-                        // Dropping it keeps a misattributed share out of the producer's recovery
-                        // pool and out of the machine's per-signer vote slot.
+                        // vote relayed by any other peer is faulty traffic. Dropping it keeps a
+                        // misattributed share out of the producer's recovery pool and out of the
+                        // machine's per-signer vote slot.
                         debug!(
                             ?lane,
                             "dropped a data-availability vote not sent by its signer"
@@ -425,7 +434,7 @@ where
         Ok(())
     }
 
-    /// Atomically buffers one identified ingress group with bounded fairness accounting.
+    /// Buffers one identified group whole, or drops it whole and counts the drop by cause.
     fn buffer(
         &mut self,
         lane: LaneId,
@@ -462,8 +471,8 @@ where
 
     /// Forwards buffered cohorts while the voter has observation credit.
     ///
-    /// Cohorts are plane-pure, so one flush emits one cohort per buffered plane while credit
-    /// remains.
+    /// Each cohort holds one plane's artifacts, and planes take turns, so one flush can forward
+    /// several cohorts before credit runs out.
     pub(super) fn flush(
         &mut self,
         clock: &impl Clock,
@@ -477,8 +486,9 @@ where
             let items = selected.len() as u64;
             let span = debug_span!("multimmit.batcher.observe", items);
             let now = clock.current();
-            // Admission already measured every artifact, so the cohort carries its encoded weight
-            // and the voter never re-walks a decoded certificate to account for it.
+
+            // Admission recorded each artifact's encoded length, so the cohort carries its total
+            // and the voter can weigh it without re-encoding a decoded certificate.
             let mut bytes = 0usize;
             let artifacts = selected
                 .into_iter()

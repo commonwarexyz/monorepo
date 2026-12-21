@@ -12,8 +12,8 @@ pub(crate) struct Config<S: Scheme, B, T> {
     pub(crate) scheme: Generic<S>,
     /// Peer blocker shared with the engine.
     ///
-    /// Resolver response rejection never invokes it because a bad response is not portable proof
-    /// of a protocol fault.
+    /// The resolver uses it only to learn of peers blocked elsewhere. It never blocks a peer
+    /// itself, because a bad response is not portable proof of a protocol fault.
     pub(crate) blocker: B,
     /// Execution strategy for proof codec work.
     pub(crate) strategy: T,

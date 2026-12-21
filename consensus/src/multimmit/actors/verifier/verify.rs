@@ -1,10 +1,9 @@
-//! Execute one machine-issued verification job with the concrete Multimmit scheme.
+//! Check one verification job and return a verdict for each item in order.
 //!
-//! Every item is checked first: DA shares structurally and everything else by batched signature
-//! verification. Each DA share that passes is then checked for equivocation against the shares
-//! before it, and each authenticated certificate has its application-block ancestry transcript
-//! validated. The machine retains the artifacts and rejects any completion whose generation,
-//! cardinality, or ticket order does not match its job.
+//! DA votes first pass a structural check. A conflict requires two valid signatures before
+//! the verifier can report equivocation. The verifier authenticates the other artifacts in a
+//! batch and checks the ancestry of the votes in each V-QC and L-QC. The machine rejects a
+//! completion if its generation, item count, or ticket order differs from the job.
 
 use crate::{
     multimmit::{
@@ -21,8 +20,7 @@ use commonware_utils::Array;
 use rand_core::CryptoRng;
 use std::sync::Arc;
 
-/// One item's check: `Err` when invalid, otherwise the votes an authenticated certificate's
-/// transcript expanded to.
+/// An invalid item yields `Err`. Only an authenticated V-QC or L-QC returns expanded votes.
 type Authentication<H> = Result<Option<CertificateVotes<<H as Hasher>::Digest>>, ()>;
 
 /// Derivations a job returns with its verdicts, each keyed by item index.
@@ -96,11 +94,9 @@ where
 
 /// Checks every item in `items`, in order.
 ///
-/// A data-availability share is only ever consumed by threshold recovery, which checks the whole
-/// quorum with one pairing against the group identity. Paying a pairing per share here would
-/// establish the same fact once per signer, so shares are admitted on their structural checks
-/// alone and recovery attributes them if that check ever fails. Every other item joins one scheme
-/// batch together with the messages its item already knew.
+/// The producer verifies the assembled DA certificate. If that signature check fails, it
+/// verifies the votes individually to identify invalid shares. Checking just the structure
+/// here avoids verifying each share twice on the successful path.
 fn batch_verdicts<H, P, S>(
     items: &[VerificationItem<S, H::Digest>],
     rng: &mut impl CryptoRng,
@@ -121,6 +117,8 @@ where
             valid.push(scheme.precheck_da_vote(vote).then_some(None).ok_or(()));
             continue;
         }
+
+        // The batch verdict replaces this placeholder.
         valid.push(Err(()));
         batched.push(index);
         artifacts.push(item.artifact());
@@ -191,7 +189,7 @@ where
 /// Returns whether `vote` and a conflicting share in `prior` are both authentic, proving the
 /// signer equivocated.
 ///
-/// `verify` costs a pairing, so it runs only once a conflicting share exists.
+/// Check signatures only once a conflict exists. A forged vote cannot implicate its signer.
 fn proves_da_equivocation<'a, S: Scheme, D: Digest>(
     vote: &DaVote<S, D>,
     prior: impl IntoIterator<Item = &'a DaVote<S, D>>,
@@ -214,7 +212,7 @@ fn validate_certificate<S: Scheme, H: Hasher>(
 ) -> bool {
     match artifact {
         Artifact::Vqc(certificate) => {
-            let votes = votes.expect("authenticated V-QC expansion");
+            let votes = votes.expect("an authenticated V-QC must carry its expanded votes");
             let Ok(validated) =
                 validate_vqc_with_votes::<H, S, H::Digest>(certificate, config, votes)
             else {
@@ -224,7 +222,7 @@ fn validate_certificate<S: Scheme, H: Hasher>(
             true
         }
         Artifact::Lqc(certificate) => {
-            let votes = votes.expect("authenticated L-QC expansion");
+            let votes = votes.expect("an authenticated L-QC must carry its expanded votes");
             let Ok(validated) = validate_lqc::<H, S, H::Digest>(certificate, config, votes) else {
                 return false;
             };
@@ -303,6 +301,7 @@ mod tests {
             share(&committee, 0, b"second"),
         );
 
+        // Only a conflict warrants checking both signatures.
         let pairings = Cell::new(0);
         let verify = |_: &Vote| {
             pairings.set(pairings.get() + 1);
@@ -312,7 +311,7 @@ mod tests {
         assert_eq!(
             pairings.get(),
             0,
-            "no share is verified without a conflicting prior"
+            "the verifier must skip signature checks when no shares conflict"
         );
         assert!(proves_da_equivocation(&first, [&second], verify));
         assert_eq!(pairings.get(), 2);

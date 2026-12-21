@@ -8,11 +8,17 @@ use commonware_runtime::{
 
 /// Resolver actor metrics.
 pub(super) struct Metrics {
+    /// Outstanding view and certificate jobs.
     pub(super) subscribers: Depth,
+    /// Jobs a retained proof completes, awaiting their copy.
     pub(super) pending_local: Depth,
+    /// Codec jobs awaiting completion.
     pub(super) codec_jobs: Depth,
+    /// Peer responses being encoded, against the encode limit.
     pub(super) serving: BudgetMetrics,
+    /// Peer requests refused at the encode limit.
     pub(super) serve_busy: Counter,
+    /// Peer deliveries awaiting the machine's verdict.
     pub(super) pending_verdicts: Depth,
     /// Machine resolution requests accepted.
     pub(crate) requests: Counter,

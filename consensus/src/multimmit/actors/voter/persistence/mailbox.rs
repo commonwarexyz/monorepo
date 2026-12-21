@@ -14,12 +14,12 @@ use commonware_runtime::Error as RuntimeError;
 use commonware_utils::channel::mpsc;
 use tracing::Span;
 
-/// Queued flush requests; one pending request already covers every later one.
+/// Capacity of the flush request queue. One pending request covers every later one.
 const FLUSH_REQUESTS: usize = 1;
 
 /// Commands accepted by the persistence actor, applied in the order they were admitted.
 pub(crate) enum Message<H: Hasher, S: Scheme> {
-    /// Appends one barrier; its [`Output::Durable`] follows once a covering sync completes.
+    /// Appends one barrier. Its [`Output::Durable`] follows once a covering sync completes.
     Append(Append<S, H::Digest>),
     /// Rolls the journal, then stores `cut` as the newest snapshot.
     ///
@@ -67,7 +67,7 @@ pub(crate) enum Admission<T> {
 pub(crate) enum Output<S: Scheme, D: Digest> {
     /// One appended barrier is durable. Barriers become durable in append order.
     Durable(Durable<S, D>),
-    /// The checkpoint snapshot is durable; the journal prunes once no append is pending.
+    /// The checkpoint snapshot is durable. The journal prunes once no append is pending.
     Stored,
     /// The journal sections covered by the stored snapshot were pruned.
     Pruned,
@@ -189,8 +189,8 @@ impl<H: Hasher, S: Scheme> Mailbox<H, S> {
 
     /// Admits one append without waiting for command capacity.
     ///
-    /// On saturation or closure the append is returned, so the caller never clones or drops a
-    /// mandatory barrier.
+    /// On saturation or closure the append is returned, so the caller keeps the mandatory barrier
+    /// without cloning it.
     pub(crate) fn append(
         &self,
         root: Span,
@@ -206,7 +206,7 @@ impl<H: Hasher, S: Scheme> Mailbox<H, S> {
             Err(mpsc::error::TrySendError::Closed(Message::Append(append))) => {
                 Err(Admission::Closed(append))
             }
-            Err(_) => unreachable!("append sends an append command"),
+            Err(_) => unreachable!("a rejected append must return its append command"),
         }
     }
 

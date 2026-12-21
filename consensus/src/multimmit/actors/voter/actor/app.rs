@@ -55,7 +55,7 @@ pub(crate) type AppResult<D> = Result<AppOutcome<D>, RuntimeError>;
 
 /// The cancellation state of one running custody check.
 pub(crate) enum Custody {
-    /// The check runs; sending on the channel cancels it.
+    /// The check is running. Sending on the channel cancels it.
     Running(oneshot::Sender<()>),
     /// The machine cancelled the check and awaits its cancellation completion.
     CancelRequested,
@@ -127,7 +127,7 @@ impl<T: VoterTypes> AppExecutor<T> {
         let commitment = header.body_digest();
         let (cancel, cancelled) = oneshot::channel();
         let previous = self.custody.insert(id, Custody::Running(cancel));
-        assert!(previous.is_none(), "local custody identity is unique");
+        assert!(previous.is_none(), "local custody identity must be unique");
         let span = info_span!(
             "multimmit.voter.custody",
             epoch = header.epoch().get().traced(),

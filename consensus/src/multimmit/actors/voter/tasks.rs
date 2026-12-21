@@ -12,7 +12,7 @@ use crate::multimmit::{
 use commonware_cryptography::Digest;
 use std::collections::BTreeMap;
 
-/// One class of asynchronous work issued by the serial authority.
+/// One class of asynchronous work issued by the core.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(usize)]
 pub(crate) enum TaskClass {
@@ -118,12 +118,17 @@ impl TaskLimits {
 
 /// Synchronous worker and completion-permit accounting.
 pub(crate) struct TaskReservations {
+    /// The generation whose permits are live.
     generation: Generation,
+    /// Capacity of each bounded class.
     limits: TaskLimits,
+    /// Identifier of the next permit.
     next_id: u64,
+    /// Class and units of each live permit, by identifier.
     active: BTreeMap<u64, (TaskClass, usize)>,
     /// Reserved units per task class.
     used: [usize; TaskClass::COUNT],
+    /// Set at shutdown and cleared when the next generation starts.
     stopped: bool,
 }
 
@@ -151,7 +156,7 @@ impl TaskReservations {
         self.reserve_units(class, 1)
     }
 
-    /// Reserves the actual worker fanout and one correlated completion path.
+    /// Reserves `units` workers and one completion path.
     pub(crate) fn reserve_units(
         &mut self,
         class: TaskClass,
@@ -239,7 +244,9 @@ impl TaskReservations {
         self.release(permit.id, class, units)
     }
 
-    /// Starts a new process generation and invalidates all old volatile capabilities.
+    /// Starts a new process generation and discards every permit of the old one.
+    ///
+    /// Returns the number of permits discarded.
     pub(crate) fn advance_generation(
         &mut self,
         generation: Generation,
@@ -253,7 +260,9 @@ impl TaskReservations {
         Ok(released)
     }
 
-    /// Reconciles every permit before the executor shuts down.
+    /// Discards every permit and rejects later reservations until the next generation.
+    ///
+    /// Returns the number of permits discarded.
     pub(crate) fn shutdown(&mut self) -> usize {
         self.stopped = true;
         self.clear()
@@ -334,7 +343,9 @@ mod tests {
                 .profile()
         };
         let custody = |role| TaskLimits::derive(&profile(role)).local_custody;
-        // Validator 5 produces a d = 2 chain and validator 1 the certified-only chain.
+
+        // Validator 5 produces a chain with a pipeline window of 2. Validator 1 produces the
+        // certified-only chain with a window of 32, and an observer takes that widest window.
         assert_eq!(custody(Role::Validator(Participant::new(5))), 2);
         assert_eq!(custody(Role::Validator(Participant::new(1))), 32);
         assert_eq!(custody(Role::Observer), 32);
@@ -358,6 +369,8 @@ mod tests {
     fn task_saturation_preserves_named_critical_capacity() {
         let mut tasks =
             TaskReservations::new(Generation::new(7), TaskLimits::new(3, 5, 7)).unwrap();
+
+        // Bulk work fills every crypto slot outside the two reserved ones.
         let bulk = (0..3)
             .map(|_| tasks.reserve(TaskClass::BulkCrypto).unwrap())
             .collect::<Vec<_>>();
@@ -366,6 +379,7 @@ mod tests {
             Err(TaskError::ClassFull)
         );
 
+        // Signing and aggregation still take their reserved slots.
         let signing = tasks.reserve(TaskClass::LocalSigning).unwrap();
         let aggregation = tasks.reserve(TaskClass::CriticalAggregation).unwrap();
         tasks.finish(signing).unwrap();
@@ -379,9 +393,12 @@ mod tests {
     fn critical_verification_admits_a_full_cohort_under_crypto_saturation() {
         let mut tasks =
             TaskReservations::new(Generation::new(7), TaskLimits::new(3, 5, 7)).unwrap();
+
+        // Saturate every crypto slot.
         tasks.reserve_units(TaskClass::BulkCrypto, 3).unwrap();
         tasks.reserve(TaskClass::LocalSigning).unwrap();
         tasks.reserve(TaskClass::CriticalAggregation).unwrap();
+
         // A finished cohort returns its full reservation, however many times it cycles.
         for _ in 0..4 {
             let cohort = tasks
@@ -397,6 +414,8 @@ mod tests {
             tasks.reserve_units(TaskClass::CriticalVerification, 8),
             Err(TaskError::ClassFull)
         );
+
+        // A new generation discards a stale cohort, and shutdown rejects later work.
         let stale = tasks
             .reserve_units(TaskClass::CriticalVerification, 7)
             .unwrap();

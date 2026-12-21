@@ -55,11 +55,11 @@ pub(crate) enum Message<S: Scheme, D: Digest> {
     Reject { job: ResolutionJob },
     /// Retain one machine-verified view proof for peers.
     Retain { proof: ViewProof<S, D> },
-    /// Retire view evidence no longer retained by the machine.
+    /// Retire the retained exits at or below `through`.
     Prune { through: View },
     /// Resolve one machine-issued DA-certificate request.
     ResolveCertificate(CertificateRequest),
-    /// Retract one machine-owned DA-certificate request; see [`Message::Cancel`].
+    /// Retract one machine-owned DA-certificate request, as [`Message::Cancel`] describes.
     CancelCertificate { job: CertificateJob },
     /// Reject a DA certificate returned by the queried peer.
     RejectCertificate { job: CertificateJob },
@@ -254,7 +254,7 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         self.control.enqueue(Message::Resolve(request))
     }
 
-    /// Retracts one machine-owned request; see [`Message::Cancel`].
+    /// Retracts one machine-owned request, as [`Message::Cancel`] describes.
     pub(crate) fn cancel(&self, job: ResolutionJob) -> Feedback {
         self.control.enqueue(Message::Cancel { job })
     }

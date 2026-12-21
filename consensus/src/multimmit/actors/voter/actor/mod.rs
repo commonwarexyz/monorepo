@@ -2,7 +2,7 @@
 //!
 //! [`Actor::new`] registers the voter's metrics and inbound queues. [`Actor::start`] spawns one
 //! dedicated task that runs [`startup::Starting`] until the startup barrier is durable and then
-//! the [`live::Live`] loop until the runtime stops or a fatal error.
+//! the [`live::Live`] loop until the runtime stops or a fatal error occurs.
 
 mod app;
 mod chains;
@@ -57,7 +57,7 @@ use std::time::Duration;
 pub(crate) use test_hooks::{TestDurableAttempt, TestEvent, TestHooks};
 use tracing::{Span, error, info};
 
-/// The types one voter runs over, named once instead of repeating their bounds.
+/// The types one voter runs over, named once so every item shares their bounds.
 ///
 /// Implemented for the tuple of a voter's generic parameters.
 pub(crate) trait VoterTypes: 'static {
@@ -68,12 +68,16 @@ pub(crate) trait VoterTypes: 'static {
     type Automaton: Automaton<Context = Context<DigestOf<Self>>, Digest = DigestOf<Self>>;
     type Relay: Relay<Digest = DigestOf<Self>, Name = Self::Name, Plan = ()>;
     type Reporter: Reporter<Activity = Activity<Self::Scheme, DigestOf<Self>>>;
+
     /// Execution strategy for bulk CPU-heavy cryptography.
     type Strategy: Strategy;
+
     /// Execution strategy for view-critical CPU-heavy cryptography.
     type CriticalStrategy: Strategy;
+
     /// Peer blocker for participants the machine identifies as faulty.
     type Blocker: Blocker<Name = Self::Name>;
+
     /// Observes the voter's typed boundaries.
     type Hooks: Hooks<Self::Scheme, DigestOf<Self>>;
 }
@@ -217,15 +221,16 @@ pub(crate) enum Fatal {
 impl<T> From<Admission<T>> for Fatal {
     fn from(admission: Admission<T>) -> Self {
         match admission {
-            // The voter checks capacity before core work that may stage a command.
+            // The voter checks capacity before core work that may stage a command, so a full
+            // queue here breaks a scheduler invariant.
             Admission::Full(_) => CoreError::SchedulerInvariant.into(),
             Admission::Closed(_) => persistence::Error::Closed.into(),
         }
     }
 }
 
-/// Panics unless the configured skip timeout exceeds the publication retry ceiling, which itself
-/// exceeds the view timeout.
+/// Panics unless the configured skip timeout exceeds the publication retry ceiling. A ceiling
+/// derived from the profile itself exceeds the view timeout.
 fn assert_skip_timeout<T: VoterTypes>(config: &ConfigOf<T>) {
     if let Some(timeout) = config.limits.skip_timeout {
         assert!(
@@ -380,7 +385,8 @@ impl<T: VoterTypes> Actor<T> {
     where
         Sn: Sender<Name = T::Name>,
     {
-        // `spawn_cell!` spawns on the shared executor; the voter needs its own dedicated thread.
+        // The voter needs its own dedicated thread, and `spawn_cell!` spawns on the shared
+        // executor, so the cell is taken and spawned directly.
         let context = self.context.take();
         context.dedicated().spawn(move |context| async move {
             let Self {

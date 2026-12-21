@@ -35,6 +35,7 @@ use commonware_runtime::{
     deterministic::{Context as DeterministicContext, Runner as DeterministicRunner},
 };
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+
 #[test_traced]
 fn successor_barrier_retains_installs_then_retires() {
     let seed = 81;
@@ -56,6 +57,8 @@ fn successor_barrier_retains_installs_then_retires() {
                     .production_resolver()
                     .start(&context)
                     .await;
+
+            // Signing one block creates exactly one publication for its slot.
             let (mut data_tx, mut data_rx) = node.peer(2, 0).await;
             application.permit_builds(1);
             let mut exposure = ExposureLedger::default();
@@ -77,10 +80,10 @@ fn successor_barrier_retains_installs_then_retires() {
             );
             let first_entries = first.iter().collect::<Vec<_>>();
             let [(predecessor, attempts)] = first_entries.as_slice() else {
-                panic!("the signed block did not create one exact obligation: {first:?}");
+                panic!("the signed block must create exactly one obligation: {first:?}");
             };
             let [attempt] = attempts.as_slice() else {
-                panic!("the signed-block obligation executed more than once: {attempts:?}");
+                panic!("the signed-block obligation must execute exactly once: {attempts:?}");
             };
             assert_eq!(
                 attempt.effect,
@@ -88,6 +91,8 @@ fn successor_barrier_retains_installs_then_retires() {
             );
             let generation = attempt.generation;
             let predecessor = **predecessor;
+
+            // A DA certificate for the block installs its successor and retires the block.
             let certificate = da_certificate(&node.committee, &header);
             data_tx.send(
                 Recipients::One(node.me.clone()),
@@ -113,22 +118,23 @@ fn successor_barrier_retains_installs_then_retires() {
             ));
             wait_for_retirement_ack(&context, &first_hooks, predecessor).await;
 
+            // The successor is installed before the predecessor retires.
             let events = first_hooks.events();
             let installed = events
                 .iter()
                 .position(
                     |event| matches!(event, TestEvent::Installed { id, .. } if *id == successor),
                 )
-                .expect("the DA successor was installed during acknowledgement service");
+                .expect("the DA successor must be installed during acknowledgement service");
             let retired = events
                 .iter()
                 .position(
                     |event| matches!(event, TestEvent::Retired(ids) if ids.contains(&predecessor)),
                 )
-                .expect("the acknowledged predecessor was retired");
+                .expect("the acknowledged predecessor must be retired");
             assert!(
                 installed < retired,
-                "the predecessor retired before its successor was installed"
+                "the successor must be installed before the predecessor retires"
             );
 
             node.crash(&context).await;
@@ -145,16 +151,18 @@ fn successor_barrier_retains_installs_then_retires() {
             .production_resolver()
             .start(&context)
             .await;
+
+        // Recovery reissues only the DA successor, once, in the next generation.
         let (_, mut data_rx) = node.peer(2, 0).await;
         wait_for_da_certificate(&context, &node, &mut data_rx, &header).await;
         let recovered = da_certificate_publications(&recovered_hooks.durable_effects());
         let recovered_entries = recovered.iter().collect::<Vec<_>>();
         let [(recovered_id, attempts)] = recovered_entries.as_slice() else {
-            panic!("recovery did not reissue one exact DA successor: {recovered:?}");
+            panic!("recovery must reissue exactly one DA successor: {recovered:?}");
         };
         assert_eq!(**recovered_id, successor);
         let [attempt] = attempts.as_slice() else {
-            panic!("recovery executed the DA successor more than once");
+            panic!("recovery must execute the DA successor exactly once");
         };
         assert_eq!(attempt.generation, Generation::new(generation.get() + 1));
         assert!(matches!(
@@ -165,7 +173,7 @@ fn successor_barrier_retains_installs_then_retires() {
         ));
         assert!(
             !recovered_hooks.durable_effects().contains_key(&predecessor),
-            "recovery reissued the retired predecessor"
+            "recovery must not reissue the retired predecessor"
         );
     });
 }
@@ -181,20 +189,27 @@ const fn family_role(family: DischargeFamily) -> Role {
     }
 }
 
+/// The input that discharges a prepared predecessor publication.
 #[derive(Clone)]
 enum ActorDischargeSuccessor {
+    /// A DA certificate for this header.
     DaCertificate(TransactionBlockHeader<Sha256Digest>),
+    /// A nullification for this view.
     Nullification(View),
+    /// An L-QC for this view. It raises the finality floor and publishes nothing.
     FinalityFloor(View),
 }
 
+/// A live predecessor publication and the successor that discharges it.
 #[derive(Clone)]
 struct PreparedActorDischarge {
     predecessor: EffectId,
+    /// The generation of the predecessor's attempt.
     generation: u64,
     successor: ActorDischargeSuccessor,
 }
 
+/// Waits up to two seconds for an acknowledgement whose cursor reaches `publication`.
 async fn wait_for_publication_ack(
     context: &DeterministicContext,
     hooks: &TestHooks<FnDsa, Sha256Digest>,
@@ -213,12 +228,13 @@ async fn wait_for_publication_ack(
         select! {
             () = context.sleep(Duration::from_millis(10)) => {},
             () = context.sleep_until(deadline) => {
-                panic!("publication {publication:?} was not acknowledged");
+                panic!("publication {publication:?} must be acknowledged");
             },
         }
     }
 }
 
+/// Waits up to two seconds for an acknowledgement beyond `cursor`.
 async fn wait_for_later_ack(
     context: &DeterministicContext,
     hooks: &TestHooks<FnDsa, Sha256Digest>,
@@ -236,12 +252,14 @@ async fn wait_for_later_ack(
         select! {
             () = context.sleep(Duration::from_millis(10)) => {},
             () = context.sleep_until(deadline) => {
-                panic!("no acknowledgement advanced beyond {cursor:?}");
+                panic!("an acknowledgement must advance beyond {cursor:?}");
             },
         }
     }
 }
 
+/// Waits up to two seconds for `predecessor` to retire and returns the acknowledgement that
+/// retired it.
 async fn wait_for_retirement_ack(
     context: &DeterministicContext,
     hooks: &TestHooks<FnDsa, Sha256Digest>,
@@ -263,19 +281,20 @@ async fn wait_for_retirement_ack(
                     _ => None,
                 })
                 .unwrap_or_else(|| {
-                    panic!("publication retired before any acknowledgement: {events:?}")
+                    panic!("a publication must retire only after an acknowledgement: {events:?}")
                 });
             return ack;
         }
         select! {
             () = context.sleep(Duration::from_millis(10)) => {},
             () = context.sleep_until(deadline) => {
-                panic!("publication {predecessor:?} was not retired: {events:?}");
+                panic!("publication {predecessor:?} must be retired: {events:?}");
             },
         }
     }
 }
 
+/// Returns the journal append that `ack` names exactly.
 fn assert_exact_journal_ack(gates: &TestGates, ack: BarrierAck) -> JournalPoint {
     let point = gates
         .appends()
@@ -285,11 +304,12 @@ fn assert_exact_journal_ack(gates: &TestGates, ack: BarrierAck) -> JournalPoint 
                 && point.generation == ack.generation()
                 && point.result == ack.cursor()
         })
-        .unwrap_or_else(|| panic!("acknowledgement did not name an exact append: {ack:?}"));
+        .unwrap_or_else(|| panic!("the acknowledgement must name an exact append: {ack:?}"));
     assert!(point.previous.get() < point.result.get());
     point
 }
 
+/// Drives `node` until a live predecessor publication of `family` awaits its successor.
 async fn prepare_actor_discharge(
     context: &DeterministicContext,
     node: &Node,
@@ -342,6 +362,7 @@ async fn prepare_actor_discharge(
                 };
             }
 
+            // Certifying the block replaces its block and vote publications with the certificate.
             let certificate = da_certificate(&node.committee, &header);
             data_tx.send(
                 Recipients::One(node.me.clone()),
@@ -361,14 +382,15 @@ async fn prepare_actor_discharge(
             wait_for_publication_ack(context, hooks, certificate_id).await;
             assert!(
                 hooks.live_publications().contains(&certificate_id),
-                "a certificate retired at its own height"
+                "a certificate must stay live at its own height"
             );
             assert!(
                 !hooks.live_publications().contains(&block_id)
                     && !hooks.live_publications().contains(&vote_id),
-                "the same-height certificate did not replace the block and vote"
+                "the same-height certificate must replace the block and vote"
             );
 
+            // A DA vote on a height-two block makes its certificate the superseding successor.
             let parent = header.block_ref::<Sha256>();
             let next_header = TransactionBlockHeader::new(
                 node.committee.config.epoch(),
@@ -377,10 +399,10 @@ async fn prepare_actor_discharge(
                 parent.digest(),
                 Sha256::hash(&[b"strictly higher certificate payload"]),
             )
-            .expect("height two extends the certified predecessor");
+            .expect("height two must extend the certified predecessor");
             let next_block = node.committee.signers[0]
                 .sign_transaction_block(next_header.clone())
-                .expect("the producer signs its height-two block");
+                .expect("the producer must sign its height-two block");
             data_tx.send(
                 Recipients::One(node.me.clone()),
                 node.envelope(DataMessage::<FnDsa, Sha256Digest>::Block(next_block))
@@ -433,15 +455,15 @@ async fn prepare_actor_discharge(
                     context,
                     deadline,
                     consensus_rx.recv(),
-                    "the timeout did not publish an own-message batch",
+                    "the timeout must publish an own-message batch",
                 )
                 .await
-                .expect("network stays up");
+                .expect("the network must stay up");
                 let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     bytes,
                     &node.envelope_cfg(node.committee.codec()),
                 )
-                .expect("canonical consensus envelope");
+                .expect("the node must emit canonical consensus envelopes");
                 match envelope.into_payload() {
                     ConsensusMessage::NoVote(message) => break message.view(),
                     ConsensusMessage::Nullify(message) => break message.view(),
@@ -466,6 +488,7 @@ async fn prepare_actor_discharge(
     }
 }
 
+/// Delivers the successor's input to `node` from a second peer.
 async fn submit_actor_discharge_successor(node: &Node, successor: &ActorDischargeSuccessor) {
     match successor {
         ActorDischargeSuccessor::DaCertificate(header) => {
@@ -525,12 +548,13 @@ fn publishes_successor(
 
 /// Returns whether `successor` is published before the barrier that records it is acknowledged.
 ///
-/// A DA certificate is not: peers retire their DA-vote publications once they hold it, so it is
-/// published only once its record is durable.
+/// A DA certificate is published only once its record is durable, because peers retire their
+/// DA-vote publications once they hold it.
 const fn published_before_ack(successor: &ActorDischargeSuccessor) -> bool {
     !matches!(successor, ActorDischargeSuccessor::DaCertificate(_))
 }
 
+/// Waits for the successor's live publication, or returns `None` for a finality floor.
 async fn wait_for_successor_publication(
     context: &DeterministicContext,
     hooks: &TestHooks<FnDsa, Sha256Digest>,
@@ -564,10 +588,12 @@ async fn assert_successor_withheld(
                     .last()
                     .is_some_and(|attempt| publishes_successor(&attempt.effect, successor))
         }),
-        "a DA certificate was published before its record was durable"
+        "a DA certificate must not be published before its record is durable"
     );
 }
 
+/// Asserts that the predecessor stays live, and any replayable successor is installed, before
+/// the retiring acknowledgement.
 fn assert_pre_ack_publications(
     hooks: &TestHooks<FnDsa, Sha256Digest>,
     predecessor: EffectId,
@@ -576,20 +602,20 @@ fn assert_pre_ack_publications(
     let live = hooks.live_publications();
     assert!(
         live.contains(&predecessor),
-        "predecessor retired before its covering BarrierAck: {:?}",
+        "the predecessor must stay live until its covering BarrierAck: {:?}",
         hooks.events()
     );
     if let Some(successor) = successor {
         assert!(
             live.contains(&successor),
-            "replayable successor was not installed before its BarrierAck"
+            "a replayable successor must be installed before its BarrierAck"
         );
     }
     assert!(
         !hooks.events().iter().any(|event| {
             matches!(event, TestEvent::Retired(retired) if retired.contains(&predecessor))
         }),
-        "the exact retiring acknowledgement crossed the sync gate"
+        "the exact retiring acknowledgement must not cross the sync gate"
     );
 }
 
@@ -615,14 +641,17 @@ fn all_publication_discharge_families_wait_for_their_exact_barrier_ack() {
             let prepared =
                 prepare_actor_discharge(&context, &node, &application, &hooks, family).await;
 
+            // Pause after the sync covering the successor's record, before its acknowledgement.
             let mut gate = gates.arm_next_after_sync();
             submit_actor_discharge_successor(&node, &prepared.successor).await;
             select! {
                 () = gate.wait_entered() => {},
                 () = context.sleep(Duration::from_secs(2)) => {
-                    panic!("{family:?} did not reach its successor sync cut");
+                    panic!("{family:?} must reach its successor sync cut");
                 },
             }
+
+            // The predecessor stays live, and only a replayable successor is published early.
             let early = if published_before_ack(&prepared.successor) {
                 wait_for_successor_publication(&context, &hooks, &prepared.successor).await
             } else {
@@ -631,6 +660,7 @@ fn all_publication_discharge_families_wait_for_their_exact_barrier_ack() {
             };
             assert_pre_ack_publications(&hooks, prepared.predecessor, early);
 
+            // The acknowledgement retires the predecessor on the barrier that covers the successor.
             gate.release();
             let ack = wait_for_retirement_ack(&context, &hooks, prepared.predecessor).await;
             let point = assert_exact_journal_ack(&gates, ack);
@@ -641,7 +671,7 @@ fn all_publication_discharge_families_wait_for_their_exact_barrier_ack() {
             if let Some(successor) = successor {
                 assert!(
                     point.previous.get() < successor.get() && successor.get() <= point.result.get(),
-                    "{family:?} retired on a barrier that did not cover its successor"
+                    "{family:?} must retire on a barrier that covers its successor"
                 );
                 assert!(hooks.live_publications().contains(&successor));
             }
@@ -668,7 +698,8 @@ fn resolver_retention_obeys_its_signature_exposure_boundary() {
             .start(&context)
             .await;
         let (mut certificates_tx, _) = node.peer(1, 2).await;
-        // Holding every new sync proves neither independently verifiable proof needs its own
+
+        // Holding the next sync shows that neither independently verifiable proof waits for a
         // metadata acknowledgement. This observer has no fresh local signature exposure.
         let _sync = gates.arm_next_start_sync();
         let first_view = View::new(1);
@@ -692,10 +723,12 @@ fn resolver_retention_obeys_its_signature_exposure_boundary() {
             }
             assert!(
                 context.current() < deadline,
-                "forwarded nullification never entered custody"
+                "the forwarded nullification must enter custody"
             );
             context.sleep(Duration::from_millis(1)).await;
         }
+
+        // An L-QC enters custody at the exposure boundary while the nullification stays staged.
         let lqc_view = View::new(3);
         certificates_tx.send(
             Recipients::One(node.me.clone()),
@@ -724,7 +757,7 @@ fn resolver_retention_obeys_its_signature_exposure_boundary() {
             select! {
                 () = context.sleep(Duration::from_millis(1)) => {},
                 () = context.sleep_until(deadline) => {
-                    panic!("resolver proofs waited for reconstructible metadata durability");
+                    panic!("resolver proofs must not wait for reconstructible metadata durability");
                 },
             }
         }
@@ -757,6 +790,8 @@ fn crash_after_successor_append_releases_only_recovered_successors() {
                 let prepared =
                     prepare_actor_discharge(&context, &node, &application, &first_hooks, family)
                         .await;
+
+                // Crash after the sync that retires the predecessor, before its acknowledgement.
                 let mut gate = first_gates.arm_after_sync_retiring(prepared.predecessor);
                 submit_actor_discharge_successor(&node, &prepared.successor).await;
                 let successor = if published_before_ack(&prepared.successor) {
@@ -768,7 +803,7 @@ fn crash_after_successor_append_releases_only_recovered_successors() {
                 select! {
                     () = gate.wait_entered() => {},
                     () = context.sleep(Duration::from_secs(2)) => {
-                        panic!("{family:?} did not reach its exact crash-after-sync cut");
+                        panic!("{family:?} must reach its exact crash-after-sync cut");
                     },
                 }
                 if !published_before_ack(&prepared.successor) {
@@ -780,6 +815,7 @@ fn crash_after_successor_append_releases_only_recovered_successors() {
                 (prepared, successor)
             });
 
+        // Recovery stages a generation advance and exposes nothing before its acknowledgement.
         let recovered_gates = TestGates::default();
         let recovered_hooks = TestHooks::default();
         let mut generation_gate = recovered_gates.arm_next_after_sync();
@@ -798,32 +834,34 @@ fn crash_after_successor_append_releases_only_recovered_successors() {
             select! {
                 () = generation_gate.wait_entered() => {},
                 _node = &mut start => {
-                    panic!("{family:?} became ready before recovery generation ack");
+                    panic!("{family:?} must not become ready before its recovery generation ack");
                 },
                 () = context.sleep(Duration::from_secs(2)) => {
-                    panic!("{family:?} did not stage its recovery generation");
+                    panic!("{family:?} must stage its recovery generation");
                 },
             }
             assert!(
                 recovered_hooks.live_publications().is_empty(),
-                "recovery exposed a publication before its generation ack"
+                "recovery must expose no publication before its generation ack"
             );
             assert!(
                 !recovered_hooks.events().iter().any(|event| {
                     matches!(event, TestEvent::Retired(retired)
                         if retired.contains(&prepared.predecessor))
                 }),
-                "recovery retired a volatile predecessor before its generation ack"
+                "recovery must not retire a volatile predecessor before its generation ack"
             );
             let generation_point = recovered_gates
                 .appends()
                 .into_iter()
                 .last()
-                .expect("recovery appended its generation advance");
+                .expect("recovery must append its generation advance");
             assert_eq!(
                 generation_point.generation,
                 Generation::new(prepared.generation)
             );
+
+            // Startup completes only after the generation acknowledgement.
             generation_gate.release();
             let _node = start.await;
 
@@ -838,7 +876,7 @@ fn crash_after_successor_append_releases_only_recovered_successors() {
                     }
                     _ => None,
                 })
-                .expect("startup waited for the recovery generation ack");
+                .expect("startup must wait for the recovery generation ack");
             assert_eq!(
                 generation_ack,
                 BarrierAck::new(
@@ -847,6 +885,8 @@ fn crash_after_successor_append_releases_only_recovered_successors() {
                     generation_point.result,
                 )
             );
+
+            // Only the publications this cut keeps are live after recovery.
             let expected = cut.recovered(Some(prepared.predecessor), successor);
             assert_eq!(
                 recovered_hooks
@@ -854,6 +894,7 @@ fn crash_after_successor_append_releases_only_recovered_successors() {
                     .contains(&prepared.predecessor),
                 expected == Some(prepared.predecessor)
             );
+
             // A successor withheld until durability was never published before the crash, so its
             // first attempt is the recovered one.
             let recovered =

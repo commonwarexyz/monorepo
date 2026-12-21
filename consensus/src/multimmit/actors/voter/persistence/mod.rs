@@ -22,17 +22,17 @@
 //! overtakes an earlier one and checkpoint progress keeps its place among them.
 //!
 //! A sync captures every append visible when it starts. Later appends continue while that sync
-//! runs, but never borrow its durability. There is at most one sync. Once it completes, the actor
-//! acknowledges exactly the captured prefix. Urgent records, a full append queue, a flush request,
-//! and command closure demand durability. Before starting a demanded sync, the actor drains ready
-//! commands so authorization and signature records can share it. Quiet reconstructible records
-//! stay buffered until one of these demands arrives.
+//! runs, and only a later sync makes them durable. There is at most one sync. Once it completes,
+//! the actor acknowledges exactly the captured prefix. Urgent records, a full append queue, a flush
+//! request, and command closure demand durability. Before starting a demanded sync, the actor
+//! drains ready commands so authorization and signature records can share it. Quiet reconstructible
+//! records stay buffered until one of these demands arrives.
 //!
 //! A checkpoint rolls the journal to a fresh section before its snapshot is materialized, so every
 //! earlier section is covered once the snapshot is durable. The prune waits until no append is
-//! pending; the voter holds back authority-producing input until its appends drain.
+//! pending. The voter holds back authority-producing input until its appends drain.
 //!
-//! Any storage error is terminal: the actor reports it once as [`Output::Failed`] and stops.
+//! Any storage error is terminal. The actor reports it once as [`Output::Failed`] and stops.
 
 mod actor;
 mod hooks;

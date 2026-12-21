@@ -6,13 +6,13 @@
 //! quorum, assembles the certificate on the shared strategy and returns it for the machine to
 //! admit durably. It never touches durable state and publishes nothing.
 //!
-//! On a payment chain (see
-//! [`Parameters::payment_chain`](crate::multimmit::config::Parameters::payment_chain)) the task
-//! keeps pooling the shares of a header it certified after the anchor passes it, for up to the
-//! chain's pipeline window of certified heights, and assembles `n - f` of them into a receipt it
-//! returns as a [`ReceiptUpdate`]. Receipts are volatile and best effort: a restart, a full
-//! queue, or a share lost after its signer recorded the certificate can leave a header without
-//! one.
+//! On a [payment chain](crate::multimmit::config::Parameters::payment_chain), the task keeps
+//! pooling the shares of a header it certified after the anchor passes it. It does so for up to the
+//! chain's pipeline window of certified heights and assembles `n - f` of the shares into a receipt,
+//! returned as a [`ReceiptUpdate`].
+//!
+//! Receipts are volatile and best effort. A restart, a full queue, or a share lost after its signer
+//! recorded the certificate can leave a header without one.
 //!
 //! ```text
 //! voter                                        DA recovery task
@@ -23,15 +23,15 @@
 //!   |<--------------------- ReceiptUpdate(rcpt) ---| payment chains: n - f shares
 //! ```
 //!
-//! The task holds only volatile state. After a restart the voter starts a fresh task seeded with the
-//! recovered certified anchor, and the pools refill from re-observed shares.
+//! The task holds only volatile state. After a restart the voter starts a fresh task seeded with
+//! the recovered certified anchor, and the pools refill from re-observed shares.
 //!
-//! The voter never blocks on the task. The mailbox marks a share at or below the latest certified
-//! height it sent, less the receipt window, as settled, since the task would drop it on arrival. Commands beyond
-//! `mailbox_size` wait in a [`DaOverflow`], which drops settled shares and keeps only the latest
-//! anchor and reconfiguration and the shares above the settled height. Its size is bounded by the
-//! unsettled shares of the chain rather than by how long the task stalls or how many settled shares
-//! peers replay or forge.
+//! The voter never blocks on the task. The mailbox marks a share as settled when it is at or below
+//! the latest certified height sent, less the receipt window, since the task would drop it on
+//! arrival. Commands beyond `mailbox_size` wait in a [`DaOverflow`]. It drops settled shares and
+//! keeps only the latest anchor and reconfiguration and the shares above the settled height. Its
+//! size depends only on the unsettled shares of the chain, so a long stall or settled shares that
+//! peers replay or forge cannot grow it.
 
 use super::actor::ChainUpdate;
 use crate::{
@@ -68,19 +68,20 @@ use tracing::Span;
 
 /// A command from the voter to the DA recovery task.
 ///
-/// The machine orders and structurally checks every share before it crosses this boundary. Shares
-/// are not authenticated one by one; recovery authenticates the quorum it assembles.
+/// The machine orders and structurally checks every share before it crosses this boundary.
+/// Recovery authenticates each assembled quorum as a whole.
 enum DaCommand<S: Scheme, D: Digest> {
-    /// A command the machine issued for the chain.
+    /// A share of the chain.
     Observe(Arc<DaVote<S, D>>),
-    /// The new certificate and the last height outside the receipt window.
+    /// A new certified height, with `settled` as the highest height outside its receipt window.
     Anchor { height: Height, settled: Height },
-    /// A new process generation began; drop volatile pools and stamp later results with it.
+    /// A new process generation began, so the task drops its volatile pools and stamps later
+    /// results with the generation.
     Reconfigure(Reconfiguration),
-    /// A share at or below the latest certified height sent, which the task drops on arrival.
+    /// A share or anchor the task would drop on arrival.
     ///
-    /// The mailbox sends this in place of the share, so the task wakes as it would have, and a
-    /// full queue drops it instead of retaining the share.
+    /// The mailbox sends this in its place so the task still wakes, and a full queue drops it
+    /// without retaining the command.
     Settled,
 }
 
@@ -101,13 +102,15 @@ impl<S: Scheme, D: Digest> Policy for DaCommand<S, D> {
 
 /// The commands waiting behind a full task queue, reduced to what the task would still act on.
 ///
-/// Drains the latest reconfiguration and anchor before the shares in arrival order. A new
-/// anchor keeps shares inside its receipt window. Above the anchor, Core's live artifact cache
-/// bounds the shares. Once certified, only one additional share per signer and locally recovered
-/// header passes the mailbox, for at most one receipt window. Reconfiguration clears both sets.
+/// It delivers the latest reconfiguration, then the latest anchor, then the shares in arrival
+/// order. A new anchor keeps only the shares inside its receipt window. The machine's artifact
+/// cache bounds the shares above the anchor. At or below it, the mailbox passes at most one share
+/// per signer for each locally recovered header within one receipt window. A reconfiguration
+/// discards every queued command.
 pub(crate) struct DaOverflow<S: Scheme, D: Digest> {
+    /// The latest queued reconfiguration.
     reconfiguration: Option<Reconfiguration>,
-    /// The highest queued certified height.
+    /// The highest queued certified height and its settled height.
     anchor: Option<(Height, Height)>,
     /// Shares above the settled watermark, in arrival order.
     shares: VecDeque<Arc<DaVote<S, D>>>,
@@ -150,7 +153,8 @@ impl<S: Scheme, D: Digest> DaOverflow<S, D> {
         }
     }
 
-    /// Returns whether a queued height, which the task applies first, settles `height`.
+    /// Returns whether a queued height settles `height`. The task applies queued heights before
+    /// any share.
     fn settles(&self, height: Height) -> bool {
         [
             self.reconfiguration
@@ -181,6 +185,7 @@ impl<S: Scheme, D: Digest> DaOverflow<S, D> {
             }
             DaCommand::Anchor { height, settled } => self.anchor = Some((height, settled)),
             DaCommand::Observe(share) => self.shares.push_front(share),
+
             // The overflow never retains one, so none comes back.
             DaCommand::Settled => {}
         }
@@ -250,7 +255,7 @@ pub(crate) struct Config<S: Scheme, D: Digest, T: Strategy> {
     /// A payment chain's task uses the chain's pipeline window, so it holds the shares of at
     /// most two windows of headers.
     pub(crate) receipt_window: u64,
-    /// Receives assembled certificates.
+    /// Receives assembled certificates and receipts.
     pub(crate) updates: mailbox::Sender<ChainUpdate<S, D>>,
     /// Observes recovery latency.
     pub(crate) latency: Histogram,
@@ -265,10 +270,13 @@ pub(crate) struct Mailbox<S: Scheme, D: Digest> {
     chain: ChainId,
     commands: mailbox::Sender<DaCommand<S, D>>,
     sent: SentHeight,
-    /// Each late contribution is admitted once, even when the anchor is still queued.
+    /// Locally recovered headers inside the receipt window, by height.
+    ///
+    /// Each signer's late share is admitted once, even while the anchor is still queued.
     receipts: BTreeMap<Height, LateShares<D>>,
 }
 
+/// A locally recovered header and the signers whose late shares were admitted for it.
 struct LateShares<D: Digest> {
     header: TransactionBlockHeader<D>,
     signers: BTreeSet<Participant>,
@@ -280,15 +288,17 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         self.chain
     }
 
-    /// Records the certified height the task starts above, which settles every share at or below
-    /// it.
+    /// Records the certified height the task starts above. That height settles every share at or
+    /// below it.
     pub(crate) const fn started(&mut self, certified: Height) {
         self.sent.certified = certified;
     }
 
-    /// Record each locally recovered payment header even if a higher recovery
-    /// already advanced the anchor. At most one window on either side of the
-    /// anchor can still contribute to receipts.
+    /// Records a locally recovered header so its late shares can reach the receipt pool.
+    ///
+    /// The header is recorded even when a higher recovery already advanced the anchor. Only
+    /// headers within one receipt window on either side of the anchor can still contribute to
+    /// receipts.
     pub(crate) fn recovered(&mut self, header: &TransactionBlockHeader<D>) {
         let window = self.sent.receipt_window;
         let anchor = self.sent.certified.get();
@@ -304,8 +314,8 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
             });
     }
 
-    /// Delivers one command the machine issued for the chain; a share the task would drop on
-    /// arrival goes as [`DaCommand::Settled`].
+    /// Delivers one command the machine issued for the chain. A share or anchor the task would drop
+    /// on arrival goes as [`DaCommand::Settled`].
     pub(crate) fn command(&mut self, command: ChainCommand<S, D>) -> Feedback {
         let command = match command {
             ChainCommand::Observe(share) => {
@@ -348,8 +358,8 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
 /// The task's certified height once it applies every command sent so far, and its receipt window.
 ///
 /// The task drops a share at or below its certified height less its receipt window on arrival. The
-/// mailbox replaces such a share with [`DaCommand::Settled`], which a full queue drops: this
-/// watermark is what keeps settled shares, replayed or forged, out of a stalled task's queue.
+/// mailbox replaces such a share with [`DaCommand::Settled`], and a full queue drops that marker.
+/// This watermark keeps settled shares, replayed or forged, out of a stalled task's queue.
 #[derive(Clone, Copy, Default)]
 struct SentHeight {
     certified: Height,
@@ -383,17 +393,17 @@ impl SentHeight {
 struct VotePool<S: Scheme, D: Digest> {
     header: TransactionBlockHeader<D>,
     shares: BTreeMap<Participant, Arc<DaVote<S, D>>>,
-    /// Signers a failed recovery attributed an invalid share for this header to.
+    /// Signers whose share for this header a failed recovery found invalid.
     ///
     /// Shares enter on structural checks alone, so recovery is where an invalid one is discovered.
-    /// Remembering the signer keeps a rejected share out of every later selection. Bounded by the
-    /// committee.
+    /// Remembering the signer keeps a rejected share out of every later selection. The committee
+    /// size bounds this set.
     rejected: BTreeSet<Participant>,
     /// Signers whose shares were part of a recovery that failed without attributing a share.
     ///
-    /// A failure no share is blamed for would repeat on the same shares, so every later attempt
-    /// includes a share outside this set, and the pool waits for one when it holds none. Shares
-    /// that arrive while a recovery runs are not in it. Bounded by the committee.
+    /// A failure that blames no share would repeat on the same shares. Every later attempt
+    /// therefore includes a share outside this set, and the pool waits for one when it holds none.
+    /// Shares that arrive while a recovery runs stay outside the set. The committee size bounds it.
     tried: BTreeSet<Participant>,
     /// Whether this task certified the header, so its pool may keep collecting toward a receipt
     /// once the anchor passes it.
@@ -410,8 +420,10 @@ impl<S: Scheme, D: Digest> VotePool<S, D> {
                 .any(|signer| !self.tried.contains(signer))
     }
 
-    /// Returns the quorum the next recovery assembles and its signers: the shares no
-    /// unattributed failure has used first, then the others, each in signer order.
+    /// Returns the signers and shares of the quorum the next recovery assembles.
+    ///
+    /// Shares no unattributed failure has used come first, then the others, each group in signer
+    /// order.
     fn select(&self, quorum: usize) -> (Vec<Participant>, Vec<DaVote<S, D>>) {
         let untried = self
             .shares
@@ -442,27 +454,38 @@ enum RecoveryKind {
 
 /// One completed recovery dispatch, correlated to its header digest.
 struct Recovery<S: Scheme, D: Digest> {
+    /// The digest of the recovered header.
     header: D,
+    /// Whether the recovery assembles a certificate or a receipt.
     kind: RecoveryKind,
+    /// The block the header names.
     block: BlockRef<D>,
     /// Signers of the shares the recovery assembled.
     signers: Vec<Participant>,
+    /// When the recovery was dispatched.
     started_at: SystemTime,
+    /// The assembled certificate, or why assembly failed.
     outcome: Result<DaCertificate<S, D>, RecoveryFailure>,
 }
 
 /// Whether a failed recovery identified specific invalid shares.
 enum RecoveryFailure {
+    /// The recovery found these signers' shares invalid.
     Invalid(Vec<Participant>),
-    /// The recovery could not attribute a culprit; the block re-arms and retries.
+    /// The recovery could not attribute a culprit, so the block re-arms and retries.
     Unattributed,
 }
 
-/// Shares retained for one kind of recovery. Readiness and failures obey the same
-/// rules for both kinds. Success has a different lifetime for each.
+/// Shares retained for one kind of recovery.
+///
+/// Readiness and failures obey the same rules for both kinds. Success has a different lifetime
+/// for each.
 struct RecoveryPools<S: Scheme, D: Digest> {
+    /// The pool of each header, by header digest.
     by_header: BTreeMap<D, VotePool<S, D>>,
+    /// Headers whose pool is armed and has no recovery running.
     ready: BTreeSet<D>,
+    /// Headers with a recovery running, or a recovered certificate awaiting the anchor.
     pending: BTreeSet<D>,
 }
 
@@ -524,7 +547,8 @@ impl<S: Scheme, D: Digest> RecoveryPools<S, D> {
 
 /// The task's volatile recovery state for the current process generation.
 struct RecoveryState<S: Scheme, D: Digest> {
-    /// Headers above the anchor. Success stays pending until the anchor advances.
+    /// Pools of headers above the anchor. A recovered header stays pending until the anchor
+    /// passes it.
     certificates: RecoveryPools<S, D>,
     /// Locally certified headers still inside the receipt window.
     receipts: RecoveryPools<S, D>,
@@ -533,7 +557,7 @@ struct RecoveryState<S: Scheme, D: Digest> {
     /// The process generation stamped on results.
     generation: Generation,
     /// Certified heights below `certified_through` whose headers keep collecting toward a
-    /// receipt; zero when the chain forms no receipts.
+    /// receipt, or zero when the chain forms no receipts.
     receipt_window: u64,
 }
 
@@ -697,7 +721,7 @@ where
 
     /// Starts the task in process generation `generation` above certified anchor `certified`.
     ///
-    /// The task lives until the runtime stops or the voter drops the mailbox; later generations
+    /// The task lives until the runtime stops or the voter drops the mailbox, and later generations
     /// reconfigure it.
     pub(crate) fn start(self, generation: Generation, certified: Height) -> Handle<()> {
         let Self {
@@ -705,6 +729,7 @@ where
             config,
             commands,
         } = self;
+
         // The task runs under a `task` child so it and its command queue keep distinct labels.
         let state = RecoveryState::new(generation, certified, config.receipt_window);
         let mut running = Running::<_, H, _, _> {
@@ -819,7 +844,7 @@ where
         }
     }
 
-    /// Fill slots in certificate-first order, then use spare capacity for receipts.
+    /// Fills recovery slots with certificates first and uses spare capacity for receipts.
     fn drive(&mut self, recoveries: &mut Pool<'static, Recovery<S, H::Digest>>) {
         for (kind, quorum) in [
             (RecoveryKind::Certificate, self.config.da_quorum),
@@ -854,8 +879,8 @@ where
         let mut rng = StdRng::from_rng(self.context.as_mut());
         let started_at = self.context.current();
         recoveries.push(async move {
-            // The group check runs on the shared pool, and a worker panic is reconciled into an
-            // unattributed failure rather than escaping the task.
+            // The group check runs on the shared pool, and a worker panic becomes an unattributed
+            // failure inside the task.
             let weight = votes.len();
             let (_, outcome) = offload(strategy, weight, Span::none(), move |strategy| {
                 if kind == RecoveryKind::Receipt {
@@ -885,7 +910,7 @@ where
         });
     }
 
-    /// Applies one recovery completion; breaks once the voter stopped receiving results.
+    /// Applies one recovery completion, and breaks once the voter stops receiving results.
     fn recovered(&mut self, done: Recovery<S, H::Digest>) -> ControlFlow<()> {
         let (pools, quorum) = match done.kind {
             RecoveryKind::Certificate => {
@@ -968,7 +993,10 @@ mod tests {
     use rand::TryRng as _;
     use std::num::NonZeroUsize;
 
+    /// Committee size used to derive certificate and receipt quorums.
     const PARTICIPANTS: u32 = 6;
+
+    /// Signing namespace for the DA recovery fixtures.
     const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_DA_TASK_TEST";
 
     fn digest(label: &[u8]) -> Digest {
@@ -1058,7 +1086,7 @@ mod tests {
                 let vote = signer.sign_da_vote(header.clone()).unwrap();
                 assert!(da.command(ChainCommand::Observe(Arc::new(vote))).accepted());
             }
-            match update_rx.recv().await.expect("the task returns a recovery") {
+            match update_rx.recv().await.expect("task must return a recovery") {
                 ChainUpdate::Recovered(DaUpdate {
                     generation,
                     block,
@@ -1073,7 +1101,7 @@ mod tests {
                     ));
                 }
                 ChainUpdate::DaVoteReady(_) | ChainUpdate::Receipt(_) => {
-                    panic!("the recovery task returns only a certificate here")
+                    panic!("the recovery task must return only a certificate here")
                 }
             }
         });
@@ -1154,9 +1182,11 @@ mod tests {
                 );
             }
             let Some(ChainUpdate::Recovered(higher)) = update_rx.recv().await else {
-                panic!("the higher certificate completes first");
+                panic!("the higher certificate must complete first");
             };
             assert_eq!(higher.certificate.header(), &next);
+
+            // The lower header then certifies without forming a receipt.
             let votes = signers
                 .iter()
                 .map(|signer| Arc::new(signer.sign_da_vote(header.clone()).unwrap()))
@@ -1169,7 +1199,7 @@ mod tests {
             }
             let Some(ChainUpdate::Recovered(DaUpdate { certificate, .. })) = update_rx.recv().await
             else {
-                panic!("the task certifies first");
+                panic!("the task must certify the lower header before forming a receipt");
             };
             assert!(!verify.is_receipt(certificate.certificate()));
 
@@ -1192,7 +1222,7 @@ mod tests {
                 receipt,
             })) = update_rx.recv().await
             else {
-                panic!("the task forms a receipt");
+                panic!("the task must form a receipt");
             };
             assert_eq!(generation, Generation::new(1));
             assert_eq!(receipt.header(), &header);
@@ -1217,7 +1247,7 @@ mod tests {
             let Some(Pooled::Certificate(digest)) =
                 state.pool::<Sha256>(ChainId::new(0), &share(0))
             else {
-                panic!("a share above the anchor pools for a certificate");
+                panic!("a share above the anchor must pool for a certificate");
             };
             state
                 .certificates
@@ -1228,7 +1258,7 @@ mod tests {
             assert!(state.settle(header.height()));
             let late = state.pool::<Sha256>(ChainId::new(0), &share(1));
             if window == 0 {
-                assert_eq!(late, None, "a chain without receipts drops late shares");
+                assert_eq!(late, None, "a chain without receipts must drop late shares");
                 continue;
             }
             assert_eq!(late, Some(Pooled::Receipt(digest)));
@@ -1262,8 +1292,9 @@ mod tests {
             assert_eq!(
                 !matches!(marked, DaCommand::Settled),
                 passes,
-                "window {window}"
+                "window {window}: a late share must pass only within the receipt window"
             );
+
             // Once the anchor passes the window, the share is settled either way.
             sent.mark(anchor(2));
             assert!(matches!(sent.mark(late()), DaCommand::Settled));
@@ -1297,9 +1328,9 @@ mod tests {
                 },
             );
             let _task = actor.start(Generation::new(1), Height::zero());
+
             // The culprit's share is structurally valid but signs the wrong subject, so the
-            // group check fails and the task attributes exactly its signer. A fresh signer then
-            // completes a quorum that excludes the rejected culprit.
+            // group check fails and the task attributes exactly its signer.
             let culprit_index = da_quorum - 1;
             let replacement_index = da_quorum;
             let wrong = signers[culprit_index]
@@ -1323,6 +1354,7 @@ mod tests {
                 da.command(ChainCommand::Observe(Arc::new(invalid)))
                     .accepted()
             );
+
             // A fresh signer re-arms a quorum that excludes the rejected culprit.
             let replacement = signers[replacement_index]
                 .sign_da_vote(header.clone())
@@ -1334,7 +1366,7 @@ mod tests {
             match update_rx
                 .recv()
                 .await
-                .expect("the task recovers after re-arming")
+                .expect("the task must recover after re-arming")
             {
                 ChainUpdate::Recovered(DaUpdate {
                     block, certificate, ..
@@ -1347,7 +1379,7 @@ mod tests {
                     ));
                 }
                 ChainUpdate::DaVoteReady(_) | ChainUpdate::Receipt(_) => {
-                    panic!("the recovery task returns only a certificate here")
+                    panic!("the recovery task must return only a certificate here")
                 }
             }
         });
@@ -1464,9 +1496,10 @@ mod tests {
             let vote = Arc::new(signers[index].sign_da_vote(header.clone()).unwrap());
             match state.pool::<Sha256>(ChainId::new(0), &vote).unwrap() {
                 Pooled::Certificate(digest) => digest,
-                Pooled::Receipt(_) => panic!("shares above the anchor pool for a certificate"),
+                Pooled::Receipt(_) => panic!("shares above the anchor must pool for a certificate"),
             }
         };
+
         // The highest signers form the first quorum.
         let mut digest = None;
         for index in signers.len() - quorum..signers.len() {
@@ -1477,8 +1510,9 @@ mod tests {
         assert!(pool.armed(quorum));
         let (first, _) = pool.select(quorum);
 
-        // A lower signer's share arrives while that recovery runs, then it fails unattributed:
-        // the new share was not used, so the pool stays armed and the retry includes it.
+        // A lower signer's share arrives while that recovery runs, and then the recovery fails
+        // unattributed. The new share was not used, so the pool stays armed and the retry
+        // includes it.
         let late = signers.len() - quorum - 1;
         add(&mut state, late);
         let pool = state.certificates.by_header.get_mut(&digest).unwrap();
@@ -1504,6 +1538,7 @@ mod tests {
 
     #[test]
     fn overflow_keeps_the_highest_height_and_the_shares_above_it() {
+        // A higher anchor replaces a lower one and drops the shares it settles.
         let mut overflow = DaOverflow::default();
         for command in [
             anchor(2),
@@ -1520,6 +1555,7 @@ mod tests {
             [Delivered::Anchor(4), Delivered::Observe(5)]
         );
 
+        // A reconfiguration discards everything queued before it.
         for command in [anchor(6), share(7, 0, 0), reconfigure(1, 1), share(2, 0, 3)] {
             Policy::handle(&mut overflow, command);
         }
@@ -1550,6 +1586,8 @@ mod tests {
                 };
                 vote
             };
+
+            // A recovered header admits each signer's late share once, however often it repeats.
             let _ = mailbox.command(ChainCommand::Observe(vote(0, 0)));
             mailbox.recovered(vote(0, 0).header());
             let _ = mailbox.command(ChainCommand::AnchorAdvanced(Height::new(1)));
@@ -1558,6 +1596,7 @@ mod tests {
                 let _ = mailbox.command(ChainCommand::Observe(vote(0, 2)));
             }
             let _ = mailbox.command(ChainCommand::AnchorAdvanced(Height::new(2)));
+
             // A duplicate recovery cannot replenish a signer's allowance.
             mailbox.recovered(vote(0, 0).header());
             let _ = mailbox.command(ChainCommand::Observe(vote(0, 2)));
@@ -1580,7 +1619,9 @@ mod tests {
 
     #[test]
     fn overflow_stays_bounded_while_the_task_stalls() {
+        // Advance the anchor behind a fixed window while the consumer stays stalled.
         const PIPELINE: u64 = 2;
+
         let mut overflow = DaOverflow::default();
         for height in PIPELINE + 1..=2_000u64 {
             for signer in 0..PARTICIPANTS {
@@ -1590,7 +1631,7 @@ mod tests {
             assert!(overflow.reconfiguration.is_none() && overflow.anchor.is_some());
             assert!(
                 overflow.shares.len() <= (PARTICIPANTS as usize) * PIPELINE as usize,
-                "only shares above the newest anchor are retained"
+                "the overflow must retain only shares above the newest anchor"
             );
         }
     }
@@ -1613,6 +1654,8 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
+
+            // The reference task applies the full sequence.
             let mut expected = fresh_state();
             for command in commands(seed) {
                 apply(&mut expected, command);
@@ -1637,7 +1680,11 @@ mod tests {
                 apply(&mut stalled, command);
                 None
             });
-            assert_eq!(pools(&stalled), pools(&expected), "seed {seed}");
+            assert_eq!(
+                pools(&stalled),
+                pools(&expected),
+                "seed {seed}: the drained pools must match the full sequence"
+            );
         }
     }
 

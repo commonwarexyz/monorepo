@@ -36,8 +36,8 @@ use std::time::Duration;
 
 #[test_traced]
 fn attached_observer_matches_the_synchronous_core() {
-    // The runtime seed fixes one interleaving of the concurrent V-QC and L-QC aggregations; this
-    // one completes the L-QC first, the order the synchronous driver uses.
+    // The runtime seed fixes one interleaving of the concurrent V-QC and L-QC aggregations. This
+    // seed completes the L-QC first, the order the synchronous driver uses.
     let executor = DeterministicRunner::new(DeterministicConfig::default().with_seed(1));
     executor.start(|context| async move {
         let mut node = NodeBuilder::new(45, Role::Observer, "primary")
@@ -90,7 +90,7 @@ fn attached_observer_matches_the_synchronous_core() {
         }
         assert!(
             matches_protocol_projection(&attached, &expected),
-            "attached {attached:?} does not match pure {expected:?}"
+            "the attached projection {attached:?} must match the pure projection {expected:?}"
         );
     });
 }
@@ -110,12 +110,17 @@ fn exact_broadcast_parent_is_reattached_after_a_gap() {
     broadcast_parent_proposal(ParentCase::Retired);
 }
 
+/// The state of the view-1 V-QC broadcast when the leader proposes on it.
 enum ParentCase {
+    /// The broadcast is still live in view 2, so the proposal omits its parent.
     Live,
+    /// A view-2 nullification retired the broadcast, so the view-3 proposal reattaches it.
     Retired,
+    /// A fuller V-QC arrived after the broadcast, so the view-3 proposal attaches the fuller one.
     Updated,
 }
 
+/// Checks the V-QC parent a live proposal carries in `case`.
 fn broadcast_parent_proposal(case: ParentCase) {
     DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
         let seed = 79;
@@ -140,6 +145,8 @@ fn broadcast_parent_proposal(case: ParentCase) {
             .await;
         let (mut consensus_tx, mut consensus_rx) = node.peer(1, 1).await;
         let (mut certificate_tx, mut certificate_rx) = node.peer(1, 2).await;
+
+        // A quorum of votes on the view-1 leader block forms a V-QC that the node publishes.
         let block = committee.leader_block(View::new(1));
         consensus_tx.send(
             Recipients::One(node.me.clone()),
@@ -160,7 +167,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
             .iter()
             .map(|message| {
                 let ViewMessage::Vote(vote) = message else {
-                    unreachable!("the test uses only votes");
+                    unreachable!("the test must use only votes");
                 };
                 node.envelope(ConsensusMessage::Vote(vote.clone())).encode()
             })
@@ -175,15 +182,15 @@ fn broadcast_parent_proposal(case: ParentCase) {
                 &context,
                 deadline,
                 certificate_rx.recv(),
-                "the first V-QC was not published",
+                "the first V-QC must be published",
             )
             .await
-            .expect("network stays up");
+            .expect("the network must stay up");
             let envelope = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical certificate envelope");
+            .expect("the node must emit canonical certificate envelopes");
             if let CertificateMessage::Vqc(certificate) = envelope.into_payload() {
                 published = Some(certificate);
             }
@@ -191,6 +198,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
         context.sleep(Duration::from_millis(100)).await;
         assert_eq!(node.inspect().await.view(), View::new(2));
 
+        // In the updated case, deliver a fuller V-QC carrying every vote.
         let updated = matches!(case, ParentCase::Updated).then(|| {
             committee
                 .verifier
@@ -200,7 +208,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
                     &messages,
                     &Sequential,
                 )
-                .expect("all participants form a fuller V-QC")
+                .expect("all participants must form a fuller V-QC")
         });
         if let Some(parent) = &updated {
             assert_ne!(
@@ -229,18 +237,20 @@ fn broadcast_parent_proposal(case: ParentCase) {
                 true,
             );
         }
+
+        // The proposal for `proposal_view` carries the parent this case expects.
         let deadline = context.current() + Duration::from_secs(2);
         loop {
             let (_, bytes) = select! {
-                result = consensus_rx.recv() => result.expect("network stays up"),
+                result = consensus_rx.recv() => result.expect("the network must stay up"),
                 result = certificate_rx.recv() => {
-                    let (_, bytes) = result.expect("network stays up");
+                    let (_, bytes) = result.expect("the network must stay up");
                     let envelope =
                         Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
                             bytes,
                             &node.envelope_cfg(node.committee.codec()),
                         )
-                        .expect("canonical certificate envelope");
+                        .expect("the node must emit canonical certificate envelopes");
                     if let CertificateMessage::Vqc(certificate) = envelope.into_payload()
                         && certificate.view() == View::new(1)
                     {
@@ -248,24 +258,24 @@ fn broadcast_parent_proposal(case: ParentCase) {
                     }
                     continue;
                 },
-                () = context.sleep_until(deadline) => panic!("the proposal for view {proposal_view} never arrived"),
+                () = context.sleep_until(deadline) => panic!("the proposal for view {proposal_view} must arrive"),
             };
             let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical consensus envelope");
+            .expect("the node must emit canonical consensus envelopes");
             let ConsensusMessage::Proposal { block, parent } = envelope.into_payload() else {
                 continue;
             };
             if block.view() != proposal_view {
                 continue;
             }
-            let published = published.expect("a view-1 V-QC was published");
+            let published = published.expect("a view-1 V-QC must be published");
             let Some(updated) = &updated else {
                 assert_eq!(block.block().parent(), published.id::<Sha256>());
                 if matches!(case, ParentCase::Live) {
-                    assert!(parent.is_none(), "the exact broadcast is still live");
+                    assert!(parent.is_none(), "the proposal must omit a parent whose exact broadcast is still live");
                 } else {
                     assert_eq!(parent.as_deref(), Some(&published));
                 }
@@ -277,7 +287,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
             assert_eq!(parent.leader(), published.leader());
             assert!(
                 parent.tally().signers().count() >= published.tally().signers().count(),
-                "the attached parent lost votes the broadcast certificate carried"
+                "the attached parent must keep every vote the broadcast certificate carried"
             );
             assert!(
                 published.tally().signers().iter().all(|signer| parent
@@ -285,7 +295,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
                     .signers()
                     .iter()
                     .any(|s| s == signer)),
-                "the attached parent is not a superset of the broadcast certificate"
+                "the attached parent must be a superset of the broadcast certificate"
             );
             break;
         }
@@ -357,7 +367,7 @@ fn recovery_reissues_unsuperseded_publications() {
                 .broadcasts()
                 .iter()
                 .any(|(attempted, _)| *attempted == header.digest::<Sha256>()),
-            "initial publication was not relayed: {header:?}"
+            "the initial publication must be relayed: {header:?}"
         );
     }
 
@@ -373,6 +383,8 @@ fn recovery_reissues_unsuperseded_publications() {
             })
             .start(&context)
             .await;
+
+        // The production gauge reflects the recovered machine state.
         let inspection = node.inspect().await;
         assert!(inspection.produced_blocks() > 0);
         let expected = format!(
@@ -381,8 +393,10 @@ fn recovery_reissues_unsuperseded_publications() {
         );
         assert!(
             context.encode().lines().any(|line| line == expected),
-            "recovered production gauge did not reflect machine state"
+            "the recovered production gauge must reflect machine state"
         );
+
+        // Recovery republishes each original header.
         let (_, mut data_rx) = node.peer(1, 0).await;
         let deadline = context.current() + Duration::from_secs(2);
         let mut recovered = Vec::new();
@@ -390,7 +404,7 @@ fn recovery_reissues_unsuperseded_publications() {
             let header = select! {
                 header = next_block(&node, &mut data_rx) => header,
                 () = context.sleep_until(deadline) => {
-                    panic!("recovery did not republish every exact obligation: {recovered:?}");
+                    panic!("recovery must republish every exact obligation: {recovered:?}");
                 },
             };
             let Some(expected) = obligations
@@ -401,13 +415,14 @@ fn recovery_reissues_unsuperseded_publications() {
             };
             assert_eq!(
                 &header, expected,
-                "recovery reconstructed a different header"
+                "recovery must reconstruct the original header"
             );
             if !recovered.contains(&header) {
                 recovered.push(header);
             }
         }
 
+        // Each obligation retries Relay after its first attempt closes.
         for expected in &obligations {
             let attempts = relay
                 .broadcasts()
@@ -419,7 +434,7 @@ fn recovery_reissues_unsuperseded_publications() {
             assert_eq!(attempts.first(), Some(&Feedback::Closed));
             assert!(
                 attempts.contains(&Feedback::Ok),
-                "recovered obligation was not retried after Relay closed: {expected:?}"
+                "a recovered obligation must be retried after Relay closes: {expected:?}"
             );
         }
     });
@@ -427,6 +442,7 @@ fn recovery_reissues_unsuperseded_publications() {
 
 #[test_traced]
 fn recovery_ready_waits_for_the_exact_drain_acknowledgement() {
+    // Hold the recovery barrier while checking that readiness stays pending.
     const RECOVERY_DELAY: Duration = Duration::from_millis(250);
 
     let seed = 83;
@@ -437,11 +453,12 @@ fn recovery_ready_waits_for_the_exact_drain_acknowledgement() {
             .start_pending(&context)
             .await;
         let (_, mut data_rx) = node.peer(1, 0).await;
-        ready.await.expect("source voter becomes ready");
+        ready.await.expect("the source voter must become ready");
         next_block(&node, &mut data_rx).await
     });
 
     DeterministicRunner::from(checkpoint).start(move |context| async move {
+        // Hold the sync that drains recovery.
         let gates = TestGates::default();
         let mut drain = gates.arm_next_start_sync();
         let (node, ready) = NodeBuilder::new(seed, role, "recovery_target")
@@ -455,18 +472,21 @@ fn recovery_ready_waits_for_the_exact_drain_acknowledgement() {
         drain.wait_entered().await;
         let (_, mut data_rx) = node.peer(1, 0).await;
 
+        // Neither readiness nor a recovered publication escapes while the drain is held.
         select! {
-            result = &mut ready => panic!("ready resolved before recovery drain: {result:?}"),
-            result = data_rx.recv() => panic!("recovered publication escaped before ready: {result:?}"),
+            result = &mut ready => panic!("ready must wait for the recovery drain: {result:?}"),
+            result = data_rx.recv() => panic!("a recovered publication must wait for ready: {result:?}"),
             () = context.sleep(RECOVERY_DELAY) => {},
         }
+
+        // Releasing the drain readies the voter and republishes the original block.
         drain.release();
-        ready.await.expect("recovered voter becomes ready");
+        ready.await.expect("the recovered voter must become ready");
         let recovered = expect_within(
             &context,
             Duration::from_secs(1),
             next_block(&node, &mut data_rx),
-            "pre-ack recovery publication was not preserved",
+            "the pre-ack recovery publication must be preserved",
         )
         .await;
         assert_eq!(recovered, expected);
@@ -475,10 +495,13 @@ fn recovery_ready_waits_for_the_exact_drain_acknowledgement() {
 
 #[test_traced]
 fn repeated_pre_ack_recovery_crashes_keep_the_suffix_bounded() {
+    // Reopen the same store repeatedly without acknowledging a new generation.
     const SEED: u64 = 108;
     const RESTARTS: usize = 5;
 
     let role = Role::Validator(Participant::new(0));
+
+    // Run until the first generation is durable, then crash.
     let runner = DeterministicRunner::timed(Duration::from_secs(30));
     let (_, mut checkpoint) = runner.start_and_recover(move |context| async move {
         let mut node = NodeBuilder::new(SEED, role, "bounded_recovery")
@@ -493,9 +516,11 @@ fn repeated_pre_ack_recovery_crashes_keep_the_suffix_bounded() {
             }
             context.sleep(Duration::from_millis(10)).await;
         }
-        panic!("the source generation did not become durable");
+        panic!("the source generation must become durable");
     });
 
+    // Each restart compacts its recovery base before any actor exists, then crashes before its
+    // generation acknowledgement.
     for _ in 0..RESTARTS {
         let gates = TestGates::default();
         let mut synced_generation = gates.arm_next_after_sync();
@@ -523,33 +548,33 @@ fn repeated_pre_ack_recovery_crashes_keep_the_suffix_bounded() {
             );
             select! {
                 result = startup_sync_blocked => {
-                    result.expect("recovery compaction reaches the storage fence");
+                    result.expect("recovery compaction must reach the storage fence");
                 },
                 _ = &mut starting => {
-                    panic!("recovery constructed actors before its compacted base was durable");
+                    panic!("recovery must construct actors only after its compacted base is durable");
                 },
                 () = context.sleep(Duration::from_secs(2)) => {
-                    panic!("recovery did not reach its actor-free storage fence");
+                    panic!("recovery must reach its actor-free storage fence");
                 },
             }
             assert_eq!(
                 count_running_tasks(&context, "bounded_recovery"),
                 0,
-                "an actor existed while recovery storage was fenced"
+                "actors must not run while recovery storage is fenced"
             );
             release_startup_sync
                 .send(Ok(()))
-                .expect("startup storage fence remains pending");
+                .expect("the startup storage fence must still be pending");
             checkpoint_syncs.unblock();
             let (node, ready) = starting.await;
             let mut ready = Box::pin(ready);
             select! {
                 () = synced_generation.wait_entered() => {},
                 result = &mut ready => {
-                    panic!("recovery became ready before its generation acknowledgement: {result:?}");
+                    panic!("recovery must not become ready before its generation acknowledgement: {result:?}");
                 },
                 () = context.sleep(Duration::from_secs(2)) => {
-                    panic!("recovery generation did not reach the post-sync crash cut");
+                    panic!("the recovery generation must reach the post-sync crash cut");
                 },
             }
             node.crash(&context).await;
@@ -557,6 +582,7 @@ fn repeated_pre_ack_recovery_crashes_keep_the_suffix_bounded() {
         checkpoint = next_checkpoint;
     }
 
+    // Recovery replays one event and keeps at most two journal sections.
     DeterministicRunner::from(checkpoint).start(move |context| async move {
         let committee = Committee::<FnDsa>::builder(SEED, 6).build();
         let mut store_context = context.child("bounded_recovery_stores");
@@ -574,7 +600,7 @@ fn repeated_pre_ack_recovery_crashes_keep_the_suffix_bounded() {
             &MockApplication::new(),
         ))
         .await
-        .expect("stores recover after repeated pre-ack crashes");
+        .expect("stores must recover after repeated pre-ack crashes");
         assert_eq!(
             recovered.replayed,
             Some(1),
@@ -584,10 +610,10 @@ fn repeated_pre_ack_recovery_crashes_keep_the_suffix_bounded() {
         let sections = context
             .scan(&partitions(&format!("node_{SEED}")).journal)
             .await
-            .expect("journal partition remains readable");
+            .expect("the journal partition must remain readable");
         assert!(
             sections.len() <= 2,
-            "repeated recovery retained obsolete journal sections: {sections:?}"
+            "repeated recovery must not retain obsolete journal sections: {sections:?}"
         );
     });
 }

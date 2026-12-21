@@ -13,16 +13,25 @@ use commonware_runtime::{
 
 /// Ingress actor metrics.
 pub(super) struct Metrics {
+    /// Artifacts buffered across all lanes.
     pub(super) buffered_items: Depth,
+    /// Encoded bytes buffered across all lanes.
     pub(super) buffered_bytes: Depth,
+    /// Observation cohorts forwarded to the voter and not yet consumed.
     pub(super) inflight_cohorts: BudgetMetrics,
+    /// Item bound of one lane.
     lane_items: Gauge,
+    /// Byte bound of one lane.
     lane_bytes: Gauge,
+    /// Item bound of one peer's share of a lane.
     peer_items: Gauge,
+    /// Byte bound of one peer's share of a lane.
     peer_bytes: Gauge,
+    /// Most artifacts and encoded bytes held by any lane.
     lane_peak: [Gauge; 2],
+    /// Most artifacts and encoded bytes held by one peer in a lane.
     peer_peak: [Gauge; 2],
-    /// Frames that decoded for their plane, by plane.
+    /// Frames that decoded for their plane, labeled by plane.
     pub(crate) decoded: CounterFamily<Traffic>,
     /// Artifacts forwarded to the voter in observation cohorts.
     pub(crate) forwarded: Counter,
@@ -34,9 +43,9 @@ pub(super) struct Metrics {
     pub(crate) dropped_misattributed: Counter,
     /// Observation cohorts the voter's queue rejected.
     pub(crate) dropped_voter_cohorts: Counter,
-    /// Network receipt to voter hand-off of one artifact.
+    /// Time from network receipt to voter hand-off of one artifact.
     ///
-    /// The ingress queue on the round's critical path.
+    /// This is the ingress share of a round's critical path.
     pub(crate) ingress_dwell: Histogram,
 }
 

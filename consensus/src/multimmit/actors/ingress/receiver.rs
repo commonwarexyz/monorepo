@@ -63,7 +63,8 @@ pub(super) struct IngressReceiver<E, R: Receiver, H: Hasher, S: Scheme, St> {
 impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<E, R, H, S, St> {
     /// Creates a receiver that decodes `plane` frames on `strategy`.
     ///
-    /// Each queued job reserves a maximum-sized frame until its result is consumed.
+    /// At most `capacity` jobs run at once, and each reserves a maximum-sized frame until its
+    /// result is consumed.
     pub(super) fn new(
         context: E,
         receiver: R,
@@ -84,8 +85,12 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
         }
     }
 
-    /// Submit at most one job so the actor can recheck the shared critical pool budget.
-    /// Even without submission credit we must poll any jobs already owned by this plane.
+    /// Submits at most one decode job, or returns the next completed one.
+    ///
+    /// Returning after each submission lets the caller recheck the shared critical-pool budget.
+    /// Without `credit`, at capacity, or after the network closes, this only waits on jobs the
+    /// plane already owns. Returns `Break(None)` once the network has closed and every job has
+    /// finished.
     pub(super) async fn advance(
         &mut self,
         credit: bool,
@@ -138,7 +143,7 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
     }
 }
 
-/// Checks contextual frame constraints and identifies an entire atomic ingress group.
+/// Decodes one `plane` frame and identifies the whole group it carries.
 fn prepare<H: Hasher, S: Scheme, P>(
     plane: Plane,
     peer: P,
@@ -236,7 +241,9 @@ fn prepare_data<H: Hasher, S: Scheme, P>(
         };
     };
     let message = envelope.into_payload();
-    // Decoding rejected chains outside the epoch codec profile.
+
+    // Decoding already rejected chains outside the epoch's codec profile, so the chain names a
+    // lane.
     let lane = LaneId::Data(message.chain().get() as usize);
     IngressOutcome::Ready {
         peer,

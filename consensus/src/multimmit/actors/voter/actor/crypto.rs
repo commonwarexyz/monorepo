@@ -143,7 +143,7 @@ pub(crate) struct CryptoExecutor<T: VoterTypes> {
     scheme: Arc<Generic<T::Scheme>>,
     critical: T::CriticalStrategy,
     clock: Arc<T::Context>,
-    /// Seeds the batch randomness of each operation.
+    /// Seeds the randomness of each certificate assembly and nullification recovery.
     rng: StdRng,
     pool: Pool<'static, Finished<CryptoResult<T::Scheme, DigestOf<T>>>>,
     signing_wait: Histogram,

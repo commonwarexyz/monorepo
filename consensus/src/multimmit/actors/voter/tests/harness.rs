@@ -73,11 +73,14 @@ pub(super) fn assert_test_roots(recorder: &SpanRecorder) {
             continue;
         };
         let root: u64 = root.parse().unwrap();
-        assert_ne!(root, 0, "the input retains an enabled terminal-error root");
+        assert_ne!(
+            root, 0,
+            "the input must retain an enabled terminal-error root"
+        );
         assert_eq!(
             event.root,
             Some(root),
-            "terminal errors and work share the exact root identity"
+            "terminal errors and work must share the exact root identity"
         );
     }
 }
@@ -92,7 +95,7 @@ pub(super) struct Attachments<S: Fixture = FnDsa> {
     pub(super) reporter: RecordingReporter<S, Sha256Digest>,
     /// Hooks that observe the voter's typed boundaries and gate its journal.
     pub(super) hooks: TestHooks<S, Sha256Digest>,
-    /// Durability syncs of the node's storage; released at once unless a test holds them.
+    /// Durability syncs of the node's storage. They complete at once unless a test holds them.
     pub(super) checkpoint_syncs: PendingSyncs,
 }
 
@@ -120,7 +123,7 @@ pub(super) fn da_certificate(
     committee
         .verifier
         .assemble_da_certificate(&mut test_rng(), &votes, &Sequential)
-        .expect("a quorum of shares recovers the supplied header certificate")
+        .expect("a quorum of shares must recover the supplied header certificate")
 }
 
 pub(super) fn tuning() -> Tuning {
@@ -160,7 +163,7 @@ type LimitsOverride = Box<dyn FnOnce(&mut ActorLimits)>;
 /// Builds one attached test node: recovered storage, then the engine's actor wiring over it.
 ///
 /// A node runs the ingress, verifier, and voter actors of an engine with the test's hooks. Its
-/// resolver is scripted unless [`Self::production_resolver`] is set: the scripted resolver
+/// resolver is scripted unless [`Self::production_resolver`] is set. The scripted resolver
 /// forwards every resolve request to [`Node::resolver`] and serves nothing.
 pub(super) struct NodeBuilder<S: Fixture = FnDsa> {
     seed: u64,
@@ -201,8 +204,8 @@ impl<S: Fixture> NodeBuilder<S> {
         self
     }
 
-    /// Overrides actor limits after the test defaults: the engine's derived limits with the
-    /// [`voter_limits`] voter policy.
+    /// Overrides actor limits after the test defaults are applied. The defaults are the engine's
+    /// derived limits with the [`voter_limits`] voter policy.
     pub(super) fn limits(mut self, limits: impl FnOnce(&mut ActorLimits) + 'static) -> Self {
         self.limits.push(Box::new(limits));
         self
@@ -223,7 +226,7 @@ impl<S: Fixture> NodeBuilder<S> {
         self
     }
 
-    /// Runs the production resolver over the fourth plane instead of the scripted one.
+    /// Runs the production resolver on the fourth network plane.
     pub(super) const fn production_resolver(mut self) -> Self {
         self.production_resolver = true;
         self
@@ -232,7 +235,7 @@ impl<S: Fixture> NodeBuilder<S> {
     /// Starts the node and waits until its voter is ready.
     pub(super) async fn start(self, context: &DeterministicContext) -> Node<S> {
         let (node, ready) = self.start_pending(context).await;
-        ready.await.expect("voter becomes ready");
+        ready.await.expect("the voter must become ready");
         node
     }
 
@@ -292,8 +295,8 @@ impl<S: Fixture> NodeBuilder<S> {
                     .unwrap(),
             );
         }
-        let [data, consensus, certificates] =
-            <[_; 3]>::try_from(planes).unwrap_or_else(|_| panic!("three planes"));
+        let [data, consensus, certificates] = <[_; 3]>::try_from(planes)
+            .unwrap_or_else(|_| panic!("the node must register exactly three planes"));
         let resolver_controls_context = context.child("resolver_controls");
         let resolver_requests_context = context.child("resolver_requests");
         let scripted_resolver_context = context.child("scripted_resolver");
@@ -324,7 +327,7 @@ impl<S: Fixture> NodeBuilder<S> {
             mailbox_size: NonZeroUsize::new(64).unwrap(),
         };
         let profile: Profile<Sha256Digest> =
-            derive_profile(&config).expect("test configuration is valid");
+            derive_profile(&config).expect("the test configuration must be valid");
         let mut limits = ActorLimits::from_profile::<S, _>(&profile, Overrides::default());
         limits.voter = voter_limits();
         for override_limits in overrides {
@@ -348,7 +351,7 @@ impl<S: Fixture> NodeBuilder<S> {
             &config.automaton,
         ))
         .await
-        .expect("durable state recovers");
+        .expect("durable state must recover");
 
         let actors = wire_actors(
             &root,
@@ -449,7 +452,7 @@ pub(super) struct Node<S: Fixture = FnDsa> {
     voter: Mailbox<Ed25519PublicKey, S, Sha256Digest>,
     /// Demands durability for every append the voter's persistence actor admitted.
     pub(super) flusher: Flusher,
-    /// Resolve requests the scripted resolver forwarded; never receives with the production
+    /// Resolve requests the scripted resolver forwarded. It stays empty with the production
     /// resolver.
     pub(super) resolver: mailbox::Receiver<Requested>,
     oracle: Oracle<Ed25519PublicKey, DeterministicContext>,
@@ -502,7 +505,10 @@ impl<S: Fixture> Node<S> {
 
     /// Reads the machine's current normalized projection.
     pub(super) async fn inspect(&mut self) -> Inspection<Sha256Digest> {
-        self.inspector().inspect().await.expect("voter responds")
+        self.inspector()
+            .inspect()
+            .await
+            .expect("the voter must respond")
     }
 
     /// Returns a handle that reads the voter's diagnostic projection.
@@ -513,7 +519,7 @@ impl<S: Fixture> Node<S> {
     pub(super) async fn crash(self, context: &DeterministicContext) {
         assert!(
             count_running_tasks(context, &self.task_prefix) > 0,
-            "node has no running tasks before its crash cut"
+            "the node must have running tasks before its crash cut"
         );
         for task in &self.tasks {
             task.abort();
@@ -525,7 +531,7 @@ impl<S: Fixture> Node<S> {
         assert_eq!(
             count_running_tasks(context, &self.task_prefix),
             0,
-            "node tasks remained after the crash cut"
+            "every node task must stop at the crash cut"
         );
     }
 }
@@ -536,12 +542,12 @@ pub(super) async fn next_block<S: Fixture>(
     receiver: &mut impl P2pReceiver<Name = Ed25519PublicKey>,
 ) -> TransactionBlockHeader<Sha256Digest> {
     loop {
-        let (_, bytes) = receiver.recv().await.expect("network stays up");
+        let (_, bytes) = receiver.recv().await.expect("the network must stay up");
         let envelope = Envelope::<DataMessage<S, Sha256Digest>>::decode_cfg(
             bytes,
             &node.envelope_cfg(node.committee.codec()),
         )
-        .expect("node emits canonical envelopes");
+        .expect("the node must emit canonical envelopes");
         if let DataMessage::Block(header) = envelope.into_payload() {
             return header.header().clone();
         }
@@ -550,6 +556,9 @@ pub(super) async fn next_block<S: Fixture>(
 
 pub(super) type DurableLedger = BTreeMap<EffectId, Vec<TestDurableAttempt<FnDsa, Sha256Digest>>>;
 
+/// The verified blocks and DA votes a node exposed, keyed by signing slot.
+///
+/// Recording a second, different artifact for one slot fails the test.
 #[derive(Default)]
 pub(super) struct ExposureLedger {
     pub(super) blocks:
@@ -572,7 +581,10 @@ impl ExposureLedger {
                     block.signer(),
                 );
                 if let Some(previous) = self.blocks.insert(key, block.clone()) {
-                    assert_eq!(previous, block, "one signing slot exposed two blocks");
+                    assert_eq!(
+                        previous, block,
+                        "one signing slot must expose at most one block"
+                    );
                 }
             }
             DataMessage::DaVote(vote) => {
@@ -583,7 +595,10 @@ impl ExposureLedger {
                 ));
                 let key = (vote.header().chain(), vote.header().height(), vote.signer());
                 if let Some(previous) = self.votes.insert(key, vote.clone()) {
-                    assert_eq!(previous, vote, "one signing slot exposed two DA votes");
+                    assert_eq!(
+                        previous, vote,
+                        "one signing slot must expose at most one DA vote"
+                    );
                 }
             }
             DataMessage::DaCertificate(certificate) => {
@@ -606,6 +621,8 @@ impl ExposureLedger {
     }
 }
 
+/// Records data-plane exposures until the block of one signing slot appears, failing after one
+/// second.
 pub(super) async fn wait_for_slot_block(
     context: &DeterministicContext,
     node: &Node,
@@ -619,19 +636,19 @@ pub(super) async fn wait_for_slot_block(
     loop {
         select! {
             result = receiver.recv() => {
-                let (_, bytes) = result.expect("network stays up");
+                let (_, bytes) = result.expect("the network must stay up");
                 let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     bytes,
                     &node.envelope_cfg(node.committee.codec()),
                 )
-                .expect("canonical envelope");
+                .expect("the node must emit canonical envelopes");
                 exposure.record(node, envelope.into_payload());
                 if let Some(block) = exposure.block(chain, height, signer) {
                     return block.clone();
                 }
             },
             () = context.sleep_until(deadline) => {
-                panic!("the signed block was not exposed on the data plane");
+                panic!("the signed block must be exposed on the data plane");
             },
         }
     }
@@ -674,6 +691,7 @@ pub(super) fn da_certificate_publications(ledger: &DurableLedger) -> DurableLedg
         .collect()
 }
 
+/// Waits up to one second for a valid DA certificate of `expected` on the data plane.
 pub(super) async fn wait_for_da_certificate(
     context: &DeterministicContext,
     node: &Node,
@@ -684,30 +702,31 @@ pub(super) async fn wait_for_da_certificate(
     loop {
         select! {
             result = receiver.recv() => {
-                let (_, bytes) = result.expect("network stays up");
+                let (_, bytes) = result.expect("the network must stay up");
                 let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     bytes,
                     &node.envelope_cfg(node.committee.codec()),
                 )
-                .expect("canonical data envelope");
+                .expect("the node must emit canonical data envelopes");
                 let DataMessage::DaCertificate(certificate) = envelope.into_payload() else {
                     continue;
                 };
                 assert!(
                     node.committee.verifier.verify_da_certificate(&mut test_rng(), &certificate, &Sequential),
-                    "the observed DA successor is cryptographically invalid"
+                    "the observed DA successor must verify"
                 );
                 if certificate.header() == expected {
                     return;
                 }
             },
             () = context.sleep_until(deadline) => {
-                panic!("the exact DA successor was not exposed on the data plane");
+                panic!("the exact DA successor must be exposed on the data plane");
             },
         }
     }
 }
 
+/// Waits up to two seconds for a live publication whose latest durable attempt `matches`.
 pub(super) async fn wait_for_live_publication<S: Fixture>(
     context: &DeterministicContext,
     hooks: &TestHooks<S, Sha256Digest>,
@@ -727,7 +746,7 @@ pub(super) async fn wait_for_live_publication<S: Fixture>(
         select! {
             () = context.sleep(Duration::from_millis(10)) => {},
             () = context.sleep_until(deadline) => {
-                panic!("the expected publication was not installed: {:?}", hooks.events());
+                panic!("the expected publication must be installed: {:?}", hooks.events());
             },
         }
     }
