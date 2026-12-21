@@ -1694,6 +1694,7 @@ dependencies = [
  "arbitrary",
  "commonware-allocator",
  "commonware-utils",
+ "libc",
  "libfuzzer-sys",
  "rand_core 0.10.1",
 ]
