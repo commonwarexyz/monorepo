@@ -75,49 +75,62 @@ fn apply_diff<F: Family, I: UnorderedIndex<Value = Location<F>>, const N: usize>
     }
 }
 
-/// The entries of several diffs, each sorted by key, in key order. A key that more than one diff
-/// holds is yielded once per diff, in the order the diffs were given.
+/// Merge sorted diffs into one change per key, in key order.
+/// The oldest entry supplies the location in the database and the newest
+/// supplies the final location. Intermediate writes keep their zero bits.
+///
+/// ```text
+/// pending    7 -> 10 -> None -> 16
+/// merged     7 ---------------> 16
+/// ```
 struct Merged<'a, K, F: Family> {
-    /// The entries each diff has left to yield.
+    /// Remaining entries of each pending diff, oldest diff first.
     diffs: Vec<&'a DiffSlice<K, F>>,
 }
 
 impl<'a, K: Ord, F: Family> Iterator for Merged<'a, K, F> {
-    type Item = &'a (K, DiffEntry<F>);
+    type Item = (&'a K, DiffEntry<F>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        // Among the diffs whose next key is smallest, take the one given first.
-        let (_, next) = self
+        // Break ties by age so the first entry supplies the original location.
+        let (_, oldest) = self
             .diffs
             .iter()
             .enumerate()
             .filter_map(|(i, diff)| Some((&diff.first()?.0, i)))
             .min()?;
-        let (entry, rest) = self.diffs[next].split_first()?;
-        if rest.is_empty() {
-            // Removing in place keeps the order the remaining diffs were given in.
-            self.diffs.remove(next);
-        } else {
-            self.diffs[next] = rest;
+        let (key, first) = self.diffs[oldest].split_off_first()?;
+        let parent_loc = first.parent_loc();
+
+        // Each diff has unique keys, so only the heads of newer diffs can match.
+        let mut loc = first.loc();
+        for diff in &mut self.diffs[oldest + 1..] {
+            if let [(other, entry), rest @ ..] = *diff
+                && other == key
+            {
+                loc = entry.loc();
+                *diff = rest;
+            }
         }
-        Some(entry)
+        let entry = match loc {
+            Some(loc) => DiffEntry::Active { loc, parent_loc },
+            None => DiffEntry::Deleted { parent_loc },
+        };
+        Some((key, entry))
     }
 }
 
 impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H, U, S> {
-    /// Applies the diffs the database does not hold yet: those of the `pending` nearest ancestors,
-    /// then this batch's own.
-    ///
-    /// An entry records the location its key held before that diff, so the diffs that change a
-    /// key apply oldest first. `ancestor_diffs` lists ancestors newest first, so its first
-    /// `pending` diffs are taken in reverse.
+    /// Apply the nearest `pending` ancestors and this batch. The ancestor list
+    /// runs newest first, so reverse its pending prefix before merging by key
+    /// or applying each diff in turn.
     ///
     /// ```text
     /// chain            A -> B -> C -> D (this batch)
     /// database holds   A, B
     /// ancestor_diffs   [C, B, A]
     /// pending          1
-    /// applied here     C, then D
+    /// pending diffs    C, D
     /// ```
     fn apply_to_index<I: UnorderedIndex<Value = Location<F>>, const N: usize>(
         &self,
@@ -152,7 +165,7 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
                 diffs: diffs.map(|diff| diff.as_slice()).collect(),
             };
             for (key, entry) in merged {
-                apply_diff(index, bitmap, key.as_ref(), entry);
+                apply_diff(index, bitmap, key.as_ref(), &entry);
             }
         }
 
@@ -269,43 +282,52 @@ mod tests {
     use super::*;
     use crate::merkle::mmr;
 
-    fn active(loc: u64) -> DiffEntry<mmr::Family> {
-        DiffEntry::Active {
-            loc: Location::new(loc),
-            parent_loc: None,
-        }
-    }
-
     #[test]
-    fn test_merged_yields_key_order_and_older_diff_first() {
-        // Three diffs, oldest first. Key 2 is in all of them. The oldest ends there, and key 5 is
-        // in the two that remain.
-        let oldest = vec![(2u64, active(10))];
-        let middle = vec![(1u64, active(20)), (2, active(21)), (5, active(22))];
-        let newest = vec![(2u64, active(30)), (5, active(31)), (9, active(32))];
-        let merged = Merged {
-            diffs: vec![oldest.as_slice(), middle.as_slice(), newest.as_slice()],
+    fn merged_keeps_the_first_parent_and_last_location() {
+        let active = |parent: Option<u64>, loc| DiffEntry::<mmr::Family>::Active {
+            loc: Location::new(loc),
+            parent_loc: parent.map(Location::new),
         };
-        let order: Vec<_> = merged
-            .map(|(key, entry)| (*key, *entry.loc().unwrap()))
+        let deleted = |loc| DiffEntry::Deleted {
+            parent_loc: Some(Location::new(loc)),
+        };
+
+        // Key 2 is deleted and recreated. Key 3 exists only in the pending chain.
+        // Key 5 changes twice with a gap. Key 9 appears only in the newest diff.
+        let oldest = [
+            (2, active(Some(7), 10)),
+            (3, active(None, 11)),
+            (5, active(Some(8), 12)),
+        ];
+        let middle = [(1, active(None, 20)), (2, deleted(10)), (3, deleted(11))];
+        let newest = [
+            (2, active(None, 30)),
+            (5, deleted(12)),
+            (9, active(None, 32)),
+        ];
+        let merged = Merged {
+            diffs: vec![&oldest, &[], &middle, &newest],
+        };
+
+        // A create followed by a delete has neither an old nor a new location.
+        let changes: Vec<_> = merged
+            .map(|(key, entry)| {
+                (
+                    *key,
+                    entry.parent_loc().map(|l| *l),
+                    entry.loc().map(|l| *l),
+                )
+            })
             .collect();
         assert_eq!(
-            order,
+            changes,
             [
-                (1, 20),
-                (2, 10),
-                (2, 21),
-                (2, 30),
-                (5, 22),
-                (5, 31),
-                (9, 32)
+                (1, None, Some(20)),
+                (2, Some(7), Some(30)),
+                (3, None, None),
+                (5, Some(8), None),
+                (9, None, Some(32)),
             ]
         );
-
-        // Empty diffs yield nothing and do not end the merge early.
-        let merged = Merged {
-            diffs: vec![&[][..], oldest.as_slice(), &[][..]],
-        };
-        assert_eq!(merged.count(), 1);
     }
 }
