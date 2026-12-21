@@ -35,7 +35,7 @@ pub type FnDsa<V = commonware_cryptography_fn_dsa::FnDsa512> =
 /// The ML-DSA suite over Ed25519 identities, with the ML-DSA parameter set `V`.
 pub type MlDsa<V = commonware_cryptography_ml_dsa::MlDsa65> = ml_dsa::Scheme<ed25519::PublicKey, V>;
 
-/// The ledger-backed mock suite (see [`suite`]).
+/// The ledger-backed mock [`suite`].
 pub type Mock = suite::Scheme;
 
 /// A suite whose committees the mocks can deal.
@@ -57,7 +57,7 @@ fn identities(network_keys: &[ed25519::PrivateKey]) -> Set<ed25519::PublicKey> {
             .map(|key| key.public_key())
             .collect::<Vec<_>>(),
     )
-    .expect("identities are unique")
+    .expect("identities must be unique")
 }
 
 /// Derives a signing key for each network identity in participant order.
@@ -71,7 +71,7 @@ pub(crate) fn signing_keys<K: Signer>(
             .into_iter()
             .zip(keys.iter().map(|key| key.public_key())),
     )
-    .expect("signing keys are unique");
+    .expect("signing keys must be unique");
     (keys, participants)
 }
 
@@ -89,11 +89,11 @@ macro_rules! individual_fixture {
                     .into_iter()
                     .map(|key| {
                         Self::signer(parameters, participants.clone(), key)
-                            .expect("mock committee material is consistent")
+                            .expect("mock committee material must be consistent")
                     })
                     .collect();
                 let verifier = Self::verifier(parameters, participants)
-                    .expect("mock committee material is consistent");
+                    .expect("mock committee material must be consistent");
                 (signers, verifier)
             }
         }
@@ -113,13 +113,13 @@ impl Fixture for Mock {
         let ledger = Ledger::dealt(rng, &participants);
         let signers = (0..network_keys.len())
             .map(|index| {
-                let me = Participant::new(u32::try_from(index).expect("committee fits in u32"));
+                let me = Participant::new(u32::try_from(index).expect("committee must fit in u32"));
                 Self::signer(parameters, participants.clone(), me, &ledger)
-                    .expect("mock committee material is consistent")
+                    .expect("mock committee material must be consistent")
             })
             .collect();
         let verifier = Self::verifier(parameters, participants, &ledger)
-            .expect("mock committee material is consistent");
+            .expect("mock committee material must be consistent");
         (signers, verifier)
     }
 }
@@ -139,7 +139,7 @@ pub fn test_config(
     limits: PathLimits,
 ) -> Protocol<Sha256Digest> {
     let epoch = Epoch::new(seed);
-    let chains = u32::try_from(producers.len()).expect("producer count is representable");
+    let chains = u32::try_from(producers.len()).expect("producer count must fit in u32");
     let tips = (0..chains)
         .map(|chain| {
             BlockRef::new(
@@ -156,9 +156,9 @@ pub fn test_config(
         CertificateId::new(digest(b"mock lqc genesis", seed)),
         tips,
     )
-    .expect("mock genesis is valid");
+    .expect("mock genesis must be valid");
     Protocol::new(namespace, participants as usize, producers, limits, genesis)
-        .expect("mock configuration is valid")
+        .expect("mock configuration must be valid")
 }
 
 /// Structurally valid signature bytes for codec and state-machine fixtures.

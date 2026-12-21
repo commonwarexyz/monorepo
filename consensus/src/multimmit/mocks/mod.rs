@@ -1,9 +1,9 @@
 //! Deterministic Multimmit test fixtures.
 //!
-//! These helpers construct one complete epoch committee over any [`Fixture`] suite: the real
-//! suites, so attached-actor and integration tests can exercise production cryptography end to
-//! end, or the ledger-backed [`Mock`] suite, for protocol tests whose cost real cryptography would
-//! dominate. They are test support only and make no attempt to protect key material.
+//! These helpers build one complete epoch committee over any [`Fixture`] suite. The real suites let
+//! attached-actor and integration tests exercise production cryptography end to end. The
+//! ledger-backed [`Mock`] suite serves protocol tests whose cost real cryptography would dominate.
+//! They are test support only and make no attempt to protect key material.
 
 mod attached;
 mod body;

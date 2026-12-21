@@ -18,9 +18,13 @@ use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder}
 use commonware_utils::{NZUsize, test_rng};
 use criterion::Criterion;
 
+/// Default committee size shared by the signature workloads.
 pub const PARTICIPANTS: u32 = 31;
+
+/// Signing namespace for the benchmark committees.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_CRYPTO_BENCH";
-/// The committee seed, which also labels its epoch.
+
+/// Seeds the committee's keys and also serves as its epoch.
 const EPOCH: u64 = 9;
 
 /// The Multimmit scheme of an epoch over the suite `S`.
@@ -191,7 +195,8 @@ pub fn rayon() -> Rayon {
 
 /// A measured operation that runs under any execution strategy.
 pub trait Workload {
-    /// Runs the operation once under `strategy`, passing its result through [`std::hint::black_box`].
+    /// Runs the operation once under `strategy` and passes its result through
+    /// [`std::hint::black_box`].
     fn run<St: Strategy>(&mut self, strategy: &St);
 }
 

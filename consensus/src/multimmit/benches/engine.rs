@@ -1,10 +1,12 @@
-//! Whole-engine performance profile.
+//! Measures elapsed wall time for a fixed number of blocks or views.
 //!
-//! Criterion measures host wall time for fixed block and view work. The deterministic latency
-//! limits are a unit test (`engine_profile_latency_stays_within_gates`), never host measurements.
-//! Capture a reproducible host baseline with:
+//! The latency test uses the deterministic runtime's clock so host speed cannot affect its
+//! limits. To save a wall-clock baseline, run
 //!
-//! `cargo bench -p commonware-consensus --bench multimmit -- engine::production --save-baseline multimmit-engine-current`
+//! ```sh
+//! cargo bench -p commonware-consensus --bench multimmit -- \
+//!     engine::production --save-baseline multimmit-engine-current
+//! ```
 
 use commonware_consensus::multimmit::test_utils::benchmarks::{
     ENGINE_BLOCKS_PER_CHAIN, ENGINE_NODES, ENGINE_VIEW_ADVANCE, engine_parameters,
@@ -41,6 +43,7 @@ fn bench_production_view_throughput(c: &mut Criterion) {
             for _ in 0..iterations {
                 let run = run_engine_profile(false);
                 elapsed += run.view_elapsed;
+
                 // The final inspection can observe additional views after the timer stops.
                 // Credit only the target that every engine reached in the timed region.
                 assert!(run.report.views >= ENGINE_VIEW_ADVANCE);

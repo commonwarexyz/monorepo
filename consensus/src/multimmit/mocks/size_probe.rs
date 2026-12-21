@@ -23,20 +23,21 @@ fn check(label: &str, value: &(impl Write + EncodeSize)) {
     assert_eq!(
         buf.len(),
         before,
-        "{label}: written bytes disagree with encode_size"
+        "{label}: written bytes must match encode_size"
     );
     let mut again = Vec::new();
     value.write(&mut again);
     assert_eq!(
         (value.encode_size(), again.len()),
         (before, before),
-        "{label}: size or bytes changed after the first write"
+        "{label}: size and bytes must not change after the first write"
     );
 }
 
 #[test]
 fn snapshot_writes_exactly_encode_size_with_forwarded_vqc() {
     for n in [6u32, 7, 11] {
+        // Drive an observer past a V-QC and a no-vote so its checkpoint retains a forwarded V-QC.
         let committee = Committee::<FnDsa>::builder(2000 + u64::from(n), n).build();
         let profile: Profile<Sha256Digest> = Profile::new::<FnDsa>(
             committee.config.clone(),
@@ -57,11 +58,14 @@ fn snapshot_writes_exactly_encode_size_with_forwarded_vqc() {
                 Artifact::NoVote(committee.novote(Participant::new(0), View::new(2))),
             ],
         );
+
+        // The snapshot and every retained V-QC, with its leader and tally, write exactly their
+        // encoded size.
         let snapshot = core.machine().live_snapshot_for_test();
         let cut = core
             .machine()
             .checkpoint_cut()
-            .expect("the driven core is quiescent");
+            .expect("the driven core must be quiescent");
         for artifact in cut.retained_artifacts() {
             if let Artifact::Vqc(vqc) = artifact.as_ref() {
                 check(&format!("forwarded vqc view {:?}", vqc.view()), vqc);
@@ -80,18 +84,21 @@ fn snapshot_writes_exactly_encode_size_with_forwarded_vqc() {
         assert_eq!(
             written.len(),
             snapshot.encode_size(),
-            "snapshot size mismatch at n={n}"
+            "snapshot size must match encode_size at n={n}"
         );
 
         // The written bytes decode back to an identical snapshot.
         let cfg = SnapshotCodecConfig::from_profile(core.machine().profile());
         let mut buf = bytes::Bytes::from(written.clone());
-        let decoded =
-            Snapshot::<FnDsa, Sha256Digest>::read_cfg(&mut buf, &cfg).expect("snapshot decodes");
-        assert_eq!(buf.len(), 0, "snapshot decode consumed every byte");
+        let decoded = Snapshot::<FnDsa, Sha256Digest>::read_cfg(&mut buf, &cfg)
+            .expect("snapshot must decode");
+        assert_eq!(buf.len(), 0, "snapshot decode must consume every byte");
         let mut rewritten = Vec::new();
         decoded.write(&mut rewritten);
-        assert_eq!(rewritten, written, "snapshot round-trips byte-identically");
+        assert_eq!(
+            rewritten, written,
+            "snapshot must round-trip byte-identically"
+        );
     }
 }
 

@@ -25,14 +25,33 @@ use std::{
     time::Duration,
 };
 
+/// Committee size and number of producer chains.
 const NODES: usize = 6;
+
+/// Leading input bytes that also seed the cluster keys.
 const SEED_BYTES: usize = std::mem::size_of::<u64>();
+
+/// Most actions one input applies.
 const MAX_ACTIONS: usize = 16;
+
+/// Input bytes a campaign reads, one per action.
 const MAX_INPUT_BYTES: usize = MAX_ACTIONS;
+
+/// Number of [`ActionKind`] variants an action byte selects from.
 const ACTION_KINDS: usize = 6;
+
+/// Simulated time one [`ActionKind::Tick`] advances, and the interval between final progress
+/// checks.
 const ACTION_TICK: Duration = Duration::from_millis(50);
+
+/// Downtime between a crash and its restart, and how long an interrupted recovery stays at its
+/// custody fence before the open is dropped.
 const RELOAD_DELAY: Duration = Duration::from_millis(20);
+
+/// Ticks a healed cluster gets to make committee-wide view and finality progress.
 const FINAL_TICKS: usize = 400;
+
+/// Deterministic runtime timeout for one campaign.
 const RUNNER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs one bounded production-engine campaign for a signing suite.
@@ -50,20 +69,23 @@ pub fn fuzz<S: Fixture>(input: &[u8]) {
         let mut harness = Harness::<S>::new(context, seed).await;
         harness.start_all().await;
 
+        // Apply the first half of the actions, reopen every node at the checkpoint, then apply
+        // the rest.
         let actions = input.as_slice();
         let checkpoint = actions.len().div_ceil(2);
         for action in &actions[..checkpoint] {
             harness.apply(*action).await;
         }
-
         harness.reopen_all().await;
         for action in &actions[checkpoint..] {
             harness.apply(*action).await;
         }
 
         harness.finish().await;
-        // A short prefix can request interruption before the node owns any
-        // recovery custody. Exercise another cut after every chain has advanced.
+
+        // A short prefix can request an interrupted recovery before the node owns any recovery
+        // custody. When the first action byte has its high bit set, interrupt that node's
+        // recovery again after every chain has advanced.
         if let Some(&action) = actions.first().filter(|byte| **byte & 0x80 != 0) {
             let (node, _) = decode_action(action);
             harness.cluster.app(node).pause_building();
@@ -106,7 +128,7 @@ fn decode_action(byte: u8) -> (usize, ActionKind) {
         3 => ActionKind::Tick,
         4 => ActionKind::Heal,
         5 => ActionKind::InterruptRecovery,
-        _ => unreachable!("action kind is reduced modulo {ACTION_KINDS}"),
+        _ => unreachable!("action kind must be reduced modulo {ACTION_KINDS}"),
     };
     (node, kind)
 }
@@ -181,12 +203,12 @@ impl<S: Fixture> Harness<S> {
             assert_eq!(
                 cluster.reserve_slot(""),
                 node,
-                "slots stay in participant order"
+                "slots must stay in participant order"
             );
         }
         let committee = cluster.fixture();
         let resources = resource_limits::<Sha256, S>(committee.config.clone(), cluster.tuning())
-            .expect("fuzz tuning is valid");
+            .expect("fuzz tuning must be valid");
         let state = Invariants::new(committee.config.epoch(), committee.codec());
 
         Self {
@@ -207,11 +229,11 @@ impl<S: Fixture> Harness<S> {
         self.observe().await;
     }
 
-    /// Starts `node`; with `interrupt`, first abandons one recovery at its custody fence.
+    /// Starts `node`, first abandoning one recovery at its custody fence when `interrupt` is set.
     ///
     /// Returns whether a recovery was interrupted.
     async fn start(&mut self, node: usize, interrupt: bool) -> bool {
-        assert!(!self.running[node], "start requires a stopped engine");
+        assert!(!self.running[node], "engine must be stopped before start");
         let spec = LaunchSpec::new(node).reporter(self.reporters[node].clone());
         if !interrupt {
             self.cluster.launch(spec).await;
@@ -225,7 +247,7 @@ impl<S: Fixture> Harness<S> {
             .app(node)
             .gate_verifications(1)
             .pop()
-            .expect("one recovery custody gate");
+            .expect("a one-gate request must return one recovery custody gate");
         let reports = self.reporters[node].len();
         let proposed = self.cluster.app(node).log().lock().proposed;
         let fenced = Cell::new(false);
@@ -237,7 +259,7 @@ impl<S: Fixture> Harness<S> {
         };
         match self.cluster.launch_racing(spec, interrupt).await {
             Launch::Started => {
-                assert!(!fenced.get(), "recovery crossed unresolved custody");
+                assert!(!fenced.get(), "recovery must not cross unresolved custody");
                 self.cluster.await_ready(&[node]).await;
                 self.running[node] = true;
                 false
@@ -254,26 +276,26 @@ impl<S: Fixture> Harness<S> {
 
     /// Crashes `node` once the state the harness observed is durable.
     ///
-    /// The cross-restart invariants compare recovered state against the events the engine
-    /// applied before the crash, so the harness first waits for an inspection with no
-    /// persistence barrier pending. A non-urgent (reconstructible) barrier syncs only on a later
-    /// demand, which a partitioned node with nothing left to do never makes, so the harness
-    /// demands it. Everything the engine reported before that inspection was requested is then
-    /// durable.
+    /// The cross-restart invariants compare recovered state against the events the engine applied
+    /// before the crash, so the harness first waits for an inspection with no persistence barrier
+    /// pending. A non-urgent (reconstructible) barrier syncs only on a later demand. A partitioned
+    /// node with nothing left to do never makes one, so the harness demands it. Everything the
+    /// engine reported before that inspection was requested is then durable.
     ///
     /// The engine keeps running until the crash, both after it answers the inspection and while
-    /// the harness records committee finality, so the crash can land between staging a record and
-    /// making it durable, such as between assembling a DA certificate and recording it. What the
-    /// engine reports in that tail may not survive, so the cross-restart invariants skip it.
+    /// the harness records committee finality. The crash can therefore land between staging a
+    /// record and making it durable, such as between assembling a DA certificate and recording
+    /// it. What the engine reports in that tail may not survive, so the cross-restart invariants
+    /// skip it.
     async fn stop(&mut self, node: usize) {
-        assert!(self.running[node], "stop requires a running engine");
+        assert!(self.running[node], "engine must be running before stop");
         let durable = loop {
             let reported = self.reporters[node].len();
             let inspection = self
                 .cluster
                 .inspect(node)
                 .await
-                .unwrap_or_else(|| panic!("engine {node} stopped unexpectedly"));
+                .unwrap_or_else(|| panic!("engine {node} must still be running"));
             let persistence_pending = inspection.persistence_pending();
             self.state
                 .observe_inspection(node, &inspection, self.resources);
@@ -282,7 +304,7 @@ impl<S: Fixture> Harness<S> {
             }
             assert!(
                 self.cluster.flush(node),
-                "engine {node} accepts flush requests"
+                "engine {node} must accept flush requests"
             );
         };
         let running = (0..NODES)
@@ -371,6 +393,7 @@ impl<S: Fixture> Harness<S> {
     }
 
     async fn observe(&mut self) {
+        // Take each node's activities reported since the last observation.
         let mut activities = Vec::with_capacity(NODES);
         for node in 0..NODES {
             let first = self.state.nodes[node].activities;
@@ -379,7 +402,7 @@ impl<S: Fixture> Harness<S> {
             activities.push((first, batch));
         }
 
-        // A crash tail's threshold shares were still signed, so the share tallies keep them.
+        // Count signed DA votes and nullify shares even if their sender crashed after signing.
         for (_, batch) in &activities {
             for activity in batch {
                 let Activity::ProtocolAccepted {
@@ -394,6 +417,7 @@ impl<S: Fixture> Harness<S> {
             }
         }
 
+        // Feed each node only the activities outside its crash tails, then check its inspection.
         for (node, (first, batch)) in activities.into_iter().enumerate() {
             let state = &mut self.state.nodes[node];
             let durable = (first..)
@@ -411,7 +435,7 @@ impl<S: Fixture> Harness<S> {
                 .cluster
                 .inspect(node)
                 .await
-                .unwrap_or_else(|| panic!("engine {node} stopped unexpectedly"));
+                .unwrap_or_else(|| panic!("engine {node} must still be running"));
             self.state
                 .observe_inspection(node, &inspection, self.resources);
         }
@@ -454,7 +478,7 @@ impl<S: Fixture> Harness<S> {
                 return;
             }
         }
-        panic!("healthy suffix made no committee-wide view and finality progress");
+        panic!("healthy suffix must make committee-wide view and finality progress");
     }
 
     async fn stop_all(&mut self) {
@@ -496,19 +520,32 @@ enum SigningSlot {
 }
 
 struct NodeState {
+    /// Reporter activities observed so far.
     activities: usize,
-    /// Unobserved reporter positions of crash tails, which may not have survived their crash.
+    /// Reporter positions in crash tails not yet observed. Activities at these positions may not
+    /// have survived their crash.
     volatile: Vec<Range<usize>>,
+    /// The artifact this node signed in each signing slot.
     signing: BTreeMap<SigningSlot, Sha256Digest>,
+    /// Whether this node voted (`true`) or abstained (`false`), by view and signer.
     stance: BTreeMap<(u64, u32), bool>,
+    /// Last inspected completion-correlation generation.
     generation: u64,
+    /// Last inspected view.
     view: u64,
+    /// Cursor of the newest applied event at the last inspection.
     cursor: u64,
+    /// Last inspected retired view.
     retired_view: u64,
+    /// Last inspected finality floor.
     finality_floor: u64,
+    /// Last inspected finalized, certified, and known heights, by chain.
     progress: Vec<(u64, u64, u64)>,
+    /// Inspected finality facts, by identity.
     finality_by_id: BTreeMap<FinalityId<Sha256Digest>, FinalityFact<Sha256Digest>>,
+    /// Inspected finalized leaders, by view.
     leader_by_view: BTreeMap<u64, Sha256Digest>,
+    /// Inspected finalized blocks, by chain and height.
     block_by_coordinate: BTreeMap<(u32, u64), BlockRef<Sha256Digest>>,
 }
 
@@ -586,12 +623,12 @@ impl Invariants {
         };
         assert!(
             (signer as usize) < NODES,
-            "threshold signer is in the committee"
+            "the signer must belong to the committee"
         );
         if let Some(previous) = tally.insert(signer, artifact_id) {
             assert_eq!(
                 previous, artifact_id,
-                "threshold signer produced conflicting shares for one subject"
+                "repeated shares from one signer for one subject must have the same artifact ID"
             );
         }
     }
@@ -635,7 +672,7 @@ impl Invariants {
                 let tally = self
                     .da_signers
                     .get(&subject)
-                    .expect("accepted DA certificate has observed shares");
+                    .expect("accepted DA certificate must have observed shares");
                 assert!(signer_tally_is_valid(
                     tally.keys().copied(),
                     NODES,
@@ -648,7 +685,7 @@ impl Invariants {
                 let tally = self
                     .nullification_signers
                     .get(&subject)
-                    .expect("accepted nullification has observed shares");
+                    .expect("accepted nullification must have observed shares");
                 assert!(signer_tally_is_valid(
                     tally.keys().copied(),
                     NODES,
@@ -715,7 +752,7 @@ impl Invariants {
         if let Some(previous) = self.nodes[node].signing.insert(slot, artifact_id) {
             assert_eq!(
                 previous, artifact_id,
-                "local signing subject changed after reopen"
+                "local signing subject must not change after reopen"
             );
         }
     }
@@ -783,17 +820,27 @@ impl Invariants {
             assert_eq!(fact.settled().len(), NODES);
 
             if let Some(previous) = state.finality_by_id.insert(fact.id(), fact.clone()) {
-                assert_eq!(previous, *fact, "identical finality evidence changed");
+                assert_eq!(
+                    previous, *fact,
+                    "finality evidence must not change under one identity"
+                );
             }
             let view = fact.round().view().get();
             if let Some(previous) = state.leader_by_view.insert(view, fact.leader()) {
-                assert_eq!(previous, fact.leader(), "one view finalized two leaders");
+                assert_eq!(
+                    previous,
+                    fact.leader(),
+                    "one view must finalize at most one leader"
+                );
             }
             for (chain, block) in fact.blocks().iter().copied().enumerate() {
                 assert_eq!(block.chain(), ChainId::new(chain as u32));
                 let coordinate = (block.chain().get(), block.height().get());
                 if let Some(previous) = state.block_by_coordinate.insert(coordinate, block) {
-                    assert_eq!(previous, block, "one chain coordinate finalized two blocks");
+                    assert_eq!(
+                        previous, block,
+                        "one chain coordinate must finalize at most one block"
+                    );
                 }
             }
         }
@@ -819,20 +866,23 @@ impl Invariants {
                 let right = &self.nodes[right];
                 for (id, fact) in &left.finality_by_id {
                     if let Some(other) = right.finality_by_id.get(id) {
-                        assert_eq!(fact, other, "nodes disagree on exact finality evidence");
+                        assert_eq!(fact, other, "nodes must agree on exact finality evidence");
                     }
                 }
                 for (view, leader) in &left.leader_by_view {
                     if let Some(other) = right.leader_by_view.get(view) {
                         assert_eq!(
                             leader, other,
-                            "nodes finalized different leaders in one view"
+                            "nodes must finalize the same leader in one view"
                         );
                     }
                 }
                 for (coordinate, block) in &left.block_by_coordinate {
                     if let Some(other) = right.block_by_coordinate.get(coordinate) {
-                        assert_eq!(block, other, "nodes finalized different chain blocks");
+                        assert_eq!(
+                            block, other,
+                            "nodes must finalize the same block at each chain coordinate"
+                        );
                     }
                 }
             }
@@ -848,12 +898,13 @@ mod tests {
 
     #[test]
     fn healed_cluster_progresses_after_a_producer_loses_its_certificates() {
-        // Each input reloads or interrupts the recovery of a producer before every node
-        // restarts. The first three crash a producer after it accepts a DA certificate for its
-        // own chain but before it records it, so it restarts without a certificate of its own
-        // block that finality may already have ordered:
-        // - [74] reloads producer two; at the reopen, producer zero loses its first certificate.
-        // - [253, 200] reloads producer one; at the reopen, producer zero keeps its first
+        // Each input reloads a producer or interrupts its recovery before every node restarts.
+        // The first three crash a producer after it accepts a DA certificate for its own chain
+        // but before it records it. The producer then restarts without a certificate for its own
+        // block that finality may already have ordered.
+        //
+        // - [74] reloads producer two. At the reopen, producer zero loses its first certificate.
+        // - [253, 200] reloads producer one. At the reopen, producer zero keeps its first
         //   certificate and loses its second.
         // - [35] crashes producer five holding its first certificate, then interrupts its
         //   recovery at the custody fence.
@@ -871,7 +922,9 @@ mod tests {
 
     #[test]
     fn seeded_repeated_custody_recovery() {
+        // Use the same seed for the scheduler and the committee across restarts.
         const SEED: u64 = 0xC0570D;
+
         deterministic::Runner::new(
             deterministic::Config::new()
                 .with_seed(SEED)
@@ -879,21 +932,29 @@ mod tests {
         )
         .start(|context| async move {
             let mut harness = Harness::<FnDsa>::new(context, SEED).await;
+
+            // Node zero has built nothing, so its restarts find no recovery custody to
+            // interrupt.
             harness.cluster.app(0).pause_building();
             harness.start(0, false).await;
             for _ in 0..2 {
                 harness.stop(0).await;
                 assert!(
                     !harness.start(0, true).await,
-                    "a fresh store has no recovery custody to interrupt"
+                    "a fresh store must have no recovery custody to interrupt"
                 );
             }
+
+            // Start the rest of the committee and let node zero build until every chain advances.
             for node in 1..NODES {
                 harness.start(node, false).await;
             }
             harness.observe().await;
             harness.cluster.app(0).produce_continuously();
             harness.finish().await;
+
+            // With durable payloads, every restart of node zero is interrupted at its custody
+            // fence and still recovers.
             for _ in 0..2 {
                 harness.cluster.app(0).pause_building();
                 harness.observe().await;
@@ -918,8 +979,8 @@ mod tests {
 
     #[test]
     fn every_action_kind_campaign_stops() {
-        // Every action kind on distinct nodes on both sides of the reopen checkpoint; this
-        // campaign hung in stop before the harness demanded durability.
+        // Every action kind runs on distinct nodes on both sides of the reopen checkpoint. Stopping
+        // this campaign requires the harness to demand durability from quiet nodes.
         fuzz::<FnDsa>(&[0, 7, 14, 21, 28, 35, 2, 9, 16, 23, 30, 5]);
     }
 

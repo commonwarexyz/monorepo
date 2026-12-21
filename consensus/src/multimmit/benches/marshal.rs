@@ -2,14 +2,13 @@
 //! durable.
 //!
 //! Every staged block travels marshal's custody path (appends to the custody stream and its
-//! durability cuts) on the deterministic runtime's in-memory storage, so the measurement is host
-//! time spent in marshal rather than disk latency.
+//! durability cuts) on the deterministic runtime's in-memory storage, so the measurement covers
+//! host time spent in marshal and excludes disk latency.
 //!
-//! The timer stops only after the downstream work settles: once every custody token resolves,
-//! a short simulated sleep lets the deterministic executor run every task left ready before the
-//! clock advances. Without
-//! it, whether that work lands inside the measured interval depends on the seed-shuffled order of
-//! the executor's ready queue.
+//! The timer stops only after the downstream work settles. Once every custody token resolves, a
+//! short simulated sleep lets the deterministic executor run every task left ready before the
+//! clock advances. Without that sleep, whether this work lands inside the measured interval
+//! depends on the seed-shuffled order of the executor's ready queue.
 
 use bytes::{Buf as _, BufMut};
 use commonware_actor::Feedback;
@@ -46,17 +45,32 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Validators in the committee that stages the blocks.
 const PARTICIPANTS: u32 = 6;
+
+/// Producer chains in the staging workload.
 const CHAINS: u32 = 4;
+
+/// Signing namespace for the custody workload.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_BENCH";
+
+/// Blocks staged together in one iteration.
 const BLOCKS: usize = 512;
+
+/// Bytes of payload in each staged block.
 const BODY_BYTES: usize = 1_024;
+
+/// Channel for fetching missing blocks and records.
 const RESOLVER_CHANNEL: u64 = 0;
+
+/// Separate channel for unsolicited block broadcasts.
 const BROADCAST_CHANNEL: u64 = 1;
+
+/// Seed shared by the scheduler and the committee fixture.
 const RUNTIME_SEED: u64 = 0x5eed_c0de;
-/// Admission cuts the deterministic schedule needs to make every staged block durable.
-/// Most custody cuts the staged blocks may take: they arrive together, so appends coalesce while
-/// each cut is in flight.
+
+/// Most custody cuts the staged blocks may take to become durable. The blocks arrive together, so
+/// appends coalesce while each cut is in flight.
 const MAX_CUSTODY_CUTS: u64 = 16;
 
 type Block = TransactionBlock<Sha256, Body>;
@@ -111,7 +125,7 @@ impl Digestible for Body {
     }
 }
 
-/// Accepts every finality proof; the benchmark stages blocks without finalizing them.
+/// Accepts every L-QC. The benchmark stages blocks and never finalizes them.
 #[derive(Clone)]
 struct AcceptAll;
 
@@ -151,6 +165,7 @@ fn stage_blocks() -> Duration {
             .with_timeout(Some(Duration::from_secs(60))),
     );
     runtime.start(|context| async move {
+        // Build one block per index, spread across the chains in turn.
         let committee = Committee::<FnDsa>::builder(RUNTIME_SEED, PARTICIPANTS)
             .namespace(NAMESPACE)
             .producers((0..CHAINS).map(Participant::new).collect())
@@ -167,6 +182,7 @@ fn stage_blocks() -> Duration {
             })
             .collect::<Vec<_>>();
 
+        // Start the network, broadcast buffer, marshal, and resolver of one participant.
         let identity = committee.identities[0].clone();
         let oracle = start_network(&context, vec![identity.clone()], 4 * 1024 * 1024).await;
         let control = oracle.control(identity.clone());
@@ -220,6 +236,7 @@ fn stage_blocks() -> Duration {
         let resolver_handle = resolver_engine.start(resolver_network);
         let (mailbox, mut marshal) = service.start(resolver, AcceptAll, Acknowledge);
 
+        // Time staging until every block is durable custody.
         let started = Instant::now();
         let custody = try_join_all(
             blocks
@@ -231,16 +248,18 @@ fn stage_blocks() -> Duration {
         try_join_all(custody.into_iter().map(|token| token.wait()))
             .await
             .unwrap();
-        // Settle: every task left ready runs before the clock reaches the end of this sleep.
+
+        // Every task left ready runs before the clock reaches the end of this sleep.
         context.sleep(Duration::from_millis(1)).await;
         let elapsed = started.elapsed();
+
+        // Storage is in memory, so the timing shows only intake CPU. The cut count checks that
+        // staged blocks share durability cuts.
         let metrics = context.encode();
         let cuts = counter_total(&metrics, "custody_cuts_total");
-        // Storage is in memory, so the timing shows intake CPU only; the cut count shows that
-        // staged blocks share durability cuts.
         assert!(
             cuts > 0 && cuts <= MAX_CUSTODY_CUTS,
-            "custody cuts lost batching: {BLOCKS} blocks in {cuts} cuts"
+            "staged blocks must share custody cuts: {BLOCKS} blocks in {cuts} cuts"
         );
 
         marshal.abort();

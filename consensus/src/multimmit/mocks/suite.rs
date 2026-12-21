@@ -1,32 +1,22 @@
-//! A suite whose roles sign through an in-memory ledger instead of real cryptography.
+//! An in-memory signing ledger for protocol tests.
 //!
-//! [`Scheme`] runs every Multimmit role on a [`certificate::mocks`] scheme, so tests whose cost
-//! is dominated by signing and verification can exercise protocol behaviour cheaply. A signature
-//! or certificate is a synthetic 8-byte ID that the committee's [`Ledger`] records when it is
-//! issued.
+//! [`Scheme`] uses [`certificate::mocks`] for all three roles. A signature or certificate is an
+//! eight-byte ID. The committee's [`Ledger`] records the signer and subject of every signature
+//! and the subject and signer set of every certificate.
 //!
-//! # What it models
+//! # Verification
 //!
-//! - Unforgeability: a signature verifies only for the signer and subject it was issued for, and
-//!   a certificate only for its subject, so corrupted, swapped, cross-role, and cross-kind
-//!   signatures fail.
-//! - Deterministic signing: re-signing a subject returns the same signature.
-//! - Quorums: a certificate assembles only from the role's quorum of distinct signers whose
-//!   recorded attestations share one subject, and the ledger reports a DA certificate's signers,
-//!   so payment-chain receipts can count them.
-//! - V-QC and L-QC bundles list one signature per term, as in
-//!   [`fn_dsa`](crate::multimmit::scheme::fn_dsa). A verified attestation lets the verifier
-//!   skip a ledger lookup only when its signature matches the listed signature exactly.
+//! A signer gets the same ID each time it signs a subject. Verification checks the ledger
+//! entry for that signer and subject, including the namespace. Certificate assembly requires
+//! a quorum of distinct signers on one subject. Different signer sets yield different IDs.
+//! Payment producers can count the signers of a DA certificate.
 //!
-//! # What it does not model
+//! V-QC and L-QC bundles list one signature per term, as in
+//! [`fn_dsa`](crate::multimmit::scheme::fn_dsa). A verified attestation saves a lookup only
+//! when it matches the listed signature.
 //!
-//! - Encoded sizes: every signature and certificate encodes in 8 bytes, so sizes, codec bounds,
-//!   and the limits derived from them differ from every real suite.
-//! - Certificate uniqueness: as with FN-DSA, certificates over one subject from different signer
-//!   sets differ.
-//! - Keys: there are no key pairs or registration proofs, so roster checks never run.
-//! - Cryptographic cost: verification is a ledger lookup, and batches verify item by item.
-//! - Persistence: ledgers live in memory, so artifacts another process stored never verify.
+//! The ledger has no persistent signing keys. Use a cryptographic suite to exercise key
+//! registration, verification costs, encoded sizes, or recovery across processes.
 
 use crate::multimmit::{
     config::Parameters,
@@ -47,7 +37,7 @@ pub mod ordinary {
     impl_certificate_mock!(OrdinarySubject, Namespace, N5f1);
 }
 
-/// Mock data-availability certificates at `n-2f` or more.
+/// Mock data-availability certificates at `n - 2f` or more.
 pub mod da {
     use crate::multimmit::scheme::{Available, DaSubject, Namespace};
     use commonware_cryptography::impl_certificate_mock;
@@ -55,7 +45,7 @@ pub mod da {
     impl_certificate_mock!(&'a DaSubject, Namespace, Available);
 }
 
-/// Mock nullifications at `2f+1`.
+/// Mock nullifications at `2f + 1`.
 pub mod nullify {
     use crate::multimmit::scheme::{Namespace, NullifyFaults, NullifySubject};
     use commonware_cryptography::impl_certificate_mock;
@@ -65,9 +55,8 @@ pub mod nullify {
 
 /// The signatures and certificates one committee has issued.
 ///
-/// Every role of every scheme built over a ledger records into and verifies against it, so a
-/// committee's signers and verifiers must share one. A ledger also binds its committee into every
-/// signed namespace, so its artifacts never verify under schemes built over another ledger.
+/// The committee's signers and verifiers must share a ledger. Its tag is part of each signing
+/// namespace. A numeric ID has meaning only within the ledger that issued it.
 #[derive(Clone)]
 pub struct Ledger {
     shared: certificate::mocks::Shared,
@@ -119,7 +108,7 @@ impl Ledger {
         })
     }
 
-    /// Returns the base namespace roles sign under in a deployment signing under `namespace`.
+    /// Binds the deployment namespace to this committee's tag.
     fn namespace(&self, namespace: &[u8]) -> Vec<u8> {
         union(namespace, self.tag.as_ref())
     }

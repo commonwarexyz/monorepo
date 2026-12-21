@@ -67,12 +67,14 @@ pub struct MockApplicationLog {
     pub proposed: u64,
     /// Number of bodies built.
     pub built: u64,
-    /// Supply concrete bodies when the application also drives Marshal.
+    /// Maps a build context to a concrete body's commitment when the application also drives
+    /// Marshal.
     #[cfg(any(test, feature = "fuzz"))]
     pub(crate) body: Option<fn(Context<Sha256Digest>) -> Sha256Digest>,
     /// Context and commitment returned for each built body.
     pub builds: Vec<(Context<Sha256Digest>, Sha256Digest)>,
-    /// Optional application-specific custody check before acknowledging a payload.
+    /// Optional application-specific custody check that decides an otherwise accepted
+    /// verification.
     #[cfg(test)]
     pub(crate) validate: Option<Arc<VerifyPayload>>,
     /// Context and commitment supplied to payload verification.
@@ -130,7 +132,7 @@ struct VerificationGate {
 
 /// The application's mutable controls, shared by every clone.
 struct Control {
-    /// Requests to decline before `build_policy` applies; the policy setters leave it intact.
+    /// Requests to decline before `build_policy` applies. The policy setters leave it intact.
     declines: u64,
     build_policy: BuildPolicy,
     build_gate: Option<Arc<GateState>>,
@@ -174,18 +176,18 @@ impl MockGate {
     pub async fn wait_started(&mut self) {
         self.started
             .take()
-            .expect("application start is awaited once")
+            .expect("application start must be awaited once")
             .await
-            .expect("application reports operation start");
+            .expect("application must report operation start");
     }
 
     /// Releases the pending application result.
     pub fn release(&mut self) {
         self.release
             .take()
-            .expect("application operation is released once")
+            .expect("application operation must be released once")
             .send(())
-            .expect("application still awaits release");
+            .expect("application must still await release");
     }
 
     /// Waits until cancellation drops the pending application operation.
@@ -193,11 +195,11 @@ impl MockGate {
         let mut release = self
             .release
             .take()
-            .expect("application cancellation is checked once");
+            .expect("application cancellation must be checked once");
         release.closed().await;
         assert!(
             release.send(()).is_err(),
-            "application operation remains live",
+            "application operation must be dropped",
         );
     }
 }
@@ -235,8 +237,8 @@ pub struct MockApplicationBuilder {
 impl MockApplicationBuilder {
     /// Embeds `salt` in every built body.
     ///
-    /// Two applications with different salts build conflicting bodies from identical work, which
-    /// twin tests use to force producer equivocation.
+    /// Two applications with different salts build conflicting bodies from identical work. Twin
+    /// tests use this to force producer equivocation.
     pub const fn salt(mut self, salt: &'static str) -> Self {
         self.salt = salt;
         self
@@ -314,7 +316,7 @@ impl MockApplication {
         }
     }
 
-    /// Closes proposal requests until another production policy is selected.
+    /// Declines every proposal request until another build policy is selected.
     pub fn pause_building(&self) {
         self.control.lock().build_policy = BuildPolicy::Permitted(0);
     }
@@ -340,7 +342,7 @@ impl MockApplication {
     pub fn gate_verification(&self) -> MockGate {
         self.gate_verification_slots([None])
             .pop()
-            .expect("one gate was requested")
+            .expect("a one-slot request must return one gate")
     }
 
     /// Holds the next `count` verifications until the returned gates are released or dropped.
