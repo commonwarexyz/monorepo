@@ -224,11 +224,11 @@ pub mod fuzz {
 
     use super::*;
     use crate::native::{
-        MlDsa44, MlDsa65, backends,
+        MlDsa44, MlDsa65,
         poly::{N, fuzz::polys},
     };
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_simd::Operation;
+    use commonware_simd::{Operation, check_dispatch};
     use core::marker::PhantomData;
 
     /// FIPS 204, Algorithm 35. Returns `(r1, r0)`.
@@ -318,11 +318,10 @@ pub mod fuzz {
         }
     }
 
-    /// Checks every kernel on `r` and `z` against the algorithms of FIPS 204.
-    fn check<P: Parameters>(r: Vec<Poly>, z: Vec<Poly>) {
-        let rounded = backends::run!(&Round::<P>(r.clone(), z.clone(), PhantomData));
+    /// Checks `rounded` against the algorithms of FIPS 204.
+    fn check_reference<P: Parameters>(r: &[Poly], z: &[Poly], rounded: &Rounded) {
         let mut count = 0;
-        for (index, (r, z)) in r.iter().zip(&z).enumerate() {
+        for (index, (r, z)) in r.iter().zip(z).enumerate() {
             for i in 0..N {
                 let (r, z) = (r.0[i], z.0[i]);
                 let (t1, t0) = reference_power2round(r);
@@ -338,6 +337,12 @@ pub mod fuzz {
             }
         }
         assert_eq!(rounded.count, count);
+    }
+
+    /// Checks every kernel on `r` and `z` on every backend against the algorithms of FIPS 204.
+    fn check<P: Parameters>(r: Vec<Poly>, z: Vec<Poly>) {
+        let rounded = check_dispatch(&Round::<P>(r.clone(), z.clone(), PhantomData));
+        check_reference::<P>(&r, &z, &rounded);
     }
 
     /// A check of the rounding kernels on every backend.
@@ -366,6 +371,9 @@ pub mod fuzz {
     mod tests {
         use super::*;
         use commonware_invariants::minifuzz;
+        use commonware_macros::test_group;
+        use commonware_simd::{check_consistent, dispatch};
+        use rstest::rstest;
 
         /// Number of polynomials that [every_coefficient_rounds] checks at a time.
         const BATCH: usize = 256;
@@ -386,31 +394,55 @@ pub mod fuzz {
             })
         }
 
-        /// Checks every kernel on every coefficient, with its hint clear and with its hint set.
+        /// Builds `z` so every second coefficient has hint clear or set depending on `swap`.
+        ///
+        /// `make_hint` adds 1 or 2, and `use_hint` takes the low bit as the hint, so flipping
+        /// between 1 and 2 toggles every coefficient's hint.
+        fn hint_polys(len: usize, swap: bool) -> Vec<Poly> {
+            let even = if swap { 1 } else { 2 };
+            let odd = if swap { 2 } else { 1 };
+            let poly = Poly(core::array::from_fn(
+                |i| if i % 2 == 0 { even } else { odd },
+            ));
+            vec![poly; len]
+        }
+
+        /// Checks every kernel on every coefficient on the dispatched CPU backend against FIPS 204.
         ///
         /// [high] divides by multiplying with an approximation of the divisor's inverse, so only a
         /// check of every input shows that it returns the high bits of each.
-        #[test]
-        fn every_coefficient_rounds() {
+        #[rstest]
+        #[case::ml_dsa_44_clear(PhantomData::<MlDsa44>, false)]
+        #[case::ml_dsa_44_set(PhantomData::<MlDsa44>, true)]
+        #[case::ml_dsa_65_clear(PhantomData::<MlDsa65>, false)]
+        #[case::ml_dsa_65_set(PhantomData::<MlDsa65>, true)]
+        fn every_coefficient_rounds<P: Parameters>(
+            #[case] _params: PhantomData<P>,
+            #[case] swap: bool,
+        ) {
             for r in every_coefficient() {
-                // `z` holds 2 at every second coefficient and 1 at the others. `make_hint` adds
-                // those numbers, and `use_hint` takes their low bits as hints, so every second hint
-                // is clear.
-                let mut z = vec![Poly([1; N]); r.len()];
-                for z in &mut z {
-                    for coefficient in z.0.iter_mut().step_by(2) {
-                        *coefficient = 2;
-                    }
-                }
-                check::<MlDsa44>(r.clone(), z.clone());
-                check::<MlDsa65>(r.clone(), z.clone());
+                let z = hint_polys(r.len(), swap);
+                let rounded = dispatch(&Round::<P>(r.clone(), z.clone(), PhantomData));
+                check_reference::<P>(&r, &z, &rounded);
+            }
+        }
 
-                // Swap the two numbers, which sets the hints that were clear.
-                for coefficient in z.iter_mut().flat_map(|z| &mut z.0) {
-                    *coefficient ^= 3;
-                }
-                check::<MlDsa44>(r.clone(), z.clone());
-                check::<MlDsa65>(r, z);
+        /// Checks every kernel on every coefficient across all five emulated SIMD backends.
+        #[test_group("slow")]
+        #[rstest]
+        #[case::ml_dsa_44_clear(PhantomData::<MlDsa44>, false)]
+        #[case::ml_dsa_44_set(PhantomData::<MlDsa44>, true)]
+        #[case::ml_dsa_65_clear(PhantomData::<MlDsa65>, false)]
+        #[case::ml_dsa_65_set(PhantomData::<MlDsa65>, true)]
+        fn every_coefficient_rounds_emulated<P: Parameters>(
+            #[case] _params: PhantomData<P>,
+            #[case] swap: bool,
+        ) {
+            for r in every_coefficient() {
+                let z = hint_polys(r.len(), swap);
+                let op = Round::<P>(r.clone(), z.clone(), PhantomData);
+                let rounded = check_consistent(|| &op);
+                check_reference::<P>(&r, &z, &rounded);
             }
         }
 

@@ -140,7 +140,7 @@ fn fuzz(input: FuzzInput) {
         );
 
         let mut expected_data = BTreeMap::new();
-        let mut pruned_min: Option<u64> = None;
+        let mut pruned_min = 0u64;
 
         for op in input.operations {
             match op {
@@ -149,10 +149,7 @@ fn fuzz(input: FuzzInput) {
                         // A put below the prune floor is satisfied without storing, so the
                         // model only records puts at or above the floor.
                         let cache = cache.put(index, value).await.expect("Put should not error");
-                        let section =
-                            (index / input.config.items_per_blob) * input.config.items_per_blob;
-                        let not_pruned = pruned_min.is_none_or(|min| section >= min);
-                        if not_pruned {
+                        if index >= pruned_min {
                             // Cache put only inserts if index doesn't already exist
                             // Only update expected_data if this is a new index
                             expected_data.entry(index).or_insert(value);
@@ -165,11 +162,8 @@ fn fuzz(input: FuzzInput) {
                     if let Some(ref cache) = cache_opt {
                         let result = cache.get(index).await.expect("Get should not error");
 
-                        let section =
-                            (index / input.config.items_per_blob) * input.config.items_per_blob;
-                        let not_pruned = pruned_min.is_none_or(|min| section >= min);
-                        let should_exist = not_pruned && expected_data.contains_key(&index);
-
+                        let should_exist =
+                            index >= pruned_min && expected_data.contains_key(&index);
                         if should_exist {
                             assert_eq!(result, expected_data.get(&index).cloned());
                         } else {
@@ -182,11 +176,8 @@ fn fuzz(input: FuzzInput) {
                     if let Some(ref cache) = cache_opt {
                         let has = cache.has(index);
 
-                        let section =
-                            (index / input.config.items_per_blob) * input.config.items_per_blob;
-                        let not_pruned = pruned_min.is_none_or(|min| section >= min);
-                        let should_exist = not_pruned && expected_data.contains_key(&index);
-
+                        let should_exist =
+                            index >= pruned_min && expected_data.contains_key(&index);
                         assert_eq!(has, should_exist);
                     }
                 }
@@ -196,17 +187,9 @@ fn fuzz(input: FuzzInput) {
                         let first = cache.first();
 
                         let expected_first = expected_data
-                            .keys()
-                            .filter(|&&k| {
-                                pruned_min.is_none_or(|min| {
-                                    let section = (k / input.config.items_per_blob)
-                                        * input.config.items_per_blob;
-                                    section >= min
-                                })
-                            })
-                            .min()
-                            .cloned();
-
+                            .range(pruned_min..)
+                            .next()
+                            .map(|(&index, _)| index);
                         assert_eq!(first, expected_first);
                     }
                 }
@@ -215,10 +198,15 @@ fn fuzz(input: FuzzInput) {
                     if let Some(ref cache) = cache_opt {
                         let (current_end, start_next) = cache.next_gap(from);
                         if let Some(current_end) = current_end {
-                            assert!(expected_data.contains_key(&current_end));
+                            assert!(
+                                current_end >= pruned_min
+                                    && expected_data.contains_key(&current_end)
+                            );
                         }
                         if let Some(start_next) = start_next {
-                            assert!(expected_data.contains_key(&start_next));
+                            assert!(
+                                start_next >= pruned_min && expected_data.contains_key(&start_next)
+                            );
                         }
                     }
                 }
@@ -244,16 +232,12 @@ fn fuzz(input: FuzzInput) {
                     if let Some(cache) = cache_opt.take() {
                         cache_opt = Some(cache.prune(min).await.expect("Prune should not error"));
 
+                        // Live queries respect the exact floor. Reopen can recover every
+                        // frame in the section containing it.
                         let section_min =
                             (min / input.config.items_per_blob) * input.config.items_per_blob;
-                        pruned_min =
-                            Some(pruned_min.map_or(section_min, |old| old.max(section_min)));
-
-                        expected_data.retain(|&k, _| {
-                            let section =
-                                (k / input.config.items_per_blob) * input.config.items_per_blob;
-                            section >= pruned_min.unwrap()
-                        });
+                        pruned_min = pruned_min.max(min);
+                        expected_data.retain(|&index, _| index >= section_min);
                     }
                 }
 
@@ -267,7 +251,7 @@ fn fuzz(input: FuzzInput) {
                         let cache = Cache::<_, u32>::init(context.child("storage"), cfg.clone())
                             .await
                             .expect("Failed to reinitialize cache");
-                        pruned_min = None;
+                        pruned_min = 0;
                         cache_opt = Some(cache);
                     }
                 }

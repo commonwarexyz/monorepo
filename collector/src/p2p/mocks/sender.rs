@@ -91,7 +91,7 @@ impl<N: Array> CheckedSender for CheckedRecording<N> {
 
     fn recipients(&self) -> Vec<Self::Name> {
         match &self.recipients {
-            Recipients::All => Vec::new(),
+            Recipients::All | Recipients::AllBut(_) => Vec::new(),
             Recipients::Some(peers) => peers.clone(),
             Recipients::One(peer) => vec![peer.clone()],
         }

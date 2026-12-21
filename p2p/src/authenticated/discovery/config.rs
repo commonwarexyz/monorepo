@@ -1,14 +1,13 @@
-use crate::{Ingress, authenticated::discovery::types};
+use super::types;
+use crate::Ingress;
 #[cfg(test)]
-use commonware_cryptography::{ChaCha20Poly1305, PublicKey, Signer};
+use crate::authenticated::stream::test_upgrader;
+#[cfg(test)]
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, PublicKey, Signer};
 use commonware_runtime::Quota;
 use commonware_stream::Upgrader;
 #[cfg(test)]
-use commonware_stream::{
-    SakeCups, SakeCupsSuite,
-    cups::{self, Cups},
-    sake::{self, Sake},
-};
+use commonware_stream::{SakeCups, SakeCupsSuite, cups, sake};
 use commonware_utils::{Array, NZDuration, NZU32, NZUsize, NonZeroDuration, Widen};
 use std::{
     net::SocketAddr,
@@ -33,10 +32,11 @@ pub struct Config<U: Upgrader>
 where
     U::Name: Array,
 {
-    /// Authenticates peers, establishes their message streams, and signs discovery gossip.
+    /// Authenticates peers and supplies the identity used for discovery records.
     pub handshake: U,
 
-    /// Prefix for all signed messages to avoid replay attacks.
+    /// Namespace prefix for connection authentication and signed address records.
+    /// The prefix may be empty. Discovery appends a distinct suffix for each use.
     pub namespace: Vec<u8>,
 
     /// Address to listen on.
@@ -62,9 +62,9 @@ where
     /// The largest supported value is [`crate::authenticated::max_size::<U>()`]. Peer discovery
     /// messages share each connection with application payloads, so the network sizes its frames
     /// for the larger of this value and the peer discovery message bound. That bound depends on
-    /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the maximum signature
-    /// size of the upgrader ([`super::Records::max_signature_size`]). This value alone bounds
-    /// application payloads.
+    /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the signature sizes
+    /// reported by [`super::Records::signatures`]. Only `max_message_size` limits application
+    /// payloads.
     ///
     /// [`crate::max_message_size`] computes this value from the largest payload of each component
     /// that sends on the network. Output from wrappers such as codecs and multiplexers is part of
@@ -182,13 +182,13 @@ where
 impl<U: super::Upgrader> Config<U> {
     /// Returns an upper bound on the encoded size of a peer discovery message under this
     /// configuration's [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the
-    /// maximum signature size of the upgrader.
-    pub(crate) fn max_gossip_size(&self) -> usize {
+    /// maximum signature size of the identity.
+    pub(crate) fn max_gossip_size(&self, max_signature_size: usize) -> usize {
         let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
         types::max_gossip_size::<U::Name>(
             max_peers_per_set,
             self.peer_gossip_max_count.get(),
-            self.handshake.max_signature_size(),
+            max_signature_size,
         )
     }
 }
@@ -299,19 +299,16 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
                 (
                     peer,
                     ingress,
-                    SakeCupsSuite::keyed::<P, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1),
+                    SakeCupsSuite::keyed::<P, _, Blake3>(
+                        sake::X25519,
+                        sake::KeyedVersion::V1,
+                        cups::Version::V1,
+                    ),
                 )
             })
             .collect();
         let mut config = Self::local(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    signer.public_key(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                )
-                .with(signer, sake::X25519),
-            ),
+            test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10)),
             b"test_namespace",
             listen,
             listen,

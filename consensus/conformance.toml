@@ -10,6 +10,370 @@ hash = "1cc057914de5688dec8228c0ba788b74f00f2e6d11c5371eeedf0c025b330a73"
 n_cases = 65536
 hash = "23a08d0987ed7ba7f57c7c36fce7b223a9bb0177c144b40cf07b80bd1008cfbb"
 
+["commonware_consensus::multimmit::actors::resolver::key::tests::conformance::CodecConformance<ResolverKey>"]
+n_cases = 128
+hash = "29cea2b644248bfa021a4bc7df9fd467ce3335510f85ff42a25df0974b93d70c"
+
+["commonware_consensus::multimmit::epoch::checkpoint::conformance::CodecConformance<Checkpoint<Sha256Digest>>"]
+n_cases = 128
+hash = "c437abc1de83df70f044ceb1288a725aa080c419f016e536fdcc849ca04bcf28"
+
+["commonware_consensus::multimmit::epoch::seal::record::conformance::AuthorityRecordConformance"]
+n_cases = 64
+hash = "54962acaa256834a6e7bd9eec373c0184b03324b488635a57ff5a3d96fccb0a0"
+
+["commonware_consensus::multimmit::epoch::seal::record::conformance::SealedConformance"]
+n_cases = 64
+hash = "bdf2d3f650700fa3072c79bc06ed3890f89278e427d4d444c4f4d2647a6f539a"
+
+["commonware_consensus::multimmit::epoch::tests::conformance::EpochBoundary"]
+n_cases = 4
+hash = "4170ea2a018861327f7226bc37e490d53052c46b2f3a06b5196d20a19e76007a"
+
+["commonware_consensus::multimmit::machine::durability::codec::tests::OrdinaryCarryFnDsa1024Conformance"]
+n_cases = 128
+hash = "cf39884bec33e1f8241268e0729d15d2092ee23182ed05918a0f5a1336f15483"
+
+["commonware_consensus::multimmit::machine::durability::codec::tests::OrdinaryCarryFnDsa512Conformance"]
+n_cases = 128
+hash = "4ad68525beb1aaa60b7f28f622f96a77a78e0ab4010da3df4647ee6ec327511e"
+
+["commonware_consensus::multimmit::machine::durability::codec::tests::SnapshotFnDsa1024Conformance"]
+n_cases = 128
+hash = "517c9e2c976fe17a3dc3f3af23891f23e856afa8b65e427786b9e5fd89195561"
+
+["commonware_consensus::multimmit::machine::durability::codec::tests::SnapshotFnDsa512Conformance"]
+n_cases = 128
+hash = "b136ee10412230928ec3e91c820c7af361d8c1186e75a0fc429d3efdbb056f45"
+
+["commonware_consensus::multimmit::marshal::store::blocks::tests::conformance::RowConformance"]
+n_cases = 256
+hash = "842f8ecf0e2b05a98339acea6a3a3e7f7ea78c6cbbe98f268e7e74bcf1facddc"
+
+["commonware_consensus::multimmit::marshal::store::log::tests::conformance::ManifestConformance"]
+n_cases = 256
+hash = "a126c35158f9379c40c1eb31b6b5fb3d3cd7dfcf7dd0df6f1f1604158ef2dc67"
+
+["commonware_consensus::multimmit::marshal::store::meta::tests::conformance::StateConformance"]
+n_cases = 128
+hash = "2c8a69fa9f70231f8ecbebb6b0b319bae7988b554d4980442b5191213da315b5"
+
+["commonware_consensus::multimmit::marshal::store::proofs::tests::conformance::PartConformance"]
+n_cases = 128
+hash = "eaf7193307836b81e91f7639a38074486a565f02fa9bcf5dd20f94ebf31ddf0c"
+
+["commonware_consensus::multimmit::marshal::store::proofs::tests::conformance::RowConformance"]
+n_cases = 256
+hash = "bf31c49504c827da07b08c6727ac746ccda8200ac39d41242ad795df3f0b2a6b"
+
+["commonware_consensus::multimmit::marshal::types::tests::conformance::CodecConformance<OutputIndex>"]
+n_cases = 1024
+hash = "0a64af25ec3432d415e1dc79a96c6e1eb1859a9babb22a843a805c819401f59d"
+
+["commonware_consensus::multimmit::marshal::types::tests::conformance::CodecConformance<TestFloor>"]
+n_cases = 128
+hash = "5cdfcd9f0ccbcad0116a8d60a0961c1ac0bed97ec7e3a2f14b96e469d41f3a4c"
+
+["commonware_consensus::multimmit::marshal::wire::tests::conformance::CodecConformance<Key<D>>"]
+n_cases = 128
+hash = "0197611b1b76003a5b6db0ac85b79e99cfbe0552174bc0e3296e0e2f3b00c5c9"
+
+["commonware_consensus::multimmit::marshal::wire::tests::conformance::ProofConformance"]
+n_cases = 128
+hash = "e7579b9dd21a3b0cc8ac5060f1381fce0c026f0094a7e82e1274838cd6c9ad6a"
+
+["commonware_consensus::multimmit::marshal::wire::tests::conformance::RecordsConformance"]
+n_cases = 128
+hash = "c821ef1907ab671fcad93fb707bd62f0f951a92b3d4d5ad4f84faadecfc383f8"
+
+["commonware_consensus::multimmit::storage::journal::tests::conformance::JournalRecordFnDsa1024Conformance"]
+n_cases = 128
+hash = "579a169bc284334953551ae04d905a18bae7578914fa12a902220304f51cb7da"
+
+["commonware_consensus::multimmit::storage::journal::tests::conformance::JournalRecordFnDsa512Conformance"]
+n_cases = 128
+hash = "152b62a241f1168a2246daabcb40fca385ded8f825d71d283b687a712b19f355"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<\nSignedTransactionBlock<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "896d5d7da8b66c047dd6ccb20d07057e2fdb3c192c577f499bec14ccebd4d1d0"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Anchor<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "aa4d2e03add8184f3be253da4dc3ea86c33fb01e59b69e554945e3986977dc6e"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Anchor<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "951650b53652f525f556cde2ef4a00792d530171973e7610044e1a4470c56bd6"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Attestation<FnDsa<FnDsa1024>>>"]
+n_cases = 128
+hash = "1e521105a7740320ef8f23a644f4e8c75575f62dee584f861e6d7097e9dbfe52"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Attestation<FnDsa>>"]
+n_cases = 128
+hash = "c0af3d013e29e555ce92025088f36338e6f540175c5e813c830aebff377969ed"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Ballot<Sha256Digest>>"]
+n_cases = 128
+hash = "04f648d32650e6ee2608cb8f69e72322676e18f688b970cc8c23c1bfc581f211"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<BlockRef<Sha256Digest>>"]
+n_cases = 1024
+hash = "918a206f9da85068c4abbfc1b4c49c151c569f1b9078ffbdcc7c56534775b2ea"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<CertificateId<Sha256Digest>>"]
+n_cases = 1024
+hash = "e2c6cd1bcd3cd5dd79cdf42569afbe6844de5ea0c72addfa95706ae6cf8ec798"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ChainId>"]
+n_cases = 1024
+hash = "1dcfd03909fff3cfae15b803be9a1ac34161fee22f703f56046374e3a3c12ab4"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ChainProposal<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "311f807dca921e13a792993c928013da11b91c9f5bd485d60b96d5c0e9eaf6d3"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ChainProposal<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "ae3053f1f57ecc140070e48ad6b46c5e68de82eb461d3ba569efd444c90e05dd"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ClosingReport<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "b91d99a3e9ca5ccad5b4bb03ea3491a125215edc1f34b811859a4e056cb17835"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ClosingReport<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "c56232c0d1241b3fda548314a8f6b9b9ddbe1b026e231b0398475428562e9a0a"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ConflictingVote<Sha256Digest>>"]
+n_cases = 128
+hash = "3a588e4edeeaf9131ffd02de960b5977cd0516a05ff23e4ab06468804098b9f8"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<DaAttestation<FnDsa<FnDsa1024>>>"]
+n_cases = 128
+hash = "1e521105a7740320ef8f23a644f4e8c75575f62dee584f861e6d7097e9dbfe52"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<DaAttestation<FnDsa>>"]
+n_cases = 128
+hash = "c0af3d013e29e555ce92025088f36338e6f540175c5e813c830aebff377969ed"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<DaCertificate<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "9b0be056bb0192b99d9ff73a4d8e174d00c2b199150efc90cfcd1c35ed36b1e9"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<DaCertificate<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "9234742201b87c1038e65274175ee74ce16d83a50603ac8f096a99866b5fd013"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<DaCertificate<MlDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "ebcc5a4f83f529eff73889e31fbae5aa51291c98002aa17b5652723d175d2ca7"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<DaVote<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "5b6aa02db7390597baeab6ca9fe693dfdf8d990fa8959146b8ebc9560ec77af0"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<DaVote<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "896d5d7da8b66c047dd6ccb20d07057e2fdb3c192c577f499bec14ccebd4d1d0"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<EpochGenesis<Sha256Digest>>"]
+n_cases = 128
+hash = "899936aed8a5ed78c58af59599af82b50b6bbdb95bffd64665d1412a3bddcc64"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Extension<Sha256Digest>>"]
+n_cases = 128
+hash = "6e8ff5d536c086aae0b9dcaf95a1b3eda576a389c3c38ccef028dea6b77254c9"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ExtensionDeviation>"]
+n_cases = 128
+hash = "83c6ba88b67d74397b68a196f3fcbe14e96d1695f6c23cd4392de1103b707bee"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<LeaderBlock<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "33bb0f38f03e5fca329eaa5f8befd139438389ed1b9528034ad9110430e3f761"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<LeaderBlock<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "1fcffbde92935a437c9754118c1c1e86dbb12312347b94aa07272ed4d557ba3b"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Lqc<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "ce58c4b3550f467ecd5c3e8dbcea7c212aefbd8ecd91b526185920b2980e3fcb"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Lqc<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "233376ab022b562c856e4db41396b7d004a85e7c8d05ad89e16b366285153c86"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Lqc<MlDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "1155fa9784aa617c58fc361d22382bc4e9e6887126c2df9b720d8ce037280b5a"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<NoVote<FnDsa<FnDsa1024>>>"]
+n_cases = 128
+hash = "fca30de39e150ca8715c958863ef6a8f89b44fa7f942a0d8434a23b8494ccdb4"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<NoVote<FnDsa>>"]
+n_cases = 128
+hash = "5cd191458224d892b6905987d976eef894dab427036eb8f923426474e01cad22"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Nullification<FnDsa<FnDsa1024>>>"]
+n_cases = 128
+hash = "08872300f640b167242007c282b3e8f89711226638b17f5a150f62399c1be5a5"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Nullification<FnDsa>>"]
+n_cases = 128
+hash = "e19d130a46619560489364b8ca3f03dbf5e651f02cbc9f4c923c93ccda00e962"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Nullification<MlDsa>>"]
+n_cases = 128
+hash = "dae0c6bf901f345ae7f83799e1f0fdc0cad8af3bf54732135c290a3e5758c093"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Nullify<FnDsa<FnDsa1024>>>"]
+n_cases = 128
+hash = "fca30de39e150ca8715c958863ef6a8f89b44fa7f942a0d8434a23b8494ccdb4"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Nullify<FnDsa>>"]
+n_cases = 128
+hash = "5cd191458224d892b6905987d976eef894dab427036eb8f923426474e01cad22"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<NullifyAttestation<FnDsa<FnDsa1024>>>"]
+n_cases = 128
+hash = "1e521105a7740320ef8f23a644f4e8c75575f62dee584f861e6d7097e9dbfe52"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<NullifyAttestation<FnDsa>>"]
+n_cases = 128
+hash = "c0af3d013e29e555ce92025088f36338e6f540175c5e813c830aebff377969ed"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<PaymentReport<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "b2142dc932565b0744d5dff88823f71dcc97c60725cf08d2e6810f66fe934c8e"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<PaymentReport<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "4f177a2b0cdb4480e537478da101f1ba273dd8c3b74ed19540d91986acc62d42"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Position>"]
+n_cases = 1024
+hash = "1dcfd03909fff3cfae15b803be9a1ac34161fee22f703f56046374e3a3c12ab4"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<PositionDeviation>"]
+n_cases = 1024
+hash = "51770771b3d8fcce49bb1df348e6f7c319fe05cd65f13b898e3c1b87ca978b91"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ReportBase<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "9f112a3d6400d1607c77c88937a1f12925dc14e2448d1d9fd5ca8d2288823d4f"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ReportBase<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "48a1a28e2089cad0ccbd409efcac6c4c1dfe0e47c0c16efafc87ad29591164bf"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<SignedLeaderBlock<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "10740605dfe17ade5a7d0997a3bb140273246c7fac5129f087ee2de37854f9db"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<SignedLeaderBlock<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "8da343f058465f7de2bff4e5100e23706b87f20ed626a6e466b81ac369f3d1be"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<SignedTransactionBlock<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "5b6aa02db7390597baeab6ca9fe693dfdf8d990fa8959146b8ebc9560ec77af0"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<SignedTransactionBlock<MlDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "c5df48285eaa566b0643e15e3ec88191df4a5876261569d819a141861e886384"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<TipRecord<Sha256Digest>>"]
+n_cases = 128
+hash = "6bead31438abe29af9a22ab77c27c25c7aaaa92fd8148ded7f1484e64ba52d16"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<TransactionBlock<Sha256,MockBody>>"]
+n_cases = 128
+hash = "10c4b62a55e540afd8c57c9fd7a077746c2a38bc547dfe5f8b998064f8fb4fc4"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<TransactionBlockHeader<Sha256Digest>>"]
+n_cases = 128
+hash = "c99fbd8d5dd277dd1cfe02fde565730bb1dc1fa2cb368591c49f9a806374299f"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ViewMessage<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "c47255a37bb41742d820bc5800c15942b2678966c8aef51bd3396d1722c86f36"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<ViewMessage<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "1a12b05e44bfe8b03b371b5a038949b6431acbf6eb98eb8ea7c5ebb1a9825b0f"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Vote<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "0dd95b0a4140cfceb952c5220f297d266d081790c89e2f068d674f78a704bf98"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Vote<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "818a9f86bdffae27b1f9e7a70858a570f604d6c8be585d0ec9221db93ff5f795"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<VoteBody<Sha256Digest>>"]
+n_cases = 128
+hash = "bf1f1b604b8a33d75df830248a019237b5320495bea4a419e6b8f04d79e781d9"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Vqc<FnDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "4d31f55e606d0697d1150afb437c406b07d95c22fb98189f78594468918cfcc3"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Vqc<FnDsa<FnDsa1024>,Sha256Digest>>"]
+n_cases = 128
+hash = "4668f92ab6a06eebd70fa0a08df6de87688b3ea37631948f51cc27bc84998a1d"
+
+["commonware_consensus::multimmit::types::conformance::CodecConformance<Vqc<MlDsa,Sha256Digest>>"]
+n_cases = 128
+hash = "23c5ccaecdda40f85131c21a29b5c4308ae1e65d0e671827b3cef77e55806c6b"
+
+["commonware_consensus::multimmit::types::proof::tests::conformance::CodecConformance<ViewProof<FnDsa,Digest>>"]
+n_cases = 128
+hash = "cd188b61e1eb54ee4dc74047feb51670e0bbadb8ec68ed13bbf4b49211a523ce"
+
+["commonware_consensus::multimmit::types::proof::tests::conformance::CodecConformance<ViewProof<FnDsa<FnDsa1024>,Digest>>"]
+n_cases = 128
+hash = "8d70c47b896fc91ead49beaa6f3c2dc6aa4b1f812701f1d311775e607701a5a6"
+
+["commonware_consensus::multimmit::wire::tests::conformance::CodecConformance<Envelope<CertificateMessage<FnDsa,Sha256Digest>>>"]
+n_cases = 128
+hash = "bff70d10619bac0229bd7c008a09963207f3c42c3518fbc1e592b5843d542983"
+
+["commonware_consensus::multimmit::wire::tests::conformance::CodecConformance<Envelope<CertificateMessage<FnDsa<FnDsa1024>,\nSha256Digest>>>"]
+n_cases = 128
+hash = "8894b9d7286cc0173ed264157974419e1befc4797323b67d6b50ab576cd888fc"
+
+["commonware_consensus::multimmit::wire::tests::conformance::CodecConformance<Envelope<CertificateMessage<MlDsa,Sha256Digest>>>"]
+n_cases = 128
+hash = "4aee5d53b62a7a00c35e3e4c938dfd339648bf177d443d75dee5a9717c4cd084"
+
+["commonware_consensus::multimmit::wire::tests::conformance::CodecConformance<Envelope<ConsensusMessage<FnDsa,Sha256Digest>>>"]
+n_cases = 128
+hash = "7d9adcc5517cdee169f7c3a739b605f031eecfd00d84497103ac4f6bb047bb3c"
+
+["commonware_consensus::multimmit::wire::tests::conformance::CodecConformance<Envelope<ConsensusMessage<FnDsa<FnDsa1024>,\nSha256Digest>>>"]
+n_cases = 128
+hash = "cf5d525734bef786dc88e78a288953e6038e4b5a95c529ae2b005508e8d79813"
+
+["commonware_consensus::multimmit::wire::tests::conformance::CodecConformance<Envelope<ConsensusMessage<MlDsa,Sha256Digest>>>"]
+n_cases = 128
+hash = "72684ca1a3e1ad70c81f4853cec24a1c96a56711da25b247b7d5f8c9b567eb3e"
+
+["commonware_consensus::multimmit::wire::tests::conformance::CodecConformance<Envelope<DataMessage<FnDsa,Sha256Digest>>>"]
+n_cases = 128
+hash = "929b0f5f224517af258e1cd11eb901706b328542747cf161829bcc0f92255767"
+
+["commonware_consensus::multimmit::wire::tests::conformance::CodecConformance<Envelope<DataMessage<FnDsa<FnDsa1024>,Sha256Digest\n>>>"]
+n_cases = 128
+hash = "4ad4a47a9261cf536f0cda176c1c9d33561160418ceafb7e9a2cfbca2f987f63"
+
+["commonware_consensus::multimmit::wire::tests::conformance::CodecConformance<Envelope<DataMessage<MlDsa,Sha256Digest>>>"]
+n_cases = 128
+hash = "2891daeae5814969a0fc8908e18bdea28af25eb07be7ad3be94fcd5a2e7416b4"
+
 ["commonware_consensus::simplex::elector::tests::conformance::RandomV0SelectLeaderConformance"]
 n_cases = 512
 hash = "b67e7a2a61c54156c0422160a6dbc096b01f518c26784505def8b5849c597b74"

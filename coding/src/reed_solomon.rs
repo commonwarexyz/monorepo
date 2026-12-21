@@ -1,5 +1,5 @@
 use crate::{Config, Scheme};
-use bytes::{BufMut, Bytes};
+use bytes::{Buf as _, BufMut, Bytes};
 use commonware_codec::{
     Buf, BufsMut, EncodeSize, FixedSize, RangeCfg, Read, ReadExt, Write, util::max_items_size,
 };
@@ -10,7 +10,7 @@ use commonware_cryptography::{
 use commonware_parallel::{Batches, Strategy};
 use commonware_storage::bmt::{self, Builder};
 use commonware_utils::{Cached, MAX_ALLOCATION_BYTES, NZUsize, Widen};
-use std::{marker::PhantomData, ops::Range};
+use std::{marker::PhantomData, mem::MaybeUninit, ops::Range};
 use thiserror::Error;
 
 // Thread-local caches for reusing `Encoder` and `Decoder`
@@ -275,18 +275,23 @@ where
     }
 }
 
-/// Prepare data for encoding.
-///
-/// Returns a contiguous buffer of `k` padded shards of `shard_len` bytes each, where
-/// `shard_len` is [`canonical_shard_len`] of the payload. The buffer layout is
-/// `[length_prefix | data | zero_padding]`.
-fn prepare_data(mut data: impl bytes::Buf, k: usize, shard_len: usize) -> Vec<u8> {
-    let data_len = data.remaining();
-    let length_bytes = (data_len as u32).to_be_bytes();
-    let mut padded = vec![0u8; k * shard_len];
-    padded[..u32::SIZE].copy_from_slice(&length_bytes);
-    data.copy_to_slice(&mut padded[u32::SIZE..u32::SIZE + data_len]);
-    padded
+/// Write the length prefix, input and zero padding directly into independent shards.
+/// A sender can keep any shard alive after the others have been sent.
+fn prepare_data(data: impl bytes::Buf, k: usize, shard_len: usize) -> Vec<Vec<u8>> {
+    let prefix = (data.remaining() as u32).to_be_bytes();
+    let mut input = prefix.as_slice().chain(data);
+    let mut shards = Vec::with_capacity(k);
+    for _ in 0..k {
+        let mut shard = Vec::with_capacity(shard_len);
+        shard.put((&mut input).take(shard_len));
+        shard.resize(shard_len, 0);
+        shards.push(shard);
+    }
+    assert!(
+        !input.has_remaining(),
+        "payload must fit the original shards"
+    );
+    shards
 }
 
 /// Return the canonical shard width for a payload and shard count.
@@ -441,51 +446,33 @@ fn encode<H: Hasher, S: Strategy>(
         return Err(Error::InvalidDataLength(data_len));
     }
 
-    // Prepare data as a contiguous buffer of k shards
-    let padded = prepare_data(data, k, shard_len);
-
-    // Compute recovery shards, striping large shard widths across the strategy
-    let recovery_buf = strategy.try_run_batches(
+    // Keep each original and recovery payload in its own allocation.
+    let mut shards = prepare_data(data, k, shard_len);
+    let recoveries = strategy.try_run_batches(
         shard_len / SHARD_CHUNK_BYTES,
         NZUsize!(MIN_STRIPE_BYTES / SHARD_CHUNK_BYTES),
         SHARD_CHUNK_BYTES * n,
         |batches| {
-            let original_shards = padded.chunks(shard_len).collect::<Vec<_>>();
-            let mut buf = vec![0u8; m * shard_len];
-            batches.try_map_collect_vec(
-                |ranges| {
-                    let ranges = striped::byte_ranges(shard_len, ranges);
-                    let groups = striped::stripe_columns(&mut buf, shard_len, &ranges);
-                    ranges.into_iter().zip(groups)
-                },
-                |(range, out)| striped::encode_recovery_into(k, m, range, &original_shards, out),
-            )?;
-            Ok::<_, Error>(buf)
+            let originals: Vec<_> = shards.iter().map(Vec::as_slice).collect();
+            striped::encode_recovery(batches, &originals, m, shard_len)
         },
     )?;
+    shards.extend(recoveries);
 
-    // Create zero-copy Bytes views into the original and recovery buffers
-    let originals: Bytes = padded.into();
-    let recoveries: Bytes = recovery_buf.into();
-
-    // Build Merkle tree
+    // Commit to the shards in index order.
     let mut builder = Builder::<H>::new(n);
-    let shard_slices: Vec<Bytes> = (0..k)
-        .map(|i| originals.slice(i * shard_len..(i + 1) * shard_len))
-        .chain((0..m).map(|i| recoveries.slice(i * shard_len..(i + 1) * shard_len)))
-        .collect();
-    let shard_hashes = H::hash_many(&shard_slices, strategy);
+    let shard_hashes = H::hash_many(&shards, strategy);
     for hash in &shard_hashes {
         builder.add(hash);
     }
     let tree = builder.build();
     let root = tree.root();
 
-    // Generate chunks with zero-copy shard views
+    // Move each payload into its chunk without copying it.
     let mut chunks = Vec::with_capacity(n);
-    for (i, shard) in shard_slices.into_iter().enumerate() {
+    for (i, shard) in shards.into_iter().enumerate() {
         let proof = tree.proof(i as u32).map_err(|_| Error::InvalidProof)?;
-        chunks.push(Chunk::new(shard, i as u16, proof));
+        chunks.push(Chunk::new(shard.into(), i as u16, proof));
     }
 
     Ok((root, chunks))
@@ -578,32 +565,44 @@ mod striped {
         (0..count).map(move |i| edge(i)..if i + 1 == count { end } else { edge(i + 1) })
     }
 
-    /// Split a shard-major buffer (`num_shards * shard_len`) into one group of mutable column
-    /// slices per stripe range: `groups[s][shard]` is bytes `ranges[s]` of shard `shard`. Using
-    /// `chunks_mut` + `split_at_mut` hands each parallel stripe task genuine, provably-disjoint
-    /// `&mut [u8]` slices, so the tasks fill the shared buffer without `unsafe`.
-    pub(super) fn stripe_columns<'a>(
-        buf: &'a mut [u8],
-        shard_len: usize,
+    /// Split each shard into disjoint columns and group them by stripe.
+    ///
+    /// ```text
+    ///                 stripe 0       stripe 1
+    ///     shard 0   [groups[0][0] | groups[1][0]]
+    ///     shard 1   [groups[0][1] | groups[1][1]]
+    /// ```
+    fn stripe_columns<'a>(
+        shards: impl Iterator<Item = &'a mut [MaybeUninit<u8>]>,
         ranges: &[Range<usize>],
-    ) -> Vec<Vec<&'a mut [u8]>> {
-        let mut groups: Vec<Vec<&'a mut [u8]>> = ranges.iter().map(|_| Vec::new()).collect();
-        for shard in buf.chunks_mut(shard_len) {
-            let mut rest = shard;
+    ) -> Vec<Vec<&'a mut [MaybeUninit<u8>]>> {
+        let mut groups: Vec<Vec<_>> = ranges.iter().map(|_| Vec::new()).collect();
+        for mut shard in shards {
             for (group, range) in groups.iter_mut().zip(ranges) {
-                let (head, tail) = rest.split_at_mut(range.len());
-                group.push(head);
-                rest = tail;
+                group.push(
+                    shard
+                        .split_off_mut(..range.len())
+                        .expect("stripe fits shard"),
+                );
             }
         }
         groups
     }
 
+    /// Consume the written prefix so each initialized byte counts at most once.
+    fn write_tile(column: &mut &mut [MaybeUninit<u8>], bytes: &[u8]) -> usize {
+        column
+            .split_off_mut(..bytes.len())
+            .expect("tile fits stripe")
+            .write_copy_of_slice(bytes)
+            .len()
+    }
+
     /// The output column slices a recover-all stripe task writes into: one mutable slice per
     /// missing original and per missing recovery (paired by position with [`Missing`]).
     struct StripeOut<'a> {
-        originals: Vec<&'a mut [u8]>,
-        recoveries: Vec<&'a mut [u8]>,
+        originals: Vec<&'a mut [MaybeUninit<u8>]>,
+        recoveries: Vec<&'a mut [MaybeUninit<u8>]>,
     }
 
     /// The shard indices a stripe task must reconstruct (paired by position with [`StripeOut`]).
@@ -629,10 +628,7 @@ mod striped {
     /// shards out in symbol blocks of that width (a partial final block is padded
     /// internally), so a boundary in the middle of a block would change the bytes each
     /// sub-instance encodes.
-    pub(super) fn byte_ranges(
-        shard_len: usize,
-        mut ranges: Vec<Range<usize>>,
-    ) -> Vec<Range<usize>> {
+    fn byte_ranges(shard_len: usize, mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
         let full_blocks = shard_len / SHARD_CHUNK_BYTES;
         for range in &mut ranges {
             range.start *= SHARD_CHUNK_BYTES;
@@ -650,7 +646,7 @@ mod striped {
     /// reveals all positions), so no separate re-encode is needed. Writes each restored shard's
     /// stripe into the matching `out.originals` / `out.recoveries` column slice.
     ///
-    /// Every tile decodes with `provided.plan`.
+    /// Every tile decodes with `provided.plan`. Returns the number of bytes initialized.
     fn recover_all_into(
         k: usize,
         m: usize,
@@ -658,11 +654,10 @@ mod striped {
         provided: Provided<'_>,
         missing: Missing<'_>,
         mut out: StripeOut<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         if range.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        let offset = range.start;
         let mut tiles = tiles(k, m, range).peekable();
         let mut len = tiles.peek().expect("a nonempty stripe has a tile").len();
         let mut decoder = Cached::take(
@@ -675,8 +670,8 @@ mod striped {
         // Dropping a decode result clears the received shards, so a tile of the configured length
         // reuses the decoder as is and a tile of another length resets it. The plan does not
         // depend on shard length, so every tile shares it.
+        let mut written = 0;
         for tile in tiles {
-            let local = tile.start - offset..tile.end - offset;
             if tile.len() != len {
                 len = tile.len();
                 decoder.reset(k, m, len).map_err(Error::ReedSolomon)?;
@@ -699,29 +694,28 @@ mod striped {
 
             for (slot, &idx) in out.originals.iter_mut().zip(missing.originals) {
                 let shard = decoding.original(idx).ok_or(Error::Inconsistent)?;
-                slot[local.clone()].copy_from_slice(shard);
+                written += write_tile(slot, shard);
             }
             for (slot, &idx) in out.recoveries.iter_mut().zip(missing.recoveries) {
                 let shard = decoding.recovery(idx).ok_or(Error::Inconsistent)?;
-                slot[local.clone()].copy_from_slice(shard);
+                written += write_tile(slot, shard);
             }
         }
-        Ok(())
+        Ok(written)
     }
 
     /// Encode the recovery shards for a single stripe, writing each recovery shard's stripe
-    /// into the matching `out` column slice (one slot per recovery shard, in index order).
-    pub(super) fn encode_recovery_into(
-        k: usize,
+    /// into the matching `out` column slice. Returns the number of bytes initialized.
+    fn encode_recovery_into(
         m: usize,
         range: Range<usize>,
-        originals: &[impl AsRef<[u8]>],
-        mut out: Vec<&mut [u8]>,
-    ) -> Result<(), Error> {
+        originals: &[&[u8]],
+        mut out: Vec<&mut [MaybeUninit<u8>]>,
+    ) -> Result<usize, Error> {
         if range.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        let offset = range.start;
+        let k = originals.len();
         let mut tiles = tiles(k, m, range).peekable();
         let mut len = tiles.peek().expect("a nonempty stripe has a tile").len();
         let mut encoder = Cached::take(
@@ -733,25 +727,57 @@ mod striped {
 
         // Dropping an encode result clears the added originals, so a tile of the configured length
         // reuses the encoder as is and a tile of another length resets it.
+        let mut written = 0;
         for tile in tiles {
-            let local = tile.start - offset..tile.end - offset;
             if tile.len() != len {
                 len = tile.len();
                 encoder.reset(k, m, len).map_err(Error::ReedSolomon)?;
             }
 
-            for shard in originals.iter().take(k) {
-                let shard = shard.as_ref();
+            for shard in originals {
                 encoder
                     .add_original_shard(&shard[tile.clone()])
                     .map_err(Error::ReedSolomon)?;
             }
             let encoding = encoder.encode().map_err(Error::ReedSolomon)?;
             for (slot, shard) in out.iter_mut().zip(encoding.recovery_iter()) {
-                slot[local.clone()].copy_from_slice(shard);
+                written += write_tile(slot, shard);
             }
         }
-        Ok(())
+        Ok(written)
+    }
+
+    /// Encode all recovery shards, including when a decoder verifies supplied originals.
+    pub(super) fn encode_recovery<S: Strategy>(
+        batches: Batches<'_, S>,
+        originals: &[&[u8]],
+        m: usize,
+        shard_len: usize,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        // Each worker gets one column of every recovery shard.
+        let mut shards: Vec<_> = (0..m).map(|_| Vec::with_capacity(shard_len)).collect();
+        let written = batches.try_map_collect_vec(
+            |ranges| {
+                let ranges = byte_ranges(shard_len, ranges);
+                let outputs = shards
+                    .iter_mut()
+                    .map(|shard| &mut shard.spare_capacity_mut()[..shard_len]);
+                let groups = stripe_columns(outputs, &ranges);
+                ranges.into_iter().zip(groups)
+            },
+            |(range, out)| encode_recovery_into(m, range, originals, out),
+        )?;
+
+        // Check coverage even if a worker skipped a stripe.
+        assert_eq!(written.into_iter().sum::<usize>(), m * shard_len);
+        for shard in &mut shards {
+            // SAFETY: write_tile counts disjoint initialized prefixes. The total can
+            // reach m * shard_len only if all shard_len bytes of each shard were written.
+            unsafe {
+                shard.set_len(shard_len);
+            }
+        }
+        Ok(shards)
     }
 
     /// Decode when all `k` originals are present: re-encode the recovery shards (recovery with
@@ -774,16 +800,8 @@ mod striped {
         }
 
         // Re-encode all recovery shards from the originals, one stripe per task.
-        let mut recovery_buf = vec![0u8; m * shard_len];
-        batches.try_map_collect_vec(
-            |ranges| {
-                let ranges = byte_ranges(shard_len, ranges);
-                let groups = stripe_columns(&mut recovery_buf, shard_len, &ranges);
-                ranges.into_iter().zip(groups)
-            },
-            |(range, out)| encode_recovery_into(k, m, range, &original_refs, out),
-        )?;
-        let recovery_refs: Vec<&[u8]> = recovery_buf.chunks_exact(shard_len).collect();
+        let recoveries = encode_recovery(batches, &original_refs, m, shard_len)?;
+        let recovery_refs: Vec<_> = recoveries.iter().map(Vec::as_slice).collect();
         verify_reencoded::<H, S>(
             ctx,
             shard_digests,
@@ -824,8 +842,10 @@ mod striped {
             .filter_map(|(i, digest)| digest.is_none().then_some(i))
             .collect::<Vec<_>>();
 
-        let mut restored_originals = vec![0u8; missing_originals.len() * shard_len];
-        let mut restored_recoveries = vec![0u8; missing_recoveries.len() * shard_len];
+        let orig_bytes = missing_originals.len() * shard_len;
+        let rec_bytes = missing_recoveries.len() * shard_len;
+        let mut restored_originals = Vec::<u8>::with_capacity(orig_bytes);
+        let mut restored_recoveries = Vec::<u8>::with_capacity(rec_bytes);
 
         // Erasure coefficients depend only on the shard counts and provided indices, so every
         // stripe shares one plan.
@@ -845,11 +865,21 @@ mod striped {
             originals: &missing_originals,
             recoveries: &missing_recoveries,
         };
-        batches.try_map_collect_vec(
+
+        // Give each worker the same stripe of every missing shard.
+        let written = batches.try_map_collect_vec(
             |ranges| {
                 let ranges = byte_ranges(shard_len, ranges);
-                let original_groups = stripe_columns(&mut restored_originals, shard_len, &ranges);
-                let recovery_groups = stripe_columns(&mut restored_recoveries, shard_len, &ranges);
+                let original_groups = stripe_columns(
+                    restored_originals.spare_capacity_mut()[..orig_bytes]
+                        .chunks_exact_mut(shard_len),
+                    &ranges,
+                );
+                let recovery_groups = stripe_columns(
+                    restored_recoveries.spare_capacity_mut()[..rec_bytes]
+                        .chunks_exact_mut(shard_len),
+                    &ranges,
+                );
                 ranges
                     .into_iter()
                     .zip(original_groups.into_iter().zip(recovery_groups))
@@ -866,6 +896,17 @@ mod striped {
             |(range, out)| recover_all_into(k, m, range, provided, missing, out),
         )?;
 
+        // Check coverage across both sets of missing shards.
+        assert_eq!(written.into_iter().sum::<usize>(), orig_bytes + rec_bytes);
+
+        // SAFETY: write_tile counts only the disjoint prefixes it initialized in these buffers.
+        // The sum can reach their combined size only if both were initialized in full.
+        unsafe {
+            restored_originals.set_len(orig_bytes);
+            restored_recoveries.set_len(rec_bytes);
+        }
+
+        // Put provided and reconstructed originals back in shard order.
         let mut original_refs: Vec<&[u8]> = vec![&[]; k];
         for &(idx, shard) in &provided_originals {
             original_refs[idx] = shard;
@@ -1359,7 +1400,6 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Buf as _;
     use commonware_codec::{Decode as _, Encode, MaxEncodeSize, varint::UInt};
     use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_invariants::minifuzz;
@@ -2011,6 +2051,20 @@ mod tests {
     }
 
     #[test]
+    fn test_encoded_shards_own_their_payloads() {
+        // A queued shard must not keep any sibling's payload alive.
+        let data = Bytes::from(vec![42; 4096]);
+        let (_, chunks) = RS::encode(&counts(50, 17), data, &STRATEGY).unwrap();
+        for chunk in &chunks {
+            assert!(
+                chunk.shard.is_unique(),
+                "shard {} shares its payload",
+                chunk.index
+            );
+        }
+    }
+
+    #[test]
     fn test_parallel_encode_matches_sequential() {
         let total = 24u16;
         let min = 8u16;
@@ -2145,46 +2199,30 @@ mod tests {
                 }
                 let originals: Vec<&[u8]> = originals_buf.chunks(shard_len).collect();
 
-                // Encode each stripe into its column slices of the shared buffer.
-                let mut striped_recovery = vec![0u8; m * shard_len];
-                let results = strategy
+                // At most four balanced stripes share the complete blocks. Even the shortest
+                // stripe in the largest case must span several tiles.
+                let shortest = shard_len / SHARD_CHUNK_BYTES / 4 * SHARD_CHUNK_BYTES;
+                tiled |= striped::tiles(k, m, 0..shortest).count() > 1;
+                let striped_recovery = strategy
                     .try_run_batches(
                         shard_len / SHARD_CHUNK_BYTES,
                         NZUsize!(MIN_STRIPE_BYTES / SHARD_CHUNK_BYTES),
                         SHARD_CHUNK_BYTES * (k + m),
                         |batches| {
-                            batches.try_map_collect_vec(
-                                |ranges| {
-                                    let ranges = striped::byte_ranges(shard_len, ranges);
-                                    tiled |= ranges.iter().any(|range| {
-                                        striped::tiles(k, m, range.clone()).count() > 1
-                                    });
-                                    let groups = striped::stripe_columns(
-                                        &mut striped_recovery,
-                                        shard_len,
-                                        &ranges,
-                                    );
-                                    ranges.into_iter().zip(groups)
-                                },
-                                |(range, out)| {
-                                    striped::encode_recovery_into(k, m, range, &originals, out)
-                                },
-                            )
+                            assert!(!batches.is_whole(), "must split into stripes");
+                            striped::encode_recovery(batches, &originals, m, shard_len)
                         },
                     )
                     .unwrap();
-                assert!(results.len() >= 2, "must split into stripes");
 
-                // A single full-width encode must produce the identical recovery buffer.
+                // A single full-width encode must produce identical recovery shards.
+                assert_eq!(striped_recovery.len(), m);
                 let mut encoder = Encoder::new(k, m, shard_len).unwrap();
                 for original in &originals {
                     encoder.add_original_shard(original).unwrap();
                 }
                 let encoding = encoder.encode().unwrap();
-                for (actual, expected) in striped_recovery
-                    .chunks_exact(shard_len)
-                    .zip(encoding.recovery_iter())
-                {
+                for (actual, expected) in striped_recovery.iter().zip(encoding.recovery_iter()) {
                     assert_eq!(actual, expected);
                 }
             }
@@ -2907,7 +2945,7 @@ mod tests {
 
         // Re-encode the data
         let mut encoder = Encoder::new(min as usize, m as usize, shard_size).unwrap();
-        for shard in padded.chunks(shard_size) {
+        for shard in &padded {
             encoder.add_original_shard(shard).unwrap();
         }
         let recovery_result = encoder.encode().unwrap();
@@ -2922,8 +2960,7 @@ mod tests {
         }
 
         // Build malicious shards
-        let mut malicious_shards: Vec<Vec<u8>> =
-            padded.chunks(shard_size).map(|s| s.to_vec()).collect();
+        let mut malicious_shards = padded;
         malicious_shards.extend(recovery_shards);
 
         // Build malicious tree
@@ -2978,14 +3015,14 @@ mod tests {
         // Corrupt one canonical padding byte while keeping payload unchanged.
         let pad_shard = payload_end / shard_len;
         let pad_offset = payload_end % shard_len;
-        padded[pad_shard * shard_len + pad_offset] = 0xAA;
+        padded[pad_shard][pad_offset] = 0xAA;
 
         let mut encoder = Encoder::new(k, m, shard_len).unwrap();
-        for shard in padded.chunks(shard_len) {
+        for shard in &padded {
             encoder.add_original_shard(shard).unwrap();
         }
         let recovery = encoder.encode().unwrap();
-        let mut shards: Vec<Vec<u8>> = padded.chunks(shard_len).map(|s| s.to_vec()).collect();
+        let mut shards = padded;
         shards.extend(recovery.recovery_iter().map(|s| s.to_vec()));
 
         let mut builder = Builder::<Sha256>::new(total as usize);
@@ -3436,7 +3473,7 @@ mod tests {
         let width = 2 * MIN_STRIPE_BYTES + 2;
         let data = vec![0x5A; k * width - u32::SIZE - 1];
         let canonical_width = canonical_shard_len(data.len(), k);
-        let base = prepare_data(data.as_slice(), k, canonical_width);
+        let base = prepare_data(data.as_slice(), k, canonical_width).concat();
         assert_eq!(canonical_width, width);
         assert_eq!(base.last(), Some(&0));
         for scenario in ["length_too_large", "length_max", "padding", "width", "root"] {
@@ -3560,5 +3597,29 @@ mod tests {
             ));
         }
         assert_eq!(read_data_len(&[&prefix[..1], &prefix[1..]]).unwrap(), 0);
+    }
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn test_shard_buffers() {
+        // A chained payload crosses shard boundaries and leaves one byte of padding.
+        let config = counts(4, 2);
+        let data = b"payload";
+        let input = (&data[..3]).chain(&data[3..]);
+        let (root, shards) = RS::encode(&config, input, &Sequential).unwrap();
+        assert_eq!(&shards[0].shard[..], b"\x00\x00\x00\x07pa");
+        assert_eq!(&shards[1].shard[..], b"yload\x00");
+
+        // Exercise re-encoding, mixed reconstruction and recovery from parity alone.
+        let checked = shards
+            .iter()
+            .map(|shard| RS::check(&config, &root, shard.index, shard, &Sequential).unwrap())
+            .collect::<Vec<_>>();
+        for pair in checked.windows(2) {
+            assert_eq!(
+                RS::decode(&config, &root, pair.iter(), &Sequential).unwrap(),
+                data
+            );
+        }
     }
 }

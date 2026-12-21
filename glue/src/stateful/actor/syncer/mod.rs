@@ -9,7 +9,7 @@ use commonware_consensus::{
     simplex::{
         marshal::{
             Identifier,
-            core::{CommitmentFallback, Floor, Mailbox as MarshalMailbox, Processed, Variant},
+            core::{Floor, Mailbox as MarshalMailbox, Processed, Variant},
         },
         types::Finalization,
     },
@@ -26,7 +26,7 @@ mod actor;
 pub(crate) use actor::{Config, Syncer};
 
 pub(crate) mod mailbox;
-pub(crate) use mailbox::Mailbox;
+pub(crate) use mailbox::{Mailbox, UpdateOutcome};
 
 mod plan;
 pub use plan::SyncPlan;
@@ -114,99 +114,80 @@ pub struct Artifact<E, A>
 where
     A: Application<E>,
 {
-    /// The database handle set.
+    /// The owned database set produced by sync.
     pub databases: A::Databases,
     /// Anchor of the block reflected by `databases`.
     pub anchor: Anchor<BlockDigest<A, E>>,
 }
 
-impl<E, A> Clone for Artifact<E, A>
-where
-    A: Application<E>,
-{
-    fn clone(&self) -> Self {
-        Self {
-            databases: self.databases.clone(),
-            anchor: self.anchor,
-        }
-    }
-}
-
 /// Returns the block state sync starts from.
 ///
-/// This is the block of `finalization` unless marshal's processed position has passed it, in
-/// which case it is the block backing marshal's current processed height: marshal does not
-/// redeliver blocks at or below that height, so starting lower would leave a gap. Panics if
-/// marshal cannot return its processed position or the floor block.
+/// Start at the selected floor or at the block backing later durable progress.
+/// Marshal never redelivers a processed block. If it stops before confirming
+/// the anchor, return `None` so the persisted plan can resume on restart.
 pub(crate) async fn resolve<S, V, N>(
     marshal: &MarshalMailbox<S, V, N>,
     floor: Floor,
     finalization: &Finalization<S, V::Commitment>,
-) -> Digested<V::ApplicationBlock>
+) -> Option<Digested<V::ApplicationBlock>>
 where
     S: Verifier,
     V: Variant,
     N: Array,
 {
-    // Marshal skips a startup floor whose round its durable round floor covers. That floor's
-    // block may be pruned, so a local wait for it could hang. Resolve from marshal's current
-    // position, since a live floor may also have pruned the startup snapshot's anchor.
-    if floor.processed().is_some() && floor.cutoff().covers(finalization.round()) {
-        let (processed, anchor) = marshal
-            .get_anchor()
-            .await
-            .expect("marshal must report the processed position it started with");
-
-        // Prefer the selected floor when it is the retained successor, so its delivery skips
-        // application hooks. A `Processed::Absent` anchor already holds the floor.
-        if let Processed::Block(height) = processed
-            && let Some(block) = marshal.get_block(Identifier::Height(height.next())).await
-            && V::commitment(&block) == finalization.proposal.payload
-        {
-            V::into_shared(block)
-        } else {
-            V::into_shared(anchor)
-        }
+    // The startup snapshot precedes installation. Marshal can settle the selection
+    // without ever obtaining its block if later evidence proves it was processed.
+    let round = finalization.round();
+    let floor = if floor.cutoff().covers(round) {
+        floor
     } else {
-        // Marshal fetches the configured floor block itself, so wait for it without starting
-        // another fetch.
-        let selected = {
-            let block = marshal
-                .subscribe_by_commitment(finalization.proposal.payload, CommitmentFallback::Wait)
-                .await
-                .expect("marshal must yield floor block");
-            V::into_shared(block)
-        };
+        marshal
+            .wait_for_floor()
+            .await
+            .filter(|floor| floor.cutoff().covers(round))?
+    };
 
-        // A newly installed floor records its predecessor as processed, leaving the floor block
-        // for delivery.
-        match marshal.get_anchor().await {
-            Some((processed, block)) if processed.height() > selected.height() => {
-                V::into_shared(block)
-            }
-            _ => selected,
-        }
-    }
+    // Only a matching successor can put the selection ahead of the processed
+    // block. When the predecessor is absent, the successor is already the anchor.
+    let commitment = finalization.proposal.payload;
+    let selected = match floor.processed() {
+        Some(Processed::Block(height)) => marshal
+            .try_get_block(Identifier::Height(height.next()))
+            .await
+            .ok()?
+            .filter(|block| V::commitment(block) == commitment),
+        Some(Processed::Absent(_)) | None => None,
+    };
+
+    // Confirm last. A live floor can move the anchor past the selection during
+    // the lookup. A dropped reply leaves the sync plan in progress.
+    //
+    //   settled floor -> matching successor? -> live anchor -> later block
+    let (_, anchor) = marshal.get_anchor().await?;
+    let block = selected
+        .filter(|block| block.height() > anchor.height())
+        .unwrap_or(anchor);
+    Some(V::into_shared(block))
 }
 
 /// Opens the database set at the later of the block at `completed` and the block backing marshal's
 /// processed position ([`Processed::anchor`]), or at genesis when neither exists.
 ///
-/// A crash can leave databases ahead of that block or at different checkpoints. Each database is
-/// opened at the targets of that block, discarding any suffix beyond them, and the set is returned
-/// with that block as its anchor. Panics if marshal cannot return that block or a database cannot
-/// be opened at its target (for example, because corruption or excessive pruning lost it).
+/// Returns `None` if marshal drops the block lookup. A confirmed miss is fatal.
+/// A crash can leave databases ahead of the block or at different checkpoints. Each database
+/// discards any suffix past its target and panics if it cannot open at that target.
 pub(crate) async fn open<E, A, V, N>(
     context: E,
     marshal: &MarshalMailbox<A::Verifier, V, N>,
     db_config: <A::Databases as DatabaseSet<E>>::Config,
     completed: Option<Height>,
-) -> Artifact<E, A>
+) -> Option<Artifact<E, A>>
 where
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
 {
+    // Prefer the block backing marshal's processed position when it covers completion.
     let anchor = marshal.get_anchor().await;
     let height = completed
         .into_iter()
@@ -220,18 +201,20 @@ where
     } else {
         V::into_shared(
             marshal
-                .get_block(Identifier::Height(height))
+                .try_get_block(Identifier::Height(height))
                 .await
+                .ok()?
                 .expect("marshal must return completed state sync block"),
         )
     };
 
+    // Open every database at the targets of the same block.
     let processed_targets = A::sync_targets(block.inner());
     let databases = A::Databases::init(context, db_config, Some(processed_targets)).await;
-    Artifact {
+    Some(Artifact {
         databases,
         anchor: Anchor::from_block(&block),
-    }
+    })
 }
 
 #[cfg(all(test, feature = "arbitrary"))]

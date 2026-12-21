@@ -2,7 +2,7 @@
 //! without ever losing them, whichever node learns a new peer set first.
 //!
 //! Every node holds three Ed25519 keys from its start. A peer set gives each member one of them
-//! under one entry: a named SAKE V2 suite with a scheme byte, or a legacy keyed suite. Two sets of
+//! under one entry: a named SAKE V2 suite with a scheme byte, or a keyed suite. Two sets of
 //! one entry may give a node different keys, and a later set may use another entry:
 //!
 //! ```text
@@ -20,7 +20,7 @@
 #[path = "common/logged.rs"]
 mod logged;
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 use commonware_macros::test_traced;
 use commonware_p2p::{
     Address, AddressableManager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,
@@ -33,7 +33,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Admission, Entry as _, SakeCups, SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{
     NZDuration, NZU32, NZUsize, ordered::Map, sequence::FixedBytes, sync::Mutex,
@@ -65,7 +65,7 @@ const QUIET: Duration = Duration::from_secs(10);
 /// Number of keys every node holds unless a test says otherwise.
 const KEYS: usize = 3;
 
-/// Name of a node: the encoding of its key 0, so that legacy keyed suites can name it too.
+/// Name of a node: the encoding of its key 0, so that keyed suites can name it too.
 type Name = FixedBytes<32>;
 
 /// Handshake every node runs.
@@ -102,9 +102,9 @@ const fn socket(node: usize) -> SocketAddr {
 enum Kind {
     /// Named SAKE V2 suites with this scheme byte, each with the member's key.
     Named(u8),
-    /// Keyed legacy suites at SAKE V0 and CUPS V0. They name each member by its key 0.
+    /// Keyed suites at SAKE V0 and CUPS V0. They name each member by its key 0.
     V0,
-    /// Keyed legacy suites at SAKE V1 and CUPS V1.
+    /// Keyed suites at SAKE V1 and CUPS V1.
     V1,
 }
 
@@ -112,20 +112,20 @@ impl Kind {
     /// Returns the suite this entry gives node `node` with its key `index`.
     fn suite(self, node: usize, index: usize) -> Suite {
         match self {
-            Self::Named(scheme) => SakeCupsSuite::named(
+            Self::Named(scheme) => SakeCupsSuite::named::<_, _, Blake3>(
                 key(node, index).public_key(),
                 sake::X25519,
                 scheme,
                 cups::Version::V1,
             ),
-            Self::V0 => SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            Self::V0 => SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 sake::X25519,
-                sake::Legacy::V0,
+                sake::KeyedVersion::V0,
                 cups::Version::V0,
             ),
-            Self::V1 => SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            Self::V1 => SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 sake::X25519,
-                sake::Legacy::V1,
+                sake::KeyedVersion::V1,
                 cups::Version::V1,
             ),
         }
@@ -255,11 +255,12 @@ impl Net {
     /// every delivery.
     fn start(&mut self, index: usize) {
         // Build the handshake with every key the node holds. The key added last is its default.
-        let mut handshake = Sake::new(name(index), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+        let mut identity = Identity::new(name(index));
         for held in &self.held[index] {
-            handshake = handshake.with(key(index, *held), sake::X25519);
+            identity = identity.with::<Blake3>(key(index, *held), sake::X25519);
         }
-        let handshake: Handshake = Cups::new(handshake);
+        let handshake: Handshake =
+            Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
 
         // Start the network.
         let context = self.context.child("node").with_attribute("index", index);
@@ -336,9 +337,9 @@ impl Net {
         let address = |member: usize| Address::Symmetric(socket(member));
         match set.kind {
             Kind::Named(scheme) => {
-                let entry = node
-                    .handshake
-                    .named(sake::X25519, scheme, cups::Version::V1);
+                let entry =
+                    node.handshake
+                        .named::<_, _, Blake3>(sake::X25519, scheme, cups::Version::V1);
                 let peers = |members: Vec<(usize, usize)>| {
                     let peers: Vec<_> = members
                         .into_iter()
@@ -356,13 +357,13 @@ impl Net {
             }
             Kind::V0 | Kind::V1 => {
                 let (sake, cups) = if set.kind == Kind::V0 {
-                    (sake::Legacy::V0, cups::Version::V0)
+                    (sake::KeyedVersion::V0, cups::Version::V0)
                 } else {
-                    (sake::Legacy::V1, cups::Version::V1)
+                    (sake::KeyedVersion::V1, cups::Version::V1)
                 };
-                let entry = node
-                    .handshake
-                    .keyed::<ed25519::PublicKey, _>(sake::X25519, sake, cups);
+                let entry =
+                    node.handshake
+                        .keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake, cups);
                 let peers = |members: Vec<(usize, usize)>| {
                     let peers: Vec<_> = members
                         .into_iter()
@@ -1234,6 +1235,7 @@ async fn behind_dials_ahead(context: deterministic::Context, change: Change) {
     let since = net.mark();
     net.register(1, &newer, &[]);
     net.moved(since, &old, &new).await;
+    net.exchange(1, &[0, 1]).await;
     net.quiet(0, 1).await;
     assert_eq!(net.dials(0, 0, 1), [], "node 0 must never dial node 1");
 }
@@ -1286,6 +1288,7 @@ async fn ahead_falls_back(context: deterministic::Context, change: Change, refus
     let since = net.mark();
     net.register(1, &newer, &[0]);
     net.moved(since, &old, &new).await;
+    net.exchange(1, &[0, 1]).await;
     net.quiet(0, 1).await;
     assert_eq!(net.dials(0, 1, 0), [], "node 1 must never dial node 0");
 }
@@ -1533,11 +1536,11 @@ fn nodes_that_track_the_same_sets_settle() {
     });
 }
 
-/// Checks legacy suites alone: sets 0 and 1 register one keyed SAKE V1
+/// Checks keyed suites alone: sets 0 and 1 register one keyed SAKE V1
 /// suite, so each peer has one candidate pair. Linked nodes never dial again, and a listener
 /// admits nothing while it holds a link.
 #[test_traced]
-fn legacy_suites_alone_dial_once() {
+fn keyed_suites_alone_dial_once() {
     run(|context| async move {
         let mut net = Net::new(&context, 2, 4);
         net.start_all();
@@ -1609,12 +1612,12 @@ fn external_dial_under_the_admitted_pair_authenticates() {
     });
 }
 
-/// Checks that a listener decides on a legacy dial before it sends the SynAck. Node 0 holds a V0
+/// Checks that a listener decides on a keyed dial before it sends the SynAck. Node 0 holds a V0
 /// link with node 1 and registers set 1, which gives both nodes V1, so only the V1 pair ranks ahead
 /// of the link. A redundant V0 dial of node 1 is refused with no SynAck and the link stays. Once
 /// node 1 registers set 1 the link moves to V1 once.
 #[test_traced]
-fn redundant_legacy_dial_is_refused_before_the_synack() {
+fn redundant_keyed_dial_is_refused_before_the_synack() {
     run(|context| async move {
         let (mut net, newer, linked) = v0_link_with_v1_ahead(&context).await;
         let (old, new) = (
@@ -1771,6 +1774,7 @@ async fn claims_do_not_stop_the_fallback(context: deterministic::Context, change
     let since = net.mark();
     net.register(1, &newer, &[0]);
     net.moved(since, &old, &new).await;
+    net.exchange(1, &[0, 1]).await;
     net.quiet(0, 1).await;
     assert_eq!(net.dials(0, 1, 0), [], "node 1 must never dial node 0");
 }

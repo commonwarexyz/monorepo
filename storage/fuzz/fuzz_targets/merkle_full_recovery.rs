@@ -25,12 +25,9 @@ use commonware_storage_fuzz::{
     bounded_buffer, bounded_items, bounded_nonzero_rate, bounded_page_cache_size,
     bounded_page_size, faulted_recovery,
 };
-use commonware_utils::{Entropy, NZU64, Probability, sync::RwLock};
+use commonware_utils::{Entropy, NZU64, Probability};
 use libfuzzer_sys::fuzz_target;
-use std::{
-    num::{NonZeroU16, NonZeroUsize},
-    sync::Arc,
-};
+use std::num::{NonZeroU16, NonZeroUsize};
 
 /// Data size for leaves.
 const DATA_SIZE: usize = 32;
@@ -136,7 +133,7 @@ async fn run_operations<F: MerkleFamily>(
     mut merkle: Merkle<F>,
     hasher: &StandardHasher<Sha256>,
     operations: &[MerkleOperation],
-    faults: &Arc<RwLock<deterministic::FaultConfig>>,
+    faults: &deterministic::storage::Oracle,
     op_faults: &deterministic::FaultConfig,
     prune_faults: &deterministic::FaultConfig,
 ) -> ExpectedBounds {
@@ -249,9 +246,9 @@ async fn run_operations<F: MerkleFamily>(
                 if safe_loc > current_pruned {
                     // Remove faults are armed only around the prune drive, so the journal
                     // prune inside can fail after removing only some blobs.
-                    *faults.write() = prune_faults.clone();
+                    faults.set_config(prune_faults.clone());
                     let result = merkle.prune(Location::new(safe_loc)).await;
-                    *faults.write() = op_faults.clone();
+                    faults.set_config(op_faults.clone());
                     match result {
                         Err(_) => {
                             // The error is opaque: the prune may have failed before its
@@ -291,9 +288,9 @@ async fn run_operations<F: MerkleFamily>(
                 if leaves != 0 && current_pruned < leaves {
                     // Same remove-fault window as PruneToLoc: prune_all is a prune to the
                     // current leaf count.
-                    *faults.write() = prune_faults.clone();
+                    faults.set_config(prune_faults.clone());
                     let result = merkle.prune_all().await;
-                    *faults.write() = op_faults.clone();
+                    faults.set_config(op_faults.clone());
                     match result {
                         Err(_) => {
                             // The same conservative ceiling as PruneToLoc: a torn remove can
@@ -387,7 +384,7 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
             .await
             .expect("initial merkle init failed");
 
-            let storage_fault_cfg = ctx.storage_fault_config();
+            let oracle = ctx.storage();
             let op_faults = deterministic::FaultConfig {
                 sync_rate: Some(sync_failure_rate),
                 write_rate: Some(write_config),
@@ -397,13 +394,13 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 remove_rate: Some(remove_rate),
                 ..op_faults.clone()
             };
-            *storage_fault_cfg.write() = op_faults.clone();
+            oracle.set_config(op_faults.clone());
 
             run_operations(
                 merkle,
                 &hasher,
                 &operations,
-                &storage_fault_cfg,
+                &oracle,
                 &op_faults,
                 &prune_faults,
             )
@@ -437,7 +434,8 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
     // Phase 2: Recover and verify consistency
     let runner = deterministic::Runner::from(checkpoint);
     runner.start(|ctx| async move {
-        *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+        ctx.storage()
+            .set_config(deterministic::FaultConfig::default());
 
         let hasher = StandardHasher::<Sha256>::new(ForwardFold);
         let merkle = Merkle::<F>::init(

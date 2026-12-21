@@ -24,12 +24,11 @@ use commonware_storage_fuzz::{
     bounded_buffer, bounded_items, bounded_nonzero_rate, bounded_page_cache_size,
     bounded_page_size, faulted_recovery,
 };
-use commonware_utils::{Entropy, Probability, sync::RwLock};
+use commonware_utils::{Entropy, Probability};
 use libfuzzer_sys::fuzz_target;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
-    sync::Arc,
 };
 
 /// Item size for queue entries (32 bytes like a hash digest).
@@ -94,8 +93,8 @@ struct FuzzInput {
 /// Tracking state for verifying recovery.
 ///
 /// Note: Reader ack state is NOT persisted. On restart, `ack_floor` equals
-/// `journal.bounds().start` (the pruning boundary). Items that were acked
-/// in-memory but not pruned will be re-delivered.
+/// `journal.bounds().start`, the start of the oldest retained section. Items that
+/// were acked in memory but whose section was not removed will be re-delivered.
 #[derive(Debug, Clone)]
 struct RecoveryState {
     /// Items that were successfully enqueued or committed (position -> value).
@@ -118,8 +117,8 @@ struct RecoveryState {
     /// they move to `committed`.
     uncommitted: BTreeMap<u64, u8>,
 
-    /// Blob-aligned pruning boundary established by the last successful Sync.
-    /// Recovery reports this boundary as the ack floor.
+    /// Start of the oldest section retained after the last successful Sync.
+    /// Recovery reports this position as the ack floor.
     synced_boundary: u64,
 
     /// Whether we observed a mutable storage error during the operation phase.
@@ -189,9 +188,9 @@ impl RecoveryState {
         self.current_ack_floor = ack_floor;
     }
 
-    /// Record the boundary pruned by a successful Sync, mirroring the journal's
-    /// clamp: the target blob is capped to the tail blob, boundaries are
-    /// blob-aligned, and the boundary never regresses.
+    /// Record the start of the oldest section retained after a successful Sync,
+    /// mirroring the journal's removal: the target section is capped to the tail
+    /// section, and the retained start never regresses.
     fn sync_succeeded(&mut self, ack_floor: u64, size: u64, items_per_section: u64) {
         let min_blob = (ack_floor / items_per_section).min(size / items_per_section);
         self.synced_boundary = self.synced_boundary.max(min_blob * items_per_section);
@@ -284,7 +283,7 @@ async fn run_operations(
     mut reader: Reader<deterministic::Context, Vec<u8>>,
     operations: &[QueueOperation],
     items_per_section: u64,
-    faults: &Arc<RwLock<deterministic::FaultConfig>>,
+    faults: &deterministic::storage::Oracle,
     op_faults: &deterministic::FaultConfig,
     sync_faults: &deterministic::FaultConfig,
 ) -> RecoveryState {
@@ -308,7 +307,7 @@ async fn apply_operations(
     reader: &mut Reader<deterministic::Context, Vec<u8>>,
     operations: &[QueueOperation],
     items_per_section: u64,
-    faults: &Arc<RwLock<deterministic::FaultConfig>>,
+    faults: &deterministic::storage::Oracle,
     op_faults: &deterministic::FaultConfig,
     sync_faults: &deterministic::FaultConfig,
 ) -> RecoveryState {
@@ -479,9 +478,9 @@ async fn apply_operations(
                 // Remove faults are armed only around the Sync drive: its internal prune is
                 // the only remove site, and a failed removal strands a partially pruned image
                 // for recovery to observe.
-                *faults.write() = sync_faults.clone();
+                faults.set_config(sync_faults.clone());
                 let result = queue.sync().await;
-                *faults.write() = op_faults.clone();
+                faults.set_config(op_faults.clone());
                 match result {
                     Ok(queue) => {
                         // sync = commit + prune, so success means ALL
@@ -668,12 +667,13 @@ async fn verify_recovery(
         state.max_recovered_size()
     );
 
-    // Recovery reports ack_floor = journal.bounds().start (the pruning boundary),
-    // and with every operation successful the only prunes are from Syncs, so the
-    // recovered floor must equal the boundary the last successful Sync established.
+    // Recovery reports ack_floor = journal.bounds().start, the start of the oldest
+    // retained section, and with every operation successful the only prunes are from
+    // Syncs, so the recovered floor must equal the section start the last successful
+    // Sync established.
     assert_eq!(
         ack_floor, state.synced_boundary,
-        "recovered ack_floor diverged from the boundary pruned by the last successful sync"
+        "recovered ack_floor must equal the section start established by the last successful sync"
     );
 
     verify_recovered_items(&mut reader, state, size, ack_floor).await;
@@ -728,8 +728,8 @@ fn fuzz(input: FuzzInput) {
                 remove_rate: Some(remove_rate),
                 ..op_faults.clone()
             };
-            let faults = ctx.storage_fault_config();
-            *faults.write() = op_faults.clone();
+            let faults = ctx.storage();
+            faults.set_config(op_faults.clone());
 
             run_operations(
                 queue,
@@ -765,7 +765,8 @@ fn fuzz(input: FuzzInput) {
     let runner = deterministic::Runner::from(checkpoint);
     runner.start(|ctx| async move {
         // Disable fault injection for recovery verification
-        *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+        ctx.storage()
+            .set_config(deterministic::FaultConfig::default());
 
         let queue_cfg = Config {
             partition: partition_name,

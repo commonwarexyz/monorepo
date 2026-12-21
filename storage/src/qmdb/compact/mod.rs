@@ -22,7 +22,7 @@
 //! decoded. An entry the journal cannot decode, or a selected entry whose commit fails to decode,
 //! fails the open with [`Error::Journal`](crate::qmdb::Error::Journal). A selected entry that
 //! decodes but cannot rebuild fails it with
-//! [`Error::DataCorrupted`](crate::qmdb::Error::DataCorrupted). Each retained witness also
+//! [`Error::DataCorrupted`](crate::qmdb::Error::DataCorrupted). Each readable witness also
 //! serves compact sync at its size without retaining historical operations. A compact-sync
 //! import is journaled by its first apply or durability operation, which replaces the
 //! partition's previous witnesses without decoding them.
@@ -47,9 +47,7 @@ mod witness;
 
 use crate::journal::contiguous::variable;
 use commonware_parallel::Strategy;
-#[commonware_macros::stability(ALPHA)]
-pub use db::Snapshot;
-pub use db::{Db, MerkleizedBatch, UnmerkleizedBatch, initial_root};
+pub use db::{Db, MerkleizedBatch, Snapshot, UnmerkleizedBatch, initial_root};
 pub use operation::Operation;
 pub(in crate::qmdb) use operation::sealed;
 
