@@ -2835,6 +2835,7 @@ name = "commonware-p2p-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
+ "commonware-actor",
  "commonware-codec",
  "commonware-cryptography",
  "commonware-macros",
