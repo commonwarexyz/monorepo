@@ -13,6 +13,7 @@ use crate::{
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
+use commonware_runtime::Error as RuntimeError;
 use commonware_utils::{futures::try_join_all, range::contains_cyclic};
 use core::{
     borrow::Borrow,
@@ -205,7 +206,10 @@ where
         &self,
         writes: &[W],
         deletes: &[D],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, K, V, C, I, H, N, S, W, D> {
+    ) -> impl Future<Output = Result<(), RuntimeError>>
+    + Send
+    + 'static
+    + use<F, E, K, V, C, I, H, N, S, W, D> {
         let creates = writes
             .iter()
             .map(Borrow::borrow)
@@ -483,6 +487,8 @@ mod test {
         },
         translator::{OneCap, TwoCap},
     };
+    use bytes::Bytes;
+    use commonware_codec::Read;
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_macros::boxed;
     use commonware_parallel::Sequential;
@@ -2015,6 +2021,13 @@ mod test {
             self.inner.read_many(positions).await
         }
 
+        async fn read_many_encoded(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Result<Vec<Bytes>, JournalError> {
+            self.inner.read_many_encoded(positions).await
+        }
+
         fn try_read_sync(&self, position: u64) -> Option<Self::Item> {
             self.inner.try_read_sync(position)
         }
@@ -2029,14 +2042,14 @@ mod test {
         fn prefetch(
             &self,
             positions: &[u64],
-        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+        ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<C> {
             self.inner.prefetch(positions)
         }
 
         fn prefetch_dense(
             &self,
             positions: &[u64],
-        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+        ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<C> {
             self.state.dense.lock().extend_from_slice(positions);
             self.inner.prefetch_dense(positions)
         }
@@ -2051,6 +2064,18 @@ mod test {
             JournalError,
         > {
             self.inner.replay(range, buffer, read_options).await
+        }
+
+        async fn replay_encoded(
+            &self,
+            range: Range<u64>,
+            buffer: NonZeroUsize,
+            read_options: ReadOptions,
+            visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+        ) -> Result<(), JournalError> {
+            self.inner
+                .replay_encoded(range, buffer, read_options, visit)
+                .await
         }
     }
 
@@ -2151,7 +2176,7 @@ mod test {
     fn test_floor_prefetch_passes_the_requested_window_to_dense_prefetch() {
         deterministic::Runner::default().start(|context| async move {
             let (db, locs, state) = make_db(context, 6, Mode::Error).await;
-            db.prefetch_floor(locs[1], 2).await;
+            db.prefetch_floor(locs[1], 2).await.unwrap();
             assert_eq!(*state.dense.lock(), [*locs[1], *locs[2]]);
             assert!(state.completed.lock().is_empty());
             assert!(!state.error_seen.load(Ordering::SeqCst));

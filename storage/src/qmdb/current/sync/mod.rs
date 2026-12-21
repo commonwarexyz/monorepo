@@ -38,6 +38,7 @@ use crate::{
         },
         current::{db, grafting},
         metrics::Metrics as AnyMetrics,
+        operation::KeyConfig,
         sync::{Database, DatabaseConfig as Config, Hooks, Request, source},
     },
     translator::Translator,
@@ -90,7 +91,7 @@ where
     H: Hasher,
     J: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     // Match the startup layout, which opens the Any layer under `any`.
     let any_context = context.child("any");
@@ -204,7 +205,7 @@ where
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     type Family = F;
     type Context = E;
@@ -253,7 +254,7 @@ where
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     async fn from_sync_result(
         context: E,

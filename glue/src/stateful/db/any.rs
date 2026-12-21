@@ -10,7 +10,7 @@ use crate::stateful::db::{
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
-use commonware_runtime::Handle;
+use commonware_runtime::{Error as RuntimeError, Handle};
 use commonware_storage::{
     Context,
     index::{Ordered as OrderedIndex, Unordered as UnorderedIndex},
@@ -315,7 +315,7 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         let bounds = batch.bounds();
         Db::prefetch_floor(
             self,
@@ -370,7 +370,7 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         let bounds = batch.bounds();
         Db::prefetch_floor(
             self,
@@ -584,7 +584,7 @@ mod tests {
             // With only its keys prefetched, the child reads its floor candidates from storage.
             cache.clear();
             let prefetch = reader.read().await.unwrap().prefetch(&child_keys);
-            prefetch.await;
+            prefetch.await.unwrap();
             let before = misses();
             drop(
                 crate::stateful::db::Unmerkleized::merkleize(child())
@@ -600,8 +600,10 @@ mod tests {
             // the operations the parent's raise passed do not exhaust the budget first.
             cache.clear();
             let prefetch = reader.read().await.unwrap().prefetch(&child_keys);
-            prefetch.await;
-            Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent).await;
+            prefetch.await.unwrap();
+            Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent)
+                .await
+                .unwrap();
             let before = misses();
             drop(
                 crate::stateful::db::Unmerkleized::merkleize(child())
@@ -610,9 +612,20 @@ mod tests {
             );
             assert_eq!(misses(), before, "a prefetched floor raise must not miss");
 
+            // Evict the floor pages and fail the reads that would warm them.
+            cache.clear();
+            context
+                .storage()
+                .set_read_rate(Some(commonware_utils::probability!(1.0)));
+            let result = Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent).await;
+            context.storage().set_read_rate(None);
+            assert!(matches!(result, Err(RuntimeError::Io(_))), "{result:?}");
+
             // A closed database skips the prefetch.
             drop(db);
-            Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent).await;
+            Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent)
+                .await
+                .unwrap();
         });
     }
 

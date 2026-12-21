@@ -99,7 +99,7 @@ fn upgrader(signer: ed25519::PrivateKey) -> SakeCups<ed25519::PublicKey, ChaCha2
 fn suite() -> SakeCupsSuite {
     SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
         sake::X25519,
-        sake::Legacy::V1,
+        sake::KeyedVersion::V1,
         cups::Version::V1,
     )
 }

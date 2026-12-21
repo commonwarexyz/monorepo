@@ -198,8 +198,8 @@ impl<B: Blob> Sealed<B> {
     }
 
     /// Read the pages covering the `(offset, len)` byte ranges (ascending by offset) into the page
-    /// cache ahead of their first read. Returns how many pages were read from the blob. The count
-    /// excludes pages already cached and pages joined from another reader's read of them.
+    /// cache ahead of their first read. Returns the number of valid pages this call fetched from
+    /// the blob. Cache hits and pages from reads already in progress do not count.
     ///
     /// Each call considers at most half of the page cache's Main capacity (at least one page),
     /// starting at the lowest offsets. This limit includes resident pages and pages already
@@ -211,11 +211,12 @@ impl<B: Blob> Sealed<B> {
     /// alongside the pages it admits in the meantime. A concurrent prune can keep pages out of
     /// the cache after the warm has selected them.
     ///
-    /// A page that fails validation, or that a failed read never supplies, is not cached. A
-    /// failed read does not stop the others. Once every read finishes, the error includes how
-    /// many valid pages the warm read. A read that joins a failed read of the warm's fails with it.
-    /// Dropping the future releases the reads it joined. A read it started still completes if
-    /// another reader joined it.
+    /// Only valid pages enter the cache. If a read fails, this call waits for the remaining
+    /// reads and returns an error with the count of valid pages it fetched.
+    ///
+    /// Dropping this future releases its share of each read. Readers that joined its batch
+    /// keep polling only until they get their pages or an error. A later failure in the batch
+    /// does not affect them.
     pub async fn warm(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
         self.view().warm(ranges).await
     }

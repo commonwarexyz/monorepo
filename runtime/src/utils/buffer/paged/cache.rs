@@ -22,7 +22,7 @@
 //! its own batch reads as expected entries, and marks each page it joins expected as it arrives.
 //! A warm for a single read ([Expectation::Once]) leaves a page it joins as its source cached
 //! it, and caches it again as an expected entry only if it was evicted before the warm received
-//! it. Other readers join a warm's batch like any other, and take its error if it fails.
+//! it. A reader that joins the batch can finish as soon as it receives the pages it selected.
 //!
 //! A reader joins everything it needs before driving any of it, examining its misses over a few
 //! holds of the cache's write lock and registering its own batch only at the end of the last
@@ -1267,12 +1267,10 @@ impl CacheRef {
     /// of the write lock, like the misses of [Self::read_after_misses]. Resident ones are
     /// marked as `expectation` selects, without recording use.
     ///
-    /// Pages another reader is fetching, alone or in a batch, are joined rather than read again.
-    /// The warm waits on each like any reader, so the read completes even if the reader that
-    /// started it cancels. For a read soon, each joined page is marked the same way as it arrives.
-    /// For a single read it is not marked, since the read that supplied it either requested it or
-    /// was another warm's. If it was evicted after its source cached it, the warm caches it again
-    /// from the bytes it received.
+    /// The warm joins reads in progress and waits for its selected pages even if the original
+    /// reader cancels. For a read soon, it marks each valid page the same way on arrival. For a
+    /// single read it does not mark the page, since the read that supplied it either requested
+    /// it or was another warm's. It caches the page again if it was evicted in the meantime.
     ///
     /// The remaining pages form one batch with a separate range per page. Readers can
     /// join the batch and use each page as it arrives. The warm waits for the batch to end,

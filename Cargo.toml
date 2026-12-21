@@ -51,6 +51,7 @@ members = [
     "examples/chat",
     "examples/estimator",
     "examples/log",
+    "examples/multilog",
     "examples/upgrade",
 
     # Fuzz builds

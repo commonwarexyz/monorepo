@@ -7,8 +7,8 @@
 //! ```text
 //!   name (32 bytes)            address          suite
 //!   ------------------------   --------------   -----------------------------------------------
-//!   A  its Ed25519 key         127.0.0.1:9000   Legacy       named by its key, SAKE V0, CUPS V0
-//!   B  its Ed25519 key         127.0.0.1:9001   Current      named by its key, SAKE V1, CUPS V1
+//!   A  its Ed25519 key         127.0.0.1:9000   V0           named by its key, SAKE V0, CUPS V0
+//!   B  its Ed25519 key         127.0.0.1:9001   V1           named by its key, SAKE V1, CUPS V1
 //!   C  its Ed25519 key         127.0.0.1:9002   PostQuantum  label for its ML-DSA-65 key, CUPS V1
 //!   D  hash of its ML-DSA key  127.0.0.1:9003   PostQuantum  label for its ML-DSA-65 key, CUPS V1
 //! ```
@@ -25,14 +25,14 @@
 //! dialer's name from the first frame and accepts a suite that a peer set it still tracks
 //! registers for that name. Under SAKE V2 the first frame also carries the scheme byte and hashes
 //! of both keys, so the listener finds the dialer's key among the suites tracked sets register for
-//! that name and byte, and its own among the keys it holds, and verifies the Syn once. Only legacy
-//! V0 and V1 suites are checked in order:
+//! that name and byte, and its own among the keys it holds, and verifies the Syn once. For V0 and
+//! V1 the listener checks keyed suites in order.
 //!
 //! ```text
 //!   dialer                                   listener
 //!     | suite = latest set[listener]            |
 //!     |-- name, byte, key hashes under V2 ---->| V2: find both keys by byte and hash
-//!     |-- Syn -------------------------------->| V2: verify once (V0/V1: try legacy suites in order)
+//!     |-- Syn -------------------------------->| V2: verify once (V0/V1: try suites in order)
 //!     |<------------------------------ SynAck --|
 //!     |-- Ack -------------------------------->|
 //! ```
@@ -46,8 +46,8 @@
 mod common;
 
 use common::{
-    Closed, Keyed, Recorded, Stock, Suite, Used, current_entry, current_suite, legacy_entry,
-    legacy_suite, port, post_quantum_entry, post_quantum_suite, replaced, rollout, stock, wait_for,
+    Closed, Keyed, Recorded, Stock, Suite, Used, port, post_quantum_entry, post_quantum_suite,
+    replaced, rollout, stock, v0_entry, v0_suite, v1_entry, v1_suite, wait_for,
 };
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{ChaCha20Poly1305, Hasher, Sha256, Signer, ed25519};
@@ -100,8 +100,8 @@ type Rollout = SakeCups<Name, ChaCha20Poly1305>;
 /// Suite a shared peer set registers for every peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
-    Legacy,
-    Current,
+    V0,
+    V1,
     PostQuantum,
 }
 
@@ -109,8 +109,8 @@ impl Level {
     /// Returns the suite of this level for `peer`.
     fn suite(self, peer: &Peer) -> Suite {
         match self {
-            Self::Legacy => legacy_suite(),
-            Self::Current => current_suite(),
+            Self::V0 => v0_suite(),
+            Self::V1 => v1_suite(),
             Self::PostQuantum => post_quantum_suite(peer.key.public_key()),
         }
     }
@@ -119,8 +119,8 @@ impl Level {
     /// post-quantum level, which does not name peers by their keys.
     fn keyed<N: Array>(self, upgrader: &SakeCups<N, ChaCha20Poly1305>) -> Option<Keyed> {
         match self {
-            Self::Legacy => Some(legacy_entry(upgrader)),
-            Self::Current => Some(current_entry(upgrader)),
+            Self::V0 => Some(v0_entry(upgrader)),
+            Self::V1 => Some(v1_entry(upgrader)),
             Self::PostQuantum => None,
         }
     }
@@ -603,16 +603,16 @@ async fn staged(
 
 /// Checks a staged rollout on a running network of shared peer sets. Every node registers the
 /// same peers under the same suites at each index. Binaries are upgraded while the sets keep the
-/// legacy suite, then new sets move every peer to the current suite and then to the post-quantum
+/// V0 suite, then new sets move every peer to the V1 suite and then to the post-quantum
 /// one. Peers 0 to 3 register each new suite before the others, and every pair keeps exchanging
 /// messages under the older set both still track:
 ///
 /// ```text
 ///   set   suite          change
-///   0     legacy         every peer on the stock upgrader
-///   1     legacy         peers 2 to 6 restart on Rollout
-///   2     legacy         peers 0 and 1 restart on Rollout
-///   3     current        peers 0 to 3 register first, then peers 4 to 6
+///   0     V0             every peer on the stock upgrader
+///   1     V0             peers 2 to 6 restart on Rollout
+///   2     V0             peers 0 and 1 restart on Rollout
+///   3     V1             peers 0 to 3 register first, then peers 4 to 6
 ///   4     post-quantum   peer 7 joins, peers 0 to 3 and 7 register first, then peers 4 to 6
 /// ```
 ///
@@ -622,7 +622,7 @@ async fn staged(
 #[test_traced]
 fn staged_rollout_keeps_peers_connected() {
     deterministic::Runner::timed(Duration::from_secs(300)).start(|context| async move {
-        // Start every peer on the stock upgrader under the legacy suite of set 0.
+        // Start every peer on the stock upgrader under the V0 suite of set 0.
         let world = World::default();
         let mut peers: Vec<Peer> = (0..7)
             .map(|index| Peer {
@@ -636,42 +636,34 @@ fn staged_rollout_keeps_peers_connected() {
         for (index, peer) in peers.iter_mut().enumerate() {
             start(&context, &world, peer, 0, index);
         }
-        track(&mut peers, 0, Level::Legacy);
+        track(&mut peers, 0, Level::V0);
         settle(&context, &world, &peers, 0).await;
 
-        // Restart peers 2 to 6 on Rollout. Set 1 keeps the legacy suite and gives their new
+        // Restart peers 2 to 6 on Rollout. Set 1 keeps the V0 suite and gives their new
         // addresses, so stock and Rollout peers connect under it.
         let since = world.used.lock().len();
         upgrade(&context, &world, &mut peers, 1, &[2, 3, 4, 5, 6]);
-        track(&mut peers, 1, Level::Legacy);
+        track(&mut peers, 1, Level::V0);
         settle(&context, &world, &peers, 1).await;
-        check(&world, &peers, since, &[Level::Legacy], &[2, 3, 4, 5, 6]);
+        check(&world, &peers, since, &[Level::V0], &[2, 3, 4, 5, 6]);
 
-        // Restart peers 0 and 1 on Rollout under set 2, still legacy.
+        // Restart peers 0 and 1 on Rollout under set 2, still V0.
         let since = world.used.lock().len();
         upgrade(&context, &world, &mut peers, 2, &[0, 1]);
-        track(&mut peers, 2, Level::Legacy);
+        track(&mut peers, 2, Level::V0);
         settle(&context, &world, &peers, 2).await;
-        check(&world, &peers, since, &[Level::Legacy], &[0, 1]);
+        check(&world, &peers, since, &[Level::V0], &[0, 1]);
 
-        // Peers 0 to 3 register set 3 and move to the current suite among themselves. Every
-        // pair still exchanges messages, under the legacy suite of set 2 when only one end
+        // Peers 0 to 3 register set 3 and move to the V1 suite among themselves. Every
+        // pair still exchanges messages, under the V0 suite of set 2 when only one end
         // registered set 3.
         let log = || (world.used.lock().len(), world.closed.lock().len());
         let (since, closes) = log();
         let among_first = |a: usize, b: usize| a < 4 && b < 4;
         for index in 0..4 {
-            register(&mut peers, index, 3, Level::Current);
+            register(&mut peers, index, 3, Level::V1);
         }
-        connected(
-            &context,
-            &world,
-            &peers,
-            &[0, 1, 2, 3],
-            since,
-            Level::Current,
-        )
-        .await;
+        connected(&context, &world, &peers, &[0, 1, 2, 3], since, Level::V1).await;
         settle(&context, &world, &peers, 3).await;
         staged(
             &context,
@@ -680,17 +672,17 @@ fn staged_rollout_keeps_peers_connected() {
             (since, closes),
             &[0, 1, 2, 3],
             among_first,
-            (&legacy_suite(), Level::Current),
+            (&v0_suite(), Level::V1),
         )
         .await;
 
-        // Peers 4 to 6 register set 3, and every pair moves to the current suite.
+        // Peers 4 to 6 register set 3, and every pair moves to the V1 suite.
         let catch_up = log();
         for index in 4..7 {
-            register(&mut peers, index, 3, Level::Current);
+            register(&mut peers, index, 3, Level::V1);
         }
         let all: Vec<_> = (0..peers.len()).collect();
-        connected(&context, &world, &peers, &all, since, Level::Current).await;
+        connected(&context, &world, &peers, &all, since, Level::V1).await;
         settle(&context, &world, &peers, 4).await;
         staged(
             &context,
@@ -699,10 +691,10 @@ fn staged_rollout_keeps_peers_connected() {
             catch_up,
             &all,
             |a, b| !among_first(a, b),
-            (&legacy_suite(), Level::Current),
+            (&v0_suite(), Level::V1),
         )
         .await;
-        check(&world, &peers, since, &[Level::Current], &[]);
+        check(&world, &peers, since, &[Level::V1], &[]);
 
         // Peer 7 joins with an ML-DSA key and no Ed25519 key. Its name is the first that does
         // not even decode as an Ed25519 key.
@@ -724,7 +716,7 @@ fn staged_rollout_keeps_peers_connected() {
         start(&context, &world, &mut peers[7], 4, 7);
 
         // Peers 0 to 3 and 7 register set 4. They move to the post-quantum suite among
-        // themselves, while peers 4 to 6 keep the current suite of set 3 with peers 0 to 3 and
+        // themselves, while peers 4 to 6 keep the V1 suite of set 3 with peers 0 to 3 and
         // do not know peer 7 yet.
         let ahead = [0, 1, 2, 3, 7];
         for index in ahead {
@@ -745,7 +737,7 @@ fn staged_rollout_keeps_peers_connected() {
             (since, closes),
             &ahead,
             among_first,
-            (&current_suite(), Level::PostQuantum),
+            (&v1_suite(), Level::PostQuantum),
         )
         .await;
 
@@ -765,14 +757,14 @@ fn staged_rollout_keeps_peers_connected() {
             catch_up,
             &all,
             |a, b| a < 7 && b < 7 && !among_first(a, b),
-            (&current_suite(), Level::PostQuantum),
+            (&v1_suite(), Level::PostQuantum),
         )
         .await;
         check(
             &world,
             &peers,
             since,
-            &[Level::Current, Level::PostQuantum],
+            &[Level::V1, Level::PostQuantum],
             &[7],
         );
 
@@ -820,13 +812,12 @@ fn peers_change_suite_without_losing_each_other() {
         for (index, peer) in peers.iter_mut().enumerate() {
             start(&context, &world, peer, 0, index);
         }
-        let current =
-            |from: usize, to: usize| (peers[from].name(), peers[to].name(), current_suite());
-        let current = [current(0, 1), current(1, 0)];
+        let v1 = |from: usize, to: usize| (peers[from].name(), peers[to].name(), v1_suite());
+        let v1 = [v1(0, 1), v1(1, 0)];
 
         // Both register the Ed25519 suite and exchange messages under it. A connection may close
         // meanwhile, when both peers dial at once.
-        track(&mut peers, 0, Level::Current);
+        track(&mut peers, 0, Level::V1);
         settle(&context, &world, &peers, 0).await;
         let closes = world.closed.lock().len();
 
@@ -853,11 +844,7 @@ fn peers_change_suite_without_losing_each_other() {
         // No handshake has completed under the new suite. The connection made under the old
         // suite stays open and carries messages both ways.
         assert!(
-            world
-                .used
-                .lock()
-                .iter()
-                .all(|entry| current.contains(entry)),
+            world.used.lock().iter().all(|entry| v1.contains(entry)),
             "peers must complete handshakes under the old suite alone"
         );
         settle(&context, &world, &peers, 1).await;
@@ -881,7 +868,7 @@ fn peers_change_suite_without_losing_each_other() {
             (&world.used, &world.closed),
             log,
             &ends,
-            &current_suite(),
+            &v1_suite(),
             new_suite,
         )
         .await;
@@ -901,12 +888,11 @@ fn peers_change_suite_without_losing_each_other() {
     });
 }
 
-/// Returns the level of shared peer set `set` on every node: set 1 the legacy level, set 2 the
-/// current one, set 3 the post-quantum one.
+/// Every peer registers the same suite for a given shared set.
 fn shared_level(set: u64) -> Level {
     match set {
-        1 => Level::Legacy,
-        2 => Level::Current,
+        1 => Level::V0,
+        2 => Level::V1,
         3 => Level::PostQuantum,
         _ => panic!("only sets 1 to 3 are shared"),
     }
@@ -1082,9 +1068,8 @@ impl Pair {
     }
 }
 
-/// Checks two connected peers on shared peer sets, where set 1 registers the legacy suite for
-/// both peers, set 2 the current one, and set 3 the post-quantum one. Each tracks three sets,
-/// and peer 0 tracks each set one step before peer 1:
+/// Two connected peers move from V0 in set 1 to V1 in set 2 and the post-quantum suite
+/// in set 3. Peer 0 tracks each new set one step before peer 1.
 ///
 /// ```text
 ///   step   peer 0 tracks   peer 1 tracks   connections
@@ -1112,21 +1097,21 @@ fn peers_one_set_apart_follow_shared_suites() {
         let pair = Pair::new(&world, &peers);
         let pairs = everyone(&pair.names);
 
-        // Step 1: both track set 1. They connect under the legacy suite and exchange messages.
+        // Step 1: both track set 1. They connect under the V0 suite and exchange messages.
         register_shared(&mut peers, 0, 1);
         register_shared(&mut peers, 1, 1);
         exchange(&context, &world, 0, &pairs).await;
         assert_eq!(pair.open(1), [1, 1]);
         pair.check_handshakes(0, &[1]);
 
-        // Step 2: peer 0 tracks set 2 and dials under the current suite, which peer 1 refuses.
-        // After two such dials no handshake has completed under the current suite, no
+        // Step 2: peer 0 tracks set 2 and dials under the V1 suite, which peer 1 refuses.
+        // After two such dials no handshake has completed under the V1 suite, no
         // connection has closed, each peer dialed under its newest suite or one both track, and
         // messages flow.
         let since = world.used.lock().len();
         let (dials, closes) = (world.dialed.lock().len(), world.closed.lock().len());
         register_shared(&mut peers, 0, 2);
-        wait_for(&context, "peer 0 must dial under the current suite", || {
+        wait_for(&context, "peer 0 must dial under the V1 suite", || {
             pair.dials(dials, 0, 2) >= 2
         })
         .await;
@@ -1135,16 +1120,13 @@ fn peers_one_set_apart_follow_shared_suites() {
         assert_eq!(world.closed.lock().len(), closes, "no connection may close");
         pair.check_dials(dials, [2, 1]);
 
-        // Step 3: peer 1 tracks set 2 and peer 0 tracks set 3. Both end with one connection
-        // under the current suite, each closing the legacy one after a handshake under it.
-        // After peer 0 dialed twice under the post-quantum suite, no handshake of the step ran
-        // under it, each peer dialed under its newest suite or one both track, and messages
-        // flow.
+        // Peer 1 tracks set 2 and peer 0 tracks set 3. Both close V0 only after the V1
+        // handshake. Peer 0's post-quantum dials must fail while peer 1 lacks set 3.
         let since = world.used.lock().len();
         let (dials, closes) = (world.dialed.lock().len(), world.closed.lock().len());
         register_shared(&mut peers, 1, 2);
         register_shared(&mut peers, 0, 3);
-        wait_for(&context, "peers must move to the current suite", || {
+        wait_for(&context, "peers must move to the V1 suite", || {
             pair.settled(2)
         })
         .await;
@@ -1178,12 +1160,12 @@ fn peers_one_set_apart_follow_shared_suites() {
 
 /// Checks two peers that start one set apart on the shared peer sets of
 /// [peers_one_set_apart_follow_shared_suites]: peer 0 tracks sets 1 to 3 and peer 1 tracks sets
-/// 1 and 2. They end with one connection under the current suite, the newest both track, and
-/// exchange messages. Two dials that cross both fail, so they may connect under the legacy suite
+/// 1 and 2. They end with one connection under the V1 suite, the newest both track, and
+/// exchange messages. Two dials that cross both fail, so they may connect under the V0 suite
 /// first and then move. Until peer 1 tracks set 3, each peer dials under the newest suite it
 /// tracks or under an older suite both track, peer 0 dials at least twice under the post-quantum
 /// suite, and no handshake completes under it. Once peer 1 tracks set 3, both end with one
-/// connection under the post-quantum suite, and the connection under the current suite closes at
+/// connection under the post-quantum suite, and the connection under the V1 suite closes at
 /// each end only after that end completed a handshake under it.
 #[test_traced]
 fn peers_one_set_apart_connect_under_the_suite_they_share() {
@@ -1197,7 +1179,7 @@ fn peers_one_set_apart_connect_under_the_suite_they_share() {
         let pairs = everyone(&pair.names);
 
         // Peer 0 tracks sets 1 to 3 and peer 1 tracks sets 1 and 2 before either connects. They
-        // end with one connection under the current suite and exchange messages, and each peer
+        // end with one connection under the V1 suite and exchange messages, and each peer
         // dials under its newest suite or one both track.
         for set in 1..=3 {
             register_shared(&mut peers, 0, set);
@@ -1205,11 +1187,9 @@ fn peers_one_set_apart_connect_under_the_suite_they_share() {
         for set in 1..=2 {
             register_shared(&mut peers, 1, set);
         }
-        wait_for(
-            &context,
-            "peers must connect under the current suite",
-            || pair.settled(2),
-        )
+        wait_for(&context, "peers must connect under the V1 suite", || {
+            pair.settled(2)
+        })
         .await;
         wait_for(
             &context,
@@ -1266,7 +1246,7 @@ fn stock_peers_move_to_new_versions() {
         let mut entries = Vec::new();
         for index in 0..keys.len() {
             let inner = stock(ed25519::PrivateKey::from_seed(index as u64));
-            entries.push((legacy_entry(&inner), current_entry(&inner)));
+            entries.push((v0_entry(&inner), v1_entry(&inner)));
             let upgrader = Recorded {
                 inner,
                 dialed: Used::<Stock>::default(),
@@ -1276,7 +1256,7 @@ fn stock_peers_move_to_new_versions() {
             let context = context.child("peer").with_attribute("index", index);
             nodes.push(launch(context, &world, upgrader, port(0, index)));
         }
-        let (v0, v1) = (legacy_suite(), current_suite());
+        let (v0, v1) = (v0_suite(), v1_suite());
         let shared = |entry: &Keyed| {
             let peers: Vec<_> = (0..keys.len())
                 .map(|index| {

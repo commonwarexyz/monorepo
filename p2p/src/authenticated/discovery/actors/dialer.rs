@@ -310,7 +310,7 @@ mod tests {
                     own: None,
                     peer: SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                 },
@@ -411,7 +411,7 @@ mod tests {
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
                             let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let metadata = Metadata::Dialer(name, ingress);
@@ -576,7 +576,7 @@ mod tests {
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
                             let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let metadata = Metadata::Dialer(name, ingress);

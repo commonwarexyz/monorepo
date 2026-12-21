@@ -28,7 +28,7 @@ enum State {
     Done,
 }
 
-/// A [crate::index::Cursor] over one translated key's values in insertion order.
+/// A [crate::index::Cursor] over one translated key's values.
 pub struct Cursor<'a, K: Ord + Copy, V, G = Gauge, C = Counter> {
     partition: &'a mut Partition<K, V>,
     index: &'a mut IndexState<G, C>,
