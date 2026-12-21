@@ -10,7 +10,8 @@ use crate::{
 };
 use core::fmt::Debug;
 
-/// Checks that an operation produces the same result on every emulated backend.
+/// Checks that an operation produces the same result on every emulated backend and returns
+/// the [`EmulatedScalar`] output.
 ///
 /// Together, [`EmulatedScalar`], [`EmulatedX86V3`], [`EmulatedX86V4C`], [`EmulatedArmV9`],
 /// and [`EmulatedNeon`] cover every lane count and algorithm path that
@@ -47,9 +48,9 @@ use core::fmt::Debug;
 ///         output[0]
 ///     }
 /// }
-/// check_consistent(|| Add);
+/// assert_eq!(check_consistent(|| Add), 3);
 /// ```
-pub fn check_consistent<O, R>(mut operation: impl FnMut() -> O)
+pub fn check_consistent<O, R>(mut operation: impl FnMut() -> O) -> R
 where
     O: Operation<EmulatedScalar, Output = R>
         + Operation<EmulatedX86V3, Output = R>
@@ -79,6 +80,7 @@ where
         expected,
         "EmulatedNeon differs from EmulatedScalar"
     );
+    expected
 }
 
 macro_rules! define_check_dispatch {
@@ -105,11 +107,10 @@ macro_rules! define_check_dispatch {
                 $(+ Operation<$native, Output = R>)*,
             R: PartialEq + Debug,
         {
-            check_consistent(|| operation);
+            let expected = check_consistent(|| operation);
             let output = crate::dispatch(operation);
             assert_eq!(
-                output,
-                crate::test_dispatch(operation),
+                output, expected,
                 "dispatched backend differs from EmulatedScalar"
             );
             output
