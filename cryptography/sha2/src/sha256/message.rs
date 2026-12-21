@@ -1,7 +1,7 @@
 //! Keep chaining words in the selected instruction layout for the life of a message.
 
 use super::{IV, check_length, compress, stream::hash_general};
-use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
+use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
 #[cfg(test)]
 use core::array;
 
@@ -50,25 +50,6 @@ impl<S: Simd> Operation<S> for Leave<S> {
     }
 }
 
-// Keep the cold scalar fallback out of line so dispatch wrappers stay small.
-#[inline(never)]
-fn compress_scalar(state: [u32; 8], block: [u32; 16]) -> [u32; 8] {
-    let mut mid = [[0u32; 2]; 8];
-    for (dst, &w) in mid.iter_mut().zip(&state) {
-        *dst = EmulatedScalar.u32_splat(w);
-    }
-    let mut words = [[0u32; 2]; 16];
-    for (dst, &w) in words.iter_mut().zip(&block) {
-        *dst = EmulatedScalar.u32_splat(w);
-    }
-    let result = compress::compress_many(EmulatedScalar, &mid, words);
-    let mut out = [0u32; 8];
-    for (dst, lane) in out.iter_mut().zip(result) {
-        *dst = lane[0];
-    }
-    out
-}
-
 /// `FIXED` selects the padding schedule for a 64-byte message.
 struct Compress<'a, S: Simd, const L: usize, const FIXED: bool>(&'a [Entered<S>; L], [Block<S>; L]);
 
@@ -86,7 +67,7 @@ impl<S: Simd, const L: usize, const FIXED: bool> Operation<S> for Compress<'_, S
             for g in 0..4 {
                 simd.u32x4_store(self.1[i][g], &mut block_words[4 * g..]);
             }
-            let words = compress_scalar(state_words, block_words);
+            let words = compress::compress_scalar(state_words, block_words);
             out[i] = Entered([simd.u32x4_load(&words[..4]), simd.u32x4_load(&words[4..])]);
         }
         out

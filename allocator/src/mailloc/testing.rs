@@ -114,6 +114,9 @@ pub(crate) struct Recorder {
     /// The bitmap word whose memory a step last looked at to see whether commits back memory,
     /// or `usize::MAX` if none has looked.
     probed: AtomicUsize,
+    /// Optional bitmap word whose commits are refused regardless of `budget`.
+    #[cfg(test)]
+    refuse_word: AtomicUsize,
 }
 
 impl Recorder {
@@ -132,6 +135,8 @@ impl Recorder {
             eager: AtomicBool::new(false),
             counted: AtomicBool::new(true),
             probed: AtomicUsize::new(usize::MAX),
+            #[cfg(test)]
+            refuse_word: AtomicUsize::new(usize::MAX),
         }
     }
 
@@ -153,6 +158,11 @@ impl Recorder {
     /// committed yet are more than the limit allows.
     pub(crate) fn commit(&self, words: &Range<usize>) -> bool {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        if words.contains(&self.refuse_word.load(Ordering::SeqCst)) {
+            self.refusals.fetch_add(1, Ordering::SeqCst);
+            return false;
+        }
         let fresh = words.clone().filter(|&w| !self.is_committed(w)).count();
         let granted = Self::spend(&self.budget, fresh);
         if granted {
@@ -233,6 +243,12 @@ impl Recorder {
     /// every commit beyond that refused.
     pub(crate) fn limit(&self, words: usize) {
         self.budget.store(words, Ordering::SeqCst);
+    }
+
+    /// Refuses any commit covering bitmap word `word`, regardless of `budget`.
+    #[cfg(test)]
+    pub(crate) fn refuse(&self, word: usize) {
+        self.refuse_word.store(word, Ordering::SeqCst);
     }
 
     /// How many bitmap words have been committed.

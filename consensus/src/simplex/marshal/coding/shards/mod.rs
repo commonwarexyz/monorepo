@@ -18,6 +18,8 @@
 
 mod mailbox;
 pub use mailbox::Mailbox;
+#[cfg(test)]
+pub(super) use mailbox::Message;
 
 mod metrics;
 

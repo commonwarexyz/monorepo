@@ -258,10 +258,8 @@ where
                     infos.drain(..infos.len() - max);
                 }
 
-                // Send the info. A peer set has one protocol, so its records are all of one
-                // format. Legacy records go out as legacy Peers, which peers that know no suites
-                // can read. Named records go out as NamedPeers for the set the bit vector names,
-                // so the requester verifies each record under the suite that set registers.
+                // A peer set has one record format. Only NamedPeers carries the set index
+                // the receiver needs to look up each peer's verification key.
                 let Some(first) = infos.first() else {
                     return;
                 };
@@ -389,6 +387,7 @@ mod tests {
     use crate::{
         Ingress, Manager, PeerSet, Provider, TrackedPeers,
         authenticated::discovery::{
+            Signatures,
             actors::{peer, tracker},
             types,
         },
@@ -611,7 +610,10 @@ mod tests {
             };
             assert_eq!(tracker_info.name, tracker_pk);
             assert_eq!(tracker_info.ingress, cfg.myself.ingress);
-            assert!(cfg.myself.keys.verify_keyed(
+            let Signatures::Both { verify_keyed, .. } = cfg.myself.keys.signatures() else {
+                panic!("expected keyed and named signatures");
+            };
+            assert!(verify_keyed(
                 &tracker_info.name,
                 NonEmptyBytes::new(&ip_namespace).unwrap(),
                 &(tracker_info.ingress.clone(), tracker_info.timestamp).encode(),
@@ -1422,7 +1424,7 @@ mod tests {
             let (mut signer1, peer1_pk) = new_signer_and_pk(1);
             let (_signer2, peer2_pk) = new_signer_and_pk(2);
 
-            // Rejection closes this attempt without sending Kill.
+            // Rejection closes the mailbox without sending a kill signal.
             let (peer_mailbox1, mut peer_receiver1) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
             assert!(
@@ -2342,7 +2344,7 @@ mod tests {
 
     /// Checks the form of the reply to a bit vector, which follows the protocol of the set it
     /// asks about (here an even suite is keyed and an odd one named). A set of a keyed suite
-    /// answers with legacy `Peers`. A set of a named suite answers with `NamedPeers` for that set,
+    /// answers with `Peers`. A set of a named suite answers with `NamedPeers` for that set,
     /// holding only records of its suite.
     #[test]
     fn test_reply_format_follows_the_set() {
@@ -2391,14 +2393,14 @@ mod tests {
             mailbox.peers(vec![(types::Signed::Named(named.clone()), 1)]);
             context.sleep(Duration::from_millis(10)).await;
 
-            // Set 0 answers with legacy Peers holding the local record and the peer's.
+            // Set 0 answers with Peers holding the local record and the peer's.
             let ask = |index| types::BitVec {
                 index,
                 bits: BitMap::zeroes(2),
             };
             mailbox.bit_vec(pk.clone(), reservation.id(), ask(0));
             let Some(peer::Message::Peers(peers)) = receiver.replies.recv().await else {
-                panic!("expected legacy Peers for a set of a keyed suite");
+                panic!("expected Peers for a keyed set");
             };
             assert_eq!(peers.len(), 2);
 
@@ -2696,8 +2698,8 @@ mod tests {
         });
     }
 
-    /// Checks that the tracker drops the mailbox of a connected replacement, without sending it
-    /// `Kill`, once the replacement is released while the old reservation is still held.
+    /// Releasing the replacement while the old reservation is held closes the replacement's
+    /// mailbox without sending a kill signal.
     #[test]
     fn test_released_replacement_is_forgotten() {
         let executor = deterministic::Runner::default();
@@ -2717,7 +2719,7 @@ mod tests {
             let _ = mailbox.dialable().await;
             assert!(
                 closed(&mut new_receiver),
-                "a released replacement must be forgotten without Kill"
+                "releasing a replacement must close its mailbox without a kill signal"
             );
             assert!(idle(&mut old_receiver), "the old connection must stay open");
         });
@@ -2773,8 +2775,8 @@ mod tests {
             let _ = mailbox.routed(pk.clone(), id);
             let _ = mailbox.dialable().await;
 
-            // The report sends no Kill. A connection the tracker still holds has nothing pending,
-            // and one it released or withdrew before the report has ended.
+            // The report leaves live connections open. A release closes the channel
+            // without a signal. On revocation we already received the signal above.
             let ended = match before {
                 Before::Session => [false, false],
                 Before::Promoted => [true, false],
@@ -2785,7 +2787,10 @@ mod tests {
                 (&mut new_receiver, ended[1], "replacement"),
             ] {
                 if ended {
-                    assert!(closed(receiver), "the {name} must end without Kill");
+                    assert!(
+                        closed(receiver),
+                        "the {name} must have no pending kill signal"
+                    );
                 } else {
                     assert!(idle(receiver), "the {name} must stay open");
                 }

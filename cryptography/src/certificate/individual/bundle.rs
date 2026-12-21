@@ -1,0 +1,182 @@
+//! Bundles with one signature per signer, in term order.
+
+use crate::{
+    Digest,
+    certificate::{
+        AssemblyError, Attestation, Scheme, Signers, Term, distinct_terms, max_listed_size,
+    },
+};
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
+use bytes::BufMut;
+use commonware_codec::{
+    Buf, CodecFixed, EncodeSize, Error, Read, ReadRangeExt, Write, types::lazy::Lazy,
+};
+use commonware_utils::{
+    Participant,
+    iter::{NonEmpty, zip_eq},
+    ordered::Set,
+};
+use core::borrow::Borrow;
+
+/// Checks each signer once and collects decoded signatures in input order.
+/// Certificates retain the indices for sorting. Standalone bundles need only the signatures.
+pub(super) fn collect_signatures<P, T, I, E>(
+    participants: &Set<P>,
+    attestations: NonEmpty<I>,
+    entry: impl Fn(Participant, T::Signature) -> E,
+) -> Result<(Signers, Vec<E>), AssemblyError>
+where
+    T: Scheme,
+    I: Iterator,
+    I::Item: Borrow<Attestation<T>>,
+{
+    // A caller's size hint may exceed the entire committee.
+    let mut signers = Signers::try_from((participants, core::iter::empty()))?;
+    let attestations = attestations.into_iter();
+    let mut entries = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
+
+    // Keep the decoded signatures so the input buffers can be released.
+    for attestation in attestations {
+        let attestation = attestation.borrow();
+        let signer = attestation.signer;
+        signers.insert(signer)?;
+        let signature = attestation
+            .signature
+            .get()
+            .ok_or(AssemblyError::MalformedSignature(signer))?;
+        entries.push(entry(signer, signature.clone()));
+    }
+    Ok((signers, entries))
+}
+
+/// One signature per term in assembly order. The caller supplies the signers and subjects
+/// when verifying the bundle.
+///
+/// ```text
+/// terms       (0, A)  (1, B)  (2, A)
+///                |       |       |
+/// bundle       sig0    sig1    sig2
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Bundle<S: CodecFixed<Cfg = ()> + Eq> {
+    signatures: Vec<Lazy<S>>,
+}
+
+impl<S: CodecFixed<Cfg = ()> + Eq> Bundle<S> {
+    /// Wraps signatures in term order without verifying them.
+    pub const fn new(signatures: Vec<Lazy<S>>) -> Self {
+        Self { signatures }
+    }
+
+    /// Returns the signatures in term order.
+    pub fn signatures(&self) -> &[Lazy<S>] {
+        &self.signatures
+    }
+
+    /// Returns the encoded size bound for at most `terms` signatures, saturating at `usize::MAX`.
+    pub fn max_encode_size(terms: u32) -> usize {
+        max_listed_size(terms, S::SIZE)
+    }
+
+    /// Preserves input order and rejects the first unknown, repeated or malformed entry.
+    pub(crate) fn assemble<'a, P, T, I>(
+        participants: &Set<P>,
+        attestations: NonEmpty<I>,
+    ) -> Result<Self, AssemblyError>
+    where
+        T: Scheme<Signature = S>,
+        I: Iterator<Item = &'a Attestation<T>>,
+    {
+        let (_, signatures) = collect_signatures(participants, attestations, |_, signature| {
+            Lazy::from(signature)
+        })?;
+        Ok(Self::new(signatures))
+    }
+
+    /// Pairs each input with its decoded signature. The caller checks the counts before
+    /// preparing any messages.
+    pub(super) fn verify_each<T>(
+        &self,
+        inputs: impl IntoIterator<Item = T>,
+        verify: impl Fn(T, &S) -> bool,
+    ) -> bool {
+        zip_eq(inputs, &self.signatures)
+            .all(|(input, signature)| signature.get().is_some_and(|s| verify(input, s)))
+    }
+
+    /// Checks each signature against its term unless the caller already verified that signature.
+    pub(crate) fn verify<'a, P, T, D>(
+        &self,
+        participants: &Set<P>,
+        terms: &[Term<'a, T, D>],
+        verify: impl Fn(Participant, &T::Subject<'a, D>, &S) -> bool,
+    ) -> bool
+    where
+        T: Scheme<Signature = S>,
+        D: Digest,
+    {
+        // Even known terms must name distinct committee members.
+        if terms.len() != self.signatures.len() || !distinct_terms(participants, terms) {
+            return false;
+        }
+
+        // Decode both signatures before comparing them. Equal deferred bytes can
+        // represent the same malformed signature.
+        self.verify_each(terms, |term, signature| {
+            if let Some(known) = term.known {
+                if known.signer != term.signer {
+                    return false;
+                }
+                let Some(known) = known.signature.get() else {
+                    return false;
+                };
+                if known == signature {
+                    return true;
+                }
+            }
+            verify(term.signer, &term.subject, signature)
+        })
+    }
+}
+
+impl<S: CodecFixed<Cfg = ()> + Eq> Write for Bundle<S> {
+    fn write(&self, writer: &mut impl BufMut) {
+        self.signatures.write(writer);
+    }
+}
+
+impl<S: CodecFixed<Cfg = ()> + Eq> EncodeSize for Bundle<S> {
+    fn encode_size(&self) -> usize {
+        self.signatures.encode_size()
+    }
+}
+
+impl<S: CodecFixed<Cfg = ()> + Eq> Read for Bundle<S> {
+    type Cfg = usize;
+
+    fn read_cfg(reader: &mut impl Buf, terms: &usize) -> Result<Self, Error> {
+        Vec::read_range(reader, ..=*terms).map(Self::new)
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<'a, S: CodecFixed<Cfg = ()> + Eq + arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'a>
+    for Bundle<S>
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let signatures = Vec::<S>::arbitrary(u)?;
+        Ok(Self::new(signatures.into_iter().map(Lazy::from).collect()))
+    }
+}
+
+#[cfg(all(test, feature = "arbitrary"))]
+mod conformance {
+    use super::Bundle;
+    use crate::ed25519::Signature;
+    use commonware_codec::conformance::CodecConformance;
+
+    commonware_conformance::conformance_tests! {
+        CodecConformance<Bundle<Signature>>,
+    }
+}

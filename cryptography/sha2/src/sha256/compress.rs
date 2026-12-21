@@ -1,4 +1,4 @@
-use commonware_simd::{Neon, Simd, X86V4C};
+use commonware_simd::{Neon, Simd, X86V4C, emulated::EmulatedScalar};
 
 /// Initial chaining words in SHA-256 digest order.
 pub const IV: [u32; 8] = [
@@ -79,6 +79,17 @@ const SHA256_K: [u32; 64] = [
     0xbef9_a3f7,
     0xc671_78f2,
 ];
+
+/// Advances one SHA-256 state by a block of big-endian words without adding padding.
+// Keep the scalar rounds out of line so dispatch wrappers stay small.
+#[inline(never)]
+pub fn compress_scalar(state: [u32; 8], block: [u32; 16]) -> [u32; 8] {
+    // Broadcast one block to reuse the same rounds as the vector backends.
+    let simd = EmulatedScalar;
+    let mid = state.map(|word| simd.u32_splat(word));
+    let words = block.map(|word| simd.u32_splat(word));
+    compress_many(simd, &mid, words).map(|row| row[0])
+}
 
 /// Compresses one block per lane. Each vector holds one word across all messages.
 #[inline(always)]
@@ -422,7 +433,7 @@ pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::{Operation, check_consistent, dispatch, emulated::EmulatedScalar};
+    use commonware_simd::{Operation, check_consistent, dispatch};
     use core::array;
 
     // Distinct chaining values and block words expose lane or register swaps.
@@ -432,13 +443,6 @@ mod tests {
 
     fn block(lane: usize) -> [u32; 16] {
         array::from_fn(|i| ((lane * 16 + i) as u32).wrapping_mul(0x9e37_79b9))
-    }
-
-    fn expected(lane: usize) -> [u32; 8] {
-        let simd = EmulatedScalar;
-        let initial = state(lane).map(|w| simd.u32_splat(w));
-        let words = block(lane).map(|w| simd.u32_splat(w));
-        compress_many(simd, &initial, words).map(|row| row[0])
     }
 
     struct Check;
@@ -484,7 +488,10 @@ mod tests {
             row
         });
         for lane in 0..S::U32_LANES {
-            assert_eq!(words.map(|row| row[lane]), expected(lane));
+            assert_eq!(
+                words.map(|row| row[lane]),
+                compress_scalar(state(lane), block(lane))
+            );
         }
     }
 
@@ -501,7 +508,7 @@ mod tests {
             let mut words = [0; 8];
             simd.u32x4_store(abcd, &mut words);
             simd.u32x4_store(efgh, &mut words[4..]);
-            assert_eq!(words, expected(i));
+            assert_eq!(words, compress_scalar(state(i), block(i)));
         }
     }
 

@@ -85,7 +85,7 @@ pub struct Config<C> {
     /// The compression level to use for the cache's [crate::journal] storage.
     pub compression: Option<u8>,
 
-    /// The [commonware_codec::Codec] configuration to use for the value stored in the cache.
+    /// Decoder settings must accept all retained values, including those read after restart.
     pub codec_config: C,
 
     /// The number of indices per section. Only complete sections are deleted.
@@ -375,7 +375,7 @@ mod tests {
             }
 
             // The 150 logical bytes occupy three pages. Writer construction reads the tail page,
-            // then one replay prefetch validates and decodes all three pages.
+            // then one replay prefetch validates all three pages.
             assert_eq!(recordings.snapshot().reads.len(), 2);
         });
     }

@@ -17,25 +17,31 @@
 use crate::sha3_256::{LANES, strided_layout};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography::{Hasher, StridedLayout, hash::hash_many_bytes, strided};
-use commonware_formatting::Hex;
-use commonware_math::algebra::Random;
-use commonware_parallel::Strategy;
-use commonware_utils::{Array, Span, sequence::FixedBytes};
-use core::{
-    cmp::Ordering,
-    fmt::{Debug, Display},
-    num::NonZeroUsize,
-    ops::Deref,
+use commonware_cryptography::{
+    Hasher, StridedLayout, hash::hash_many_bytes, sha3_256::Digest, strided, transcript,
 };
+use commonware_parallel::Strategy;
+use core::num::NonZeroUsize;
 use rand_core::CryptoRng;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// SHA3-256 with a 32-byte digest.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Zeroize)]
 pub struct Sha3_256(crate::Hasher);
+
+impl transcript::Hasher for Sha3_256 {
+    fn snapshot(&self) -> [u8; 32] {
+        self.0.finalize()
+    }
+
+    fn noise(
+        tag: u8,
+        parent: &[u8; 32],
+        [label, length]: [&[u8]; 2],
+    ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
+        crate::sha3_256::noise(&[&[tag], parent, label, length])
+    }
+}
 
 impl Hasher for Sha3_256 {
     type Digest = Digest;
@@ -52,7 +58,11 @@ impl Hasher for Sha3_256 {
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
+        // The kernel already returns digest bytes. Wrap them without decoding each array.
         hash_many_bytes(messages, NonZeroUsize::MIN, strategy, crate::hash_many)
+            .into_iter()
+            .map(Digest)
+            .collect()
     }
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
@@ -80,131 +90,87 @@ impl Hasher for Sha3_256 {
     }
 }
 
-/// The 32 output bytes of SHA3-256 in digest order.
-#[derive(Clone, Copy, Eq, PartialEq, Hash, FixedArray, Zeroize)]
-#[fixed_array(infallible)]
-#[repr(transparent)]
-pub struct Digest(pub [u8; 32]);
-
-impl Ord for Digest {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        FixedBytes::new(self.0).cmp(&FixedBytes::new(other.0))
-    }
-}
-
-impl PartialOrd for Digest {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[cfg(feature = "arbitrary")]
-impl<'a> arbitrary::Arbitrary<'a> for Digest {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let len = u.int_in_range(0..=256)?;
-        let data = u.bytes(len)?;
-        Ok(Sha3_256::hash(&[data]))
-    }
-}
-
-impl Write for Digest {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.0.write(buf);
-    }
-}
-
-impl Read for Digest {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let array = <[u8; 32]>::read(buf)?;
-        Ok(Self(array))
-    }
-}
-
-impl FixedSize for Digest {
-    const SIZE: usize = 32;
-}
-
-impl Span for Digest {}
-
-impl Array for Digest {}
-
-impl AsRef<[u8]> for Digest {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Deref for Digest {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Debug for Digest {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.0))
-    }
-}
-
-impl Display for Digest {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.0))
-    }
-}
-
-impl commonware_cryptography::Digest for Digest {
-    const EMPTY: Self = Self([0u8; 32]);
-}
-
-impl Random for Digest {
-    fn random(mut rng: impl CryptoRng) -> Self {
-        let mut array = [0u8; 32];
-        rng.fill_bytes(&mut array);
-        Self(array)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Keccak256;
-    use commonware_codec::{Copying, DecodeExt, Encode};
-    use commonware_cryptography::{Digest as _, test};
-    use commonware_formatting::hex;
+    use commonware_codec::{DecodeExt, Encode};
+    use commonware_cryptography::{
+        test,
+        transcript::{Summary, Transcript, Version},
+    };
     use commonware_parallel::mocks::explore;
-    use core::array;
-    use sha3::Digest as _;
+    use core::{array, marker::PhantomData};
+    use rand_core::Rng as _;
+    use rstest::rstest;
+    use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
 
-    #[test]
-    fn streaming_and_strided() {
-        test::hasher_multiple_runs::<Sha3_256>();
-        assert_eq!(Sha3_256::strided_layout(72), strided_layout(72, 2));
-        assert_eq!(Sha3_256::strided_pair_layout(72), strided_layout(72, 3));
-        test::hash_strided::<Sha3_256>();
+    /// Both packet framings must agree with independently hashed bytes and SHAKE256 output.
+    #[rstest]
+    // RustCrypto uses the FIPS 202 suffix for SHA3-256.
+    #[case::sha3_256(PhantomData::<(commonware_cryptography::Sha3_256, sha3::Sha3_256)>)]
+    // RustCrypto uses the original suffix for Keccak-256.
+    #[case::keccak256(PhantomData::<(commonware_cryptography::Keccak256, sha3::Keccak256)>)]
+    // The native SHA3-256 implementation uses the same packet framing.
+    #[case::native_sha3_256(PhantomData::<(Sha3_256, sha3::Sha3_256)>)]
+    // The native Keccak-256 implementation uses the original suffix.
+    #[case::native_keccak256(PhantomData::<(Keccak256, sha3::Keccak256)>)]
+    fn transcript_matches_reference<H: transcript::Hasher, R: sha3::Digest>(
+        #[case] _hashers: PhantomData<(H, R)>,
+        #[values((Version::V0, [0x80, 1]), (Version::V1, [1, 0x80]))] framing: (Version, [u8; 2]),
+    ) {
+        // At 128 bytes both the data and the label need a two-byte length.
+        const DATA: &[u8] = &[0x42; 128];
+        const LABEL: &[u8] = &[0xa5; 128];
+        let (version, len) = framing;
+
+        // Frame a namespace and an open packet independently of the transcript.
+        let mut t = Transcript::<H>::new(b"ns", version);
+        t.append(&DATA[..17]).append(&DATA[17..]);
+        let parent = R::digest([b"\x00ns\x02".as_slice(), DATA, &len].concat());
+        let summary = t.summarize();
+        assert_eq!(summary.encode().as_ref(), parent.as_slice());
+
+        // Resume and fork with the same packet. Only the operation tag differs.
+        let saved = Summary::decode(summary.encode()).unwrap();
+        let mut resumed = Transcript::<H>::resume(saved, version);
+        let derived = |tag| [&[tag][..], parent.as_slice(), LABEL, &len].concat();
+        assert_eq!(
+            resumed.commit(LABEL).summarize().as_ref(),
+            R::digest(derived(1)).as_slice()
+        );
+        assert_eq!(
+            t.fork(LABEL).summarize().as_ref(),
+            R::digest(derived(2)).as_slice()
+        );
+
+        // The reader keeps the original history while the caller extends the packet.
+        let mut rng = t.noise(LABEL);
+        t.commit(b"!".as_slice());
+        let mut whole = Transcript::<H>::new(b"ns", version);
+        whole.commit([DATA, b"!"].concat().as_slice());
+        assert_eq!(t.summarize(), whole.summarize());
+
+        // Cross SHAKE256 rate boundaries with both integer and byte reads.
+        let mut shake = sha3::Shake256::default();
+        shake.update(&derived(3));
+        let mut expected = [0; 273];
+        shake.finalize_xof().read(&mut expected);
+        let mut actual = [0; 273];
+        rng.fill_bytes(&mut actual[..133]);
+        actual[133..137].copy_from_slice(&rng.next_u32().to_le_bytes());
+        rng.fill_bytes(&mut []);
+        actual[137..145].copy_from_slice(&rng.next_u64().to_le_bytes());
+        rng.fill_bytes(&mut actual[145..]);
+        assert_eq!(actual, expected);
     }
 
     #[test]
-    fn sha3_padding_and_digest_encoding() {
-        // SHA3-256 and Keccak-256 share the permutation and rate but select different domains.
-        let empty = hex!("a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
-        let abc = hex!("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
-        assert_eq!(Sha3_256::hash(&[]), Digest(empty));
-        let mut digest = Sha3_256::hash(&[b"a", b"", b"bc"]);
-        assert_eq!(digest, Digest(abc));
-        assert_ne!(digest.as_ref(), Keccak256::hash(&[b"abc"]).as_ref());
-
-        // Every 32-byte string is a digest. Short and trailing encodings must fail.
-        assert_eq!(digest.encode().as_ref(), abc);
-        assert_eq!(Digest::decode(Copying(&abc[..])).unwrap(), digest);
-        assert!(Digest::decode(Copying(&abc[..31])).is_err());
-        assert!(Digest::decode(Copying(&[0u8; 33][..])).is_err());
-        digest.zeroize();
-        assert_eq!(digest, Digest::EMPTY);
+    fn streaming_and_strided() {
+        test::same_digest::<Sha3_256, commonware_cryptography::Sha3_256>();
+        assert_eq!(Sha3_256::strided_layout(72), strided_layout(72, 2));
+        assert_eq!(Sha3_256::strided_pair_layout(72), strided_layout(72, 3));
+        test::hash_strided::<Sha3_256>();
     }
 
     #[test]
@@ -234,7 +200,7 @@ mod tests {
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
-        use super::*;
+        use crate::Sha3_256Digest as Digest;
         use commonware_codec::conformance::CodecConformance;
 
         commonware_conformance::conformance_tests! {
