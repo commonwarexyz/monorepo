@@ -1742,10 +1742,10 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
                 self.cfg.compression.is_some(),
             );
 
-            // Recheck the last acknowledged frame before scanning the uncertain suffix.
-            // A bounded open scans from the start of the retained data in this blob.
+            // Recheck the last acknowledged frame. Its offset is already known if
+            // it is the first frame. Bounded opens always scan from the start.
             let mut pos = first;
-            if !self.bounded && anchor > first {
+            if !self.bounded && anchor.saturating_sub(first) > 1 {
                 let offset = self.offsets.item(anchor - 1).await?;
                 if offset < physical_size {
                     scanner.replay.seek_to(offset)?;
@@ -2701,8 +2701,9 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
 /// ## 1. Offset Recovery
 ///
 /// The watermark advances only after both data and offsets are durable. Recovery trusts
-/// offsets below it. When the watermark falls inside a blob, an unbounded open uses the
-/// last acknowledged offset to recheck that frame, then rebuilds later offsets from data.
+/// offsets below it. When the watermark falls inside a blob, an unbounded open rechecks
+/// the last acknowledged frame and rebuilds later offsets from data. It reads the frame's
+/// offset only when it can skip earlier frames.
 ///
 /// A crash can leave the two journals at different lengths. Recovery rebuilds missing
 /// offsets and discards offsets past the last complete frame. If pruning removed data
@@ -4347,37 +4348,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recovery_propagates_a_failed_offset_read() {
+    #[rstest::rstest]
+    #[case::first_frame(&[7])]
+    #[case::second_frame(&[7, 9])]
+    fn recovery_reads_an_offset_only_to_skip_frames(#[case] items: &'static [u8]) {
         deterministic::Runner::default().start(|context| async move {
-            // Both frames fit in the in-memory tail. Their two offsets fill a 16-byte page.
-            let cfg = initialization_cfg("offset-read", 8);
+            // The frames fit in the in-memory tail. Each offset fills a page.
+            let mut cfg = initialization_cfg("offset-read", 8);
+            cfg.page_cache = CacheRef::new(NZU16!(8), NZUsize!(4));
             let journal = Journal::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
-            let (journal, _) = journal.append_many(Many::Flat(&[7u8, 9])).await.unwrap();
+            let (journal, _) = journal.append_many(Many::Flat(items)).await.unwrap();
             drop(journal.sync().await.unwrap());
 
-            // Open the blobs before injecting the fault. With the cache cold, inspecting
-            // them again needs just one read for the last acknowledged offset.
+            // Fail cold reads during inspection. The first frame always starts at byte zero.
             let recovery = Recovery::<_, u8>::open(context.child("open"), cfg.clone(), None)
                 .await
                 .unwrap();
             cfg.page_cache.clear();
             context.storage().set_read_rate(Some(probability!(1.0)));
-            assert!(matches!(
-                recovery.inspect(u64::MAX).await,
-                Err(Error::Runtime(commonware_runtime::Error::Io(_)))
-            ));
+            let result = recovery.inspect(u64::MAX).await;
+            if items.len() == 1 {
+                assert_eq!(result.unwrap().bounds, 0..1);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Runtime(commonware_runtime::Error::Io(_)))
+                ));
+            }
 
-            // A fresh open must recover both acknowledged frames.
+            // A fresh open must recover every acknowledged frame.
             context.storage().set_read_rate(None);
             let journal = Journal::<_, u8>::init(context.child("retry"), cfg)
                 .await
                 .unwrap();
-            assert_eq!(journal.bounds(), 0..2);
-            assert_eq!(journal.read(0).await.unwrap(), 7);
-            assert_eq!(journal.read(1).await.unwrap(), 9);
+            assert_eq!(journal.bounds(), 0..items.len() as u64);
+            for (pos, &item) in items.iter().enumerate() {
+                assert_eq!(journal.read(pos as u64).await.unwrap(), item);
+            }
         });
     }
 
