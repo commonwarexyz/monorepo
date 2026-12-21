@@ -96,6 +96,9 @@ commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 
 commonware_macros::stability_scope!(ALPHA {
+    /// The full-width hasher selected by a WOTS+C variant.
+    pub type HasherOf<V> = <<V as Variant>::Hash as HashFamily>::Hasher;
+
     pub use scheme::{
         BatchItem, Blake3, ChainSigner, ChainVerifier, ChainedSignature, Error, HashFamily, LABEL_LEN, Label,
         Parameters, PreparedKey, PublicKey, SEED_LEN, Sha3, Sha256, Signature, Variant, W16, W256,

@@ -90,6 +90,7 @@ commonware_macros::stability_scope!(BETA {
     use rand_core::{CryptoRng, SeedableRng as _};
     #[cfg(feature = "std")]
     use std::{sync::Arc, vec::Vec};
+    use zeroize::Zeroize;
 
     pub mod secret;
     pub use crate::secret::Secret;
@@ -581,6 +582,26 @@ commonware_macros::stability_scope!(BETA {
         /// Consume the hasher, returning a freshly-reset hasher alongside the
         /// digest of everything written so far.
         fn finalize(self) -> (Self, Self::Digest);
+    }
+
+    /// A streaming hasher that can erase its state and all buffered input.
+    ///
+    /// [`Zeroize::zeroize`] must clear both, even after a partial block.
+    pub trait SecretHasher: Hasher + Zeroize {
+        /// Returns the current digest without changing the running state.
+        /// Implementations must wipe any temporary hashers used for the snapshot.
+        fn snapshot(&self) -> Self::Digest;
+
+        /// Computes the same digest as [`Hasher::hash`] and wipes the working
+        /// state on return or unwind. The caller owns the input and output.
+        #[commonware_macros::stability(ALPHA)]
+        fn hash_secret(parts: &[&[u8]]) -> Self::Digest {
+            let mut state = zeroize::Zeroizing::new(Self::default());
+            for part in parts {
+                state.update(part);
+            }
+            state.snapshot()
+        }
     }
 
     /// A grouping of equal-length messages that [`Hasher::hash_strided`] is efficient with, as
@@ -1076,6 +1097,13 @@ mod tests {
         assert_eq!(secp256r1::recoverable::Signature::SIZE, 65);
     }
 
+    #[test]
+    fn test_secret_hashers() {
+        test::secret_hasher::<Blake3>();
+        test::secret_hasher::<Sha3_256>();
+        test::secret_hasher::<Keccak256>();
+    }
+
     /// Both Keccak padding variants start a fresh message after finalization or zeroization.
     #[rstest]
     // Ethereum's original padding.
@@ -1090,7 +1118,7 @@ mod tests {
         let message = [0x42; 2 * 136 - 1];
         let mut hasher = H::default();
         hasher.update(&message);
-        assert_eq!(hasher.snapshot().as_slice(), H::hash(&[&message]).as_ref());
+        assert_eq!(hasher.snapshot(), H::hash(&[&message]));
 
         // After zeroization, the next digest must depend only on the new message.
         hasher.zeroize();

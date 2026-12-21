@@ -72,6 +72,7 @@
 //! ```
 
 use crate::{
+    HasherOf,
     scheme::{
         HashFamily, Label, PreparedKey, PublicKey, SEED_LEN, Signature, Variant,
         private::HashSuite, recover_public_keys_batch_digests,
@@ -86,7 +87,7 @@ use commonware_codec::{
     ReadExt, Write, varint::UInt,
 };
 use commonware_cryptography::{
-    PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
+    Hasher as _, PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
     certificate::{
         AssemblyError, Attestation, Namespace, Scheme as CertificateScheme, Signers, Subject,
         Verification,
@@ -184,7 +185,7 @@ fn vote_message_digest<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
         10 - cursor.len()
     };
     let signer_bytes = signer.encode();
-    V::Suite::hash_32(&[
+    HasherOf::<V>::hash(&[
         DOMAIN_VOTE,
         &suite,
         signer_bytes.as_ref(),
@@ -192,6 +193,7 @@ fn vote_message_digest<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
         namespace,
         msg,
     ])
+    .into()
 }
 
 /// Limit temporary chain storage per worker while deriving leaves.
@@ -1816,7 +1818,7 @@ fn max_validator_proof_hashes(max_participants: usize, signers: usize) -> usize 
 
 #[inline]
 fn hash_root_leaf<V: Variant>(root_idx: u32, root: &[u8]) -> [u8; 32] {
-    V::Suite::hash_32(&[DOMAIN_LC_ROOT_LEAF, &root_idx.to_le_bytes(), &root[..V::N]])
+    HasherOf::<V>::hash(&[DOMAIN_LC_ROOT_LEAF, &root_idx.to_le_bytes(), &root[..V::N]]).into()
 }
 
 #[inline]
@@ -1827,7 +1829,7 @@ fn hash_upper_node<V: Variant>(
     left: &[u8; 32],
     right: &[u8; 32],
 ) -> [u8; 32] {
-    V::Suite::hash_32(&[domain, &[height], &node_idx.to_le_bytes(), left, right])
+    HasherOf::<V>::hash(&[domain, &[height], &node_idx.to_le_bytes(), left, right]).into()
 }
 
 #[inline]
@@ -1845,7 +1847,7 @@ fn hash_validator_leaf<P: IdentityPublicKey, V: Variant>(
         UInt(id_bytes.len() as u64).write(&mut cursor);
         10 - cursor.len()
     };
-    V::Suite::hash_32(&[
+    HasherOf::<V>::hash(&[
         DOMAIN_LC_VALIDATOR_LEAF,
         &participant_idx.to_le_bytes(),
         &prefix[..prefix_len],
@@ -1853,11 +1855,12 @@ fn hash_validator_leaf<P: IdentityPublicKey, V: Variant>(
         label,
         roots_root,
     ])
+    .into()
 }
 
 #[inline]
 fn hash_empty_validator_leaf<V: Variant>(leaf_idx: u32) -> [u8; 32] {
-    V::Suite::hash_32(&[DOMAIN_LC_EMPTY_LEAF, &leaf_idx.to_le_bytes()])
+    HasherOf::<V>::hash(&[DOMAIN_LC_EMPTY_LEAF, &leaf_idx.to_le_bytes()]).into()
 }
 
 #[inline]
@@ -1866,12 +1869,15 @@ fn hash_super_root<V: Variant, E: EpochConfig>(
     validator_tree_root: &[u8; 32],
 ) -> EpochSuperRoot {
     let suite = const { consensus_suite_id::<V, E>() };
-    EpochSuperRoot(V::Suite::hash_32(&[
-        DOMAIN_LC_SUPER_ROOT,
-        &suite,
-        &participants.to_le_bytes(),
-        validator_tree_root,
-    ]))
+    EpochSuperRoot(
+        HasherOf::<V>::hash(&[
+            DOMAIN_LC_SUPER_ROOT,
+            &suite,
+            &participants.to_le_bytes(),
+            validator_tree_root,
+        ])
+        .into(),
+    )
 }
 
 /// Builds a binary Merkle tree over `m` leaves of 32 bytes each. A single leaf is its own root.

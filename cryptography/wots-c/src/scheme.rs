@@ -1,4 +1,7 @@
-use crate::simd::{self, ChainJob, MAX_N, extract_digits};
+use crate::{
+    HasherOf,
+    simd::{self, ChainJob, MAX_N, extract_digits},
+};
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 use bytes::BufMut;
@@ -6,9 +9,9 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write, varint::UInt,
 };
-use commonware_cryptography::Secret;
+use commonware_cryptography::{Hasher, Secret, SecretHasher};
 use commonware_cryptography_blake3::Hasher as Blake3Hasher;
-use commonware_cryptography_keccak::{sha3_256, shake256};
+use commonware_cryptography_keccak::shake256;
 use commonware_cryptography_sha2::sha256;
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
@@ -75,6 +78,9 @@ pub trait HashFamily:
 {
     /// Stable identifier distinguishing this hash family in domain-separated transcripts.
     const ID: u8;
+
+    /// The full digest supplies 32-byte tweaks even when chain nodes are shorter.
+    type Hasher: SecretHasher<Digest: Into<[u8; 32]> + Zeroize>;
 }
 
 /// WOTS+C security and parameter profile.
@@ -140,22 +146,14 @@ pub trait Variant:
 }
 
 pub(crate) mod private {
-    use super::ChainJob;
+    use super::{ChainJob, HashFamily};
     use crate::simd::{Grind, MAX_N};
+    use commonware_cryptography::Hasher as _;
 
-    pub trait HashSuite: Copy + Send + Sync + 'static {
-        /// Hashes concatenated parts into a 32-byte digest.
-        fn hash_32(parts: &[&[u8]]) -> [u8; 32];
-
-        /// Hashes secret inputs to a 32-byte digest. Implementations with explicit state erasure
-        /// can clear the hasher here.
-        fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {
-            Self::hash_32(parts)
-        }
-
+    pub trait HashSuite: HashFamily {
         /// Hashes concatenated parts into `n <= 32` bytes.
         fn hash_n(parts: &[&[u8]], n: usize) -> [u8; MAX_N] {
-            let full = Self::hash_32(parts);
+            let full = Self::Hasher::hash(parts);
             let mut out = [0u8; MAX_N];
             out[..n].copy_from_slice(&full[..n]);
             out
@@ -208,18 +206,6 @@ pub(crate) mod private {
 pub struct Blake3;
 
 impl private::HashSuite for Blake3 {
-    fn hash_32(parts: &[&[u8]]) -> [u8; 32] {
-        *commonware_cryptography_blake3::hash_parts(parts).as_bytes()
-    }
-
-    fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {
-        let mut h = Zeroizing::new(Blake3Hasher::new());
-        for part in parts {
-            h.update(part);
-        }
-        *h.finalize().as_bytes()
-    }
-
     fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
         // The low counter bits select one slot in a 64-byte keyed output block.
         //
@@ -277,6 +263,7 @@ impl private::SealedHash for Blake3 {
 }
 impl HashFamily for Blake3 {
     const ID: u8 = 0;
+    type Hasher = commonware_cryptography_blake3::Blake3;
 }
 
 /// SHA-256 with separate compression blocks for the key and the chain step.
@@ -284,18 +271,6 @@ impl HashFamily for Blake3 {
 pub struct Sha256;
 
 impl private::HashSuite for Sha256 {
-    fn hash_32(parts: &[&[u8]]) -> [u8; 32] {
-        sha256::hash_parts(parts)
-    }
-
-    fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {
-        let mut h = Zeroizing::new(sha256::Hasher::new());
-        for part in parts {
-            h.update(part);
-        }
-        h.finalize()
-    }
-
     fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
         // The zero-padded key occupies the entire first block.
         Self::hash_n(&[base_key, &[0; 32], &salt[..n]], n)
@@ -330,6 +305,7 @@ impl private::SealedHash for Sha256 {
 }
 impl HashFamily for Sha256 {
     const ID: u8 = 1;
+    type Hasher = commonware_cryptography_sha2::Sha256;
 }
 
 /// SHA3-256 with SHAKE256 expansion of the secret chain starts.
@@ -337,10 +313,6 @@ impl HashFamily for Sha256 {
 pub struct Sha3;
 
 impl private::HashSuite for Sha3 {
-    fn hash_32(parts: &[&[u8]]) -> [u8; 32] {
-        sha3_256(parts)
-    }
-
     fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
         Self::hash_n(&[base_key, &salt[..n]], n)
     }
@@ -363,6 +335,7 @@ impl private::SealedHash for Sha3 {
 }
 impl HashFamily for Sha3 {
     const ID: u8 = 2;
+    type Hasher = commonware_cryptography_keccak::Sha3_256;
 }
 
 /// Fourteen chains with 16-byte nodes give a 240-byte signature. The low 126 bits encode fourteen
@@ -533,7 +506,7 @@ pub type WotsCSha3_256 = WotsC<Sha3, W256_256>;
 
 #[inline]
 pub(crate) fn derive_key_tweak<S: private::HashSuite>(label: &Label, counter: u64) -> [u8; 32] {
-    S::hash_32(&[DOMAIN_CHAIN_KEY, label, &counter.to_le_bytes()])
+    S::Hasher::hash(&[DOMAIN_CHAIN_KEY, label, &counter.to_le_bytes()]).into()
 }
 
 fn derive_chain_starts<V: Variant>(
@@ -570,7 +543,7 @@ pub(crate) fn hash_message_digest<S: private::HashSuite>(namespace: &[u8], msg: 
         UInt(namespace.len() as u64).write(&mut cursor);
         10 - cursor.len()
     };
-    S::hash_32(&[DOMAIN_STANDALONE_MSG, &prefix[..prefix_len], namespace, msg])
+    S::Hasher::hash(&[DOMAIN_STANDALONE_MSG, &prefix[..prefix_len], namespace, msg]).into()
 }
 
 #[inline]
@@ -579,7 +552,7 @@ pub(crate) fn compute_base_key<S: private::HashSuite>(
     counter: u64,
     msg_digest: &[u8; 32],
 ) -> [u8; 32] {
-    S::hash_32(&[DOMAIN_BASE_KEY, label, &counter.to_le_bytes(), msg_digest])
+    S::Hasher::hash(&[DOMAIN_BASE_KEY, label, &counter.to_le_bytes(), msg_digest]).into()
 }
 
 #[inline]
@@ -588,7 +561,7 @@ fn compute_salt_key<S: private::HashSuite>(
     label: &Label,
     counter: u64,
 ) -> [u8; 32] {
-    S::hash_secret_32(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
+    S::Hasher::hash_secret(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()]).into()
 }
 
 /// Writes the message-specific salt and returns the chain positions it selects.
@@ -606,7 +579,7 @@ fn grind_salt<V: Variant>(
 ) -> [u16; MAX_L] {
     // The secret salt key prevents precomputing chain positions for chosen messages.
     let (prefix, suffix) = salt.split_at_mut(V::N - 4);
-    let mut full = <V::Suite as private::HashSuite>::hash_secret_32(&[
+    let mut full = HasherOf::<V>::hash_secret(&[
         DOMAIN_SALT_PREFIX,
         salt_key,
         label,
@@ -1435,20 +1408,21 @@ fn chained_digest_parts<V: Variant>(
 ) -> [u8; 32] {
     // Hash the concatenated payload independently of its segmentation, then bind the digest to the
     // namespace and next key.
-    let msg_hash = <V::Suite as private::HashSuite>::hash_32(parts);
+    let msg_hash = HasherOf::<V>::hash(parts);
     let mut prefix = [0u8; 10];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(namespace.len() as u64).write(&mut cursor);
         10 - cursor.len()
     };
-    <V::Suite as private::HashSuite>::hash_32(&[
+    HasherOf::<V>::hash(&[
         DOMAIN_CHAINED_MSG,
         next_pk.as_ref(),
         &prefix[..prefix_len],
         namespace,
         &msg_hash,
     ])
+    .into()
 }
 
 /// Signs an ordered sequence of messages. Each signature commits to the next public key.
