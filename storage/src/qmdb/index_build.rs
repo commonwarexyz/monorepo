@@ -18,10 +18,10 @@ use crate::{
         authenticated::{Chunk, ChunkHasher, LeafSink},
         contiguous::Contiguous,
     },
-    merkle::{Family, Location, hasher::Hasher as MerkleHasher},
+    merkle::{self, Family, Location, hasher::Hasher as MerkleHasher},
     qmdb::{
         any::operation::{Operation as AnyOperation, Update, read_key_prefix},
-        operation::{KeyConfig, Operation},
+        operation::KeyConfig,
     },
 };
 use commonware_codec::{Copying, Read};
@@ -688,7 +688,7 @@ impl<R> Buckets<R> {
 
 /// A build routes keyed operations at or above the floor. A hashing build also
 /// replays earlier operations from the journal's boundary to rebuild the root.
-trait Scan<F: Family, C: Contiguous>: Send + Sync {
+trait Scan<F: Family>: Send + Sync {
     /// Work owned by one decoder.
     type Work: Send + 'static;
     /// The result passed on in position order after routing.
@@ -705,14 +705,11 @@ trait Scan<F: Family, C: Contiguous>: Send + Sync {
     /// Allocate per-chunk state only when a decoder is ready for it.
     fn prepare(&self, chunk: Range<u64>) -> Self::Work;
 
-    /// Replay one chunk and route each keyed operation at or above `floor`.
-    fn replay(
-        work: Self::Work,
-        log: &C,
-        buffer: NonZeroUsize,
-        floor: u64,
-        push: impl FnMut(u64, &[u8], bool) + Send,
-    ) -> impl Future<Output = Result<Self::Output, Error<F>>> + Send;
+    /// Visit every encoding in order, including those below the index floor.
+    fn visit(work: &mut Self::Work, encoded: &[u8]);
+
+    /// Complete the chunk on the decoder that replayed it.
+    fn finish(work: Self::Work) -> Result<Self::Output, merkle::Error<F>>;
 
     /// Pass a routed chunk's result on. Chunks are passed on in position order. Returns false to
     /// stop the build.
@@ -722,14 +719,8 @@ trait Scan<F: Family, C: Contiguous>: Send + Sync {
 /// An index build starts at the floor and reads only the keys it routes.
 struct IndexOnly;
 
-impl<F, C, U> Scan<F, C> for IndexOnly
-where
-    F: Family,
-    C: Contiguous<Item = AnyOperation<F, U>>,
-    U: Update,
-    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
-{
-    type Work = Range<u64>;
+impl<F: Family> Scan<F> for IndexOnly {
+    type Work = ();
     type Output = ();
 
     // Chunks exist to spread the replay over tasks. A replay reads ahead of the operations it
@@ -751,18 +742,12 @@ where
         })
     }
 
-    fn prepare(&self, chunk: Range<u64>) -> Self::Work {
-        chunk
-    }
+    fn prepare(&self, _: Range<u64>) {}
 
-    async fn replay(
-        chunk: Self::Work,
-        log: &C,
-        buffer: NonZeroUsize,
-        floor: u64,
-        push: impl FnMut(u64, &[u8], bool) + Send,
-    ) -> Result<(), Error<F>> {
-        replay_keys(log, chunk, buffer, floor, |_| {}, push).await
+    fn visit(_: &mut (), _: &[u8]) {}
+
+    fn finish(_: ()) -> Result<(), merkle::Error<F>> {
+        Ok(())
     }
 
     async fn send(&self, _: ()) -> bool {
@@ -771,13 +756,10 @@ where
 }
 
 /// A build that also hashes every operation from the journal's boundary, in the journal's chunks.
-impl<F, C, H, U> Scan<F, C> for LeafSink<F, H>
+impl<F, H> Scan<F> for LeafSink<F, H>
 where
     F: Family,
-    C: Contiguous<Item = AnyOperation<F, U>>,
     H: MerkleHasher<F> + 'static,
-    U: Update,
-    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
     type Work = ChunkHasher<F, H>;
     type Output = Chunk<F, H::Digest>;
@@ -796,23 +778,12 @@ where
         self.chunk_hasher(chunk)
     }
 
-    async fn replay(
-        mut hasher: Self::Work,
-        log: &C,
-        buffer: NonZeroUsize,
-        floor: u64,
-        push: impl FnMut(u64, &[u8], bool) + Send,
-    ) -> Result<Self::Output, Error<F>> {
-        replay_keys(
-            log,
-            hasher.range(),
-            buffer,
-            floor,
-            |bytes| hasher.push_encoded(bytes),
-            push,
-        )
-        .await?;
-        Ok(hasher.finish()?)
+    fn visit(hasher: &mut Self::Work, encoded: &[u8]) {
+        hasher.push_encoded(encoded);
+    }
+
+    fn finish(hasher: Self::Work) -> Result<Self::Output, merkle::Error<F>> {
+        hasher.finish()
     }
 
     async fn send(&self, chunk: Self::Output) -> bool {
@@ -820,62 +791,51 @@ where
     }
 }
 
-/// Visit every encoding in the chunk, including those below the index floor.
-/// Only the primary key and delete flag enter the index.
-async fn replay_keys<F, U>(
-    log: &impl Contiguous<Item = AnyOperation<F, U>>,
-    chunk: Range<u64>,
-    buffer: NonZeroUsize,
-    floor: u64,
-    mut visit: impl FnMut(&[u8]) + Send,
-    mut push: impl FnMut(u64, &[u8], bool) + Send,
-) -> Result<(), Error<F>>
-where
-    F: Family,
-    U: Update,
-    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
-{
-    // Each pass reads the log in order, so its pages need no cache space.
-    log.replay_encoded(chunk, buffer, ReadOptions::DONT_CACHE, |loc, bytes, cfg| {
-        visit(bytes);
-        if loc >= floor
-            && let Some((key, delete)) =
-                read_key_prefix::<U::Key>(&mut Copying(bytes), cfg.key_config())?
-        {
-            push(loc, key.as_ref(), delete);
-        }
-        Ok(())
-    })
-    .await?;
-    Ok(())
-}
-
 /// Route the records of one chunk to the buckets that own their keys.
-async fn route<F, C, R, S>(
+async fn route<F, C, R, S, U>(
     log: &C,
-    work: S::Work,
+    chunk: Range<u64>,
+    mut work: S::Work,
     init_buffer: NonZeroUsize,
     buckets: &Buckets<R>,
 ) -> Result<S::Output, Error<F>>
 where
     F: Family,
-    C: Contiguous,
+    C: Contiguous<Item = AnyOperation<F, U>>,
     R: Send,
-    S: Scan<F, C>,
+    S: Scan<F>,
+    U: Update,
+    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
-    // Route the bytes a lookup probes the index with. A key's index bytes can
-    // differ from its journal encoding.
     let layout = buckets.layout;
     let mut staged = buckets.stage();
-    let push = |loc, key: &[u8], delete| {
-        let bucket = (layout.partition_of)(key) / layout.per_bucket;
-        let stage = &mut staged[bucket];
-        stage.push(layout, key, layout.tag(loc, delete));
-        if stage.records.len() >= STAGE_BYTES {
-            buckets.append(bucket, stage);
-        }
-    };
-    let output = S::replay(work, log, init_buffer, layout.floor, push).await?;
+
+    // Each pass reads the log in order, so its pages need no cache space.
+    log.replay_encoded(
+        chunk,
+        init_buffer,
+        ReadOptions::DONT_CACHE,
+        |loc, bytes, cfg| {
+            S::visit(&mut work, bytes);
+            if loc >= layout.floor
+                && let Some((key, delete)) =
+                    read_key_prefix::<U::Key>(&mut Copying(bytes), cfg.key_config())?
+            {
+                // Route the bytes a lookup probes the index with. A key's index bytes can
+                // differ from its journal encoding.
+                let key = key.as_ref();
+                let bucket = (layout.partition_of)(key) / layout.per_bucket;
+                let stage = &mut staged[bucket];
+                stage.push(layout, key, layout.tag(loc, delete));
+                if stage.records.len() >= STAGE_BYTES {
+                    buckets.append(bucket, stage);
+                }
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    let output = S::finish(work)?;
 
     // Flush the last partial stage of each bucket.
     for (bucket, stage) in staged.iter_mut().enumerate() {
@@ -931,7 +891,7 @@ impl<T: Send + 'static> Drop for Tasks<T> {
 ///
 /// Every task has ended when this returns, whatever it returns. A failure, or a scan that stops
 /// the build, aborts the tasks still replaying.
-async fn route_chunks<F, E, C, R, S>(
+async fn route_chunks<F, E, C, R, S, U>(
     context: &E,
     log: &Arc<C>,
     scan: &S,
@@ -943,17 +903,19 @@ async fn route_chunks<F, E, C, R, S>(
 where
     F: Family,
     E: Spawner + crate::Context,
-    C: Contiguous + 'static,
+    C: Contiguous<Item = AnyOperation<F, U>> + 'static,
     R: Send + 'static,
-    S: Scan<F, C>,
+    S: Scan<F>,
+    U: Update,
+    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
     // A decoder beyond the number of chunks would have nothing to replay.
     let chunks: Vec<_> = scan.chunks(buckets.layout.floor, end, tasks).collect();
     let decoders = tasks.min(chunks.len());
     if decoders <= 1 {
         for chunk in chunks {
-            let work = scan.prepare(chunk);
-            let output = route::<F, C, R, S>(log, work, init_buffer, buckets).await?;
+            let work = scan.prepare(chunk.clone());
+            let output = route::<F, C, R, S, U>(log, chunk, work, init_buffer, buckets).await?;
             if !scan.send(output).await {
                 return Ok(false);
             }
@@ -976,7 +938,7 @@ where
                 let Some((index, chunk)) = chunks.next() else {
                     break;
                 };
-                let work = scan.prepare(chunk);
+                let work = scan.prepare(chunk.clone());
                 let (log, buckets) = (log.clone(), buckets.clone());
                 let decoder =
                     context
@@ -984,7 +946,8 @@ where
                         .dedicated()
                         .spawn(move |_| async move {
                             let output =
-                                route::<F, C, R, S>(&log, work, init_buffer, &buckets).await?;
+                                route::<F, C, R, S, U>(&log, chunk, work, init_buffer, &buckets)
+                                    .await?;
                             Ok::<_, Error<F>>((index, output))
                         });
                 running.0.push(decoder);
@@ -1084,7 +1047,7 @@ where
 /// `scan` chooses the chunks of the first phase and sees each one's operations (see [Scan]). If
 /// it stops the build, nothing is sorted and the result is unspecified.
 #[allow(clippy::too_many_arguments)]
-async fn build<F, E, C, I, S>(
+async fn build<F, E, C, I, S, U>(
     index: &mut I,
     context: E,
     inactivity_floor_loc: Location<F>,
@@ -1096,9 +1059,11 @@ async fn build<F, E, C, I, S>(
 where
     F: Family,
     E: Spawner + crate::Context,
-    C: Contiguous<Item: Operation<F>> + 'static,
+    C: Contiguous<Item = AnyOperation<F, U>> + 'static,
     I: Partitioned + Index<Value = Location<F>>,
-    S: Scan<F, C>,
+    S: Scan<F>,
+    U: Update,
+    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
     let floor = *inactivity_floor_loc;
     let end = log.bounds().end;
@@ -1110,7 +1075,7 @@ where
     let loc_bytes = (u64::BITS - ops.leading_zeros() + 1).div_ceil(8) as usize;
 
     // Size buckets from the key type. The index bytes may be longer or shorter.
-    let record_bytes = 1 + loc_bytes + core::mem::size_of::<<C::Item as Operation<F>>::Key>();
+    let record_bytes = 1 + loc_bytes + core::mem::size_of::<U::Key>();
     let bytes = ops.saturating_mul(record_bytes as u64);
 
     // Split the partitions into buckets of whole partitions, enough of them to bound each
@@ -1462,8 +1427,8 @@ mod tests {
         limit: usize,
     }
 
-    impl<K: Key> Scan<mmr::Family, MemoryLog<K>> for Recorder {
-        type Work = Range<u64>;
+    impl Scan<mmr::Family> for Recorder {
+        type Work = (Range<u64>, u64);
         type Output = (Range<u64>, u64);
 
         fn chunks(
@@ -1486,20 +1451,15 @@ mod tests {
         }
 
         fn prepare(&self, chunk: Range<u64>) -> Self::Work {
-            chunk
+            (chunk, 0)
         }
 
-        async fn replay(
-            chunk: Self::Work,
-            log: &MemoryLog<K>,
-            buffer: NonZeroUsize,
-            floor: u64,
-            push: impl FnMut(u64, &[u8], bool) + Send,
-        ) -> Result<Self::Output, Error<mmr::Family>> {
-            // Count the operations the router consumes, including those below the floor.
-            let mut count = 0;
-            replay_keys(log, chunk.clone(), buffer, floor, |_| count += 1, push).await?;
-            Ok((chunk, count))
+        fn visit((_, count): &mut Self::Work, _: &[u8]) {
+            *count += 1;
+        }
+
+        fn finish(work: Self::Work) -> Result<Self::Output, merkle::Error<mmr::Family>> {
+            Ok(work)
         }
 
         async fn send(&self, output: (Range<u64>, u64)) -> bool {

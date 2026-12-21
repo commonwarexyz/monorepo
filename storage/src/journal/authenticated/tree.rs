@@ -388,7 +388,7 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
     ) -> Result<(), JournalError> {
         journal
             .replay_encoded(
-                self.range(),
+                self.chunk.clone(),
                 buffer,
                 ReadOptions::DONT_CACHE,
                 |_, bytes, _| {
@@ -397,11 +397,6 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
                 },
             )
             .await
-    }
-
-    /// The journal positions this chunk must hash, in order.
-    pub(crate) fn range(&self) -> Range<u64> {
-        self.chunk.clone()
     }
 
     /// Hash the next operation's encoding into its leaf. The position enters the hash,
