@@ -2033,7 +2033,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     let (tx, mut rx) = oneshot::channel();
                     let s = self.clone();
                     let pool = self.groups.pool().clone();
-                    let worker_pool = self.groups.pool().clone();
+
+                    // The job can drop its strategy before it returns. Keep the pool's CPU
+                    // share until the job finishes, even without a tracked lease.
+                    let worker_groups = self.groups.clone();
                     let clock = self.clock.clone();
                     let worker_recorder = if plan.measure {
                         policy.cloned().map(|policy| (policy, caller, len, threads))
@@ -2050,6 +2053,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     let outside_offload = outside_guard.is_some();
                     let job = move || {
                         let job_start = worker_recorder.is_some().then(Instant::now);
+                        let worker_pool = worker_groups.pool();
 
                         // Local descendants stay in the group of the worker that claimed the root.
                         // A root that starts on a group not preferred for Local work, such as a
