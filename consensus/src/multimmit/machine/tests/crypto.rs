@@ -40,9 +40,13 @@ use commonware_utils::test_rng;
 use core::{mem::size_of_val, num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
 
+/// Committee size for the verification and attribution scenarios.
 const PARTICIPANTS: u32 = 6;
+
+/// Signing namespace shared by the machine and its external signer fixtures.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MACHINE_CRYPTO_TEST";
-/// The committee seed, which also labels its epoch.
+
+/// The committee seed. It also labels the committee's epoch.
 const EPOCH: u64 = 9;
 
 struct Fixture<S: Suite> {
@@ -295,6 +299,8 @@ fn parallel() -> Rayon {
 fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
     let producer = Participant::new(0);
     let (mut machine, _) = start(fixture.profile(Role::Validator(producer)), Until::Persist);
+
+    // Build and custody the producer's block at height 1.
     let ready = machine.step(Input::ProducerWake).unwrap();
     let ready = machine.settle(ready, Until::Persist);
     let build = ready.build_job();
@@ -314,6 +320,7 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
         )))
         .unwrap();
     let built = machine.settle(built, Until::Persist);
+
     // Signing carries no signature out, so the request releases with the step that stages the
     // producer choice.
     let sign = built
@@ -337,6 +344,9 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
     ));
     let artifact_id = artifact.id::<Sha256>();
     let duplicate = artifact.clone();
+
+    // A completion from another generation is stale. The matching completion proposes the block,
+    // and a repeat of it is stale.
     let stale = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
             Issued::new(
@@ -369,7 +379,8 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
         .unwrap();
     assert_eq!(repeated.status(), &StepStatus::StaleCompletion);
     assert!(repeated.activities().is_empty());
-    // The completion parks; its staging and self-admission arrive when the scheduler drains it
+
+    // The completion parks. Its staging and self-admission arrive when the scheduler drains it
     // into a barrier.
     assert!(matches!(signed.status(), StepStatus::Accepted));
     let signed = machine.settle(signed, Until::Persist);
@@ -387,8 +398,9 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
         .map(|signer| Artifact::DaVote(signer.sign_da_vote(header.clone()).unwrap()))
         .collect();
     let verified = fixture.verify(&mut machine, votes);
-    // The machine forwards the authenticated shares to the own-chain DA task rather than pooling
-    // them; the task assembles the certificate off-thread and returns it for the machine to admit.
+
+    // The machine forwards the authenticated shares to the own-chain DA task. The task assembles
+    // the certificate off-thread and returns it for the machine to admit.
     let shares = verified
         .capabilities()
         .iter()
@@ -421,7 +433,8 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
             certificate: sequential,
         }))
         .unwrap();
-    // Recovered certificates park; settling drains the completion into its staging barrier and
+
+    // Recovered certificates park. Settling drains the completion into its staging barrier, and
     // the self-admission shows up in the artifact cache.
     assert_eq!(recovered.status(), &StepStatus::Accepted);
     let recovered = machine.settle(recovered, Until::Persist);
@@ -431,7 +444,8 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
     check_late_da_equivocation(fixture, &mut machine, header);
 }
 
-/// After certification, late shares can arrive together without competing for a live vote slot.
+/// After certification, a signer's late DA votes arrive together without competing for a live
+/// vote slot. A forged conflicting vote blames no one, and a signed one attributes the signer.
 fn check_late_da_equivocation<S: Suite>(
     fixture: &Fixture<S>,
     machine: &mut Machine<Sha256, S>,
@@ -468,6 +482,7 @@ fn execute_sign_batch_and_nullification_trace<S: Suite>(fixture: &Fixture<S>) {
         .expect("a live validator must arm its view timer");
     let elapsed = machine.step(Input::TimerFired(timer)).unwrap();
     let elapsed = machine.settle(elapsed, Until::Persist);
+
     // Signing carries no signature out, so the batch releases with the step that stages the
     // timeout's atomic choice.
     let batch = elapsed
@@ -508,7 +523,8 @@ fn execute_sign_batch_and_nullification_trace<S: Suite>(fixture: &Fixture<S>) {
             artifacts.iter().cloned().map(Arc::new).collect(),
         )))
         .unwrap();
-    // The batch completion parks; settling drains it into one staging barrier, and both
+
+    // The batch completion parks. Settling drains it into one staging barrier, and both
     // admissions show up in the artifact cache.
     assert!(matches!(completed.status(), StepStatus::Accepted));
     let completed = machine.settle(completed, Until::Persist);
@@ -519,6 +535,8 @@ fn execute_sign_batch_and_nullification_trace<S: Suite>(fixture: &Fixture<S>) {
     );
     machine.persist(&completed.persist_job(), Until::Persist);
 
+    // A nullify quorum from the other signers issues a recovery that sequential and parallel
+    // assembly complete alike.
     let round = Round::new(fixture.protocol.epoch(), View::new(1));
     let shares = fixture
         .signers
@@ -556,7 +574,8 @@ fn execute_sign_batch_and_nullification_trace<S: Suite>(fixture: &Fixture<S>) {
             NullificationRecoveryCompletion::new(recovery.issued(), sequential),
         )))
         .unwrap();
-    // Recovery completions always park; settling drains the completion into its staging
+
+    // Recovery completions always park. Settling drains the completion into its staging
     // barrier, and the self-admission shows up in the artifact cache.
     assert_eq!(recovered.status(), &StepStatus::Accepted);
     let recovered = machine.settle(recovered, Until::Persist);
@@ -661,7 +680,8 @@ fn execute_vqc_trace<S: Suite>(fixture: &Fixture<S>) {
             .unwrap(),
         ))))
         .unwrap();
-    // Aggregation completions always park; settling drains the completion into its staging
+
+    // Aggregation completions always park. Settling drains the completion into its staging
     // barrier, and the self-admission shows up in the artifact cache.
     assert_eq!(aggregated.status(), &StepStatus::Accepted);
     let aggregated = machine.settle(aggregated, Until::Persist);
@@ -689,6 +709,7 @@ fn inbound_larger_vqc_decodes_verifies_admits_and_uses_every_vote_for_tips() {
         .collect::<Vec<_>>();
     assert!(messages.len() > fixture.codec.view_quorum());
 
+    // A V-QC over every vote round-trips its encoding and verifies.
     let quorum = fixture
         .verifier
         .assemble_vqc::<_, Sha256, _>(
@@ -713,6 +734,7 @@ fn inbound_larger_vqc_decodes_verifies_admits_and_uses_every_vote_for_tips() {
             .is_some()
     );
 
+    // Its extra designated vote raises the safe tip above the quorum-only certificate's.
     let quorum_tips = VqcExtraction::new::<Sha256, FnDsa>(&quorum, fixture.codec)
         .unwrap()
         .into_parts()
@@ -725,9 +747,10 @@ fn inbound_larger_vqc_decodes_verifies_admits_and_uses_every_vote_for_tips() {
     assert_eq!(
         complete_tips.blocks()[0].height(),
         Height::new(2),
-        "the extra designated vote changes the authenticated safe tip"
+        "the extra designated vote must change the authenticated safe tip"
     );
 
+    // The machine admits the larger V-QC as its anchor.
     let (mut machine, _) = start(fixture.profile(Role::Observer), Until::Persist);
     authenticate_leader(&fixture, &mut machine, &leader);
     let mut admitted = fixture.verify(&mut machine, vec![Artifact::Vqc(decoded.clone())]);
@@ -753,6 +776,7 @@ fn execute_lqc_trace<S: Suite>(fixture: &Fixture<S>) {
         &mut machine,
         votes.iter().cloned().map(Artifact::Vote).collect(),
     );
+
     // The finalized pool may release its aggregation with the verifying settle or only after
     // the barriers that settle staged are acknowledged.
     let mut verified = verified;
@@ -810,7 +834,8 @@ fn execute_lqc_trace<S: Suite>(fixture: &Fixture<S>) {
                 .unwrap(),
         ))))
         .unwrap();
-    // Aggregation completions always park; settling drains the completion into its staging
+
+    // Aggregation completions always park. Settling drains the completion into its staging
     // barrier, and the self-admission shows up in the artifact cache.
     assert_eq!(aggregated.status(), &StepStatus::Accepted);
     let aggregated = machine.settle(aggregated, Until::Persist);
@@ -854,6 +879,8 @@ fn reused_application_digest_votes(
         .collect()
 }
 
+/// Verifies `artifact` with real signatures and checks that the machine admits it, reusing the
+/// validated L-QC projection when `artifact` is an L-QC.
 fn assert_reused_application_digest_is_accepted(
     fixture: &Fixture<FnDsa>,
     artifact: Artifact<FnDsa, Digest>,
@@ -879,6 +906,7 @@ fn assert_reused_application_digest_is_accepted(
     let projection = completion
         .validated_lqc(0)
         .map(|validated| Arc::clone(validated.derived.artifact.arc()));
+
     // Both certificate kinds carry compute-pool derivations beyond their verdicts.
     let verdict_bytes = size_of_val(&completion) + size_of_val(completion.verdicts());
     assert!(completion.resident_bytes().unwrap() > verdict_bytes);
@@ -984,8 +1012,8 @@ fn execute_leader_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
     );
 }
 
-/// Conflicting votes, alone or in one batch, and a vote with a novote attribute the voter; a
-/// nullify or a later view's vote does not.
+/// Conflicting votes, observed apart or in one batch, and a vote with a novote attribute the
+/// voter. A nullify or a later view's vote does not.
 fn execute_vote_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
     let leader = fixture.leader_with_two_block_path(1);
     let voter = Participant::new(3);
@@ -1128,8 +1156,10 @@ fn execute_producer_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
         marked_digest(b"maximum fork", 0),
     )
     .unwrap();
+
     // Accountability attributes a fork at the maximum height without overflowing its neighbor
-    // checks. Admission never reaches it there: the height window rejects both blocks first.
+    // checks. Admission never reaches it there, because the height window rejects both blocks
+    // first.
     let maximum = [maximum_header, maximum_fork].map(|header| {
         Artifact::TransactionBlock(
             fixture.signers[producer.get() as usize]
@@ -1181,7 +1211,7 @@ fn execute_producer_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
 }
 
 /// A signer's second DA vote at a height takes no slot and blames no one, whatever header it
-/// names; the producer's forked blocks are what prove the fault.
+/// names. The producer's forked blocks prove the fault.
 fn execute_da_vote_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
     // Only a chain's producer keeps the chain's DA votes, one per signer at each height, so no DA
     // vote has to prove an equivocation.
@@ -1355,6 +1385,7 @@ fn a_conflicting_da_vote_takes_no_second_slot() {
                 .unwrap(),
         )
     });
+
     // The forked blocks themselves prove the producer faulty.
     assert_eq!(
         blocked(&fixture.verify(&mut machine, blocks.to_vec())),

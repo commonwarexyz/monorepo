@@ -59,6 +59,8 @@ impl<S: Suite> MixedView<S> {
 fn vqc_carries_designated_conflicting_and_abstaining_messages<S: Suite>() {
     let fixture = Fixture::<S>::new();
     let view = MixedView::new(&fixture);
+
+    // Checked and preverified assembly build the same V-QC, carrying every message kind.
     let certificate = fixture
         .verifier
         .assemble_vqc::<_, Sha256, _>(
@@ -92,6 +94,7 @@ fn vqc_carries_designated_conflicting_and_abstaining_messages<S: Suite>() {
         .verifier
         .verify_vqc::<_, Sha256, _>(&mut test_rng(), &certificate, &Sequential)
         .unwrap();
+
     // A certificate is identified by its artifact identifier.
     assert_eq!(
         id,
@@ -99,6 +102,7 @@ fn vqc_carries_designated_conflicting_and_abstaining_messages<S: Suite>() {
             .id::<Sha256>()
             .certificate()
     );
+
     // A signer can verify certificates too.
     assert!(
         fixture.signers[5]
@@ -115,6 +119,8 @@ fn vqc_carries_designated_conflicting_and_abstaining_messages_for_both_variants(
 fn vqc_assembly_rejects_overlapping_and_wrong_round_messages<S: Suite>() {
     let fixture = Fixture::<S>::new();
     let view = MixedView::new(&fixture);
+
+    // A signer that both votes and abstains fails assembly in either verification mode.
     let mut overlapping = view.messages.clone();
     *overlapping.last_mut().unwrap() =
         ViewMessage::NoVote(fixture.signers[0].sign_novote(fixture.round).unwrap());
@@ -137,6 +143,7 @@ fn vqc_assembly_rejects_overlapping_and_wrong_round_messages<S: Suite>() {
         );
     }
 
+    // A conflicting vote from another round fails assembly.
     let wrong_round = Round::new(
         fixture.round.epoch(),
         View::new(fixture.round.view().get() + 1),
@@ -183,6 +190,8 @@ fn vqc_signature_binds_every_tally_field<S: Suite>() {
             &Sequential,
         )
         .unwrap();
+
+    // Changing one designated body under the same bundle fails verification.
     let mut mutated = view.designated;
     mutated[0] = fixture.body(
         &view.leader,
@@ -214,7 +223,7 @@ fn vqc_signature_binds_every_tally_field<S: Suite>() {
             .is_none()
     );
 
-    // Moving the abstention to the conflicting voter and back changes who signed what.
+    // Swapping the abstaining and conflicting signers changes who signed what.
     let swapped = Vqc::new(
         view.leader,
         certificate.tally().clone(),
@@ -276,11 +285,13 @@ fn vqc_accepts_more_than_n_minus_f_messages<S: Suite>() {
         &[],
         &[true],
     );
+
+    // The larger certificate stays within the encoded bounds and round-trips.
     let encoded = certificate.encode();
     let bounds = fixture
         .codec
         .encoded_bounds::<S, Digest>()
-        .expect("fixture bounds are representable");
+        .expect("fixture bounds must be representable");
     assert!(encoded.len() <= bounds.max_artifact_bytes());
     let decoded = Vqc::<S, Digest>::decode_cfg(encoded, &fixture.codec).unwrap();
     assert_eq!(decoded, certificate);
@@ -314,6 +325,9 @@ fn lqc_uses_only_the_exact_vote_bundle<S: Suite>() {
                 .unwrap()
         })
         .collect::<Vec<_>>();
+
+    // One vote short of a view quorum fails, and both verification modes assemble the same L-QC
+    // from the full quorum.
     assert_eq!(
         fixture
             .verifier
@@ -367,8 +381,10 @@ fn lqc_uses_only_the_exact_vote_bundle<S: Suite>() {
         ),
         Err(Error::Signature)
     );
-    // Preverified assembly trusts its inputs: the result is either the genuine certificate
-    // (additive aggregates are order-free sums) or one that does not verify.
+
+    // Preverified assembly trusts its inputs, so it returns either the genuine certificate or
+    // one that does not verify. Additive aggregates are order-independent sums and reproduce the
+    // genuine certificate.
     let trusted = fixture
         .verifier
         .assemble_lqc_with::<_, Sha256, _>(
@@ -386,6 +402,8 @@ fn lqc_uses_only_the_exact_vote_bundle<S: Suite>() {
             .verify_lqc::<_, Sha256, _>(&mut test_rng(), &trusted, &Sequential)
             .is_some()
     );
+
+    // A verified L-QC is identified by its artifact identifier.
     let id = fixture
         .verifier
         .verify_lqc::<_, Sha256, _>(&mut test_rng(), &certificate, &Sequential)
@@ -397,6 +415,7 @@ fn lqc_uses_only_the_exact_vote_bundle<S: Suite>() {
             .certificate()
     );
 
+    // The derived V-QC has no novoters or conflicting votes and verifies under the same bundle.
     let derived = certificate.derive_vqc(fixture.codec).unwrap();
     assert_eq!(derived.leader(), certificate.leader());
     assert_eq!(derived.tally(), certificate.tally());
@@ -410,6 +429,7 @@ fn lqc_uses_only_the_exact_vote_bundle<S: Suite>() {
             .is_some()
     );
 
+    // Changing one tallied body under the same bundle fails verification.
     let mutated_bodies = votes.iter().enumerate().map(|(index, vote)| {
         let body = if index == 0 {
             fixture.standard_body(&leader)
@@ -454,6 +474,8 @@ fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 fn certificate_assembly_is_canonical<S: Suite>() {
     let fixture = Fixture::<S>::new();
     let view = MixedView::new(&fixture);
+
+    // Every message order and verification mode assembles the same V-QC.
     let mut vqc = None;
     for messages in orders(&view.messages) {
         for verification in [
@@ -473,7 +495,7 @@ fn certificate_assembly_is_canonical<S: Suite>() {
             let expected = vqc.get_or_insert_with(|| certificate.clone());
             assert_eq!(
                 &certificate, expected,
-                "V-QC assembly depends on message order or verification mode"
+                "V-QC assembly must not depend on message order or verification mode"
             );
         }
     }
@@ -484,6 +506,7 @@ fn certificate_assembly_is_canonical<S: Suite>() {
             .is_some()
     );
 
+    // Every vote order and verification mode assembles the same L-QC.
     let leader = fixture.leader(3);
     let votes = fixture.quorum_votes(&leader);
     let mut lqc = None;
@@ -505,10 +528,11 @@ fn certificate_assembly_is_canonical<S: Suite>() {
             let expected = lqc.get_or_insert_with(|| certificate.clone());
             assert_eq!(
                 &certificate, expected,
-                "L-QC assembly depends on vote order or verification mode"
+                "L-QC assembly must not depend on vote order or verification mode"
             );
         }
     }
+
     // Signers assemble the same canonical certificate as the verifier.
     assert_eq!(
         fixture.signers[2]

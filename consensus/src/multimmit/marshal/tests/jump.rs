@@ -1,4 +1,4 @@
-//! An inherited tip need not have the DA votes that exclude a rival certificate.
+//! An inherited tip can lack the DA votes that would exclude a rival certificate.
 
 use super::harness::*;
 use crate::{
@@ -21,6 +21,7 @@ use commonware_runtime::Runner as _;
 use commonware_utils::test_rng;
 use std::sync::Arc;
 
+/// Returns a block extending `parent` on its chain, after checking producer 0's signature on it.
 fn child(committee: &Committee<S>, parent: BlockRef<D>, body: TestBody) -> Arc<TestBlock> {
     let header = TransactionBlockHeader::new(
         committee.config.epoch(),
@@ -41,6 +42,8 @@ fn child(committee: &Committee<S>, parent: BlockRef<D>, body: TestBody) -> Arc<T
     Arc::new(TransactionBlock::new(header, body).unwrap())
 }
 
+/// Returns view `view`'s leader block, carrying `anchor` and `payloads` on chain 0 and keeping
+/// chain 1 at its tip, after checking the leader's signature on it.
 fn leader(
     committee: &Committee<S>,
     view: u64,
@@ -80,6 +83,7 @@ fn leader(
     block
 }
 
+/// Certifies `leader` with a quorum voting position zero on every chain.
 fn certify_empty(
     committee: &Committee<S>,
     leader: LeaderBlock<S, D>,
@@ -117,8 +121,9 @@ fn certify_empty(
     }
 }
 
-/// Only the faulty producer and voter 1 support A1. That suffices to carry A1 in
-/// the parent V-QC, and falls short of the final rank. The next leader inherits it.
+/// Only the faulty producer and voter 1 support A1. That suffices to carry A1 in the parent
+/// V-QC, and falls short of the final rank. The next leader inherits it. Returns the initial
+/// record and the inheriting view's certificate.
 fn inherit(committee: &Committee<S>, a1: &TestBlock) -> (Arc<TipRecord<D>>, Certified) {
     let genesis = committee.config.genesis();
     let codec = committee.codec();
@@ -189,6 +194,7 @@ fn inherit(committee: &Committee<S>, a1: &TestBlock) -> (Arc<TipRecord<D>>, Cert
     )
 }
 
+/// Certifies view 3. Its proposal anchors chain 0 at a DA certificate of B2 on the rival branch.
 fn jump(committee: &Committee<S>, prior: &Certified, b1: &TestBlock, b2: &TestBlock) -> Certified {
     // The four other voters can certify the rival branch without any honest double vote.
     let certificate = |block: &TestBlock| {
@@ -225,6 +231,8 @@ fn jump(committee: &Committee<S>, prior: &Certified, b1: &TestBlock, b2: &TestBl
     certify_empty(committee, block, record)
 }
 
+/// A1 inherited in view 2 and the jump to B2 in view 3, with an agreement checker that has seen
+/// both views and every header.
 struct Jump {
     initial: Arc<TipRecord<D>>,
     a1: Arc<TestBlock>,
@@ -234,6 +242,7 @@ struct Jump {
     agreement: Agreement<S>,
 }
 
+/// Builds the [`Jump`] scenario for `committee`.
 fn signed_jump(committee: &Committee<S>) -> Jump {
     let base = committee.config.genesis().tips()[0];
     let a1 = child(committee, base, TestBody(1));
@@ -272,6 +281,8 @@ fn certified_jump_preserves_inherited_positions_across_replicas_and_restart() {
             next,
             mut agreement,
         } = signed_jump(&harness.script.committee);
+
+        // Both replicas deliver the inherited A1.
         for node in 0..2 {
             harness.start(node).await;
             let mut mailbox = harness.mailbox(node);
@@ -290,6 +301,8 @@ fn certified_jump_preserves_inherited_positions_across_replicas_and_restart() {
                 vec![(1, a1.reference())]
             );
         }
+
+        // After node 1 restarts, both replicas deliver the jump to B2 at index 2.
         harness.crash(1).await;
         harness.start(1).await;
         for node in 0..2 {
@@ -314,7 +327,7 @@ fn certified_jump_preserves_inherited_positions_across_replicas_and_restart() {
 }
 
 #[test]
-#[should_panic(expected = "honest nodes finalized incompatible producer histories")]
+#[should_panic(expected = "honest nodes must finalize compatible producer histories")]
 fn a_certified_jump_cannot_replace_an_endorsed_position() {
     let script = Script::new(906);
     let Jump {
@@ -327,7 +340,8 @@ fn a_certified_jump_cannot_replace_an_endorsed_position() {
     let Activity::Proven { fact, .. } = first.proven(codec, vec![]) else {
         unreachable!()
     };
-    // Change only the reported endorsement. The same rival certificate must now fail.
+
+    // Change only the reported endorsement, so the same rival certificate fails.
     let mut positions = fact.positions().to_vec();
     positions[0] = Position::new(1);
     agreement.record_fact(

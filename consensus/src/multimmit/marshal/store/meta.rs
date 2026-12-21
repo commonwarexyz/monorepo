@@ -1,8 +1,8 @@
 //! Meta: marshal's one durable record of progress.
 //!
 //! It holds the acknowledged cut, the floor marshal last installed or pruned to, the commitment
-//! local ordinals count from, and every chain's block retention floor. It is written whole, at
-//! most once at a time: after each drained group of acknowledgements, at floor installs, and at
+//! local ordinals count from, and every chain's block retention floor. It is written whole, one
+//! write at a time: after each drained group of acknowledgements, at floor installs, and at
 //! prunes, always before anything those writes make obsolete is deleted.
 
 use super::{Error, record::DurableRecord};
@@ -178,6 +178,7 @@ impl<E: Context, D: Digest> WriteJob<E, D> {
 pub(crate) struct Meta<E: Context, D: Digest> {
     /// Absent while a write holds it.
     record: Option<DurableRecord<E, State<D>>>,
+    /// The value last made durable.
     durable: State<D>,
 }
 
@@ -276,11 +277,14 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(meta.durable(), &state(1));
+
+            // One write runs at a time, and finishing it replaces the durable state.
             let job = meta.start(state(2)).unwrap();
             assert!(meta.start(state(3)).is_none());
             meta.finish(job.run().await.unwrap());
             assert_eq!(meta.durable(), &state(2));
             drop(meta);
+
             // The initial state applies only to a fresh record.
             let meta = Meta::open(context.child("second"), "meta".into(), 2, state(9))
                 .await
@@ -306,6 +310,7 @@ mod tests {
                 let mut retained = Vec::with_capacity(chains);
                 for chain in 0..chains {
                     let id = ChainId::new(chain as u32);
+
                     // Heights stay small enough that the cut's index fits the output index.
                     let tip = u64::from(u.arbitrary::<u32>()?);
                     let done = u.int_in_range(0..=tip)?;

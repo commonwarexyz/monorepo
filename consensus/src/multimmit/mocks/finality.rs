@@ -14,15 +14,16 @@ use commonware_cryptography::{Digest, Hasher as _, Sha256, sha256::Digest as Sha
 pub fn placement<D: Digest>(tip: BlockRef<D>, above: Height, height: Height) -> Placement<D> {
     assert!(
         above < height && height <= tip.height(),
-        "a placed run is non-empty and ends at or below its tip"
+        "a placed run must be non-empty and end at or below its tip"
     );
     Placement::new(tip, above, height)
 }
 
-/// Returns a leader-finality fact for `round` that finalizes the chain tips `blocks`, whose
-/// leader proposed up to `proposed` on each chain, supported by `votes` votes.
+/// Returns a leader-finality fact for `round` that finalizes the chain tips `blocks`.
 ///
-/// The fact's identity, leader, and parent derive from `round`, and every chain is settled at
+/// The fact's leader proposed up to `proposed` on each chain, and `votes` votes support it.
+///
+/// Its identity, leader, and parent derive from `round`, and every chain is settled at
 /// position zero.
 ///
 /// # Panics
@@ -37,7 +38,7 @@ pub fn finality_fact(
     assert_eq!(
         blocks.len(),
         proposed.len(),
-        "a fact names one tip and one proposed height per chain"
+        "a fact must name one tip and one proposed height per chain"
     );
     let label = |kind: &[u8]| {
         Sha256::hash(&[

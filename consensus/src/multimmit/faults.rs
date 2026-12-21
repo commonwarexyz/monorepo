@@ -151,7 +151,7 @@ mod tests {
         assert_eq!(N5f1::final_rank(n), expected_final_rank);
         assert_eq!(N5f1::da_quorum(n), expected_da_quorum);
 
-        // Verify invariants
+        // The expected values satisfy each threshold's defining formula.
         assert_eq!(n, expected_f + expected_quorum); // n = f + q
         assert_eq!(expected_nullification_quorum, 2 * expected_f + 1);
         assert_eq!(expected_safe_rank, expected_f + 1);
@@ -161,8 +161,7 @@ mod tests {
 
     #[test]
     fn test_generic_integer_types() {
-        // Test with various integer types
-
+        // Every helper accepts any primitive integer type.
         assert_eq!(N5f1::max_faults(10u64), 1);
         assert_eq!(N5f1::quorum(10usize), 9);
         assert_eq!(N5f1::nullification_quorum(10i32), 3);
@@ -187,9 +186,9 @@ mod tests {
 
     /// N5f1 quorum relationships must hold for all valid participant counts.
     ///
-    /// For n >= 6 (where f >= 1):
-    /// - every helper equals its defining formula; and
-    /// - `f+1 <= 2f+1 <= 3f+1 <= n-2f <= n-f <= n`.
+    /// For `n >= 6`, where `f >= 1`:
+    /// - every helper equals its defining formula
+    /// - `f + 1 <= 2f + 1 <= 3f + 1 <= n - 2f <= n - f <= n`
     #[test]
     fn test_n5f1_quorum_relationships() {
         minifuzz::Builder::default()

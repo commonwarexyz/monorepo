@@ -5,14 +5,12 @@
 # dependencies = []
 # ///
 """
-Validate that every test cited in the Multimmit properties document exists.
+Check the Rust test paths cited in the Multimmit properties guide.
 
-consensus/src/multimmit/docs/PROPERTIES.md cites evidence as Rust paths in code
-spans: `multimmit::...` paths are relative to commonware-consensus, and
-`fuzz::...` paths name its `fuzz` module. Each path is resolved
-statically, without compiling: its module segments select a source file (a
-`name.rs` or `name/mod.rs` module file, with any remaining segments naming inline
-`mod` blocks in that file), and the file must define `fn <name>`.
+Code spans starting with `multimmit::` or `fuzz::` name functions in
+commonware-consensus. Follow module files from the crate root, then check
+the file for the remaining module names and the function name. This catches
+stale citations without compiling the tests.
 
 Usage
 -----
@@ -45,12 +43,14 @@ def find_repo_root(start: Path) -> Path:
 
 
 def resolve(root: Path, citation: str) -> str | None:
-    """Returns why `citation` does not name a function, or None when it does."""
+    """Return the first missing name, or None if every name appears in the source."""
     crate, *modules, name = citation.split("::")
     directory, entry = CRATES[crate]
     directory = root / directory
     source = root / entry
     inline = []
+
+    # Follow module files until the path reaches an inline module.
     for module in modules:
         if not inline and (directory / module / "mod.rs").exists():
             source, directory = directory / module / "mod.rs", directory / module
@@ -58,6 +58,8 @@ def resolve(root: Path, citation: str) -> str | None:
             source, directory = directory / f"{module}.rs", directory / module
         else:
             inline.append(module)
+
+    # Inline modules and the test function must appear in the same file.
     text = source.read_text()
     for module in inline:
         if not re.search(rf"\bmod {module}\b", text):

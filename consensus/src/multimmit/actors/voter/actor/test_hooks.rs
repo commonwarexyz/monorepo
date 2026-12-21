@@ -34,7 +34,7 @@ pub(crate) struct TestDurableAttempt<S: Scheme, D: Digest> {
 /// Ordered observations around resolver retention and egress mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TestEvent<S: Scheme, D: Digest> {
-    /// Core serviced a barrier acknowledgement; the events it caused follow.
+    /// The core serviced a barrier acknowledgement. The events it caused follow.
     Acknowledged {
         ack: BarrierAck,
     },
@@ -57,13 +57,19 @@ type DurableAttemptLedger<S, D> = BTreeMap<EffectId, Vec<TestDurableAttempt<S, D
 /// Debug events named `test ...` carry the tracing context of the point that emitted them.
 #[derive(Clone)]
 pub(crate) struct TestHooks<S: Scheme, D: Digest> {
+    /// Every issue attempt of each durable effect.
     durable: Arc<Mutex<DurableAttemptLedger<S, D>>>,
+    /// Admitted acknowledgements, held by ticket until the core services them.
     acknowledgements: Arc<Mutex<BTreeMap<InputTicket, BarrierAck>>>,
+    /// Retention and egress events in the order they happened.
     events: Arc<Mutex<Vec<TestEvent<S, D>>>>,
+    /// The service cycle and lane of each serviced input.
     services: Arc<Mutex<Vec<(u64, Lane)>>>,
     /// Core service cycles completed, counted at each resume after a yield.
     cycles: Arc<Mutex<u64>>,
+    /// Units of machine-owned work run.
     pub(crate) work_quanta: Arc<Mutex<usize>>,
+    /// Points where the persistence actor pauses.
     gates: TestGates,
 }
 

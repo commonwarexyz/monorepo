@@ -1,14 +1,14 @@
 //! Blocks: every block marshal holds, in two append streams over one index.
 //!
 //! The custody stream takes blocks the engine or the application needs promptly (staged,
-//! subscribed, broadcast); the bulk stream takes blocks fetched for ordering and catch-up. Each
+//! subscribed, broadcast). The bulk stream takes blocks fetched for ordering and catch-up. Each
 //! stream is its own [`Log`] with its own current segment and cuts, so a custody cut never waits
-//! behind bulk bytes. One [`Index`] covers both: a block is identified by its exact reference,
-//! and several digests may share a height.
+//! behind bulk bytes. One [`Index`] covers both. It identifies a block by its exact reference,
+//! since several digests may share a height.
 //!
 //! Rows hold the fixed-width header and the body location, so the index (headers included) is
 //! rebuilt at open from index rows alone. Blocks below a chain's retention floor are dropped at
-//! open and when the floor rises; a segment is reclaimed once none of its rows is retained.
+//! open and when the floor rises. A segment is reclaimed once none of its rows is retained.
 
 use super::{
     Buffers, Error,
@@ -242,11 +242,11 @@ pub(crate) struct Config<C> {
     pub(crate) prefix: String,
     /// Journal buffers and page cache.
     pub(crate) buffers: Buffers,
-    /// Bounds used to decode block bodies.
+    /// Decoding bounds for block bodies.
     pub(crate) body_codec: C,
     /// Epoch every held block belongs to.
     pub(crate) epoch: Epoch,
-    /// Blocks in each segment; fixed when the stores are created.
+    /// Blocks in each segment. It is fixed when the stores are created.
     pub(crate) segment_capacity: NonZeroU64,
     /// Most segments each stream retains.
     pub(crate) max_segments: NonZeroUsize,
@@ -441,7 +441,9 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
             if entries.len() as u64 == room || (!entries.is_empty() && bytes + len > max_bytes) {
                 break;
             }
-            let (block, len) = queue.pop_front().expect("peeked");
+            let (block, len) = queue
+                .pop_front()
+                .expect("the front entry must still be queued");
             bytes += len;
             let row = Row {
                 header: block.header().clone(),
@@ -489,6 +491,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
                         offset: row.offset,
                         size: row.size,
                     };
+
                     // A floor may have risen while the block was queued.
                     if !self.index.insert(digest, entry) {
                         log.release(position);
@@ -561,6 +564,7 @@ mod tests {
     type TestBlocks = Blocks<deterministic::Context, Sha256, TestBody>;
     type TestBlock = Block<Sha256, TestBody>;
 
+    /// Epoch shared by the block log and its reopened segments.
     const EPOCH: Epoch = Epoch::new(7);
 
     fn config() -> Config<()> {
@@ -579,7 +583,7 @@ mod tests {
         }
     }
 
-    /// A block at `height` on `chain`; `nonce` distinguishes rival blocks at one height.
+    /// Returns a block at `height` on `chain`. `nonce` distinguishes rival blocks at one height.
     fn block_in(epoch: Epoch, chain: u32, height: u64, nonce: u64) -> TestBlock {
         let body = TestBody::new(Sha256::hash(&[b"parent"]), Height::new(height), nonce);
         let header = TransactionBlockHeader::new(
@@ -617,18 +621,19 @@ mod tests {
     async fn flush(blocks: &mut TestBlocks, stream: Stream) {
         while let Some(job) = blocks.start_append(stream, u64::MAX) {
             let Finished::Appended = run(blocks, stream, job).await else {
-                panic!("an append appends");
+                panic!("the append must return Finished::Appended");
             };
         }
         if let Some(job) = blocks.start_cut(stream).unwrap() {
             let Finished::Cut(durability) = run(blocks, stream, job).await else {
-                panic!("a cut cuts");
+                panic!("the cut must return Finished::Cut");
             };
             let end = durability.await.unwrap();
             blocks.mark_durable(stream, end);
         }
     }
 
+    /// Reads the exact block, opening its segment when needed.
     async fn read(blocks: &mut TestBlocks, reference: BlockRef<Sha256Digest>) -> TestBlock {
         let held = blocks.index().get(reference).unwrap().clone();
         let (access, (offset, size)) = blocks.access(reference).unwrap();
@@ -637,11 +642,11 @@ mod tests {
             Access::Open(job) => {
                 blocks.finish_open(held.stream, job.run().await.unwrap());
                 let Some((Access::Ready(reader), _)) = blocks.access(reference) else {
-                    panic!("an opened segment is readable");
+                    panic!("an opened segment must be readable");
                 };
                 reader
             }
-            Access::Opening | Access::Uncut => panic!("block is not readable"),
+            Access::Opening | Access::Uncut => panic!("a flushed block must be readable"),
         };
         reader.get(offset, size).await.unwrap()
     }
@@ -659,6 +664,7 @@ mod tests {
             for block in &fetched {
                 assert_eq!(blocks.insert(Stream::Bulk, block.clone()), Inserted::Queued);
             }
+
             // Queued blocks are known but not held.
             assert!(blocks.known(staged.reference()));
             assert_eq!(blocks.insert(Stream::Bulk, staged.clone()), Inserted::Known);
@@ -678,6 +684,7 @@ mod tests {
                     .sum::<u64>()
             );
 
+            // A bulk cut makes the fetched blocks durable and readable.
             flush(&mut blocks, Stream::Bulk).await;
             assert_eq!(blocks.queued_bytes(Stream::Bulk), 0);
             for block in &fetched {
@@ -687,6 +694,7 @@ mod tests {
             assert_eq!(blocks.index().len(), 4);
             drop(blocks);
 
+            // Reopening rebuilds the index from rows alone.
             let mut blocks = open(&context, vec![Height::zero(); 2]).await;
             assert_eq!(blocks.index().len(), 4);
             for block in fetched.iter().chain([&staged]) {
@@ -710,6 +718,7 @@ mod tests {
             flush(&mut blocks, Stream::Bulk).await;
             assert_eq!(read(&mut blocks, first.reference()).await, first);
             assert_eq!(read(&mut blocks, rival.reference()).await, rival);
+
             // A reference naming a held digest at another height is not held.
             let wrong = BlockRef::new(ChainId::new(0), Height::new(5), first.reference().digest());
             assert!(blocks.index().get(wrong).is_none());
@@ -745,10 +754,11 @@ mod tests {
             );
             assert_eq!(blocks.index().len(), 2);
             assert!(blocks.index().get(chain[3].reference()).is_none());
-            // Segments 0 and 1 (heights 1 to 4) hold nothing retained; segment 2 is current.
+
+            // Segments 0 and 1 (heights 1 to 4) hold nothing retained, and segment 2 is current.
             let job = blocks.start_reclaim(Stream::Bulk).unwrap();
             let Finished::Reclaimed = run(&mut blocks, Stream::Bulk, job).await else {
-                panic!("a reclamation reclaims");
+                panic!("a reclaim job must finish as a reclaim");
             };
             drop(blocks);
 
@@ -759,6 +769,7 @@ mod tests {
                 assert_eq!(read(&mut blocks, block.reference()).await, *block);
             }
             drop(blocks);
+
             // A higher floor at open drops more without reclaiming eagerly.
             let blocks = open(&context, vec![Height::new(6)]).await;
             assert_eq!(blocks.index().len(), 1);
@@ -790,7 +801,7 @@ mod tests {
             blocks.insert(Stream::Bulk, block(0, 2, 0));
             let job = blocks.start_append(Stream::Bulk, 1).unwrap();
             let Finished::Appended = run(&mut blocks, Stream::Bulk, job).await else {
-                panic!("an append appends");
+                panic!("the append must return Finished::Appended");
             };
             assert_eq!(blocks.index().len(), 1);
             assert_eq!(blocks.next(Stream::Bulk), 1);

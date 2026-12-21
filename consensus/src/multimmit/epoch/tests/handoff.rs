@@ -12,14 +12,19 @@ use crate::{
 use commonware_cryptography::certificate::Bundler as _;
 use commonware_utils::iter::NonEmpty;
 
+/// A successor opens only with every candidate held, selects the candidate its L-QC names once
+/// acquired, and adopts it with the imported transfer.
 #[test]
 fn successor_selects_the_exact_quorum_after_transfer() {
+    // Two candidates close epoch 8 with one and two payment blocks.
     let c = committee::<Old>(8);
     let shorter = close(&c, 2);
     let longer = close(&c, 3);
     assert_eq!(shorter.through(), 1);
     assert_eq!(longer.through(), 2);
     assert_ne!(shorter.id(), longer.id());
+
+    // Open with only `longer`. Opening with both fails while `shorter` is not held.
     let mut next = committee::<Next>(9);
     next.network_keys.clone_from(&c.network_keys);
     let sources = [Some(ChainId::new(0))];
@@ -58,6 +63,7 @@ fn successor_selects_the_exact_quorum_after_transfer() {
         )
         .unwrap();
     assert!(preferred.opening());
+
     // Acquiring or varying held candidates never changes epoch parameters.
     assert_eq!(single.parameters(), preferred.parameters());
     let other = next
@@ -71,6 +77,9 @@ fn successor_selects_the_exact_quorum_after_transfer() {
         )
         .unwrap();
     assert_eq!(preferred.parameters(), other.parameters());
+
+    // The successor L-QC names `shorter`. The single-candidate archive must acquire it before
+    // it can select.
     configure(&mut next, other);
     let proof = quorum(&next, leader(&next, 1), &[]);
     assert_eq!(
@@ -86,6 +95,9 @@ fn successor_selects_the_exact_quorum_after_transfer() {
         archive.acquire(single.epoch(), fetch, |_| true).unwrap(),
         preferred
     );
+
+    // Acquiring after an import keeps the import, repeating an acquisition changes nothing, and
+    // an inconsistent candidate conflicts.
     let name = c.identities[0].as_ref();
     let seal = Sealed {
         producers: vec![Bytes::copy_from_slice(name)],
@@ -112,7 +124,8 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     let from_archive = archive
         .select(proof.encode(), &mut test_rng(), &Sequential)
         .unwrap();
-    // No scheme rebinding is required between `other` and `preferred`.
+
+    // Switching from `other` to `preferred` needs no new scheme.
     next.config = preferred;
     let selected = Selected::verify::<Sha256, _>(
         &next.config,
@@ -140,6 +153,8 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     assert_eq!(active.clone().adopt(&selected).unwrap(), active);
 }
 
+/// A payment handoff reopens at the same prefix under the successor's new keys, and the
+/// successor activates once every delivery is acknowledged.
 #[test]
 fn boundary_reopens_with_the_same_prefix_and_new_keys() {
     deterministic::Runner::default().start(|context| async move {
@@ -158,6 +173,8 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
             )
             .unwrap();
         configure(&mut next, opening.clone());
+
+        // Select the candidate through an archive of both epochs.
         let witness = quorum(&next, leader(&next, 1), &[]);
         let mut archive = Epochs::<Sha256>::default();
         archive
@@ -170,6 +187,8 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
         let first = archive
             .select(witness.encode(), &mut rng, &Sequential)
             .unwrap();
+
+        // Deliver the first payment, then drop the handoff.
         let one = child(&old, old.config.genesis().tips()[0], 1).block_ref::<Sha256>();
         let two = child(&old, one, 2).block_ref::<Sha256>();
         let open = |selected| async {
@@ -178,7 +197,7 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
                 "handoff",
                 selected,
                 OutputIndex::zero(),
-                |_| async { panic!("all selected headers are embedded") },
+                |_| async { panic!("every selected header must be embedded") },
             )
             .await
         };
@@ -191,6 +210,9 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
         assert_eq!(transfer.pending(), Some(payment));
         transfer = transfer.acknowledge(payment).await.unwrap();
         drop(transfer);
+
+        // The stored proofs reproduce the candidate and its selection, so a reopened handoff
+        // resumes at the second payment and then the end.
         let (stored, witness) = Handoff::<_, D>::proofs(
             context.child("read"),
             "handoff",
@@ -229,6 +251,8 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
         let transfer = open(selected).await.unwrap();
         assert_eq!(transfer.pending(), Some(end));
         let transfer = transfer.acknowledge(end).await.unwrap();
+
+        // Activate the successor and check later proofs against the archive.
         let active = archive.activate(opening.epoch(), &transfer).unwrap();
         assert_eq!(active.start_index(), 2);
         assert_eq!(active.parameters(), next.verifier.parameters());
@@ -241,6 +265,8 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
 
 type Archive = Epochs<Sha256>;
 
+/// A successor payment header must reference the cut tip through a successor L-QC. A stored
+/// closing proof is not a valid reference.
 fn check_payment_reference(next: &Committee<Next>, archive: &Archive, stored: Bytes) {
     let active = &next.config;
     let mut rng = test_rng();
@@ -277,6 +303,8 @@ fn check_payment_reference(next: &Committee<Next>, archive: &Archive, stored: By
     );
 }
 
+/// Closes `next` with no payments, hands off to a fresh roster in epoch 10, and returns that
+/// epoch.
 async fn finish_empty_epoch(
     context: &deterministic::Context,
     archive: &mut Archive,
@@ -292,8 +320,9 @@ async fn finish_empty_epoch(
         .unwrap();
     assert_eq!(closed.through(), 2);
     assert_eq!(closed.tail_len(), 0);
-    let mut last = committee::<Old>(10);
+
     // Adjacent fixture seeds share keys. Use a disjoint roster for the last epoch.
+    let mut last = committee::<Old>(10);
     let fresh = committee::<Old>(1024);
     last.network_keys = fresh.network_keys;
     last.identities = fresh.identities;
@@ -325,7 +354,7 @@ async fn finish_empty_epoch(
         "handoff",
         selected,
         OutputIndex::new(2),
-        |_| async { panic!("all selected headers are embedded") },
+        |_| async { panic!("every selected header must be embedded") },
     )
     .await
     .unwrap();
@@ -342,6 +371,8 @@ async fn finish_empty_epoch(
     third.epoch()
 }
 
+/// The archive verifies the stored closing proof only in full, unmodified, and under its own
+/// epoch.
 fn check_historical_proof(archive: &Archive, c: &Candidate<D>, third: Epoch, stored: Bytes) {
     let mut rng = test_rng();
     let verified = archive
@@ -369,6 +400,8 @@ fn check_historical_proof(archive: &Archive, c: &Candidate<D>, third: Epoch, sto
     );
 }
 
+/// The successor's first L-QC can also close it. Selection must adopt the predecessor before
+/// that L-QC verifies as a closing candidate.
 #[test]
 fn the_first_successor_lqc_can_itself_be_a_closing_proof() {
     let old = committee::<Old>(8);
@@ -387,6 +420,7 @@ fn the_first_successor_lqc_can_itself_be_a_closing_proof() {
         .unwrap();
     configure(&mut next, opening.clone());
     let proof = quorum(&next, leader(&next, 5), &vec![empty_report(&next); 5]);
+
     // Possession permits voting, but does not authorize payment delivery.
     let mut rng = test_rng();
     assert!(
@@ -397,6 +431,7 @@ fn the_first_successor_lqc_can_itself_be_a_closing_proof() {
         Selected::verify::<Sha256, _>(&opening, &next.verifier, &proof, &mut rng, &Sequential)
             .unwrap();
     let active = opening.adopt(&selected).unwrap();
+
     // Adopting does not require rebinding the verifier's parameters.
     let closing =
         Candidate::verify::<Sha256, _>(&active, &next.verifier, &proof, &mut rng, &Sequential)
@@ -408,6 +443,8 @@ fn the_first_successor_lqc_can_itself_be_a_closing_proof() {
     assert_eq!(closing.tail_len(), 0);
 }
 
+/// A closing report extends the candidate its base names, whatever the local preference or
+/// held set.
 #[test]
 fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference() {
     let old = committee::<Old>(8);
@@ -470,7 +507,8 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
             next.codec(),
         )
         .unwrap();
-        // Both structurally valid self-contained reports pass independent vote verification.
+
+        // Self-contained reports on either candidate pass vote verification on their own.
         for (base, header) in [(short.tips()[0], &rival_header), (long.tips()[0], &good)] {
             let vote = next.signers[0]
                 .sign_vote(
@@ -485,8 +523,8 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
         }
     }
 
-    // At cut time on adopted `long`, reports anchored on `long` extend it while reports
-    // anchored on `short` (rival inherited floor) are ignored without fetch or poisoning.
+    // Once `long` is adopted, reports anchored on `long` extend it. Reports anchored on
+    // `short`, a rival inherited floor, are ignored without a fetch or poisoning.
     let selected =
         Selected::verify::<Sha256, _>(&a, &next.verifier, &lqc, &mut test_rng(), &Sequential)
             .unwrap();
@@ -516,6 +554,8 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
     assert_eq!(unextended.tail_len(), 0);
 }
 
+/// An opening voter follows the candidate the leader names, even when that candidate is held but
+/// not preferred.
 #[test]
 fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
     let old = committee::<Old>(8);
@@ -544,6 +584,7 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
             |_| true,
         )
         .unwrap();
+
     // Local preference is `short`, while `long` is the non-preferred held candidate.
     let opening_short_preferred = next
         .config
@@ -555,6 +596,9 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
             |_| true,
         )
         .unwrap();
+
+    // Build closing leaders that name `long` and an unrelated candidate. The voter prefers
+    // `short` and refuses to vote for the unknown one.
     configure(&mut next, opening_long);
     let closing_long = leader(&next, 5);
     next.config = opening_unrelated;
@@ -570,6 +614,7 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
     let chain = ChainState::<Old, D>::new(&profile);
     assert!(chain.vote_body::<Sha256>(&closing_unknown).is_err());
 
+    // The rescue vote on `long`'s closing leader matches the scheduled vote.
     let rescue = chain.vote_body::<Sha256>(&closing_long).unwrap();
     let mut pass = chain.begin_vote_body_pass(closing_long.clone());
     assert!(matches!(
@@ -579,12 +624,12 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
     let VoteBodyProgress::Complete { body, .. } =
         chain.resume_vote_body_pass::<Sha256>(&mut pass).unwrap()
     else {
-        panic!("expected complete vote body pass");
+        panic!("the second pass must complete the vote body");
     };
     assert_eq!(rescue, body);
 
-    // Decoded closing report carries `long`'s inherited tip (not local preference `short`)
-    // and an empty suffix (no early payment before adoption).
+    // The report anchors on `long`'s inherited tip, not the preferred `short`, and has an empty
+    // suffix because no payment can precede adoption.
     let decoded = ClosingReport::<Old, D>::decode_cfg(
         rescue.reports().unwrap().clone(),
         &ClosingReportConfig {
@@ -598,6 +643,7 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
         &[PaymentReport::new(ReportBase::Inherited(long.tips()[0]), Vec::new(), 4).unwrap()]
     );
 
+    // The rescue votes form an L-QC that selects `long` and closes at its tips.
     let votes: Vec<_> = next
         .signers
         .iter()
@@ -632,6 +678,8 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
     assert_eq!(closed.through(), long.through());
 }
 
+/// A valid closing L-QC or V-QC that names an unheld candidate signals `CandidateRequired`. A
+/// malformed L-QC or a single vote does not.
 #[test]
 fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid() {
     let old = committee::<Old>(8);
@@ -659,6 +707,8 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
             |_| true,
         )
         .unwrap();
+
+    // Build a valid closing L-QC and V-QC that name `long`.
     configure(&mut next, full);
     let closing_block = leader(&next, 5);
     let good_reports = vec![inherited_report::<Old>(long.tips()[0], &[]); 5];
@@ -706,6 +756,7 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
         .unwrap();
     let malformed_lqc = Lqc::new(closing_block, bad_tally, bad_bundle, next.codec()).unwrap();
 
+    // Run a validator machine that holds only `short`.
     let profile = Profile::new::<Old>(
         missing,
         Role::Validator(Participant::new(0)),
@@ -737,7 +788,7 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
                 Capability::Verify(job) => Some(job),
                 _ => None,
             })
-            .expect("verify job issued");
+            .expect("observing an artifact must issue a verify job");
         let completion =
             verify_job::<Sha256, _, _>(&job, &mut test_rng(), &next.verifier, &Sequential);
         machine
@@ -779,6 +830,8 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
     );
 }
 
+/// A conflicting vote for a leader that names the losing candidate does not require acquiring
+/// that candidate.
 #[test]
 fn a_conflicting_vote_does_not_require_the_losing_candidate() {
     let old = committee::<Old>(8);
@@ -817,8 +870,8 @@ fn a_conflicting_vote_does_not_require_the_losing_candidate() {
         assert_eq!(c.config.predecessor(), Some(winner.id()));
     }
 
-    // One signer votes for a different leader with a nonempty payment report (and even
-    // unparseable phase-valid bytes): conflicting ballots check phase and signature only.
+    // One signer votes for a different leader with a nonempty payment report or unparseable
+    // phase-valid bytes. A conflicting ballot is checked only for its phase and signature.
     let block = leader(&both, 5);
     let empty = empty_report(&both);
     let body = vote_body(&both, DigestedLeader::new::<Sha256>(&block), Some(&empty));
@@ -875,6 +928,8 @@ fn a_conflicting_vote_does_not_require_the_losing_candidate() {
     }
 }
 
+/// An opener that holds only the losing candidate requests the winner, then seals and reopens
+/// on the winner's checkpoint.
 #[test]
 fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
     let config = deterministic::Config::new()
@@ -899,6 +954,8 @@ fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
                 )
                 .unwrap()
         };
+
+        // The first leader opens with `loser`, and the rest open with `winner`.
         configure(&mut c, opening(loser.clone()));
         let first = usize::from(c.config.leader(View::new(1)));
         let mut cluster = Cluster::from_committee(
@@ -928,6 +985,8 @@ fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
         cluster
             .wait_view(&others, View::new(4), Duration::from_secs(10))
             .await;
+
+        // Each side requests the other candidate, and the first leader proves nothing.
         assert!(peers.activities().iter().any(|a| matches!(a,
             Activity::CandidateRequired {id, certified: false, ..} if *id == loser.id())));
         assert!(local.activities().iter().any(|a| matches!(a,
@@ -939,6 +998,9 @@ fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
                 .any(|a| matches!(a, Activity::Proven { .. }))
         );
         assert!(cluster.checkpoint_blobs(first).await > 0);
+
+        // Restart the first leader on the selected winner with its epoch 8 seal. It then proves
+        // L-QCs that name the winner.
         let witness = peers
             .activities()
             .into_iter()
@@ -995,8 +1057,9 @@ fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
     });
 }
 
-/// A legal rotation can alternate an honest and a faulty leader forever.
-/// Seeing fresh proposals from the faulty leader must not displace the honest choice.
+/// A legal rotation can alternate an honest and a faulty leader forever. The claim book keeps
+/// the honest claim across a restart, and fresh proposals from the faulty leader cannot
+/// displace it.
 #[test]
 fn opening_claims_survive_equivocation_and_restart_without_blocking_quorums() {
     deterministic::Runner::default().start(|context| async move {
@@ -1026,6 +1089,8 @@ fn opening_claims_survive_equivocation_and_restart_without_blocking_quorums() {
             .finish()
             .unwrap()
         };
+
+        // Claim our own candidate and one withheld candidate.
         let own = candidate(5);
         book.remember(&own).await.unwrap();
         let hint = |c: &Candidate<D>, view, certified| Activity::<Old, D>::CandidateRequired {
@@ -1038,6 +1103,7 @@ fn opening_claims_survive_equivocation_and_restart_without_blocking_quorums() {
             book.needed(&hint(&withheld, 1, false)).await.unwrap(),
             Some(withheld.id())
         );
+
         // Crash before even receiving the requested data. The slot is already bound.
         drop(book);
         let mut book = open().await.unwrap();
@@ -1047,6 +1113,9 @@ fn opening_claims_survive_equivocation_and_restart_without_blocking_quorums() {
             Some(honest.id())
         );
         book.remember(&honest).await.unwrap();
+
+        // Once the honest candidate is claimed, the faulty leader's proposals claim nothing
+        // more. A certified hint still claims the winner.
         for turn in 1..=12 {
             let other = candidate(7 + turn);
             assert_eq!(
@@ -1062,6 +1131,9 @@ fn opening_claims_survive_equivocation_and_restart_without_blocking_quorums() {
             Some(winner.id())
         );
         book.remember(&winner).await.unwrap();
+
+        // A restart keeps every claim, and a successor holding them selects the winner from a
+        // remote L-QC.
         drop(book);
         let book = open().await.unwrap();
         assert_eq!(book.held().unwrap(), &[own.id(), honest.id(), winner.id()]);

@@ -1,20 +1,16 @@
 //! Twins campaigns for Multimmit.
 //!
-//! Each Byzantine participant runs as two independently scheduled halves that share its key
-//! material and threshold shares but keep separate machines, storage, applications, actor trees,
-//! and production policy. The simulated network owns the participant's single endpoint per plane
-//! and splits it: a router decides which half receives each inbound message, and a forwarder decides
-//! which honest peers see each half's outbound message. Honest nodes therefore attribute both
-//! halves to one participant with one committee weight, and no production code is weakened to make
-//! that possible.
+//! Two independently scheduled engines share one Byzantine participant's keys. Each has its own
+//! machine, storage, application, actors, and production policy.
 //!
-//! The placement gate covers every Byzantine identity at `n=6, f=1` and every nonempty placement
-//! within the fault bound at `n=11, f=2`. Every case uses real twin engines to produce conflicting
-//! authenticated headers and exercise selective attack-prefix disclosure until honest observers
-//! quarantine the shared identity or the execution enters a fair suffix. A separate delivery pump
-//! holds, reorders, and duplicates authenticated artifacts before entering a fair suffix. The pump
-//! owns all stateful awaits, so cancellation of a consumer receive cannot lose a held frame or skip
-//! a delivery phase.
+//! The twins share one network endpoint per plane. A router chooses which twin receives each
+//! message. A forwarder chooses which honest peers see each twin's messages. Both twins count
+//! as one participant in every quorum.
+//!
+//! The placement tests split each possible identity in a six-member committee and each set of
+//! one or two identities in an eleven-member committee. The twins sign conflicting headers
+//! and reveal them selectively until honest observers quarantine the signer or the network
+//! starts delivering fairly. A separate campaign delays, reorders, and duplicates messages.
 
 pub(crate) mod randomized;
 #[cfg(test)]
@@ -101,6 +97,7 @@ type PumpSender<E, T> = mpsc::UnboundedSender<(Frame<E>, T)>;
 trait PumpStrategy<E>: Send + 'static {
     /// What the pump records about each frame it releases.
     type Tag: Send + 'static;
+
     /// The receiving side's record of the frames the engine takes.
     type Observer: Send + 'static;
 
@@ -177,7 +174,7 @@ where
             .frames
             .recv()
             .await
-            .expect("delivery pump remains live while its receiver is live");
+            .expect("delivery pump must stay live while its receiver is live");
         S::taken(&self.observer, &frame, tag);
         frame
     }
@@ -412,7 +409,7 @@ impl TwinSlots {
                         context.parent(),
                         *commitment,
                     )
-                    .expect("the application builds only live producer heights")
+                    .expect("the application must build only live producer heights")
                 })
                 .collect::<Vec<_>>()
         };
@@ -460,7 +457,7 @@ impl TwinSlots {
                 if let Some(actual) = &transmission.broadcast_recipients {
                     assert_eq!(
                         actual, &expected,
-                        "actual recipients honor the sampled twin mask"
+                        "actual recipients must honor the sampled twin mask"
                     );
                 }
                 transmission
@@ -571,7 +568,7 @@ fn all_but_respects_the_twin_partition() {
         vec![a.clone(), c.clone()],
     ] {
         let Some(Recipients::Some(actual)) = restrict_recipients(&recipients, mask) else {
-            panic!("expected the remaining peers in the partition");
+            panic!("restriction must return the remaining peers in the partition");
         };
         assert_eq!(actual, [a.clone(), c.clone()]);
     }
@@ -599,7 +596,7 @@ where
     ] {
         let [data, consensus, certificates, resolver]: [(S, R); 4] = planes
             .try_into()
-            .unwrap_or_else(|_| panic!("exactly four twin planes"));
+            .unwrap_or_else(|_| panic!("each half must have exactly four twin planes"));
         cluster
             .launch_over(
                 LaunchSpec::new(slot).signer(byzantine).label(label),
@@ -639,6 +636,9 @@ async fn launch_scenario_twins<F: Fixture>(
         if plane == 0 {
             data = Some(sender.clone());
         }
+
+        // The forwarder records the producer blocks and consensus broadcasts each half sends, then
+        // restricts view-scoped sends to that half's partition.
         let forward_scenario = scenario.clone();
         let forward_identities = identities.clone();
         let forward_verifier = verifier.clone();
@@ -678,7 +678,7 @@ async fn launch_scenario_twins<F: Fixture>(
             if let Some(artifact) = consensus {
                 let broadcast_recipients = matches!(recipients, Recipients::All).then(|| {
                     let Some(Recipients::Some(peers)) = &restricted else {
-                        unreachable!("recipient restriction makes broadcasts explicit")
+                        unreachable!("recipient restriction must make broadcasts explicit")
                     };
                     peers.clone()
                 });
@@ -691,6 +691,9 @@ async fn launch_scenario_twins<F: Fixture>(
             restricted
         };
 
+        // The router delivers DA votes and certificates for a twin header to the half that
+        // emitted it, splits view-scoped messages by the scenario's partition, and sends
+        // everything else to both halves.
         let route_scenario = scenario.clone();
         let route_identities = identities.clone();
         let route_verifier = verifier.clone();
@@ -724,7 +727,7 @@ async fn launch_scenario_twins<F: Fixture>(
     ))
     .await;
     TwinSlots {
-        data: data.expect("data plane registered"),
+        data: data.expect("data plane must be registered"),
         primary,
         secondary,
         traffic,
@@ -761,6 +764,6 @@ fn twin_labels(index: usize) -> [&'static str; 2] {
     match index {
         0 => ["twin_a_primary", "twin_a_secondary"],
         1 => ["twin_b_primary", "twin_b_secondary"],
-        _ => panic!("the bounded placement matrix has at most two Byzantine identities"),
+        _ => panic!("the bounded placement matrix must have at most two Byzantine identities"),
     }
 }

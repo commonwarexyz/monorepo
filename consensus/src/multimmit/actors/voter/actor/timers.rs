@@ -49,6 +49,7 @@ pub(crate) enum TimerKind {
 }
 
 impl TimerKind {
+    /// Order in which the voter checks simultaneously ready timers.
     pub(crate) const ALL: [Self; 3] = [Self::View, Self::Production, Self::Pace];
 
     /// Returns the rotation index of the timer after this one.
@@ -64,8 +65,8 @@ pub(crate) struct Timers<D: Digest> {
     pace: Option<(ViewTimer, SystemTime)>,
     /// When periodic metrics and producer-stall checks next run.
     ///
-    /// This is an absolute deadline rather than a relative sleep because every wait rebuilds its
-    /// sleeps.
+    /// It is an absolute deadline because every wait rebuilds its sleeps, and a relative sleep
+    /// would restart with each one.
     heartbeat_at: SystemTime,
 }
 

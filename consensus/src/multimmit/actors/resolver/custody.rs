@@ -15,7 +15,7 @@ use std::{borrow::Borrow, collections::BTreeMap, marker::PhantomData};
 /// 2. Keep both kinds of exit. A gap needs the nullification even when a V-QC is available.
 /// 3. Pruning through a view removes the exits at or below it and refuses later ones.
 ///
-/// `T` is the stored value, which borrows as its [`ViewProof`].
+/// `T` is the stored value and borrows as its [`ViewProof`].
 pub(super) struct Custody<S: Scheme, D: Digest, T> {
     /// The highest retained L-QC.
     floor: Option<T>,
@@ -126,15 +126,18 @@ impl<S: Scheme, D: Digest, T: Borrow<ViewProof<S, D>>> Custody<S, D, T> {
         value.borrow()
     }
 
-    /// An ordinary exit lookup prefers the V-QC. Only a nullification or a covering
-    /// finality certificate can answer a gap query.
+    /// Returns the retained proof that answers a `requirement` request for `view`.
+    ///
+    /// A covering L-QC answers every request. Otherwise an exit request prefers the V-QC, a gap
+    /// request takes only the nullification, and a floor probe finds nothing.
     pub(super) fn lookup(&self, view: View, requirement: ViewRequirement) -> Option<&T> {
         if let Some(floor) = &self.floor
             && Self::proof_of(floor).view() >= view
         {
             return Some(floor);
         }
-        // A local exact exit cannot tell us whether a peer has finalized.
+
+        // A floor probe asks whether a peer has finalized, and no local exact exit can answer that.
         match requirement {
             ViewRequirement::FloorProbe => None,
             ViewRequirement::Nullification => self.exits.get(&(view, requirement)),
@@ -145,6 +148,7 @@ impl<S: Scheme, D: Digest, T: Borrow<ViewProof<S, D>>> Custody<S, D, T> {
         }
     }
 
+    /// Returns the stored value in the slot `proof` would occupy.
     pub(super) fn get_mut(&mut self, proof: &ViewProof<S, D>) -> Option<&mut T> {
         match proof {
             ViewProof::Lqc(_) => self.floor.as_mut(),
@@ -210,6 +214,9 @@ mod tests {
     fn the_same_view_serves_both_exit_and_gap_requests() {
         let committee = committee();
         let mut custody = TestCustody::empty();
+
+        // With both proofs of view 2 retained in either order, an exit request takes the V-QC and
+        // a gap request the nullification.
         let vqc = ViewProof::Vqc(Box::new(committee.vqc(View::new(2))));
         custody.retain(ViewProof::Nullification(Box::new(
             committee.nullification(View::new(2)),
@@ -232,7 +239,8 @@ mod tests {
             custody.lookup(View::new(2), ViewRequirement::Nullification),
             Some(ViewProof::Nullification(_))
         ));
-        // A nullification is kept where no V-QC is.
+
+        // A nullification alone also answers an exit request.
         custody.retain(ViewProof::Nullification(Box::new(
             committee.nullification(View::new(3)),
         )));
@@ -266,7 +274,7 @@ mod tests {
             Some(&floor)
         );
 
-        // Later exits at or below the prune point are refused; a lower prune changes nothing.
+        // Later exits at or below the prune point are refused, and a lower prune changes nothing.
         custody.retain(ViewProof::Nullification(Box::new(
             committee.nullification(View::new(4)),
         )));

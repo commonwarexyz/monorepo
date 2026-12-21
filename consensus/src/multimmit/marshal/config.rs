@@ -8,7 +8,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 /// Resource bounds of one marshal instance.
 ///
-/// Every bound is a memory, disk or bandwidth budget; none decides correctness. Defaults derive
+/// Every bound is a memory, disk or bandwidth budget, and none decides correctness. Defaults derive
 /// from [`Limits::max_block_bytes`] where a bound must fit whole blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -16,17 +16,18 @@ pub struct Limits {
     pub max_block_bytes: NonZeroUsize,
     /// Most delivered outputs awaiting the application's acknowledgement.
     pub max_pending_acks: NonZeroUsize,
-    /// Most requests queued from the public mailbox. Each of custody, block subscriptions,
-    /// block lookups and certificate lookups also admits this many distinct outstanding keys
-    /// and this many additional replies for duplicate keys. Progress and floor queries each
-    /// have their own allowance of this size. Pruning and installation each have a separate slot.
+    /// Most requests queued from the public mailbox. Each of custody, block subscriptions, block
+    /// lookups and certificate lookups also admits this many distinct outstanding keys and this
+    /// many additional replies for duplicate keys. Progress and floor queries each have their own
+    /// allowance of this size. Pruning and installation each have a separate slot.
     pub mailbox_size: NonZeroUsize,
     /// Pending custody appends, including subscribed broadcasts. Must fit one maximum block.
     /// Staging more fails with [`Error::Busy`](super::Error::Busy) until appends catch up.
     pub max_staged_bytes: NonZeroUsize,
-    /// Largest value one resolver response carries. A proof is sent in one response,
-    /// so this must cover [`CodecConfig::max_proof_bytes`](crate::multimmit::types::CodecConfig::max_proof_bytes)
-    /// as well as a maximum block with its framing.
+    /// Largest value one resolver response carries. A proof is sent in one response, so this
+    /// must cover [`CodecConfig::max_proof_bytes`] as well as a maximum block with its framing.
+    ///
+    /// [`CodecConfig::max_proof_bytes`]: crate::multimmit::types::CodecConfig::max_proof_bytes
     pub max_response_bytes: NonZeroUsize,
     /// Bytes of block bodies kept in memory ahead of delivery.
     pub max_hot_bytes: NonZeroUsize,
@@ -36,12 +37,12 @@ pub struct Limits {
     /// Most peer requests served at once. An independent allowance of the same size
     /// limits concurrent verification of certificates fetched through the mailbox.
     pub max_serving: NonZeroUsize,
-    /// Bytes of history records waiting in the consensus feed before marshal fails rather than
-    /// lose them.
+    /// Bytes of history records waiting in the consensus feed. Marshal fails when the backlog
+    /// exceeds this bound, since dropping a record would lose a link of the history.
     pub max_record_backlog_bytes: NonZeroUsize,
-    /// Blocks per storage segment; fixed when the namespace is created.
+    /// Blocks per storage segment, fixed when the namespace is created.
     pub blocks_per_segment: NonZeroU64,
-    /// Proof parts per storage segment; fixed when the namespace is created.
+    /// Proof parts per storage segment, fixed when the namespace is created.
     pub proofs_per_segment: NonZeroU64,
     /// Bytes buffered by each journal writer.
     pub write_buffer: NonZeroUsize,
@@ -55,30 +56,33 @@ impl Default for Limits {
     }
 }
 
-/// The memory a marshal holds by default: see [`Limits::within_memory`].
+/// Default memory budget passed to [`Limits::within_memory`].
 const DEFAULT_MEMORY_BYTES: NonZeroUsize = NZUsize!(1024 * 1024 * 1024);
 
-/// Journal writers: the custody and bulk block streams and the proofs log.
+/// Number of journal writers: the custody and bulk block streams and the proofs log.
 const WRITERS: usize = 3;
 
 impl Limits {
-    /// Returns the default bounds for blocks of at most `max_block_bytes`, sized within 1 GiB of
-    /// memory (see [`Self::within_memory`]).
+    /// Returns the default bounds for blocks of at most `max_block_bytes`, sized by
+    /// [`Self::within_memory`] to fit within 1 GiB of memory.
     pub fn for_block_bytes(max_block_bytes: NonZeroUsize) -> Self {
         let block = max_block_bytes.get();
-        // Segments of about 128 MiB; responses of 16 blocks.
+
+        // Segments of about 128 MiB, each holding at least the 16 blocks of a full response.
         let blocks_per_segment = (128 * 1024 * 1024 / block).max(16) as u64;
         Self {
             max_block_bytes,
             max_pending_acks: NZUsize!(128),
             mailbox_size: NZUsize!(1024),
             max_staged_bytes: max_block_bytes,
-            max_response_bytes: NonZeroUsize::new(16 * block + 64).expect("nonzero"),
+            max_response_bytes: NonZeroUsize::new(16 * block + 64)
+                .expect("response bound must be nonzero"),
             max_hot_bytes: max_block_bytes,
             max_fetch_bytes: max_block_bytes,
             max_serving: NZUsize!(16),
             max_record_backlog_bytes: max_block_bytes,
-            blocks_per_segment: NonZeroU64::new(blocks_per_segment).expect("nonzero"),
+            blocks_per_segment: NonZeroU64::new(blocks_per_segment)
+                .expect("blocks per segment must be nonzero"),
             proofs_per_segment: NZU64!(1024),
             write_buffer: NZUsize!(1024 * 1024),
             replay_buffer: NZUsize!(1024 * 1024),
@@ -92,17 +96,19 @@ impl Limits {
     /// The fixed parts (delivered blocks awaiting acknowledgement, responses being served, and
     /// journal buffers) are taken first. Of the rest, bodies held ahead of delivery and fetches
     /// in flight take three eighths each, and staged blocks and the record backlog one eighth
-    /// each. Each budget holds at least what one block or one response needs; a budget raised to
+    /// each. Each budget holds at least what one block or one response needs. A budget raised to
     /// that floor takes it from the others in proportion, so the bound is exceeded only when the
     /// fixed parts and the floors alone exceed `memory_bytes`.
     pub fn within_memory(mut self, memory_bytes: NonZeroUsize) -> Self {
         let block = self.max_block_bytes.get();
         let share = memory_bytes.get().saturating_sub(self.fixed_memory());
-        // Hot bodies, fetches, staged blocks and the record backlog.
+
+        // Budgets in order: hot bodies, fetches, staged blocks and the record backlog.
         let weights = [3, 3, 1, 1];
         let floors = [block, self.max_response_bytes.get(), block, block];
         let mut sizes = floors;
         let mut floored = [false; 4];
+
         // Every pass that raises a budget to its floor lowers the others' level, so at most four
         // passes settle.
         loop {
@@ -134,7 +140,7 @@ impl Limits {
             }
         }
         let [hot, fetch, staged, backlog] =
-            sizes.map(|size| NonZeroUsize::new(size).expect("floors are non-zero"));
+            sizes.map(|size| NonZeroUsize::new(size).expect("floors must be nonzero"));
         self.max_hot_bytes = hot;
         self.max_fetch_bytes = fetch;
         self.max_staged_bytes = staged;
@@ -179,7 +185,8 @@ impl Limits {
 pub struct Config<D: Digest, C> {
     /// Validated epoch definition shared with consensus.
     pub(super) protocol: Protocol<D>,
-    /// Prefix of every partition; ASCII letters, digits and underscores. Also a metric label.
+    /// Prefix of every partition, also used as a metric label. Holds only ASCII letters, digits
+    /// and underscores.
     pub partition_prefix: String,
     /// Page cache for index journals.
     pub page_cache: CacheRef,
@@ -241,6 +248,7 @@ impl<D: Digest, C> Config<D, C> {
             return Err(ConfigError::InvalidPartitionPrefix);
         }
         let limits = &self.limits;
+
         // A count prefix of at most nine bytes precedes the blocks of a response.
         if limits.max_response_bytes.get() < limits.max_block_bytes.get().saturating_add(9) {
             return Err(ConfigError::ResponseTooSmall);
@@ -265,6 +273,7 @@ mod tests {
             for memory in [512 << 20, 1 << 30, 12 << 30] {
                 let limits = Limits::for_block_bytes(block)
                     .within_memory(NonZeroUsize::new(memory).unwrap());
+
                 // A budget too small for the fixed parts and one block or response per budget
                 // is exceeded by exactly those floors.
                 if limits.fixed_memory() + 3 * block.get() + limits.max_response_bytes.get()
@@ -272,9 +281,10 @@ mod tests {
                 {
                     assert!(
                         limits.memory_bound() <= memory,
-                        "block {block} memory {memory}"
+                        "memory bound must fit {memory} bytes for block {block}"
                     );
                 }
+
                 // Every budget still fits one block, and fetches one response.
                 assert!(limits.max_hot_bytes >= block && limits.max_staged_bytes >= block);
                 assert!(limits.max_fetch_bytes >= limits.max_response_bytes);
@@ -287,7 +297,9 @@ mod tests {
         let block = NZUsize!(1024 * 1024);
         let limits = Limits::for_block_bytes(block);
         let floors = 3 * block.get() + limits.max_response_bytes.get();
-        // Just above the fixed parts the fetch floor exceeds its share: the others shrink.
+
+        // Just above the fixed parts, the fetch floor exceeds its share and the other budgets
+        // shrink to make room.
         for extra in [
             floors,
             floors + 1,
@@ -299,11 +311,15 @@ mod tests {
         ] {
             let memory = limits.fixed_memory() + extra;
             let sized = limits.within_memory(NonZeroUsize::new(memory).unwrap());
-            assert!(sized.memory_bound() <= memory, "extra {extra}");
+            assert!(
+                sized.memory_bound() <= memory,
+                "memory bound must fit {extra} bytes above the fixed parts"
+            );
             assert!(sized.max_hot_bytes >= block && sized.max_staged_bytes >= block);
             assert!(sized.max_record_backlog_bytes >= block);
             assert!(sized.max_fetch_bytes >= sized.max_response_bytes);
         }
+
         // Below the floors, each budget holds exactly its floor.
         let sized = limits.within_memory(NonZeroUsize::new(limits.fixed_memory() + 1).unwrap());
         assert_eq!(sized.memory_bound(), limits.fixed_memory() + floors);

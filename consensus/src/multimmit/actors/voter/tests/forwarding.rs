@@ -44,8 +44,8 @@ async fn exit_view(
     }
 }
 
-/// Returns how many data-plane messages `receiver` takes from `sender` within `window` that
-/// carry a DA certificate for `header`.
+/// Counts the DA certificates for `header` that `receiver` takes within `window`. Each must come
+/// from `node`.
 async fn certificates_received(
     context: &DeterministicContext,
     node: &Node,
@@ -58,12 +58,12 @@ async fn certificates_received(
     loop {
         select! {
             result = receiver.recv() => {
-                let (sender, bytes) = result.expect("network stays up");
+                let (sender, bytes) = result.expect("the network must stay up");
                 let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     bytes,
                     &node.envelope_cfg(node.committee.codec()),
                 )
-                .expect("canonical data envelope");
+                .expect("the node must emit canonical data envelopes");
                 if let DataMessage::DaCertificate(certificate) = envelope.into_payload()
                     && certificate.header() == header
                 {
@@ -122,9 +122,8 @@ fn view_entry_forwards_an_unplaced_certificate_to_the_next_leader_on_the_wire() 
             context.sleep(Duration::from_millis(1)).await;
         }
 
-        // Entering view 2 records the unplaced certificate; entering view 3, where validator 0
-        // is among the rotating forwarders, sends it once, point to point, to the leader of
-        // view 4.
+        // Entering view 2 records the unplaced certificate. Entering view 3, where validator 0 is
+        // among the rotating forwarders, sends it once, point to point, to the leader of view 4.
         let forwarded = |context: &DeterministicContext| {
             metric_sum(
                 &context.encode(),
@@ -147,8 +146,8 @@ fn view_entry_forwards_an_unplaced_certificate_to_the_next_leader_on_the_wire() 
         );
         assert_eq!(forwarded(&context), 1.0);
 
-        // Validator 0 next forwards on entering view 8, to the leader of view 9, and then on
-        // entering view 11, whose next leader is itself, so it sends nothing.
+        // Validator 0 next forwards on entering view 8, to the leader of view 9. It forwards again
+        // on entering view 11, but it leads view 12 itself, so it sends nothing.
         for view in 3..=10 {
             exit_view(&context, &mut node, &mut certificates, view).await;
         }

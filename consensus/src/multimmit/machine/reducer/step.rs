@@ -61,6 +61,7 @@ enum VerificationPassPhase {
     Validate(usize),
     /// Verdicts before this one were applied.
     Apply(usize),
+    /// Every verdict was applied, or the completion was stale or empty.
     Complete,
 }
 
@@ -88,6 +89,7 @@ enum SigningBatchPassPhase<S: Scheme, D: Digest> {
         requests: Arc<[SignRequest<S, D>]>,
         signer: Participant,
     },
+    /// The batch was scheduled for admission, or the completion was stale.
     Complete,
 }
 
@@ -109,7 +111,9 @@ struct DaRuns {
     heights: BTreeMap<ChainId, Height>,
     /// DA-vote requests observed so far.
     da_seen: usize,
+    /// Whether every DA-vote request so far equals the request the chain issued at its position.
     da_reservation_matches: bool,
+    /// Whether every request so far is a DA vote on a committee chain that extends its run.
     all_da_votes: bool,
 }
 
@@ -135,9 +139,12 @@ impl<S: Scheme, D: Digest> SigningBatchPass<S, D> {
 }
 
 impl DaRuns {
-    /// Records the DA-vote shape of the request at `index`: a batch may carry several chains
-    /// and, per chain, one run of strictly consecutive heights, since each DA vote counts as
-    /// sent for the next one's eligibility within the same authorization.
+    /// Records the DA-vote shape of `request` against the `reserved` request the chain issued at
+    /// the same position.
+    ///
+    /// A batch may carry several chains and one run of strictly consecutive heights per chain,
+    /// since each DA vote counts as sent for the next one's eligibility within the same
+    /// authorization.
     fn note<S: Scheme, D: Digest>(
         &mut self,
         request: &SignRequest<S, D>,
@@ -165,15 +172,17 @@ impl DaRuns {
 /// One queued input and its progress across core cycles.
 ///
 /// Observation cohorts, verification completions and signing batches resume where the last
-/// budget ran out; every other input applies atomically in one unit.
+/// budget ran out. Every other input applies atomically in one unit.
 pub(crate) struct InputPass<S: Scheme, D: Digest>(PassKind<S, D>);
 
 enum PassKind<S: Scheme, D: Digest> {
-    /// An input not yet applied; taken when it applies.
+    /// An input not yet applied. The pass takes it when it applies.
     Atomic(Option<Input<S, D>>),
     /// The artifacts of an observation cohort not yet observed, in observation order.
     Observe(std::vec::IntoIter<IdentifiedArtifact<S, D>>),
+    /// A verification completion and its progress.
     Verified(VerificationPass<S, D>),
+    /// A signing completion of several artifacts and its preparation progress.
     SignedBatch(SigningBatchPass<S, D>),
 }
 
@@ -225,7 +234,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             PassKind::Atomic(input) => {
                 let input = input
                     .take()
-                    .expect("an applied input is not advanced again");
+                    .expect("an applied input must not be advanced again");
                 Ok(Drive::done(1, self.step(input)?))
             }
             PassKind::Observe(artifacts) => {
@@ -279,6 +288,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 debug_assert!(advanced.complete);
                 Ok(advanced.output)
             }
+
             // A signing choice of several requests prepares its artifacts in one resumable pass.
             Input::SigningCompleted(SigningCompletion { issued, artifacts })
                 if artifacts.len() > 1 =>
@@ -302,9 +312,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
             Input::ProductionTimerFired(timer) => self.fire_production_timer(timer),
             Input::PaceFired(timer) => self.fire_pace_timer(timer),
-            // Recovery and aggregation completions stage a durable change, so they always park
-            // and drain through the scheduler: one FIFO decides staging order for every durable
-            // transition, whether or not a barrier sync happens to be in flight.
+            // Recovery and aggregation completions stage a durable change, so they always park and
+            // drain through the scheduler. One FIFO then decides staging order for every durable
+            // transition, whether or not a barrier sync is in flight.
             Input::Crypto(completion) => {
                 self.completions.pending_crypto.push_back(completion);
                 self.scheduler.enqueue(WorkKey::CompleteCrypto);
@@ -327,7 +337,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(step)
     }
 
-    /// Applies at most `budget` real verification items and retains the suffix cursor.
+    /// Advances `pass` by at most `budget` match or apply steps and keeps its position.
     fn advance_verification_pass(
         &mut self,
         pass: &mut VerificationPass<S, H::Digest>,
@@ -360,7 +370,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         self.completions
                             .verification_jobs
                             .remove(&id)
-                            .expect("the empty verification job remains retained");
+                            .expect("the empty verification job must still be outstanding");
                         pass.phase = VerificationPassPhase::Complete;
                     } else {
                         pass.phase = VerificationPassPhase::Validate(0);
@@ -377,7 +387,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         self.completions
                             .verification_jobs
                             .remove(&id)
-                            .expect("the validated verification job remains retained");
+                            .expect("the validated verification job must still be outstanding");
                         VerificationPassPhase::Apply(0)
                     } else {
                         VerificationPassPhase::Validate(position + 1)
@@ -411,7 +421,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         VerificationPassPhase::Apply(position + 1)
                     };
                 }
-                VerificationPassPhase::Complete => unreachable!("the loop excludes completion"),
+                VerificationPassPhase::Complete => {
+                    unreachable!("a completed pass must not enter the loop")
+                }
             }
         }
 
@@ -474,12 +486,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     continue;
                 }
                 SigningBatchPassPhase::Prepare { requests, signer } => (requests, *signer),
-                SigningBatchPassPhase::Complete => unreachable!("the loop excludes completion"),
+                SigningBatchPassPhase::Complete => {
+                    unreachable!("a completed pass must not enter the loop")
+                }
             };
             let artifact = pass
                 .artifacts
                 .next()
-                .expect("the signing cursor remains below its exact batch length");
+                .expect("the signing cursor must stay below the batch length");
             let index = pass.ids.len();
             let request = &requests[index];
             if !request.matches_context(self.profile.protocol().epoch()) {
@@ -515,13 +529,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         })
     }
 
-    /// Recheck the exact reservation after the last yield, then admit the whole batch.
+    /// Rechecks the exact reservation after the last yield, then schedules the whole batch for
+    /// admission.
     fn finish_signing_batch(
         &mut self,
         pass: &mut SigningBatchPass<S, H::Digest>,
     ) -> Result<Step<S, H::Digest>, StepError> {
         let SigningBatchPassPhase::Prepare { requests, .. } = &pass.phase else {
-            unreachable!("a prepared batch has held requests");
+            unreachable!("a finished batch must be in its preparation phase");
         };
         let Some(effect) = self.signing_candidate(pass.issued) else {
             return Ok(Step::stale());
@@ -562,9 +577,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Performs at most `budget` machine-owned semantic work quanta.
     ///
-    /// Staged changes apply immediately and accumulate into group-commit batches; the poll
-    /// hands ready batches to the driver on exit. Work blocked on resolution is not reported
-    /// as ready; the matching completion wakes it.
+    /// Staged changes apply immediately and accumulate into group-commit batches, and the poll
+    /// hands one ready batch to the driver on exit. Work blocked on resolution is not reported as
+    /// ready until the matching completion wakes it.
     pub(crate) fn poll(
         &mut self,
         budget: NonZeroUsize,
@@ -588,10 +603,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             if status == WorkStatus::Requeue {
                 self.scheduler.enqueue(key);
             }
-            // One component key owns one finite service cycle. Returning here ensures an actor
+
+            // One component key owns one finite service cycle. Stopping here ensures an actor
             // observes ready work and yields before beginning another component quantum. Also stop
-            // once the staging pipeline reaches MAX_STAGED_BARRIERS so later completions wait for
-            // an acknowledgement instead of failing with PersistenceCapacity.
+            // once the staging pipeline reaches `MAX_STAGED_BARRIERS`, so later completions wait
+            // for an acknowledgement and never fail with `PersistenceCapacity`.
             if matches!(key, WorkKey::Drive(_)) || !self.has_persistence_capacity() {
                 break;
             }
@@ -612,11 +628,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Reports direct-finality updates, every artifact promoted to ready, every leader history
     /// record reconstructed since the last drain, and the placement they advance.
     ///
-    /// A promotion that the same drain window also discarded is not an admission: the artifact
-    /// is no longer retained, so it is filtered out exactly as a before-and-after comparison of
-    /// the retained map would have. A history record is reported regardless: it was
-    /// reconstructed when its leader was offered, and a leader whose view retires in the same
-    /// window (an L-QC raises the retired view to its own) remains authenticated.
+    /// A promotion that the same drain window also discarded is not an admission. Its artifact is
+    /// gone from the store, so it is filtered out, matching a before-and-after comparison of the
+    /// retained map. A history record is reported regardless, because it was reconstructed when its
+    /// leader was offered and a leader whose view retires in the same window (an L-QC raises the
+    /// retired view to its own) remains authenticated.
     fn drain_activities(&mut self) -> (Vec<Activity<S, H::Digest>>, PlacementHalts) {
         let updates = self.finality.drain_updates();
         self.report_finality_histories();
@@ -726,8 +742,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.views.report_history(LeaderHistory::new(block, leader));
     }
 
-    /// Apply all openings before direct finality, then apply each certificate's own
-    /// projection. The caller emits the placement runs after the history reports.
+    /// Places every history record, then direct finality, then each certificate's own projection,
+    /// and returns the placement runs. The caller emits them after the history reports.
     pub(super) fn place_facts(
         &mut self,
         histories: &[HistoryRecord<H::Digest>],
@@ -757,8 +773,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     pub(super) fn exposure_floor(&self, id: ArtifactId<H::Digest>) -> Cursor {
-        // A proof can outlive its cache entry in the same drain. In that case
-        // conservatively cover all local signatures staged before this report.
+        // A proof can outlive its cache entry in the same drain. Its floor then conservatively
+        // covers every local signature staged before this report.
         self.store
             .artifacts
             .get(&id)
@@ -781,6 +797,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
         self.apply_event(&event)?;
         self.pipeline.acked = self.durable.state.cursor;
+
         // Replay never externalizes admissions, and the boundary step that follows must not
         // inherit them.
         self.discard_activities();
@@ -815,11 +832,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if self.pipeline.acked != self.durable.state.cursor {
             return Err(StepError::Lifecycle);
         }
+
         // Every recovered event was replayed from the synced journal, so any recovered signature
         // exposure is acknowledged already.
         self.pipeline.own_exposure = self.durable.state.cursor;
+
         // Every recovered certificate is durable, so the application learns each chain's release
-        // before the engine verifies anything new; recovery verified what it retained already.
+        // before the engine verifies anything new. Recovery already verified what it retained.
         let recorded = self
             .durable
             .state
@@ -831,7 +850,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             StepStatus::Accepted,
             self.reserve_change(Change::GenerationAdvanced(generation))?,
         );
-        // State transitions happen at staging; the acknowledgement releases the recovered
+
+        // State transitions happen at staging, and the acknowledgement releases the recovered
         // outbox once the new generation is durable.
         self.lifecycle = Lifecycle::Live;
         step.activities.extend(recorded);
@@ -874,6 +894,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             ProtocolComponent::View => self.drive_view_component(budget)?,
             ProtocolComponent::Da => self.drive_da_component(budget)?,
         };
+
         // Queued sources are serviced only through this component key, so completing the
         // quantum while any remain would strand them until an unrelated wake.
         let status = if status == WorkStatus::Requeue || self.durable.state.cursor != before {

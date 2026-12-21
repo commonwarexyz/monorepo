@@ -97,10 +97,10 @@ where
         let initial_view = machine.machine().view();
         let tasks =
             TaskReservations::new(machine.machine().generation(), TaskLimits::derive(profile))
-                .expect("validated profiles admit every task class");
+                .expect("validated profiles must admit every task class");
         let persistence_capacity = journal_capacity.unwrap_or_else(|| {
             NonZeroUsize::new(profile.resources().max_outbox_effects())
-                .expect("validated resources reserve journal commands")
+                .expect("validated resources must reserve journal commands")
         });
         let now = context.current();
         let verification_queue_limit = profile.resources().max_inflight_verifications();
@@ -187,8 +187,8 @@ where
 
     /// Stages startup, waits for its barrier, and returns the live voter.
     ///
-    /// Storage waits run on the persistence actor; the voter keeps running core work until the
-    /// startup barrier is acknowledged.
+    /// Storage waits run on the persistence actor, and the voter keeps running core work until
+    /// the startup barrier is acknowledged.
     pub(crate) async fn run(self) -> Result<Live<T, S>, Failure> {
         let Self {
             mut live,

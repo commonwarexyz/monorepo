@@ -17,7 +17,7 @@ pub(crate) async fn gated<F: Future>(enabled: bool, future: F) -> F::Output {
 /// Awaits `future` and returns its value, never completing when it yields `None`.
 ///
 /// In a `select!` arm this lets a closed optional source (such as an inspection mailbox) go quiet
-/// instead of ending the loop.
+/// while the loop keeps running.
 pub(crate) async fn some_or_pending<T, F: Future<Output = Option<T>>>(future: F) -> T {
     match future.await {
         Some(value) => value,

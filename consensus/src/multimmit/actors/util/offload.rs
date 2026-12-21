@@ -29,9 +29,9 @@ pub(crate) struct Timing {
 
 /// Submits `op` to `strategy` with `weight` and returns a future that resolves to its result.
 ///
-/// Submission happens before this returns, so an inline strategy runs `op` immediately; call it
+/// Submission happens before this returns, so an inline strategy runs `op` immediately. Call it
 /// from an `async` block to defer submission until the future is first polled. `op` runs inside
-/// `span`, the returned future is instrumented with it and hands it back, and a panic during
+/// `span`, and the returned future is instrumented with `span` and hands it back. A panic during
 /// submission or inside `op` resolves to [`WorkerPanicked`].
 pub(crate) fn offload<S, T, O>(
     strategy: S,
@@ -61,7 +61,8 @@ where
     }
 }
 
-/// Like [`offload`], and observes `timing`: dispatch at submission and queue when `op` starts.
+/// Runs like [`offload`] and observes `timing`, recording the dispatch delay at submission and
+/// the queue delay when `op` starts.
 ///
 /// `op` receives `clock` along with the strategy.
 pub(crate) fn offload_timed<C, S, T, O>(
@@ -100,7 +101,7 @@ mod tests {
 
     fn rayon() -> Rayon {
         Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
-            .expect("compute pool starts")
+            .expect("compute pool must start")
     }
 
     #[derive(Default)]
@@ -171,9 +172,13 @@ mod tests {
                     .await
                 }
             };
+
+            // The job is not submitted until its future is first polled.
             context.sleep(Duration::from_millis(125)).await;
             assert!(context.encode().contains("queue_count 0\n"));
             assert!(context.encode().contains("dispatch_count 0\n"));
+
+            // Polling submits it, so dispatch covers the whole wait and queue covers none.
             assert_eq!(operation.await.1.unwrap(), 7);
             let encoded = context.encode();
             assert!(encoded.contains("queue_count 1\n"), "{encoded}");
@@ -183,27 +188,27 @@ mod tests {
         });
     }
 
-    // The tokio runner lets rayon complete the work on its own threads; the deterministic
-    // runtime would report a stall while its only task waits on one.
+    // The tokio runner lets rayon complete the work on its own threads. The deterministic runtime
+    // would report a stall while its only task waits on a rayon thread.
     #[test]
     fn work_runs_on_the_strategy_pool() {
         tokio::Runner::default().start(|_| async move {
             let pool = Arc::new(
                 ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap())
                     .build()
-                    .expect("compute pool starts"),
+                    .expect("compute pool must start"),
             );
             let strategy = Rayon::with_pool(pool.clone());
             let (_, on_strategy) = offload(strategy, 1, Span::none(), move |_| {
                 pool.current_thread_index().is_some()
             })
             .await;
-            assert!(on_strategy.expect("worker completes"));
+            assert!(on_strategy.expect("worker must complete"));
         });
     }
 
-    // A one-worker tokio runner: blocked rayon work must leave that one executor thread free,
-    // and the deterministic runtime would report a stall while its only task waits on rayon.
+    // Blocked rayon work must leave the only executor thread of a one-worker tokio runner free.
+    // The deterministic runtime would report a stall while its only task waits on rayon.
     #[test]
     fn blocked_work_keeps_the_async_executor_serviceable() {
         let runner =
@@ -225,16 +230,16 @@ mod tests {
             });
 
             work.await
-                .expect("work task completes")
+                .expect("work task must complete")
                 .1
-                .expect("worker completes");
-            service.await.expect("async service completes");
-            observer.join().expect("observer completes");
+                .expect("worker must complete");
+            service.await.expect("async service must complete");
+            observer.join().expect("observer must complete");
         });
     }
 
-    // The tokio runner lets the rayon cases panic on their own threads; the deterministic runtime
-    // would report a stall while its only task waits on one.
+    // The tokio runner lets the rayon cases panic on their own threads. The deterministic runtime
+    // would report a stall while its only task waits on a rayon thread.
     #[rstest::rstest]
     #[case(Sequential)]
     #[case(Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::MIN)).unwrap())]

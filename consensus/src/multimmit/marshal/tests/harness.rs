@@ -41,13 +41,22 @@ use commonware_utils::{
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
+/// Chains of every scripted committee.
 pub(super) const CHAINS: usize = 2;
+
+/// Participants of every scripted committee.
 pub(super) const PARTICIPANTS: u32 = 6;
-// The four lower channels belong to consensus when both share a network.
+
+// Marshal's resolver and broadcast channels. Consensus owns the four lower channels when both
+// share a network.
 const RESOLVER_CHANNEL: u64 = 4;
 const BROADCAST_CHANNEL: u64 = 5;
+
+// Wait helpers poll every `WAIT_STEP` and panic after `WAIT_STEPS` polls.
 const WAIT_STEPS: usize = 4_000;
 const WAIT_STEP: Duration = Duration::from_millis(5);
+
+/// Signing namespace of the scripted committees.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_V2_TEST";
 
 pub(super) use crate::multimmit::mocks::MockBody as TestBody;
@@ -65,12 +74,13 @@ pub(super) fn runner(seed: u64) -> deterministic::Runner {
     )
 }
 
-/// Verifies L-QCs against the test committee.
+/// Verifies L-QCs against the test committee, pausing where its [`VerificationGate`] says.
 #[derive(Clone)]
 pub(super) struct Verifier<C: Fixture>(Generic<C>, VerificationGate);
 
 type VerificationRelease = oneshot::Receiver<Result<(), Rejected>>;
 
+/// Lets a test pause the next L-QC verification and count the verifications started.
 #[derive(Clone, Default)]
 pub(super) struct VerificationGate {
     next: Arc<Mutex<Option<VerificationRelease>>>,
@@ -78,17 +88,20 @@ pub(super) struct VerificationGate {
 }
 
 impl VerificationGate {
+    /// Pauses the next verification until the returned sender delivers its verdict.
     pub(super) fn pause(&self) -> oneshot::Sender<Result<(), Rejected>> {
         let (sender, receiver) = oneshot::channel();
         *self.next.lock() = Some(receiver);
         sender
     }
 
+    /// Returns how many verifications have started.
     pub(super) fn started(&self) -> usize {
         self.started.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
+/// The test committee rejected an L-QC.
 #[derive(Debug, thiserror::Error)]
 #[error("committee rejected the L-QC")]
 pub(super) struct Rejected;
@@ -190,6 +203,8 @@ impl Application {
         self.state.lock().delivered.clone()
     }
 
+    /// Sets whether updates are acknowledged on delivery. Enabling it also acknowledges every
+    /// pending update.
     pub(super) fn set_auto(&self, auto: bool) {
         *self.auto.lock() = auto;
         if auto {
@@ -207,13 +222,15 @@ impl Application {
         Some(index)
     }
 
-    /// Forgets pending acknowledgements without acknowledging them (a crashed application).
+    /// Forgets pending and held acknowledgements without acknowledging them, as a crashed
+    /// application would.
     pub(super) fn forget_pending(&self) {
         let mut state = self.state.lock();
         state.pending.clear();
         state.held.clear();
     }
 
+    /// Forgets the delivered updates and boundaries recorded so far.
     pub(super) fn clear(&self) {
         let mut state = self.state.lock();
         state.delivered.clear();
@@ -330,8 +347,8 @@ impl Certified {
             .collect()
     }
 
-    /// Returns the blocks in the order they are delivered: offset by offset, chain by chain, the
-    /// payment chains' first.
+    /// Returns the blocks in delivery order: the payment chains' blocks first, then the others,
+    /// each group offset by offset and chain by chain.
     pub(super) fn ordered(&self) -> Vec<Arc<TestBlock>> {
         let depth = self.blocks.iter().map(Vec::len).max().unwrap_or(0);
         [true, false]
@@ -490,7 +507,7 @@ impl Script {
     }
 
     /// Returns view `view`'s proof with one byte of its certificate changed so that it still
-    /// decodes but its signature no longer verifies.
+    /// decodes for the same leader but fails to verify.
     #[cfg(test)]
     pub(super) fn forged(&self, view: usize) -> Certified {
         use commonware_codec::{Decode as _, Encode as _};
@@ -517,7 +534,9 @@ impl Script {
                 payment: Arc::clone(&certified.payment),
             };
         }
-        panic!("no single-byte change keeps the certificate decodable");
+        panic!(
+            "some single-byte change must leave the certificate decodable for the same leader but invalid"
+        );
     }
 
     /// Reports `certified`'s proof to `mailbox` with its own history record.
@@ -565,7 +584,7 @@ impl Script {
 
 /// Certifies view `view`: `counts` new blocks above `bases`, every vote supporting all of them.
 ///
-/// A payment chain (`d = 0`) proposes no blocks: its proposal anchors at a DA certificate of its
+/// A payment chain (`d = 0`) proposes no payloads. Its proposal anchors at a DA certificate of its
 /// newest block, so its tip jumps there.
 fn certify(
     committee: &Committee<S>,
@@ -578,6 +597,8 @@ fn certify(
     let epoch = committee.config.epoch();
     let mut blocks = Vec::with_capacity(CHAINS);
     let mut proposals = Vec::with_capacity(CHAINS);
+
+    // Build each chain's blocks above its base, and the proposal that carries them.
     for (chain, (base, count)) in bases.iter().zip(counts).enumerate() {
         let id = ChainId::new(chain as u32);
         let mut parent = base.digest();
@@ -614,6 +635,9 @@ fn certify(
         committee.codec(),
     )
     .unwrap();
+
+    // A quorum votes for every proposed block. A payment chain's vote stays at position zero,
+    // since its proposal carries no payloads.
     let positions = blocks
         .iter()
         .zip(payment.iter())
@@ -643,17 +667,25 @@ fn certify(
 
 /// Marshals over a simulated network.
 pub(super) struct Harness<C: Fixture = S> {
+    /// Runtime context every node derives from.
     pub(super) context: deterministic::Context,
+    /// The simulated network.
     pub(super) oracle: simulated::Oracle<ed25519::PublicKey, deterministic::Context>,
+    /// The scripted consensus every node follows.
     pub(super) script: Script<C>,
+    /// Network identity of each node.
     identities: Vec<ed25519::PublicKey>,
+    /// Each node's application, kept across restarts.
     pub(super) applications: Vec<Application>,
+    /// Each node's running marshal, `None` while stopped.
     pub(super) nodes: Vec<Option<Node<C>>>,
+    /// Starts of each node so far. The count labels its runtime contexts.
     launches: Vec<usize>,
     /// Nodes that corrupt every response they serve.
     corrupt: Vec<bool>,
     /// Nodes that order without the epoch's payment chains.
     ordinary: Vec<bool>,
+    /// Resource bounds every node starts with.
     pub(super) limits: Limits,
 }
 
@@ -662,7 +694,7 @@ impl Harness {
         Self::with_script(context, Script::new(seed), nodes).await
     }
 
-    /// Returns a harness whose script runs a payment chain (see [`Script::with_payments`]).
+    /// Runs the [payment scenario](Script::with_payments) on `nodes` nodes.
     pub(super) async fn with_payments(
         context: deterministic::Context,
         seed: u64,
@@ -715,11 +747,15 @@ impl<C: Fixture> Harness<C> {
         self.try_start(index).await.unwrap();
     }
 
+    /// Starts node `index`, returning the error if marshal fails to open.
     pub(super) async fn try_start(
         &mut self,
         index: usize,
     ) -> Result<(), crate::multimmit::marshal::OpenError> {
-        assert!(self.nodes[index].is_none(), "node is running");
+        assert!(
+            self.nodes[index].is_none(),
+            "node must be stopped before it starts"
+        );
         let launch = self.launches[index];
         self.launches[index] += 1;
         let context = self
@@ -842,14 +878,14 @@ impl<C: Fixture> Harness<C> {
     pub(super) fn mailbox(&self, index: usize) -> TestMailbox<C> {
         self.nodes[index]
             .as_ref()
-            .expect("node is running")
+            .expect("node must be running")
             .mailbox
             .clone()
     }
 
     /// Stops node `index` abruptly, as a crash would.
     pub(super) async fn crash(&mut self, index: usize) {
-        let mut node = self.nodes[index].take().expect("node is running");
+        let mut node = self.nodes[index].take().expect("node must be running");
         node.marshal.abort();
         let _ = node.marshal.join().await;
         node.resolver.abort();
@@ -869,7 +905,7 @@ impl<C: Fixture> Harness<C> {
             self.context.sleep(WAIT_STEP).await;
         }
         panic!(
-            "node {index} delivered {} of {count} updates",
+            "node {index} must deliver {count} updates but delivered {}",
             self.applications[index].delivered().len()
         );
     }
@@ -890,7 +926,7 @@ impl<C: Fixture> Harness<C> {
             }
             self.context.sleep(WAIT_STEP).await;
         }
-        panic!("node {index} did not reach the expected progress: {last:?}");
+        panic!("node {index} must reach the expected progress, last saw {last:?}");
     }
 
     /// Broadcasts `block` from node `index` to every peer.
@@ -899,7 +935,7 @@ impl<C: Fixture> Harness<C> {
         use commonware_broadcast::Broadcaster as _;
         let buffer = self.nodes[index]
             .as_ref()
-            .expect("node is running")
+            .expect("node must be running")
             .buffer
             .clone();
         let _ = buffer.broadcast(

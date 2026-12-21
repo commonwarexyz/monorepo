@@ -34,6 +34,7 @@ pub(crate) fn exercise(input: &[u8]) {
         })
         .collect::<Vec<_>>();
     for view in 1..=2 + next() % 6 {
+        // Each producer proposes up to `depth` payloads on its current anchor.
         let proposals = anchors
             .iter()
             .map(|anchor| {
@@ -66,7 +67,9 @@ pub(crate) fn exercise(input: &[u8]) {
         )
         .unwrap();
         let mut reference = ReferenceOrdering::new(&leader, &anchors);
-        // Shared templates create support thresholds; independent templates create competing branches.
+
+        // Most signers share the first template, so its paths cross support thresholds. The
+        // others draw any template and create competing branches.
         let templates = (0..4)
             .map(|_| {
                 let mut positions = Vec::new();
@@ -104,6 +107,8 @@ pub(crate) fn exercise(input: &[u8]) {
                 .unwrap()
             })
             .collect::<Vec<_>>();
+
+        // Insert one vote per signer in a random order.
         let mut signers = (0..participants).collect::<Vec<_>>();
         for end in (1..participants).rev() {
             signers.swap(end, next() % (end + 1));
@@ -126,6 +131,8 @@ pub(crate) fn exercise(input: &[u8]) {
             );
             retained.push((signer, body));
             assert_eq!(pool.len(), retained.len());
+
+            // A second vote from a retained signer is ignored.
             let before = pool.final_tips();
             assert!(
                 !pool
@@ -137,6 +144,8 @@ pub(crate) fn exercise(input: &[u8]) {
                     .unwrap()
             );
             assert_eq!(pool.final_tips(), before);
+
+            // Batch V-QC extraction over more than `2f` votes matches the reference safe tips.
             let materialized = reference.materialize(&leader, &retained);
             assert!(
                 materialized
@@ -154,6 +163,9 @@ pub(crate) fn exercise(input: &[u8]) {
                 .into_parts();
                 assert_eq!(actual.blocks(), reference.safe(&materialized, config));
             }
+
+            // Final tips need at least `n - f` votes, and then incremental, batch, and reference
+            // extraction agree.
             if retained.len() < participants - faults {
                 assert!(pool.final_tips().is_err());
                 continue;
@@ -172,6 +184,7 @@ pub(crate) fn exercise(input: &[u8]) {
                 let id = ChainId::new(chain as u32);
                 assert_eq!(incremental.position(id), Some(expected.positions[chain]));
                 assert_eq!(incremental.settled(id), Some(expected.settled[chain]));
+
                 // A settled child bound already includes every unseen voter.
                 // Completing the pool must preserve both the decision and its tip.
                 if let Some(tip) = settled[chain] {
@@ -182,6 +195,8 @@ pub(crate) fn exercise(input: &[u8]) {
                 }
             }
         }
+
+        // The next view proposes on this view's final tips.
         anchors = pool.final_tips().unwrap().blocks().to_vec();
     }
 }

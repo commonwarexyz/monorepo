@@ -102,7 +102,8 @@ fn register<S: Suite>(c: &mut Criterion, variant: &str) {
             },
         );
 
-        // Measure individual costs, including transcript encoding for checked assembly.
+        // Measure each assembly stage alone, including the transcript encoding that checked
+        // assembly performs.
         c.bench_function(
             &format!(
                 "{}/variant={variant} stage=tally n={participants}",

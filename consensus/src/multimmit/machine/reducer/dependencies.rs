@@ -143,7 +143,7 @@ impl<D: Digest> DependencyIndex<D> {
         self.waiters.remove(&dependency)
     }
 
-    /// Forgets `dependency`: it is no longer available and no retained artifact provides it.
+    /// Removes `dependency` from the available set and drops its retained providers.
     pub(super) fn forget(&mut self, dependency: &Dependency<D>) {
         self.available.remove(dependency);
         self.providers.remove(dependency);
@@ -175,6 +175,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         da_equivocator: Option<Participant>,
         requests: &mut Vec<Activity<S, H::Digest>>,
     ) -> Result<Option<bool>, StepError> {
+        // A verdict is stale unless the retained artifact still awaits its ticket.
         let ticket = verdict.ticket();
         let current = matches!(
             self.store.artifacts.get(&ticket.artifact()).map(|entry| &entry.state),
@@ -186,6 +187,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let protocol = self.profile.protocol();
         if protocol.opening() && verdict.valid() {
             let artifact = &self.store.artifacts[&ticket.artifact()].artifact;
+
             // Never promote an authenticated proposal or quorum naming an unknown predecessor.
             let reference = match artifact.as_ref() {
                 Artifact::LeaderBlock(signed) => Some((signed.block(), false)),
@@ -211,8 +213,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 let entry = &self.store.artifacts[&ticket.artifact()];
                 (entry.observation, Arc::clone(&entry.artifact))
             };
-            // The compute pool already expanded and hashed every attested vote; hand the finality
-            // pool those derivations instead of recomputing them on this thread.
+
+            // The compute pool already expanded and hashed every attested vote. The finality pool
+            // reuses those derivations, so this thread does not compute them again.
             let ValidatedParts {
                 derivations: prepared,
                 vqc: validated_vqc,
@@ -237,13 +240,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.store
                     .artifacts
                     .get_mut(&ticket.artifact())
-                    .expect("verified artifact remains retained")
+                    .expect("a verified artifact must remain retained")
                     .view_observed = true;
             }
             self.authenticate(ticket.artifact(), validated_vqc)?;
             return Ok(Some(true));
         }
 
+        // An invalid artifact fails its resolutions, leaves the store, and rejects the V-QC it
+        // would have provided.
         let failed = self.fail_resolution_verification(ticket.artifact());
         let artifact = Arc::clone(
             &self
@@ -304,7 +309,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         };
         debug_assert!(
             validated_vqc.is_none(),
-            "only V-QCs carry validation derivations"
+            "an artifact with a missing dependency must not carry V-QC validation derivations"
         );
         if !dependency_protected
             && (self.dependencies.invalid.contains(&dependency)
@@ -392,8 +397,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Evicts one refetchable future-view artifact to admit a self-certifying view proof.
     ///
-    /// The farthest-ahead gossip goes first: it is the least likely to become actionable
-    /// before redelivery. When only view proofs remain, the lowest-view proof goes: every
+    /// The farthest-ahead gossip goes first because it is the least likely to become actionable
+    /// before redelivery. When only view proofs remain, the lowest-view proof goes, since every
     /// higher retained proof re-anchors at least as far. Returns whether an entry was evicted.
     pub(super) fn evict_future_gossip(&mut self) -> Result<bool, StepError> {
         let victim = self
@@ -490,7 +495,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         id: ArtifactId<H::Digest>,
         validated_vqc: Option<&ValidatedVqc<H::Digest>>,
     ) -> Result<ReadyArtifact<S, H::Digest>, StepError> {
-        let entry = self.store.artifacts.get_mut(&id).expect("artifact exists");
+        let entry = self
+            .store
+            .artifacts
+            .get_mut(&id)
+            .expect("a promoted artifact must be retained");
         let promoted = !matches!(entry.state, ArtifactState::Ready);
         entry.state = ArtifactState::Ready;
         let ready = ReadyArtifact {
@@ -594,14 +603,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.store
                 .artifacts
                 .get_mut(&id)
-                .expect("artifact exists")
+                .expect("a ready artifact must be retained")
                 .view_observed = true;
         }
         Ok(())
     }
 
+    /// Keeps the highest DA certificate `leader` carries for each certified-only chain and wakes
+    /// the DA component to verify it.
+    ///
     /// A carried certificate is explicit evidence even when votes can extend the chain.
-    /// Keep the highest one per certified-only chain for ordinary DA verification.
     pub(super) fn carry_certificates(&mut self, leader: &LeaderBlock<S, H::Digest>) {
         if !self.chain.forwards_certificates() {
             return;
@@ -665,8 +676,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     pub(super) fn restore_durable_artifacts(&mut self) -> Result<(), StepError> {
-        // A block awaiting a data-availability vote is held by its signing reservation, not the
-        // artifact cache.
+        // A block awaiting a data-availability vote stays out of the artifact cache because its
+        // signing reservation holds it.
         let mut artifacts = Vec::new();
         self.durable.state.visit_retained(|_, retained| {
             if !matches!(retained, Retained::DaVoteBlock(_)) {
@@ -684,9 +695,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Checks that a locally constructed artifact may be self-admitted and returns its identifier.
     ///
     /// A completion that already derived the identifier and encoded length off-thread passes them
-    /// as `derived`; otherwise both are computed here, after the cheap context and size checks.
-    /// The admission cohort is checked as well, so the [`Self::self_admit`] that follows staging
-    /// cannot fail.
+    /// as `derived`. Otherwise the encoded length is computed here, and the identifier only after
+    /// the cheap context and size checks. The admission cohort is checked as well, so the
+    /// [`Self::self_admit`] that follows staging cannot fail.
     pub(super) fn validate_self_admission(
         &mut self,
         artifact: &Artifact<S, H::Digest>,
@@ -707,13 +718,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if let Some(existing) = self.store.artifacts.get(&id) {
             debug_assert!(
                 existing.artifact.as_ref() == artifact,
-                "two artifacts encode to one identifier"
+                "distinct artifacts must not share an identifier"
             );
             return Ok(id);
         }
-        // Live construction consumes capacity reserved before its work began, while recovery
-        // reconstructs a snapshot already validated against the hard cache bound. The partition
-        // governs work authorization; replacement and reconstruction use the physical ceiling.
+
+        // Live construction consumes capacity reserved before its work began, and recovery
+        // reconstructs a snapshot already validated against the hard cache bound. The capacity
+        // partitions govern work authorization, so replacement and reconstruction check only the
+        // physical ceiling.
         if self.store.artifacts.len() >= self.profile.resources().max_cached_artifacts() {
             return Err(StepError::LocalArtifactReservation);
         }
@@ -736,7 +749,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .store
             .next_cohort
             .checked_add(1)
-            .expect("local admission identifier was prevalidated");
+            .expect("self-admission validation must have checked the admission cohort");
         let observation = Observation::new(cohort, 0);
         self.self_admit_at(artifact, id, observation, None)
     }
@@ -752,8 +765,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             derivations,
             vqc: mut validated_vqc,
         } = validated.into();
-        // A producer self-admits its certificate just after staging the advance.
-        // A reporter can relay it as readily as the network publisher can.
+
+        // A producer self-admits its DA certificate just after staging the advance, so its reports
+        // wait only for that event and a reporter can relay it as readily as the network publisher
+        // can. Other local artifacts wait for the newest fresh local signature.
         let exposure = match artifact.as_ref() {
             Artifact::DaCertificate(_) => self.durable.state.cursor,
             _ => self.pipeline.own_exposure,
@@ -761,10 +776,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if let Some(existing) = self.store.artifacts.get(&id) {
             debug_assert!(
                 existing.artifact.as_ref() == artifact.as_ref(),
-                "two artifacts encode to one identifier"
+                "distinct artifacts must not share an identifier"
             );
             let state = {
-                let existing = self.store.artifacts.get_mut(&id).expect("artifact exists");
+                let existing = self
+                    .store
+                    .artifacts
+                    .get_mut(&id)
+                    .expect("the existing artifact must be retained");
                 let ready = matches!(existing.state, ArtifactState::Ready);
                 if observation < existing.observation {
                     existing.observation = observation;
@@ -842,9 +861,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Some(entry)
     }
 
-    /// Returns the dependency-waiter slot the retained artifact `id` holds, if any.
+    /// Releases the dependency-waiter slot the retained artifact `id` holds, if any.
     fn release_dependency_slot(&mut self, id: ArtifactId<H::Digest>) {
-        let entry = self.store.artifacts.get_mut(&id).expect("artifact exists");
+        let entry = self
+            .store
+            .artifacts
+            .get_mut(&id)
+            .expect("the artifact must be retained");
         if take(&mut entry.dependency_slot) {
             self.dependencies.release_slot();
         }
@@ -856,7 +879,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.store
             .artifacts
             .get_mut(&id)
-            .expect("artifact exists")
+            .expect("a waiting artifact must be retained")
             .state = ArtifactState::Waiting(dependency);
     }
 

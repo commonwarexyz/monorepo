@@ -153,8 +153,8 @@ fn every_subject_kind_signs_under_its_own_namespace() {
 
 #[test]
 fn one_participant_never_produces_two_chains() {
-    // A producer signs one header per height of its chain, which bounds a participant to one
-    // header per height only because no participant owns two chains.
+    // A producer signs one header per height of its chain. That bounds a participant to one
+    // header per height only when no participant owns two chains.
     let duplicate = Parameters::new(
         Epoch::new(1),
         NAMESPACE,

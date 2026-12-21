@@ -1,8 +1,8 @@
 //! Identifies faulty participants from conflicting verified claims.
 //!
-//! Each faulty participant is reported once and quarantined through
-//! [`Capability::Quarantine`](super::Capability::Quarantine), which the voter executes by blocking
-//! the participant at the network layer.
+//! Each faulty participant is reported once through
+//! [`Capability::Quarantine`](super::Capability::Quarantine). The voter executes it by blocking the
+//! participant at the network layer.
 
 use super::util::retire_prefix;
 use crate::{
@@ -40,16 +40,19 @@ impl<D: Digest> Default for ViewClaims<D> {
 
 /// Bounded evidence retained only long enough to compare live authenticated claims.
 ///
-/// Quarantine requires two claims for one participant that cannot both be honest: two
-/// leader blocks, two votes, or a vote and a novote for one view, and two headers for one producer
-/// height or a header that does not extend its neighbor.
-/// Each faulty participant is reported once to the network blocker.
+/// Quarantine requires two claims by one participant that cannot both be honest. For one view,
+/// these are two leader blocks, two votes, or a vote and a no-vote. For one producer chain, they
+/// are two headers at one height or a header that does not extend its neighbor.
 pub(super) struct AccountabilityState<D: Digest> {
+    /// The first claims of each signer in each retained view.
     views: BTreeMap<(View, Participant), ViewClaims<D>>,
+    /// The first header seen at each retained producer slot.
     producer: BTreeMap<(ChainId, Height), TransactionBlockHeader<D>>,
+    /// Retained producer slots in insertion order.
     producer_order: VecDeque<(ChainId, Height)>,
-    /// The most producer headers retained; the oldest is evicted first.
+    /// The maximum number of producer headers retained. A new header past it evicts the oldest.
     producer_capacity: usize,
+    /// Participants already reported as faulty.
     faulted: BTreeSet<Participant>,
 }
 
@@ -65,7 +68,8 @@ impl<D: Digest> AccountabilityState<D> {
         }
     }
 
-    /// Records one verified artifact and the votes in its verified transcript.
+    /// Records one verified artifact and the votes in its verified transcript, and returns the
+    /// participants they newly prove faulty.
     pub(super) fn observe<H: Hasher<Digest = D>, S: Scheme>(
         &mut self,
         artifact: &Artifact<S, D>,
@@ -214,6 +218,8 @@ mod tests {
 
     #[test]
     fn retirement_preserves_live_claims_and_producer_order() {
+        // Seed claims at views around the retirement view, and headers on three chains inserted
+        // from the highest height down.
         let digest = Sha256::hash(&[b"claim"]);
         let mut state = AccountabilityState::<sha256::Digest>::new(usize::MAX);
         for view in [0, 1, 2, u64::MAX] {
@@ -234,6 +240,9 @@ mod tests {
             }
         }
         state.producer_order = insertion_order.clone();
+
+        // Retirement must keep one height below each tip and preserve the survivors' insertion
+        // order. Retiring a second time must change nothing.
         let floors = [0, 3, 6].map(Height::new);
         let tips: Vec<_> = floors
             .iter()
@@ -260,6 +269,9 @@ mod tests {
                 expected.iter().copied().collect()
             );
         }
+
+        // A claim inserted at a retired view is dropped by the next retirement, and retiring at
+        // the maximum view drops every claim.
         state
             .views
             .insert((View::zero(), Participant::new(0)), ViewClaims::default());

@@ -39,6 +39,7 @@ fn future_lqc_durably_advances_consensus_floors() {
     let (mut machine, _) = start_profile(profile.clone());
     let before = machine.live_snapshot_for_test();
 
+    // Reserve a transaction block signature and a view-one NoVote and Nullify signing batch.
     let genesis = machine.profile().protocol().genesis().tips()[3];
     let transaction = TransactionBlockHeader::new(
         machine.profile().protocol().epoch(),
@@ -69,6 +70,8 @@ fn future_lqc_durably_advances_consensus_floors() {
     let pending_id = queued_effect_id(&pending);
     machine.persist(&pending.persist_job(), Until::CursorAdvance);
 
+    // An L-QC for view five enters view six and drops the view-one signing batch. The transaction
+    // reservation, certified tips, and DA safety heights stay as they were.
     let finalized = leader(&machine, 5);
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &finalized, signer))
@@ -124,6 +127,8 @@ fn future_lqc_durably_advances_consensus_floors() {
                 && anchor.conflicting_votes().is_empty()));
     assert_eq!(machine.inspect().finality_floor(), certificate.view());
 
+    // Recovery from the live snapshot keeps the view, both floors, the tips, and the DA safety
+    // heights.
     let mut restored =
         Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
@@ -181,6 +186,7 @@ fn verified_lqc_beyond_diagnostic_retention_advances_consensus_floors() {
     assert_eq!(machine.inspect().view(), View::new(9));
     assert!(machine.retention_floor() > View::new(3));
 
+    // An L-QC for view three, below the retention floor, still raises both floors.
     let finalized = leader(&machine, 3);
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &finalized, signer))
@@ -218,6 +224,7 @@ fn late_finality_admissions_retain_only_the_highest_proof_without_parents() {
     }
     let retained_parents = machine.views.retained_parents();
 
+    // Retired-view finality proofs, with repeats, retain only the highest proof and add no parents.
     for view in [3, 4, 5, 5, 4] {
         let finalized = leader(&machine, view);
         let votes = (0..5)
@@ -287,10 +294,10 @@ fn lqc_released_by_retirement_keeps_its_leader_parent() {
     admit(&mut machine, certificate);
     assert!(machine.views.leader_history::<Sha256>(&finalized).is_ok());
 
-    // Leaving view four retires view two, which drops the only live leader extending the parent
-    // and releases the queued L-QC in the same pass. The released leader must keep the parent,
-    // since its history acceptance and proposal validation read it, until the finality floor
-    // the L-QC raises retires both.
+    // Leaving view four retires view two. That drops the only live leader extending the parent
+    // and releases the queued L-QC in the same pass. The released leader must keep the parent
+    // until the finality floor the L-QC raises retires both, since its history acceptance and
+    // proposal validation read it.
     let exit = Artifact::Nullification(symbolic_nullification(&machine, View::new(4), 4));
     let verification = observe(&mut machine, exit);
     machine.verify(&verification, true, Until::CursorAdvance);
@@ -326,6 +333,7 @@ fn parent_retirement_preserves_history_for_a_retained_leader() {
     let admitted = machine.verify(&verification, true, Until::CursorAdvance);
     machine.drain_persisting(admitted);
 
+    // The retained view-two leader keeps its parent through parent retirement.
     machine.views.retire_parents_through(View::new(2), None);
     assert_eq!(
         machine
@@ -336,6 +344,8 @@ fn parent_retirement_preserves_history_for_a_retained_leader() {
         history
     );
 
+    // After view two's transitions retire, the parent is released exactly once and the leader's
+    // history goes with it.
     let parent_id = parent.id::<Sha256>();
     machine.views.retire_transitions_through(View::new(2));
     assert!(
@@ -436,6 +446,7 @@ fn floor_pull_retries_once_per_view_until_lqc_advances_the_floor() {
     let profile = Harness::observer().participants(6).profile();
     let (mut machine, _) = start_profile(profile);
 
+    // An L-QC for view one sets the signing floor and enters view two.
     let first = leader(&machine, 1);
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &first, signer))
@@ -466,9 +477,11 @@ fn floor_pull_retries_once_per_view_until_lqc_advances_the_floor() {
             effects
                 .iter()
                 .all(|effect| !matches!(effect, Capability::Resolver(ResolverCommand::Resolve(_)))),
-            "a floor within the horizon does not pull"
+            "a floor within the horizon must not pull"
         );
     }
+
+    // One more exit leaves the floor beyond the horizon and pulls view two.
     let nullification = symbolic_nullification(&machine, View::new(last_view), last_view);
     let verification = observe(&mut machine, Artifact::Nullification(nullification));
     let advanced = machine.verify(&verification, true, Until::CursorAdvance);
@@ -487,6 +500,7 @@ fn floor_pull_retries_once_per_view_until_lqc_advances_the_floor() {
     assert_eq!(floor_pull.view(), View::new(2));
     assert_eq!(machine.inspect().resolution_jobs(), 1);
 
+    // The resolved exit cancels the pull and reissues nothing in the same view.
     let completed = machine
         .step(Input::ResolutionCompleted(ResolutionCompletion::new(
             floor_pull.issued(),
@@ -505,6 +519,7 @@ fn floor_pull_retries_once_per_view_until_lqc_advances_the_floor() {
     );
     assert_eq!(machine.inspect().resolution_jobs(), 0);
 
+    // The next view rearms one fresh pull for view two.
     let next_exit = symbolic_nullification(&machine, View::new(last_view), last_view);
     let verification = observe(&mut machine, Artifact::Nullification(next_exit));
     let advanced = machine.verify(&verification, true, Until::CursorAdvance);
@@ -525,6 +540,7 @@ fn floor_pull_retries_once_per_view_until_lqc_advances_the_floor() {
     assert_ne!(rearmed[0].issued().id(), floor_pull.issued().id());
     assert_eq!(machine.inspect().resolution_jobs(), 1);
 
+    // An L-QC for view two cancels the rearmed pull and raises the signing floor.
     let second = leader(&machine, 2);
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &second, signer))
@@ -567,8 +583,8 @@ fn idle_vqc_progress_does_not_wait_for_persistence() {
         .unwrap();
     assert!(completed.capabilities().is_empty());
 
-    // An observer has no fresh signatures to force a sync. Polling supplies neither journal
-    // acknowledgements nor external inputs that could wake otherwise stranded view work.
+    // An observer has no fresh signatures that force a sync. Polling acknowledges no journal
+    // barrier and delivers no external input, so only the machine's own work can advance the view.
     let mut directives = Vec::new();
     for _ in 0..64 {
         let result = machine.poll(NonZeroUsize::MIN).unwrap();
@@ -628,7 +644,7 @@ fn aggregated_lqc_is_retained_without_a_publication() {
             Change::ViewCertificateCreated { artifact }
                 if artifact.as_ref() == &Artifact::Lqc(certificate.clone())
         )),
-        "the aggregate is journaled as a retained certificate"
+        "the aggregate must be journaled as a retained certificate"
     );
     assert!(
         job.events()
@@ -642,7 +658,7 @@ fn aggregated_lqc_is_retained_without_a_publication() {
             matches!(capability, Capability::Retain(artifact)
             if artifact.as_ref() == &Artifact::Lqc(certificate.clone()))
         }),
-        "a locally assembled proof is servable before its reconstructible metadata is synced"
+        "a locally assembled proof must be servable before its reconstructible metadata is synced"
     );
     let persisted = machine.persist(&job, Until::CursorAdvance);
     for step in [&completed, &persisted] {
@@ -652,7 +668,7 @@ fn aggregated_lqc_is_retained_without_a_publication() {
                 Some(artifact)
                     if matches!(artifact.as_ref(), Artifact::Lqc(_))
             )),
-            "no aggregate leaves the process as a publication"
+            "an aggregate must never leave the process as a publication"
         );
     }
     assert!(
@@ -665,13 +681,13 @@ fn aggregated_lqc_is_retained_without_a_publication() {
                 effect.broadcast_one(),
                 Some(artifact) if matches!(artifact.as_ref(), Artifact::Lqc(_))
             )),
-        "no aggregate occupies a publication slot"
+        "an aggregate must not occupy a publication slot"
     );
     assert!(
         machine.durable.state.local.values().any(
             |artifact| matches!(artifact.as_ref(), Artifact::Lqc(held) if held == &certificate)
         ),
-        "the aggregate stays durable so local finality and peer requests both read it"
+        "the aggregate must stay durable so local finality and peer requests can read it"
     );
 }
 
@@ -682,7 +698,7 @@ fn local_finality_suppresses_the_floor_pull() {
     let proposed = leader(&machine, 1);
     let (view_aggregate, aggregate) = drive_unanimous_votes(&mut machine, &proposed);
 
-    // Leave view 1 on its own view certificate while the finality aggregate is still assembling.
+    // Leave view 1 on its own V-QC while the L-QC aggregate is still assembling.
     let messages = view_aggregate.messages().collect::<Vec<_>>();
     let certificate = vqc(&machine, view_aggregate.leader().clone(), &messages);
     let exited = machine
@@ -701,10 +717,11 @@ fn local_finality_suppresses_the_floor_pull() {
         effects
             .iter()
             .all(|effect| !matches!(effect, Capability::Resolver(ResolverCommand::Resolve(_)))),
-        "a pool that already reached finality settles the view without a peer request"
+        "a pool that already reached finality must settle the view without a peer request"
     );
     assert_eq!(machine.inspect().resolution_jobs(), 0);
 
+    // The L-QC completion then raises the signing floor, again without a pull.
     let votes = aggregate.votes().cloned().collect::<Vec<_>>();
     let finality = lqc(&machine, aggregate.leader().clone(), &votes);
     let completed = machine
@@ -723,7 +740,7 @@ fn local_finality_suppresses_the_floor_pull() {
         effects
             .iter()
             .all(|effect| !matches!(effect, Capability::Resolver(ResolverCommand::Resolve(_)))),
-        "the local aggregate raises the floor without a peer request"
+        "the local aggregate must raise the floor without a peer request"
     );
     assert!(matches!(
         machine.signing_floor(),
@@ -752,9 +769,14 @@ fn an_exit_above_the_current_view_pulls_a_covering_lqc() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(pulls.len(), 1, "a stranded view asks for a covering L-QC");
+    assert_eq!(
+        pulls.len(),
+        1,
+        "a stranded view must ask for a covering L-QC"
+    );
     assert_eq!(pulls[0].view(), View::new(1));
 
+    // The resolved L-QC for view one raises the floor, enters view two, and cancels its pull.
     let finalized = leader(&machine, 1);
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &finalized, signer))
@@ -768,7 +790,7 @@ fn an_exit_above_the_current_view_pulls_a_covering_lqc() {
         )))
         .unwrap();
     let [Capability::Verify(job)] = resolved.capabilities() else {
-        panic!("a resolved certificate is authenticated before admission");
+        panic!("a resolved certificate must be authenticated before admission");
     };
     let job = job.clone();
     let admitted = machine.verify(&job, true, Until::CursorAdvance);
@@ -781,11 +803,11 @@ fn an_exit_above_the_current_view_pulls_a_covering_lqc() {
     assert!(
         effects.has(|effect| matches!(effect, Capability::Resolver(ResolverCommand::Cancel(job)) if *job == pulls[0])
         ),
-        "the covering certificate retires the request it answered"
+        "the covering certificate must retire the request it answered"
     );
 
-    // Still short of the exit it holds, so the walk continues at the next gap rather than
-    // opening a second request for the view it just settled.
+    // The machine is still below the view-five exit it holds, so it requests the next gap, view
+    // two, and opens no second request for view one.
     let rearmed = effects
         .iter()
         .filter_map(|effect| match effect {
@@ -803,8 +825,8 @@ fn floor_pull_accepts_a_resolved_lqc() {
     let profile = Harness::observer().participants(6).profile();
     let (mut machine, _) = start_profile(profile);
 
-    // Leaving views on nullifications settles no leader, so the floor stays at zero; once the
-    // view is more than the future-view horizon past it, the machine asks for the L-QC.
+    // Leaving views on nullifications settles no leader, so the floor stays at zero. Once the view
+    // is more than the future-view horizon past it, the machine asks for the L-QC.
     let horizon = machine.profile.resources().max_future_view_distance();
     for view in 1..horizon {
         let exit = symbolic_nullification(&machine, View::new(view), view);
@@ -815,7 +837,7 @@ fn floor_pull_accepts_a_resolved_lqc() {
             effects
                 .iter()
                 .all(|effect| !matches!(effect, Capability::Resolver(ResolverCommand::Resolve(_)))),
-            "a floor within the horizon does not pull"
+            "a floor within the horizon must not pull"
         );
     }
     let exit = symbolic_nullification(&machine, View::new(horizon), horizon);
@@ -830,11 +852,16 @@ fn floor_pull_accepts_a_resolved_lqc() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(pulls.len(), 1, "entering a later view asks for the L-QC");
+    assert_eq!(
+        pulls.len(),
+        1,
+        "entering a view beyond the horizon must ask for the L-QC"
+    );
     let pull = pulls[0];
     assert_eq!(pull.view(), View::new(1));
     assert_eq!(machine.inspect().resolution_jobs(), 1);
 
+    // The resolved L-QC is reported, cancels its pull, and raises the signing floor.
     let finalized = leader(&machine, 1);
     let votes = (0..5)
         .map(|signer| view_vote(&machine, &finalized, signer))
@@ -848,7 +875,7 @@ fn floor_pull_accepts_a_resolved_lqc() {
         )))
         .unwrap();
     let [Capability::Verify(job)] = resolved.capabilities() else {
-        panic!("a resolved certificate is authenticated before admission");
+        panic!("a resolved certificate must be authenticated before admission");
     };
     let job = job.clone();
     let admitted = machine.verify(&job, true, Until::CursorAdvance);
@@ -859,12 +886,12 @@ fn floor_pull_accepts_a_resolved_lqc() {
     let effects = machine.drain_persisting(admitted);
     assert!(
         accepted,
-        "a resolved certificate reaches the marshal like a received one"
+        "a resolved certificate must be reported to Marshal like a received one"
     );
     assert!(
         effects.has(|effect| matches!(effect, Capability::Resolver(ResolverCommand::Cancel(job)) if *job == pull)
         ),
-        "the resolved certificate retires its own request"
+        "the resolved certificate must retire its own request"
     );
     assert_eq!(machine.inspect().resolution_jobs(), 0);
     assert!(matches!(
@@ -906,9 +933,9 @@ fn late_lqc_advances_the_signing_floor_after_the_view_exits() {
     let vqc_job = vqc_job.expect("the full quorum must schedule V-QC assembly");
     let lqc_job = lqc_job.expect("the full quorum must schedule L-QC assembly");
 
-    // The view exits through the assembled V-QC before the L-QC aggregation completes, which
-    // is the ordinary order outside inline-crypto tests: the same quorum that finalizes the
-    // leader also exits the view, and the finality aggregation finishes strictly later.
+    // The view exits through the assembled V-QC before the L-QC aggregation completes. This is the
+    // ordinary order outside inline-crypto tests, because the quorum that finalizes the leader
+    // also exits the view and the L-QC aggregation finishes later.
     let messages = vqc_job.messages().collect::<Vec<_>>();
     let certificate = vqc(&machine, vqc_job.leader().clone(), &messages);
     let exited = machine
@@ -924,8 +951,8 @@ fn late_lqc_advances_the_signing_floor_after_the_view_exits() {
     machine.drain_persisting(exited);
     assert_eq!(machine.inspect().view(), View::new(2));
 
-    // The late L-QC must still advance the signing floor; the view and its timer stay where
-    // the ordinary exit put them.
+    // The late L-QC must still advance the signing floor. The view stays where the ordinary exit
+    // put it.
     let votes = lqc_job.votes().cloned().collect::<Vec<_>>();
     let assembled = lqc(&machine, lqc_job.leader().clone(), &votes);
     let step = machine
@@ -963,6 +990,7 @@ fn late_old_view_vote_assembles_lqc_after_view_advance() {
     );
     machine.verify(&proposal, true, Until::CursorAdvance);
 
+    // Four votes and one NoVote assemble a V-QC but stay below the L-QC threshold.
     let mut messages = (0..4)
         .map(|signer| ViewMessage::Vote(view_vote(&machine, &proposed, signer)))
         .collect::<Vec<_>>();
@@ -986,7 +1014,7 @@ fn late_old_view_vote_assembles_lqc_after_view_advance() {
             Capability::Crypto(CryptoJob::AggregateVqc(job)) => Some(job.clone()),
             _ => None,
         })
-        .expect("four votes and one novote must assemble a V-QC");
+        .expect("four votes and one NoVote must assemble a V-QC");
     assert!(
         effects
             .iter()
@@ -994,6 +1022,7 @@ fn late_old_view_vote_assembles_lqc_after_view_advance() {
         "four votes must remain below the L-QC threshold"
     );
 
+    // The V-QC enters view two.
     let certificate = vqc(&machine, proposed.clone(), &messages);
     let advanced = machine
         .step(Input::Crypto(CryptoCompletion::Vqc(Box::new(
@@ -1008,6 +1037,8 @@ fn late_old_view_vote_assembles_lqc_after_view_advance() {
     machine.drain_persisting(advanced);
     assert_eq!(machine.inspect().view(), View::new(2));
 
+    // A late fifth vote for view one completes the retained finality pool, and its L-QC sets the
+    // signing floor without moving the view.
     let late_vote = Artifact::Vote(view_vote(&machine, &proposed, 4));
     let late = observe(&mut machine, late_vote);
     let admitted = machine.verify(&late, true, Until::CursorAdvance);

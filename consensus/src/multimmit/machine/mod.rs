@@ -1,7 +1,7 @@
 //! Synchronous protocol core for one Multimmit committee.
 //!
 //! [`CoreState`] queues typed [`Input`]s in bounded lanes and feeds them to the reducer's
-//! [machine](reducer::machine::Machine), which owns all protocol state. Each turn returns
+//! [machine](reducer::machine::Machine). The machine owns all protocol state. Each turn returns
 //! [`Capability`] values that the voter executes. The core performs no I/O and reads no clock or
 //! randomness, so replaying the same inputs reproduces the same state and capabilities.
 //!
@@ -16,52 +16,55 @@
 //!
 //! # Capability families
 //!
-//! [`Capability`] is grouped by the runtime piece that executes it:
+//! Each [`Capability`] tells the voter which work to start or stop.
 //!
 //! - verification: [`Capability::Verify`] batches of decoded peer artifacts and
 //!   [`Capability::Quarantine`] participants identified by conflicting verified claims.
-//! - journal: [`Capability::Journal`] event batches, then [`Capability::Acknowledged`],
-//!   [`Capability::Released`], [`Capability::Retain`], and [`Capability::Retire`] for the
-//!   signatures, publications, and resolver custody each acknowledgement covers.
+//! - journal: [`Capability::Journal`] submits a batch. [`Capability::Acknowledged`] reports which
+//!   proofs the resolver may serve and how many nullifications the batch forwarded.
+//! - outbox: [`Capability::Released`] starts a signing job or publication. [`Capability::Retire`]
+//!   stops retries. The voter can also forward a peer's DA certificate once outside the outbox.
 //! - application: [`Capability::Application`] builds, custody, and custody cancellations for the
 //!   local producer.
 //! - crypto: [`Capability::Crypto`] nullification recovery and V-QC and L-QC aggregation.
 //! - timers: [`Capability::Timer`] view timeouts and production deadlines.
 //! - chain planes: [`Capability::Validator`] commands for one producer chain's plane and
 //!   [`Capability::ChainDa`] commands for the producer's own chain's DA recovery task.
-//! - resolver: [`Capability::Resolver`] fetches, cancellations, rejections, and prunes of view
-//!   proofs the machine is missing.
+//! - resolver: [`Capability::Retain`] makes a proof available to peers. [`Capability::Resolver`]
+//!   requests view proofs and DA certificates, cancels jobs, rejects invalid responses, and
+//!   prunes old view proofs.
 //!
 //! Workers may run capabilities concurrently, but only the machine decides protocol facts.
 //! Completions return as inputs tagged with the [`Generation`] that issued them, and the machine
 //! ignores completions from an earlier generation. A chain plane's eligible DA-vote run arrives
-//! as a [`DaVotesOffer`] with the same generation check. The core applies it at once instead of
-//! queueing it, so offers keep the scheduling of the work around them.
+//! as a [`DaVotesOffer`] with the same generation check. The core applies an offer on arrival,
+//! outside the lanes and the core budget, so offers leave the order of other work unchanged.
 //!
 //! # Durability
 //!
 //! A change applies to machine state when it is staged, through the same function replay uses.
-//! Fresh signatures and publication retirements wait for the acknowledgement that covers their
-//! event. A checkpoint is cut only at an acknowledged cursor with no staged batch outstanding, and
-//! recovery restores it and replays the journal suffix.
+//! Ordinary signing work can start privately at staging. Exposing a fresh signature and retiring a
+//! publication wait for the acknowledgement that covers their event. A checkpoint is cut only at
+//! an acknowledged cursor with no staged batch outstanding, and recovery restores it and replays
+//! the journal suffix.
 //!
 //! # Lifecycle
 //!
 //! 1. Open: [`CoreState::fresh`] starts from an empty store, or [`CoreState::restore`] loads a
 //!    [`Snapshot`] and [`CoreState::replay`] applies each journaled [`DomainEvent`] after it.
 //! 2. Enter a generation: [`Input::Start`] or [`Input::RecoveryComplete`] stages the next
-//!    [`Generation`]. Nothing is released until that event is acknowledged.
+//!    [`Generation`]. Signing reservations and outbox effects recovered from the journal are
+//!    released only once that event is acknowledged. Work staged after it keeps its own gates.
 //! 3. Serve: the voter admits inputs with [`CoreState::enqueue`] and [`CoreState::observe`], then
 //!    calls [`CoreState::next_action`] and executes the capabilities each turn returns, until the
 //!    turn reports [`CoreTurn::Idle`] or [`CoreTurn::YieldRequired`].
 //! 4. Checkpoint: at an acknowledged cursor with nothing staged, the machine cuts a [`Snapshot`].
 //!    Once stored, it replaces the journal prefix it covers.
 //!
-//! Production users start [`crate::multimmit::Engine`] and never drive the machine directly. The
-//! [state-machine guide](crate::multimmit::docs::state_machine) specifies the transitions and
-//! invariants and defines the [terminology](crate::multimmit::docs::state_machine#terminology)
-//! these docs use, and the [property ledger](crate::multimmit::docs::properties) indexes its proof
-//! obligations.
+//! Start the protocol with [`crate::multimmit::Engine`]. The
+//! [state-machine guide](crate::multimmit::docs::state_machine) defines the
+//! [terminology](crate::multimmit::docs::state_machine#terminology), transitions, and invariants.
+//! The [properties guide](crate::multimmit::docs::properties) links them to tests.
 
 mod accountability;
 mod artifact;

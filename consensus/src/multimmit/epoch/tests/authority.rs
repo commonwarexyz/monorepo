@@ -71,6 +71,7 @@ fn ordinary_committee<S: Fixture>(
     c
 }
 
+/// Closes ordinary committee `c` with `frozen` as the frozen prefix.
 fn close_ordinary_at_tips<S: Fixture>(
     c: &Committee<S>,
     frozen: Vec<BlockRef<D>>,
@@ -99,6 +100,7 @@ fn adopt_successor<S: Fixture>(
     adopt_successor_with_prior(c, sources, PriorParticipation::ImmediatePredecessor, ending)
 }
 
+/// Opens and adopts `c`'s successor from `ending`, returning the opening and active protocols.
 fn adopt_successor_with_prior<S: Fixture>(
     c: &mut Committee<S>,
     sources: &[Option<ChainId>],
@@ -120,6 +122,8 @@ fn adopt_successor_with_prior<S: Fixture>(
     (opening, active)
 }
 
+/// Appends `changes` to member `me`'s safety journal under `prefix` and returns the cursor
+/// after the last one.
 pub(super) async fn write_journal_changes<S: Fixture>(
     context: &deterministic::Context,
     prefix: &str,
@@ -198,6 +202,8 @@ fn engine_config<S: Fixture>(
     }
 }
 
+/// Writes `value_bytes` as a checksummed metadata record at `version` into both blobs of
+/// `partition`.
 async fn write_raw_metadata_blob(
     context: &deterministic::Context,
     partition: &str,
@@ -218,8 +224,8 @@ async fn write_raw_metadata_blob(
     }
 }
 
-/// Restarting after durable import hydrates the protocol automatically without predecessor access
-/// or re-calling `Protocol::import`, and a brand-new validator needs no prior key or import.
+/// After a durable import, a restart restores the transfer without predecessor data or another
+/// `Protocol::import` call. A brand-new validator needs no prior key or import.
 #[test]
 fn crash_restart_after_import_hydrates_without_predecessor_access() {
     deterministic::Runner::default().start(|context| async move {
@@ -228,7 +234,7 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
         let h1 = old.transaction_header(ChainId::new(0), digest(b"carry", 1));
         let signed_h1 = old.signers[0].sign_transaction_block(h1.clone()).unwrap();
 
-        // Validator 0 produces and signs h1; validator 1 DA-votes for h1.
+        // Validator 0 produces and signs h1, and validator 1 DA-votes for it.
         seal::bind::<_, Sha256, _>(
             context.child("b0"),
             "old0",
@@ -281,6 +287,7 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
         )
         .await;
 
+        // Seal both validators. Sealing validator 1's partition under validator 0's slot fails.
         let seal0 = seal::<_, Sha256, _>(
             context.child("s0"),
             seal_config("old0", &old.config, &old.signers[0]),
@@ -323,7 +330,7 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
         let cp9 = Checkpoint::from_active(&active, &next.verifier).unwrap();
         let resumed = Protocol::resume(base_next_params, cp9).unwrap();
 
-        // First Engine::open persists imported transfers atomically for returning validators.
+        // The first `Engine::open` of each returning validator persists its import atomically.
         let e0 = Engine::open(
             context.child("n0_first"),
             engine_config(
@@ -361,8 +368,8 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
                 .unwrap();
         }
 
-        // Crash-restart validator 0 via trusted Protocol::resume (no Candidate, no `.import`),
-        // and validator 1 via adopted protocol without `.import`.
+        // Restart validator 0 from a trusted `Protocol::resume` and validator 1 from the adopted
+        // protocol, neither with a candidate or an import.
         let e0_restart = Engine::open(
             context.child("n0_restart"),
             engine_config(&next, Some(0), resumed.clone(), "new0"),
@@ -378,7 +385,7 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
         .unwrap();
         drop(e1_restart);
 
-        // Confirm hydration preserves carried producer envelopes and enforces DA vote locks.
+        // Hydration keeps carried producer envelopes and enforces DA vote locks.
         let hydrated0 = seal::bind::<_, Sha256, _>(
             context.child("h0"),
             "new0",
@@ -391,7 +398,7 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
         let transferred0 = hydrated0
             .transfer_for(next.identities[0].as_ref())
             .unwrap()
-            .expect("hydrated producer transfer");
+            .expect("hydrated producer must have a transfer");
         let carried = h1.carry(next.config.epoch(), ChainId::new(0)).unwrap();
         assert_eq!(
             transferred0
@@ -427,7 +434,8 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
         )
         .await
         .unwrap();
-        // Observer also opens cleanly with no import and no key.
+
+        // An observer also opens cleanly with no import and no key.
         let _obs = Engine::open(
             context.child("obs"),
             engine_config(&next, None, active, "new_obs"),
@@ -437,15 +445,15 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
     });
 }
 
-/// Public keyless recovery handles absence, open partitions, deleted journals after completion,
-/// and zero metadata writes on idempotent seal retries.
+/// Keyless loading returns `None` for absent and open partitions and recovers a completed
+/// export after its journal is deleted. A seal retry after completion writes no metadata.
 #[test]
 fn keyless_load_recovers_export_including_absence_and_deleted_journal() {
     deterministic::Runner::default().start(|context| async move {
         let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
         let ending = close_empty_ordinary(&old);
 
-        // Absence: returns Ok(None) without creating any partition blobs.
+        // An absent partition loads as `None` without creating any blobs.
         assert_eq!(
             Sealed::<D>::load(context.child("absent"), "never_seen", default_limits())
                 .await
@@ -459,7 +467,7 @@ fn keyless_load_recovers_export_including_absence_and_deleted_journal() {
                 .is_err()
         );
 
-        // Open (unsealed) partition: returns Ok(None).
+        // An open partition loads as `None`.
         seal::bind::<_, Sha256, _>(
             context.child("bind"),
             "ep8",
@@ -476,6 +484,7 @@ fn keyless_load_recovers_export_including_absence_and_deleted_journal() {
             None
         );
 
+        // Journal one signed block and seal it.
         let h1 = old.transaction_header(ChainId::new(0), digest(b"block", 1));
         let signed_h1 = old.signers[0].sign_transaction_block(h1.clone()).unwrap();
         write_journal_changes(
@@ -520,10 +529,10 @@ fn keyless_load_recovers_export_including_absence_and_deleted_journal() {
         let loaded = Sealed::<D>::load(context.child("keyless"), "ep8", default_limits())
             .await
             .unwrap()
-            .expect("persisted export");
+            .expect("completed seal must have a persisted export");
         assert_eq!(loaded, exported);
 
-        // Idempotent seal retry after completion succeeds with deleted journal and zero writes.
+        // Retrying the completed seal succeeds without the journal and writes nothing.
         let (recording, recordings) = RecordingContext::new(context.child("retry"));
         let retried = seal::<_, Sha256, _>(
             recording,
@@ -538,7 +547,7 @@ fn keyless_load_recovers_export_including_absence_and_deleted_journal() {
 }
 
 /// Sealing permanently fences the partition before completing lost producer signatures,
-/// and recovers cleanly from a crash between Phase 1 (Fenced) and Phase 2 (Complete).
+/// and recovers from a crash between Phase 1 (fenced) and Phase 2 (complete).
 #[test]
 fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
     deterministic::Runner::default().start(|context| async move {
@@ -582,6 +591,8 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
             }],
         )
         .await;
+
+        // A keyless seal cannot complete the lost signature.
         assert!(matches!(
             seal_for(
                 context.child("missing_signer"),
@@ -592,6 +603,9 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
             .await,
             Err(OpenError::SignerRequired)
         ));
+
+        // Sealing with the signer fences and then commits the export, so it makes at least two
+        // durable writes. The exported envelope verifies as h1.
         let (rec_ctx, recordings) = RecordingContext::new(context.child("seal_a"));
         let sealed_a = seal::<_, Sha256, _>(
             rec_ctx,
@@ -600,7 +614,6 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
         )
         .await
         .unwrap();
-        // At least two durable writes: fencing + export commit.
         assert!(recordings.snapshot().writes.len() >= 2);
         let mut index = Epochs::<Sha256>::default();
         index
@@ -612,7 +625,8 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
             h1
         );
 
-        // Case B: simulate a crash right after Phase 1 (Fenced persisted, Complete not yet).
+        // Simulate a crash right after Phase 1, with the fenced record persisted and the
+        // completed one not yet written.
         let cursor = write_journal_changes(
             &context,
             "lost_b",
@@ -657,7 +671,8 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
             .unwrap();
 
         drop(fenced_store);
-        // While fenced, reopening for live signing fails closed with OpenError::Sealed.
+
+        // While fenced, reopening for live signing fails closed with `OpenError::Sealed`.
         let reopen = seal::bind::<_, Sha256, _>(
             context.child("reopen_fenced"),
             "lost_b",
@@ -666,15 +681,20 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
             bind_limits(&old.config, &old.signers[0]),
         )
         .await;
-        assert!(matches!(reopen, Err(OpenError::Sealed)), "{reopen:?}");
-        // Keyless load reports absence until Phase 2 commits the export.
+        assert!(
+            matches!(reopen, Err(OpenError::Sealed)),
+            "reopening a fenced partition must fail with Sealed, got {reopen:?}"
+        );
+
+        // Keyless loading returns `None` until Phase 2 commits the export.
         assert_eq!(
             Sealed::<D>::load(context.child("load_fenced"), "lost_b", default_limits())
                 .await
                 .unwrap(),
             None
         );
-        // Retrying seal with a different frozen path fails closed.
+
+        // Retrying the seal with a different frozen prefix fails closed.
         let other_ending = close_ordinary_at_tips(&old, vec![h1.block_ref::<Sha256>()]);
         assert!(matches!(
             seal::<_, Sha256, _>(
@@ -685,7 +705,8 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
             .await,
             Err(OpenError::InvalidArtifact)
         ));
-        // Retrying seal with the exact matching transition completes Phase 2.
+
+        // Retrying the seal with the matching transition completes Phase 2.
         let completed = seal::<_, Sha256, _>(
             context.child("finish_b"),
             seal_config("lost_b", &old.config, &old.signers[0]),
@@ -702,8 +723,8 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
     });
 }
 
-/// A successor partition bound while opening (before adoption) can close and seal directly,
-/// binding adoption atomically and permanently refusing subsequent reopens.
+/// A successor partition bound while opening can close and seal directly. The seal binds the
+/// adoption atomically and refuses every later reopen.
 #[test]
 fn closure_before_adoption_seals_and_permanently_fences() {
     deterministic::Runner::default().start(|context| async move {
@@ -723,7 +744,7 @@ fn closure_before_adoption_seals_and_permanently_fences() {
         let (opening, active) = adopt_successor(&mut next, &[Some(ChainId::new(0))], ending8);
         let ending9 = close_empty_ordinary(&next);
 
-        // Bind epoch 9 while still opening (checkpoint = None, no import yet).
+        // Bind epoch 9 while still opening, with no checkpoint and no import yet.
         seal::bind::<_, Sha256, _>(
             context.child("open9"),
             "cb9",
@@ -734,7 +755,7 @@ fn closure_before_adoption_seals_and_permanently_fences() {
         .await
         .unwrap();
 
-        // Close before adoption: seal epoch 9 directly using the adopted protocol + seal8.
+        // Close before adoption by sealing epoch 9 directly with the adopted protocol and `seal8`.
         let seal9 = seal::<_, Sha256, _>(
             context.child("seal9"),
             seal_config(
@@ -746,6 +767,8 @@ fn closure_before_adoption_seals_and_permanently_fences() {
         )
         .await
         .unwrap();
+
+        // The sealed partition refuses reopening and loads its export.
         assert_eq!(seal9.epoch(), Epoch::new(9));
         assert!(matches!(
             seal::bind::<_, Sha256, _>(
@@ -767,7 +790,7 @@ fn closure_before_adoption_seals_and_permanently_fences() {
     });
 }
 
-/// Preserve each original envelope across slot changes, key rotations and export retries.
+/// Each original envelope survives slot changes, key rotations, and export retries.
 #[test]
 fn two_rotations_preserve_original_signatures_and_handle_envelope_retries() {
     deterministic::Runner::default().start(|context| async move {
@@ -807,6 +830,8 @@ fn two_rotations_preserve_original_signatures_and_handle_envelope_retries() {
             ],
         )
         .await;
+
+        // The epoch 8 seal holds P0's original envelope for h1.
         let seal8 = seal::<_, Sha256, _>(
             context.child("s8"),
             seal_config("rot8", &ep8.config, &ep8.signers[0]),
@@ -816,7 +841,7 @@ fn two_rotations_preserve_original_signatures_and_handle_envelope_retries() {
         .unwrap();
         assert_eq!(seal8.signed_blocks().collect::<Vec<_>>(), vec![&s1_bytes]);
 
-        // Epoch 9: swap producer slots to [P1, P0] (P0 moves from slot 0 to slot 1).
+        // In epoch 9, P0 moves from slot 0 to slot 1 and P1 takes slot 0.
         let mut ep9 =
             ordinary_committee::<Next>(9, 6, vec![Participant::new(1), Participant::new(0)]);
         ep9.network_keys.clone_from(&ep8.network_keys);
@@ -828,7 +853,7 @@ fn two_rotations_preserve_original_signatures_and_handle_envelope_retries() {
         );
         let end9 = close_empty_ordinary(&ep9);
 
-        // Bind epoch 9 with seal8, then record carried h1 (re-signed under ep9) + native h2.
+        // Bind epoch 9 with seal8, then journal carried h1, re-signed under epoch 9, and native h2.
         seal::bind::<_, Sha256, _>(
             context.child("b9"),
             "rot9",
@@ -885,7 +910,8 @@ fn two_rotations_preserve_original_signatures_and_handle_envelope_retries() {
         )
         .await;
 
-        // Sealing recovers the prior transfer from the current epoch.
+        // Sealing reads the import from the epoch 9 record, so the export keeps h1's original
+        // epoch 8 envelope. A retry returns the same export.
         let seal9 = seal::<_, Sha256, _>(
             context.child("s9"),
             seal_config("rot9", &active9, &ep9.signers[0]),
@@ -907,7 +933,8 @@ fn two_rotations_preserve_original_signatures_and_handle_envelope_retries() {
         .unwrap();
         assert_eq!(retried, seal9);
 
-        // P2 replaces P1 at slot 0. P0 stays at slot 1.
+        // In epoch 10, P2 replaces P1 at slot 0 and P0 stays at slot 1. Both original envelopes
+        // carry through.
         let mut ep10 =
             ordinary_committee::<Old>(10, 6, vec![Participant::new(2), Participant::new(0)]);
         ep10.network_keys.clone_from(&ep8.network_keys);
@@ -930,7 +957,7 @@ fn two_rotations_preserve_original_signatures_and_handle_envelope_retries() {
             vec![&s1_bytes, &s2_first_bytes]
         );
 
-        // Verify both inherited envelopes under their original epochs via Epochs::verify_carried.
+        // Both carried envelopes verify under their original epochs with `Epochs::verify_carried`.
         let mut index = Epochs::<Sha256>::default();
         index.register(ep8.config, ep8.verifier).unwrap();
         index.register(ep9.config, ep9.verifier).unwrap();
@@ -946,8 +973,8 @@ fn two_rotations_preserve_original_signatures_and_handle_envelope_retries() {
     });
 }
 
-/// Authority identity is independent of losing candidates and proposal preference, avoids
-/// redundant metadata writes, and fails closed on every conflict class.
+/// The authority owner does not depend on losing candidates or proposal preference, and an
+/// unchanged bind writes no metadata. Every conflicting bind fails closed.
 #[test]
 fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
     deterministic::Runner::default().start(|context| async move {
@@ -987,7 +1014,7 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
             )
             .unwrap();
 
-        // Opening bind writes once.
+        // The first opening bind writes the record.
         let (rec, writes) = RecordingContext::new(context.child("bind1"));
         let mut next_short = next.clone();
         configure(&mut next_short, open_short.clone());
@@ -1002,7 +1029,7 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
         .unwrap();
         assert!(!writes.snapshot().writes.is_empty());
 
-        // Rebinding with a different preferred candidate and expanded candidate set does 0 writes.
+        // Rebinding with a different preferred candidate and a larger candidate set writes nothing.
         let (rec, writes) = RecordingContext::new(context.child("bind2"));
         let mut next_both = next.clone();
         configure(&mut next_both, open_both.clone());
@@ -1017,7 +1044,7 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
         .unwrap();
         assert!(writes.snapshot().writes.is_empty());
 
-        // Wrong validator on the same partition fails closed.
+        // A different validator on the same partition fails closed.
         assert!(matches!(
             seal::bind::<_, Sha256, _>(
                 context.child("wrong_signer"),
@@ -1030,7 +1057,7 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
             Err(OpenError::InvalidArtifact)
         ));
 
-        // Wrong remapping (`[None]` instead of `[Some(0)]`) changes owner and fails closed.
+        // Mapping chain 0 to a new producer (`[None]`) changes the owner and fails closed.
         let wrong_map = next
             .config
             .clone()
@@ -1055,7 +1082,7 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
             Err(OpenError::InvalidArtifact)
         ));
 
-        // Adopt `longer` with missing expected transfer fails closed without mutating storage.
+        // Adopting `longer` without the expected import fails closed and leaves storage unchanged.
         let proof_long = quorum(&next_both, leader(&next_both, 1), &[]);
         let sel_long = Selected::verify::<Sha256, _>(
             &next_both.config,
@@ -1080,7 +1107,8 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
             Err(OpenError::InvalidArtifact)
         ));
 
-        // Adopt `longer` with valid import succeeds, then idempotent retry does 0 writes.
+        // Adopting `longer` with a valid import succeeds, and rebinding without the import writes
+        // nothing.
         seal::bind::<_, Sha256, _>(
             context.child("adopt_ok"),
             "conf9",
@@ -1102,7 +1130,7 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
         .unwrap();
         assert!(writes.snapshot().writes.is_empty());
 
-        // Rollback to opening after adoption fails closed.
+        // Rolling back to opening after adoption fails closed.
         assert!(matches!(
             seal::bind::<_, Sha256, _>(
                 context.child("rollback"),
@@ -1115,7 +1143,7 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
             Err(OpenError::InvalidArtifact)
         ));
 
-        // Mismatched selection (`shorter` instead of `longer`) fails closed.
+        // Adopting `shorter` after binding `longer` fails closed.
         let proof_short = quorum(&next_short, leader(&next_short, 1), &[]);
         let sel_short = Selected::verify::<Sha256, _>(
             &next_short.config,
@@ -1142,6 +1170,7 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
     });
 }
 
+/// Sealing without a closing candidate drops imported choices at or below the inherited floor.
 #[test]
 fn sealing_without_a_closing_proof_trims_imported_choices_at_the_inherited_floor() {
     deterministic::Runner::default().start(|context| async move {
@@ -1155,6 +1184,9 @@ fn sealing_without_a_closing_proof_trims_imported_choices_at_the_inherited_floor
             .block_ref::<Sha256>();
         let ending = close_ordinary_at_tips(&old, vec![first]);
         let (_, active) = adopt_successor(&mut next, &[Some(chain)], ending);
+
+        // Import one choice at the inherited tip height and one above it. A one-choice budget
+        // fits only the choice above the floor.
         let outstanding = ((chain, Height::new(2)), digest(b"second", 2));
         let export = Sealed {
             producers: vec![Bytes::copy_from_slice(old.identities[0].as_ref())],
@@ -1175,6 +1207,8 @@ fn sealing_without_a_closing_proof_trims_imported_choices_at_the_inherited_floor
     });
 }
 
+/// A transfer over the successor's carry budget fails to open without persisting anything. A
+/// retry with a larger budget keeps every lock.
 #[test]
 fn a_small_successor_budget_rejects_the_transfer_without_losing_any_lock() {
     deterministic::Runner::default().start(|context| async move {
@@ -1209,6 +1243,8 @@ fn a_small_successor_budget_rejects_the_transfer_without_losing_any_lock() {
             Engine::open(context.child("bare"), bare).await,
             Err(OpenError::InvalidArtifact)
         ));
+
+        // A larger carry horizon accepts the transfer, and a restart restores every lock.
         let mut adequate = engine_config(&next, Some(1), imported, "rejoin");
         adequate.tuning.carry_horizon = Some(NZUsize!(3));
         drop(
@@ -1232,6 +1268,8 @@ fn a_small_successor_budget_rejects_the_transfer_without_losing_any_lock() {
     });
 }
 
+/// A conflicting second import, a seal with the wrong producer roster, and a journal without an
+/// authority record are all rejected.
 #[test]
 fn conflicting_imports_and_unbound_journals_are_rejected() {
     deterministic::Runner::default().start(|context| async move {
@@ -1254,6 +1292,8 @@ fn conflicting_imports_and_unbound_journals_are_rejected() {
         s_b.transfer
             .choices
             .insert((ChainId::new(0), Height::new(1)), digest(b"b", 2));
+
+        // Binding one import and then a conflicting one fails closed.
         seal::bind::<_, Sha256, _>(
             context.child("imp_a"),
             "imp9",
@@ -1275,12 +1315,12 @@ fn conflicting_imports_and_unbound_journals_are_rejected() {
             Err(OpenError::InvalidArtifact)
         ));
 
-        // Wrong producer identity in Sealed.producers is rejected by Protocol::import.
+        // `Protocol::import` rejects a seal whose producer roster names the wrong identity.
         let mut wrong_prod = s_a.clone();
         wrong_prod.producers = vec![Bytes::copy_from_slice(ord8.identities[1].as_ref())];
         assert!(a9.import(&wrong_prod).is_err());
 
-        // Non-zero journal without an authority record fails closed on seal.
+        // Sealing a non-empty journal without an authority record fails closed.
         let h_orphan = ord8.transaction_header(ChainId::new(0), digest(b"orphan", 1));
         let s_orphan = ord8.signers[0].sign_transaction_block(h_orphan).unwrap();
         write_journal_changes(
@@ -1306,7 +1346,7 @@ fn conflicting_imports_and_unbound_journals_are_rejected() {
     });
 }
 
-/// Independent count and encoded-byte bounds are enforced both before storage and at decode.
+/// Count and encoded-byte limits apply independently, both before storage and at decode.
 #[test]
 fn independent_count_and_byte_bounds_enforced_before_storage_and_at_decode() {
     deterministic::Runner::default().start(|context| async move {
@@ -1317,6 +1357,7 @@ fn independent_count_and_byte_bounds_enforced_before_storage_and_at_decode() {
         let h1 = old.transaction_header(ChainId::new(1), digest(b"b1", 1));
         let s1 = old.signers[1].sign_transaction_block(h1).unwrap();
 
+        // Validator 2 journals DA votes on both chains.
         seal::bind::<_, Sha256, _>(
             context.child("b"),
             "bnd",
@@ -1344,7 +1385,8 @@ fn independent_count_and_byte_bounds_enforced_before_storage_and_at_decode() {
         )
         .await;
 
-        // Count limit too small (1 < 2), generous byte limit -> TransferLimit before sealing.
+        // A count limit below the two choices fails with `TransferLimit` before sealing, even with
+        // a generous byte limit.
         assert!(matches!(
             seal::<_, Sha256, _>(
                 context.child("too_few_choices"),
@@ -1363,7 +1405,8 @@ fn independent_count_and_byte_bounds_enforced_before_storage_and_at_decode() {
             Err(OpenError::TransferLimit)
         ));
 
-        // Byte limit too small (32 bytes), generous count limit -> TransferLimit before sealing.
+        // A 32-byte limit fails with `TransferLimit` before sealing, even with a generous count
+        // limit.
         assert!(matches!(
             seal::<_, Sha256, _>(
                 context.child("too_few_bytes"),
@@ -1382,7 +1425,7 @@ fn independent_count_and_byte_bounds_enforced_before_storage_and_at_decode() {
             Err(OpenError::TransferLimit)
         ));
 
-        // Partition remains open on limit failure; retrying with sufficient limits succeeds.
+        // A limit failure leaves the partition open, so a retry with sufficient limits succeeds.
         let sealed = seal::<_, Sha256, _>(
             context.child("ok"),
             SealConfig {
@@ -1440,15 +1483,15 @@ fn independent_count_and_byte_bounds_enforced_before_storage_and_at_decode() {
     });
 }
 
-/// Corrupted, truncated, unsupported-version, invalid-tag authority blobs and write faults fail
-/// closed without adopting partial state.
+/// Corrupted, truncated, unsupported-version, and invalid-tag authority blobs fail closed, as
+/// does a write fault, without adopting partial state.
 #[test]
 fn corruption_truncation_version_and_write_faults_fail_closed() {
     deterministic::Runner::default().start(|context| async move {
         let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
         let ending = close_empty_ordinary(&old);
 
-        // 1. Corrupt both blobs (bad checksum).
+        // Corrupt both blobs with a bad checksum.
         let part_corrupt = authority_partition("corrupt");
         for name in [b"left".as_slice(), b"right".as_slice()] {
             let (blob, _) = context.open(&part_corrupt, name).await.unwrap();
@@ -1472,7 +1515,7 @@ fn corruption_truncation_version_and_write_faults_fail_closed() {
             Err(OpenError::Authority(metadata::Error::Corruption(_)))
         ));
 
-        // 2. Truncated blobs (shorter than version + crc).
+        // Truncate both blobs below the version and checksum size.
         let part_trunc = authority_partition("trunc");
         for name in [b"left".as_slice(), b"right".as_slice()] {
             let (blob, _) = context.open(&part_trunc, name).await.unwrap();
@@ -1485,7 +1528,7 @@ fn corruption_truncation_version_and_write_faults_fail_closed() {
             Err(OpenError::Authority(metadata::Error::Corruption(_)))
         ));
 
-        // 3. Valid CRC32 wrapper with unsupported AuthorityRecord version = 2.
+        // Wrap an unsupported `AuthorityRecord` version 2 in a valid CRC32 record.
         let part_ver = authority_partition("badver");
         let mut bad_ver = vec![2u8]; // version 2
         bad_ver.extend_from_slice(&[0u8; 40]);
@@ -1502,11 +1545,11 @@ fn corruption_truncation_version_and_write_faults_fail_closed() {
             Err(OpenError::Authority(metadata::Error::Corruption(_)))
         ));
 
-        // 4. Valid CRC32 wrapper with valid version 1 but invalid SealState tag = 9.
+        // Wrap version 1 with an unknown `SealState` tag 9 in a valid CRC32 record.
         let part_tag = authority_partition("badtag");
         let mut bad_tag = vec![1u8]; // version 1
         bad_tag.extend_from_slice(&[0u8; 32]); // owner
-        bad_tag.push(0); // selection = None
+        bad_tag.push(0); // checkpoint = None
         bad_tag.push(9); // invalid SealState tag
         write_raw_metadata_blob(&context, &part_tag, 1, &bad_tag).await;
         assert!(matches!(
@@ -1514,7 +1557,7 @@ fn corruption_truncation_version_and_write_faults_fail_closed() {
             Err(OpenError::Authority(metadata::Error::Corruption(_)))
         ));
 
-        // 5. Write fault during seal fails closed; once cleared, seal completes cleanly.
+        // A write fault during sealing fails closed. Once cleared, sealing completes.
         seal::bind::<_, Sha256, _>(
             context.child("wf_bind"),
             "wfault",
@@ -1540,7 +1583,8 @@ fn corruption_truncation_version_and_write_faults_fail_closed() {
             Err(OpenError::Authority(_))
         ));
         faults.disarm();
-        // Because the seal write failed, the partition is still open and recovers cleanly.
+
+        // The failed write leaves the partition open, so it loads as `None` and a retry seals it.
         assert_eq!(
             Sealed::<D>::load(context.child("wf_after_fail"), "wfault", default_limits())
                 .await

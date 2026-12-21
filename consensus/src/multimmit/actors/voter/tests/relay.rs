@@ -33,6 +33,7 @@ use commonware_runtime::{
 };
 use commonware_utils::{NZUsize, probability, test_rng};
 use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc, time::Duration};
+
 #[test_traced]
 fn mutable_journal_sync_failure_stops_production_engine() {
     let seed = 82;
@@ -69,39 +70,41 @@ fn mutable_journal_sync_failure_stops_production_engine() {
             },
         )
         .await
-        .expect("the production engine opens");
+        .expect("the production engine must open");
         let mut running = engine.start(planes);
         assert!(
             running.ready().await.is_ok(),
-            "the production engine becomes ready"
+            "the production engine must become ready"
         );
         assert!(
             count_running_tasks(&context, &task_prefix) > 0,
-            "the production engine has no supervised tasks before fault injection"
+            "the production engine must run supervised tasks before fault injection"
         );
         let inspector = running.inspector().clone();
 
+        // Fail every storage sync, then let the node produce a block.
         context.storage().set_sync_rate(Some(probability!(1.0)));
         application.permit_builds(1);
 
+        // The engine root stops on its own and leaves no diagnostic mailbox or supervised task.
         let mut joined = Box::pin(running.join());
         select! {
             result = &mut joined => {
-                assert!(result.is_ok(), "the engine root stops on its own after the failure");
+                assert!(result.is_ok(), "the engine root must stop on its own after the failure");
             },
             () = context.sleep(Duration::from_secs(2)) => {
-                panic!("the engine root did not stop after the mutable journal failure");
+                panic!("the engine root must stop after the mutable journal failure");
             },
         }
         assert!(
             inspector.inspect().await.is_none(),
-            "the failed engine left its diagnostic mailbox open"
+            "the failed engine must close its diagnostic mailbox"
         );
         context.sleep(Duration::from_millis(1)).await;
         assert_eq!(
             count_running_tasks(&context, &task_prefix),
             0,
-            "the joined engine left supervised descendants running"
+            "the joined engine must stop every supervised descendant"
         );
     });
 }
@@ -120,6 +123,7 @@ fn dependency_blocked_artifact_is_not_reported_before_admission() {
             .await;
         let (mut consensus_tx, _) = node.peer(1, 1).await;
 
+        // A vote whose leader block is missing waits in the dependency index.
         let leader = node.committee.leader_block(View::new(1));
         let vote = node.committee.vote(Participant::new(1), &leader);
         consensus_tx.send(
@@ -136,12 +140,12 @@ fn dependency_blocked_artifact_is_not_reported_before_admission() {
             select! {
                 () = context.sleep(Duration::from_millis(10)) => {},
                 () = context.sleep_until(deadline) => {
-                    panic!("vote never entered the dependency index");
+                    panic!("the vote must enter the dependency index");
                 },
             }
         }
 
-        // The engine reports its durable certificate records on start; nothing else is reported.
+        // The engine reports its durable certificate records on start. Nothing else is reported.
         let activities: Vec<_> = reporter
             .activities()
             .into_iter()
@@ -149,7 +153,7 @@ fn dependency_blocked_artifact_is_not_reported_before_admission() {
             .collect();
         assert!(
             activities.is_empty(),
-            "dependency-blocked activity was reported before admission: {activities:?}"
+            "dependency-blocked activity must not be reported before admission: {activities:?}"
         );
     });
 }
@@ -168,23 +172,25 @@ fn closed_relay_retries_exact_header_digest_without_publishing_header() {
             .await;
         let (_, mut data_rx) = node.peer(1, 0).await;
 
+        // A closed relay keeps the header off the data plane.
         select! {
             header = next_block(&node, &mut data_rx) => {
-                panic!("closed relay allowed transaction header publication: {header:?}");
+                panic!("a closed relay must not allow transaction header publication: {header:?}");
             },
             () = context.sleep(Duration::from_secs(1)) => {},
         }
 
+        // Every relayed header digest is retried.
         let broadcasts = relay.broadcasts();
         assert!(
             broadcasts.len() >= 2,
-            "closed relay was not retried: {broadcasts:?}"
+            "a closed relay must be retried: {broadcasts:?}"
         );
         assert!(
             broadcasts
                 .iter()
                 .all(|(_, feedback)| *feedback == Feedback::Closed),
-            "relay returned unexpected feedback: {broadcasts:?}"
+            "every relay attempt must return Closed: {broadcasts:?}"
         );
         let header_digests = broadcasts
             .iter()
@@ -198,7 +204,7 @@ fn closed_relay_retries_exact_header_digest_without_publishing_header() {
                     .count()
                     >= 2
             }),
-            "a durable Relay obligation was not retried exactly: {broadcasts:?}"
+            "each durable Relay obligation must be retried with its exact digest: {broadcasts:?}"
         );
     });
 }
@@ -206,8 +212,8 @@ fn closed_relay_retries_exact_header_digest_without_publishing_header() {
 #[test_traced]
 fn closed_relay_does_not_withhold_consensus_transmissions() {
     // A dead relay endpoint may withhold transaction-block transmissions, but never the
-    // consensus-critical artifacts sharing a publication with them: two relay-muted senders
-    // exhaust the committee's fault budget and freeze every view.
+    // consensus-critical artifacts that share a publication with them. Two relay-muted senders
+    // would otherwise exhaust the committee's fault budget and freeze every view.
     let executor = DeterministicRunner::timed(Duration::from_secs(10));
     executor.start(|context| async move {
         let relay = TestRelay::with_feedback(Feedback::Closed);
@@ -220,6 +226,7 @@ fn closed_relay_does_not_withhold_consensus_transmissions() {
             .await;
         let (mut consensus_tx, mut consensus_rx) = node.peer(1, 1).await;
 
+        // The node votes on a leader proposal despite the closed relay.
         let block = node.committee.leader_block(View::new(1));
         consensus_tx.send(
             Recipients::One(node.me.clone()),
@@ -237,15 +244,15 @@ fn closed_relay_does_not_withhold_consensus_transmissions() {
                 &context,
                 deadline,
                 consensus_rx.recv(),
-                "closed relay withheld the node's consensus transmissions",
+                "a closed relay must not withhold the node's consensus transmissions",
             )
             .await
-            .expect("network stays up");
+            .expect("the network must stay up");
             let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical envelope");
+            .expect("the node must emit canonical envelopes");
             if let ConsensusMessage::Vote(vote) = envelope.into_payload() {
                 assert!(
                     node.committee
@@ -264,7 +271,7 @@ fn closed_relay_does_not_withhold_consensus_transmissions() {
                 .broadcasts()
                 .iter()
                 .all(|(_, feedback)| *feedback == Feedback::Closed),
-            "the relay endpoint stayed closed for every attempt"
+            "the relay endpoint must stay closed for every attempt"
         );
     });
 }
@@ -288,10 +295,11 @@ fn accepted_relay_attempt_precedes_exact_header_publication() {
                 &context,
                 Duration::from_secs(2),
                 next_block(&node, &mut data_rx),
-                "accepted relay attempt did not publish a header",
+                "an accepted relay attempt must publish a header",
             )
             .await;
 
+            // The published header had an exact relay attempt with this feedback.
             let broadcasts = relay.broadcasts();
             let header_digest = header.digest::<Sha256>();
             assert_ne!(header_digest, header.body_digest());
@@ -299,7 +307,7 @@ fn accepted_relay_attempt_precedes_exact_header_publication() {
                 .iter()
                 .find(|(attempted, _)| *attempted == header_digest)
             else {
-                panic!("header was published before its exact relay attempt");
+                panic!("a header must be published only after its exact relay attempt");
             };
             assert_eq!(*returned, feedback);
         });
@@ -315,9 +323,9 @@ fn publication_retries_until_semantic_supersession() {
             .await;
         let (mut data_tx, mut data_rx) = node.peer(1, 0).await;
 
-        // The block is retried across the backoff schedule. The producer keeps building
-        // within its window while work is pending, so later frames may carry newer blocks; the
-        // retry is the frame that repeats this exact header.
+        // The block is retried across the backoff schedule. The producer keeps building within its
+        // window while work is pending, so later frames may carry newer blocks. The retry is the
+        // frame that repeats this exact header.
         let header = next_block(&node, &mut data_rx).await;
         let mut retried = false;
         for _ in 0..8 {
@@ -327,7 +335,10 @@ fn publication_retries_until_semantic_supersession() {
                 break;
             }
         }
-        assert!(retried, "the exact block is retried until it is superseded");
+        assert!(
+            retried,
+            "the exact block must be retried until it is superseded"
+        );
         let metrics = context.encode();
         assert!(
             metrics.lines().any(|line| {
@@ -350,26 +361,25 @@ fn publication_retries_until_semantic_supersession() {
         );
 
         // Let the certificate be admitted and the in-flight frames settle. The producer keeps
-        // building newer blocks, so supersession is about this exact header, not about the outbox
-        // emptying.
+        // building newer blocks, so the check targets this exact header.
         context.sleep(Duration::from_secs(2)).await;
         let (_, mut settled_rx) = node.peer(2, 0).await;
         let deadline = context.current() + Duration::from_secs(2);
         loop {
             select! {
                 result = settled_rx.recv() => {
-                    let (_, bytes) = result.expect("network stays up");
+                    let (_, bytes) = result.expect("the network must stay up");
                     let envelope =
                         Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                             bytes,
                             &node.envelope_cfg(node.committee.codec()),
                         )
-                        .expect("canonical envelope");
+                        .expect("the node must emit canonical envelopes");
                     if let DataMessage::Block(sent) = envelope.into_payload() {
                         assert_ne!(
                             sent.header(),
                             &header,
-                            "superseded block kept publishing"
+                            "a superseded block must stop publishing"
                         );
                     }
                 },
@@ -393,6 +403,7 @@ fn accepted_relay_is_reused_during_header_retries() {
             .await;
         let (_, mut data_rx) = node.peer(1, 0).await;
 
+        // Wait for the header's first retry.
         let header = next_block(&node, &mut data_rx).await;
         let deadline = context.current() + Duration::from_secs(2);
         loop {
@@ -403,11 +414,12 @@ fn accepted_relay_is_reused_during_header_retries() {
                     }
                 },
                 () = context.sleep_until(deadline) => {
-                    panic!("the durable transaction header was not retried");
+                    panic!("the durable transaction header must be retried");
                 },
             }
         }
 
+        // The retry reuses the accepted Relay broadcast.
         let digest = header.digest::<Sha256>();
         let attempts = relay
             .broadcasts()
@@ -457,7 +469,7 @@ fn outstanding_block_refreshes_relay_on_the_heartbeat() {
             select! {
                 () = context.sleep(Duration::from_millis(25)) => {},
                 () = context.sleep_until(deadline) => {
-                    panic!("an outstanding block was not refreshed through Relay");
+                    panic!("an outstanding block must be refreshed through Relay");
                 },
             }
         }
@@ -479,7 +491,8 @@ fn reporter_feedback_does_not_block_remote_block_admission() {
             })
             .start(&context)
             .await;
-        // The producer of chain one sends its block; the DA share must come back to it alone.
+
+        // The producer of chain one sends its block. The DA share must come back to it alone.
         let (mut peer_tx, mut peer_data_rx) = node.peer(1, 0).await;
         let (_, mut other_rx) = node.peer(2, 0).await;
 
@@ -493,12 +506,12 @@ fn reporter_feedback_does_not_block_remote_block_admission() {
 
         // The producer receives an attributed DA share from participant zero.
         loop {
-            let (_, bytes) = peer_data_rx.recv().await.expect("network stays up");
+            let (_, bytes) = peer_data_rx.recv().await.expect("the network must stay up");
             let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
-            .expect("canonical envelope");
+            .expect("the node must emit canonical envelopes");
             if let DataMessage::DaVote(vote) = envelope.into_payload() {
                 assert_eq!(vote.signer().get(), 0);
                 assert_eq!(vote.header().body_digest(), commitment);
@@ -510,6 +523,8 @@ fn reporter_feedback_does_not_block_remote_block_admission() {
                 break;
             }
         }
+
+        // The reporter receives the admitted block despite its closed feedback.
         let artifact = Artifact::TransactionBlock(block);
         let accepted = Activity::ProtocolAccepted {
             artifact_id: artifact.id::<Sha256>(),
@@ -518,13 +533,13 @@ fn reporter_feedback_does_not_block_remote_block_admission() {
         let activities = reporter.activities();
         assert!(
             activities.contains(&accepted),
-            "admitted block was not reported: {activities:?}"
+            "the admitted block must be reported: {activities:?}"
         );
 
-        // The share is a point-to-point send: another peer never sees it.
+        // The share is a point-to-point send, so another peer never sees it.
         select! {
             result = other_rx.recv() => {
-                panic!("targeted send leaked to another peer: {result:?}");
+                panic!("a targeted send must not reach another peer: {result:?}");
             },
             () = context.sleep(Duration::from_millis(500)) => {},
         }

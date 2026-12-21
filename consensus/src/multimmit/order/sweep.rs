@@ -30,11 +30,11 @@ impl<D: Digest> Slot<D> {
 ///
 /// The payment pass holds every height of the payment chains ([`Lanes`]) from the base up to the
 /// target. A payment chain proposes no extension and is settled in every view, so nothing defers
-/// its slots, and visiting them first keeps an unsettled ordinary chain from stopping them.
+/// its slots. Visiting them first keeps an unsettled ordinary chain from stopping them.
 ///
 /// On the ordinary chains, pass A holds the heights from the base up to the proposed tip, clamped
-/// to the target; pass B the heights above the proposed tip. The proposal pins pass A's blocks, so
-/// an L-QC finalizes them with fewer votes than the extensions of pass B need
+/// to the target. Pass B holds the heights above the proposed tip. The proposal pins pass A's
+/// blocks, so an L-QC finalizes them with fewer votes than the extensions of pass B need
 /// ([`FinalTips::from_lqc`](crate::multimmit::algebra::FinalTips::from_lqc) applies the
 /// thresholds). Sweeping pass A first keeps an extension that only some voters saw from deferring
 /// other chains' pinned blocks.
@@ -136,6 +136,7 @@ impl Passes {
                     .enumerate()
                     .map(|(chain, settled)| !*settled && !lanes.payment(chain)),
             );
+
             // A hole in pass B cannot retract a slot already emitted in pass A.
             for (end, start) in extension.kept.iter_mut().zip(&positional.kept) {
                 *end = (*end).max(*start);
@@ -162,14 +163,16 @@ impl Passes {
 
     fn maxima(&self) -> Vec<Option<Height>> {
         let mut maxima = vec![None; self.base.len()];
+
         // A chain's slots lie in the payment pass alone or in the ordinary passes, and every
-        // extension slot is above the positional slots on its chain.
+        // extension slot is above the positional slots on its chain. The last pass with slots on
+        // a chain therefore sets its maximum.
         for coordinates in [&self.payment, &self.positional, &self.extension] {
             for (chain, maximum) in coordinates.remaining_maxima() {
                 maxima[chain] = Some(Height::new(
                     self.base[chain]
                         .checked_add(maximum)
-                        .expect("offset is bounded by the target height"),
+                        .expect("slot height must not exceed the target height"),
                 ));
             }
         }
@@ -235,12 +238,12 @@ pub(crate) struct PlacedSweep {
 
 /// Final sweep: the canonical order of the slots one L-QC finalizes, toward its final tips.
 ///
-/// The payment pass emits every payment chain up to its final tip and never halts: a payment
-/// chain is settled in every view. Pass A then halts at the first ordinary chain whose finalized
-/// position fell short of its proposed tip, since a same-view V-QC may still carry that chain up
-/// to the proposed tip. Pass B runs only when every ordinary chain reached its proposed tip and
-/// halts at the first unsettled ordinary chain, since `f + 1` votes may still endorse a block
-/// beyond its finalized tip. Either halt defers only the slots after it.
+/// The payment pass emits every payment chain up to its final tip and never halts, because a
+/// payment chain is settled in every view. Pass A then halts at the first ordinary chain whose
+/// finalized position fell short of its proposed tip, since a same-view V-QC may still carry that
+/// chain up to the proposed tip. Pass B runs only when every ordinary chain reached its proposed
+/// tip and halts at the first unsettled ordinary chain, since `f + 1` votes may still endorse a
+/// block beyond its finalized tip. Either halt defers only the slots after it.
 pub(crate) struct FinalSweep<D: Digest> {
     stream: SlotStream<D>,
     /// Which ordinary pass halted and deferred slots below the final tips, if any.
@@ -281,8 +284,9 @@ impl<D: Digest> FinalSweep<D> {
         })
     }
 
-    /// Returns, per chain, the highest height the sweep [`Self::new`] builds for the same inputs
-    /// places: its highest planned slot, or the base height when it plans none on that chain.
+    /// Returns, per chain, the highest height placed by the sweep that [`Self::new`] builds from
+    /// the same inputs. That is its highest planned slot on the chain, or the base height when it
+    /// plans none there.
     ///
     /// Computes only the cutoffs, without copying the target or building the slot stream.
     pub(crate) fn placed(
@@ -450,7 +454,7 @@ const fn slot_above<D: Digest>(
         height: Height::new(
             floor[coordinate.chain]
                 .checked_add(coordinate.offset)
-                .expect("offset is bounded by the target height"),
+                .expect("slot height must not exceed the target height"),
         ),
     }
 }
@@ -535,7 +539,7 @@ mod tests {
             assert_eq!(
                 stream.maxima(),
                 remaining_maxima(&expected[consumed..], chains),
-                "after {consumed} slots"
+                "remaining maxima must match after {consumed} slots"
             );
             assert_eq!(
                 stream.next().map(coordinate),
@@ -713,7 +717,7 @@ mod tests {
             }
             assert_eq!(
                 placed, expected,
-                "placed heights for {base:?} -> {target:?}"
+                "placed heights must match the sweep for {base:?} -> {target:?}"
             );
         }
     }
@@ -766,8 +770,9 @@ mod tests {
 
     #[test]
     fn final_sweep_places_pinned_slots_past_an_unsettled_extension() {
-        // Chain 0 proposed nothing and some voters endorsed a block above its tip; chain 1's
-        // proposal reached height 3 and every position finalized. The pinned blocks emit.
+        // Chain 0 proposed nothing and some voters endorsed a block above its tip. Chain 1's
+        // proposal reached height 3 and every position finalized, so its pinned blocks are
+        // emitted.
         let base = frontier(&[0, 0]);
         let sweep = FinalSweep::new(
             &base,
@@ -819,7 +824,7 @@ mod tests {
 
     #[test]
     fn final_sweep_halts_the_positional_pass_on_a_shortfall() {
-        // Chain 0 finalized position 1 of a two-entry proposal: a V-QC may still carry it to
+        // Chain 0 finalized position 1 of a two-entry proposal. A V-QC may still carry it to
         // height 2, so the pass halts there and no extension slot is reached.
         let base = frontier(&[0, 0]);
         let sweep = FinalSweep::new(
@@ -895,6 +900,8 @@ mod tests {
         let codec = committee.codec();
         let signed = committee.leader_block(View::new(1));
         let leader = signed.block();
+
+        // Two signers extend chain 0 on different branches, and every signer extends chain 1.
         let votes = (0..6)
             .map(|signer| {
                 let mut extensions = vec![Extension::empty(); codec.chains()];
@@ -913,6 +920,8 @@ mod tests {
                 committee.signers[signer].sign_vote(body).unwrap()
             })
             .collect::<Vec<_>>();
+
+        // An L-QC of five votes leaves chain 0 unsettled, so its sweep halts before any slot.
         let genesis = committee.config.genesis().tips().to_vec();
         let lqc = committee
             .verifier
@@ -935,6 +944,8 @@ mod tests {
             )
             .is_empty()
         );
+
+        // The sixth vote settles chain 0 in the pool, and the sweep then reaches chain 1.
         for (size, expected) in [(5, vec![]), (6, vec![(1, 1)])] {
             let mut pool = PoolExtractor::new::<Sha256, FnDsa>(leader, codec).unwrap();
             for (signer, vote) in votes[..size].iter().enumerate() {
@@ -1028,7 +1039,7 @@ mod tests {
 
     #[test]
     fn payment_pass_precedes_ordinary_passes() {
-        // Chain 1 is a payment chain: its slots come first, then pass A and pass B of chains 0
+        // Chain 1 is a payment chain, so its slots come first, then pass A and pass B of chains 0
         // and 2.
         let base = frontier(&[0, 0, 0]);
         let target = frontier(&[2, 3, 2]);
@@ -1047,6 +1058,7 @@ mod tests {
         assert!(!sweep.halted());
         assert_eq!(sweep.planned(), 7);
         assert_eq!(coordinates(sweep.into_stream()), expected);
+
         // Without payment chains, chain 1 is ordinary again.
         assert_eq!(
             coordinates(SlotStream::new(&base, &target, &proposed, &Lanes::none()).unwrap()),
@@ -1101,6 +1113,7 @@ mod tests {
             coordinates(sweep.into_stream()),
             vec![(2, 1), (2, 2), (0, 1), (1, 1)]
         );
+
         // As an ordinary chain, chain 2 waits behind chain 0's hole too.
         let ordinary = FinalSweep::new(&base, target, &proposed, settled, &Lanes::none()).unwrap();
         assert_eq!(
@@ -1140,8 +1153,8 @@ mod tests {
 
     #[test]
     fn a_payment_anchor_jump_is_emitted_whole_first() {
-        // The payment chain's anchor jumps five heights in one view; the ordinary chain is short
-        // and unsettled. Every block of the jump precedes the ordinary chain's first slot.
+        // The payment chain's anchor jumps five heights in one view, and the ordinary chain is
+        // short and unsettled. Every block of the jump precedes the ordinary chain's first slot.
         let base = frontier(&[0, 0]);
         let target = frontier(&[1, 5]);
         let proposed = heights(&[2, 5]);
@@ -1156,6 +1169,7 @@ mod tests {
             FinalSweep::placed(&base, &target, &proposed, &[false, true], &lanes).unwrap(),
             heights(&[1, 5])
         );
+
         // Without payment chains the jump waits behind chain 0's hole after its first block.
         assert_eq!(
             FinalSweep::placed(&base, &target, &proposed, &[false, true], &Lanes::none()).unwrap(),
@@ -1207,8 +1221,9 @@ mod tests {
                 }
                 assert_eq!(
                     placed, expected,
-                    "{base:?} -> {target:?} with mask {mask:b}"
+                    "placed heights must match for {base:?} -> {target:?} with mask {mask:b}"
                 );
+
                 // Every payment chain reaches its target.
                 for chain in (0..base.len()).filter(|chain| payment(*chain)) {
                     assert_eq!(placed[chain].get(), target[chain]);
@@ -1234,10 +1249,12 @@ mod tests {
         (visited, false)
     }
 
-    /// Checks that the payment slots of the sweep (or, without `sweep`, the opening) from `base`
-    /// to `target` with payment chains `mask` form a prefix that takes every payment chain to its
-    /// target, and that removing them leaves the order without payment chains in which every
-    /// payment chain stays at its base, proposes nothing and is settled.
+    /// Checks the sweep, or the opening when `sweep` is false, from `base` to `target` with
+    /// payment chains `mask`.
+    ///
+    /// The payment slots must form a prefix that takes every payment chain to its target. The
+    /// remaining slots must equal the order without payment chains, in which each former payment
+    /// chain stays at its base, proposes nothing, and is settled.
     fn assert_non_interference(
         base: &[u64],
         target: &[u64],
@@ -1327,6 +1344,7 @@ mod tests {
                 let base = &base[..chains];
                 let deltas = &deltas[..chains];
                 let settled = &settled[..chains];
+
                 // Half the cases run without payment chains.
                 let payment = (0..chains)
                     .map(|chain| payments && mask[chain])
@@ -1347,7 +1365,8 @@ mod tests {
                     .zip(&proposed_heights)
                     .map(|(target, proposed)| *target.min(proposed))
                     .collect::<Vec<_>>();
-                // A payment chain's slots are all in the payment pass, none in the ordinary ones.
+
+                // A payment chain's slots all lie in the payment pass.
                 let ordinary = |chain: usize, delta: u64| if payment[chain] { 0 } else { delta };
                 let paid = (0..chains)
                     .map(|chain| if payment[chain] { deltas[chain] } else { 0 })
@@ -1362,6 +1381,8 @@ mod tests {
                 let target_tips = frontier(&target_heights);
                 let proposed = heights(&proposed_heights);
 
+                // The full stream visits the payment pass, then pass A, then the pass B heights
+                // above each boundary.
                 let never = vec![false; chains];
                 let mut expected_horizontal = reference_pass(base, &paid, &never).0;
                 expected_horizontal.extend(reference_pass(base, &positional, &never).0);
@@ -1375,6 +1396,8 @@ mod tests {
                     SlotStream::new(&base_tips, &target_tips, &proposed, &lanes).unwrap();
                 assert_remaining_maxima(horizontal_stream, chains, &expected_horizontal);
 
+                // The final sweep halts pass A at a short ordinary chain, and pass B at an
+                // unsettled one.
                 let short = (0..chains)
                     .map(|chain| !payment[chain] && boundary[chain] < proposed_heights[chain])
                     .collect::<Vec<_>>();
@@ -1443,7 +1466,7 @@ mod tests {
     fn final_sweep_classifies_proposal_and_extension_halts() {
         let base = frontier(&[0, 0]);
 
-        // Every ordinary chain reaches its proposed tip and is settled: no halt.
+        // Every ordinary chain reaches its proposed tip and is settled, so nothing halts.
         let clean = FinalSweep::placed_with_halt(
             &base,
             &frontier(&[2, 2]),
@@ -1454,7 +1477,8 @@ mod tests {
         .unwrap();
         assert_eq!(clean.halt, None);
 
-        // Chain 0 falls short of its proposed tip and defers chain 1's second slot: proposal halt.
+        // Chain 0 falls short of its proposed tip and defers chain 1's second slot in a proposal
+        // halt.
         let proposal_halt = FinalSweep::placed_with_halt(
             &base,
             &frontier(&[1, 3]),
@@ -1477,7 +1501,7 @@ mod tests {
             Some(SweepHalt::Proposal)
         );
 
-        // Chain 0 is unsettled and defers chain 1's extension slot: extension halt.
+        // Chain 0 is unsettled and defers chain 1's extension slot in an extension halt.
         let extension_halt = FinalSweep::placed_with_halt(
             &base,
             &frontier(&[0, 4]),
@@ -1488,7 +1512,7 @@ mod tests {
         .unwrap();
         assert_eq!(extension_halt.halt, Some(SweepHalt::Extension));
 
-        // Chain 0 is unsettled, but no chain has an extension slot to defer: no halt.
+        // Chain 0 is unsettled, but no chain has an extension slot to defer, so nothing halts.
         let no_deferred_extension = FinalSweep::placed_with_halt(
             &base,
             &frontier(&[0, 3]),

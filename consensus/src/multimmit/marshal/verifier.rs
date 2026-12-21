@@ -20,7 +20,7 @@ pub struct InvalidLqc;
 ///
 /// Each call submits the check to `strategy` as one spawned job before the returned future is
 /// polled. The strategy runs it inline in the call or hands it to a worker while the marshal actor
-/// awaits it, whichever it measures cheaper; a sequential strategy always runs it inline.
+/// awaits it, whichever it measures cheaper. A sequential strategy always runs it inline.
 /// `context` seeds each verification's batch randomness.
 pub struct SchemeVerifier<E, S: Scheme, T> {
     context: E,

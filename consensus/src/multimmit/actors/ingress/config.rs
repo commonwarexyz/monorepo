@@ -14,19 +14,19 @@ use std::{num::NonZeroUsize, sync::Arc};
 
 /// Smallest byte bound of one lane.
 ///
-/// Covers the small committee shapes where a maximum-size group is a few kilobytes.
+/// Sets the lane size in small committees, where a maximum-size group is a few kilobytes.
 const MIN_LANE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum-size groups one peer share must hold.
 ///
-/// A correct peer sends a proposal carrying its parent certificate, which is one whole group, and
-/// the next arrives before the voter has drained the first.
+/// A proposal and its parent certificate form one whole group, and a correct peer's next group
+/// can arrive before the voter has drained the first.
 const PEER_SHARE_GROUPS: usize = 2;
 
-/// Explicit ingress buffering bounds.
+/// Ingress buffering bounds.
 ///
-/// These bounds are hard ceilings enforced before any reliable mailbox. Saturation drops hostile
-/// ingress with typed accounting instead of growing an unbounded queue.
+/// Ingress enforces these ceilings before any reliable mailbox. A group that would exceed one is
+/// dropped and counted by cause, so the buffered backlog stays bounded.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct IngressLimits {
     /// Target artifacts forwarded in one data-plane observation cohort.
@@ -67,29 +67,31 @@ impl IngressLimits {
         let fault_domains = (N5f1::max_faults(codec.participants()) + 1) as usize;
         let max_ingress_group_bytes = codec
             .encoded_bounds::<S, D>()
-            .expect("profile validated encoded protocol bounds")
+            .expect("profile must have validated its encoded protocol bounds")
             .max_ingress_group_bytes();
         Self {
-            cohort_items: NonZeroUsize::new(resources.max_verification_batch()).expect("non-zero"),
+            cohort_items: NonZeroUsize::new(resources.max_verification_batch())
+                .expect("maximum verification batch must be non-zero"),
             view_cohort_items: Self::VIEW_COHORT_ITEMS,
-            lane_items: NonZeroUsize::new(resources.max_cached_artifacts()).expect("non-zero"),
-            // Each fault domain's share must hold `PEER_SHARE_GROUPS` maximum-size groups (see
-            // `peer_share`).
+            lane_items: NonZeroUsize::new(resources.max_cached_artifacts())
+                .expect("maximum cached artifacts must be non-zero"),
+            // Each fault domain's share must hold `PEER_SHARE_GROUPS` maximum-size groups, as
+            // `peer_share` explains.
             lane_bytes: NonZeroUsize::new(
                 max_ingress_group_bytes
                     .saturating_mul(PEER_SHARE_GROUPS)
                     .saturating_mul(fault_domains)
                     .max(MIN_LANE_BYTES),
             )
-            .expect("ingress byte floor is non-zero"),
+            .expect("lane byte floor must be non-zero"),
         }
     }
 
     /// Returns one peer's item and byte share of a lane in a committee of `participants`.
     ///
     /// Splitting a lane across `f + 1` fault domains leaves a whole share for a correct peer no
-    /// matter how the faulty ones fill theirs. The share is only useful if it holds more than one
-    /// maximum-size group, which is what `lane_bytes` is sized for.
+    /// matter how the faulty ones fill theirs. `lane_bytes` is sized so each share holds
+    /// `PEER_SHARE_GROUPS` maximum-size groups.
     pub(crate) fn peer_share(self, participants: usize) -> (usize, usize) {
         let fault_domains = (N5f1::max_faults(participants) + 1) as usize;
         (
@@ -101,10 +103,10 @@ impl IngressLimits {
 
 /// Configuration for the ingress actor.
 pub(crate) struct Config<P: Array, T, C> {
-    /// The engine's immutable epoch; frames naming another epoch are dropped.
+    /// The engine's immutable epoch. Frames naming another epoch are dropped.
     pub(crate) epoch: Epoch,
-    /// The identity-key committee, so a data-availability vote whose claimed signer is not the
-    /// sending peer is dropped. Honest votes are sent only by their signer.
+    /// The identity-key committee. Ingress drops a data-availability vote whose claimed signer is
+    /// not the sending peer, because honest votes are sent only by their signer.
     pub(crate) participants: Arc<Set<P>>,
     /// Execution strategy for data-plane decoding and identification.
     pub(crate) strategy: T,
@@ -121,7 +123,7 @@ pub(crate) struct Config<P: Array, T, C> {
     /// Maximum observation cohorts awaiting voter consumption.
     ///
     /// Ready ingress completions are grouped into bounded cohorts and forwarded as soon as credit
-    /// is free. While every credit is in flight, ingress accumulates in the fair lanes. The voter
+    /// is free. While every credit is in flight, traffic accumulates in the fair lanes. The voter
     /// merges queued bulk cohorts up to one verification batch while keeping critical cohorts
     /// intact, so credits beyond one batch only move artifacts out of the fair lanes into a queue
     /// a single machine step cannot consume.
@@ -197,10 +199,13 @@ mod tests {
             .encoded_bounds::<FnDsa, Sha256Digest>()
             .unwrap()
             .max_ingress_group_bytes();
+
+        // Pick a shape whose group stays below the lane floor while four groups exceed it.
         assert!(required > 4 * 1024 * 1024);
         assert!(required < MIN_LANE_BYTES);
         let limits = IngressLimits::from_profile::<FnDsa, _>(&observer_profile(committee.config));
 
+        // Six participants form two fault domains, and each holds two groups.
         assert_eq!(
             limits.lane_bytes.get(),
             required.saturating_mul(4).max(MIN_LANE_BYTES),
@@ -248,13 +253,13 @@ mod tests {
 
             assert!(
                 peer_bytes >= group.saturating_mul(PEER_SHARE_GROUPS),
-                "a correct peer holds fewer than two maximum groups \
+                "a correct peer's share must hold two maximum groups \
                  (participants={participants}, d={pipeline_depth}, e={extension_bound}): \
                  {peer_bytes} against {group}"
             );
             assert!(
                 peer_items >= PEER_SHARE_GROUPS,
-                "a correct peer holds fewer than two artifacts \
+                "a correct peer's share must hold two artifacts \
                  (participants={participants})"
             );
             assert!(limits.lane_bytes.get() >= peer_bytes);

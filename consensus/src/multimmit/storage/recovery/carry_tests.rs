@@ -1,5 +1,5 @@
-//! Focused storage recovery tests for finite-epoch carry compaction and opening-only rebase
-//! after journal section pruning.
+//! Storage recovery tests for finite-epoch carry compaction and for opening-only rebase after
+//! journal section pruning.
 
 use super::{
     JournalConfig, JournalError, OpenError, RecoveryConfig, SafetyJournal, SnapshotStore,
@@ -75,7 +75,7 @@ fn finite_committee(
     committee
 }
 
-/// Adopts `opening`'s preferred candidate via a view-`view` opening L-QC.
+/// Adopts `opening`'s preferred candidate through an opening L-QC in view `view`.
 fn adopt_opening(
     committee: &mut Committee<Suite>,
     opening: Protocol<Digest>,
@@ -129,7 +129,7 @@ fn adopt_opening(
     opening.adopt(&selected).unwrap()
 }
 
-/// Persisted core harness over a real `SafetyJournal` and `SnapshotStore`.
+/// Drives a core over a real [`SafetyJournal`] and [`SnapshotStore`], persisting every barrier.
 struct PersistedHarness<'a> {
     core: CoreState<Sha256, Suite>,
     committee: &'a Committee<Suite>,
@@ -197,10 +197,17 @@ impl<'a> PersistedHarness<'a> {
     }
 
     async fn checkpoint_and_prune(&mut self) -> Snapshot<Suite, Digest> {
-        let snapshot = self.core.machine().checkpoint_cut().expect("quiescent");
-        let store = self.checkpoints.take().expect("store open");
+        let snapshot = self
+            .core
+            .machine()
+            .checkpoint_cut()
+            .expect("core must be quiescent");
+        let store = self
+            .checkpoints
+            .take()
+            .expect("checkpoint store must be open");
         self.checkpoints = Some(store.store(snapshot.clone()).await.unwrap());
-        let journal = self.journal.take().expect("journal open").roll();
+        let journal = self.journal.take().expect("journal must be open").roll();
         let floor = journal.section();
         self.journal = Some(journal.prune_before(floor).await.unwrap());
         snapshot
@@ -220,7 +227,7 @@ impl<'a> PersistedHarness<'a> {
             for cap in caps {
                 match cap {
                     Capability::Journal(PersistDirective { job, .. }) => {
-                        let journal = self.journal.take().expect("journal open");
+                        let journal = self.journal.take().expect("journal must be open");
                         let (next, ack, sync) = journal.start_persist(&job).await.unwrap();
                         sync.await.unwrap();
                         self.journal = Some(next);
@@ -304,6 +311,7 @@ impl<'a> PersistedHarness<'a> {
     }
 }
 
+/// Checks that a replay from cursor zero fails because section zero was pruned.
 async fn assert_section_zero_pruned(
     context: &DeterministicContext,
     profile: &Profile<Digest>,
@@ -342,26 +350,32 @@ fn finite_epoch_checkpoint_prunes_journal_and_preserves_carry_via_load_final_sna
         let prefix = "carry_pruned";
         let cache = page_cache();
 
+        // Sign our own height 1 and reserve height 2 without signing it.
         let mut harness =
             PersistedHarness::open(&context, &committee, &profile, prefix, &cache).await;
         harness.hold_producer_height = Some(Height::new(2));
         harness.pump().await;
         harness.core.enqueue(Input::ProducerWake).unwrap();
         harness.pump().await;
-        let block1 = harness.last_signed_block.clone().expect("height 1 signed");
+        let block1 = harness
+            .last_signed_block
+            .clone()
+            .expect("height 1 must be signed");
         let header2 = harness
             .held_producer_header
             .clone()
-            .expect("height 2 reserved without signature");
+            .expect("height 2 must be reserved without a signature");
 
-        // Certify own height 1 (retires TransactionBlock from local/outbox).
+        // Certify our own height 1. The certificate retires its `TransactionBlock` from the local
+        // and outbox state.
         harness
             .observe_and_pump(Artifact::DaCertificate(
                 committee.da_certificate(block1.header().clone()),
             ))
             .await;
 
-        // DA-vote and certify peer chain 1 height 1 (retires DaVote from local/outbox).
+        // DA-vote for and certify height 1 of peer chain 1. The certificate retires the `DaVote`
+        // from the local and outbox state.
         let c1_h1 = TransactionBlockHeader::new(
             epoch,
             ChainId::new(1),
@@ -386,10 +400,11 @@ fn finite_epoch_checkpoint_prunes_journal_and_preserves_carry_via_load_final_sna
             ))
             .await;
 
-        // Checkpoint, roll journal to section 1, and prune section 0.
+        // Checkpoint, roll the journal to section 1, and prune section 0.
         let checkpoint = harness.checkpoint_and_prune().await;
 
-        // Append peer chain 1 height 2 DA-vote into journal section 1 (the suffix).
+        // DA-vote for height 2 of peer chain 1, appending to journal section 1 after the
+        // checkpoint.
         let c1_h2 = TransactionBlockHeader::new(
             epoch,
             ChainId::new(1),
@@ -413,7 +428,7 @@ fn finite_epoch_checkpoint_prunes_journal_and_preserves_carry_via_load_final_sna
 
         assert_section_zero_pruned(&context, &profile, prefix, &cache).await;
 
-        // load_final_snapshot recovers checkpoint + suffix and exposes every carry row.
+        // `load_final_snapshot` recovers the checkpoint and suffix and exposes every carry row.
         let mut replay = context.child("seal_load");
         let final_snap = load_final_snapshot::<_, Sha256, Suite>(
             &mut replay,
@@ -424,7 +439,7 @@ fn finite_epoch_checkpoint_prunes_journal_and_preserves_carry_via_load_final_sna
         )
         .await
         .unwrap()
-        .expect("partition is non-empty");
+        .expect("partition must be non-empty");
         assert_eq!(final_snap.cursor(), expected_cursor);
         assert_eq!(
             final_snap.ordinary_carry().produced_at(Height::new(1)),
@@ -447,7 +462,7 @@ fn finite_epoch_checkpoint_prunes_journal_and_preserves_carry_via_load_final_sna
             Some(c1_h2.digest::<Sha256>())
         );
 
-        // Normal engine recover() also succeeds and verifies carried native signatures.
+        // Engine recovery also succeeds and verifies the carried native signatures.
         let application = MockApplication::new();
         let mut rec_ctx = context.child("recover_ok");
         let recovered = Box::pin(recover::<_, Sha256, _, _, _>(
@@ -475,7 +490,7 @@ fn finite_epoch_checkpoint_prunes_journal_and_preserves_carry_via_load_final_sna
         );
         drop(recovered);
 
-        // Tampering with a retired carry block's signature fails verify_retained_artifacts.
+        // A retired carry block with a tampered signature fails retained-artifact verification.
         let bad_prefix = "carry_bad_sig";
         seal::bind::<_, Sha256, _>(
             context.child("bind_bad"),
@@ -536,6 +551,8 @@ fn finite_epoch_checkpoint_prunes_journal_and_preserves_carry_via_load_final_sna
 #[test_traced]
 fn losing_opening_checkpoint_recovers_after_journal_pruning_without_replaying_from_zero() {
     DeterministicRunner::default().start(|context| async move {
+        // The node opens the next epoch under the losing closing, while the full opening prefers
+        // the shorter winner.
         let old = finite_committee(95, vec![Participant::new(0)], true, 5);
         let winner = close(&old, 1);
         let loser = close(&old, 3);
@@ -569,7 +586,8 @@ fn losing_opening_checkpoint_recovers_after_journal_pruning_without_replaying_fr
         let prefix = "losing_open_pruned";
         let cache = page_cache();
 
-        // Advance view 1 under losing opening profile, checkpoint, roll, and prune section 0.
+        // Advance view 1 under the losing opening profile, then checkpoint, roll, and prune
+        // section 0.
         let mut harness =
             PersistedHarness::open(&context, &next, &loser_profile, prefix, &cache).await;
         harness.pump().await;
@@ -579,7 +597,7 @@ fn losing_opening_checkpoint_recovers_after_journal_pruning_without_replaying_fr
         let opening_cp = harness.checkpoint_and_prune().await;
         assert!(opening_cp.is_opening_only());
 
-        // Advance view 2 in suffix section 1.
+        // Advance view 2, appending to suffix section 1.
         harness
             .observe_and_pump(Artifact::Nullification(next.nullification(View::new(2))))
             .await;
@@ -588,8 +606,8 @@ fn losing_opening_checkpoint_recovers_after_journal_pruning_without_replaying_fr
 
         assert_section_zero_pruned(&context, &loser_profile, prefix, &cache).await;
 
-        // Adopt the shorter winning candidate; both load_final_snapshot and recover succeed via
-        // opening rebase without replaying pruned section 0.
+        // Adopt the shorter winning candidate. Both `load_final_snapshot` and `recover` succeed
+        // through the opening rebase without replaying the pruned section 0.
         let adopted = adopt_opening(&mut next, opening_winner, 3);
         let adopted_profile = Profile::new::<Suite>(adopted, role, Tuning::default()).unwrap();
 
@@ -611,6 +629,7 @@ fn losing_opening_checkpoint_recovers_after_journal_pruning_without_replaying_fr
             adopted_profile.protocol().genesis().tips()
         );
 
+        // Engine recovery resumes in view 3 at the same cursor.
         let application = MockApplication::new();
         let mut rec_ctx = context.child("open_recover");
         let recovered = Box::pin(recover::<_, Sha256, _, _, _>(

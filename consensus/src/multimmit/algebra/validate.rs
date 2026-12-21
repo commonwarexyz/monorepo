@@ -14,7 +14,8 @@ use commonware_codec::Encode as _;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_utils::Participant;
 use std::sync::Arc;
-/// Namespace of the digest by which the finality pool identifies one signer's vote body.
+
+/// Namespace of [`vote_evidence`] digests.
 const FINALITY_VOTE_NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_FINALITY_VOTE";
 
 /// Digest by which the finality pool identifies one signer's vote body.
@@ -158,8 +159,8 @@ impl<S: Scheme, D: Digest> DerivedVqc<S, D> {
 
     /// Bytes charged for one retained certificate and its derivations, or `None` on overflow.
     fn resident_bytes(certificate: &Vqc<S, D>, validated: &ValidatedVqc<D>) -> Option<usize> {
-        // The encoding bounds payload storage; vector elements and the Arc allocation account
-        // for resident transcript structure. This charge conservatively includes shared bytes.
+        // The encoding bounds payload storage. Vector elements and the `Arc` allocation account
+        // for resident transcript structure. The charge conservatively counts shared bytes too.
         let tally = certificate.tally();
         let mut bytes = size_of::<Artifact<S, D>>()
             .checked_add(2 * size_of::<usize>())?
@@ -195,8 +196,8 @@ pub(crate) struct ValidatedLqc<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> ValidatedLqc<S, D> {
-    /// Bytes charged against the completion lane; the attested votes are excluded as for
-    /// [`ValidatedVqc::owned_bytes`].
+    /// Bytes charged against the completion lane for the final tips and the derived V-QC. The
+    /// finality evidence in `votes` is left out of the charge.
     pub(crate) fn owned_bytes(&self) -> Option<usize> {
         self.tips
             .owned_bytes()?
@@ -291,8 +292,8 @@ where
 
 /// Returns the history commitment a leader block extending `leader`'s certified tips names.
 ///
-/// Validation computes it once, off the voter's thread, so every proposal validity check compares
-/// against the retained value instead of hashing the tips again.
+/// Validation computes it once, off the voter's thread, so proposal validity checks compare
+/// against the retained value without hashing the tips again.
 fn child_history<H, S, D>(leader: &LeaderBlock<S, D>, tips: &Tips<D>) -> Option<D>
 where
     H: Hasher<Digest = D>,
@@ -322,9 +323,8 @@ where
 
 /// Validates one L-QC using its authenticated transcript expansion.
 ///
-/// Derives the final tips, finality evidence for every designated vote, and the V-QC the L-QC
-/// implies, whose commitments cover both the safe and the final tips. The expansion must belong
-/// to this certificate.
+/// Derives the final tips and each signer's vote evidence. The same votes yield the implied
+/// V-QC and its safe tips. The expansion must belong to this certificate.
 pub(crate) fn validate_lqc<H, S, D>(
     certificate: &Lqc<S, D>,
     config: CodecConfig,

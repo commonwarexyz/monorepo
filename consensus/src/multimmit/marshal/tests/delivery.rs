@@ -22,10 +22,12 @@ use std::{
     time::Duration,
 };
 
+/// Returns the deterministic body of the block built in `context`.
 pub(super) fn body(context: Context<D>) -> TestBody {
     TestBody((context.height().get() << 1) | u64::from(context.chain().get()))
 }
 
+/// Returns the block that producer `index` built at `position`, checking its body commitment.
 pub(super) fn built(
     cluster: &Cluster<impl Fixture>,
     index: usize,
@@ -37,11 +39,15 @@ pub(super) fn built(
     Arc::new(block)
 }
 
+/// Honest participants. The remaining participant runs as split twins.
 const HONEST: [usize; 5] = [0, 1, 2, 3, 4];
+
+/// Longest wait for finality.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Observe a continuously running engine's first nonempty history record before Marshal
-/// expands it. Each producer has one build credit, so the record fixes the first pass.
+/// Records the chain heights of the first nonempty history record a running engine reports,
+/// before marshal expands it. Each producer has one build credit, so this record fixes the first
+/// pass.
 #[derive(Clone)]
 struct ObserveOpening {
     mailbox: TestMailbox,
@@ -65,6 +71,7 @@ impl Reporter for ObserveOpening {
     }
 }
 
+/// Runs the delivery scenario that `input` drives and returns the first record's chain heights.
 pub(crate) fn exercise(input: &[u8]) -> [u64; CHAINS] {
     run(input, None)
 }
@@ -73,6 +80,7 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
     let seed = u64::from_le_bytes(ByteSchedule::padded(input).take());
     let mut schedule = ByteSchedule::cycling(input);
     runner(seed).start(move |context| async move {
+        // Draw the restarting node, its acknowledgement cut and the pipeline depth from the input.
         let restarting = 2 + schedule.index() % 3;
         let cut = schedule.index() % 2;
         let depth = 1 + u32::from(schedule.byte() % 4);
@@ -102,6 +110,8 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
         for _ in 0..PARTICIPANTS {
             cluster.reserve_slot("");
         }
+
+        // Launch the honest engines over their marshals, then the twins.
         let opening = Arc::new(OnceLock::new());
         for i in HONEST {
             harness.start(i).await;
@@ -127,6 +137,7 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
         }
         let app = harness.applications[restarting].clone();
         app.set_auto(false);
+
         // Stagger production to force a single-chain opening, or let both producers race.
         if let Some(first) = first_producer {
             cluster.app(first).permit_builds(1);
@@ -138,6 +149,8 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
             cluster.produce_once();
         }
         cluster.wait_finalized(&HONEST, &[0, 1], 1, TIMEOUT).await;
+
+        // Stage both first blocks, each on a drawn honest node.
         let mut blocks = vec![built(&cluster, 1, 0), built(&cluster, 0, 0)];
         let first = schedule.index() % 2;
         for i in [first, 1 - first] {
@@ -151,6 +164,9 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
                 .settle(Duration::from_millis(u64::from(schedule.byte())))
                 .await;
         }
+
+        // The restarting node acknowledges the first block only on a cut, then crashes and
+        // restarts with automatic acknowledgement.
         harness.wait_delivered(restarting, 1).await;
         if cut == 1 {
             assert_eq!(app.acknowledge_next().unwrap().get(), 1);
@@ -189,15 +205,16 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
                 .unwrap();
             blocks.push(block);
         }
+
         // Only a first record advancing the ordinary chain alone puts its block first.
         // When both advance together, payment wins despite its higher chain index.
         let opening = *opening
             .get()
-            .expect("a proof opened the first nonempty record");
+            .expect("a proof must open the first nonempty record");
         match opening {
             [1, 0] => blocks.swap(0, 1),
             [0, 1] | [1, 1] => {}
-            _ => panic!("unexpected first record: {opening:?}"),
+            _ => panic!("first record must advance each chain at most once: {opening:?}"),
         }
         assert_eq!(before, numbered(1, &blocks[..before.len()]));
         let expected = numbered(1, &blocks);
@@ -209,9 +226,10 @@ fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
             assert_eq!(
                 stream(&harness.applications[i].delivered()),
                 expected[base..],
-                "honest replica {i}"
+                "honest replica {i} must deliver the expected stream"
             );
         }
+
         // A single-block opening must close at index one even if payment came first.
         let boundaries = harness.applications[0].boundaries();
         assert!(boundaries.iter().any(|b| b.through.get() == 2));

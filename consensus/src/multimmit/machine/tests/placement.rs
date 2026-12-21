@@ -80,6 +80,8 @@ fn direct_finality_places_the_final_sweep_above_the_leaders_history() {
     let profile = Harness::observer().participants(6).profile();
     let (mut machine, _) = start_profile(profile);
     let proposed = leader(&machine, 2);
+
+    // Admitting the proposal reports its history record but places no block.
     let proposal = observe(
         &mut machine,
         Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(0))),
@@ -91,6 +93,7 @@ fn direct_finality_places_the_final_sweep_above_the_leaders_history() {
     )));
     assert!(placed(accepted.activities()).is_empty());
 
+    // A quorum of votes that extend chain 0 finalizes the leader directly.
     let mut reports = Vec::new();
     for signer in 0..6 {
         let vote = Artifact::Vote(extending_vote(&machine, &proposed, signer));
@@ -109,7 +112,10 @@ fn direct_finality_places_the_final_sweep_above_the_leaders_history() {
             _ => None,
         })
         .expect("a quorum of votes must finalize the leader");
-    assert!(fact.settled()[0], "every voter supports the extension");
+    assert!(
+        fact.settled()[0],
+        "chain 0 must settle when every voter supports the extension"
+    );
     let extension = fact.blocks()[0];
     assert_eq!(extension.height(), Height::new(1));
 
@@ -190,6 +196,7 @@ fn certificate_finality_places_only_once_the_leaders_history_is_known() {
                 .iter()
                 .any(|activity| matches!(activity, Activity::LeaderFinalized { .. }))
         );
+
         // The certificate is reported either way, with the leader's record only when known.
         let records = if known_parent {
             vec![history]

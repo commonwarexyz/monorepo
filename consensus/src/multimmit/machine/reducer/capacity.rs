@@ -66,7 +66,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Returns whether `effect` fits every capacity bound once the effects `retired` release their
     /// references and `consumed_build_credits` volatile build reservations turn into it.
     ///
-    /// Capacity pressure reports `false`; any other rejection is an error.
+    /// Capacity pressure returns `false`. Any other rejection is an error.
     pub(super) fn effect_fits(
         &self,
         effect: &DurableEffect<S, H::Digest>,
@@ -104,9 +104,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if !effect.authorized::<H>(&self.profile) {
             return Err(StepError::UnauthorizedEffect);
         }
+
         // Publication duties are bounded per family. A signing reservation counts the duties its
-        // publication will carry, so a full family holds the work back here instead of failing
-        // the transition that would queue the publication.
+        // publication will carry, so a full family holds the signing work back here, before the
+        // transition that would queue the publication can fail.
         let family_fits = match effect {
             DurableEffect::Sign(sign) => self.sign_fits(sign),
             DurableEffect::Publish(publication) => self
@@ -186,7 +187,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.artifact_slots(self.profile.resources().local_artifact_capacity())
     }
 
-    /// Returns how many view proofs fit the artifact bounds, which reach the whole cache.
+    /// Returns how many view proofs fit the artifact bounds. View proofs may use the whole cache.
     pub(super) fn view_proof_artifact_slots(&self) -> usize {
         self.artifact_slots(self.profile.resources().max_cached_artifacts())
     }
@@ -209,7 +210,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .saturating_sub(self.outbox_occupancy())
     }
 
-    /// Outbox entries and the outstanding work that already owns a future entry.
+    /// Returns the outbox entries plus the outstanding work that already owns a future entry.
     pub(crate) fn outbox_occupancy(&self) -> usize {
         self.durable_effect_count() + self.pending_artifact_reservations()
     }
@@ -276,8 +277,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         added_reservations: usize,
     ) -> Option<usize> {
         let current = self.durable_occupancy();
-        // Effects carry at most one DA-vote run, so counting the distinct newcomers against the
-        // slice itself stays cheaper than building a set for a handful of identifiers.
+
+        // Effects carry at most one DA-vote run, so the slice holds few identifiers and scanning it
+        // for duplicates is cheaper than building a set.
         let mut added = 0usize;
         for (index, id) in artifacts.iter().enumerate() {
             if self.durable.artifact_references.contains_key(id) || artifacts[..index].contains(id)

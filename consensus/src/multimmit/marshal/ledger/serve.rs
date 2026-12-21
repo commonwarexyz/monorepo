@@ -1,9 +1,8 @@
-//! Serving peers.
+//! Serve peer requests from data Marshal already holds.
 //!
-//! Requests are answered from what marshal holds, never by fetching. The owner only locates the
-//! parts; reads and encoding run on another task through snapshot readers. A request whose parts
-//! live in a segment without an open snapshot opens it for later requests and is dropped; the
-//! peer asks another server.
+//! The owner locates the requested parts. A worker reads snapshots and encodes the reply.
+//! If a segment needs to open or a write is still pending, the owner parks the request and
+//! retries as storage makes progress. It drops requests for missing data without starting a fetch.
 
 use super::{Event, Ledger};
 use crate::{
@@ -34,11 +33,15 @@ use commonware_utils::Array;
 use futures::future::BoxFuture;
 use std::{num::NonZeroU16, sync::Arc};
 
-/// The owner keeps the reply channel until it knows how to answer.
+/// How the owner answers a request. It keeps the reply channel until it knows.
 enum Plan {
+    /// Drop the request unanswered.
     Drop,
+    /// Park the request until its data can be read.
     Park,
+    /// Reply at once with these bytes.
     Reply(Bytes),
+    /// Read and encode the response on another task.
     Read(BoxFuture<'static, Option<Bytes>>),
 }
 
@@ -57,8 +60,8 @@ impl<E: Context, V: commonware_codec::CodecShared> Source<E, V> {
     }
 }
 
-/// Each stored record has its own part tag and checksum. The wire response
-/// carries a single tag for the whole list.
+/// Bytes a stored record carries beyond its wire encoding: its own part tag and checksum. A wire
+/// response carries a single tag for the whole list.
 const RECORD_OVERHEAD: u64 = (u8::SIZE + crc32::Digest::SIZE) as u64;
 
 impl<E, H, S, B, P, R, V, A> Ledger<E, H, S, B, P, R, V, A>
@@ -156,7 +159,8 @@ where
         let budget = self.limits.max_response_bytes.get() as u64;
         let index = self.proofs.index();
         if index.record(&before).is_none() {
-            // A server that pruned or installed a floor no longer holds older history.
+            // A prune or floor install drops older history, so answer `Pruned` for a record
+            // that is neither stored nor connected.
             if self.meta.durable().floor.is_some() && index.ordinal(&before).is_none() {
                 let pruned = wire::encode(&Records::<H::Digest>::Pruned);
                 return Plan::Reply(pruned);
@@ -259,13 +263,15 @@ where
 
     /// Returns the L-QC a `Proofs` request is answered with, and its leader history.
     ///
-    /// Without `after`, the strongest durable one whose history is connected; with it, the
-    /// nearest later history, falling back to the newest proof after pruning.
+    /// Without `after`, it is the newest durable L-QC at the highest connected ordinal. With
+    /// `after`, it is the newest durable L-QC at the nearest later ordinal. When `after` is not
+    /// connected but a floor is installed, the answer is the newest one.
     fn served_proof(
         &self,
         after: Option<H::Digest>,
     ) -> Option<(CertificateId<H::Digest>, H::Digest)> {
         let index = self.proofs.index();
+
         // If the peer is behind our pruning floor, a connected proof lets it start a
         // record walk and discover that it needs a floor install.
         let from = match after {
@@ -276,6 +282,7 @@ where
             },
             None => None,
         };
+
         // The newest durable L-QC of an ordinal's history.
         let newest = |ids: &[CertificateId<H::Digest>]| {
             ids.iter()

@@ -2,8 +2,8 @@
 //!
 //! A floor is an L-QC, the history record its leader commits to, and the exact last block of
 //! every chain once the order the L-QC proves is emitted. [`Ledger::floor_at`] serves the newest
-//! one marshal holds at or below an index; [`Ledger::install_floor`] jumps to one from another
-//! node; [`Ledger::prune`] drops what the newest one at or below an index makes obsolete.
+//! one marshal holds at or below an index. [`Ledger::install_floor`] jumps to one from another
+//! node. [`Ledger::prune`] drops what the newest one at or below an index makes obsolete.
 //!
 //! An install is verified before any state changes: the certificate, its record, and the
 //! boundary blocks, each of which must be the ancestor at its height of the tip the L-QC (or its
@@ -45,7 +45,8 @@ pub(super) enum Waiter<S: Scheme, D: Digest> {
         at: u64,
         reply: Reply<Option<(OutputIndex, Floor<S, D>)>>,
     },
-    /// Prune to the newest floor at or below `below`; `writing` once its record is in flight.
+    /// Prune to the newest floor at or below `below`. `writing` holds its record once the write
+    /// is in flight.
     Prune {
         below: u64,
         reply: Reply<()>,
@@ -68,7 +69,7 @@ impl<S: Scheme, D: Digest> Waiter<S, D> {
 
 /// The operation a progress-record write in flight belongs to.
 ///
-/// One record write runs at a time; its owner continues when the record is durable.
+/// One record write runs at a time, and its owner continues when the record is durable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Writer {
     /// The acknowledged cut advanced.
@@ -235,8 +236,8 @@ where
             return Ok(());
         }
         if index == ack.index() {
-            // Only records that emit nothing may lie between: the floor's history must descend
-            // from the acknowledged one.
+            // Only records that emit nothing may lie between the acknowledgement and the floor,
+            // so the floor's history must descend from the acknowledged one.
             let ordinals = self.proofs.index();
             if let (Some(ours), Some(theirs)) = (
                 ordinals.ordinal(&ack.history),
@@ -259,7 +260,8 @@ where
         let Some(install) = &mut self.install else {
             return;
         };
-        // Keep the slot charged until the worker returns, even if the caller leaves.
+
+        // The install holds its slot until verification returns, even after its caller has left.
         if install.reply.is_closed() {
             self.install = None;
             return;
@@ -267,6 +269,7 @@ where
         if proof.id() != install.id {
             return;
         }
+
         // The boundary must be exactly where the certificate's own sweep ends above its record.
         let record = install.floor.history();
         let placed = FinalSweep::placed(
@@ -321,8 +324,8 @@ where
             Stage::Verifying | Stage::Publishing(_) => {}
             Stage::Boundary(fact) => {
                 // Every boundary block must be the ancestor at its height of the tip that
-                // authenticates it: the record's tip when the sweep placed nothing on the chain,
-                // otherwise the certificate's final tip.
+                // authenticates it. That tip is the record's tip when the sweep placed nothing on
+                // the chain, otherwise the certificate's final tip.
                 let fact = Arc::clone(fact);
                 let record = install.floor.history();
                 let emitted = install.floor.emitted().to_vec();
@@ -364,6 +367,8 @@ where
                 }
             }
             Stage::Fencing => {
+                // Once the progress write in flight completes, check freshness again and queue
+                // the floor's parts.
                 if self.writing.is_some() {
                     return Ok(());
                 }
@@ -378,6 +383,7 @@ where
                     lqc: id,
                     boundary: floor.emitted().to_vec(),
                 };
+
                 // Nothing of the floor is stored before the install is fenced and fresh.
                 if let Some((proof, fact)) = self
                     .install
@@ -398,6 +404,8 @@ where
                 }
             }
             Stage::Storing => {
+                // Once the floor's parts and boundary blocks are durable, write the progress
+                // record that publishes it.
                 let index = self.proofs.index();
                 let id = install.id;
                 let stored = |stored: Option<crate::multimmit::marshal::store::proofs::Stored>| {
@@ -433,8 +441,8 @@ where
         Ok(())
     }
 
-    /// Returns the retention floors after a floor whose boundary is `boundary`: each chain keeps
-    /// its boundary block, and every block the engine may still verify.
+    /// Returns the retention floors after a floor whose boundary is `boundary`. Each chain keeps
+    /// its boundary block and every block the engine may still verify.
     fn retained(&self, current: Vec<Height>, boundary: &[BlockRef<H::Digest>]) -> Vec<Height> {
         current
             .into_iter()
@@ -468,8 +476,9 @@ where
                         failed(Cause::Safety("a published floor is not the install in progress"))
                     })?;
                 self.apply_base(&durable)?;
-                // Delivery restarts at the floor: acknowledgements of outputs delivered before
-                // it are no longer awaited.
+
+                // Delivery restarts at the floor and stops awaiting acknowledgements of outputs
+                // delivered before it.
                 let ordinal =
                     self.proofs.index().ordinal(&durable.base).ok_or_else(|| {
                         failed(Cause::Safety("the installed floor is not stored"))
@@ -526,6 +535,7 @@ where
         self.blocks.prune(&durable.retained);
         self.prune_waiters();
         self.retry_parked();
+
         // Bodies held in memory go with their blocks.
         let index = self.blocks.index();
         self.hot.retain(|block| index.admits(block.reference()));
@@ -632,9 +642,10 @@ where
                         writing: None,
                     }));
                 };
+
                 // Only records that emit nothing lie between a floor at the acknowledged index and
                 // the acknowledgement, and their boundaries are not durably acknowledged yet. The
-                // chain from the acknowledgement needs those records, so keep them until it
+                // chain from the acknowledgement needs those records, so keep them until delivery
                 // passes them.
                 let index_ordinal = self.proofs.index().ordinal(&history);
                 let ack_ordinal = self.proofs.index().ordinal(&durable.ack.history);
@@ -650,7 +661,9 @@ where
                     base: history,
                     retained: self.retained(durable.retained, &cut.boundary),
                 };
-                // Custody releases may advance retention without moving the floor.
+
+                // Released heights can advance retention without moving the floor, so compare the
+                // whole state.
                 if state == *self.meta.durable() {
                     let _ = reply.send(Ok(()));
                     return Ok(None);

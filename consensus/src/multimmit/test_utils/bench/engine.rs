@@ -1,8 +1,9 @@
-//! The whole-engine performance profile: a six-node cluster produces fixed block and view work.
+//! The whole-engine performance profile, where a six-node cluster produces fixed block and view
+//! work.
 //!
 //! The benchmark target times its block and view regions on the host. The latency gate test reads
-//! the production engine's deterministic-time histograms from the same run, which are never host
-//! measurements.
+//! the production engine's histograms from the same run. They record deterministic time, never host
+//! time.
 
 use crate::{
     multimmit::mocks::{
@@ -20,16 +21,32 @@ use std::time::{Duration, Instant};
 
 /// Engines in the profile's committee.
 pub const ENGINE_NODES: usize = 6;
+
 /// Blocks each producer chain finalizes during the block region.
 pub const ENGINE_BLOCKS_PER_CHAIN: u64 = 2;
+
 /// Views every engine advances during the view region.
 pub const ENGINE_VIEW_ADVANCE: u64 = 18;
+
+/// Views each engine retains below its current view.
 const VIEW_RETENTION: u64 = ENGINE_VIEW_ADVANCE * 2;
+
+/// Simulated network latency between engines.
 const NETWORK_LATENCY: Duration = Duration::from_millis(15);
+
+/// Simulated jitter on the network latency.
 const NETWORK_JITTER: Duration = Duration::from_millis(5);
+
+/// Storage sync interval of a run with storage delay.
 const STORAGE_SYNC_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long a producer waits before retrying a declined build.
 const PRODUCTION_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Seed of the deterministic runtime.
 const RUNTIME_SEED: u64 = 0x5eed_cafe;
+
+/// Seed the cluster is built from.
 const PROFILE_SEED: u64 = 0xface_feed;
 
 /// Deterministic outcomes of one profile run.
@@ -109,6 +126,7 @@ pub fn run_engine_profile(storage_delay: bool) -> EngineRun {
         }
         cluster.start_all().await;
 
+        // Produce and finalize the fixed blocks, timing only the block region.
         let workload_initial_views = collect_views(&cluster, &nodes).await;
         let mut block_elapsed = Duration::ZERO;
         for target in 1..=ENGINE_BLOCKS_PER_CHAIN {
@@ -131,12 +149,13 @@ pub fn run_engine_profile(storage_delay: bool) -> EngineRun {
             .await;
         block_elapsed += started.elapsed();
 
+        // Advance the fixed views past the highest current view, timing only the view region.
         let view_initial_views = collect_views(&cluster, &nodes).await;
         let target_view = view_initial_views
             .iter()
             .copied()
             .max()
-            .expect("the profile has engines")
+            .expect("the profile must have engines")
             + ENGINE_VIEW_ADVANCE;
         let started = Instant::now();
         cluster
@@ -145,19 +164,20 @@ pub fn run_engine_profile(storage_delay: bool) -> EngineRun {
         let view_elapsed = started.elapsed();
         let final_views = collect_views(&cluster, &nodes).await;
 
+        // Report the slowest engine's progress and the production engine's latency histograms.
         let views = view_initial_views
             .iter()
             .zip(&final_views)
             .map(|(initial, final_view)| final_view - initial)
             .min()
-            .expect("the profile has engines");
+            .expect("the profile must have engines");
         let workload_views = workload_initial_views
             .iter()
             .zip(final_views)
             .map(|(initial, final_view)| final_view - initial)
             .min()
-            .expect("the profile has engines");
-        let inspection = cluster.inspect(0).await.expect("engine remains live");
+            .expect("the profile must have engines");
+        let inspection = cluster.inspect(0).await.expect("engine must remain live");
         let blocks = inspection
             .chain_progress()
             .iter()
@@ -190,7 +210,10 @@ pub fn run_engine_profile(storage_delay: bool) -> EngineRun {
 async fn collect_views(cluster: &Cluster<FnDsa>, nodes: &[usize]) -> Vec<u64> {
     let mut views = Vec::with_capacity(nodes.len());
     for &node in nodes {
-        let inspection = cluster.inspect(node).await.expect("engine remains live");
+        let inspection = cluster
+            .inspect(node)
+            .await
+            .expect("engine must remain live");
         views.push(inspection.view().get());
     }
     views
@@ -199,10 +222,10 @@ async fn collect_views(cluster: &Cluster<FnDsa>, nodes: &[usize]) -> Vec<u64> {
 /// Returns the `percentile` latency bound of histogram `name` and its sample count.
 fn latency_percentile(metrics: &str, name: &str, percentile: u64) -> (Duration, u64) {
     let (bound, samples) = histogram_percentile(metrics, name, percentile)
-        .expect("production engine exported the latency histogram with samples");
+        .expect("production engine must export the latency histogram with samples");
     assert!(
         bound.is_finite(),
-        "latency percentile exceeded the largest bucket"
+        "latency percentile must fall within the largest finite bucket"
     );
     (Duration::from_secs_f64(bound), samples)
 }

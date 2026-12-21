@@ -1,9 +1,9 @@
 //! Order: the proven positions from the delivered cut forward, and the exact block of each.
 //!
 //! The order is fed only from durable proofs: the history records that connect the delivered cut
-//! to the horizon L-QC's leader history, oldest first, then that L-QC's final sweep (see
-//! [`Expansion`]). A stronger or later horizon abandons the sweep in progress; the openings that
-//! follow skip what it already yielded.
+//! to the target L-QC's leader history, oldest first, then that L-QC's final sweep, expanded by
+//! [`Expansion`]. A stronger or later target abandons the sweep in progress, and the openings
+//! that follow skip what it already yielded.
 //!
 //! Every opened record also closes at a boundary: the index of the cut its opening reaches.
 //! Openings advance from cut to cut, so a record's boundary is the sum of its tips' heights on
@@ -12,7 +12,7 @@
 //!
 //! A position names a height and the authenticated tip whose ancestor fills it. Its exact block
 //! is found by walking parent links down from the tip through held headers, never by height
-//! alone: a height can hold rival blocks. The path walked from each tip is cached until the
+//! alone, since a height can hold rival blocks. The path walked from each tip is cached until the
 //! delivered height of its chain reaches the tip, so a run of positions under one tip costs one
 //! walk.
 
@@ -40,7 +40,8 @@ pub(crate) struct Target<D: Digest> {
     pub(crate) ordinal: u64,
     /// The finality the certificate proves.
     pub(crate) fact: Arc<SweepFact<D>>,
-    /// The output index the certificate's cut closes, when known.
+    /// The output index the certificate's sweep reaches from its history's record, or zero when
+    /// the sweep does not fit that record.
     pub(crate) strength: u64,
 }
 
@@ -64,7 +65,7 @@ impl<D: Digest> Slot<D> {
     }
 }
 
-/// Where an opened record closes: delivery reports it after the position at `through`.
+/// Where an opened record closes. Delivery reports it after the position at `through`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Boundary<D: Digest> {
     /// The record's commitment.
@@ -80,7 +81,7 @@ pub(crate) struct Boundary<D: Digest> {
 struct Path<D: Digest> {
     /// The tip and the blocks walked below it, by height.
     blocks: BTreeMap<Height, BlockRef<D>>,
-    /// Every block from this height up to the tip is durable.
+    /// The lowest height from which every block up to the tip is known to be durable.
     durable_from: Option<Height>,
 }
 
@@ -116,22 +117,23 @@ const AHEAD: usize = 4;
 pub(crate) enum Feed {
     /// Everything up to the target is queued.
     Done,
-    /// Enough openings are queued ahead; feeding resumes once they are consumed.
+    /// Enough openings are queued ahead. Feeding resumes once they are consumed.
     Ahead,
     /// The record at this ordinal is not durable and in memory yet.
     Record(u64),
-    /// The ends of the L-QCs at this opened ordinal are not all projected yet; feeding past it
+    /// The ends of the L-QCs at this opened ordinal are not all projected yet. Feeding past it
     /// could deliver past an end before it is known.
     Unprojected(u64),
 }
 
 /// The proven positions from the delivered cut forward.
 pub(crate) struct Order<D: Digest> {
+    /// Expands the queued openings and sweep into positions.
     expansion: Expansion<D>,
     /// Ordinal of the newest record whose opening is queued (the expansion's eventual history).
     queued: u64,
-    /// The cut after each queued opening (and the starting cut), by the record's ordinal: an
-    /// L-QC whose leader history is that record ends its order at this cut plus its sweep.
+    /// The cut after each queued opening, and the starting cut, by the record's ordinal. An L-QC
+    /// whose leader history is that record ends its order at this cut plus its sweep.
     opened: BTreeMap<u64, Cut<D>>,
     /// The L-QC whose sweep is queued.
     swept: Option<CertificateId<D>>,
@@ -141,14 +143,15 @@ pub(crate) struct Order<D: Digest> {
     window: VecDeque<Slot<D>>,
     /// Boundaries of queued openings not yet dispatched, in record order.
     boundaries: VecDeque<Boundary<D>>,
+    /// Most undispatched positions the window holds.
     capacity: usize,
     /// Paths walked from the tips of positions not yet delivered.
     paths: HashMap<BlockRef<D>, Path<D>>,
 }
 
 impl<D: Digest> Order<D> {
-    /// Starts at `cut`, whose history has local ordinal `ordinal`, holding at most `capacity`
-    /// undispatched positions, with the payment chains of `lanes`.
+    /// Starts at `cut` with the payment chains in `lanes` and room for `capacity` pending
+    /// positions. The cut's history has local ordinal `ordinal`.
     pub(crate) fn new(cut: Cut<D>, ordinal: u64, capacity: usize, lanes: Lanes) -> Self {
         Self {
             opened: BTreeMap::from([(ordinal, cut.clone())]),
@@ -178,8 +181,8 @@ impl<D: Digest> Order<D> {
         self.queued
     }
 
-    /// Returns the ordinal of the record of the cut the order started at: [`Self::opened`] holds
-    /// that cut there, which may lie past the cut the record's opening reaches.
+    /// Returns the ordinal of the record of the cut the order started at. [`Self::opened`] holds
+    /// that cut there, and it may lie past the cut the record's opening reaches.
     pub(crate) const fn start(&self) -> u64 {
         self.start
     }
@@ -204,8 +207,7 @@ impl<D: Digest> Order<D> {
         self.opened = self.opened.split_off(&ordinal);
     }
 
-    /// Queues the boundary of the record of the cut the order started at, which delivery has not
-    /// reported yet.
+    /// Queues the boundary of the starting cut's record while delivery has not reported it yet.
     pub(crate) fn push_start_boundary(&mut self, boundary: Boundary<D>) {
         debug_assert!(self.boundaries.is_empty());
         self.boundaries.push_front(boundary);
@@ -227,14 +229,16 @@ impl<D: Digest> Order<D> {
     }
 
     /// Queues the order up to `target`: the openings of the records after the queued one through
-    /// the target's history, then its sweep. `record` returns a durable, connected record by
-    /// ordinal, and `projected` whether the ends of every L-QC at or below an opened ordinal are
-    /// known: an L-QC's end lies at or after the cut its history opens, so nothing after that cut
-    /// is queued before then ([`Feed::Unprojected`]).
+    /// the target's history, then its sweep.
     ///
-    /// A target behind the queued history proves nothing new and is ignored. At most a few
-    /// openings are queued ahead of the step being expanded ([`Feed::Ahead`]); calling again once
-    /// they are consumed continues.
+    /// `record` returns a durable, connected record by ordinal. `projected` returns whether the
+    /// ends of every L-QC at or below an opened ordinal are known. An L-QC's end lies at or after
+    /// the cut its history opens, so nothing after that cut is queued before then
+    /// ([`Feed::Unprojected`]).
+    ///
+    /// A target behind the queued history proves nothing new and is ignored. At most `AHEAD`
+    /// openings are queued ahead of the step being expanded ([`Feed::Ahead`]), and calling again
+    /// once they are consumed continues.
     pub(crate) fn feed(
         &mut self,
         target: &Target<D>,
@@ -245,7 +249,7 @@ impl<D: Digest> Order<D> {
             return Feed::Done;
         }
         if self.swept.take().is_some() {
-            // An earlier sweep is a prefix of what the target proves: drop what it has not
+            // An earlier sweep is a prefix of what the target proves. Drop what it has not
             // yielded yet, and let the openings that follow skip what it has.
             self.expansion.abandon_sweep();
         }
@@ -320,8 +324,9 @@ impl<D: Digest> Order<D> {
             loop {
                 if let Some(block) = path.blocks.get(&height) {
                     slot.block = Some(*block);
-                    // The tip is resolved by its authenticated reference alone; it still has to be
-                    // held, like every block on the path.
+
+                    // The tip is resolved by its authenticated reference alone, but it still has
+                    // to be held, like every block on the path.
                     if parent(*block).is_none() {
                         needs.push(Need {
                             block: *block,
@@ -330,7 +335,7 @@ impl<D: Digest> Order<D> {
                     }
                     break;
                 }
-                let lowest = path.lowest().expect("a path holds its tip");
+                let lowest = path.lowest().expect("a path must hold its tip");
                 let Some(next) = parent(lowest) else {
                     needs.push(Need {
                         block: lowest,
@@ -369,7 +374,7 @@ impl<D: Digest> Order<D> {
         (from <= block.height()).then_some(slot)
     }
 
-    /// Takes the front position, which [`Self::ready`] returned.
+    /// Takes the front position after [`Self::ready`] returned it.
     pub(crate) fn pop(&mut self) -> Option<Slot<D>> {
         let slot = self.window.pop_front()?;
         if let Some(block) = slot.block {
@@ -400,8 +405,7 @@ mod tests {
 
     type D = Sha256Digest;
 
-    /// Block `height` of `chain` on branch `branch`, whose parent is the same branch's block
-    /// below unless `fork` says the branch starts above another.
+    /// Returns block `height` of `chain` on branch `branch`.
     fn block(chain: u32, height: u64, branch: u8) -> BlockRef<D> {
         BlockRef::new(
             ChainId::new(chain),
@@ -449,6 +453,7 @@ mod tests {
             .then(|| self::block(block.chain().get(), block.height().get() - 1, 0))
     }
 
+    /// Dispatches every ready position, returning each one's chain and height.
     fn drain(
         order: &mut Order<D>,
         durable: impl Fn(BlockRef<D>) -> bool + Copy,
@@ -477,6 +482,7 @@ mod tests {
             Feed::Done
         );
         assert_eq!(order.swept(), Some(proof.id));
+
         // Feeding the same target again queues nothing.
         assert_eq!(order.feed(&proof, |_| None, |_| true), Feed::Done);
         assert_eq!(
@@ -496,7 +502,8 @@ mod tests {
         let mut order = Order::new(start(2), 0, 16, Lanes::none());
         let proof = target(1, second, 2, vec![block(0, 3, 0), block(1, 1, 0)]);
         order.feed(&proof, |ordinal| records.get(&ordinal).cloned(), |_| true);
-        // Both records close at the first record's tips: the second places nothing new.
+
+        // Both records close at the first record's tips, since the second places nothing new.
         let first_boundary = order.pop_boundary().unwrap();
         assert_eq!((first_boundary.record, first_boundary.through), (first, 3));
         let second_boundary = order.pop_boundary().unwrap();
@@ -505,6 +512,7 @@ mod tests {
             (second, 3)
         );
         assert!(order.boundary().is_none());
+
         // The sweep places its block after both boundaries.
         assert_eq!(
             drain(&mut order, |_| true),
@@ -519,12 +527,16 @@ mod tests {
         let mut order = Order::new(start(1), 0, 16, Lanes::none());
         let proof = target(1, second, 2, vec![block(0, 2, 0)]);
         let mut records = HashMap::from([(1u64, (first, opened))]);
+
+        // Feeding stops at the missing record, and what is queued still drains.
         assert_eq!(
             order.feed(&proof, |ordinal| records.get(&ordinal).cloned(), |_| true),
             Feed::Record(2)
         );
         assert_eq!(order.queued(), 1);
         assert_eq!(drain(&mut order, |_| true), vec![(0, 1)]);
+
+        // The arriving record lets feeding finish.
         records.insert(2, (second, next));
         assert_eq!(
             order.feed(&proof, |ordinal| records.get(&ordinal).cloned(), |_| true),
@@ -540,7 +552,8 @@ mod tests {
         let records = HashMap::from([(1u64, (first, opened)), (2u64, (second, next))]);
         let mut order = Order::new(start(1), 0, 16, Lanes::none());
         let proof = target(1, second, 2, vec![block(0, 3, 0)]);
-        // Ordinal 1 opens, but its L-QCs' ends are unknown: the next record waits.
+
+        // Ordinal 1 opens, but the next record waits until its L-QCs' ends are known.
         let projected = std::cell::Cell::new(0u64);
         let feed = |order: &mut Order<D>| {
             order.feed(
@@ -553,7 +566,8 @@ mod tests {
         assert_eq!(feed(&mut order), Feed::Unprojected(1));
         assert_eq!(order.queued(), 1);
         assert_eq!(drain(&mut order, |_| true), vec![(0, 1)]);
-        // Ordinal 2 opens once ordinal 1 is projected; the sweep waits for ordinal 2.
+
+        // Ordinal 2 opens once ordinal 1 is projected, and the sweep waits for ordinal 2.
         projected.set(2);
         assert_eq!(feed(&mut order), Feed::Unprojected(2));
         assert_eq!(order.swept(), None);
@@ -569,7 +583,8 @@ mod tests {
         let proof = target(1, first, 1, vec![block(0, 3, 0)]);
         order.feed(&proof, |_| Some((first, opened.clone())), |_| true);
         order.fill().unwrap();
-        // Nothing is held: the walk needs the tip first.
+
+        // With nothing held, the walk needs the tip first.
         let needs = order.resolve(|_| None);
         assert_eq!(
             needs,
@@ -579,7 +594,8 @@ mod tests {
             }]
         );
         assert!(order.ready(|_| true).is_none());
-        // With every header held but the tip not durable, the first position waits: its
+
+        // With every header held but the tip not durable, the first position waits, since its
         // identity rests on the whole path from the tip.
         assert!(order.resolve(linear).is_empty());
         let tip = block(0, 3, 0);
@@ -595,9 +611,12 @@ mod tests {
         let mut order = Order::new(start(2), 0, 2, Lanes::none());
         let early = target(1, first, 1, vec![block(0, 2, 0), block(1, 2, 0)]);
         order.feed(&early, |ordinal| records.get(&ordinal).cloned(), |_| true);
+
         // The window holds two positions of the early sweep.
         order.fill().unwrap();
         assert_eq!(order.window().len(), 2);
+
+        // A later target abandons the early sweep, and delivery skips what it already yielded.
         let late = target(2, second, 2, vec![block(0, 3, 0), block(1, 2, 0)]);
         order.feed(&late, |ordinal| records.get(&ordinal).cloned(), |_| true);
         assert_eq!(order.swept(), Some(late.id));

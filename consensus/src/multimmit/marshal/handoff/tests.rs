@@ -24,6 +24,8 @@ use std::collections::BTreeMap;
 type S = FnDsa;
 type Headers = BTreeMap<BlockRef<D>, TransactionBlockHeader<D>>;
 
+/// Assembles an L-QC for `view` from a view quorum of `c`, attaching
+/// `reports[i]` to the vote of signer `i`.
 pub(in crate::multimmit::marshal) fn make_quorum(
     c: &Committee<S>,
     view: u64,
@@ -85,6 +87,8 @@ pub(in crate::multimmit::marshal) fn make_quorum(
     Lqc::decode_cfg(proof.encode(), &c.codec()).unwrap()
 }
 
+/// Builds `count` payment headers extending the genesis tip of chain
+/// `chain_idx`. Distinct salts give distinct digests.
 fn payment_chain(
     c: &Committee<S>,
     chain_idx: usize,
@@ -109,6 +113,9 @@ fn payment_chain(
         .collect()
 }
 
+/// Builds a closing candidate that reports the last `cert_suffix` blocks of
+/// each chain above a DA-certified base, and a successor witness selecting it.
+/// Returns the opening protocol, the selection and every header by reference.
 pub(in crate::multimmit::marshal) fn build_selected(
     old: &Committee<S>,
     per_chain: &[Vec<TransactionBlockHeader<D>>],
@@ -222,6 +229,8 @@ fn long_multi_chain_tail_streams_in_bounded_chunks_and_skips_rewalk_after_commit
         let (opening, selected, headers) = build_selected(&old, &[c0, c1], 2);
         assert_eq!(selected.candidate().tail_len(), 950);
 
+        // Opening walks and persists the whole tail. The closing proof embeds three headers per
+        // chain, the certified base and the two reported blocks, so those need no fetch.
         let mut fetches = 0;
         let handoff = Handoff::open::<Sha256, _, _>(
             context.child("open"),
@@ -232,13 +241,13 @@ fn long_multi_chain_tail_streams_in_bounded_chunks_and_skips_rewalk_after_commit
         )
         .await
         .unwrap();
-        // 3 embedded headers per chain (cert base + 2 suffix) skip external fetches.
         assert_eq!(fetches, 950 - 6);
 
+        // Acknowledge the first 400 payments before dropping the handoff.
         let handoff = drain_payments(handoff, 1, &expected[..400]).await;
         drop(handoff);
 
-        // Reopen after commit: must not rewalk headers.
+        // A reopened committed handoff resumes without walking headers again.
         let handoff = Handoff::open::<Sha256, _, _>(
             context.child("reopen"),
             "long_tail",
@@ -248,6 +257,8 @@ fn long_multi_chain_tail_streams_in_bounded_chunks_and_skips_rewalk_after_commit
         )
         .await
         .unwrap();
+
+        // Deliver the remaining payments and the end, then activate the successor.
         let handoff = drain_payments(handoff, 401, &expected[400..]).await;
         let end = handoff.pending().unwrap();
         assert!(matches!(end, Delivery::End { through, .. } if through.get() == 950));
@@ -269,7 +280,8 @@ fn crashes_before_commit_never_expose_partial_and_rewalk_cleanly() {
         let expected: Vec<_> = chain.iter().map(|h| h.block_ref::<Sha256>()).collect();
         let (opening, selected, headers) = build_selected(&old, &[chain], 0);
 
-        // Fail immediately on fetch 0 (link persisted, nothing walked) and after a 256-slot flush.
+        // Fail the first fetch, after the link is persisted but before any slot is written, and
+        // the 301st fetch, after one 256-slot chunk is flushed. Neither commits progress.
         for stop_at in [0usize, 300] {
             let mut seen = 0usize;
             let res = Handoff::open::<Sha256, _, _>(
@@ -300,6 +312,8 @@ fn crashes_before_commit_never_expose_partial_and_rewalk_cleanly() {
             blob.sync().await.unwrap();
         }
 
+        // Recovery discards the blob and walks the tail again. The closing proof embeds only the
+        // certified tip, so the walk fetches the other 519 headers.
         let mut walks = 0;
         let handoff = Handoff::open::<Sha256, _, _>(
             context.child("recover"),
@@ -310,7 +324,6 @@ fn crashes_before_commit_never_expose_partial_and_rewalk_cleanly() {
         )
         .await
         .unwrap();
-        // 520 blocks minus 1 embedded certified tip => 519 linear fetches.
         assert_eq!(walks, 519);
 
         let handoff = drain_payments(handoff, 1, &expected).await;
@@ -350,6 +363,9 @@ fn invalid_supplied_headers_reject_without_committing_and_retry_succeeds() {
                 .carry(real.epoch(), real.chain())
                 .unwrap(),
         ];
+
+        // Each forged header fails the walk with a proof error: another body, another epoch, no
+        // payment reference, and a carried origin.
         for bad in bad_headers {
             let res = Handoff::open::<Sha256, _, _>(
                 context.child("bad"),
@@ -362,6 +378,7 @@ fn invalid_supplied_headers_reject_without_committing_and_retry_succeeds() {
             assert!(matches!(res, Err(HandoffError::Transition(Error::Proof))));
         }
 
+        // Nothing was committed, so a retry with genuine headers succeeds.
         let mut fetches = 0;
         let handoff = Handoff::open::<Sha256, _, _>(
             context.child("retry"),
@@ -391,6 +408,8 @@ fn committed_tail_blob_corruption_and_truncation_are_rejected() {
         let old = payment_committee::<S>(8, 1);
         let chain = payment_chain(&old, 0, 5, 5);
         let (_, selected, headers) = build_selected(&old, &[chain], 0);
+
+        // Commit a five-block tail.
         let mut fetches = 0;
         let handoff = Handoff::open::<Sha256, _, _>(
             context.child("commit"),
@@ -404,7 +423,7 @@ fn committed_tail_blob_corruption_and_truncation_are_rejected() {
         assert_eq!(fetches, 4);
         drop(handoff);
 
-        // Flip a byte in slot 2: advancing past slot 1 fails CRC verification.
+        // Flip a byte in slot 2, so advancing past slot 1 fails the slot checksum.
         let slot2 = slot_offset::<D>(2).unwrap();
         let orig = {
             let (blob, _) = context
@@ -427,7 +446,7 @@ fn committed_tail_blob_corruption_and_truncation_are_rejected() {
             "corrupt",
             selected.clone(),
             OutputIndex::zero(),
-            |_| async { panic!("committed") },
+            |_| async { panic!("committed handoff must not fetch headers") },
         )
         .await
         .unwrap();
@@ -439,7 +458,7 @@ fn committed_tail_blob_corruption_and_truncation_are_rejected() {
             Err(HandoffError::Storage(_))
         ));
 
-        // Restore slot 2 and corrupt header byte -> open must reject.
+        // Restore slot 2 and corrupt the header version, so opening fails.
         {
             let (blob, _) = context
                 .open("corrupt_tail_8", TAIL_BLOB_NAME)
@@ -458,13 +477,13 @@ fn committed_tail_blob_corruption_and_truncation_are_rejected() {
                 "corrupt",
                 selected.clone(),
                 OutputIndex::zero(),
-                |_| async { panic!("committed") },
+                |_| async { panic!("committed handoff must not fetch headers") },
             )
             .await,
             Err(HandoffError::Storage(_))
         ));
 
-        // Restore header and truncate committed blob -> open must reject.
+        // Restore the header and truncate the committed blob, so opening fails.
         {
             let (blob, size) = context
                 .open("corrupt_tail_8", TAIL_BLOB_NAME)
@@ -481,7 +500,7 @@ fn committed_tail_blob_corruption_and_truncation_are_rejected() {
                 "corrupt",
                 selected,
                 OutputIndex::zero(),
-                |_| async { panic!("committed") },
+                |_| async { panic!("committed handoff must not fetch headers") },
             )
             .await,
             Err(HandoffError::Storage(_))
@@ -496,6 +515,7 @@ fn mismatched_decision_and_frozen_through_are_rejected() {
         let (_, selected_a, headers_a) = build_selected(&old, &[payment_chain(&old, 0, 4, 10)], 0);
         let (_, selected_b, _) = build_selected(&old, &[payment_chain(&old, 0, 3, 20)], 0);
 
+        // A frozen prefix that does not end where the tail starts fails before any walk.
         assert!(matches!(
             Handoff::open::<Sha256, _, _>(
                 context.child("bad_through"),
@@ -521,6 +541,7 @@ fn mismatched_decision_and_frozen_through_are_rejected() {
         assert_eq!(fetches, 3);
         drop(handoff);
 
+        // Once one decision is committed, another under the same prefix conflicts.
         assert!(matches!(
             Handoff::open::<Sha256, _, _>(
                 context.child("conflict"),
@@ -546,6 +567,7 @@ fn empty_tail_yields_end_and_survives_restart() {
             proof: selected.candidate().id(),
         };
 
+        // An empty tail offers only the end, before and after a restart.
         let handoff = Handoff::open::<Sha256, _, _>(
             context.child("open_1"),
             "empty_tail",
@@ -572,6 +594,7 @@ fn empty_tail_yields_end_and_survives_restart() {
         assert_eq!(handoff.pending(), None);
         drop(handoff);
 
+        // The acknowledged end stays complete after another restart.
         let handoff = Handoff::open::<Sha256, _, _>(
             context.child("open_3"),
             "empty_tail",
@@ -588,11 +611,14 @@ fn empty_tail_yields_end_and_survives_restart() {
 
 #[test]
 fn blob_length_and_progress_overflow_checks_hold() {
+    // Slot offsets past the blob offset limit overflow.
     assert_eq!(slot_offset::<D>(u64::MAX), Err(Error::Overflow));
     assert_eq!(
         slot_offset::<D>((i64::MAX as u64) / (tail_slot_size::<D>() as u64) + 1),
         Err(Error::Overflow)
     );
+
+    // Progress may acknowledge the end, one past the tail, but no further.
     let p = Progress {
         candidate_id: digest(b"id", 1),
         tail_len: 10,

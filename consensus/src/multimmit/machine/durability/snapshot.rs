@@ -22,9 +22,9 @@ use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest, Hasher};
 use std::{collections::BTreeMap, sync::Arc};
 
-/// A projection of the last acknowledged durable cursor.
+/// The durable state at an acknowledged journal cursor, with nothing staged.
 ///
-/// Verification jobs, unsynced reservations, and other volatile work are intentionally absent.
+/// It holds no volatile work, such as verification jobs or unsynced reservations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Snapshot<S: Scheme, D: Digest> {
     pub(super) epoch: Epoch,
@@ -42,7 +42,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self.state.cursor
     }
 
-    /// Returns the highest view whose state the snapshot no longer retains.
+    /// Returns the highest retired view.
     pub(crate) const fn retired_view(&self) -> View {
         self.state.retired_view
     }
@@ -60,14 +60,11 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
 
     /// Returns the durable carry ledger of current-epoch ordinary choices above the safe ordered
     /// floor.
-    ///
-    /// `epoch/seal.rs` seeds its current-epoch export from this accessor after replaying any
-    /// remaining journal suffix through `storage/recovery.rs::replay_journal`.
     pub(crate) const fn ordinary_carry(&self) -> &OrdinaryCarry<S, D> {
         &self.state.carry
     }
 
-    /// The same durable lower bound that trims the carry ledger during replay.
+    /// Returns each chain's durable safe ordered height, the bound that trims the carry ledger.
     pub(crate) fn safe_ordered_heights<H: Hasher<Digest = D>>(
         &self,
         profile: &Profile<D>,
@@ -75,12 +72,12 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self.state.safe_ordered_heights::<H>(profile)
     }
 
-    /// Rebases an opening-only snapshot onto `profile`'s genesis tips without discarding its
-    /// consensus state or requiring a full journal replay from zero.
+    /// Rebases an opening-only snapshot onto `profile`'s genesis tips, keeping its consensus state.
     ///
-    /// Returns `self` unchanged for non-opening snapshots (including real post-adoption state).
-    /// Fails closed if `opening_only` is set on a non-successor epoch or alongside any data-plane
-    /// activity, shifted DA frontier, or shifted producer height.
+    /// Returns `self` unchanged when the snapshot is not opening-only. Fails if `opening_only` is
+    /// set in a non-successor epoch or alongside any data-plane activity, a DA frontier that
+    /// differs from its certified tip, or a produced height that differs from its chain's
+    /// certified tip.
     pub(crate) fn rebase_opening<H: Hasher<Digest = D>>(
         mut self,
         profile: &Profile<H::Digest>,
@@ -127,7 +124,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         Ok(self)
     }
 
-    /// Returns the greatest genesis or witnessed DA certificate on every producer chain.
+    /// Returns each chain's highest certified block, from genesis or a DA certificate.
     #[cfg(test)]
     pub(crate) fn certified_tips(&self) -> &[BlockRef<D>] {
         &self.state.certified_tips
@@ -160,12 +157,12 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         &self.state.local
     }
 
-    /// Returns every artifact durably retained by this snapshot, once per holder.
+    /// Returns every artifact this snapshot retains, once per holder.
     ///
-    /// Locally created artifacts are only part of the set: certificates this node forwarded, the
-    /// proofs it exited views with, the artifacts its outbox publishes (including a proposal's
-    /// block and parent), the blocks and parents its signing reservations reference, and native
-    /// signed producer envelopes in the carry ledger are equally relevant to recovery validation.
+    /// The set covers locally created artifacts, forwarded certificates, exit proofs, the
+    /// artifacts the outbox publishes (including a proposal's block and parent), the blocks and
+    /// parents signing reservations reference, and the native signed producer blocks in the carry
+    /// ledger.
     pub(crate) fn retained_artifacts(&self) -> impl Iterator<Item = Arc<Artifact<S, D>>> {
         let mut artifacts = Vec::new();
         self.state
@@ -182,7 +179,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self.state
     }
 
-    /// Returns a codec-valid fixture at the requested acknowledged cursor.
+    /// Returns this snapshot with its cursor replaced by `cursor`.
     #[cfg(test)]
     pub(crate) const fn at_cursor_for_test(mut self, cursor: Cursor) -> Self {
         self.state.cursor = cursor;
@@ -300,9 +297,10 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
                 (Role::Validator(signer), _) => artifact.signer() == Some(signer),
                 (Role::Observer, _) => false,
             };
+
             // A locally constructed transaction block is bound to its producer's own chain, the
-            // same way the network path binds it. Without this, a tampered checkpoint could carry
-            // an out-of-range chain into the per-chain tables.
+            // same way the network path binds it. This keeps an out-of-range chain out of the
+            // per-chain tables.
             if let Artifact::TransactionBlock(block) = artifact.as_ref()
                 && (block.header().chain().index() >= chains
                     || profile.protocol().producer(block.header().chain()) != artifact.signer())
@@ -441,9 +439,9 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     /// Checks that the retired view lies below the current one and that exits cover every retained
     /// view below the current one, each with a forwarded exit certificate for its view.
     ///
-    /// The retired view is not checked against this profile's retention window: a snapshot written
-    /// under a larger retention retains more views. Replay applies the floor each journaled view
-    /// exit recorded, and the first exit staged after restore compacts to this profile's floor.
+    /// A snapshot written under a larger retention retains more views, so the retired view is
+    /// checked only against the current view. Replay applies the floor each journaled view exit
+    /// recorded, and the first exit staged after restore compacts to this profile's floor.
     fn check_exits(&self) -> Result<(), ReplayError> {
         let state = &self.state;
         if state.retired_view >= state.view {
@@ -534,7 +532,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     }
 
     /// Checks the durable ordinary carry ledger against the safe ordered floor, configured
-    /// horizon, role, payment lanes, and every live DA/producer artifact or reservation.
+    /// horizon, role, payment lanes, and every live DA or producer artifact and reservation.
     fn check_carry_ledger<H: Hasher<Digest = D>>(
         &self,
         profile: &Profile<H::Digest>,
@@ -552,6 +550,8 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         };
         let horizon_u64 = horizon as u64;
 
+        // Each DA choice lies on an ordinary carry chain, above the safe ordered floor, within the
+        // horizon, and at or below the chain's DA safety height.
         for (&chain, heights) in &state.carry.choices {
             if !profile.ordinary_carry_chain(chain) || heights.is_empty() || heights.len() > horizon
             {
@@ -569,6 +569,9 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
             }
         }
 
+        // Produced entries belong to this validator's own chain and epoch, lie above the floor
+        // within the horizon, and stay at or below the produced height. A signed entry is a
+        // native block this validator signed within the artifact size bound.
         let own_chain = profile.ordinary_producer_chain();
         match own_chain {
             None => {
@@ -604,6 +607,8 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
             }
         }
 
+        // Every live DA vote or own-chain block above the floor, retained or reserved, matches its
+        // carry entry.
         let check_live_artifact = |artifact: &Artifact<S, D>| -> Result<(), ReplayError> {
             match artifact {
                 Artifact::DaVote(vote) => {
@@ -737,7 +742,7 @@ const fn invalid(reason: SnapshotReason) -> ReplayError {
     ReplayError::Snapshot(reason)
 }
 
-/// Canonical stable View state at one acknowledged checkpoint.
+/// The stable per-view state derived from durable state at one acknowledged cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ViewSnapshot<S: Scheme, D: Digest> {
     pub(crate) slots: BTreeMap<View, ViewSlotSnapshot<S, D>>,
@@ -821,10 +826,12 @@ impl<S: Scheme, D: Digest> ViewSnapshot<S, D> {
         // Reservations carry issue order, but signed artifacts in `local` do not, and a signature
         // may complete while an older reservation is still pending. Observing signed choices
         // first, then reservations in issue order, then signed nullifies accepts every honest
-        // vote-then-nullify form. A vote is therefore rejected only when it was reserved after a
-        // still-pending nullify reservation, or after the nullify in the same batch. A signed
-        // nullify followed by a reserved or signed vote is indistinguishable from the honest
-        // order and is accepted; journal replay enforces the full rule.
+        // vote-then-nullify order.
+        //
+        // A vote is therefore rejected only when it was reserved after a still-pending nullify
+        // reservation, or after the nullify in the same batch. A signed nullify followed by a
+        // reserved or signed vote looks the same as the honest order, so it is accepted here and
+        // journal replay enforces the full rule.
         let mut snapshot = Self::default();
         for artifact in state
             .local
@@ -847,12 +854,16 @@ impl<S: Scheme, D: Digest> ViewSnapshot<S, D> {
         {
             snapshot.observe_artifact(artifact, role, state.retired_view)?;
         }
+
+        // Every exit lies between the retired and current views.
         for (view, proof) in &state.exits {
             if *view <= state.retired_view || *view >= state.view {
                 return Err(ReplayError::Transition(TransitionReason::ViewState));
             }
             snapshot.slot_mut(*view)?.observe_exit(proof.id::<H>());
         }
+
+        // The projection is well formed, and every view below the current one has exited.
         if !snapshot.structurally_valid(epoch)
             || snapshot.slots.iter().any(|(view, slot)| {
                 matches!(slot.transition, ViewTransition::Active) && *view < state.view

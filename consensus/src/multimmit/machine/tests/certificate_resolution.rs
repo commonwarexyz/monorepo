@@ -25,6 +25,7 @@ use crate::{
 use commonware_cryptography::sha256::Digest;
 use commonware_utils::NZUsize;
 
+/// Chain whose missing DA certificate the resolver must recover.
 const CHAIN: ChainId = ChainId::new(1);
 
 /// Starts a validator that does not produce chain 1, a certified-only chain with `d = 0` and
@@ -50,7 +51,7 @@ fn exit_on_a_certified_placement(
         .profile()
         .protocol()
         .producer(CHAIN)
-        .expect("chain 1 has a producer");
+        .expect("chain 1 must have a producer");
     let validator = (0..6)
         .find(|participant| *participant != producer.get())
         .unwrap();
@@ -58,6 +59,7 @@ fn exit_on_a_certified_placement(
     machine.drain_persisting(started);
     let header = da_run_headers(&machine, CHAIN.get(), 1, "placed")[0].clone();
 
+    // A V-QC exits view 1 on a leader block that places the header through its certificate.
     let protocol = machine.profile().protocol().clone();
     let codec = protocol.codec_config();
     let proposals = protocol
@@ -124,7 +126,8 @@ fn certificate_request(effects: &[Capability<FnDsa, Digest>]) -> Option<Certific
 fn a_certificate_a_view_certificate_carries_is_admitted_without_its_leader_block() {
     for extension_bound in [0, 1] {
         let (mut machine, header, effects) = exit_on_a_certified_placement(extension_bound);
-        let job = certificate_verification(&effects).expect("the carried certificate is verified");
+        let job =
+            certificate_verification(&effects).expect("the carried certificate must be verified");
         let verified = machine.verify(&job, true, Until::CursorAdvance);
         let effects = machine.drain_persisting(verified);
         assert_eq!(
@@ -148,11 +151,12 @@ fn after_rejection(
 
     // The carried certificate is invalid, so nothing this node holds covers the placement. The
     // chain is behind from view 2, and no request goes out within that view.
-    let job = certificate_verification(&effects).expect("the carried certificate is verified");
+    let job = certificate_verification(&effects).expect("the carried certificate must be verified");
     let rejected = machine.verify(&job, false, Until::CursorAdvance);
     let effects = machine.drain_persisting(rejected);
     assert!(certificate_request(&effects).is_none());
 
+    // A nullification advances the full view 2 with no other copy of the certificate.
     let nullification = symbolic_nullification(&machine, View::new(2), 7);
     let verification = observe(&mut machine, Artifact::Nullification(nullification));
     let exited = machine.verify(&verification, true, Until::CursorAdvance);
@@ -173,7 +177,7 @@ fn a_placement_with_extensions_does_not_imply_a_certificate() {
 
 fn open_request() -> (TestMachine, TransactionBlockHeader<Digest>, CertificateJob) {
     let (machine, header, effects) = after_rejection(0);
-    let request = certificate_request(&effects).expect("the behind chain is requested");
+    let request = certificate_request(&effects).expect("the behind chain must be requested");
     assert_eq!(request.chain(), CHAIN);
     assert_eq!(request.after(), Height::zero());
 
@@ -183,7 +187,8 @@ fn open_request() -> (TestMachine, TransactionBlockHeader<Digest>, CertificateJo
 #[test]
 fn a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view() {
     let (mut machine, header, request) = open_request();
-    // The fetched certificate is admitted like any other; once it is verified and durable, the
+
+    // The fetched certificate is admitted like any other. Once it is verified and durable, the
     // chain is no longer behind and the request is retired.
     let completed = machine
         .step(Input::CertificateResolved(CertificateCompletion::new(
@@ -193,7 +198,7 @@ fn a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view() {
         .unwrap();
     let completed = machine.settle(completed, Until::CursorAdvance);
     let verification = certificate_verification(completed.capabilities())
-        .expect("the fetched certificate is verified");
+        .expect("the fetched certificate must be verified");
     let verified = machine.verify(&verification, true, Until::CursorAdvance);
     let effects = machine.drain_persisting(verified);
     assert_eq!(
@@ -209,6 +214,7 @@ fn a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view() {
 #[test]
 fn a_fetched_certificate_must_answer_the_open_request() {
     let (mut machine, header, _) = exit_on_a_certified_placement(0);
+
     // No request is open, so a completion is stale.
     let stale = CertificateJob::issue(99, machine.generation(), CHAIN, Height::zero());
     let step = machine
@@ -223,6 +229,7 @@ fn a_fetched_certificate_must_answer_the_open_request() {
 #[test]
 fn a_fetched_certificate_waits_for_verification_capacity_without_refetching() {
     let (mut machine, header, request) = open_request();
+
     // Of three slots, one is reserved for view proofs and one for view messages.
     let vote = no_vote(&machine, View::new(3), 1);
     let busy = observe(&mut machine, Artifact::NoVote(vote));
@@ -238,6 +245,8 @@ fn a_fetched_certificate_waits_for_verification_capacity_without_refetching() {
     );
     assert_eq!(machine.resolution.certificate_job(CHAIN), Some(request));
 
+    // Settling the no-vote frees a slot, and the held certificate enters verification without a
+    // new fetch. A repeated answer adds nothing.
     let resumed = machine.verify(&busy, false, Until::Quiesce);
     assert!(certificate_request(resumed.capabilities()).is_none());
     let verification = certificate_verification(resumed.capabilities()).unwrap();
@@ -248,6 +257,8 @@ fn a_fetched_certificate_waits_for_verification_capacity_without_refetching() {
     );
     assert_eq!(machine.inspect().verification_jobs().len(), 1);
     assert!(machine.step(complete()).unwrap().capabilities().is_empty());
+
+    // Verifying it certifies the chain and cancels the request exactly once.
     let verified = machine.verify(&verification, true, Until::Quiesce);
     let effects = machine.drain_persisting(verified);
     assert_eq!(
@@ -271,6 +282,8 @@ fn a_fetched_certificate_waits_for_verification_capacity_without_refetching() {
 #[test]
 fn a_fetched_copy_joins_pending_verification_and_rejects_an_invalid_answer() {
     let (mut machine, header, request) = open_request();
+
+    // A gossiped copy is already pending, so the fetched copy joins its verification.
     let certificate = symbolic_da_certificate(header, 2);
     let pending = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
     let copy = machine
@@ -281,6 +294,8 @@ fn a_fetched_copy_joins_pending_verification_and_rejects_an_invalid_answer() {
         .unwrap();
     assert!(certificate_verification(copy.capabilities()).is_none());
     assert_eq!(machine.inspect().verification_jobs().len(), 1);
+
+    // Rejecting the certificate rejects the answer and issues a replacement request.
     let rejected = machine.verify(&pending, false, Until::Quiesce);
     assert!(rejected.capabilities().iter().any(|effect| matches!(effect,
         Capability::Resolver(ResolverCommand::RejectCertificate(job)) if *job == request)));
@@ -295,6 +310,7 @@ fn a_ready_gossip_copy_retires_the_exact_certificate_request() {
     let certificate = symbolic_da_certificate(header, 2);
     let pending = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
     let _ = machine.verify(&pending, true, Until::Step);
+
     // Before driving the durable advance, the answer is already in the ready set.
     assert_eq!(machine.resolution.certificate_job(CHAIN), Some(request));
     let copy = machine
@@ -332,7 +348,7 @@ fn an_out_of_epoch_certificate_is_rejected_before_verification() {
     assert!(certificate_verification(&effects).is_none());
     assert!(effects.iter().any(|effect| matches!(effect,
         Capability::Resolver(ResolverCommand::RejectCertificate(job)) if *job == request)));
-    let next = certificate_request(&effects).expect("invalid peer response is retried");
+    let next = certificate_request(&effects).expect("an invalid peer response must be retried");
     assert_ne!(next, request);
     assert_eq!(next.chain(), CHAIN);
 }

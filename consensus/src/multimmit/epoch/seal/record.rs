@@ -60,13 +60,16 @@ impl SealLimits {
         }
     }
 
-    /// Allow one DA choice per ordinary chain and one local block per height.
-    /// An original envelope can use a different suite. Bound it by the configured
-    /// artifact budget, independently of the current signature width.
+    /// Derives limits that cover any record `profile` can write.
+    ///
+    /// Each height within the carry horizon holds one DA choice per ordinary chain and one
+    /// locally produced block. An original envelope can use a different suite, so the configured
+    /// artifact budget bounds it whatever the current signature width.
     pub(crate) fn from_profile<D: Digest, S: Scheme>(
         profile: &Profile<D>,
         _scheme: &Generic<S>,
     ) -> Result<Self, OpenError> {
+        // Bound a collection length by its widest prefix and a choice key by its chain and height.
         const PREFIX: usize = UInt::<u32>::MAX_ENCODE_SIZE;
         const KEY: usize = PREFIX + Height::MAX_ENCODE_SIZE;
 
@@ -88,6 +91,7 @@ impl SealLimits {
         let choices = ordinary
             .checked_mul(horizon)
             .and_then(|count| count.checked_mul(KEY + D::SIZE));
+
         // A carried header and its original signed block each fit one artifact.
         let produced = profile
             .resources()
@@ -121,9 +125,13 @@ impl SealLimits {
 /// Producer envelopes always contain the original block and signature.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Transfer<D: Digest> {
+    /// Epoch in which the signer made these decisions.
     pub(crate) epoch: Epoch,
+    /// Identity of the validator that made these decisions.
     pub(crate) signer: Bytes,
+    /// DA choice digest at each chain slot and height.
     pub(crate) choices: BTreeMap<(ChainId, Height), D>,
+    /// Header and original signed envelope of each locally produced block.
     pub(crate) produced: BTreeMap<(ChainId, Height), (TransactionBlockHeader<D>, Bytes)>,
 }
 
@@ -252,11 +260,11 @@ impl<D: Digest> Sealed<D> {
         Ok(())
     }
 
-    /// Load a completed export using only the stopped partition's authority record.
-    /// Returns `None` for an absent, live or incompletely sealed partition.
+    /// Loads a completed export using only the stopped partition's authority record.
+    /// Returns `None` for an absent, open, or fenced partition.
     ///
-    /// Recovery reads both metadata copies. The limits must cover the original
-    /// import as well as the export, even if ordering has since retired choices.
+    /// Recovery reads both metadata copies. `limits` must cover the original import as well
+    /// as the export, even after ordering has retired some of its choices.
     pub async fn load<E: Context>(
         context: E,
         prefix: &str,
@@ -265,7 +273,9 @@ impl<D: Digest> Sealed<D> {
         if !valid_partition_prefix(prefix) {
             return Err(OpenError::InvalidArtifact);
         }
-        // Looking up a signer that never ran should leave no authority partition.
+
+        // Probe before opening, so loading for a signer that never ran creates no authority
+        // partition.
         match context.scan(&authority_partition(prefix)).await {
             Err(commonware_runtime::Error::PartitionMissing(_)) => return Ok(None),
             Err(error) => return Err(metadata::Error::from(error).into()),
@@ -319,27 +329,33 @@ impl<D: Digest> Read for Sealed<D> {
 /// Sealing lifecycle state inside [`AuthorityRecord`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SealState<D: Digest> {
-    /// Active or opening epoch; may sign and restart while not sealed.
+    /// Active or opening epoch. It may sign and restart until sealed.
     Open {
         /// Remapped imported transfer persisted atomically before data signing.
         imported: Option<Transfer<D>>,
     },
-    /// Permanently fenced prior to completing lost native producer signatures.
+    /// Permanently fenced before lost native producer signatures are completed.
     ///
-    /// Reopening the epoch fails closed with [`OpenError::Sealed`]; retrying `seal()` with the
-    /// exact same closing prefix and cursor resumes and completes the export.
+    /// Reopening the epoch fails closed with [`OpenError::Sealed`]. Retrying
+    /// [`seal`](super::seal) with the same frozen commitment and cursor completes the export.
     Fenced {
         /// Remapped imported transfer retained until export completion.
         imported: Option<Transfer<D>>,
+        /// Journal cursor at fencing. A retry must replay to the same cursor.
         cursor: Cursor,
+        /// Commitment to the closing candidate's frozen prefix, or to the local floor when
+        /// sealing without a candidate.
         frozen: D,
     },
     /// Permanently sealed with the complete cumulative export stored durably.
     Complete {
         /// Digest of the remapped imported transfer committed into this epoch, if any.
         imported_digest: Option<D>,
+        /// Journal cursor the export was built from.
         cursor: Cursor,
+        /// Frozen commitment the export was sealed under.
         frozen: D,
+        /// Cumulative export returned to every retry.
         export: Sealed<D>,
     },
 }
@@ -354,11 +370,10 @@ impl<D: Digest> SealState<D> {
 /// Single versioned durable signing-authority record persisted in `Metadata`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AuthorityRecord<D: Digest> {
-    /// Immutable commitment to epoch, namespace, profile, suite/keys, identities,
-    /// per-roster prior participation, and local signer slot (`AuthorityBinding::owner`).
+    /// Immutable `AuthorityBinding::owner` of this partition.
     pub(crate) owner: D,
-    /// Immutable active checkpoint commitment once predecessor selection is fixed, or `None`
-    /// while opening (`AuthorityBinding::checkpoint`).
+    /// `AuthorityBinding::checkpoint` once predecessor selection is fixed, or `None` while
+    /// opening. It never changes once set.
     pub(crate) checkpoint: Option<D>,
     /// Sealing lifecycle and durable transfer/export state.
     pub(crate) seal: SealState<D>,
@@ -504,8 +519,8 @@ impl<D: Digest> Read for AuthorityRecord<D> {
     }
 }
 
-/// Opens the local CRC-checked authority metadata store for `prefix`, enforcing `limits`
-/// pre-decode.
+/// Opens the CRC-checked authority metadata store for `prefix` and decodes it within
+/// `limits`.
 pub(crate) async fn open_authority<E: Context, D: Digest>(
     context: E,
     prefix: &str,
@@ -532,6 +547,7 @@ mod conformance {
     use commonware_cryptography::sha256::Digest as Sha256Digest;
     use commonware_utils::NZUsize;
 
+    // Every generated value fits within these limits.
     const MAX_ARB_PRODUCERS: usize = 4;
     const MAX_ARB_CHOICES: usize = 8;
     const MAX_ARB_BYTES: usize = 16 * 1024;
@@ -569,7 +585,7 @@ mod conformance {
                 height,
                 Sha256Digest::arbitrary(u)?,
             )
-            .expect("non-zero height")
+            .expect("height must be non-zero")
             .header(Sha256Digest::arbitrary(u)?)
             .carry(current_epoch, chain)
             .unwrap();
@@ -588,6 +604,8 @@ mod conformance {
         fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
             let epoch = Epoch::new(u.int_in_range(1..=100)?);
             let producer_count = u.int_in_range(1..=MAX_ARB_PRODUCERS)?;
+
+            // A slot-byte prefix keeps producer identities distinct.
             let mut producers = Vec::with_capacity(producer_count);
             for slot in 0..producer_count {
                 let mut id = vec![slot as u8];
@@ -616,7 +634,7 @@ mod conformance {
                 };
                 let mut header =
                     BlockContext::new(origin, chain, height, Sha256Digest::arbitrary(u)?)
-                        .expect("non-zero height")
+                        .expect("height must be non-zero")
                         .header(Sha256Digest::arbitrary(u)?);
                 if origin != epoch {
                     header = header.carry(epoch, chain).unwrap();

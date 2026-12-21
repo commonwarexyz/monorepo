@@ -1,10 +1,10 @@
 //! Self-contained closing reports over native DA evidence.
 //!
-//! Each signer commits to one versioned transcript containing, in payment-chain order,
-//! a typed [`ReportBase`](crate::multimmit::types::ReportBase) (`Inherited` or `Certified`) and a contiguous suffix of native
-//! headers bounded by that chain's pipeline window. Scheme verification checks canonical
-//! structure, native DA certificates, epoch/chain membership, parent links, and per-chain
-//! windows independently of local candidate sets.
+//! Each signer commits to one versioned transcript. For each payment chain in order, it holds a
+//! typed [`ReportBase`](crate::multimmit::types::ReportBase) (`Inherited` or `Certified`) and a
+//! contiguous suffix of native headers bounded by that chain's pipeline window. Scheme
+//! verification checks canonical structure, native DA certificates, epoch and chain membership,
+//! parent links, and per-chain windows, independently of local candidate sets.
 
 use super::{Generic, batch::CertificateVotes};
 use crate::{
@@ -22,8 +22,10 @@ use rand_core::CryptoRng;
 use std::collections::BTreeSet;
 
 impl<S: Scheme> Generic<S> {
-    /// Check report structure and native evidence independently of the set of
-    /// acquired candidates. Visit each authenticated path with its exact tip.
+    /// Checks a vote body's closing reports and visits each authenticated path with its exact tip.
+    ///
+    /// Report structure and native evidence are checked independently of the set of acquired
+    /// candidates. Returns `None` when the body has an invalid phase or any report fails.
     pub(crate) fn visit_reports<H: Hasher>(
         &self,
         rng: &mut impl CryptoRng,
@@ -49,7 +51,7 @@ impl<S: Scheme> Generic<S> {
                     .parameters
                     .chain_limits()
                     .get(chain)
-                    .expect("configured payment chain");
+                    .expect("every configured payment chain must have path limits");
                 (chain, limits.pipeline_window() as usize)
             });
         ClosingReport::<S, H::Digest>::read_chains(
@@ -100,8 +102,10 @@ impl<S: Scheme> Generic<S> {
             .is_some()
     }
 
-    /// Only designated votes report coverage for this leader. Conflicting
-    /// votes are checked only for phase and signature.
+    /// Checks the closing reports of a tally's designated votes.
+    ///
+    /// Only designated votes report coverage for this leader. Conflicting votes are checked only
+    /// for phase and signature.
     pub(super) fn check_tally_reports<H: Hasher>(
         &self,
         rng: &mut impl CryptoRng,

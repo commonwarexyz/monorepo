@@ -21,6 +21,7 @@ fn artifact_batch_returns_per_item_verdicts<S: Suite>() {
         &Artifact::TransactionBlock(invalid),
     ];
 
+    // The malformed signature fails only its own block, sequentially and in parallel.
     assert_eq!(
         fixture.verifier.verify_artifacts::<_, Sha256, Digest>(
             &mut test_rng(),
@@ -66,7 +67,7 @@ impl<S: Suite> Cohort<S> {
     fn assert_batch_matches_individual(&self, verifier: &Generic<S>) {
         assert_eq!(
             self.individual, self.expected,
-            "individual verdicts changed"
+            "individual verdicts must match the expected verdicts"
         );
         let artifacts = self.artifacts.iter().collect::<Vec<_>>();
         assert_expanded_artifacts(verifier, &artifacts, &[], &self.expected);
@@ -78,7 +79,7 @@ impl<S: Suite> Cohort<S> {
                 &Sequential
             ),
             self.expected,
-            "batched verdicts diverge from individual verification"
+            "batched verdicts must match individual verification"
         );
         let parallel = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
         assert_eq!(
@@ -89,7 +90,7 @@ impl<S: Suite> Cohort<S> {
                 &parallel
             ),
             self.expected,
-            "parallel batched verdicts diverge from individual verification"
+            "parallel batched verdicts must match individual verification"
         );
     }
 
@@ -129,8 +130,8 @@ impl<S: Suite> Cohort<S> {
     }
 }
 
-/// Builds one valid and, where a forgery exists, one invalid artifact of every signed-message
-/// kind. Every forgery carries an honest signature moved to another message.
+/// Builds one valid and one forged artifact of every signed-message kind. Every forgery carries an
+/// honest signature moved to another message.
 pub(super) fn signed_message_cohort<S: Suite>(fixture: &Fixture<S>) -> Cohort<S> {
     let verifier = &fixture.verifier;
     let mut rng = test_rng();
@@ -162,6 +163,7 @@ pub(super) fn signed_message_cohort<S: Suite>(fixture: &Fixture<S>) -> Cohort<S>
             .attestation()
             .clone(),
     );
+
     // A correctly signed leader block whose anchor carries a certificate for another header.
     let certificate = fixture.da_certificate(&fixture.header(0, 97));
     let forged_anchor =
@@ -234,6 +236,7 @@ pub(super) fn signed_message_cohort<S: Suite>(fixture: &Fixture<S>) -> Cohort<S>
         verifier.verify_nullify(&mut rng, &nullify, &Sequential),
         verifier.verify_nullify(&mut rng, &bad_nullify, &Sequential),
     ];
+
     // Every kind appears once valid and once forged.
     let expected = [true, false].repeat(7);
     Cohort {
@@ -267,6 +270,7 @@ pub(super) fn certificate_cohort<S: Suite>(fixture: &Fixture<S>) -> Cohort<S> {
     let vqc = fixture.vqc(&leader);
     let bad_vqc = corrupt_tail(&vqc, &fixture.codec);
     let bad_lqc = corrupt_tail(&lqc, &fixture.codec);
+
     // A structurally valid bundle over the same number of terms from another proposal.
     let donor = fixture.leader(96);
     let donor_vqc = Vqc::new(
@@ -380,6 +384,7 @@ fn duplicate_signers_never_fail_their_valid_share<S: Suite>() {
     let fixture = Fixture::<S>::new();
     let header = fixture.header(1, 120);
     let votes = fixture.da_votes(&header);
+
     // Signer 1's share over another header, moved under this one.
     let forged_vote = DaVote::new(
         header.clone(),
@@ -450,7 +455,10 @@ fn duplicate_signers_never_fail_their_valid_share<S: Suite>() {
                     &Sequential,
                 )
             };
-            assert_eq!(verdicts, expected, "forged first: {forged_first}");
+            assert_eq!(
+                verdicts, expected,
+                "only the forgeries must fail, forged first: {forged_first}"
+            );
         }
     }
 

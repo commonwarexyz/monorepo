@@ -1,10 +1,10 @@
 //! Input queues, lane fairness, and budget in front of the [`Machine`].
 //!
 //! [`CoreState`] admits typed inputs into bounded lanes, services them in weighted round robin,
-//! and hands each one to the machine as an [`InputPass`]. It adds no protocol authority: the
-//! machine decides every transition and capability. The core has no `async` function; storage,
-//! networking, application calls, cryptography, and rescheduling stay with the voter, its chain
-//! planes, and its worker pools.
+//! and hands each one to the machine as an [`InputPass`]. The machine alone decides every
+//! transition and capability. The core has no `async` function. Storage, networking, application
+//! calls, cryptography, and rescheduling stay with the voter, its chain planes, and its worker
+//! pools.
 //!
 //! # Lanes
 //!
@@ -20,14 +20,16 @@
 //! +------------------------+--------+
 //! ```
 //!
-//! Each unit of weight admits one input per cycle, and unused weight does not carry into the
-//! next cycle. Inputs and machine work passes spend one shared core budget; when it runs out, the
-//! turn returns and the voter reschedules. A full peer lane stops peer intake while completions
-//! and timers keep rotating. Every lane caps its item count, and lanes whose payload sizes peers
-//! choose also cap resident bytes. Admission charges an input before it is retained, and servicing
-//! releases the charge before the machine reduces it, so a capability can reserve its destination
-//! without counting the input twice. A chain plane's DA-vote offer is not an input: the core
-//! applies it at once, outside the lanes and the budget.
+//! Each unit of weight admits one input per cycle, and unused weight does not carry into the next
+//! cycle. Inputs and machine work passes spend one shared core budget. When it runs out, the turn
+//! returns and the voter reschedules. A full peer lane stops peer intake while completions and
+//! timers keep rotating.
+//!
+//! Every lane caps its item count, and lanes whose payload sizes peers choose also cap resident
+//! bytes. Admission charges an input before it is retained, and servicing releases the charge
+//! before the machine reduces it, so a capability can reserve its destination without counting
+//! the input twice. The core applies a chain plane's DA-vote offer at once, outside the lanes and
+//! the budget.
 
 use super::{
     durability::{DomainEvent, ReplayError, SigningCompletion, Snapshot},
@@ -70,13 +72,17 @@ pub(crate) fn max_lane_artifacts(resources: &ResourceLimits, chains: usize) -> O
 
 /// Lane size before scaling by the encoded artifact ceiling.
 struct LaneBudget {
+    /// The lane's item ceiling.
     items: usize,
+    /// The lane's byte ceiling, in multiples of the artifact byte limit.
     artifacts: usize,
 }
 
+/// Returns every lane's budget, or `None` when one overflows.
 fn lane_budgets(resources: &ResourceLimits, chains: usize) -> Option<[LaneBudget; Lane::COUNT]> {
-    // One observation retains the artifact plus its source and content id. The second
-    // ceiling covers both identities without depending on the runtime's key type.
+    // One observation retains the artifact plus its source and content identifiers. A second
+    // artifact ceiling per observation covers both identifiers without depending on the runtime's
+    // key type.
     let batch = resources.max_verification_batch().checked_mul(2)?;
     let peer = resources.max_inflight_verifications();
     let local = peer
@@ -84,6 +90,7 @@ fn lane_budgets(resources: &ResourceLimits, chains: usize) -> Option<[LaneBudget
         .checked_add(LOCAL_COMPLETION_HEADROOM)?;
     let local_artifacts = local.checked_mul(batch)?;
     let peer_artifacts = peer.checked_mul(batch)?;
+
     // View-proof waiters plus one certificate request per chain.
     let resolver = resources.max_dependency_waiters().checked_add(chains)?;
     Some(Lane::ALL.map(|lane| {
@@ -98,12 +105,14 @@ fn lane_budgets(resources: &ResourceLimits, chains: usize) -> Option<[LaneBudget
     }))
 }
 
+/// The source of the next core action.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum DriveSource {
     Input,
     Machine,
 }
 
+/// Alternates between inputs and machine work while both are ready.
 #[derive(Default)]
 struct DriveCursor {
     machine_turn: bool,
@@ -125,8 +134,8 @@ impl DriveCursor {
 
 /// Item-and-byte limit for one core input lane.
 ///
-/// The item ceiling binds on every lane. The byte ceiling is admission-enforced only where
-/// [`Lane::peer_supplied`] holds; elsewhere it names the per-item residency an aggregate
+/// The item ceiling binds on every lane. Admission enforces the byte ceiling only where
+/// [`Lane::peer_supplied`] holds. Elsewhere it sets the per-item residency an aggregate
 /// completion is charged.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LaneLimit {
@@ -189,19 +198,27 @@ pub(crate) struct InputTicket(u64);
 
 /// One serviced reducer input.
 pub(crate) struct ServicedInput<S: Scheme, D: Digest> {
+    /// The serviced input's ticket.
     pub(crate) ticket: InputTicket,
+    /// The lane that held the input.
     #[cfg(test)]
     pub(crate) lane: Lane,
     /// Whether this ticket has no resumable suffix.
     pub(crate) final_chunk: bool,
+    /// The machine step the input produced.
     pub(crate) transition: Step<S, D>,
 }
 
 /// One bounded action selected by the synchronous core.
 pub(crate) enum CoreTurn<S: Scheme, D: Digest> {
+    /// No input or machine work is ready.
     Idle,
+    /// The cycle is spent, so the voter must yield to the runtime before
+    /// [`CoreState::resume_after_yield`].
     YieldRequired,
+    /// One admitted input was serviced.
     Input(ServicedInput<S, D>),
+    /// One machine work quantum ran.
     Work(PollResult<S, D>),
 }
 
@@ -286,14 +303,17 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
 
     /// Applies a chain plane's DA-vote offer at once, outside the lanes and the core budget.
     ///
-    /// An offer takes no lane turn and spends no core credit, so offers do not reorder the
-    /// work around them. The machine still checks the offer's generation and reports a stale one.
+    /// Offers take no lane turn and spend no core credit, so they leave the order of other work
+    /// unchanged. The machine still checks the offer's generation and reports a stale one.
     pub(crate) fn offer(&mut self, offer: DaVotesOffer<S, H::Digest>) -> StepStatus<H::Digest> {
         self.machine.offer_da_votes(offer)
     }
 
-    /// A locally assembled receipt can carry a share admitted before its journal sync.
-    /// Keep the receipt private until all such shares are covered.
+    /// Reports a locally assembled DA certificate receipt, and returns its activity once it may be
+    /// published.
+    ///
+    /// A receipt can carry a share admitted before its journal sync, so it stays private until the
+    /// journal covers every such share.
     pub(crate) fn receipt(
         &mut self,
         receipt: DaCertificate<S, H::Digest>,
@@ -332,7 +352,9 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
             .next_ticket
             .checked_add(1)
             .ok_or(CoreError::TicketExhausted)?;
-        // The voter can drain a full lane between two telemetry samples.
+
+        // Count each time the peer lane fills, since the voter can drain a full lane between two
+        // telemetry samples.
         if lane == Lane::PeerObservation && usage.bytes < limit.bytes && total_bytes == limit.bytes
         {
             self.observation_saturations = self.observation_saturations.saturating_add(1);
@@ -344,7 +366,7 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
         };
         let pass = InputPass::new(input);
         if pass.is_verification() {
-            // Already included in the checked local-completion charge.
+            // The checked local-completion charge above already bounds this sum.
             self.verification_bytes += bytes;
             self.peak_verification_bytes =
                 self.peak_verification_bytes.max(self.verification_bytes);
@@ -398,6 +420,8 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
         Ok(CoreTurn::Work(result))
     }
 
+    /// Services the front input of the next ready lane, or only the persistence lane when
+    /// `persistence_only` is set.
     fn service_input(
         &mut self,
         persistence_only: bool,
@@ -484,6 +508,7 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
         Ok(())
     }
 
+    /// Returns whether any lane holds a queued input.
     pub(crate) fn has_pending_inputs(&self) -> bool {
         self.queues.iter().any(|queue| !queue.is_empty())
     }
@@ -504,7 +529,8 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
         &self.machine
     }
 
-    /// Current and high-water byte charges. Only peer-supplied lanes enforce a byte cap.
+    /// Returns `lane`'s current and peak byte charges. Only peer-supplied lanes enforce a byte
+    /// cap.
     pub(crate) const fn lane_bytes(&self, lane: Lane) -> (usize, usize) {
         (
             self.usage[lane.index()].bytes,
@@ -512,25 +538,28 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
         )
     }
 
-    /// Resident charge of queued verification results, including partially consumed passes.
+    /// Returns the current and peak resident charge of queued verification results, including
+    /// partially consumed passes.
     pub(crate) const fn verification_bytes(&self) -> (usize, usize) {
         (self.verification_bytes, self.peak_verification_bytes)
     }
 
+    /// Returns how many times the peer observation lane has filled its byte ceiling.
     pub(crate) const fn observation_saturations(&self) -> u64 {
         self.observation_saturations
     }
 
+    /// Returns the peer observation lane's byte ceiling.
     pub(crate) const fn observation_capacity_bytes(&self) -> usize {
         self.limits.lane(Lane::PeerObservation).bytes
     }
 
     /// Returns whether one more item can be received without consuming its source.
     ///
-    /// Byte admission remains exact in [`Self::admit`] for the peer-supplied lanes. A
-    /// source-specific maximum guarantees that any valid single item fits an empty lane, so the
-    /// actor uses this item check to leave ready work in its bounded upstream queue while a lane
-    /// is occupied.
+    /// [`Self::admit`] still checks bytes exactly for the peer-supplied lanes. A source-specific
+    /// maximum guarantees that any valid single item fits an empty lane. The voter can therefore
+    /// use this item check to leave ready work in its bounded upstream queue while a lane is
+    /// occupied.
     pub(crate) const fn can_admit(&self, lane: Lane) -> bool {
         let index = lane.index();
         self.usage[index].items < self.limits.lane(lane).items
@@ -557,6 +586,11 @@ const fn input_lane<S: Scheme, D: Digest>(input: &Input<S, D>) -> Lane {
     }
 }
 
+/// Returns the bytes `input` is charged against its lane: the larger of `supplied` and its
+/// measured size, and at least one.
+///
+/// An observation is charged `supplied` alone. Resolver results and crypto completions measure as
+/// the lane's per-item limit.
 fn input_bytes<S: Scheme, D: Digest>(
     input: &Input<S, D>,
     supplied: usize,
@@ -585,6 +619,7 @@ fn input_bytes<S: Scheme, D: Digest>(
     Ok(measured.max(supplied).max(1))
 }
 
+/// A core admission, scheduling, or reducer failure.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum CoreError {
     #[error("core capacity arithmetic overflowed")]
@@ -679,6 +714,9 @@ mod tests {
         let budgets = lane_budgets(&resources, chains).unwrap();
         let maximum = max_lane_artifacts(&resources, chains).unwrap();
         let ceiling = usize::MAX / maximum;
+
+        // Every lane's limit is its budget scaled by the artifact byte limit, and every budget fits
+        // the shared multiple.
         for (lane, budget) in Lane::ALL.into_iter().zip(budgets) {
             let limit = core.limits.lane(lane);
             assert_eq!(limit.items, budget.items);
@@ -689,6 +727,9 @@ mod tests {
             assert!(budget.artifacts.checked_mul(ceiling).is_some());
         }
         assert!(maximum.checked_mul(ceiling + 1).is_none());
+
+        // The resolver lane grows with the chain count, so the multiple overflows exactly when
+        // dependency waiters plus chains does.
         let last = usize::MAX - resources.max_dependency_waiters();
         assert_eq!(max_lane_artifacts(&resources, last), Some(usize::MAX));
         assert_eq!(max_lane_artifacts(&resources, last + 1), None);
@@ -696,6 +737,7 @@ mod tests {
 
     #[test]
     fn inputs_queue_in_their_lanes() {
+        // Lifecycle inputs queue in the local-completion lane.
         let mut fresh = observer_core(74);
         let started = fresh.enqueue(Input::Start).unwrap();
         assert!(matches!(
@@ -711,6 +753,8 @@ mod tests {
             Some(Input::RecoveryComplete)
         ));
 
+        // Timers and producer wakes queue in the timer lane, and a recovered DA certificate in
+        // the local-completion lane.
         let mut live = observer_core(76);
         let epoch = live.machine().profile().protocol().epoch();
         let producer = live.enqueue(Input::ProducerWake).unwrap();
@@ -748,6 +792,8 @@ mod tests {
                 .and_then(InputPass::pending_input),
             Some(Input::Crypto(CryptoCompletion::DaCertificate { .. }))
         ));
+
+        // A sized observation queues in the peer lane.
         let observed = live.observe(Vec::new(), 1).unwrap();
         assert!(queued_in(&live, Lane::PeerObservation, observed).is_some_and(InputPass::observes));
 
@@ -773,6 +819,8 @@ mod tests {
         let current = core.machine().generation();
         let stale = Generation::new(current.get() + 1);
 
+        // A stale offer is dropped. A current offer applies without a lane turn or core credit and
+        // schedules the DA-vote drain.
         assert_eq!(core.offer(offer(&core, stale)), StepStatus::StaleCompletion);
         assert!(!core.machine().has_component_work());
         assert_eq!(core.offer(offer(&core, current)), StepStatus::Accepted);
@@ -780,12 +828,13 @@ mod tests {
         assert_eq!(core.service.remaining_core(), CORE_BUDGET);
         assert!(
             core.machine().has_component_work(),
-            "a current offer schedules the DA-vote drain"
+            "a current offer must schedule the DA-vote drain"
         );
     }
 
     #[test]
     fn core_alternates_reducer_work_with_inputs_across_yield() {
+        // Start a machine with component work ready.
         let committee = Committee::<FnDsa>::builder(73, 6).build();
         let profile = Profile::new::<FnDsa>(
             committee.config,
@@ -806,10 +855,11 @@ mod tests {
                 Capability::Journal(job) => Some(job),
                 _ => None,
             })
-            .expect("starting the machine stages its generation");
+            .expect("starting the machine must stage its generation");
         machine.step(Input::Persisted(persist.job.ack())).unwrap();
         assert!(machine.has_component_work());
 
+        // While inputs and machine work are both ready, the core alternates between them.
         let mut core = CoreState::new(machine).unwrap();
         let tickets = (0..3)
             .map(|_| core.observe(Vec::new(), 1).unwrap())
@@ -826,6 +876,7 @@ mod tests {
             ));
         }
 
+        // After a required yield, the pending input still runs before ready machine work.
         assert!(matches!(
             core.next_action(|_| {}).unwrap(),
             CoreTurn::YieldRequired
@@ -845,6 +896,8 @@ mod tests {
 
     #[test]
     fn weighted_cycles_service_control_under_peer_flood() {
+        // Under an endless peer flood, one cycle serves each control lane's single input and the
+        // peer lane up to its weight.
         let mut credits = ServiceCycle::new();
         let mut cursor = FairCursor::new();
         let mut pending = [1, 1, 1, 1, usize::MAX];
@@ -864,6 +917,7 @@ mod tests {
         assert_eq!(credits.remaining_core(), CORE_BUDGET - 6);
     }
 
+    /// Returns an input for `lane` that the core keeps admitting, numbered by `ordinal`.
     fn continuously_ready_input(
         epoch: Epoch,
         lane: Lane,
@@ -899,6 +953,8 @@ mod tests {
         }
     }
 
+    /// Returns a started observer core with no machine work left, its epoch, and the start
+    /// acknowledgement.
     fn running_core() -> (CoreState<Sha256, FnDsa>, Epoch, BarrierAck) {
         let committee = Committee::<FnDsa>::builder(73, 6).build();
         let epoch = committee.config.epoch();
@@ -921,7 +977,7 @@ mod tests {
                 Capability::Journal(job) => Some(job),
                 _ => None,
             })
-            .expect("starting the machine stages its generation");
+            .expect("starting the machine must stage its generation");
         let start_ack = persist.job.ack();
         machine.step(Input::Persisted(start_ack)).unwrap();
         loop {
@@ -937,6 +993,8 @@ mod tests {
     #[test]
     fn saturated_lanes_reject_one_more_and_return_every_charge() {
         let (mut core, epoch, ack) = running_core();
+
+        // Fill each lane to a one-item ceiling. One more input is rejected without a charge.
         for lane in Lane::ALL {
             let index = lane.index();
             core.limits.lanes[index].items = 1;
@@ -952,6 +1010,9 @@ mod tests {
             assert_eq!(core.admit(input(), 1), Err(CoreError::LaneItemsFull(lane)));
             assert_eq!(core.usage[index], before);
         }
+
+        // Servicing every lane returns every charge, keeps the peak verification bytes, and
+        // counts one peer saturation.
         assert_eq!(
             core.lane_bytes(Lane::PeerObservation).0,
             core.observation_capacity_bytes()
@@ -967,6 +1028,8 @@ mod tests {
         assert_eq!(core.verification_bytes(), (0, verified));
         assert_eq!(core.observation_saturations(), 1);
         assert_eq!(core.usage, [LaneUsage::default(); Lane::COUNT]);
+
+        // Every drained lane admits again.
         for lane in Lane::ALL {
             assert!(core.can_admit(lane));
             core.admit(continuously_ready_input(epoch, lane, 2, ack), 1)
@@ -989,6 +1052,7 @@ mod tests {
         let mut first_cycle = Vec::new();
         let mut due_timer = None;
 
+        // Keep every lane full and record which lanes the first cycle services.
         loop {
             for (index, lane) in lanes.into_iter().enumerate() {
                 if !core.can_admit(lane) {
@@ -1011,15 +1075,18 @@ mod tests {
                 CoreTurn::Input(serviced) => first_cycle.push(ticket_lanes[&serviced.ticket]),
                 CoreTurn::Work(_) => {}
                 CoreTurn::YieldRequired => break,
-                CoreTurn::Idle => panic!("five continuously ready sources cannot idle"),
+                CoreTurn::Idle => panic!("five continuously ready sources must never idle"),
             }
         }
 
+        // The first cycle services each lane by its weight, starting in service order.
         let counts = lanes.map(|lane| first_cycle.iter().filter(|seen| **seen == lane).count());
         assert_eq!(counts, [8, 8, 4, 4, 2]);
         assert_eq!(&first_cycle[..5], &lanes);
 
-        let due_timer = due_timer.expect("the fifth timer remains queued at the cycle boundary");
+        // A timer still queued at the cycle boundary is serviced in the next cycle.
+        let due_timer =
+            due_timer.expect("the fifth timer must remain queued at the cycle boundary");
         core.resume_after_yield().unwrap();
         let mut cycle = 1;
         loop {
@@ -1030,7 +1097,7 @@ mod tests {
                     core.resume_after_yield().unwrap();
                     cycle += 1;
                 }
-                CoreTurn::Idle => panic!("the due timer ticket cannot disappear"),
+                CoreTurn::Idle => panic!("the due timer ticket must not disappear"),
             }
         }
         assert_eq!(cycle, 1);
@@ -1043,7 +1110,7 @@ mod tests {
         let peer = core.limits.lane(Lane::PeerObservation);
 
         // The machine issued this verification itself and already counted it against
-        // max_inflight_verifications, so an over-count in the completion's resident-byte
+        // `max_inflight_verifications`, so an over-count in the completion's resident-byte
         // accounting must not tear the voter down.
         let ticket = core
             .admit(
@@ -1053,12 +1120,12 @@ mod tests {
                 )),
                 local.bytes.saturating_add(1),
             )
-            .expect("a locally issued completion is admitted past the lane byte ceiling");
+            .expect("a locally issued completion must be admitted past the lane byte ceiling");
         let usage = core.usage[Lane::LocalCompletion.index()];
         assert_eq!(usage.items, 1);
         assert!(usage.bytes > local.bytes);
 
-        // The completion is queued for service, not silently dropped.
+        // The completion is queued for service.
         assert!(
             core.queues[Lane::LocalCompletion.index()]
                 .iter()
@@ -1074,6 +1141,8 @@ mod tests {
 
     #[test]
     fn ordinary_input_waits_for_one_credit_then_completes() {
+        // With the core budget spent, an input waits for a yield and then completes with one
+        // credit of the new cycle.
         let mut core = observer_core(77);
         let ticket = core.enqueue(Input::Start).unwrap();
         core.service

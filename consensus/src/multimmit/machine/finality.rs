@@ -1,38 +1,35 @@
 //! Per-leader vote pools and local leader finality.
 //!
-//! Raw votes enter arrival-first pools only after cryptographic authentication. These pools are
-//! independent from the per-view message selection used to build V-QCs: a participant can vote for
-//! multiple equivocating leaders, and each leader retains its own first authenticated vote.
+//! Each leader block has its own pool of authenticated votes. If a leader equivocates, a signer
+//! can appear in several pools for one view. Pool membership is independent of the messages
+//! selected for that view's V-QC.
 //!
-//! Reaching `n-f` finalizes the leader immediately. L-QC assembly is asynchronous evidence for
-//! other replicas and never gates the local finality fact.
+//! A pool of `n - f` votes finalizes its leader block locally. The node can assemble an L-QC
+//! later to prove that result to other replicas.
 //!
 //! # Claims
 //!
-//! A vote, V-QC, or L-QC claims the pools of the leaders it votes for when it is observed, before
-//! verification. A verified vote settles into a pool only once no earlier claim on that pool is
-//! still pending, so the votes a pool keeps depend on arrival order, not on the order in which
-//! verifications complete. The first vote a pool settles from each signer is sticky: a later vote
-//! from that signer for the same leader can only supply the complete witness of the same body,
-//! and the pool's finality evidence commits to the sticky votes.
+//! Observing a vote, V-QC, or L-QC reserves a place in each affected pool before verification.
+//! A verified vote waits until all earlier claims on its pool have settled. This preserves
+//! observation order even when verification finishes out of order.
+//!
+//! Each pool keeps the first verified vote from each signer. A later vote can supply the full
+//! witness for the same body. The original choice remains part of the finality evidence.
 //!
 //! # Capacity
 //!
 //! Each pool's owner is the scheduled leader of its view. Pools live in three tiers:
 //!
-//! - Primary: `f+1` slots, at most one unfinalized pool per owner.
+//! - Primary: `f + 1` slots, at most one unfinalized pool per owner.
 //! - Best-effort: the remaining bounded space, for pools of other leader digests.
 //! - Pinned: finalized and certificate-referenced pools, held outside the bounded tiers until
 //!   their view retires, so ordering work cannot evict a live owner's pool.
 //!
 //! # Signing floor
 //!
-//! The highest admitted L-QC above the durable signing floor is the floor candidate, whether or
-//! not it covers the current view. An L-QC whose aggregation completes after its view exits is
-//! still portable finality evidence, and the floor it raises retires the same signing authority
-//! whether or not it also advances the view. Requiring it to cover the current view would make
-//! floor progress a race against the ordinary exit, which the aggregation loses whenever it is not
-//! inline.
+//! The highest admitted L-QC above the durable signing floor can raise it even after the node
+//! leaves that view. A late L-QC still proves finality and retires the signing authority below
+//! the new floor.
 
 use super::{
     artifact::{Held, VoteKind},
@@ -69,6 +66,7 @@ use std::{
     sync::Arc,
 };
 
+/// Domain separator for the digest that commits to a pool's finality evidence.
 const FINALITY_EVIDENCE_NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_FINALITY_EVIDENCE";
 
 /// The complete votes an L-QC aggregates, in participant order.
@@ -91,7 +89,7 @@ impl<D: Digest> PoolKey<D> {
     }
 }
 
-/// A verified L-QC released in claim order, which may advance the signing floor.
+/// A verified L-QC released in claim order. It may advance the signing floor.
 pub(super) struct FinalityOutput<S: Scheme, D: Digest> {
     /// The certificate's earliest observation.
     pub(super) observation: Observation,
@@ -131,8 +129,8 @@ struct VoteClaim<D: Digest> {
 
 /// Visits every vote slot `artifact` claims, in ascending signer order.
 ///
-/// A certificate's tallied signers all vote for its designated leader, so `leader` passes a digest
-/// the caller already holds instead of re-encoding the leader block.
+/// A certificate's tallied signers all vote for its designated leader, so `leader` can pass a
+/// digest the caller already holds and skip re-encoding the leader block.
 fn visit_vote_claims<H, S, D>(
     artifact: &Artifact<S, D>,
     leader: Option<D>,
@@ -164,7 +162,9 @@ fn visit_vote_claims<H, S, D>(
                     }
                     (None, None) => break,
                     _ => {
-                        let vote = conflicting.next().expect("a conflicting vote was peeked");
+                        let vote = conflicting
+                            .next()
+                            .expect("a peeked conflicting vote must be present");
                         visit(VoteClaim {
                             pool: PoolKey::new(round, vote.leader()),
                             signer: vote.signer(),
@@ -223,8 +223,11 @@ where
 /// A leader's local finality fact: a change to its direct pool's fact, or a verified L-QC with
 /// the fact it proves.
 pub(super) enum FinalityUpdate<S: Scheme, D: Digest> {
+    /// The direct pool first reached a view quorum.
     Finalized(FinalityFact<D>),
+    /// The final tips of an already finalized direct pool changed.
     Advanced(FinalityFact<D>),
+    /// A verified L-QC proved this fact.
     Certified(FinalityFact<D>, LqcProof<S, D>),
 }
 
@@ -276,23 +279,34 @@ impl<S: Scheme, D: Digest> PoolEntry<S, D> {
 
 /// Finality state for one epoch.
 pub(crate) struct FinalityState<S: Scheme, D: Digest> {
+    /// The epoch's codec configuration.
     config: CodecConfig,
+    /// The bounded pool tiers.
     capacity: FinalityPoolCapacity<D>,
+    /// Every retained pool, by leader.
     pools: BTreeMap<PoolKey<D>, PoolEntry<S, D>>,
+    /// Artifacts holding pool reservations, by identifier.
     claims: BTreeMap<ArtifactId<D>, FinalityClaim<S, D>>,
+    /// Each owner's liveness-critical claims, in arrival order.
     claim_order: BTreeMap<Participant, BTreeSet<(Observation, ArtifactId<D>)>>,
+    /// Finalized pools whose L-QC waits for an aggregation job, by the observation at which it
+    /// became ready.
     pub(super) ready_lqcs: BTreeSet<(Observation, PoolKey<D>)>,
+    /// Outstanding L-QC aggregation jobs.
     pub(super) lqc_aggregate_jobs: JobTable<LqcAggregateId, AggregateRecord<S, D>>,
+    /// The L-QC aggregation identifier sequence.
     lqc_aggregate_ids: IdSequence<LqcAggregateId>,
+    /// Work issued since the last take.
     capabilities: Capabilities<S, D>,
+    /// Finality updates recorded since the last drain.
     updates: Vec<FinalityUpdate<S, D>>,
-    /// The leaders of the pools whose finality fact changed since they were last taken, which
-    /// may now report their history record.
+    /// The leaders of the pools whose finality fact changed since they were last taken. They may
+    /// now report their history record.
     histories: Vec<LeaderHistory<D>>,
     /// The highest final block height a finality update reported, by chain index.
     finalized: Vec<Height>,
-    /// Views at or below this one are retired; zero before any retirement, since no finality
-    /// artifact has the genesis view.
+    /// Views at or below this one are retired. It is zero before any retirement, since no
+    /// finality artifact has the genesis view.
     retired_through: View,
     /// The highest admitted L-QC not yet consumed by the durable signing floor.
     ///
@@ -303,26 +317,37 @@ pub(crate) struct FinalityState<S: Scheme, D: Digest> {
 
 /// An admitted L-QC and the projections of its exact transcript.
 pub(super) struct FinalityProof<S: Scheme, D: Digest> {
+    /// The L-QC's view.
     view: View,
+    /// The admitted L-QC.
     artifact: Arc<Artifact<S, D>>,
+    /// The V-QC projection of the L-QC's transcript.
     pub(super) anchor: DerivedVqc<S, D>,
+    /// The transcript's final tips, when the worker derived them.
     pub(super) tips: Option<FinalTips<D>>,
 }
 
 /// The verification verdict of one finality claim.
 #[derive(Copy, Clone)]
 enum ClaimVerdict {
+    /// Verification has not completed.
     Pending,
+    /// Verification rejected the artifact.
     Rejected,
+    /// Verification accepted the artifact.
     Valid,
 }
 
 /// One pool a finality claim reserves.
 #[derive(Copy, Clone)]
 struct PoolReservation<D: Digest> {
+    /// The scheduled leader of the pool's view.
     owner: Participant,
+    /// The reserved pool.
     key: PoolKey<D>,
+    /// Whether the reservation is liveness-critical.
     liveness: bool,
+    /// Whether a capacity tier holds the pool for this claim.
     retained: bool,
 }
 
@@ -353,7 +378,7 @@ fn push_reservation_key<D: Digest>(
     }
 }
 
-/// The pools one finality claim reserves; almost every claim reserves exactly one.
+/// The pools one finality claim reserves. Almost every claim reserves exactly one.
 struct PoolReservations<D: Digest>(OneOrMany<PoolReservation<D>>);
 
 impl<D: Digest> PoolReservations<D> {
@@ -369,7 +394,7 @@ impl<D: Digest> PoolReservations<D> {
         self.as_slice()
             .iter()
             .next()
-            .expect("a finality claim reserves at least one pool")
+            .expect("a finality claim must reserve at least one pool")
             .owner
     }
 
@@ -398,12 +423,16 @@ impl<D: Digest> PoolReservations<D> {
 
 /// An artifact holding finality pool reservations while it awaits or passes verification.
 pub(super) struct FinalityClaim<S: Scheme, D: Digest> {
+    /// The artifact's earliest observation.
     pub(super) observation: Observation,
+    /// The claiming artifact.
     pub(super) artifact: Arc<Artifact<S, D>>,
+    /// The pools the claim reserves.
     reservations: PoolReservations<D>,
+    /// The verification verdict, once known.
     verdict: ClaimVerdict,
-    /// Vote and tip derivations produced while verifying a certificate, reused when the claim
-    /// is observed instead of re-expanding and hashing its attested votes.
+    /// Vote and tip derivations produced while verifying a certificate. Observing the claim
+    /// reuses them and skips re-expanding and hashing its attested votes.
     derivations: Option<CertificateDerivations<S, D>>,
 }
 
@@ -447,9 +476,13 @@ impl<S: Scheme, D: Digest> FinalityClaim<S, D> {
 /// Where the capacity tiers placed a pool.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum PoolAdmission<D: Digest> {
+    /// A capacity tier holds the pool.
     Admitted,
+    /// The pool is already pinned.
     Pinned,
+    /// No tier had room for the pool.
     Dropped,
+    /// The pool took a primary slot by evicting this pool, and no tier had room to keep it.
     Replaced(PoolKey<D>),
 }
 
@@ -464,7 +497,7 @@ struct PrimaryPool<D: Digest> {
 
 /// Finality-pool ownership under the protocol's `<= f` fault model.
 ///
-/// Unfinalized pools reserve `f+1` slots for distinct scheduled leaders. Secondary digests use
+/// Unfinalized pools reserve `f + 1` slots for distinct scheduled leaders. Secondary digests use
 /// only the remaining best-effort space. Finalized and certificate-referenced pools move outside
 /// that bounded partition so ordering work cannot consume a live identity's slot.
 pub(super) struct FinalityPoolCapacity<D: Digest> {
@@ -483,7 +516,7 @@ impl<D: Digest> FinalityPoolCapacity<D> {
         let best_effort_limit = max_pools
             .checked_sub(primary_limit)
             .and_then(|remaining| remaining.checked_sub(pinned_reserve))
-            .expect("profile validation reserves the primary and pinned tiers");
+            .expect("profile validation must reserve the primary and pinned tiers");
         Self {
             primary_limit,
             best_effort_limit,
@@ -494,6 +527,7 @@ impl<D: Digest> FinalityPoolCapacity<D> {
         }
     }
 
+    /// Reserves a slot for `key` before its claim is verified.
     fn reserve_unverified(
         &mut self,
         owner: Participant,
@@ -528,6 +562,8 @@ impl<D: Digest> FinalityPoolCapacity<D> {
         self.admit_best_effort(key)
     }
 
+    /// Places the unfinalized pool of a verified claim, evicting a primary pool when a
+    /// liveness-critical claim needs its slot.
     fn activate_unfinalized(
         &mut self,
         owner: Participant,
@@ -543,7 +579,7 @@ impl<D: Digest> FinalityPoolCapacity<D> {
                 let primary = self
                     .primary_by_owner
                     .get_mut(&primary_owner)
-                    .expect("the primary indexes agree");
+                    .expect("the primary indexes must agree");
                 primary.active = true;
             }
             return PoolAdmission::Admitted;
@@ -576,7 +612,7 @@ impl<D: Digest> FinalityPoolCapacity<D> {
                     **owner,
                 )
             })
-            .expect("a full primary tier contains a victim");
+            .expect("a full primary tier must contain a victim");
         if evicted.active && evicted.key.view() >= key.view() {
             return self.reserve_unverified(owner, key, observation, false);
         }
@@ -672,7 +708,7 @@ impl<D: Digest> FinalityPoolCapacity<D> {
             let primary = self
                 .primary_by_owner
                 .get_mut(owner)
-                .expect("the primary indexes agree");
+                .expect("the primary indexes must agree");
             primary.observation = primary.observation.min(observation);
         }
     }
@@ -751,7 +787,8 @@ pub(crate) struct LqcAggregateCompletion<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> LqcAggregateCompletion<S, D> {
-    /// Prepares certificate projections in the aggregation worker.
+    /// Validates the aggregated `certificate` against `job` in the aggregation worker and keeps
+    /// its projections.
     pub(crate) fn prepare<H: Hasher<Digest = D>>(
         job: &LqcAggregateJob<S, D>,
         certificate: Lqc<S, D>,
@@ -919,9 +956,11 @@ enum PoolPhase<S: Scheme, D: Digest> {
     Collecting { certified: bool },
     /// The pool holds a view quorum of votes, so the leader is final.
     Finalized {
+        /// The leader's final tips.
         tips: FinalTips<D>,
         /// Commits to every vote the pool holds.
         evidence: D,
+        /// Progress toward the L-QC the pool owes other replicas.
         lqc: LqcProgress<S, D>,
     },
 }
@@ -958,13 +997,19 @@ enum Inserted {
 
 /// The first authenticated vote of each participant for one leader block.
 struct DirectPool<S: Scheme, D: Digest> {
+    /// The leader block the votes answer.
     leader: LeaderBlock<S, D>,
+    /// The earliest observation of the leader block.
     leader_observation: Observation,
+    /// Each participant's first vote, indexed by participant.
     votes: Vec<Option<VoteRecord<S, D>>>,
     /// The participants holding a vote in `votes`, ascending, tracked until the pool finalizes.
     signers: Vec<Participant>,
+    /// Derives the final tips from the held votes.
     extractor: PoolExtractor<D>,
+    /// The pool's lifecycle phase.
     phase: PoolPhase<S, D>,
+    /// The artifacts that carried the leader block.
     sources: BTreeSet<ArtifactId<D>>,
 }
 
@@ -988,7 +1033,7 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
         })
     }
 
-    /// Inserts the first vote of `signer`, which holds no vote yet.
+    /// Inserts the first vote of `signer`. The pool must hold no vote from `signer` yet.
     fn insert<H: Hasher<Digest = D>>(
         &mut self,
         signer: Participant,
@@ -1056,9 +1101,9 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
         };
         let fact = self
             .finality_fact(leader, config)?
-            .expect("the pool finalized above");
+            .expect("the pool must be finalized above");
         let PoolPhase::Finalized { tips, .. } = &self.phase else {
-            unreachable!("the pool finalized above");
+            unreachable!("the pool must be finalized above");
         };
         let _ = tips;
         Ok(Some(if first {
@@ -1085,7 +1130,7 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
         let record = |signer: &Participant| {
             self.votes[usize::from(*signer)]
                 .as_ref()
-                .expect("a finalizing signer remains selected")
+                .expect("a finalizing signer must remain selected")
         };
         if signers
             .iter()
@@ -1099,7 +1144,7 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
                 record(signer)
                     .artifact
                     .clone()
-                    .expect("every finalizing vote has a complete witness")
+                    .expect("every finalizing vote must have a complete witness")
             })
             .collect::<VoteArtifacts<S, D>>();
         let observation = signers
@@ -1107,9 +1152,9 @@ impl<S: Scheme, D: Digest> DirectPool<S, D> {
             .map(|signer| record(signer).observation)
             .chain([self.leader_observation])
             .max()
-            .expect("a finalized pool contains votes");
+            .expect("a finalized pool must contain votes");
         let PoolPhase::Finalized { lqc, .. } = &mut self.phase else {
-            unreachable!("the phase was matched above");
+            unreachable!("the phase must be finalized, as matched above");
         };
         *lqc = LqcProgress::Ready { votes, observation };
         Ok(Some(observation))
@@ -1199,10 +1244,15 @@ struct CertifiedRecord<D: Digest> {
 
 /// A locally prepared L-QC awaiting canonical self-admission.
 pub(crate) struct PreparedLqc<S: Scheme, D: Digest> {
+    /// The aggregation job that produced the L-QC.
     pub(crate) issued: Issued<LqcAggregateId>,
+    /// The L-QC artifact.
     pub(crate) artifact: Arc<Artifact<S, D>>,
+    /// The artifact's identifier.
     pub(crate) artifact_id: ArtifactId<D>,
+    /// The artifact's encoded length in bytes.
     pub(crate) encoded_len: usize,
+    /// The observation at which the pool's L-QC became ready to aggregate.
     pub(crate) observation: Observation,
     /// The worker's validation, taken when the certificate is admitted.
     pub(crate) validated: Option<ValidatedLqc<S, D>>,
@@ -1291,7 +1341,10 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             .and_then(|proof| (proof.view > floor).then(|| Arc::clone(&proof.artifact)))
     }
 
-    /// A different L-QC for the same view or leader can have different final tips.
+    /// Returns the retained proof when it is exactly `artifact`.
+    ///
+    /// A different L-QC for the same view or leader can have different final tips, so the match
+    /// is by identity.
     pub(super) fn finality_proof(
         &self,
         artifact: &Arc<Artifact<S, D>>,
@@ -1321,9 +1374,10 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         if self.is_retired(&artifact) {
             return Ok(());
         }
+
         // Artifact identity is content-addressed, so a duplicate claim reconciles the exact
-        // object to the minimum observation instead of overwriting the pending claim and
-        // stranding its owner-order entry.
+        // object to the minimum observation. Overwriting the pending claim would strand its
+        // owner-order entry.
         if let Some(existing) = self.claims.get(&id) {
             if observation < existing.observation {
                 self.reobserve_finality_claim::<H>(id, observation)?;
@@ -1344,7 +1398,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 .as_slice()
                 .iter()
                 .all(|reservation| reservation.owner == owner),
-            "one artifact cannot span views"
+            "one artifact must not span views"
         );
         if claim.ordered() {
             self.claim_order
@@ -1407,9 +1461,9 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         derivations: Option<CertificateDerivations<S, D>>,
     ) -> Result<FinalityOutputs<S, D>, FinalityError> {
         if matches!(artifact.as_ref(), Artifact::Lqc(_)) && self.is_retired(artifact) {
-            // Diagnostic retention may discard an L-QC claim before verification completes.
-            // The verified certificate remains portable consensus evidence and must still reach
-            // the durable signing-floor transition, and its fact may still advance placement.
+            // Diagnostic retention may discard an L-QC claim before verification completes. The
+            // verified certificate remains portable consensus evidence and must still reach the
+            // durable signing-floor transition, and its fact may still advance placement.
             let fact = self.lqc_fact::<H>(id, artifact, derivations.as_ref());
             if let Some((fact, proof)) =
                 fact.zip(LqcProof::new(id.certificate(), Arc::clone(artifact)))
@@ -1434,7 +1488,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
 
     /// Returns the finality fact of a verified L-QC, reusing its validation's derivations.
     ///
-    /// Without derivations (recovery), the fact is derived from the certificate's votes.
+    /// Without derivations, as during recovery, the fact is derived from the certificate's votes.
     fn lqc_fact<H: Hasher<Digest = D>>(
         &self,
         id: ArtifactId<D>,
@@ -1485,20 +1539,22 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         derivations: Option<CertificateDerivations<S, D>>,
     ) -> Result<FinalityOutputs<S, D>, FinalityError> {
         let Some(claim) = self.claims.get(&id) else {
-            // A discarded artifact may already have drained its claim as valid; the rejection
-            // that accompanies its removal must still release every registered claim it holds,
-            // or the dropped artifact pins finality capacity forever.
+            // A discarded artifact may already have drained its claim as valid. The rejection that
+            // accompanies its removal must still release every registered claim it holds, or the
+            // dropped artifact pins finality capacity forever.
             if matches!(verdict, ClaimVerdict::Rejected) {
                 self.reject_finality::<H>(id, artifact.as_ref())?;
             }
             return Ok(Vec::new());
         };
-        // The identifier hashes the exact encoding, so the retained claim holds this artifact;
-        // comparing the values would force both copies' lazy signature decodes on every verdict.
+
+        // The identifier hashes the exact encoding, so the retained claim holds this artifact.
+        // Comparing the values would force both copies' lazy signature decodes on every verdict.
         debug_assert!(
             artifact.as_ref() == claim.artifact.as_ref(),
-            "two artifacts encode to one identifier"
+            "two artifacts must not share one identifier"
         );
+
         // Validation is content-addressed, so duplicate completions share one verdict while the
         // claim retains its earliest observation for deterministic arrival ordering.
         if observation < claim.observation {
@@ -1507,7 +1563,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         let claim = self
             .claims
             .get_mut(&id)
-            .expect("the reconciled finality claim remains retained");
+            .expect("the reconciled finality claim must remain retained");
         claim.verdict = verdict;
         if derivations.is_some() {
             claim.derivations = derivations;
@@ -1516,7 +1572,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             let claim = self
                 .claims
                 .remove(&id)
-                .expect("the resolved finality claim remains retained");
+                .expect("the resolved finality claim must remain retained");
             let mut outputs = Vec::new();
             self.apply_finality_claim::<H>(id, claim, profile, &mut outputs)?;
             return Ok(outputs);
@@ -1533,7 +1589,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         let claim = self
             .claims
             .get(&id)
-            .expect("the finality claim was checked above");
+            .expect("the finality claim must exist, as checked above");
         let previous = claim.observation;
         let owner = claim.owner();
         let ordered = claim.ordered();
@@ -1555,11 +1611,11 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         } = self;
         let claim = claims
             .get_mut(&id)
-            .expect("the finality claim remains retained");
+            .expect("the finality claim must remain retained");
         if ordered {
             let order = claim_order
                 .get_mut(&owner)
-                .expect("the owner order was checked above");
+                .expect("the owner order must exist, as checked above");
             order.remove(&(previous, id));
             order.insert((observation, id));
         }
@@ -1612,7 +1668,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             let claim = self
                 .claims
                 .remove(&id)
-                .expect("a ready finality claim remains retained");
+                .expect("a ready finality claim must remain retained");
             self.remove_claim_order(owner, observation, id);
 
             self.apply_finality_claim::<H>(id, claim, profile, &mut outputs)?;
@@ -1656,8 +1712,9 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                     }
                     reservation.retained = !matches!(admission, PoolAdmission::Dropped);
                 }
+
                 // The certificate key already resolved the leader digest, so the rest of the
-                // lifecycle reuses it instead of re-encoding the leader block.
+                // lifecycle reuses it and skips re-encoding the leader block.
                 let leader = certificate_key.map(|key| key.leader);
                 self.remove_dropped_claims::<H>(id, claim.artifact.as_ref(), &claim, leader)?;
                 self.register_finality_claims::<H>(
@@ -1676,7 +1733,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                     ));
                 }
             }
-            ClaimVerdict::Pending => unreachable!("pending claims do not drain"),
+            ClaimVerdict::Pending => unreachable!("pending claims must not drain"),
         }
         for reservation in claim.reservations.as_slice() {
             self.release_capacity_if_unused(reservation.key);
@@ -1735,9 +1792,9 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
 
     /// Visits the vote claims of `artifact` whose pool `settle` accepts.
     ///
-    /// A certificate's tallied signers all share its designated pool, so `settle` (and its side
-    /// effects) runs once per run of equal pools rather than once per signer. Visiting stops at the
-    /// first error `visit` returns.
+    /// A certificate's tallied signers all share its designated pool, so `settle` and its side
+    /// effects run once per run of equal pools, not once per signer. Visiting stops at the first
+    /// error `visit` returns.
     fn for_each_distinct_pool<H, E>(
         &mut self,
         artifact: &Artifact<S, D>,
@@ -1903,7 +1960,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             | Artifact::NoVote(_)
             | Artifact::Nullify(_)
             | Artifact::Nullification(_) => {}
-            Artifact::Vote(_) => unreachable!("votes are observed above"),
+            Artifact::Vote(_) => unreachable!("votes must be observed above"),
         }
         Ok(())
     }
@@ -1955,7 +2012,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             *self
                 .direct_pool_mut(key)
                 .and_then(DirectPool::lqc_mut)
-                .expect("the selected direct pool remains retained") =
+                .expect("the selected direct pool must remain retained") =
                 LqcProgress::Pending { votes, id };
             self.capabilities
                 .push(Capability::Crypto(CryptoJob::AggregateLqc(job)));
@@ -1992,9 +2049,9 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
 
     /// Prepares an L-QC aggregation completion, or consumes a stale completion.
     ///
-    /// Returning `None` releases a matching reservation whose dispatch generation is no longer
-    /// current and returns its pool to the ready set, so a completion that cannot commit can
-    /// never strand the pool in a pending state that blocks re-aggregation.
+    /// A stale completion returns `None`. A matching job from an earlier generation is released
+    /// and its pool returns to the ready set, so a completion that cannot commit never strands the
+    /// pool in a pending state that blocks re-aggregation.
     pub(crate) fn prepare_lqc<H: Hasher<Digest = D>>(
         &mut self,
         profile: &Profile<H::Digest>,
@@ -2049,8 +2106,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
 
     /// Releases an aggregation reservation without a certificate and re-readies its pool.
     ///
-    /// The witnessed votes survive the job, so the pool re-aggregates on the next drive instead of
-    /// waiting behind a pending marker whose completion was consumed.
+    /// The witnessed votes survive the job, so the pool re-aggregates on the next drive.
     pub(crate) fn abandon_lqc(&mut self, id: LqcAggregateId) {
         if let Some(record) = self.lqc_aggregate_jobs.remove(id) {
             self.release_lqc(record);
@@ -2080,7 +2136,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             .flat_map(|(key, entry)| {
                 let direct = entry.direct.as_ref().and_then(|pool| {
                     pool.finality_fact(key.leader, self.config)
-                        .expect("direct finality was validated when the pool finalized")
+                        .expect("direct finality must have been validated when the pool finalized")
                 });
                 let certified = entry
                     .certified
@@ -2113,7 +2169,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
 
     /// Retires finality diagnostics outside the retained view window.
     ///
-    /// This bounds local evidence by age; it does not infer that a higher-view certificate
+    /// This bounds local evidence by age. It does not infer that a higher-view certificate
     /// dominates the retired chain-local facts.
     pub(super) fn retire_through<H: Hasher<Digest = D>>(
         &mut self,
@@ -2187,7 +2243,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         }
 
         if let Some(pool) = self.direct_pool_mut(key) {
-            // The pool key binds the leader's digest, which commits to its whole encoding.
+            // The pool key binds the leader's digest, and the digest commits to its whole encoding.
             debug_assert!(super::util::same_encoding(&pool.leader, &leader));
             pool.leader_observation = pool.leader_observation.min(observation);
             pool.sources.insert(source);
@@ -2256,8 +2312,8 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         Ok(())
     }
 
-    /// Rebuilds every attested vote of a V-QC in place: the recovery path, where no compute-pool
-    /// derivation accompanies the certificate.
+    /// Rebuilds every attested vote of a V-QC in place. Recovery needs this because no
+    /// compute-pool derivation accompanies the certificate there.
     fn expand_vqc_votes<H: Hasher<Digest = D>>(
         certificate: &Vqc<S, D>,
         config: CodecConfig,
@@ -2319,7 +2375,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 take(&mut validated.votes),
             ),
             _ => {
-                // Recovery path: no compute-pool derivation accompanies the certificate.
+                // On recovery, no compute-pool derivation accompanies the certificate.
                 let leader_digest = leader.digest::<H>();
                 let expanded = certificate
                     .expand_votes(leader_digest, self.config)
@@ -2376,6 +2432,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             }
             Some(LqcProgress::AwaitingWitnesses(_) | LqcProgress::Complete) | None => {}
         }
+
         // Each L-QC's votes can settle chains that the pool's first vote per signer leaves
         // unsettled, so every verified certificate reports its own fact.
         self.updates.push(FinalityUpdate::Certified(fact, proof));
@@ -2426,7 +2483,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             let (_, signer, id) = next;
             let mut candidate = pending
                 .pop_candidate(signer, id)
-                .expect("the candidate was checked above");
+                .expect("the candidate must exist, as checked above");
             let signer_index = usize::from(signer);
             let selected = pool
                 .votes
@@ -2448,7 +2505,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 if let Some(witness) = candidate.artifact {
                     pool.votes[signer_index]
                         .as_mut()
-                        .expect("the signer was checked above")
+                        .expect("the signer's vote must exist, as checked above")
                         .artifact = Some(witness);
                     if let Some(observation) = pool.stage_lqc(config.view_quorum())? {
                         ready_lqcs.insert((observation, key));

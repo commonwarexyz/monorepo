@@ -55,7 +55,7 @@ pub(crate) trait CapabilitiesExt<S: Scheme, D: Digest> {
             .clone();
         assert!(
             directives.next().is_none(),
-            "expected exactly one persistence barrier"
+            "a step must issue exactly one persistence barrier"
         );
         directive
     }

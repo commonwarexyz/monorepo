@@ -1,19 +1,19 @@
-//! Ends: where the order each L-QC proves ends, and closing them as floors.
+//! Records the endpoint of each L-QC's order as a floor when delivery reaches it.
 //!
-//! An L-QC's order ends at the cut its leader's record opens plus its final sweep. When delivery
-//! reaches that end exactly, a cut entry records it as a floor. This machine owns that
-//! bookkeeping and does no I/O: the ledger hands it a read-only [`View`] and applies what it
-//! returns (facts to read or derive, cut entries to write).
+//! An L-QC's order ends after its leader's history record and final sweep. The ledger provides
+//! a read-only [`View`]. This module identifies the facts to read or derive and the cut entries
+//! to write. The ledger handles the I/O.
 //!
 //! Its states, per L-QC at a connected ordinal:
 //!
 //! - **pending**: its ordinal is opened but its end is unknown, because its fact is still being
 //!   read or derived. The order opens no record past the lowest pending ordinal
-//!   ([`Ends::projected_through`]): an L-QC ends at or after the cut its history opens, so
+//!   ([`Ends::projected_through`]). An L-QC ends at or after the cut its history opens, so
 //!   delivery never passes an end before it is known.
-//! - **waiting**: its end is known and lies ahead of delivery; [`Ends::reached`] closes it when
+//! - **waiting**: its end is known and lies ahead of delivery. [`Ends::reached`] closes it when
 //!   delivery stands exactly there.
-//! - **known**: its end is projected (waiting, closed, or passed); it is never projected again.
+//! - **known**: its end is projected, whether waiting, closed, or passed. It is never projected
+//!   again.
 
 use super::{End, order::Order};
 use crate::multimmit::{
@@ -103,7 +103,7 @@ impl<D: Digest> Ends<D> {
         ordinal < self.next && self.pending.range(..=ordinal).next().is_none()
     }
 
-    /// Queues the newly indexed L-QCs whose ordinal the order already opened; the others are
+    /// Queues the newly indexed L-QCs whose ordinal the order already opened. The others are
     /// queued when the order opens theirs.
     pub(super) fn indexed(&mut self, lqcs: &[CertificateId<D>], index: &Index<D>) {
         for id in lqcs {
@@ -122,8 +122,8 @@ impl<D: Digest> Ends<D> {
     /// Queues the L-QCs of every ordinal the order opened since the last call, then projects
     /// every pending end it can.
     ///
-    /// Returns the pending L-QCs whose fact is missing (the ledger reads or derives it; an
-    /// attempt already in flight is not repeated) and the ends delivery already stands at.
+    /// Returns the pending L-QCs whose fact is missing and the ends delivery already stands at.
+    /// The ledger reads or derives each missing fact unless an attempt is already in flight.
     pub(super) fn settle(&mut self, view: &View<'_, D>) -> (Vec<CertificateId<D>>, Vec<Closed<D>>) {
         let queued = view.order.queued();
         while self.next <= queued {
@@ -165,7 +165,9 @@ impl<D: Digest> Ends<D> {
         if self.known.contains(&id) {
             return Projected::Settled(None);
         }
-        // An L-QC dropped, not opened here, or whose sweep does not fit the cut never ends here.
+
+        // An endpoint requires a retained L-QC, an open history ordinal, and a sweep that
+        // fits the corresponding cut.
         let Some(entry) = view.index.lqc(&id) else {
             return Projected::Settled(None);
         };
@@ -182,9 +184,11 @@ impl<D: Digest> Ends<D> {
         let Ok(through) = cut.sweep(fact, lanes) else {
             return Projected::Settled(None);
         };
-        // The order's starting cut is where delivery resumed, not the cut its record opens: a
-        // sweep that does not pass it may end before it, and ends exactly there only if every
-        // chain stands at the sweep's own height or at the record's tip.
+
+        // At the order's starting ordinal, the cut is where delivery resumed and can lie past
+        // the cut the record opens. A sweep that does not pass that cut may end before it. It
+        // ends exactly there only if every chain stands at the sweep's own height or at the
+        // record's tip.
         let (tips, proposed, settled) = (fact.tips(), fact.proposed(), fact.settled());
         let exact = ordinal != view.order.start()
             || through.index() > cut.index()
@@ -204,7 +208,9 @@ impl<D: Digest> Ends<D> {
             ));
             return Projected::Settled(None);
         }
-        // The order already stands at this end (a restart resumed at it): close it now.
+
+        // A restart can resume exactly at this endpoint. Record it only if the index and
+        // every chain height still match and the cut has not already been recorded.
         let close = (through.index() == view.delivered_index()
             && view.stands_at(through.emitted())
             && exact
@@ -223,7 +229,8 @@ impl<D: Digest> Ends<D> {
     /// the ends it passed.
     pub(super) fn reached(&mut self, index: u64, view: &View<'_, D>) -> Vec<Closed<D>> {
         let ends = self.waiting.remove(&index).unwrap_or_default();
-        // Ends already passed can no longer be closed.
+
+        // Forget the ends delivery has passed, since it never stands at them again.
         self.waiting = self.waiting.split_off(&index);
         ends.into_iter()
             .filter(|(lqc, _, emitted)| view.stands_at(emitted) && view.index.cut_of(lqc).is_none())

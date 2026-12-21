@@ -1,8 +1,8 @@
 //! Shared fixtures for fixed private-core benchmark scenarios.
 //!
 //! Artifacts are fabricated with zero-valued signatures and admitted through all-true
-//! verification verdicts, so machine-driving benches measure scheduling, staging, and
-//! ordering rather than cryptography.
+//! verification verdicts, so machine-driving benches measure scheduling, staging, and ordering
+//! without cryptography.
 
 use crate::{
     Epochable as _,
@@ -34,12 +34,15 @@ pub(super) type BenchCapability = Capability<FnDsa, Digest>;
 pub(super) type BenchCapabilities = Capabilities<FnDsa, Digest>;
 pub(super) type BenchArtifact = Artifact<FnDsa, Digest>;
 
+/// Signing namespace for the machine workloads.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MACHINE_BENCH";
 
 /// Committee size of the machine-scale workload.
 pub const MACHINE_SCALE_PARTICIPANTS: usize = 6;
+
 /// Blocks each producer chain builds in the machine-scale block phase.
 pub const MACHINE_SCALE_BLOCKS_PER_CHAIN: u64 = 16;
+
 /// Views the machine-scale view phase advances.
 pub const MACHINE_SCALE_VIEWS: u64 = 256;
 
@@ -103,6 +106,7 @@ impl MachineScaleReport {
     }
 }
 
+/// Machine calls and logical ticks one workload phase spends.
 #[derive(Clone, Copy, Debug, Default)]
 struct LogicalRun {
     machine_calls: u64,
@@ -116,6 +120,7 @@ impl LogicalRun {
     }
 }
 
+/// A capability waiting for its logical completion time. Ties complete in issue order.
 struct ScheduledCapability {
     ready_at: u64,
     sequence: u64,
@@ -202,7 +207,7 @@ pub(super) fn start<H: Hasher<Digest = Digest>>(profile: Profile<H::Digest>) -> 
         &mut machine,
         step.into_capabilities(),
         NonZeroUsize::MIN,
-        &mut |_| panic!("startup requires no resolution"),
+        &mut |_| panic!("startup must require no resolution"),
     );
     machine
 }
@@ -242,9 +247,9 @@ pub(super) fn verify_all_true<H: Hasher<Digest = Digest>>(
 /// Returns whether the bench workloads leave `capability` unanswered.
 ///
 /// Observers never run a chain plane, cast DA votes, or sign, so chain-plane commands and own-chain
-/// DA commands are inert. Recoveries and aggregations stay unanswered because their completions
-/// are not constructible outside the crate; both jobs are bounded and dangling them does not block
-/// the scheduler. Timers, durability notices, and resolver controls need no completion.
+/// DA commands are inert. Recoveries and aggregations stay unanswered because code outside the
+/// crate cannot construct their completions. Both jobs are bounded, so leaving them pending does
+/// not block the scheduler. Timers, durability notices, and resolver controls need no completion.
 pub(super) const fn inert(capability: &BenchCapability) -> bool {
     matches!(
         capability,
@@ -264,10 +269,10 @@ pub(super) const fn inert(capability: &BenchCapability) -> bool {
 
 /// Drains queued machine work to idle with the given poll budget.
 ///
-/// Persistence barriers are acknowledged inline, resolved verification jobs receive
-/// all-true verdicts, resolutions are answered by `resolve`, and publications and timers are
-/// dropped. Signing, building, validation, recovery, and
-/// aggregation must not appear for the observer machines these benches drive.
+/// Persistence barriers are acknowledged inline, resolved verification jobs receive all-true
+/// verdicts, resolutions are answered by `resolve`, and publications and timers are dropped.
+/// Signing, building, validation, recovery, and aggregation must not appear for the observer
+/// machines these benches drive.
 pub(super) fn drain<H: Hasher<Digest = Digest>, F>(
     machine: &mut Machine<H, FnDsa>,
     capabilities: BenchCapabilities,
@@ -315,10 +320,10 @@ pub(crate) fn drain_with<H: Hasher<Digest = Digest>, F, P>(
                 }
                 Capability::Released(job) => match job.request() {
                     DurableEffect::Publish(_) => {}
-                    DurableEffect::Sign(_) => unreachable!("observers never sign"),
+                    DurableEffect::Sign(_) => unreachable!("observers must never sign"),
                 },
                 capability if inert(&capability) => {}
-                other => panic!("unexpected capability in bench drive: {other:?}"),
+                other => panic!("bench drive must not receive capability {other:?}"),
             }
         }
         let polled = machine.poll(budget).unwrap();
@@ -331,7 +336,7 @@ pub(crate) fn drain_with<H: Hasher<Digest = Digest>, F, P>(
             idle_polls += 1;
             assert!(
                 idle_polls < 1_000_000,
-                "machine reports ready work but emits no capabilities"
+                "machine must emit capabilities while it reports ready work"
             );
         } else {
             idle_polls = 0;
@@ -341,7 +346,7 @@ pub(crate) fn drain_with<H: Hasher<Digest = Digest>, F, P>(
 
 /// Runs fixed logical block/view work through one production machine.
 ///
-/// This isolates reducer scaling. It is not a six-engine actor, storage, or network benchmark.
+/// This measures reducer scaling alone, without actors, storage, or a network.
 pub fn machine_scale_report() -> MachineScaleReport {
     let profile = MACHINE_SCALE_COMPLETION_PROFILE;
     let (block_run, mut completion_tails, blocks) = block_soak(profile);
@@ -362,6 +367,8 @@ pub fn machine_scale_report() -> MachineScaleReport {
     }
 }
 
+/// Builds and finalizes [`MACHINE_SCALE_BLOCKS_PER_CHAIN`] blocks on every chain, and returns the
+/// run, each input's completion latency, and the finalized block count.
 fn block_soak(profile: CompletionProfile) -> (LogicalRun, Vec<u64>, u64) {
     let protocol = protocol(
         MACHINE_SCALE_PARTICIPANTS,
@@ -372,6 +379,7 @@ fn block_soak(profile: CompletionProfile) -> (LogicalRun, Vec<u64>, u64) {
         vec![Vec::new(); MACHINE_SCALE_PARTICIPANTS];
     let mut cohorts = Vec::new();
 
+    // Fabricate one cohort of blocks per height across every chain.
     for height in 1..=MACHINE_SCALE_BLOCKS_PER_CHAIN {
         let mut cohort = Vec::with_capacity(MACHINE_SCALE_PARTICIPANTS);
         for chain in 0..MACHINE_SCALE_PARTICIPANTS {
@@ -398,6 +406,7 @@ fn block_soak(profile: CompletionProfile) -> (LogicalRun, Vec<u64>, u64) {
         cohorts.push(cohort);
     }
 
+    // The leader proposes every block, and a view quorum of votes finalizes them.
     let anchor = genesis_tip_history(&protocol);
     let history = anchor;
     let proposals = genesis
@@ -427,12 +436,14 @@ fn block_soak(profile: CompletionProfile) -> (LogicalRun, Vec<u64>, u64) {
             ))
         })
         .collect::<Vec<_>>();
+
+    // Feed the block cohorts, the leader block, and the votes, recording each completion latency.
     let mut machine = start(observer(protocol));
     let mut total = LogicalRun::default();
     let mut completion_tails = Vec::with_capacity(cohorts.len() + 2);
     let mut resolve = |job: &ResolutionJob| {
         panic!(
-            "unexpected machine-scale block resolution: {:?}",
+            "the block workload must not request resolution: {:?}",
             job.view()
         )
     };
@@ -467,6 +478,8 @@ fn block_soak(profile: CompletionProfile) -> (LogicalRun, Vec<u64>, u64) {
     (total, completion_tails, blocks)
 }
 
+/// Advances [`MACHINE_SCALE_VIEWS`] views with nullifications, and returns the run and each
+/// certificate's completion latency.
 fn view_soak(profile: CompletionProfile) -> (LogicalRun, Vec<u64>) {
     let committee = Committee::<FnDsa>::builder(91, MACHINE_SCALE_PARTICIPANTS as u32).build();
     let nullifications = (1..=MACHINE_SCALE_VIEWS)
@@ -488,7 +501,7 @@ fn view_soak(profile: CompletionProfile) -> (LogicalRun, Vec<u64>) {
             let index = usize::try_from(job.view().get())
                 .unwrap()
                 .checked_sub(1)
-                .expect("genesis requires no resolution");
+                .expect("genesis must require no resolution");
             ViewProof::Nullification(Box::new(nullifications[index].clone()))
         });
         completion_tails.push(run.logical_ticks);
@@ -503,6 +516,7 @@ fn view_soak(profile: CompletionProfile) -> (LogicalRun, Vec<u64>) {
     (total, completion_tails)
 }
 
+/// Observes `cohort` and drains the resulting work under `profile`'s completion costs.
 fn observe_profiled<F>(
     machine: &mut BenchMachine,
     cohort: Vec<BenchArtifact>,
@@ -531,6 +545,8 @@ where
     run
 }
 
+/// Drains machine work in logical time, completing each scheduled capability once its cost has
+/// elapsed.
 fn drain_profiled<F>(
     machine: &mut BenchMachine,
     capabilities: BenchCapabilities,
@@ -550,6 +566,7 @@ fn drain_profiled<F>(
         &mut pending,
     );
 
+    // Poll until the machine is idle, then advance logical time to the earliest pending completion.
     loop {
         charge_machine_call(run, profile);
         let polled = machine.poll(NonZeroUsize::MIN).unwrap();
@@ -564,7 +581,7 @@ fn drain_profiled<F>(
         if work_remaining {
             assert!(
                 run.machine_calls < 1_000_000,
-                "machine-scale workload did not drain internal machine work"
+                "machine-scale workload must drain internal machine work"
             );
             continue;
         }
@@ -573,6 +590,7 @@ fn drain_profiled<F>(
         };
         run.logical_ticks = run.logical_ticks.max(ready_at);
 
+        // Complete every capability that is due, in issue order.
         let mut ready = Vec::new();
         let mut index = 0;
         while index < pending.len() {
@@ -598,6 +616,7 @@ fn drain_profiled<F>(
     }
 }
 
+/// Schedules each capability that needs a completion at `now` plus its cost.
 fn schedule_capabilities(
     capabilities: BenchCapabilities,
     now: u64,
@@ -613,11 +632,11 @@ fn schedule_capabilities(
             Capability::Released(job) => match job.request() {
                 DurableEffect::Publish(_) => continue,
                 DurableEffect::Sign(_) => {
-                    unreachable!("machine-scale observer workload never signs")
+                    unreachable!("machine-scale observer workload must never sign")
                 }
             },
             capability if inert(capability) => continue,
-            other => panic!("unexpected profiled capability: {other:?}"),
+            other => panic!("profiled workload must not receive capability {other:?}"),
         };
         pending.push(ScheduledCapability {
             ready_at: now + delay,
@@ -628,6 +647,7 @@ fn schedule_capabilities(
     }
 }
 
+/// Feeds the completion of one scheduled capability back to the machine.
 fn complete_profiled_capability<F>(
     machine: &mut BenchMachine,
     capability: BenchCapability,
@@ -646,7 +666,7 @@ where
                 resolve(&job),
             )))
         }
-        other => unreachable!("unscheduled capability reached completion: {other:?}"),
+        other => unreachable!("completion must receive only scheduled capabilities: {other:?}"),
     }
     .unwrap();
     step.into_capabilities()
@@ -661,8 +681,9 @@ const fn rate_per_1k(completions: u64, logical_ticks: u64) -> u64 {
     completions * 1_000 / logical_ticks
 }
 
+/// Returns the nearest-rank `percent` percentile of `samples`.
 fn percentile(samples: &mut [u64], percent: usize) -> u64 {
-    assert!(!samples.is_empty(), "percentile requires samples");
+    assert!(!samples.is_empty(), "percentile must have samples");
     samples.sort_unstable();
     let rank = (samples.len() * percent).div_ceil(100);
     samples[rank - 1]

@@ -77,7 +77,7 @@ fn generated_nullification_suffix_advances_in_order() {
                 .collect();
             let observed = machine.step(cohort::<Sha256, _>(artifacts)).unwrap();
             let [Capability::Verify(verification)] = observed.capabilities() else {
-                panic!("missing verification job");
+                panic!("the observed nullifications must schedule one verification job");
             };
             let step = machine
                 .step(Input::Verified(verification.all_valid()))
@@ -94,7 +94,7 @@ fn generated_nullification_suffix_advances_in_order() {
                     .iter()
                     .filter(|event| matches!(event.change(), Change::ViewAdvanced { .. }))
                     .count();
-                assert!(advances <= 1, "one barrier carries at most one exit");
+                assert!(advances <= 1, "one barrier must carry at most one exit");
                 if advances == 1 {
                     advanced.push(machine.inspect().view());
                 }

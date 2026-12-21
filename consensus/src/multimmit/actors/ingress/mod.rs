@@ -2,31 +2,26 @@
 //!
 //! # Flow
 //!
-//! 1. Receive: each network plane (data, consensus, certificate) has its own channel. Each frame
-//!    is submitted for decoding as soon as it is read, and the strategy's workers bound how many
-//!    decodes run at once.
-//! 2. Decode: frames are decoded and identified on strategy pools, data frames on the bulk pool
-//!    and consensus and certificate frames on the view-critical pool.
-//! 3. Lane: each decoded group joins its plane's lane (one lane per producer chain for data).
-//!    Each lane is split into `f + 1` equal peer shares, so faulty peers cannot fill a correct
-//!    peer's share. A group that would overflow its lane or share is dropped, and so is a
-//!    data-availability vote whose claimed signer is not the sending peer.
-//! 4. Cohort: while the voter has observation credit, each flush forwards one single-plane cohort,
-//!    rotating across planes and across producer chains within the data plane. Consensus and
-//!    certificate cohorts stay small so a view-critical verdict never waits out a large batch.
-//! 5. Credit: the voter returns one credit per consumed cohort. Without credit, traffic waits in
-//!    the lanes.
+//! The bulk pool decodes and identifies data messages. The view-critical pool handles consensus
+//! and certificate messages. Each plane limits the number of outstanding decodes.
 //!
-//! The actor never blocks a peer, since an undecodable frame is not portable proof of a protocol
-//! fault, and never admits an artifact: the machine does when the voter consumes a cohort.
+//! Each decoded group goes to its plane's lane, with a separate data lane per producer chain.
+//! Ingress drops a group that exceeds the lane limit or the sender's share of it. Each peer can
+//! use at most one of `f + 1` shares, so `f` faulty peers cannot fill a lane. Ingress also drops
+//! DA votes whose claimed signer differs from the sender.
 //!
-//! The ingress loop also serves the [`verifier`](super::verifier), ahead of its own traffic, so a
-//! verification job the voter issues runs in the same scheduler turn and between any two ingress
-//! turns.
+//! While the voter has observation credit, ingress forwards one batch (cohort) at a time. Each
+//! cohort contains one plane's traffic. Planes take turns, as do producer chains within the data
+//! plane. The voter returns one credit per cohort it consumes. Without credit, traffic waits in
+//! the lanes.
+//!
+//! The ingress loop serves the [`verifier`](super::verifier) ahead of incoming traffic. The
+//! machine decides which artifacts to admit. Ingress never blocks a peer because an undecodable
+//! frame alone cannot prove a protocol fault to other nodes.
 //!
 //! Deployments must bound each physical channel's backlog and per-peer ingress quota so their
-//! aggregate admitted traffic does not exceed the actor's service capacity. Plane rotation bounds
-//! service among already-admitted messages; it does not replace those admission controls.
+//! aggregate admitted traffic does not exceed the actor's service capacity. Plane rotation only
+//! orders service among messages already admitted and does not replace those admission controls.
 
 mod actor;
 mod config;

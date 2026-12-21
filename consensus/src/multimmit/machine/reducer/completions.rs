@@ -220,10 +220,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Admits a certificate fetched for `chain` like any observed certificate.
     ///
-    /// The request stays open while the certificate is verified, and while local admission has
-    /// no room for it the certificate is held and offered again on the next drive rather than
-    /// fetched again. An invalid certificate rejects the request, which the next drive issues
-    /// anew if the chain is still behind.
+    /// The request stays open while the certificate is verified. When local admission has no room
+    /// for it, the certificate is held and offered again on the next drive without another fetch. A
+    /// rejected certificate rejects the request, and the next drive issues a new one if the chain
+    /// is still behind.
     pub(super) fn observe_certificate_resolution(
         &mut self,
         chain: ChainId,
@@ -264,6 +264,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 }
                 self.wake_components();
             }
+
             // Already verified, or settled by a certificate at or above it.
             Some(ObservationStatus::Duplicate) | None => {
                 self.cancel_certificate_resolution(chain);
@@ -287,10 +288,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Durably admits a certificate a DA recovery task recovered, and publishes it when this node
     /// produces the chain.
     ///
-    /// The task assembles the certificate from admitted shares, so its cryptography is valid;
-    /// the machine still owns the subject. On the own chain, a certificate whose block is no
-    /// longer the current uncertified producer header (already certified, or retired while the
-    /// recovery was in flight) is stale rather than fatal.
+    /// The task assembles the certificate from admitted shares, so its cryptography is valid. The
+    /// machine still checks that it certifies `block` above the certified tip. A certificate whose
+    /// block is not the current uncertified producer header, because it was certified or retired
+    /// while recovery was in flight, is stale and returns no capabilities.
     pub(super) fn recovered_certificate(
         &mut self,
         block: BlockRef<H::Digest>,
@@ -325,6 +326,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             artifact: Arc::clone(&artifact),
         })?;
         self.self_admit(artifact, id)?;
+
         // Confirm the advanced anchor to the task so it prunes the settled pool.
         capabilities.push(Capability::ChainDa(
             block.chain(),
@@ -380,6 +382,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let capabilities = self.reserve_change(Change::ViewCertificateCreated {
             artifact: Arc::clone(&prepared.artifact),
         })?;
+
         // Capacity failures above leave the completion intact at the FIFO head. Once the event is
         // staged the completion is consumed, so admission takes its validation.
         self.self_admit_at(
@@ -408,8 +411,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.finality.finish_lqc(prepared.issued.id());
             return Ok(Capabilities::new());
         }
-        // An L-QC is durable local finality evidence, not a message this node owes its peers.
-        // Peers that miss finality for a leader fetch a covering L-QC through resolution.
+
+        // An L-QC is durable local finality evidence that this node does not push to peers. A peer
+        // that misses finality for a leader fetches a covering L-QC through resolution.
         let capabilities = self.reserve_view_certificate(
             Arc::clone(&prepared.artifact),
             prepared.artifact_id,
@@ -440,8 +444,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(capabilities)
     }
 
-    /// An effect stays eligible across a yield only while its reservation is live and
-    /// another completion has not already claimed its slot.
+    /// Returns the outstanding effect `issued` names while its reservation is live and no other
+    /// completion has claimed its slot.
     pub(super) fn signing_candidate(
         &self,
         issued: Issued<EffectId>,
@@ -452,14 +456,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.durable_effect(issued.id())
     }
 
-    /// One pending result owns one FIFO key, until its turn consumes both.
+    /// Parks a validated signing completion for `id` and queues its turn.
+    ///
+    /// One pending result owns one FIFO key until its turn consumes both.
     pub(super) fn schedule_signature(
         &mut self,
         id: EffectId,
         completion: PendingSigningCompletion<S, H::Digest>,
     ) {
         let Entry::Vacant(slot) = self.completions.pending_signing.entry(id) else {
-            unreachable!("the live completion was checked before admission");
+            unreachable!("an effect must not already hold a pending signing completion");
         };
         slot.insert(completion);
         self.scheduler.enqueue(WorkKey::CompleteEffect(id));
@@ -562,7 +568,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         match self.stage_signing_completion(id, &completion) {
             Ok(capabilities) => Ok((WorkStatus::Complete, capabilities)),
             Err(error) => {
-                // Preserve the pending work and its place even for direct machine callers.
+                // Restore the completion at the queue head so a failed staging keeps its turn.
                 self.completions.pending_signing.insert(id, completion);
                 self.scheduler.enqueue_front(WorkKey::CompleteEffect(id));
                 Err(error)
@@ -577,8 +583,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let Some(completion) = self.completions.pending_crypto.pop_front() else {
             return Ok((WorkStatus::Complete, Capabilities::new()));
         };
-        // Each arm hands back the completion it borrowed so transient pressure can repark it; an
-        // L-QC is consumed into its prepared form instead.
+
+        // Each arm hands back the completion it borrowed so transient pressure can repark it. The
+        // L-QC arm consumes its completion into the prepared form.
         let (step, completion) = match completion {
             CryptoCompletion::DaCertificate { block, certificate } => (
                 self.recovered_certificate(block, &certificate),
@@ -607,15 +614,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         };
         let capabilities = match step {
             Ok(capabilities) => capabilities,
-            // Capacity is released by later barrier acknowledgements, so transient pressure
-            // reparks the completion at the queue head instead of failing the machine.
+            // Later barrier acknowledgements release capacity, so transient pressure reparks the
+            // completion at the queue head and the machine keeps running.
             Err(StepError::OutboxFull | StepError::LocalArtifactReservation) => {
                 self.completions.pending_crypto.push_front(completion);
                 return Ok((WorkStatus::Blocked, Capabilities::new()));
             }
-            // A rejected completion is consumed: the underlying recovery or aggregation job
-            // survives for a corrected completion, and the error surfaces exactly once rather
-            // than poisoning every later drain of the queue.
+
+            // A rejected completion is consumed. The underlying recovery or aggregation job
+            // survives for a corrected completion, and the error surfaces exactly once without
+            // poisoning later drains of the queue.
             Err(error) => return Err(error),
         };
         let status = if self.completions.pending_crypto.is_empty() {
@@ -631,13 +639,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         mut prepared: PreparedLqc<S, H::Digest>,
     ) -> WorkResult<S, H::Digest> {
         if !self.finality.lqc_aggregation_is_current(prepared.issued) {
-            // The prepared certificate can no longer commit; return the reservation to its pool
-            // so aggregation re-derives instead of waiting behind a consumed completion.
+            // The prepared certificate cannot commit. Return the reservation to its pool so
+            // aggregation derives it again without waiting behind a consumed completion.
             self.finality.abandon_lqc(prepared.issued.id());
             return Ok((self.pending_crypto_status(), Capabilities::new()));
         }
         let Artifact::Lqc(certificate) = prepared.artifact.as_ref() else {
-            unreachable!("L-QC preparation returns an L-QC")
+            unreachable!("a prepared L-QC must hold an L-QC artifact")
         };
         if self.effective_retention_floor() > certificate.view() {
             // The view aged out while aggregation was in flight, so its publication obligation
@@ -684,7 +692,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         prepared: &PreparedLqc<S, H::Digest>,
     ) -> Result<Option<Capabilities<S, H::Digest>>, StepError> {
         let Artifact::Lqc(certificate) = prepared.artifact.as_ref() else {
-            unreachable!("L-QC preparation returns an L-QC")
+            unreachable!("a prepared L-QC must hold an L-QC artifact")
         };
         let Some(change) = self.next_artifact_forwarding(Some(certificate))? else {
             return Ok(None);

@@ -4,19 +4,16 @@ use crate::multimmit::{faults::MultimmitFaults as _, types::ChainId};
 use commonware_utils::{Faults as _, N5f1};
 use std::sync::Arc;
 
-/// Bounds on the paths one producer chain carries in proposals and votes, immutable within an
-/// epoch.
+/// One producer chain's path limits, fixed for the epoch.
 ///
-/// The pipeline depth `d` (`d_prop`) bounds the blocks one proposal appends to the chain above
-/// its base. The pipeline window (`d_DA`, [`Self::pipeline_window`]) bounds how many blocks a
-/// producer builds, and a validator DA-votes, above the chain's DA-certified anchor. It is `d`
-/// unless [`Self::with_pipeline_window`] widens it, and one when `d = 0`. The extension bound `e`
-/// caps the blocks one vote carries for the chain above its proposal position.
+/// The proposal depth `d` (`d_prop`) limits the blocks a leader can append above the proposal
+/// anchor. The extension bound `e` limits the blocks a voter can add beyond its position in
+/// the proposal. The [pipeline window](Self::pipeline_window) separately limits how far ahead
+/// a producer can build and a validator can vote for data availability.
 ///
-/// `d = 0` places only DA-certified blocks: a proposal names the chain's highest held DA
-/// certificate and nothing above it. A wider window still lets the producer send blocks ahead of
-/// their certificates. `e = 0` disables vote extensions. A chain with both set places a block only
-/// through its DA certificate, which validators forward to upcoming leaders until it is placed.
+/// At `d = 0`, a proposal carries nothing above its anchor. At `e = 0`, votes carry no
+/// extensions. With both limits zero, only DA-certified blocks can enter the order.
+/// Validators forward the certificate to upcoming leaders until the block is placed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PathLimits {
     pipeline_depth: u32,
@@ -25,8 +22,9 @@ pub struct PathLimits {
 }
 
 impl PathLimits {
-    /// Creates path limits with pipeline depth `d` and extension bound `e`, whose pipeline window
-    /// is `d`, or one when `d = 0`.
+    /// Creates path limits with pipeline depth `d` and extension bound `e`.
+    ///
+    /// The pipeline window is `d`, or one when `d = 0`.
     pub const fn new(pipeline_depth: u32, extension_bound: u32) -> Self {
         Self {
             pipeline_depth,
@@ -39,14 +37,13 @@ impl PathLimits {
         }
     }
 
-    /// Returns these limits with pipeline window `d_DA` = `window`, so the producer builds and
-    /// validators DA-vote that many blocks above the certified anchor while proposals still place
-    /// at most `d`.
+    /// Returns these limits with pipeline window `d_DA` set to `window`.
+    ///
+    /// Widening the window leaves the proposal and extension limits unchanged.
     ///
     /// # Errors
     ///
-    /// Returns an error if `window` is below the default window, `max(d, 1)`: proposals place
-    /// only DA-voted blocks, and the chain must advance.
+    /// Returns an error if `window` is below the default of `max(d, 1)`.
     pub const fn with_pipeline_window(mut self, window: u32) -> Result<Self, CodecConfigError> {
         if window < Self::new(self.pipeline_depth, self.extension_bound).pipeline_window {
             return Err(CodecConfigError::PipelineWindowBelowDepth {
@@ -68,13 +65,15 @@ impl PathLimits {
         self.extension_bound
     }
 
-    /// Returns the pipeline window `d_DA`: how many blocks above the DA-certified anchor a
-    /// producer builds and a validator DA-votes. It is never zero and never below `d`.
+    /// Returns the pipeline window `d_DA` in blocks.
+    ///
+    /// A validator measures it from the certified anchor. The producer measures it from the
+    /// higher of the certified and finalized heights. The window is at least `max(d, 1)`.
     pub const fn pipeline_window(self) -> u32 {
         self.pipeline_window
     }
 
-    /// Returns whether proposals place only DA-certified blocks on the chain, `d = 0`.
+    /// Returns whether `d = 0`, so proposals place only DA-certified blocks on the chain.
     pub const fn certified_only(self) -> bool {
         self.pipeline_depth == 0
     }
@@ -103,8 +102,8 @@ impl PathLimits {
 
 /// The [`PathLimits`] of every producer chain in one epoch, in chain order.
 ///
-/// Decoding bounds every chain by the largest limits of any chain ([`Self::max`]); validation
-/// then holds each chain to its own.
+/// Decoding bounds every chain by the largest limits of any chain, [`Self::max`]. Validation then
+/// holds each chain to its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainLimits {
     chains: Arc<[PathLimits]>,
@@ -122,7 +121,7 @@ impl ChainLimits {
         }
     }
 
-    /// Returns the limits of each producer chain, in chain order.
+    /// Creates the limits of each producer chain, in chain order.
     ///
     /// # Errors
     ///
@@ -162,7 +161,9 @@ impl ChainLimits {
         self.chains.len()
     }
 
-    /// Returns whether no producer chain is configured, which validated limits never are.
+    /// Returns whether no producer chain is configured.
+    ///
+    /// [`Self::new`] rejects an empty list.
     pub fn is_empty(&self) -> bool {
         self.chains.is_empty()
     }
@@ -175,21 +176,21 @@ impl ChainLimits {
 
 /// Bounded inputs used while decoding untrusted protocol objects, and the quorums they imply.
 ///
-/// Counts are stored as `u32` so their meaning is independent of the target
-/// architecture. Getters convert them to allocation and indexing sizes only
-/// after construction has validated both counts. Path limits are the largest of any chain (see
-/// [`ChainLimits::max`]).
+/// Counts are stored as `u32` so their meaning is independent of the target architecture.
+/// Getters convert them to allocation and indexing sizes only after construction has validated
+/// both counts. Path limits are the largest of any chain, as [`ChainLimits::max`] reports.
 ///
 /// # Quorums
 ///
 /// A committee of `n` participants tolerates `f` Byzantine faults with `n >= 5f + 1`, where `f`
 /// is the largest such count. A data-availability certificate needs `n - 2f` shares, so at least
-/// `f + 1` of its signers are correct and hold the block, and a payment chain's receipt counts
-/// `n - f`. An L-QC needs exactly `n - f` votes and
-/// a V-QC accounts for between `n - f` and `n` messages. A nullification and a V-QC designation
-/// each need `2f + 1`: such a set holds at least `f + 1` correct participants and overlaps every
-/// `n - f` set in at least `f + 1` members, at least one of them correct. That overlap is why
-/// neither can coexist with a conflicting L-QC.
+/// `f + 1` of its signers are correct and hold the block. A payment chain's receipt counts
+/// `n - f`. An L-QC needs exactly `n - f` votes, and a V-QC accounts for between `n - f` and `n`
+/// messages.
+///
+/// A nullification and a V-QC designation each need `2f + 1`. Such a set holds at least `f + 1`
+/// correct participants and overlaps every `n - f` set in at least `f + 1` members, at least one
+/// of them correct. That overlap is why neither can coexist with a conflicting L-QC.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CodecConfig {
     participants: u32,
@@ -226,6 +227,10 @@ impl CodecConfig {
         })
     }
 
+    /// Returns this configuration with a closing phase from view `first`, or `None` when the
+    /// closing report bound overflows.
+    ///
+    /// The bound covers one payment report per entry of `windows`, each sized by that window.
     pub(crate) fn with_closing<
         S: crate::multimmit::scheme::Scheme,
         D: commonware_cryptography::Digest,
@@ -235,9 +240,13 @@ impl CodecConfig {
         windows: impl Iterator<Item = usize>,
     ) -> Option<Self> {
         use super::{PaymentReport, bounds::checked_sum};
-        // Include the reference extension in each payment header.
+
+        // Mark the epoch as closing first, so each payment header's bound includes its L-QC
+        // reference.
         self.closing = Some((first, 0));
-        // One version byte, then one typed base and each chain's own suffix bound on payment lanes.
+
+        // A closing report holds one version byte, then each payment chain's report with its base
+        // and a suffix bounded by that chain's own window.
         let mut max = 1usize;
         for window in windows {
             max = checked_sum(&[max, PaymentReport::<S, D>::max_encode_size(self, window)?])?;
@@ -246,7 +255,7 @@ impl CodecConfig {
         Some(self)
     }
 
-    /// First view in which proposals freeze and votes carry payment reports.
+    /// Returns the first view in which proposals freeze and votes carry payment reports.
     pub const fn closing_view(self) -> Option<crate::types::View> {
         match self.closing {
             Some((view, _)) => Some(crate::types::View::new(view.get())),
@@ -254,7 +263,7 @@ impl CodecConfig {
         }
     }
 
-    /// Whether this view belongs to the closing phase.
+    /// Returns whether `view` belongs to the closing phase.
     pub fn closing(self, view: crate::types::View) -> bool {
         self.closing_view().is_some_and(|first| view >= first)
     }
@@ -299,8 +308,7 @@ impl CodecConfig {
         self.limits.pipeline_depth as usize
     }
 
-    /// Returns the maximum number of blocks a producer builds, or a validator DA-votes, above a
-    /// chain's DA-certified anchor on any chain. It is never zero.
+    /// Returns the largest [pipeline window](PathLimits::pipeline_window) of any chain.
     pub const fn pipeline_window(self) -> usize {
         self.limits.pipeline_window() as usize
     }
@@ -342,7 +350,7 @@ impl CodecConfig {
         N5f1::quorum(self.participants) as usize
     }
 
-    /// Space for the stable opening preferences and certified alternatives.
+    /// Returns the capacity, `2n`, for the stable opening preferences and certified alternatives.
     pub(crate) const fn candidate_limit(self) -> usize {
         self.participants().saturating_mul(2)
     }
@@ -494,6 +502,7 @@ mod tests {
                 .unwrap()
                 .is_uniform()
         );
+
         // A widened window alone makes limits distinct.
         let widened = PathLimits::new(2, 1).with_pipeline_window(4).unwrap();
         assert!(

@@ -46,7 +46,7 @@ mod tests {
             completion
                 .wait()
                 .now_or_never()
-                .expect("the reply is ready"),
+                .expect("the reply must be ready"),
             Err(Error::Failed)
         );
 
@@ -56,7 +56,7 @@ mod tests {
             completion
                 .wait()
                 .now_or_never()
-                .expect("the reply is ready"),
+                .expect("the reply must be ready"),
             Ok(())
         );
     }
@@ -69,7 +69,7 @@ mod tests {
             completion
                 .wait()
                 .now_or_never()
-                .expect("the reply is ready"),
+                .expect("the reply must be ready"),
             Err(Error::Closed)
         );
     }

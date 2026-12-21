@@ -97,14 +97,16 @@ impl<D: Digest> VerificationTicket<D> {
 /// One retained artifact in an immutable verification request.
 #[derive(Clone, Debug)]
 pub(crate) struct VerificationItem<S: Scheme, D: Digest> {
+    /// Identifies the observation this verdict must match.
     ticket: VerificationTicket<D>,
+    /// The artifact to check.
     artifact: Arc<Artifact<S, D>>,
-    /// Locally authenticated claims that can discharge verification or prove equivocation.
+    /// Verified messages to reuse or conflicting DA votes whose signatures still need checking.
     known: Vec<Arc<Artifact<S, D>>>,
 }
 
 impl<S: Scheme, D: Digest> VerificationItem<S, D> {
-    /// Creates an item verifying `artifact` with the `known` claims that may discharge it.
+    /// Pairs the observation with its artifact and any supporting evidence.
     pub(crate) const fn new(
         ticket: VerificationTicket<D>,
         artifact: Arc<Artifact<S, D>>,
@@ -117,7 +119,7 @@ impl<S: Scheme, D: Digest> VerificationItem<S, D> {
         }
     }
 
-    /// Returns locally authenticated claims attached to this item.
+    /// Returns the messages to reuse or check for equivocation.
     pub(crate) fn known(&self) -> &[Arc<Artifact<S, D>>] {
         &self.known
     }
@@ -149,8 +151,8 @@ pub(crate) struct VerifyJob<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> VerifyJob<S, D> {
-    /// Extends every certificate item's known messages with `lookup(view)`, so a verifier can
-    /// discharge transcripts with votes it verified after the machine issued this job.
+    /// Adds votes and novotes verified since the machine issued the job to the V-QC and L-QC
+    /// items for their view. Only supply messages verified under this epoch's keys and namespaces.
     pub(crate) fn extend_known(
         &mut self,
         mut lookup: impl FnMut(View) -> Vec<Arc<Artifact<S, D>>>,
@@ -225,7 +227,9 @@ pub(crate) struct VerificationCompletion<S: Scheme, D: Digest> {
     da_equivocators: VecDeque<(usize, Participant)>,
 }
 
-/// The apply cursor visits every ticket in order, including gaps in this sparse list.
+/// Takes the value at `index` from a sparse list sorted by index, or returns `None` at a gap.
+///
+/// The apply cursor visits every ticket in order, so `index` never passes the list's front.
 fn take_at<T>(items: &mut VecDeque<(usize, T)>, index: usize) -> Option<T> {
     let (next, _) = items.front()?;
     debug_assert!(*next >= index);
@@ -236,10 +240,8 @@ fn take_at<T>(items: &mut VecDeque<(usize, T)>, index: usize) -> Option<T> {
 }
 
 impl<S: Scheme, D: Digest> VerificationCompletion<S, D> {
-    /// Creates a completion for a machine-issued verification request.
-    ///
-    /// Production completions are built by the verifier, which attaches reusable certificate
-    /// validations and DA equivocators; this constructor serves tests and benchmarks.
+    /// Creates a completion with verdicts alone. Use [`Self::with_validated`] to include
+    /// certificate derivations and evidence of DA equivocation.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) const fn new(issued: Issued<JobId>, verdicts: Vec<Verdict<D>>) -> Self {
         Self {

@@ -1,4 +1,4 @@
-//! End-to-end scenarios.
+//! End-to-end marshal scenarios over a scripted consensus.
 
 use super::harness::*;
 use crate::{
@@ -33,10 +33,12 @@ fn a_node_delivers_its_staged_blocks_in_proven_order() {
         let mailbox = harness.mailbox(0);
         harness.script.stage(&mailbox, 0).await;
         harness.script.stage(&mailbox, 1).await;
+
         // Nothing is delivered without a proof.
         harness.settle(Duration::from_millis(200)).await;
         assert!(harness.applications[0].delivered().is_empty());
 
+        // Proofs deliver every block in order, and each output is acknowledged.
         harness.script.prove(&mailbox, 0);
         harness.script.prove(&mailbox, 1);
         let expected = harness.script.ordered();
@@ -83,7 +85,7 @@ fn a_progress_subscription_waits_for_progress() {
         assert_ne!(progress, initial);
         assert!(progress.proven > initial.proven || progress.delivered > initial.delivered);
 
-        // The empty opening can close between two reads without a block ack.
+        // The empty opening can close between two reads without a block acknowledgement.
         // Wait for that last change before comparing the stale subscription.
         let expected = harness.script.ordered();
         harness.wait_delivered(0, expected.len()).await;
@@ -139,6 +141,8 @@ fn indexed_certificates_survive_peer_fetch_and_cold_reopen() {
             .wait_progress(0, |p| p.acknowledged.get() == 2)
             .await;
 
+        // An archive connected to the follower fetches the certificate from the holder and
+        // verifies it.
         let committee = &harness.script.committee;
         let epoch = committee.config.epoch();
         let proof = harness.script.views[0].lqc.clone();
@@ -169,6 +173,7 @@ fn indexed_certificates_survive_peer_fetch_and_cold_reopen() {
             Some(wire)
         );
 
+        // A segment refuses an epoch whose ordering it does not share.
         let other = Script::new(782).committee;
         let other_epoch = other.config.epoch();
         archive.register(other.config, other.verifier).unwrap();
@@ -188,6 +193,7 @@ fn a_restart_redelivers_only_after_the_durable_acknowledgement() {
         harness.script.prove(&mailbox, 0);
         let expected = harness.script.ordered();
         harness.wait_delivered(0, expected.len()).await;
+
         // Acknowledge the first two outputs and wait until that is durable.
         harness.applications[0].acknowledge_next();
         harness.applications[0].acknowledge_next();
@@ -198,6 +204,7 @@ fn a_restart_redelivers_only_after_the_durable_acknowledgement() {
         harness.applications[0].clear();
         harness.applications[0].set_auto(true);
 
+        // A restart redelivers only the unacknowledged outputs.
         harness.start(0).await;
         let delivered = harness.wait_delivered(0, expected.len() - 2).await;
         assert_eq!(stream(&delivered), numbered(3, &expected[2..]));
@@ -212,7 +219,8 @@ fn a_direct_finality_fact_alone_delivers_nothing() {
         harness.script.certify([2, 2]);
         let mailbox = harness.mailbox(0);
         harness.script.stage(&mailbox, 0).await;
-        // A record alone authenticates nothing to deliver.
+
+        // A placement with direct finality evidence authenticates nothing to deliver.
         let mut reporter = mailbox.clone();
         let _ = crate::Reporter::report(
             &mut reporter,
@@ -252,7 +260,7 @@ fn a_proof_without_records_walks_the_history_from_peers() {
         let expected = harness.script.ordered();
         harness.wait_delivered(0, expected.len()).await;
 
-        // The follower hears only the newest proof, with no record: it walks the records back
+        // The follower hears only the newest proof, with no record. It walks the records back
         // from the proof's history to genesis, then fetches every body.
         let follower = harness.mailbox(1);
         harness.script.prove_bare(&follower, 3);
@@ -312,7 +320,7 @@ fn a_fresh_node_resumes_from_a_served_floor() {
         assert_eq!(
             floor.emitted(),
             harness.script.tips[1].as_slice(),
-            "the floor's boundary is the first view's tips"
+            "the floor's boundary must be the first view's tips"
         );
 
         // A fresh node installs it and delivers only what follows, at the same indices.
@@ -321,7 +329,8 @@ fn a_fresh_node_resumes_from_a_served_floor() {
         follower.install_floor(floor.clone()).await.unwrap();
         let progress = follower.progress().await.unwrap();
         assert_eq!(progress.acknowledged.get(), first);
-        // Installing the same floor again is stale.
+
+        // Installing the same floor again is rejected as stale.
         assert!(matches!(
             follower.install_floor(floor).await,
             Err(Error::Rejected(_))
@@ -360,6 +369,7 @@ fn a_floor_with_a_forged_boundary_is_rejected() {
 
         let follower = harness.mailbox(1);
         let certified = harness.script.views[0].clone();
+
         // Locally constructed floors bypass the wire decoder. Reject malformed
         // frontiers before asking the verifier to authenticate the anchor.
         let tips = &harness.script.tips[1];
@@ -386,6 +396,7 @@ fn a_floor_with_a_forged_boundary_is_rejected() {
             follower.install_floor(certified.floor(high)).await,
             Err(Error::Rejected(_))
         ));
+
         // A boundary at the right heights but on another branch.
         let mut forged = harness.script.tips[1].clone();
         forged[1] = BlockRef::new(
@@ -399,10 +410,11 @@ fn a_floor_with_a_forged_boundary_is_rejected() {
             follower.install_floor(certified.floor(forged)).await,
             Err(Error::Rejected(_))
         ));
+
+        // No rejected floor changed progress, and the genuine floor installs.
         let progress = follower.progress().await.unwrap();
         assert_eq!(progress.acknowledged.get(), 0);
         assert_eq!(progress.floor, None);
-        // The genuine floor installs.
         follower
             .install_floor(certified.floor(harness.script.tips[1].clone()))
             .await
@@ -415,7 +427,8 @@ fn a_floor_whose_chain_emitted_nothing_installs() {
     runner(19).start(|context| async move {
         let mut harness = Harness::new(context, 19, 2).await;
         harness.start(0).await;
-        // The second chain emits nothing by the first floor: its boundary is its genesis tip.
+
+        // The second chain emits nothing by the first floor, so its boundary is its genesis tip.
         harness.script.certify([2, 0]);
         harness.script.certify([1, 1]);
         let holder = harness.mailbox(0);
@@ -437,6 +450,7 @@ fn a_floor_whose_chain_emitted_nothing_installs() {
         assert_eq!(index.get(), first);
         assert!(floor.emitted()[1].height().is_zero());
 
+        // A fresh node installs the floor and delivers the rest.
         harness.start(1).await;
         let follower = harness.mailbox(1);
         follower.install_floor(floor).await.unwrap();
@@ -491,6 +505,7 @@ fn a_floor_overtaken_during_verification_cannot_rewind_delivery() {
         ));
         assert_eq!(node.progress().await.unwrap().acknowledged, through);
 
+        // A restart keeps the acknowledged output and no floor.
         harness.crash(0).await;
         harness.start(0).await;
         let progress = harness.mailbox(0).progress().await.unwrap();
@@ -515,13 +530,15 @@ fn an_unverifiable_floor_is_rejected_and_durable_progress_continues() {
         harness
             .wait_progress(0, |progress| progress.acknowledged.get() == first)
             .await;
-        // A floor whose certificate another committee signed.
+
+        // A floor whose certificate fails to verify.
         let forged = harness.script.forged(1);
         assert!(matches!(
             node.install_floor(forged.floor(harness.script.tips[2].clone()))
                 .await,
             Err(Error::Rejected(_))
         ));
+
         // Acknowledgements keep becoming durable.
         harness.script.prove(&node, 1);
         let total = harness.script.ordered().len() as u64;
@@ -555,7 +572,8 @@ fn a_node_without_a_consensus_feed_catches_up_through_peer_proofs() {
             }
             harness.settle(Duration::from_millis(10)).await;
         };
-        // The follower hears nothing from consensus: it asks peers for each later proof.
+
+        // The follower hears nothing from consensus, so it asks peers for each later proof.
         harness.start(1).await;
         harness.mailbox(1).install_floor(floor).await.unwrap();
         harness
@@ -586,6 +604,8 @@ fn pruning_overtakes_cold_local_reads_without_starting_peer_fetches() {
             .wait_progress(0, |p| p.acknowledged.get() == 6)
             .await;
         assert_eq!(wait_floor(&mut harness, &mailbox, 4).await, 4);
+
+        // After a restart, every tip is released, so a prune can drop the first view.
         harness.crash(0).await;
         drop(mailbox);
         harness.start(0).await;
@@ -599,6 +619,7 @@ fn pruning_overtakes_cold_local_reads_without_starting_peer_fetches() {
         harness.settle(Duration::from_millis(20)).await;
         let opens = harness.nodes[0].as_ref().unwrap().opens.clone();
         let cut = OutputIndex::new(4);
+
         // Cancel while reading the cut, before a progress write can own the prune.
         let gate = opens.arm();
         let mut canceled = Box::pin(mailbox.prune(cut));
@@ -609,6 +630,7 @@ fn pruning_overtakes_cold_local_reads_without_starting_peer_fetches() {
         harness.settle(Duration::from_millis(20)).await;
         assert!(mailbox.progress().await.unwrap().floor.is_none());
 
+        // Stall a cold block read, a block fetch and a certificate read of the first view.
         let first = &harness.script.views[0];
         let block = first.blocks[0][0].reference();
         let id = first.lqc.id::<Sha256>();
@@ -644,6 +666,8 @@ fn pruning_overtakes_cold_local_reads_without_starting_peer_fetches() {
         );
         assert_eq!(metric_total(&context.encode(), "resolver_fetch_pending"), 0);
         assert_eq!(metric_total(&context.encode(), "resolver_fetch_active"), 0);
+
+        // Once storage resumes, the pruned block and certificate stay gone.
         body.release.send(()).unwrap();
         proof.release.send(()).unwrap();
         append.release.send(()).unwrap();
@@ -675,6 +699,7 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
             .await;
         let second = (harness.script.views[0].ordered().len()
             + harness.script.views[1].ordered().len()) as u64;
+
         // Wait until the second view's cut entry is durable, then prune to it.
         loop {
             if let Some((index, _)) = mailbox.floor_at(OutputIndex::new(second)).await.unwrap()
@@ -684,11 +709,13 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
             }
             harness.settle(Duration::from_millis(10)).await;
         }
+
         // Publish the floor before custody releases authorize deletion.
         mailbox.prune(OutputIndex::new(second)).await.unwrap();
         let old = harness.script.views[0].blocks[0][0].reference();
         assert!(mailbox.get_block(old).await.unwrap().is_some());
-        // The engine no longer verifies anything below the newest tips.
+
+        // Release every tip, since the engine verifies nothing below the newest tips.
         let mut reporter = mailbox.clone();
         for tip in harness.script.tips.last().unwrap() {
             let _ = crate::Reporter::report(
@@ -699,6 +726,7 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
                 },
             );
         }
+
         // Wait for a missing block at a height that the prune will make unreachable.
         let mut other = Script::new(123);
         let missing = other.certify([1, 0]).blocks[0][0].reference();
@@ -713,7 +741,8 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
         assert!(matches!(fetch.await, Err(Error::Rejected(_))));
         let progress = mailbox.progress().await.unwrap();
         assert!(progress.floor.is_some());
-        // Blocks below the floor's boundary are gone; the boundary blocks stay.
+
+        // Blocks below the floor's boundary are gone, and the boundary blocks stay.
         let first = harness.script.views[0].blocks[0][0].reference();
         assert!(mailbox.get_block(first).await.unwrap().is_none());
         assert!(matches!(
@@ -727,6 +756,7 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
         for tip in &harness.script.tips[2] {
             assert!(mailbox.get_block(*tip).await.unwrap().is_some());
         }
+
         // The floor stays servable, and nothing below it is.
         let (index, _) = mailbox
             .floor_at(OutputIndex::new(second))
@@ -748,12 +778,13 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
         harness.start(0).await;
         let mailbox = harness.mailbox(0);
         assert!(mailbox.get_block(first).await.unwrap().is_none());
+
         // The retained floor stays servable after the restart, and a fresh node installs it.
         let (index, floor) = mailbox
             .floor_at(OutputIndex::new(second))
             .await
             .unwrap()
-            .expect("the retained floor is servable after a restart");
+            .expect("the retained floor must stay servable after a restart");
         assert_eq!(index.get(), second);
         harness.start(1).await;
         harness.mailbox(1).install_floor(floor).await.unwrap();
@@ -780,6 +811,7 @@ fn a_stronger_same_view_certificate_extends_the_installed_prefix() {
             harness.script.stage(&node, 0).await;
             let certified = &harness.script.views[0];
             let leader = certified.lqc.leader().clone();
+
             // Both L-QCs draw from the same six signatures. Only the stronger
             // quorum includes four endorsements of the second position.
             let votes = (0..6)
@@ -865,6 +897,7 @@ fn a_stronger_proof_of_the_same_leader_continues_a_shorter_sweep() {
             if strong_first {
                 harness.script.prove(&mailbox, 0);
                 harness.wait_delivered(0, expected.len()).await;
+
                 // A dominated proof arriving later changes nothing.
                 harness.script.prove_certified(&mailbox, &weak);
                 harness.settle(Duration::from_millis(200)).await;
@@ -875,16 +908,20 @@ fn a_stronger_proof_of_the_same_leader_continues_a_shorter_sweep() {
                 return;
             }
             harness.script.prove_certified(&mailbox, &weak);
-            // The weak proof finalizes a prefix of each chain's proposal: delivery stops at
+
+            // The weak proof finalizes a prefix of each chain's proposal, so delivery stops
             // where its sweep ends.
             harness.settle(Duration::from_millis(300)).await;
             let partial = harness.applications[0].delivered();
             assert!(!partial.is_empty() && partial.len() < expected.len());
             assert_eq!(stream(&partial), numbered(1, &expected[..partial.len()]));
+
+            // The stronger proof continues the sweep to its end.
             harness.script.prove(&mailbox, 0);
             let delivered = harness.wait_delivered(0, expected.len()).await;
             assert_eq!(stream(&delivered), numbered(1, &expected));
-            // The stronger proof arrived after its history was opened: its end is a floor too.
+
+            // The stronger proof arrived after its history was opened, so its end is a floor too.
             let end = expected.len() as u64;
             assert_eq!(wait_floor(&mut harness, &mailbox, end).await, end);
         });
@@ -926,13 +963,14 @@ fn a_late_weaker_proof_never_becomes_a_floor_at_a_later_restart_position() {
         harness
             .wait_progress(0, |progress| progress.acknowledged == OutputIndex::new(4))
             .await;
+
         // A weaker proof of the same leader arrives after delivery passed where it ends (2).
         harness.script.prove_certified(&mailbox, &weak);
         harness.settle(Duration::from_millis(200)).await;
         harness.crash(0).await;
 
-        // The restarted order stands at output 4, past the weaker proof's end: that end is not
-        // closed at the current position, so no floor exists at or below it.
+        // The restarted order stands at output 4, past the weaker proof's end. That end does not
+        // close at the current position, so no floor exists at or below it.
         harness.applications[0].clear();
         harness.start(0).await;
         let mailbox = harness.mailbox(0);
@@ -949,17 +987,21 @@ fn a_late_weaker_proof_never_becomes_a_floor_at_a_later_restart_position() {
 
 #[test]
 fn every_end_proven_before_a_restart_becomes_a_floor_after_it() {
+    // Build a sequence of proof endpoints that recovery must reconstruct.
     const VIEWS: usize = 12;
+
     runner(12).start(|context| async move {
         let mut harness = Harness::new(context, 12, 1).await;
         harness.start(0).await;
         for _ in 0..VIEWS {
             harness.script.certify([3, 3]);
         }
+
         // Two weaker proofs of the first history, proven between later views so they share a
         // segment that holds neither that history's record nor the target, and that no read
         // has opened when the history is.
         let weak = [[1, 2], [2, 3]].map(|positions| harness.script.weaker(0, positions));
+
         // Prove everything before any body is held, so no end is reached before the restart.
         let mailbox = harness.mailbox(0);
         for view in 0..8 {
@@ -991,7 +1033,7 @@ fn every_end_proven_before_a_restart_becomes_a_floor_after_it() {
             assert_eq!(
                 wait_floor(&mut harness, &mailbox, end).await,
                 end,
-                "view {view}"
+                "view {view}'s end must become a floor"
             );
             if view == 0 {
                 // The weaker proofs end two and four outputs into the view's sweep.
@@ -1021,6 +1063,7 @@ fn crashes_during_catch_up_never_change_the_stream() {
             let expected = harness.script.ordered();
             harness.wait_delivered(0, expected.len()).await;
 
+            // The follower hears only the newest proof and crashes three times while catching up.
             let follower = harness.mailbox(1);
             harness.script.prove_bare(&follower, 4);
             let mut seen = Vec::new();
@@ -1032,6 +1075,7 @@ fn crashes_during_catch_up_never_change_the_stream() {
                 harness.applications[1].clear();
                 harness.crash(1).await;
                 harness.start(1).await;
+
                 // A restarted engine reports the newest proof again.
                 harness.script.prove_bare(&harness.mailbox(1), 4);
             }
@@ -1042,6 +1086,7 @@ fn crashes_during_catch_up_never_change_the_stream() {
                 .await;
             assert_eq!(rest.delivered.get(), expected.len() as u64);
             seen.extend(harness.applications[1].delivered());
+
             // Every update ever delivered names the canonical block at its index, and every
             // index is delivered.
             for update in &seen {
@@ -1070,7 +1115,7 @@ enum Step {
     ProveWeaker(usize),
     /// Let time pass.
     Settle(u64),
-    /// Crash and restart the follower; a restarted engine reports the newest proof again.
+    /// Crash and restart the follower. A restarted engine reports the newest proof again.
     Restart,
     /// Prune below the newest floor at or below an index.
     Prune(u64),
@@ -1079,7 +1124,10 @@ enum Step {
 #[test]
 fn randomized_schedules_deliver_the_reference_stream() {
     use rand::RngExt as _;
+
+    // Keep the reference stream fixed while varying the delivery schedule.
     const VIEWS: usize = 8;
+
     for seed in 0..8u64 {
         runner(300 + seed).start(|context| async move {
             let mut rng = commonware_utils::TestRng::new(seed);
@@ -1111,6 +1159,8 @@ fn randomized_schedules_deliver_the_reference_stream() {
                         .weaker(view, counts.map(|count| count.min(1) as u32))
                 })
                 .collect::<Vec<_>>();
+
+            // Draw a schedule of follower steps.
             let steps = (0..24)
                 .map(|_| match rng.random_range(0..10) {
                     0..=2 => Step::Prove(rng.random_range(0..VIEWS)),
@@ -1122,6 +1172,7 @@ fn randomized_schedules_deliver_the_reference_stream() {
                 })
                 .collect::<Vec<_>>();
 
+            // Run the schedule on the follower, recording each incarnation's deliveries.
             let mut seen = Vec::new();
             let mut runs = Vec::new();
             let mut newest = None;
@@ -1160,6 +1211,7 @@ fn randomized_schedules_deliver_the_reference_stream() {
                     }
                 }
             }
+
             // The newest proof alone lets the follower finish.
             harness.script.prove_bare(&harness.mailbox(1), VIEWS - 1);
             harness
@@ -1176,7 +1228,7 @@ fn randomized_schedules_deliver_the_reference_stream() {
             assert_eq!(
                 harness.applications[0].boundaries(),
                 reference,
-                "seed {seed}"
+                "seed {seed}: the holder must close every record at its tips"
             );
             let mut closed = Vec::new();
             for (delivered, boundaries) in &runs {
@@ -1186,17 +1238,20 @@ fn randomized_schedules_deliver_the_reference_stream() {
                             (expected.through, expected.record)
                                 == (boundary.through, boundary.record)
                         }),
-                        "seed {seed}: {boundary:?}"
+                        "seed {seed}: boundary must be one of the holder's: {boundary:?}"
                     );
                     if boundary.after > 0 {
                         assert_eq!(
                             delivered[boundary.after - 1].index,
                             boundary.through,
-                            "seed {seed}: {boundary:?}"
+                            "seed {seed}: boundary must follow the block at its index: {boundary:?}"
                         );
                     }
                     if let Some(next) = delivered.get(boundary.after) {
-                        assert!(next.index > boundary.through, "seed {seed}: {boundary:?}");
+                        assert!(
+                            next.index > boundary.through,
+                            "seed {seed}: boundary must precede later blocks: {boundary:?}"
+                        );
                     }
                     closed.push(boundary.record);
                 }
@@ -1204,7 +1259,7 @@ fn randomized_schedules_deliver_the_reference_stream() {
             for expected in &reference {
                 assert!(
                     closed.contains(&expected.record),
-                    "seed {seed}: {expected:?}"
+                    "seed {seed}: every holder boundary must be delivered: {expected:?}"
                 );
             }
 
@@ -1215,7 +1270,7 @@ fn randomized_schedules_deliver_the_reference_stream() {
                 assert_eq!(
                     update.block.reference(),
                     expected[index - 1].reference(),
-                    "seed {seed}: index {index}"
+                    "seed {seed}: index {index} must name its canonical block"
                 );
             }
             let mut indices = seen
@@ -1224,11 +1279,14 @@ fn randomized_schedules_deliver_the_reference_stream() {
                 .collect::<Vec<_>>();
             indices.sort_unstable();
             indices.dedup();
-            assert_eq!(indices, (1..=total).collect::<Vec<_>>(), "seed {seed}");
+            assert_eq!(
+                indices,
+                (1..=total).collect::<Vec<_>>(),
+                "seed {seed}: every index must be delivered"
+            );
 
-            // Every floor the follower serves ends where a proof's order ends (a view's, or a
-            // weaker proof's inside it), and the newest one is the end of the stream (when the
-            // stream emitted anything).
+            // Every floor the follower serves ends where a view's or a weaker proof's order ends.
+            // When the stream emitted anything, the newest floor is its end.
             let mut ends = Vec::new();
             let mut end = 0u64;
             for (view, counts) in counts.iter().enumerate() {
@@ -1240,7 +1298,10 @@ fn randomized_schedules_deliver_the_reference_stream() {
             let follower = harness.mailbox(1);
             for index in 0..=total {
                 if let Some((at, _)) = follower.floor_at(OutputIndex::new(index)).await.unwrap() {
-                    assert!(at.get() <= index && ends.contains(&at.get()), "seed {seed}");
+                    assert!(
+                        at.get() <= index && ends.contains(&at.get()),
+                        "seed {seed}: every served floor must end a proof's order"
+                    );
                 }
             }
             if total > 0 {
@@ -1255,7 +1316,10 @@ fn randomized_schedules_deliver_the_reference_stream() {
                     }
                     harness.settle(Duration::from_millis(10)).await;
                 }
-                assert_eq!(newest, total, "seed {seed}");
+                assert_eq!(
+                    newest, total,
+                    "seed {seed}: the newest floor must end the stream"
+                );
             }
         });
     }
@@ -1278,12 +1342,14 @@ fn a_subscription_is_satisfied_by_the_broadcast_buffer() {
                 .child("subscriber")
                 .spawn(move |_| async move { subscriber.subscribe_block(reference).await })
         };
-        // A peer broadcasts the block; the subscriber never asks peers for it.
+
+        // A peer broadcasts the block, and the subscriber never asks peers for it.
         harness.settle(Duration::from_millis(50)).await;
         harness.broadcast(0, &block);
         let received = subscription.await.unwrap().unwrap();
         assert_eq!(received, block);
-        // The block is now held durably.
+
+        // The block is held durably.
         assert_eq!(
             subscriber.get_block(block.reference()).await.unwrap(),
             Some(block)
@@ -1327,11 +1393,11 @@ fn a_corrupting_peer_is_blocked_and_never_changes_the_stream() {
         }
         assert!(
             blocked.contains(&corrupting),
-            "the corrupting server is blocked: {blocked:?}"
+            "the corrupting server must be blocked: {blocked:?}"
         );
         assert!(
             harness.applications[2].delivered().is_empty(),
-            "nothing a corrupting server sends is delivered"
+            "the follower must deliver nothing from a corrupting server"
         );
 
         // Once the honest server is back, the follower delivers exactly the proven stream.
@@ -1343,7 +1409,7 @@ fn a_corrupting_peer_is_blocked_and_never_changes_the_stream() {
         let blocked = harness.blocked().await;
         assert!(
             !blocked.iter().any(|(_, peer)| *peer == harness.identity(0)),
-            "the honest server is never blocked: {blocked:?}"
+            "the honest server must never be blocked: {blocked:?}"
         );
     });
 }
@@ -1352,7 +1418,8 @@ fn a_corrupting_peer_is_blocked_and_never_changes_the_stream() {
 fn a_full_fetch_budget_defers_requests_instead_of_losing_them() {
     runner(17).start(|context| async move {
         let mut harness = Harness::new(context, 17, 2).await;
-        // Responses of one block and one response in flight at a time: every other request
+
+        // Responses of one block, and one response in flight at a time, so every other request
         // waits for the budget.
         let one = std::num::NonZeroUsize::new(harness.limits.max_block_bytes.get() + 9).unwrap();
         harness.limits.max_response_bytes = one;
@@ -1385,10 +1452,10 @@ fn a_pending_subscription_never_blocks_fetching_a_proven_block() {
         harness.script.certify([2, 1]);
         let holder = harness.mailbox(0);
         harness.script.stage(&holder, 0).await;
-        // The follower subscribes to a block no broadcast will bring it.
+
+        // The follower subscribes to the chain's tip, and no broadcast will bring it. The tip's
+        // position resolves by reference alone, so only its own fetch brings it.
         let follower = harness.mailbox(1);
-        // The chain's tip: its position resolves by reference alone, so only its own fetch
-        // brings it.
         let wanted = harness.script.views[0].blocks[0][1].reference();
         let subscription = {
             let follower = follower.clone();
@@ -1398,6 +1465,7 @@ fn a_pending_subscription_never_blocks_fetching_a_proven_block() {
                 .spawn(move |_| async move { follower.subscribe_block(wanted).await })
         };
         harness.settle(Duration::from_millis(20)).await;
+
         // Once a proof needs the block, the follower fetches it from the holder.
         harness.script.prove(&follower, 0);
         let expected = harness.script.ordered();
@@ -1434,7 +1502,8 @@ fn payment_chains_are_delivered_first_in_every_sweep() {
         let expected = harness.script.ordered();
         let delivered = harness.wait_delivered(0, expected.len()).await;
         assert_eq!(stream(&delivered), numbered(1, &expected));
-        // Chain 1 is the payment chain: each sweep places all of its blocks before chain 0's.
+
+        // Chain 1 is the payment chain, so each sweep places all of its blocks before chain 0's.
         assert_eq!(
             coordinates(&delivered),
             vec![(1, 1), (0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (0, 3)]
@@ -1451,9 +1520,10 @@ fn a_floor_after_a_payment_pass_installs_only_where_payments_are_ordered_first()
         harness.script.certify([1, 1]);
         let holder = harness.mailbox(0);
         harness.script.stage(&holder, 0).await;
-        // Chain 0 finalizes one block of the three it proposed: the sweep places every block of
-        // the payment chain, whose anchor jumped three heights, then halts at chain 0's second
-        // offset.
+
+        // Chain 0 finalizes one block of the three it proposed, and the payment chain's anchor
+        // jumped three heights. The sweep places all three payment blocks, then halts at chain
+        // 0's second offset.
         let weak = harness.script.weaker(0, [1, 0]);
         harness.script.prove_certified(&holder, &weak);
         let delivered = harness.wait_delivered(0, 4).await;
@@ -1508,7 +1578,7 @@ fn a_floor_after_a_payment_pass_installs_only_where_payments_are_ordered_first()
     });
 }
 
-/// Returns the boundary each of the script's first `views` views' records closes at.
+/// Returns where the record of each view in `views` closes, as the holder delivers it.
 fn closes(harness: &Harness, views: std::ops::Range<usize>) -> Vec<Closed> {
     views
         .map(|view| {
@@ -1570,6 +1640,7 @@ fn a_boundary_owed_at_a_crash_is_delivered_again() {
         let mailbox = harness.mailbox(0);
         harness.script.stage(&mailbox, 0).await;
         harness.script.stage(&mailbox, 1).await;
+
         // Only the second view is proven, so its record's opening places the first view's
         // block before the record closes.
         let histories = harness
@@ -1688,6 +1759,8 @@ fn payment_stream_matches_across_nodes_and_rejects_changed_order_on_restart() {
                 .wait_progress(index, |p| p.acknowledged.get() == expected.len() as u64)
                 .await;
         }
+
+        // A node restarted with a different chain order refuses to open its stores.
         harness.crash(1).await;
         harness.order_without_payments(1);
         assert!(matches!(

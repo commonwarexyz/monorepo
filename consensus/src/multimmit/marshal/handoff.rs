@@ -1,10 +1,10 @@
 //! Durable boundary between two native Marshal segments.
 //!
-//! Persist the verified decision and materialize any selected payment tail onto
-//! disk in bounded memory before offering any part of it. Keep the original
-//! signatures in an immutable record, store only one checksummed digest per
-//! global tail position in a fixed-width blob, and commit progress only after
-//! the complete tail is synced. An empty tail still has one application
+//! A [Handoff] persists the verified decision and writes any selected payment
+//! tail to disk, in bounded memory, before offering any part of it. The original
+//! signatures stay in an immutable record. A fixed-width blob holds one
+//! checksummed digest per global tail position, and progress is committed only
+//! after the complete tail is synced. An empty tail still has one application
 //! boundary.
 
 use super::{
@@ -32,13 +32,23 @@ use core::{future::Future, marker::PhantomData};
 
 /// Version byte leading every persisted progress record.
 const PROGRESS_VERSION: u8 = 1;
+
 /// Version byte leading every persisted tail blob header and slot checksum.
 const TAIL_BLOB_VERSION: u8 = 1;
+
 /// Blob name storing fixed-width payment tail digests for one epoch.
+///
+/// ```text
+/// header:  version | candidate ID | tail length | crc32
+/// slot i:  digest | crc32(version, candidate ID, i, digest)
+/// ```
 const TAIL_BLOB_NAME: &[u8] = b"tail";
-/// Maximum slots buffered in memory during a reverse parent walk (~9 KiB for 32-byte digests).
+
+/// Maximum slots buffered in memory during a reverse parent walk (about 9 KiB for 32-byte
+/// digests).
 const CHUNK_SLOTS: usize = 256;
-/// Safety margin below the runtime blob offset limit (`i64::MAX`) for runtime headers.
+
+/// Bytes reserved below the runtime blob offset limit (`i64::MAX`) for runtime headers.
 const BLOB_HEADER_MARGIN: u64 = 4096;
 
 /// The next obligation across a change of committee. Acknowledge after
@@ -241,8 +251,8 @@ fn build_segments<D: Digest>(candidate: &Candidate<D>) -> Result<Vec<TailSegment
     Ok(segments)
 }
 
-/// Bounded reverse-order buffer accumulating contiguous descending tail slots
-/// before writing one chunk to the tail blob.
+/// Collects up to [CHUNK_SLOTS] contiguous tail slots in descending position
+/// order, filling from the back, and writes them to the tail blob as one chunk.
 struct ChunkBuffer<D: Digest> {
     bytes: Vec<u8>,
     cap_slots: usize,
@@ -295,9 +305,9 @@ impl<D: Digest> ChunkBuffer<D> {
     }
 }
 
-/// Walk every selected payment range backwards in reverse slot order so global
-/// positions descend contiguously from `tail_len - 1` to `0`, writing bounded
-/// chunks and syncing before the caller commits progress.
+/// Walk the selected payment ranges from the last tip down, so global positions
+/// descend contiguously from `tail_len - 1` to `0`. Writes bounded chunks, then
+/// the header, and syncs before the caller commits progress.
 async fn write_tail<H, B, F, Fut>(
     blob: &B,
     candidate: &Candidate<H::Digest>,
@@ -407,8 +417,8 @@ impl<E: Context, D: Digest> Handoff<E, D> {
     /// the complete frozen prefix. Use one stable prefix for all epochs.
     ///
     /// Supply any missing payment tail ancestor headers via `fetch`. Headers
-    /// embedded in the closing proof are used automatically, and after a
-    /// committed handoff restarts `fetch` is never called.
+    /// embedded in the closing proof are used automatically, and reopening a
+    /// committed handoff never calls `fetch`.
     pub async fn open<H, F, Fut>(
         context: E,
         prefix: &str,
@@ -553,7 +563,8 @@ impl<E: Context, D: Digest> Handoff<E, D> {
         self.next
     }
 
-    /// Record the exact application acknowledgement before advancing.
+    /// Record the application's acknowledgement of [Self::pending] before
+    /// advancing. Fails if `item` is not the pending item.
     pub async fn acknowledge(mut self, item: Delivery<D>) -> Result<Self, HandoffError> {
         if self.next != Some(item) {
             return Err(Error::Conflict.into());
@@ -570,7 +581,8 @@ impl<E: Context, D: Digest> Handoff<E, D> {
         Ok(self)
     }
 
-    /// Construct the active protocol only after all boundary acknowledgements.
+    /// Construct the active protocol. Fails with [Error::Missing] until every
+    /// boundary item is acknowledged.
     pub fn activate(&self, opening: Protocol<D>) -> Result<Protocol<D>, Error> {
         if self.pending().is_some() {
             return Err(Error::Missing);

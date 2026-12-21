@@ -3,7 +3,7 @@
 //! A [`Snapshot`] encodes as the schema version, epoch, role, and every durable state field. A
 //! [`DomainEvent`] encodes as the schema version, epoch, cursor, and change. Every value is
 //! self-delimiting and bounded by its decoding config, so the journal record frame is the only
-//! length prefix.
+//! outer length prefix.
 
 use super::{
     BatchId, Change, Cursor, DURABILITY_SCHEMA_VERSION, Discharge, DischargeKind, DomainEvent,
@@ -81,7 +81,7 @@ impl SnapshotCodecConfig {
 /// tag and, in a send batch, its recipient.
 const ARTIFACT_OVERHEAD_BYTES: usize = 16;
 
-/// Most retirement lists one change carries: a finality floor advance retires signing requests
+/// Most retirement lists one change carries. A finality floor advance retires both signing requests
 /// and publications.
 const RETIREMENT_LISTS: usize = 2;
 
@@ -108,8 +108,8 @@ impl DomainEventCodecConfig {
             protocol: profile.codec(),
             max_artifact_bytes: resources.max_artifact_bytes(),
             // A durable batch is either the two timeout messages or a DA-vote run of up to
-            // DA_VOTE_RUN consecutive blocks per producer chain. The cache bound describes total
-            // live residency, not one event.
+            // `DA_VOTE_RUN` consecutive blocks per producer chain. This bounds one event, while
+            // the artifact cache bound covers every live artifact together.
             max_artifacts: {
                 let run = profile.codec().chains().saturating_mul(DA_VOTE_RUN);
                 if run < 2 { 2 } else { run }
@@ -460,7 +460,9 @@ impl<S: Scheme, D: Digest> Read for OutboxEntry<S, D> {
 
     fn read_cfg(buf: &mut impl Buf, config: &Self::Cfg) -> Result<Self, Error> {
         let publication = Publication::read_cfg(buf, config)?;
-        // Each discharge ends one distinct item of the publication.
+
+        // Each discharge ends one distinct item, so a publication has between one discharge and
+        // one per item.
         let items = match &publication {
             Publication::Broadcast(artifacts) => artifacts.len(),
             Publication::Send(requests) => requests.len(),
@@ -562,8 +564,8 @@ impl<S: Scheme, D: Digest> Read for Publication<S, D> {
                 buf,
                 &config.protocol,
             )?)),
-            // A send publishes the votes of one DA-vote signing choice, so it carries a run of
-            // consecutive heights per producer chain, not a single vote per chain.
+            // A send publishes the votes of one DA-vote signing choice. That choice can hold a run
+            // of consecutive heights on each producer chain, so a send takes the batch bound.
             2 => Ok(Self::Send(Vec::read_cfg(buf, &config.batch_cfg())?.into())),
             tag => Err(Error::InvalidEnum(tag)),
         }
@@ -1059,6 +1061,7 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
         let proposal_anchor = Option::read_cfg(buf, &config.event)?;
         let proposal_nullified_through = View::read(buf)?;
         let local = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
+
         // Signing reservations and publications share one outbox bound.
         let signing_reservations: BTreeMap<_, _> = BTreeMap::read_cfg(
             buf,
@@ -1394,6 +1397,8 @@ mod tests {
     #[test]
     fn rejects_unknown_tag_and_trailing_data() {
         let event = context(Change::GenerationAdvanced(Generation::new(9)));
+
+        // An unknown change tag is rejected.
         let mut unknown = event.encode().to_vec();
         let tag = DURABILITY_SCHEMA_VERSION.encode_size() + Epoch::new(7).encode_size() + 8;
         unknown[tag] = u8::MAX;
@@ -1402,6 +1407,7 @@ mod tests {
             Err(Error::InvalidEnum(u8::MAX))
         ));
 
+        // Bytes after a complete event are rejected.
         let mut trailing = event.encode().to_vec();
         trailing.push(0);
         assert!(matches!(
@@ -1409,13 +1415,13 @@ mod tests {
             Err(Error::ExtraData(1))
         ));
 
+        // An unknown schema version is rejected.
         let mut unsupported = event.encode().to_vec();
         unsupported[0] = u8::MAX;
         assert!(matches!(
             Event::decode_cfg(unsupported, &config(4)),
             Err(Error::InvalidEnum(u8::MAX))
         ));
-
         let mut unsupported_version = event.encode().to_vec();
         unsupported_version[0] = DURABILITY_SCHEMA_VERSION.wrapping_add(1);
         assert!(matches!(
@@ -1521,6 +1527,7 @@ mod tests {
 
     #[test]
     fn change_and_effect_tags_are_dense() {
+        // Change tags are dense from zero, and the next tag is rejected.
         let round = Round::new(Epoch::new(7), View::new(3));
         let changes = [
             Change::GenerationAdvanced(Generation::new(9)),
@@ -1566,6 +1573,7 @@ mod tests {
             Err(Error::InvalidEnum(tag)) if tag == next
         ));
 
+        // Effect tags are dense from zero, and the next tag is rejected.
         let effects = [
             DurableEffect::sign(SignRequest::Nullify { round }),
             DurableEffect::broadcast(proof(3)),
@@ -1677,6 +1685,7 @@ mod tests {
         state.exits.insert(View::new(1), proof(1));
         state.exits.insert(View::new(2), proof(2));
         let encoded = snapshot.encode().to_vec();
+
         // Exits encode last: a length prefix, then two equal-size entries in ascending order.
         let entry = View::new(1).encode_size() + proof(1).encode_size();
         let second = encoded.len() - entry;
@@ -1725,7 +1734,7 @@ mod tests {
             7 => Artifact::Nullification(generated(seed)),
             8 => Artifact::Vqc(generated(seed)),
             9 => Artifact::Lqc(generated(seed)),
-            _ => unreachable!("artifact arm is reduced modulo the complete union"),
+            _ => unreachable!("artifact arm must be reduced modulo the complete union"),
         })
     }
 
@@ -1757,7 +1766,7 @@ mod tests {
             5 => SignRequest::Nullify {
                 round: generated(seed),
             },
-            _ => unreachable!("sign-request arm is reduced modulo the complete union"),
+            _ => unreachable!("sign-request arm must be reduced modulo the complete union"),
         }
     }
 
@@ -1835,7 +1844,7 @@ mod tests {
                 ]
                 .into(),
             )),
-            _ => unreachable!("outbox lane is reduced modulo the reachable set"),
+            _ => unreachable!("outbox lane must be reduced modulo the reachable set"),
         }
     }
 
@@ -1882,7 +1891,7 @@ mod tests {
                     retired_signing: retired(),
                     retired_publications: vec![EffectId(seed + 3)],
                 },
-                _ => unreachable!("change arm is reduced modulo the complete union"),
+                _ => unreachable!("change arm must be reduced modulo the complete union"),
             };
             Self::new(Epoch::new(7), cursor, change)
         }
@@ -2055,7 +2064,7 @@ mod tests {
                 let chain = profile
                     .protocol()
                     .producer_chain(signer)
-                    .expect("the DA certificate lane publishes as a producer");
+                    .expect("the DA certificate lane must publish as a producer");
                 let header = conformance_header(seed, chain);
                 let artifact = Arc::new(Artifact::DaCertificate(DaCertificate::new(
                     header,
@@ -2143,7 +2152,7 @@ mod tests {
                 }
                 Publication::Send(requests.into())
             }
-            _ => unreachable!("publication lane is reduced modulo the reachable set"),
+            _ => unreachable!("publication lane must be reduced modulo the reachable set"),
         }
     }
 
@@ -2152,9 +2161,10 @@ mod tests {
         seed: u64,
     ) -> (Profile<Sha256Digest>, Snapshot<FnDsa<V>, Sha256Digest>) {
         let lane = seed % 7;
-        // Every publication lane binds its author. Only the transaction-block and nullification
-        // lanes carry an artifact an observer may broadcast; the timeout, proposal, DA-certificate,
-        // and DA-vote lanes each demand the validator identity that authorizes them.
+
+        // Every publication lane binds its author. An observer may broadcast only the
+        // transaction-block and nullification lanes. The timeout, proposal, DA-certificate, and
+        // DA-vote lanes each need the validator identity that authorizes them.
         let role = if seed % 16 == 1 || lane == 4 {
             Role::Validator(Participant::new(1))
         } else if matches!(lane, 0 | 2) && seed.is_multiple_of(4) {
@@ -2504,6 +2514,7 @@ mod tests {
             ]),
         };
 
+        // A carry within every bound round-trips.
         let encoded = carry.encode();
         assert_eq!(encoded.len(), carry.encode_size());
         let decoded =
@@ -2511,7 +2522,7 @@ mod tests {
                 .unwrap();
         assert_eq!(decoded, carry);
 
-        // Tightened carry_chains rejects > carry_chains.
+        // A `carry_chains` bound below the two encoded chains rejects the carry.
         let mut tight_chains = cfg;
         tight_chains.carry_chains = 1;
         assert!(
@@ -2522,7 +2533,7 @@ mod tests {
             .is_err()
         );
 
-        // Tightened carry_horizon rejects > carry_horizon.
+        // A `carry_horizon` bound below the two heights on chain 0 rejects the carry.
         let mut tight_horizon = cfg;
         tight_horizon.carry_horizon = 1;
         assert!(
@@ -2533,7 +2544,7 @@ mod tests {
             .is_err()
         );
 
-        // Tightened carry_produced rejects > carry_produced.
+        // A `carry_produced` bound below the two produced entries rejects the carry.
         let mut tight_produced = cfg;
         tight_produced.carry_produced = 1;
         assert!(
@@ -2544,7 +2555,8 @@ mod tests {
             .is_err()
         );
 
-        // Zeroed bounds (observer / open-ended / opening) reject non-empty carry and accept empty.
+        // Zero bounds, as for an observer, an open-ended epoch, or an opening epoch, reject a
+        // non-empty carry and accept an empty one.
         let zero_cfg = snapshot_config();
         assert!(
             OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(encoded, &zero_cfg)
@@ -2557,7 +2569,8 @@ mod tests {
             empty
         );
 
-        // Empty inner height map for a chain is rejected (1..=carry_horizon).
+        // A chain with an empty height map is rejected, since each chain holds between one and
+        // `carry_horizon` heights.
         let empty_chain = OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest> {
             choices: BTreeMap::from([(ChainId::new(0), BTreeMap::new())]),
             produced: BTreeMap::new(),
@@ -2567,7 +2580,7 @@ mod tests {
                 .is_err()
         );
 
-        // Invalid ProducedCarry enum tag is rejected.
+        // An unknown `ProducedCarry` tag is rejected.
         let bad_tag = bytes::Bytes::from_static(&[2]);
         assert!(matches!(
             ProducedCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode(bad_tag),

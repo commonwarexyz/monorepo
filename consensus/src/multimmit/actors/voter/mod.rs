@@ -1,8 +1,7 @@
-//! The voter: the runtime around the serial Multimmit core.
+//! The voter runs the synchronous Multimmit core on a dedicated task.
 //!
-//! The voter runs the core on one dedicated task. It admits runtime inputs into the core's
-//! lanes, executes the capabilities each step returns, and reports machine-authorized activity.
-//! It never derives a protocol fact or retires a durable publication on its own authority.
+//! It queues inputs in the core's lanes, executes the capabilities each step returns, and
+//! reports activity. The core decides what to sign and when to retire a publication.
 //!
 //! ```text
 //!     ingress, verifier                                  resolver
@@ -19,19 +18,18 @@
 //!   journal and snapshots         (producers only)             producer chain
 //! ```
 //!
-//! Durability acknowledgements reenter the core through its highest-weight lane in prefix
-//! order, so later staged work never overtakes them. Application and cryptographic work may overlap
-//! a pending sync, while signature-bearing effects wait behind the core's durable exposure floor.
+//! Journal acknowledgements enter the core in prefix order through its highest-weight lane.
+//! Application work and signing can overlap a pending sync. Publishing a local signature
+//! waits for the acknowledgement that covers it.
 //!
 //! # Lifecycle
 //!
-//! - Startup: [`Actor::new`] registers metrics and inbound queues. [`Actor::start`] spawns the voter
-//!   task, which starts the persistence actor, stages the fresh start or recovery, and serves the
-//!   core until its startup barrier is durable. It then seeds the resolver and reports ready.
-//! - Live: each cycle admits the ready inputs, then runs at most one unit of machine work before
-//!   yielding. The chain tasks start on the first process generation.
-//! - Shutdown: the voter stops on runtime shutdown or its first fatal error; its child tasks stop
-//!   with it.
+//! 1. [`Actor::new`] registers metrics and inbound queues. [`Actor::start`] spawns the voter.
+//!    The voter starts persistence and drives the core through the startup or recovery barrier.
+//!    It seeds the resolver and submits the first producer wake before reporting ready.
+//! 2. Each cycle admits ready inputs and runs at most one unit of machine work before yielding.
+//!    The first process generation starts the chain tasks. Later generations reconfigure them.
+//! 3. The voter and its child tasks stop on runtime shutdown, a closed input, or a fatal error.
 
 mod actor;
 mod chain_plane;

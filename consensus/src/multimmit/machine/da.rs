@@ -1,8 +1,8 @@
-//! Data-availability state per producer chain: this node's DA choices, the certified tips and
-//! the certificates offered for them, and producer ancestry.
+//! DA state per producer chain: this node's DA choices, the certified tips and the certificates
+//! offered for them, and producer ancestry.
 //!
 //! A DA choice is this node's one DA vote at one height of one chain, and the choices mirror
-//! durable state. Certificates are offered per block; the earliest verified one becomes the
+//! durable state. Certificates are offered per block. The earliest verified one becomes the
 //! chain's certified tip, and blocks that equivocate at one height keep separate candidates.
 
 use super::{
@@ -37,8 +37,8 @@ pub(crate) struct DaChoice<D: Digest> {
 /// Returns the highest height of a chain whose blocks the engine never verifies again once a DA
 /// certificate retires the chain through `retired`.
 ///
-/// The live voter keeps recent choices for endorsing proposals with older anchors.
-/// Recovery needs only outstanding choices above the certified tip.
+/// The live voter keeps recent choices for endorsing proposals with older anchors. Recovery needs
+/// only outstanding choices above the certified tip.
 pub(crate) const fn released(retired: Height, pipeline_window: u64) -> Height {
     Height::new(retired.get().saturating_sub(pipeline_window))
 }
@@ -83,7 +83,7 @@ struct CertificateCandidate<S: Scheme, D: Digest> {
 /// Certificates offered for one block by artifact, earliest first.
 type CertificateCandidates<S, D> = ObservedList<ArtifactId<D>, CertificateCandidate<S, D>>;
 
-/// Data-availability state for one producer chain.
+/// DA state for one producer chain.
 ///
 /// `local_da_votes` mirrors the durable DA choices. Every other field is derived from admitted
 /// artifacts and durable anchors, so it can be dropped and rebuilt without changing normalized
@@ -91,28 +91,31 @@ type CertificateCandidates<S, D> = ObservedList<ArtifactId<D>, CertificateCandid
 pub(super) struct PerChainDa<S: Scheme, D: Digest> {
     /// This node's DA choices by height, mirroring durable state.
     pub(super) local_da_votes: BTreeMap<Height, DaChoice<D>>,
-    /// Last choice connected by parent hashes to the durable certified tip. An intervening
+    /// The last choice connected by parent hashes to the durable certified tip. An intervening
     /// rival certificate can disconnect old votes without clearing their signing heights.
     voted_tip: BlockRef<D>,
+    /// The greatest height this node has DA-voted or seen certified. New DA votes start above it.
     pub(super) da_safe_through: Height,
+    /// The height through which this chain's state is retired.
     pub(super) data_retired_through: Height,
     /// Reserved DA votes whose signing is in flight, in ascending height order.
     ///
-    /// A chain reserves at most one run at a time; completions consume the queue front in
-    /// order, so the queue is also the expected application sequence.
+    /// A chain reserves at most one run at a time, and completions consume the queue front in
+    /// order. The queue is therefore also the expected application sequence.
     pub(super) pending_da_votes: VecDeque<TransactionBlockHeader<D>>,
+    /// Certified blocks by height, with their certificates once held.
     pub(super) certified: BTreeMap<Height, Certified<S, D>>,
     /// Certificates offered for blocks not yet certified, by height and then block, so blocks
     /// that equivocate at one height keep separate candidates.
     candidates: BTreeMap<Height, BTreeMap<BlockRef<D>, CertificateCandidates<S, D>>>,
     /// The parent each observed header names, by height and then block.
     ancestry: BTreeMap<Height, BTreeMap<BlockRef<D>, BlockRef<D>>>,
-    /// The contiguous eligible DA-vote run this chain's chain plane last offered, lowest height
-    /// first. The machine drains it in its reservation loop and reads it synchronously at vote and
-    /// proposal time as its copy of the plane's eligible frontier.
+    /// The contiguous eligible DA-vote run the chain plane last offered, lowest height first. The
+    /// machine drains it in its reservation loop and reads it synchronously at vote and proposal
+    /// time as its copy of the plane's eligible frontier.
     offered: Vec<Arc<SignedTransactionBlock<S, D>>>,
-    /// The greatest height `offered` reaches, or the certified anchor when empty. A safe lower bound
-    /// on the plane's true frontier, since the machine mints every durable choice.
+    /// The greatest height `offered` reaches, or the certified anchor when empty. It is a safe
+    /// lower bound on the plane's true frontier, since the machine mints every durable choice.
     pub(super) ready_through: Height,
 }
 
@@ -138,12 +141,14 @@ impl<S: Scheme, D: Digest> PerChainDa<S, D> {
         }
     }
 
+    /// Returns whether `header` directly extends `voted_tip`.
     fn extends_tip(&self, header: &TransactionBlockHeader<D>) -> bool {
         header.chain() == self.voted_tip.chain()
             && self.voted_tip.height().get().checked_add(1) == Some(header.height().get())
             && header.parent() == self.voted_tip.digest()
     }
 
+    /// Advances `voted_tip` over the choices that extend it by parent hash.
     fn chase_voted_run(&mut self) {
         while let Some(next) = self.voted_tip.height().get().checked_add(1) {
             let Some(choice) = self.local_da_votes.get(&Height::new(next)) else {
@@ -185,10 +190,11 @@ impl<S: Scheme, D: Digest> PerChainDa<S, D> {
     }
 }
 
-/// Data-availability state for every producer chain, indexed by [`ChainId`].
+/// DA state for every producer chain, indexed by [`ChainId`].
 pub(crate) struct DaState<S: Scheme, D: Digest> {
     /// Each chain's genesis tip, below which nothing is retained.
     pub(super) genesis: Vec<BlockRef<D>>,
+    /// Each chain's DA state.
     pub(super) chains: Vec<PerChainDa<S, D>>,
     /// The chain after the last DA-vote reservation, where round-robin selection resumes.
     next_da_chain: usize,
@@ -231,7 +237,8 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
         Ok(())
     }
 
-    /// Restores the durable DA state used to bound each chain's live suffix.
+    /// Restores each chain's durable certified tip from `tips` and DA safety height from `safe`.
+    /// Together they bound the chain's live suffix.
     pub(crate) fn restore(
         &mut self,
         tips: &[BlockRef<D>],
@@ -275,14 +282,17 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
         chain.certified.retain(|height, certified| {
             *height == genesis || *height > retired || certified.block == block
         });
+
         // A vote reports positions from the leader's anchor, and a leader anchors at the newest
         // certificate it held when it proposed. Certificates keep arriving while the proposal
         // travels, so a voter's own certified floor commonly passes that anchor before it votes.
-        // Choices at or below the floor add no availability, but they are exactly the record a
-        // vote needs to endorse the leader's payloads, so keep one pipelining depth of them.
+        // Choices at or below the floor add no availability, but a vote needs exactly them to
+        // endorse the leader's payloads, so keep one pipeline window of them.
         let kept = released(retired, pipeline_window);
         chain.local_da_votes.retain(|height, _| *height > kept);
-        // The first remaining choice may have been made on a rival branch.
+
+        // The first remaining choice may have been made on a rival branch, so rebuild the voted
+        // run from the new tip.
         chain.voted_tip = block;
         chain.chase_voted_run();
         retire_prefix(&mut chain.candidates, |height| *height <= retired);
@@ -290,6 +300,7 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
         chain
             .pending_da_votes
             .retain(|header| header.height() > retired);
+
         // Only the suffix above the certificate can authorize further DA votes.
         chain.da_safe_through = chain.da_safe_through.max(block.height());
         chain.data_retired_through = retired;
@@ -306,7 +317,7 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
             .collect()
     }
 
-    /// Returns the data-availability certificate this node holds for `block`, if any.
+    /// Returns the DA certificate this node holds for `block`, if any.
     pub(crate) fn held_certificate(&self, block: BlockRef<D>) -> Option<&DaCertificate<S, D>> {
         let certified = self
             .chains
@@ -416,8 +427,8 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
         self.promote_certificate(block)
     }
 
-    /// Returns whether `block` needs no further certificate: a higher height on its chain is
-    /// already certified, or `block` itself holds one.
+    /// Returns whether `block` needs no further certificate, because a higher height on its chain
+    /// is already certified or `block` itself holds one.
     fn certificate_settled(&self, block: BlockRef<D>) -> bool {
         let certified = &self.chains[block.chain().index()].certified;
         certified
@@ -428,6 +439,7 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
             })
     }
 
+    /// Installs the earliest candidate for `block` once it is verified, and discards the rest.
     fn promote_certificate(&mut self, block: BlockRef<D>) -> Result<(), ChainError> {
         let Some(chain) = self.chains.get_mut(block.chain().index()) else {
             return Ok(());
@@ -449,7 +461,7 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
         let certificate = first.value.certificate.clone();
         let candidates = chain
             .take_candidates(block)
-            .expect("certificate candidates were just inspected");
+            .expect("the inspected certificate candidates must still be present");
         for (candidate, _) in candidates.iter() {
             if candidate == selected {
                 continue;
@@ -535,12 +547,16 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
         for header in headers {
             self.insert_choice::<H>(header)?;
         }
-        // Recovered choices arrive in no particular order, so rebuild every prefix once the set
-        // is complete rather than relying on insertion to close each gap in turn.
+
+        // Recovered choices arrive in no particular order, so rebuild each chain's voted run once
+        // the set is complete.
         for chain in &mut self.chains {
             chain.voted_tip = chain.certified[&chain.data_retired_through].block;
             chain.chase_voted_run();
         }
+
+        // Every height above the retired floor through the DA safety height must hold a recovered
+        // choice.
         for chain in &self.chains {
             let first = chain
                 .data_retired_through
@@ -611,10 +627,10 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
 
     /// Records one chain's offered eligible run and frontier reach from its chain plane.
     ///
-    /// This is the sole writer of the offered run the machine reads at vote and proposal time. A
-    /// plane's messages are FIFO, so the machine applies every queued offer before the read; the
-    /// offered run can only lag a plane, never lead it, because the machine alone mints the
-    /// durable choice.
+    /// This is the only writer of the offered run the machine reads at vote and proposal time. A
+    /// plane's messages are FIFO, so the machine applies every queued offer before the read. The
+    /// offered run can lag a plane but never lead it, because the machine alone mints the durable
+    /// choice.
     pub(crate) fn note_da_vote_ready(
         &mut self,
         chain: ChainId,
@@ -638,8 +654,8 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
             .unwrap_or_else(|| self.genesis[index])
     }
 
-    /// Returns one chain's durable DA choices above the anchor, to re-seed a chain plane's
-    /// eligibility read-copy after a restart.
+    /// Returns one chain's retained durable DA choices, to re-seed a chain plane's eligibility
+    /// read-copy after a restart.
     pub(crate) fn chosen_choices(&self, chain: ChainId) -> Vec<DaChoice<D>> {
         self.chains
             .get(chain.index())
@@ -647,17 +663,17 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
             .unwrap_or_default()
     }
 
-    /// Returns the eligible data-availability-vote frontier in round-robin chain order.
+    /// Returns the eligible DA-vote frontier in round-robin chain order.
     ///
-    /// Each chain's chain plane pre-computes its contiguous eligible run off-thread and offers
-    /// it as a `DaVotesOffer`; this drains those offers instead of scanning a block store.
-    /// A chain with a reservation in flight is skipped (one unacknowledged run at a time), and the
-    /// already-voted prefix is filtered so a lagging offer never re-proposes a durable choice. Each
-    /// chain contributes at most `run_limit` consecutive blocks and at most its `credit` (indexed
-    /// by chain), and `limit` bounds the total. A chain without credit is skipped, so its full
-    /// duty family never holds back the votes of another chain.
+    /// Each chain plane computes its contiguous eligible run off-thread and offers it as a
+    /// `DaVotesOffer`, and this drains those offers. A chain with a reservation in flight is
+    /// skipped, so each chain has at most one unacknowledged run. The already-voted prefix is
+    /// filtered, so a lagging offer never re-proposes a durable choice.
     ///
-    /// Also returns whether a chain with an eligible vote was skipped for lack of credit.
+    /// Each chain contributes at most `run_limit` consecutive blocks and at most its `credit`
+    /// (indexed by chain), and `limit` bounds the total. A chain without credit is skipped, so its
+    /// full duty family never holds back the votes of another chain. Also returns whether a chain
+    /// with an eligible vote was skipped for lack of credit.
     pub(super) fn ready_votes(
         &self,
         limit: usize,
@@ -698,8 +714,8 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
 
     /// Returns one chain's offered eligible run above its durable DA-vote frontier, up to `cap`.
     ///
-    /// A delayed run may cross a choice or certificate on another branch. Skip its settled
-    /// prefix, then require the remaining run to extend the current linked choices.
+    /// A delayed run may cross a choice or certificate on another branch. This skips its settled
+    /// prefix and then requires the remaining run to extend the current linked choices.
     fn eligible_offered(
         &self,
         chain: usize,

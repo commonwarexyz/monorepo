@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 #[cfg(test)]
 std::thread_local! {
+    // Parent reads on this thread during the current ancestry walk.
     static PARENT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

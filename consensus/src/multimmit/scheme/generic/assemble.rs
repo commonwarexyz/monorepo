@@ -28,9 +28,9 @@ use std::collections::BTreeSet;
 ///
 /// [`Self::Preverified`] is for inputs already verified individually or batch-verified upstream.
 /// A data-availability certificate or nullification assembled from preverified attestations is
-/// still verified once before it is returned, because a certificate formed from attestations
-/// that verify individually need not verify itself. V-QC and L-QC assembly skips signature
-/// verification in this mode.
+/// still verified once before it is returned, because attestations that each verify can still
+/// form a certificate that does not. V-QC and L-QC assembly skips signature verification in this
+/// mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureVerification {
     /// Verify every input signature before assembling.
@@ -186,9 +186,9 @@ impl<S: Scheme> Generic<S> {
         if error != Error::Signature {
             return Err(error.into());
         }
-        // An empty attribution means every attestation verifies alone while the certificate
-        // does not, which no attestation can cause. Report the failure instead of blaming an
-        // honest signer.
+
+        // An empty attribution means every attestation verifies alone while the certificate does
+        // not. No signer is to blame, so report the signature failure without naming one.
         match self.invalid_da_votes(rng, votes, strategy)? {
             invalid if invalid.is_empty() => Err(Error::Signature.into()),
             invalid => Err(DaRecoveryError::InvalidShares(invalid)),
@@ -259,7 +259,7 @@ impl<S: Scheme> Generic<S> {
         }
     }
 
-    /// Assembles a V-QC from `n-f..=n` complete view messages, verifying each signature.
+    /// Assembles a V-QC from `n - f` to `n` complete view messages, verifying each signature.
     pub fn assemble_vqc<R: CryptoRng, H: Hasher<Digest = D>, D: Digest>(
         &self,
         rng: &mut R,
@@ -277,7 +277,7 @@ impl<S: Scheme> Generic<S> {
     }
 
     mocks_pub! {
-        /// Assembles a V-QC from `n-f..=n` complete view messages.
+        /// Assembles a V-QC from `n - f` to `n` complete view messages.
         fn assemble_vqc_with<R: CryptoRng, H: Hasher<Digest = D>, D: Digest>(
             &self,
             rng: &mut R,
@@ -356,7 +356,7 @@ impl<S: Scheme> Generic<S> {
         }
     }
 
-    /// Assembles an L-QC from exactly `n-f` votes for one leader, verifying each signature.
+    /// Assembles an L-QC from exactly `n - f` votes for one leader, verifying each signature.
     pub fn assemble_lqc<R: CryptoRng, H: Hasher<Digest = D>, D: Digest>(
         &self,
         rng: &mut R,
@@ -374,7 +374,7 @@ impl<S: Scheme> Generic<S> {
     }
 
     mocks_pub! {
-        /// Assembles an L-QC from exactly `n-f` votes for one leader.
+        /// Assembles an L-QC from exactly `n - f` votes for one leader.
         fn assemble_lqc_with<R: CryptoRng, H: Hasher<Digest = D>, D: Digest>(
             &self,
             rng: &mut R,

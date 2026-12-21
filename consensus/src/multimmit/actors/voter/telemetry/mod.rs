@@ -37,10 +37,12 @@ use std::{
 use tracing::{Span, info_span};
 use vote_build::VoteBuildTrace;
 
-/// Span that owns this work and the root that records its terminal error.
+/// The trace context that follows one piece of work.
 #[derive(Clone)]
 pub(crate) struct TraceContext {
+    /// The span that owns this work.
     pub(crate) span: Span,
+    /// The root span that records this work's terminal error.
     pub(crate) root: Span,
     /// The source and kind of the view proof an input carries, for its admission metric.
     pub(crate) view_proof: Option<(ViewProofSource, ViewProofKind)>,
@@ -82,17 +84,22 @@ pub(crate) struct Telemetry<D: Digest> {
     pub(crate) metrics: Metrics,
     /// The span of this node's in-flight vote-body pass.
     pub(crate) vote_build: VoteBuildTrace,
+    /// The epoch every root span belongs to.
     epoch: Epoch,
+    /// The view [`Self::round_span`] belongs to.
     round_view: View,
+    /// The current view's root span.
     round_span: Span,
+    /// When this replica entered each view above the retired floor.
     view_started_at: BTreeMap<View, SystemTime>,
     /// First network observation per transaction block, consumed by DA-vote signing.
     arrivals: BlockArrivals<D>,
+    /// Detects a local producer stuck at its DA pipeline limit.
     stall: ProducerStallMonitor,
 }
 
 impl<D: Digest> Telemetry<D> {
-    /// Starts telemetry in `view`; `entered_at` is when the view began, unknown after recovery.
+    /// Starts telemetry in `view`. `entered_at` is when the view began, or `None` after recovery.
     pub(crate) fn new(
         metrics: Metrics,
         epoch: Epoch,
@@ -126,9 +133,10 @@ impl<D: Digest> Telemetry<D> {
         if view == self.round_view {
             return;
         }
-        // A view's latency is the wall time between entering and leaving it, measured at the
-        // transition itself: durability acknowledgement lags application, so observing at the
-        // barrier would measure the sync pipeline instead of the view.
+
+        // A view's latency is the wall time between entering and leaving it, observed when the
+        // view changes. Durability acknowledgement lags that change, so observing at the barrier
+        // would also count the sync pipeline.
         if let Some(started_at) = self.view_started_at.get(&self.round_view) {
             self.metrics.round_latency.observe_between(*started_at, now);
         }
@@ -233,11 +241,10 @@ impl<D: Digest> Telemetry<D> {
         progress.view
     }
 
-    /// Exports per-chain finality plus aggregate floors for the remaining chain heights.
+    /// Exports per-chain finality and aggregate gauges over all producer chains.
     ///
-    /// The per-chain family scales with the validator count, so only the value that localizes a
-    /// single stalled chain stays per chain. Certification, DA, and dissemination report their
-    /// slowest chain instead.
+    /// Only finality is exported per chain, as [`metrics::ChainMetrics`] explains. Certification,
+    /// DA, and dissemination export the height of their slowest chain.
     pub(crate) fn update_chains<H: Hasher<Digest = D>, S: Scheme>(
         &self,
         machine: &CoreState<H, S>,
@@ -312,7 +319,7 @@ impl<D: Digest> Telemetry<D> {
 
     /// Records ingest-to-DA-vote latency for a block first observed on the network.
     ///
-    /// Locally produced blocks never enter the arrival window and are skipped.
+    /// Blocks without a recorded arrival, such as locally produced ones, are skipped.
     pub(crate) fn observe_da_vote_latency<H: Hasher<Digest = D>>(
         &mut self,
         header: &TransactionBlockHeader<D>,

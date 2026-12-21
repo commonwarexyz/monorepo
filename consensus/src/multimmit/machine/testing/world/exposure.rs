@@ -1,6 +1,7 @@
-//! Check what a peer or reporter can see against the replica's journal prefix.
-//! Rebuild the local contribution from the public vote transcript, independently
-//! of the reducer's artifact cache and release policy.
+//! Checks of what a peer or reporter can see against the replica's journal prefix.
+//!
+//! The checks rebuild the local contribution from the public vote transcript, independently of
+//! the reducer's artifact cache and release policy.
 
 use super::{DaVote, Digest, FnDsa, Replica, SignatureSlot, role_attestation, sign};
 use crate::{
@@ -15,6 +16,7 @@ use crate::{
 use commonware_cryptography::Sha256;
 
 impl Replica {
+    /// Checks every artifact and receipt the reporter received against the durable journal.
     pub(super) fn check_reports(&mut self, activities: &[Activity<FnDsa, Digest>]) {
         for activity in activities {
             match activity {
@@ -32,18 +34,19 @@ impl Replica {
         }
     }
 
+    /// Checks a certificate forwarded directly to peers.
     pub(super) fn check_forward(&mut self, artifact: &Artifact<FnDsa, Digest>) {
         let Artifact::DaCertificate(certificate) = artifact else {
-            panic!("only unplaced certificates use direct forwarding")
+            panic!("direct forwarding must carry only unplaced DA certificates")
         };
         let profile = self.driver.runner.profile();
         let Role::Validator(local) = profile.role() else {
-            unreachable!("World drives validators")
+            unreachable!("world replicas must be validators")
         };
         assert_ne!(
             profile.protocol().producer(certificate.header().chain()),
             Some(local),
-            "producer bypassed durable publication"
+            "a producer must publish its own certificate durably"
         );
 
         // Symbolic certificates carry placeholder signatures. Check any matching
@@ -64,10 +67,12 @@ impl Replica {
         }
     }
 
+    /// Checks that the local signature `artifact` carries or implies was durable before it
+    /// became visible.
     pub(super) fn expose(&mut self, artifact: &Artifact<FnDsa, Digest>) {
         let profile = self.driver.runner.profile();
         let Role::Validator(local) = profile.role() else {
-            unreachable!("World drives validators")
+            unreachable!("world replicas must be validators")
         };
         let codec = profile.codec();
         let contribution = match artifact {
@@ -106,7 +111,8 @@ impl Replica {
                 };
                 SignRequest::Vote(vote)
             }
-            // World obtains threshold nullifications from its peer resolver.
+
+            // The peer resolver supplies complete nullifications.
             Artifact::Nullification(_) => return,
             _ => {
                 if artifact.signer() == Some(local) {
@@ -118,6 +124,7 @@ impl Replica {
         self.check_signature(local, &sign(&contribution, usize::from(local)));
     }
 
+    /// Checks that a producer certificate, or a higher one on its chain, was durably recorded.
     fn check_certificate(&self, certificate: &DaCertificate<FnDsa, Digest>) {
         let header = certificate.header();
         let durable = self.driver.acknowledged_cursor;
@@ -127,7 +134,7 @@ impl Replica {
                     return false;
                 };
                 let Artifact::DaCertificate(recorded) = artifact.as_ref() else {
-                    unreachable!("certificate advance")
+                    unreachable!("a DA certificate advance must record a DA certificate")
                 };
                 let recorded = recorded.header();
                 event.cursor() <= durable
@@ -135,10 +142,12 @@ impl Replica {
                         || (recorded.chain() == header.chain()
                             && recorded.height() > header.height()))
             }),
-            "producer certificate escaped before its record was durable"
+            "a producer certificate must not escape before its record is durable"
         );
     }
 
+    /// Checks that a local signature was covered by an acknowledged barrier and that each
+    /// signing slot exposes at most one signature.
     fn check_signature(&mut self, local: Participant, artifact: &Artifact<FnDsa, Digest>) {
         let slot = match artifact {
             Artifact::TransactionBlock(block) => {
@@ -151,14 +160,14 @@ impl Replica {
             Artifact::Vote(vote) => SignatureSlot::Stance(vote.view()),
             Artifact::NoVote(vote) => SignatureSlot::Stance(vote.view()),
             Artifact::Nullify(vote) => SignatureSlot::Nullify(vote.view()),
-            _ => unreachable!("only individual signatures have signing slots"),
+            _ => unreachable!("a checked signature must be an individual signature"),
         };
         let id = artifact.id::<Sha256>();
         let oracle = &mut self.signature_oracle;
         let Some(origin) = oracle.signing_events.get(&id) else {
             assert!(
                 oracle.externally_injected.contains(&id),
-                "same-key artifact {id:?} was neither locally signed nor fixture-injected"
+                "same-key artifact {id:?} must be locally signed or fixture-injected"
             );
             return;
         };
@@ -167,7 +176,7 @@ impl Replica {
         assert!(origin.event_cursor <= origin.covering_cursor);
         assert!(
             origin.covering_cursor <= self.driver.acknowledged_cursor,
-            "signature escaped before its covering barrier: {id:?} at {:?}, acknowledged {:?}",
+            "a signature must not escape before its covering barrier: {id:?} at {:?}, acknowledged {:?}",
             origin.covering_cursor,
             self.driver.acknowledged_cursor
         );
@@ -176,6 +185,7 @@ impl Replica {
     }
 }
 
+/// Returns the body `local` voted for among `votes`.
 fn local_vote(
     local: Participant,
     mut votes: impl Iterator<Item = (Participant, VoteBody<Digest>)>,

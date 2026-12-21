@@ -9,12 +9,12 @@
 //! 5. Ask the application to verify every recovered payload (the custody fence).
 //! 6. Compact a suffix of at least one checkpoint interval into a new checkpoint.
 //!
-//! Compaction makes the recovered state the new base, so it must follow the custody fence. One
-//! entry point makes that order structural rather than a convention every caller repeats.
+//! Compaction makes the recovered state the new base, so it must follow the custody fence.
+//! [`recover`] runs every step, so callers get this order without repeating it.
 //!
 //! # Fresh start
 //!
-//! A node with no durable checkpoint and an empty journal starts fresh; otherwise it recovers
+//! A node with no durable checkpoint and an empty journal starts fresh. Otherwise it recovers
 //! from its newest complete checkpoint and contiguous journal suffix. A validator deployment may
 //! use the fresh path only with a never-active epoch key and a new partition prefix. A trusted
 //! epoch checkpoint describes public history. It cannot recover a validator's private choices
@@ -49,7 +49,7 @@ use std::{
 };
 use tracing::{Instrument as _, field::Empty, info_span};
 
-/// Joins an engine's partition prefix and the name of each store it owns.
+/// Infix between an engine's partition prefix and the name of each store it owns.
 const PARTITION_SUFFIX: &str = "machine";
 
 /// The storage partitions an engine owns under its prefix.
@@ -85,7 +85,7 @@ pub struct CoreInitializationError(CoreError);
 /// A failure to open an engine: an invalid configuration, or fatal storage recovery.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
-    /// The old partition was sealed for transfer and can no longer sign.
+    /// The partition was sealed for transfer and cannot sign.
     #[error("signing partition has been sealed")]
     Sealed,
     /// Sealing must finish an unsigned producer reservation with the original signer.
@@ -97,7 +97,7 @@ pub enum OpenError {
     /// The durable signing-authority marker could not be read or written.
     #[error("signing authority storage failed: {0}")]
     Authority(#[from] commonware_storage::metadata::Error),
-    /// The configuration is invalid; no storage was touched.
+    /// The configuration is invalid, and no storage was touched.
     #[error("invalid configuration: {0}")]
     Config(#[from] ConfigError),
     /// The safety journal failed to open, replay, or prune.
@@ -243,6 +243,7 @@ where
         config.page_cache,
     )
     .await?;
+
     // A fresh machine depends on no recovered payload, so the fence passes trivially.
     verify_recovered_payloads(
         automaton,
@@ -294,6 +295,7 @@ where
     if restored.replayed.is_some() {
         verify_retained_artifacts(scheme, strategy, context, &restored.core).await?;
     }
+
     // A fresh start has no checkpoint, so it never prunes.
     let journal = if has_checkpoint {
         prune_covered(journal, suffix_section).await?
@@ -335,8 +337,9 @@ struct Restored<H: Hasher, S: Scheme> {
     pub(crate) replayed: Option<u64>,
 }
 
-/// Recover the same verified, acknowledged cut as startup, without launching the engine.
-/// An unused signing partition has no private history to export.
+/// Recovers the same verified, acknowledged cut as startup without launching the engine.
+///
+/// Returns `None` for an unused signing partition, since it has no private history to export.
 pub(crate) async fn load_final_snapshot<E, H, S>(
     context: &mut E,
     profile: Profile<H::Digest>,
@@ -371,7 +374,7 @@ where
 
 /// Streams the journal suffix into the machine restored from `checkpoint`.
 ///
-/// Without a checkpoint the suffix replays over the genesis cut, which puts the machine in
+/// Without a checkpoint the suffix replays over the genesis cut. That puts the machine in
 /// recovery mode the same way a checkpoint does. With neither a checkpoint nor a journal record,
 /// the machine starts fresh.
 async fn replay_journal<E, H, S>(
@@ -422,7 +425,8 @@ where
             Ok::<_, OpenError>(())
         }
         .await;
-        // Record the counts before propagating a failure: they locate the rejected record.
+
+        // Record the counts before propagating a failure, since they locate the rejected record.
         span.record("records", records.traced());
         span.record("events", events.traced());
         replay?;
@@ -618,7 +622,7 @@ mod tests {
                     continue;
                 }
                 CoreTurn::Idle if observed.is_none() => break,
-                CoreTurn::Idle => panic!("the core idled before observing the fixture"),
+                CoreTurn::Idle => panic!("the core must observe the fixture before idling"),
             };
             for capability in capabilities {
                 match capability {
@@ -657,7 +661,7 @@ mod tests {
         let snapshot = core
             .machine()
             .checkpoint_cut()
-            .expect("the driven core is quiescent");
+            .expect("the driven core must be quiescent");
         (snapshot, id)
     }
 
@@ -669,10 +673,11 @@ mod tests {
             .retained_artifacts()
             .filter(|artifact| artifact.id::<Sha256>() == id)
             .count();
+
         // The forwarded set, the view's exit, and the forwarding publication each hold it.
         assert!(
             held >= 2,
-            "the certificate has several durable holders: {held}"
+            "the certificate must have several durable holders: {held}"
         );
 
         // The verified set holds the certificate once and every other retained artifact once.
@@ -694,6 +699,9 @@ mod tests {
         DeterministicRunner::default().start(|context| async move {
             let committee = Committee::<FnDsa>::builder(83, 6).build();
             let (snapshot, _) = snapshot_with_exit(&committee);
+
+            // Store a checkpoint that retains the exit certificate, then recover it under the
+            // committee that signed it.
             let config = observer_config(&committee, "exit");
             let (store, _) = SnapshotStore::open(
                 context.child("write"),
@@ -764,6 +772,7 @@ mod tests {
     #[test_traced]
     fn recovered_payload_verification_is_bounded_and_unordered() {
         DeterministicRunner::timed(Duration::from_secs(1)).start(|context| async move {
+            // An empty set verifies without any application call.
             let application = MockApplication::new();
             verify_recovered_payloads(&application, Vec::new(), NZUsize!(2))
                 .await
@@ -771,6 +780,8 @@ mod tests {
             let log = application.log();
             assert!(log.lock().verifications.is_empty());
 
+            // With a bound of two, the third verification starts only once another finishes, in
+            // any order.
             let mut gates = application.gate_verifications(3);
             let payload_context = Context::new(
                 Epoch::new(1),
@@ -811,6 +822,8 @@ mod tests {
             )
             .unwrap();
             let commitment = Sha256::hash(&[b"payload"]);
+
+            // A rejected or dropped verdict fails recovery.
             for result in [Some(false), None] {
                 let application = MockApplication::builder().verify_result(result).build();
                 let failure = verify_recovered_payloads(
@@ -819,10 +832,11 @@ mod tests {
                     NZUsize!(8),
                 )
                 .await
-                .expect_err("recovery cannot continue without application verification");
+                .expect_err("recovery must fail without application verification");
                 assert!(matches!(failure, OpenError::RecoveredPayloadUnverified));
             }
 
+            // A failing verdict ends recovery while a sibling verification is still pending.
             for result in [Some(false), None] {
                 let application = MockApplication::builder().verify_result(result).build();
                 let mut pending = application.gate_verification();
@@ -842,10 +856,10 @@ mod tests {
                 pending.wait_started().await;
                 let failure = select! {
                     result = check => result
-                        .expect("recovery verification task runs")
+                        .expect("recovery verification task must run")
                         .expect_err("one terminal sibling must fail payload verification"),
                     () = context.sleep(Duration::from_millis(100)) => {
-                        panic!("a pending sibling hid a terminal payload-verification verdict");
+                        panic!("a pending sibling must not hide a terminal verdict");
                     },
                 };
                 assert!(matches!(failure, OpenError::RecoveredPayloadUnverified));

@@ -1,5 +1,7 @@
-//! Competing closing quorums, successor selection and durable payment delivery.
-//! Model the cut from each signer's explicit choices, before encoding any reports.
+//! Fuzzes competing closing quorums, successor selection, and durable payment delivery.
+//!
+//! The oracle models each cut from the heights every signer chose to report, before any
+//! report is encoded.
 
 use crate::{
     Epochable as _,
@@ -33,10 +35,12 @@ use std::{collections::BTreeMap, sync::Arc};
 type Roster = Committee<FnDsa>;
 type Header = TransactionBlockHeader<D>;
 
-/// Both quorums use the same six signed votes. The producer can conceal its
-/// certificate and lie in its own report, but four honest receipt signers
-/// will report at least the receipted height.
+/// Builds two closing candidates from the same six signed votes, each omitting a different vote.
+///
+/// The producer can withhold its certificate and report a rival branch. Four other receipt
+/// signers still report at least the receipted height, so both candidates cover it.
 fn endings(c: &Roster, schedule: &mut ByteSchedule<'_>) -> ([Arc<Candidate<D>>; 2], Vec<Header>) {
+    // Build a payment chain of one to four headers.
     let genesis = c.config.genesis();
     let initial = genesis.tips()[0];
     let mut parent = initial;
@@ -57,6 +61,7 @@ fn endings(c: &Roster, schedule: &mut ByteSchedule<'_>) -> ([Arc<Candidate<D>>; 
         })
         .collect();
 
+    // When `paid > 0`, every signer except the outsider signs a receipt for height `paid`.
     let mut rng = test_rng();
     let paid = schedule.index() % (depth + 1);
     let outsider = 1 + schedule.index() % 5;
@@ -72,6 +77,8 @@ fn endings(c: &Roster, schedule: &mut ByteSchedule<'_>) -> ([Arc<Candidate<D>>; 
         assert!(c.verifier.verify_receipt(&mut rng, &receipt, &Sequential));
     }
 
+    // Every signer reports a varying prefix. Receipt signers other than the producer report at
+    // least the receipted height.
     let block = leader(c, 5 + u64::from(schedule.byte() % 4));
     let subject = DigestedLeader::new::<Sha256>(&block);
     let mut support = [0; 6];
@@ -97,6 +104,8 @@ fn endings(c: &Roster, schedule: &mut ByteSchedule<'_>) -> ([Arc<Candidate<D>>; 
                 .unwrap(),
         );
     }
+
+    // Each candidate omits a different vote and must match the modeled cut.
     let mut omitted = [0, 1, 2, 3, 4, 5];
     schedule.shuffle(&mut omitted);
     let candidates = [omitted[0], omitted[1]].map(|skip| {
@@ -111,6 +120,7 @@ fn endings(c: &Roster, schedule: &mut ByteSchedule<'_>) -> ([Arc<Candidate<D>>; 
                 .unwrap()
                 .finish()
                 .unwrap();
+
         // n = 6, f = 1. A height needs three distinct reports in the chosen five.
         let length = (1..=depth)
             .take_while(|height| {
@@ -135,6 +145,10 @@ fn endings(c: &Roster, schedule: &mut ByteSchedule<'_>) -> ([Arc<Candidate<D>>; 
     (candidates, headers)
 }
 
+/// Selects the first candidate in the successor and returns a follower that acquired it.
+///
+/// The opener holds both candidates. The follower starts with only the other one and can
+/// select only after it acquires the winner.
 async fn select_ending(
     context: &deterministic::Context,
     old: &Roster,
@@ -150,6 +164,9 @@ async fn select_ending(
             .open_successor(request.sources(), prior.clone(), held, |_| true)
             .unwrap()
     };
+
+    // A successor L-QC from the opener selects the winner, so the request rejects the other
+    // candidate.
     let [winner, other] = candidates;
     let opening = open(candidates);
     let mut follower = open(std::slice::from_ref(other));
@@ -175,6 +192,8 @@ async fn select_ending(
             &Sequential,
         )
         .unwrap();
+
+    // The follower cannot select before it holds the winner.
     let select = |protocol: &Protocol<D>| {
         Selected::verify::<Sha256, _>(
             protocol,
@@ -185,6 +204,7 @@ async fn select_ending(
         )
     };
     assert!(select(&follower).is_err());
+
     // Losing the process before acquisition finishes must not consume the
     // request or change the node's first proposal preference.
     let bootstrap = || request.bootstrap(context.child("acquire"), "follower");
@@ -201,6 +221,8 @@ async fn select_ending(
         held = bootstrap().await.unwrap();
         assert_eq!(held.needed(&hint).await.unwrap(), Some(winner.id()));
     }
+
+    // After acquiring the winner, the follower selects it with the opener's checkpoint.
     held.remember(winner).await.unwrap();
     assert_eq!(held.needed(&hint).await.unwrap(), None);
     assert_eq!(held.held().unwrap(), &[other.id(), winner.id()]);
@@ -219,6 +241,7 @@ async fn select_ending(
     (follower, selected)
 }
 
+/// Runs one to four epoch handoffs, crashing the payment handoff at a varying delivery.
 pub(crate) fn exercise(input: &[u8]) {
     let mut schedule = ByteSchedule::cycling(input);
     let hops = 1 + schedule.index() % 4;
@@ -227,6 +250,8 @@ pub(crate) fn exercise(input: &[u8]) {
         let mut last_seen = BTreeMap::new();
         let mut index = 0;
         for epoch in 1..=hops {
+            // Close the old epoch with competing candidates. The next roster may reuse the old
+            // keys.
             let (candidates, headers) = endings(&old, &mut schedule);
             for key in &old.identities {
                 last_seen.insert(key.clone(), old.config.epoch());
@@ -246,6 +271,9 @@ pub(crate) fn exercise(input: &[u8]) {
             );
             let (follower, selected) =
                 select_ending(&context, &old, &next, prior, &candidates, &mut schedule).await;
+
+            // Deliver the winner's payment suffix and end marker. The handoff drops once at a
+            // varying item and resumes from storage.
             let winner = &candidates[0];
             let frozen = OutputIndex::new(index);
             let reopen = || {
@@ -254,7 +282,9 @@ pub(crate) fn exercise(input: &[u8]) {
                     "payments",
                     selected.clone(),
                     frozen,
-                    |_| async { unreachable!("all paths were included in the reports") },
+                    |_| async {
+                        unreachable!("every payment path must be embedded in the reports")
+                    },
                 )
             };
             let mut link = reopen().await.unwrap();
@@ -281,6 +311,9 @@ pub(crate) fn exercise(input: &[u8]) {
                 }
                 link = link.acknowledge(item).await.unwrap();
             }
+
+            // A reopened handoff has nothing pending. The activated successor and a checkpoint
+            // resume agree on the start index, predecessor, and genesis.
             drop(link);
             let link = reopen().await.unwrap();
             assert_eq!(link.pending(), None);

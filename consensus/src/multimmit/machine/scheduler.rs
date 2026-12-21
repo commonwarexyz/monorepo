@@ -15,6 +15,7 @@ pub(crate) enum ProtocolComponent {
 impl ProtocolComponent {
     /// The number of components.
     pub(crate) const COUNT: usize = 3;
+
     /// Every component, in wake order.
     pub(crate) const ALL: [Self; Self::COUNT] = [Self::Finality, Self::View, Self::Da];
 }
@@ -30,11 +31,12 @@ pub(crate) enum WorkKey {
     Drive(ProtocolComponent),
 }
 
-/// Effect keys reserved up front; larger outbox limits grow the queues on demand.
+/// The most effect keys the ready queue reserves up front. A larger outbox limit grows the queue on
+/// demand.
 const MAX_PREALLOCATED_EFFECTS: usize = 1 << 16;
 
-/// A FIFO with one key per runnable job. Component and crypto wakeups coalesce
-/// here. The pending signing map controls admission of individual effect keys.
+/// A FIFO with one key per runnable job. Component and crypto wakeups coalesce here. The pending
+/// signing map controls admission of individual effect keys.
 pub(crate) struct Scheduler {
     ready: VecDeque<WorkKey>,
     crypto_queued: bool,
@@ -44,6 +46,7 @@ pub(crate) struct Scheduler {
 impl Scheduler {
     pub(crate) fn new(max_complete_effects: usize) -> Self {
         let effects = max_complete_effects.min(MAX_PREALLOCATED_EFFECTS);
+
         // One ready key per queued effect, plus the crypto key and one key per component.
         Self {
             ready: VecDeque::with_capacity(effects + ProtocolComponent::ALL.len() + 1),
@@ -52,7 +55,7 @@ impl Scheduler {
         }
     }
 
-    /// Queues `key` at the tail coalescing shared wakeups.
+    /// Queues `key` at the tail. A component or crypto key that is already queued keeps its place.
     pub(crate) fn enqueue(&mut self, key: WorkKey) {
         if !self.mark_queued(key) {
             return;
@@ -60,7 +63,8 @@ impl Scheduler {
         self.ready.push_back(key);
     }
 
-    /// Queues `key` ahead of other ready work coalescing shared wakeups.
+    /// Queues `key` ahead of other ready work. A component or crypto key that is already queued
+    /// keeps its place.
     pub(crate) fn enqueue_front(&mut self, key: WorkKey) {
         if !self.mark_queued(key) {
             return;
@@ -68,7 +72,7 @@ impl Scheduler {
         self.ready.push_front(key);
     }
 
-    /// Wakes every protocol component without creating a second component queue.
+    /// Wakes every protocol component through the shared ready queue.
     pub(crate) fn enqueue_components(&mut self) {
         for component in ProtocolComponent::ALL {
             self.enqueue(WorkKey::Drive(component));
@@ -109,7 +113,7 @@ impl Scheduler {
         }
     }
 
-    /// Number of runnable keys, including coalesced component wakeups.
+    /// Returns the number of ready keys. A coalesced component or crypto wakeup counts once.
     pub(crate) fn len(&self) -> usize {
         self.ready.len()
     }
@@ -149,7 +153,7 @@ impl Budget {
         self.0 as usize
     }
 
-    /// Spends `units` and returns whether they fit; spends nothing when they do not.
+    /// Spends `units` if they fit in the remaining budget, and returns whether they did.
     pub(crate) fn try_spend(&mut self, units: usize) -> bool {
         let Some(remaining) = u32::try_from(units)
             .ok()
@@ -184,7 +188,7 @@ pub(crate) struct ServiceCycle {
 pub(crate) enum ServiceError {
     /// The lane has spent its weighted credit for this cycle.
     LaneExhausted,
-    /// The cycle has spent its core budget; the voter must yield to the runtime.
+    /// The cycle has spent its core budget, so the voter must yield to the runtime.
     CoreBudgetExhausted,
     /// The transition cost does not fit a `u32` credit count.
     CostOverflow,
@@ -229,7 +233,7 @@ impl Default for ServiceCycle {
     }
 }
 
-/// Cursor for component and per-chain fairness.
+/// A round-robin cursor that serves ready components or chains in turn.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FairCursor {
     next: usize,
@@ -240,6 +244,8 @@ impl FairCursor {
         Self { next: 0 }
     }
 
+    /// Returns the first ready index at or after the cursor, wrapping around, and moves the cursor
+    /// past it.
     pub(crate) fn select(&mut self, ready: &[bool]) -> Option<usize> {
         if ready.is_empty() {
             return None;
@@ -264,6 +270,7 @@ impl Default for FairCursor {
 impl Lane {
     /// The number of lanes.
     pub(crate) const COUNT: usize = 5;
+
     /// Every lane, in service order.
     pub(crate) const ALL: [Self; Self::COUNT] = [
         Self::PersistenceCompletion,
@@ -292,8 +299,8 @@ impl Lane {
     /// Returns whether a peer, rather than the machine itself, chooses this lane's payload sizes.
     ///
     /// Only these lanes need a byte ceiling. Every other lane carries completions of work the
-    /// machine issued and already counted, so a byte budget there bounds nothing the item ceiling
-    /// does not, while making an over-count in a completion payload fatal to the voter.
+    /// machine issued and already counted. A byte budget there would add no bound beyond the item
+    /// ceiling, and it would make an over-counted completion payload fatal to the voter.
     pub(crate) const fn peer_supplied(self) -> bool {
         matches!(self, Self::ResolverResult | Self::PeerObservation)
     }

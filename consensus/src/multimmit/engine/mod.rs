@@ -1,18 +1,18 @@
 //! Compose and run Multimmit's actors for one epoch.
 //!
-//! [`Engine::open`] validates the configuration and derives this node's profile from it before
-//! touching storage, recovers durable state, and builds the ingress, verifier, voter, and resolver
-//! actors with their channels, without spawning anything. [`Engine::start`] spawns them over the
-//! four network [`Planes`] and returns a [`Running`] handle. Readiness resolves only after the
-//! voter's first durability barrier is acknowledged and its initial producer wake is submitted. Any
-//! mandatory actor exit stops the whole engine; joining the engine's root task is the only evidence
-//! that its children stopped and its signing material was dropped.
+//! [`Engine::open`] checks the static configuration before touching storage. For a finite or
+//! successor epoch, it also checks the node's signing history before recovery. It builds the
+//! actors and their channels once recovery succeeds. [`Engine::start`] spawns the actors on the
+//! four network [`Planes`] and returns a [`Running`] handle.
 //!
-//! Recovery reverifies payloads before consensus authority returns: for every recovered
-//! `(Context, payload digest)` whose custody still backs producer-dependent authority, the engine
-//! completes `Automaton::verify` before any actor, timer, or publication starts. Once every call
-//! returns `true`, the core starts a new process generation and reissues its live durable
-//! obligations.
+//! The engine is ready once the journal acknowledges startup or recovery and the voter submits
+//! the initial producer wake. If a required actor exits, the engine stops. Join the root task
+//! to confirm that its children have stopped and dropped their signing material.
+//!
+//! Recovery checks custody of every payload still needed for signing or publication. Before
+//! starting any actor, the engine waits for `Automaton::verify` to return `true` for each distinct
+//! `(Context, payload digest)`. The core reissues outstanding work once the journal acknowledges
+//! the new process generation.
 
 use crate::{
     Automaton, Epochable as _, Relay, Reporter,
@@ -46,12 +46,10 @@ use std::{
 };
 use tracing::{debug, info};
 
-/// Durable journal events between machine checkpoints.
+/// A checkpoint is due once the journal acknowledges this many events since the last cut.
 ///
-/// A checkpoint writes a new Base, the snapshot that replay starts from. One Base per full
-/// journal section lets compaction prune whole blobs on their natural boundary instead of
-/// churning a fresh blob every few dozen events, and replaying a worst-case suffix of this size
-/// costs low tens of milliseconds.
+/// Outstanding batches drain before the cut, so recovery can replay more than one interval.
+/// Rolling the journal at the cut lets the node prune whole sections once the snapshot is durable.
 const CHECKPOINT_INTERVAL: NonZeroU64 = NZU64!(4096);
 
 /// Returns the thread count a view-critical execution pool needs for a committee of
@@ -60,13 +58,13 @@ const CHECKPOINT_INTERVAL: NonZeroU64 = NZU64!(4096);
 /// The floor keeps the two view-critical crypto classes, one signing job and one certificate
 /// assembly, from waiting on each other.
 pub fn critical_threads(participants: usize) -> NonZeroUsize {
-    NonZeroUsize::new((participants / 8).max(2)).expect("the floor is non-zero")
+    NonZeroUsize::new((participants / 8).max(2)).expect("the thread count must be non-zero")
 }
 
 /// Derives how many recovered payloads the application verifies concurrently at startup.
 fn inflight_application<D: Digest>(profile: &Profile<D>) -> NonZeroUsize {
     NonZeroUsize::new(validation_capacity(profile))
-        .expect("validated profile has at least one producer-chain position")
+        .expect("validated profile must have at least one producer-chain position")
 }
 
 /// Configuration for one Multimmit engine.
@@ -74,7 +72,7 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     /// Cryptographic material for the epoch, holding the
     /// [`Parameters`](crate::multimmit::config::Parameters) the engine runs under.
     ///
-    /// A signer runs the engine as the validator it holds keys for; a verifier runs it as an
+    /// A signer runs the engine as the validator it holds keys for. A verifier runs it as an
     /// observer.
     pub scheme: Generic<S>,
     /// Validated starting facts, including any acquired predecessor candidates.
@@ -83,23 +81,25 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     pub tuning: Tuning,
     /// Application commitment construction and validation.
     ///
-    /// Returning a commitment from `propose` or accepting one in `verify` promises
-    /// durable custody. The application must be able to reconstruct the payload and
-    /// its required ancestry after a crash and verify the same context again. Keep
-    /// them until `Activity::CertificateRecorded` releases the corresponding heights.
-    /// A continuing producer also retains every unplaced ordinary block through transfer.
-    /// Transfer the old envelopes from `Sealed::signed_blocks` with their bodies.
-    /// For carried blocks require `Epochs::verify_carried` before granting custody.
-    /// For payments
-    /// verify the named current-epoch L-QC, acquire and execute its prefix, and validate
-    /// the complete chain suffix against that reference before accepting custody.
+    /// After returning a commitment from `propose`, the application must be able to verify it
+    /// in the same context. The engine signs the header only after `verify` returns `true`.
+    ///
+    /// Returning `true` promises durable custody. The payload must be permanently valid,
+    /// available locally, and recoverable with its required ancestry after a crash. Keep it
+    /// until `Activity::CertificateRecorded` releases the corresponding heights.
+    ///
+    /// A continuing producer also retains every unplaced ordinary block through transfer. Transfer
+    /// the old envelopes from `Sealed::signed_blocks` with their bodies. For carried blocks,
+    /// require `Epochs::verify_carried` before granting custody. For payments, verify the named
+    /// current-epoch L-QC, acquire and execute its prefix, and validate the complete chain suffix
+    /// against that reference before accepting custody.
     pub automaton: A,
     /// Transaction-header dissemination notification by canonical header digest.
     pub relay: R,
     /// Authenticated activity reporting.
     ///
-    /// Reporting is best effort. The application must supervise its consumer
-    /// separately and handle delivery failures while the engine runs.
+    /// Reporting is best effort. The application must supervise its consumer separately and handle
+    /// delivery failures while the engine runs.
     pub reporter: F,
     /// Execution strategy for bulk CPU-heavy cryptography, the work a view does not wait on.
     pub strategy: T,
@@ -113,13 +113,13 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     /// Storage partition prefix owned exclusively by this engine: ASCII alphanumerics and
     /// underscores.
     ///
-    /// A marshal may share the prefix; their partition names do not collide.
+    /// A Marshal instance may share the prefix because their partition names do not collide.
     pub partition_prefix: String,
     /// Page cache for the safety journal, including its logical page size and capacity.
     ///
-    /// Use `paged::page_size` to select an aligned physical size.
-    /// The page size must remain unchanged when reopening this partition: changing it is a
-    /// destructive storage-format change that can truncate the journal during recovery.
+    /// Use `paged::page_size` to select an aligned physical size. The page size must remain
+    /// unchanged when reopening this partition, because changing it is a destructive
+    /// storage-format change that can truncate the journal during recovery.
     pub page_cache: CacheRef,
     /// Mailbox capacity for every actor.
     pub mailbox_size: NonZeroUsize,
@@ -132,9 +132,9 @@ pub struct Planes<Sn, R> {
     /// Carries transaction-block headers, data-availability votes, and data-availability
     /// certificates.
     ///
-    /// Producers publish their blocks here and validators answer with the votes that certify a
-    /// block's availability. This is the bulk plane: its traffic scales with application
-    /// throughput, so it is kept apart from the messages a round waits on.
+    /// Producers publish signed headers here. Validators reply with votes for the blocks they
+    /// hold. This traffic scales with application throughput, so it travels separately from the
+    /// messages a view waits for.
     pub data: (Sn, R),
     /// Carries leader proposals, votes, novotes, and nullify shares.
     ///
@@ -145,10 +145,10 @@ pub struct Planes<Sn, R> {
     /// Certificates travel apart from individual votes so a node that receives a certificate can
     /// skip the votes it covers.
     pub certificates: (Sn, R),
-    /// Carries view-proof requests and responses.
+    /// Carries requests and responses for view proofs and DA certificates.
     ///
-    /// A node that missed a view fetches the certificate or covering L-QC that crosses it from
-    /// its peers here.
+    /// A node can ask how a view ended, request a nullification for a skipped view, or fetch
+    /// a chain's latest durable DA certificate above a given height.
     pub resolver: (Sn, R),
 }
 
@@ -221,7 +221,7 @@ impl<D: Digest> Running<D> {
         self.handle.await
     }
 
-    /// Requests engine shutdown; `join` remains the only evidence of completion.
+    /// Requests engine shutdown. Only [`Self::join`] confirms that the engine stopped.
     pub fn abort(&self) {
         self.handle.abort();
     }
@@ -274,12 +274,12 @@ impl ActorLimits {
         Self {
             ingress: IngressLimits::from_profile::<S, D>(profile),
             observation_capacity: NonZeroUsize::new(resources.max_verification_batch())
-                .expect("verification batch is non-zero"),
+                .expect("verification batch must be non-zero"),
             inflight_verifications: NonZeroUsize::new(resources.max_inflight_verifications())
-                .expect("non-zero"),
+                .expect("inflight verifications must be non-zero"),
             // A view proof that does not arrive within one view is requested again.
             fetch_timeout: NonZeroDuration::new(profile.tuning().view_timeout)
-                .expect("profiles reject a zero view timeout"),
+                .expect("validated view timeout must be non-zero"),
             voter: VoterLimits::from_profile(profile, overrides.checkpoint_interval),
             journal_capacity: overrides.journal_capacity,
         }
@@ -311,7 +311,7 @@ where
 /// spawning anything.
 ///
 /// `new_voter` builds the voter from its context, the context that labels its queues, and its
-/// configuration, which lets tests attach hooks.
+/// configuration, so tests can attach hooks.
 pub(crate) fn wire_actors<E, H, P, S, A, R, F, T, C, B, K>(
     root: &E,
     config: Config<H, S, A, R, F, T, C, B>,
@@ -349,7 +349,7 @@ where
             codec,
             bounds: codec
                 .encoded_bounds::<S, H::Digest>()
-                .expect("profile validated encoded protocol bounds"),
+                .expect("validated profile must have encoded protocol bounds"),
             limits: limits.ingress,
             mailbox_size: config.mailbox_size,
             observation_capacity: limits.observation_capacity,
@@ -467,8 +467,8 @@ where
 
     /// Opens the engine with crate-private `overrides`.
     ///
-    /// The returned future is large; box it before awaiting it inside another large future.
-    // Registered span name; covers recovery and actor construction.
+    /// The returned future is large. Box it before awaiting it inside another large future.
+    // Registered span name. The span covers recovery and actor construction.
     #[tracing::instrument(
         name = "multimmit.engine.start",
         level = "info",
@@ -484,8 +484,8 @@ where
         let initial_profile = validate_static_config(&config)?;
         let mut context = ContextCell::new(context);
 
-        // Finite and successor epochs load, validate, persist, and hydrate their durable
-        // signing authority before final profile validation, recovery, or actor construction.
+        // Bind the partition to this epoch's signing authority. A restart can recover imported
+        // choices from that record, so validate the resulting profile before journal replay.
         let profile = if initial_profile.codec().closing_view().is_some()
             || initial_profile.codec().successor
         {
@@ -507,7 +507,7 @@ where
         };
         let limits = ActorLimits::from_profile::<S, _>(&profile, overrides);
 
-        // Gated startup: recover durable state before any actor exists.
+        // Finish replay and confirm application custody before building the actors.
         let recovered = Box::pin(recover(
             context.as_present_mut(),
             RecoveryConfig {
@@ -570,6 +570,7 @@ where
                     voter_mailbox,
                 },
         } = self;
+
         // Each producer holds only its own endpoint, so the voter observes any of them stopping.
         let Endpoints {
             resolutions,

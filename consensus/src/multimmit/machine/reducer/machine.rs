@@ -96,7 +96,8 @@ impl ChainProgress {
     }
 }
 
-/// Read-only normalized state intended for tests, metrics, and diagnostics.
+/// Local machine state for diagnostics. It includes staged changes that the journal has
+/// yet to acknowledge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inspection<D: Digest> {
     epoch: Epoch,
@@ -171,12 +172,12 @@ impl<D: Digest> Inspection<D> {
         self.nullification_suffix
     }
 
-    /// Returns the durable transition floor.
+    /// Returns the view through which the machine has retired old view state.
     pub const fn retired_view(&self) -> View {
         self.progress.retired_view
     }
 
-    /// Returns the durable consensus signing floor.
+    /// Returns the view through which an L-QC has retired consensus signing, or zero.
     pub const fn finality_floor(&self) -> View {
         self.progress.finality_floor
     }
@@ -187,7 +188,7 @@ impl<D: Digest> Inspection<D> {
         self.generation
     }
 
-    /// Returns the last acknowledged durable journal cursor.
+    /// Returns the journal cursor of the newest applied event, staged or acknowledged.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) const fn cursor(&self) -> Cursor {
         self.cursor
@@ -223,7 +224,7 @@ impl<D: Digest> Inspection<D> {
         &self.ready_artifacts
     }
 
-    /// Returns the number of authenticated artifacts dropped from contextual admission by a bound.
+    /// Returns the number of locally created artifacts not yet placed as ready or waiting.
     pub const fn dropped_artifacts(&self) -> usize {
         self.dropped_artifacts
     }
@@ -255,17 +256,17 @@ impl<D: Digest> Inspection<D> {
         self.pending_barrier
     }
 
-    /// Returns the number of locally created artifacts retained durably.
+    /// Returns the number of locally signed or assembled artifacts the machine retains.
     pub const fn local_artifacts(&self) -> usize {
         self.local_artifacts
     }
 
-    /// Returns the number of durable unacknowledged external actions.
+    /// Counts outstanding signing reservations and publications.
     pub const fn outbox_len(&self) -> usize {
         self.outbox.len()
     }
 
-    /// Returns durable unacknowledged external actions in stable ID order.
+    /// Returns the IDs of outstanding signing reservations and publications in order.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn outbox(&self) -> &[EffectId] {
         &self.outbox
@@ -303,7 +304,7 @@ pub(crate) enum DaOrder {
     /// Advance a DA certificate first.
     #[default]
     CertificateFirst,
-    /// Drive the chain first: the previous quantum just advanced a certificate.
+    /// Drive the chain first because the previous quantum advanced a certificate.
     ChainFirst,
 }
 
@@ -327,7 +328,9 @@ pub(crate) enum Lifecycle {
 
 /// The single owner of all Multimmit protocol state for one epoch.
 pub(crate) struct Machine<H: Hasher, S: Scheme> {
+    /// The immutable construction profile.
     pub(in crate::multimmit::machine) profile: Profile<H::Digest>,
+    /// The startup phase that gates which inputs may be reduced.
     pub(in crate::multimmit::machine) lifecycle: Lifecycle,
     /// Applied durable state and its reference ledgers.
     pub(in crate::multimmit::machine) durable: DurableLedger<S, H::Digest>,
@@ -339,16 +342,25 @@ pub(crate) struct Machine<H: Hasher, S: Scheme> {
     pub(in crate::multimmit::machine) pipeline: Pipeline<S, H::Digest>,
     /// Issued work whose completions are outstanding or parked.
     pub(in crate::multimmit::machine) completions: Completions<S, H::Digest>,
+    /// Fault evidence gathered from verified artifacts.
     pub(in crate::multimmit::machine) accountability: AccountabilityState<H::Digest>,
+    /// Participants proven faulty and not yet handed out in a quarantine capability.
     pub(in crate::multimmit::machine) quarantine: Vec<Participant>,
+    /// Which DA work the next DA drive tries first.
     pub(in crate::multimmit::machine) da_order: DaOrder,
+    /// Which views the view component assembles certificates for.
     pub(in crate::multimmit::machine) view_certificates: ViewCertificates,
+    /// Producer chain and data-availability state.
     pub(in crate::multimmit::machine) chain: ChainState<S, H::Digest>,
+    /// Per-view consensus state.
     pub(in crate::multimmit::machine) views: ViewState<S, H::Digest>,
+    /// Finality claims, proofs, and L-QC aggregation.
     pub(in crate::multimmit::machine) finality: FinalityState<S, H::Digest>,
     /// Placement of producer blocks that local finality fixed, reported but never persisted.
     pub(in crate::multimmit::machine) placement: PlacementState<H::Digest>,
+    /// Outstanding view-proof and DA certificate requests.
     pub(in crate::multimmit::machine) resolution: ResolutionState<S, H::Digest>,
+    /// Components with ready work.
     pub(in crate::multimmit::machine) scheduler: Scheduler,
 }
 
@@ -441,6 +453,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 &machine.durable.state.da_safety_heights,
             )
             .map_err(|_| ReplayError::Transition(TransitionReason::ChainState))?;
+
+        // Rebuild the reference ledgers and signing reservations from the restored state.
         machine.durable.artifact_references = machine.durable.state.artifact_references::<H>();
         machine.durable.effect_ids = machine
             .durable
@@ -449,7 +463,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .map(|id| {
                 let effect = machine
                     .durable_effect(id)
-                    .expect("durable effect identifier came from its owner");
+                    .expect("a durable effect identifier must name an outstanding effect");
                 (id, Self::effect_artifact_ids(&effect))
             })
             .collect();
@@ -465,8 +479,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             proposal_anchor,
             machine.durable.state.proposal_nullified_through,
         );
-        // Producer headers and DA choices are held by local artifacts and by pending signing
-        // requests alike.
+
+        // Local artifacts and pending signing requests both hold producer headers and DA
+        // choices, so reconciliation reads both.
         let local = machine
             .durable
             .state
@@ -515,6 +530,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .da
             .reconcile_choices::<H>(da_headers)
             .map_err(|_| ReplayError::Transition(TransitionReason::ChainState))?;
+
+        // Rebuild view and DA state from signing requests, local artifacts, and forwarded exits.
         for request in machine.durable.state.sign_requests() {
             machine
                 .views
@@ -550,6 +567,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             machine.views.observe_forwarded::<H>(artifact);
         }
         machine.retire_view_history()?;
+
         // Replay rejects a transition that leaves a publication family over its bound, so a
         // checkpoint over the bound under this profile is rejected alike.
         if !machine.discharges_fit(&[]) {
@@ -569,14 +587,21 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     pub(crate) fn assert_artifact_indices(&self) {
         let mut by_view = 0usize;
         for (view, ids) in &self.store.by_view {
-            assert!(!ids.is_empty(), "empty view index bucket at {view:?}");
+            assert!(
+                !ids.is_empty(),
+                "view index bucket at {view:?} must not be empty"
+            );
             for id in ids {
                 let entry = self
                     .store
                     .artifacts
                     .get(id)
-                    .expect("indexed artifact is retained");
-                assert_eq!(entry.artifact.view(), Some(*view), "view index disagrees");
+                    .expect("an indexed artifact must be retained");
+                assert_eq!(
+                    entry.artifact.view(),
+                    Some(*view),
+                    "view index must match the artifact's view"
+                );
                 by_view += 1;
             }
         }
@@ -584,18 +609,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         for (position, ids) in &self.store.by_position {
             assert!(
                 !ids.is_empty(),
-                "empty position index bucket at {position:?}"
+                "position index bucket at {position:?} must not be empty"
             );
             for id in ids {
                 let entry = self
                     .store
                     .artifacts
                     .get(id)
-                    .expect("indexed artifact is retained");
-                let indexed = entry
-                    .artifact
-                    .chain_position()
-                    .unwrap_or_else(|| panic!("position index holds a view artifact: {entry:?}"));
+                    .expect("an indexed artifact must be retained");
+                let indexed = entry.artifact.chain_position().unwrap_or_else(|| {
+                    panic!("position index must hold only chain artifacts: {entry:?}")
+                });
                 assert_eq!(indexed, *position);
                 by_position += 1;
             }
@@ -619,30 +643,36 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 )
             })
             .count();
-        assert_eq!(by_view, expected_views, "view index size");
-        assert_eq!(by_position, expected_positions, "position index size");
+        assert_eq!(
+            by_view, expected_views,
+            "view index must cover every view artifact"
+        );
+        assert_eq!(
+            by_position, expected_positions,
+            "position index must cover every chain artifact"
+        );
 
         // The verified-block index lists exactly the ready producer blocks at each position, and
         // the vote-slot index exactly the network votes retained above the durable certified tip.
         for (position, blocks) in &self.store.verified_blocks {
             assert!(
                 blocks.iter().any(Option::is_some),
-                "empty verified-block bucket at {position:?}"
+                "verified-block bucket at {position:?} must not be empty"
             );
             for id in blocks.iter().flatten() {
                 let entry = self
                     .store
                     .artifacts
                     .get(id)
-                    .expect("indexed verified block is retained");
+                    .expect("an indexed verified block must be retained");
                 assert!(
                     matches!(entry.state, ArtifactState::Ready),
-                    "indexed verified block {id:?} is not ready"
+                    "indexed verified block {id:?} must be ready"
                 );
                 assert!(
                     matches!(entry.artifact.as_ref(), Artifact::TransactionBlock(block)
                         if (block.header().chain(), block.header().height()) == *position),
-                    "verified-block index disagrees at {position:?}"
+                    "verified-block index entry at {position:?} must be a block at that position"
                 );
             }
         }
@@ -651,10 +681,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .store
                 .artifacts
                 .get(id)
-                .expect("slotted vote is retained");
+                .expect("a slotted vote must be retained");
             assert!(
                 matches!(entry.artifact.as_ref(), Artifact::DaVote(vote) if vote_slot_key(vote) == *key),
-                "vote-slot index disagrees at {key:?}"
+                "vote-slot index entry at {key:?} must be a vote for that slot"
             );
         }
         for (id, entry) in &self.store.artifacts {
@@ -668,7 +698,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                             .verified_blocks
                             .get(&position)
                             .is_some_and(|blocks| blocks.contains(&Some(*id))),
-                        "ready producer block {id:?} is missing from the verified-block index"
+                        "ready producer block {id:?} must be in the verified-block index"
                     );
                 }
                 Artifact::DaVote(vote)
@@ -680,7 +710,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     assert_eq!(
                         self.store.vote_slots.get(&vote_slot_key(vote)),
                         Some(id),
-                        "network vote {id:?} above the durable tip is missing from its slot"
+                        "network vote {id:?} above the durable tip must hold its slot"
                     );
                 }
                 _ => {}
@@ -695,7 +725,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .values()
             .filter(|entry| entry.dependency_slot)
             .count();
-        assert_eq!(slots, self.dependencies.slots, "dependency slot count");
+        assert_eq!(
+            slots, self.dependencies.slots,
+            "dependency slot count must match the entries flagged for a slot"
+        );
         for (id, entry) in &self.store.artifacts {
             if let ArtifactState::Waiting(missing) = &entry.state {
                 assert!(
@@ -703,14 +736,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         .waiters
                         .get(missing)
                         .is_some_and(|waiters| waiters.contains(id)),
-                    "waiting artifact {id:?} is missing from the waiter index"
+                    "waiting artifact {id:?} must be in the waiter index"
                 );
             }
         }
         for (dependency, waiters) in &self.dependencies.waiters {
             assert!(
                 !waiters.is_empty(),
-                "empty waiter bucket for {dependency:?}"
+                "waiter bucket for {dependency:?} must not be empty"
             );
             for id in waiters {
                 assert!(
@@ -718,13 +751,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         self.store.artifacts.get(id).map(|entry| &entry.state),
                         Some(ArtifactState::Waiting(missing)) if missing == dependency
                     ),
-                    "waiter {id:?} does not wait on {dependency:?}"
+                    "waiter {id:?} must wait on {dependency:?}"
                 );
             }
         }
 
-        // Every retained artifact retirement could forget right now is either queued for the
-        // next pass or sits in a retired range the sweep has not reached yet.
+        // Every retained artifact that retirement could currently forget is queued for the next
+        // pass or sits in a retired range the sweep has not reached yet.
         for (id, entry) in &self.store.artifacts {
             if entry.future || self.durable.artifact_references.contains_key(id) {
                 continue;
@@ -763,12 +796,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.store.retirement_pending.contains(id)
                     || (view_retired && view_unswept)
                     || (position_retired && position_unswept),
-                "retirable artifact {id:?} escaped the incremental retirement sweep"
+                "retirable artifact {id:?} must be queued or in an unswept retired range"
             );
         }
     }
 
-    /// Returns whether another machine-owned quantum is ready: scheduled work or a staged batch
+    /// Returns whether another machine-owned quantum is ready, as scheduled work or a staged batch
     /// awaiting hand-off.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn work_remaining(&self) -> bool {
@@ -807,8 +840,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         )
     }
 
-    /// Returns the durable DA certificate of every chain's certified tip, which the resolver
-    /// serves to peers that missed it.
+    /// Returns the durable DA certificates of the chains' certified tips. The resolver serves them
+    /// to peers that missed them.
     pub(crate) fn resolver_certificates(&self) -> Vec<DaCertificate<S, H::Digest>> {
         self.durable
             .state
@@ -856,9 +889,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// A poll drives the view component when it is the first ready key, and that drive begins the
     /// pass when the view's timer has not fired (a fired timer can take the cutoff path first) and
     /// the view state would begin a vote pass. A pass begun after its view's timer fired is
-    /// therefore not reported here. It allocates nothing: the proposal validity check compares the
-    /// proposal against its parent's cached commitment, and runs only once the cheaper conditions
-    /// hold.
+    /// therefore not reported here. The check allocates nothing. The proposal validity check
+    /// compares the proposal against its parent's cached commitment and runs only once the cheaper
+    /// conditions hold.
     pub(crate) fn vote_build_due(&self) -> bool {
         let view = self.durable.state.view;
         self.scheduler.peek() == Some(WorkKey::Drive(ProtocolComponent::View))
@@ -913,7 +946,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.durable.state.view
     }
 
-    /// Returns the durable retired view: views at or below it hold no retained state.
+    /// Returns the highest view retired by compaction.
     #[cfg(test)]
     pub(crate) const fn retired_view(&self) -> View {
         self.durable.state.retired_view
@@ -963,8 +996,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         height.get().saturating_sub(floor.get()) <= horizon as u64
     }
 
-    /// Between floor advances, both DA and producer heights only increase.
-    /// Check the changed chain alone on each reservation or certificate.
+    /// Sets the carry-pressure flag once `height` exhausts `chain`'s carry horizon.
+    ///
+    /// Between floor advances both DA and producer heights only increase, so checking the changed
+    /// chain alone on each reservation or certificate keeps the flag current.
     pub(in crate::multimmit::machine) fn note_carry_height(
         &mut self,
         chain: ChainId,
@@ -985,6 +1020,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         })
     }
 
+    /// Recomputes the carry-pressure flag over every chain.
+    ///
     /// A new floor can free some chains while others remain at capacity.
     pub(in crate::multimmit::machine) fn refresh_carry_pressure(&mut self) {
         self.durable.carry_full = self.profile.carry_horizon().is_some()
@@ -1037,6 +1074,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.chain
             .da
             .note_da_vote_ready(chain, candidates, ready_through);
+
         // Schedule the drain so the reservation does not wait for the next unrelated input.
         self.wake_components();
         StepStatus::Accepted

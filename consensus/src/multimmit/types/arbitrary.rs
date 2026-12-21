@@ -1,8 +1,8 @@
 //! [`Arbitrary`] implementations for the protocol types.
 //!
-//! Every generated value is structurally valid under one fixed codec profile: 6 participants,
-//! 6 producer chains, a pipeline depth of 2 and an extension bound of 2. Decode generated values
-//! with [`codec_config`].
+//! Every generated value is structurally valid under one fixed codec profile: 6 participants, 6
+//! producer chains, a pipeline depth of 2 and an extension bound of 2. Decode generated values with
+//! [`codec_config`].
 
 use super::*;
 use crate::{
@@ -51,7 +51,7 @@ fn arbitrary_signature<T: Signature>(u: &mut Unstructured<'_>) -> ArbitraryResul
     let mut bytes = vec![0; T::SIZE];
     u.fill_buffer(&mut bytes)?;
     Ok(Lazy::from(
-        T::decode(bytes).expect("signature has fixed width"),
+        T::decode(bytes).expect("signature bytes of the fixed width must decode"),
     ))
 }
 
@@ -78,6 +78,7 @@ fn arbitrary_listed_certificate<T: Signature>(
             indices.push(index);
         }
     }
+
     // A certificate names at least one signer.
     if indices.is_empty() {
         indices.push(0);
@@ -130,6 +131,7 @@ macro_rules! arbitrary_individual {
 arbitrary_individual!(fn_dsa, commonware_cryptography_fn_dsa);
 arbitrary_individual!(ml_dsa, commonware_cryptography_ml_dsa);
 
+// The fixed codec profile described in the module docs.
 const PARTICIPANTS: usize = 6;
 const PIPELINE_DEPTH: u32 = 2;
 const EXTENSION_BOUND: u32 = 2;
@@ -137,7 +139,8 @@ const EXTENSION_BOUND: u32 = 2;
 /// Returns the codec profile every generated value satisfies.
 pub(crate) fn codec_config() -> CodecConfig {
     let limits = PathLimits::new(PIPELINE_DEPTH, EXTENSION_BOUND);
-    CodecConfig::new(PARTICIPANTS, PARTICIPANTS, limits).expect("arbitrary codec config is valid")
+    CodecConfig::new(PARTICIPANTS, PARTICIPANTS, limits)
+        .expect("arbitrary codec profile must be valid")
 }
 
 fn arbitrary_live_round(u: &mut Unstructured<'_>) -> ArbitraryResult<Round> {
@@ -166,7 +169,7 @@ where
         arbitrary_vec(u, config.extension_bound())?,
         config.extension_bound(),
     )
-    .expect("generated extension respects codec limits"))
+    .expect("generated extension must respect codec limits"))
 }
 
 fn arbitrary_extensions<D>(
@@ -185,10 +188,10 @@ fn signers(participants: usize, indices: impl IntoIterator<Item = usize>) -> Sig
     Signers::new(
         participants
             .try_into()
-            .expect("participant count exceeds u32::MAX"),
+            .expect("participant count must fit in u32"),
         indices.into_iter().map(Participant::from_usize),
     )
-    .expect("generated signer indices are unique and in range")
+    .expect("generated signer indices must be unique and in range")
 }
 
 fn arbitrary_live_header<D>(
@@ -206,7 +209,7 @@ where
         u.arbitrary()?,
         u.arbitrary()?,
     )
-    .expect("generated transaction block header is live"))
+    .expect("generated transaction block header must be live"))
 }
 
 fn arbitrary_da_certificate_for<S, D>(
@@ -278,7 +281,7 @@ where
         proposals,
         config,
     )
-    .expect("generated leader block is canonical"))
+    .expect("generated leader block must be canonical"))
 }
 
 fn arbitrary_vote_body<D>(
@@ -290,7 +293,7 @@ where
     D: Digest + for<'a> Arbitrary<'a>,
 {
     Ok(VoteBody::from_ballot(round, arbitrary_ballot(u, config)?)
-        .expect("generated vote body has a live view"))
+        .expect("generated vote body must have a live view"))
 }
 
 fn arbitrary_vote_body_for_leader<S, D, H>(
@@ -340,7 +343,7 @@ where
 
     Ok(
         Tally::from_votes(DigestedLeader::new::<H>(leader), votes, config)
-            .expect("generated tally contains canonical votes"),
+            .expect("generated tally must contain canonical votes"),
     )
 }
 
@@ -361,7 +364,7 @@ where
         arbitrary_extensions(u, config)?,
         config,
     )
-    .expect("generated ballot respects codec limits"))
+    .expect("generated ballot must respect codec limits"))
 }
 
 fn arbitrary_conflicting_vote_for<D>(
@@ -374,7 +377,7 @@ where
 {
     Ok(
         ConflictingVote::new(signer, arbitrary_ballot(u, config)?, config)
-            .expect("generated conflicting vote names a committee member"),
+            .expect("generated conflicting vote must name a committee member"),
     )
 }
 
@@ -401,7 +404,7 @@ where
             CertificateId::new(u.arbitrary()?),
             tips,
         )
-        .expect("generated genesis tips are canonical"))
+        .expect("generated genesis tips must be canonical"))
     }
 }
 
@@ -424,7 +427,8 @@ where
             .map(|_| u.arbitrary())
             .collect::<ArbitraryResult<_>>()?;
 
-        Ok(Self::new(u.arbitrary()?, tips, proposed).expect("generated tip record is canonical"))
+        Ok(Self::new(u.arbitrary()?, tips, proposed)
+            .expect("generated tip record must be canonical"))
     }
 }
 
@@ -452,8 +456,8 @@ where
         let parent = u.arbitrary()?;
         let body: B = u.arbitrary()?;
         let header = TransactionBlockHeader::new(epoch, chain, height, parent, body.digest())
-            .expect("generated transaction block header is live");
-        Ok(Self::new(header, body).expect("generated body matches its commitment"))
+            .expect("generated transaction block header must be live");
+        Ok(Self::new(header, body).expect("generated body must match its commitment"))
     }
 }
 
@@ -577,7 +581,7 @@ where
 {
     fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
         Ok(Self::new(arbitrary_live_round(u)?, S::attestation(u)?)
-            .expect("generated novote has a live view"))
+            .expect("generated no-vote must have a live view"))
     }
 }
 
@@ -588,7 +592,7 @@ where
     fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
         Ok(
             Self::new(arbitrary_live_round(u)?, S::nullify_attestation(u)?)
-                .expect("generated nullification request has a live view"),
+                .expect("generated nullification request must have a live view"),
         )
     }
 }
@@ -679,7 +683,7 @@ where
 {
     fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
         Ok(Self::new(arbitrary_live_round(u)?, S::nullification(u)?)
-            .expect("generated nullification has a live view"))
+            .expect("generated nullification must have a live view"))
     }
 }
 
@@ -716,7 +720,7 @@ where
             S::bundle(u, config.view_quorum())?,
             config,
         )
-        .expect("generated V-QC has a canonical transcript"))
+        .expect("generated V-QC must have a canonical transcript"))
     }
 }
 
@@ -736,7 +740,7 @@ where
 
         Ok(
             Self::new(leader, tally, S::bundle(u, config.view_quorum())?, config)
-                .expect("generated L-QC has a canonical transcript"),
+                .expect("generated L-QC must have a canonical transcript"),
         )
     }
 }
@@ -775,7 +779,7 @@ where
             .map(|_| arbitrary_live_header(u, epoch, base.chain()))
             .collect::<ArbitraryResult<Vec<_>>>()?;
         Ok(Self::new(base, suffix, config.pipeline_window())
-            .expect("generated payment report respects window"))
+            .expect("generated payment report must fit the pipeline window"))
     }
 }
 

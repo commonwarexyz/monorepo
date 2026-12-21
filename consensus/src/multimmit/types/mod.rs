@@ -4,23 +4,23 @@
 //!
 //! A [`TransactionBlockHeader`] names one producer-chain position (its [`Context`]) and commits
 //! to the digest of an application body. The chain's producer signs it as a
-//! [`SignedTransactionBlock`]; validators holding the body sign it with their data-availability key
-//! as a [`DaVote`], and `n - 2f` votes form a [`DaCertificate`]. A
-//! [`TransactionBlock`] pairs a header with its body.
+//! [`SignedTransactionBlock`]. Validators holding the body sign it with their data-availability
+//! key as a [`DaVote`], and `n - 2f` votes form a [`DaCertificate`]. A [`TransactionBlock`] pairs
+//! a header with its body.
 //!
 //! # Leader chain
 //!
 //! A [`LeaderBlock`] carries one [`ChainProposal`] per producer chain, each extending an
-//! [`Anchor`]: a safe tip or a DA certificate. The scheduled leader signs it as a
+//! [`Anchor`], either a safe tip or a DA certificate. The scheduled leader signs it as a
 //! [`SignedLeaderBlock`].
 //!
 //! # Votes and certificates
 //!
 //! A [`VoteBody`] casts a [`Ballot`] (a leader digest plus one position and one extension per
-//! chain) in a round and is signed as a [`Vote`]; a [`NoVote`] abstains instead. Either is a
-//! [`ViewMessage`]. A [`Vqc`] covers `n-f..=n` view messages and an [`Lqc`] exactly `n-f`
-//! votes for one leader. Both carry a compact [`Tally`] and a bundle of attestations.
-//! `2f+1` [`Nullify`] shares for a round recover a [`Nullification`].
+//! chain) in a round and is signed as a [`Vote`]. A [`NoVote`] abstains. Either is a
+//! [`ViewMessage`]. A [`Vqc`] covers between `n - f` and `n` view messages, and an [`Lqc`]
+//! exactly `n - f` votes for one leader. Both carry a compact [`Tally`] and a bundle of
+//! attestations. `2f + 1` [`Nullify`] shares for a round recover a [`Nullification`].
 //!
 //! ```text
 //! TransactionBlockHeader -> SignedTransactionBlock

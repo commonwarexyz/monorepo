@@ -34,6 +34,7 @@ pub(super) enum VerificationKind {
 }
 
 impl VerificationKind {
+    /// Every kind, in discriminant order.
     const ALL: [Self; 5] = [
         Self::ViewMessage,
         Self::Vqc,

@@ -47,6 +47,8 @@ fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
             vec![Participant::new(0), Participant::new(1)],
         )
         .await;
+
+        // Engine 0 reports to a marshal whose application holds every boundary.
         let mut harness = Harness::with_script(
             context.child("delivery"),
             Script::from_committee(cluster.fixture()),
@@ -117,6 +119,8 @@ fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
         harness
             .wait_progress(0, |progress| progress.acknowledged.get() == 2)
             .await;
+
+        // After a restart, marshal replays the unacknowledged block and then the owed boundary.
         cluster.crash(0).await;
         harness.crash(0).await;
         app.clear();
@@ -136,6 +140,8 @@ fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
     });
 }
 
+/// Selects an ending whose two payments sit on chains that depart, delivers both through a
+/// reopened handoff, and returns the activated successor committee.
 async fn selected_after_departure(
     context: &commonware_runtime::deterministic::Context,
 ) -> Committee<S> {
@@ -157,6 +163,8 @@ async fn selected_after_departure(
         )
         .unwrap();
     configure(&mut committee, opening.clone());
+
+    // Run the successor until a descendant L-QC selects the candidate.
     let opening_context = context.child("opening");
     let mut cluster = Cluster::from_committee(
         &opening_context,
@@ -184,7 +192,7 @@ async fn selected_after_departure(
             }
             _ => None,
         })
-        .expect("a descendant selects the predecessor");
+        .expect("a descendant must select the predecessor");
     let selected = Selected::verify::<Sha256, _>(
         &opening,
         &committee.verifier,
@@ -201,11 +209,12 @@ async fn selected_after_departure(
         "disjoint",
         selected.clone(),
         OutputIndex::zero(),
-        |_| async { panic!("all selected headers are embedded") },
+        |_| async { panic!("every selected header must be embedded") },
     )
     .await
     .unwrap();
-    // Acknowledge block 1, restart with delayed acknowledgement on block 2, then finish.
+
+    // Acknowledge the first payment, reopen before the second, then finish.
     let first = boundary.pending().unwrap();
     assert!(
         matches!(first, Delivery::Payment { index, block } if index.get() == 1 && block.height().get() == 1)
@@ -272,6 +281,8 @@ fn successor_delivery_keeps_the_departed_chains_indices_after_restart() {
             cluster.start_one(i).await;
         }
         cluster.await_ready(&cluster.all_nodes()).await;
+
+        // The successor's first block takes index 3, after the departed chains' two outputs.
         cluster.app(0).log().lock().body = Some(|ctx| body(ctx).digest());
         cluster.app(0).permit_builds(1);
         cluster
@@ -286,6 +297,8 @@ fn successor_delivery_keeps_the_departed_chains_indices_after_restart() {
         harness
             .wait_progress(0, |p| p.acknowledged.get() == 3)
             .await;
+
+        // A restart keeps the acknowledged index, and no floor exists at index 1.
         cluster.crash(0).await;
         harness.crash(0).await;
         harness.start(0).await;
@@ -307,6 +320,8 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
         let mut committee = Committee::<S>::builder(8, PARTICIPANTS)
             .producers(vec![Participant::new(0), Participant::new(1)])
             .build();
+
+        // Every view from the first is a closing view.
         let genesis = committee.config.genesis().clone();
         let parameters = committee
             .config
@@ -338,14 +353,19 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
             .wait_view(&[0], View::new(6), Duration::from_secs(10))
             .await;
 
+        // Take the first closing proof and the latest, a descendant of it.
         let mut proofs = reporter.activities().into_iter().filter_map(|activity| {
             let Activity::Proven { proof, fact, .. } = activity else {
                 return None;
             };
             Some((proof, fact))
         });
-        let first = proofs.next().expect("first closing proof");
-        let last = proofs.next_back().expect("closing descendant");
+        let first = proofs
+            .next()
+            .expect("engine must report a first closing proof");
+        let last = proofs
+            .next_back()
+            .expect("engine must report a closing descendant");
         assert!(first.0.lqc().view() < last.0.lqc().view());
         let history = first.0.lqc().leader().history();
         let mut harness = Harness::with_script(
@@ -354,6 +374,7 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
             2,
         )
         .await;
+
         // Use distinct partitions and run only one node at a time. Neither
         // store can obtain a missing record from its peer.
         for (node, (proof, fact)) in [first, last].into_iter().enumerate() {
@@ -375,7 +396,7 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
                     record: history,
                     after: 0,
                 }],
-                "node {node}"
+                "node {node} must report exactly the opening boundary"
             );
             harness.crash(node).await;
             harness.start(node).await;

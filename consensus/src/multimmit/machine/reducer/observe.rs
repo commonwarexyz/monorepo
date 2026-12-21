@@ -34,6 +34,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         artifacts: impl ExactSizeIterator<Item = IdentifiedArtifact<S, H::Digest>>,
     ) -> Result<Step<S, H::Digest>, StepError> {
         let artifact_count = artifacts.len();
+
+        // Every call is one observation cohort, even when the whole batch is rejected.
         let cohort = self.store.next_cohort;
         self.store.next_cohort = self
             .store
@@ -41,6 +43,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .checked_add(1)
             .ok_or(StepError::IdentifierExhausted)?;
 
+        // An oversized batch is rejected as a whole.
         let resources = self.profile.resources();
         if artifact_count > resources.max_verification_batch()
             || u32::try_from(artifact_count).is_err()
@@ -56,6 +59,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let mut results = Vec::with_capacity(artifact_count);
         let mut items = None;
 
+        // Precheck each artifact and retain the scheduled ones until verification decides them.
         for (index, identified) in artifacts.enumerate() {
             let IdentifiedArtifact {
                 id,
@@ -74,12 +78,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
 
             // Identifiers arrive precomputed from the same-process batcher, and every retained
-            // index keys off them. A mismatch would poison the artifact cache, so it is checked
-            // wherever the extra hash is affordable.
+            // index keys off them. A mismatch would poison the artifact cache, so debug builds pay
+            // the extra hash to check it.
             debug_assert_eq!(
                 id,
                 artifact.id::<H>(),
-                "artifact identifier matches content"
+                "an artifact identifier must match its content"
             );
             let mut status = self.precheck_identified(&artifact, id, local_artifact_reservations);
             let dependency_slot =
@@ -136,6 +140,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             });
         }
 
+        // Issue one verification job covering every scheduled artifact.
         let mut capabilities = if let Some(items) = items {
             self.completions.next_job = self
                 .completions
@@ -156,8 +161,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(Step::new(StepStatus::Observed(results), capabilities))
     }
 
-    /// Evicts refetchable future gossip until an admitted view proof fits its bounds; see
-    /// [`Self::evict_future_gossip`].
+    /// Evicts refetchable future gossip with [`Self::evict_future_gossip`] until an admitted view
+    /// proof fits its bounds or nothing is left to evict.
     fn make_room_for_view_proof(&mut self, future: bool) -> Result<(), StepError> {
         let resources = self.profile.resources();
         while (future && self.store.future.len() >= resources.max_future_artifacts())
@@ -182,6 +187,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         dependency_slot: bool,
     ) -> Result<(), StepError> {
         let id = ticket.artifact();
+
         // A proposal is actionable only with its parent certificate. Keeping an unresolved
         // proposal as a transition claim would order later V-QCs and nullifications behind a
         // dependency that the view owner cannot discharge.
@@ -217,16 +223,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    /// Returns already verified artifacts that let the executor discharge terms of `artifact`'s
-    /// verification without pairings.
+    /// Returns the evidence the verifier can use when checking `artifact`.
     ///
-    /// A certificate over messages this node already verified needs no pairings: the executor
-    /// discharges every transcript term a known signature reproduces. A leader block anchors
-    /// every chain on a data-availability certificate; the ones this node already holds are
-    /// attached so only unseen anchors cost a pairing. A late DA vote, at or below the durable
-    /// certified tip, is attached to this signer's earlier vote for another block at the same
-    /// height. Above the tip a vote is admitted only into an empty slot, so no earlier vote
-    /// exists.
+    /// For a V-QC or L-QC, supply the verified votes and novotes from its view. For a leader
+    /// block, supply held DA certificates whose encodings match its anchors.
+    ///
+    /// For a late DA vote, supply conflicting votes from the same signer at the same height.
+    /// The verifier must authenticate both sides before attributing equivocation. Above the
+    /// durable certified tip a vote can enter only an empty slot.
     fn known_constituents(
         &self,
         id: ArtifactId<H::Digest>,
@@ -336,6 +340,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         {
             return Some(Rejection::FutureView);
         }
+
         // Only a chain's producer recovers certificates from data-availability votes.
         if let Artifact::DaVote(vote) = artifact
             && !self.chain.produces(vote.header().chain())
@@ -354,7 +359,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         None
     }
 
-    /// Returns the greatest height `chain` is known certified at: its durable certified tip or a
+    /// Returns the greatest height known certified on `chain`, from its durable certified tip or a
     /// DA certificate this node holds.
     fn certified_frontier(&self, chain: ChainId) -> Height {
         self.durable
@@ -377,9 +382,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// A position retains at most
     /// [`VERIFIED_BLOCKS_PER_HEIGHT`](crate::multimmit::config::VERIFIED_BLOCKS_PER_HEIGHT)
     /// verified producer blocks. On the chain this node produces, a position above the durable
-    /// certified tip retains one data-availability vote per signer, for a header this node holds
-    /// a verified block for. Votes at or below the tip are late and retire as soon as they are
-    /// ready.
+    /// certified tip retains one data-availability vote per signer, and only for the header of a
+    /// verified block this node holds. Votes at or below the tip are late and retire as soon as
+    /// they are ready.
     fn precheck_position(&self, artifact: &Artifact<S, H::Digest>) -> Option<Rejection> {
         match artifact {
             Artifact::TransactionBlock(block) => self
@@ -410,13 +415,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         local_artifact_reservations: usize,
     ) -> ObservationStatus {
         if let Some(existing) = self.store.artifacts.get(&id) {
-            // An identifier hashes the exact encoding, so a hit names the same artifact under
-            // the collision resistance the journal and resolution already stand on. Comparing
-            // the values instead would force the arriving copy's lazy signature decodes, and
-            // gossip echoes make that the machine's dominant arrival cost.
+            // An identifier hashes the exact encoding, so a hit names the same artifact under the
+            // collision resistance the journal and resolution already stand on. Only debug builds
+            // compare the values. The comparison forces the arriving copy's lazy signature decodes,
+            // and gossip echoes would make that the machine's dominant arrival cost.
             debug_assert!(
                 existing.artifact.as_ref() == artifact,
-                "two artifacts encode to one identifier"
+                "distinct artifacts must not share an identifier"
             );
             return ObservationStatus::Duplicate;
         }
@@ -425,10 +430,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         let resources = self.profile.resources();
-        // Remote non-proof ingress leaves cache room for the atomic timeout choice and one
-        // self-certifying view proof. Verification separately keeps one job slot for that proof.
-        // Producer ingress leaves one slot for view messages in each non-proof partition
-        // with at least two slots.
+
+        // Remote ingress other than a view proof leaves cache room for the atomic timeout choice
+        // and one self-certifying view proof, and keeps one verification job slot for that proof.
+        // Artifacts that are not view-critical also leave one slot for view messages in each
+        // partition with at least two slots.
         let anchor = artifact.self_certifying_view();
         if !anchor
             && let Some(view) = artifact.view()

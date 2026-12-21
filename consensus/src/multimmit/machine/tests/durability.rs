@@ -119,6 +119,7 @@ fn publication_signature_references_cover_every_shape() {
         );
     }
 
+    // A proposal publication counts as an own signature for every role.
     let proposal = Publication::Propose(ProposalPublication::new(
         Arc::new(SignedLeaderBlock::new(leader(&machine, 1), attestation(1))),
         ProposalParent::Genesis,
@@ -155,6 +156,7 @@ fn durable_custody_and_references_share_one_retained_set() {
         3,
     )));
 
+    // Durable state holds the proposal, a DA vote reservation, and a forwarded view exit.
     let discharges = machine.discharges(&proposal).unwrap();
     let mut state = machine.durable.state;
     state.outbox.insert(
@@ -207,8 +209,8 @@ fn durable_custody_and_references_share_one_retained_set() {
 
 #[test]
 fn batched_barriers_preserve_the_durable_event_sequence() {
-    // Budget size decides how many staged facts share one barrier, and must never change the
-    // durable event sequence itself: a batch is a framing choice, not a semantic one.
+    // The budget decides how many staged facts share one barrier. It must never change the
+    // durable event sequence, because a batch only frames events.
     let drain = |budget: usize| {
         let role = Role::Validator(Participant::new(0));
         let mut machine = active_machine(role);
@@ -224,11 +226,14 @@ fn batched_barriers_preserve_the_durable_event_sequence() {
                     round: Round::new(epoch, view),
                 }))
                 .unwrap();
+
             // The signing request carries no signature out, so it releases at staging.
             signings.push(sign_job(&reserved));
             machine.persist(&reserved.persist_job(), Until::Step);
             artifacts.push(Artifact::Nullify(nullify(&machine, view, 0)));
         }
+
+        // Complete all three signings before driving the machine.
         for (signing, artifact) in signings.iter().zip(&artifacts) {
             machine
                 .step(Input::SigningCompleted(SigningCompletion::new(
@@ -238,6 +243,7 @@ fn batched_barriers_preserve_the_durable_event_sequence() {
                 .unwrap();
         }
 
+        // Drive the parked completions under `budget` and collect every barrier's events.
         let budget = NonZeroUsize::new(budget).unwrap();
         let mut events = Vec::new();
         let mut barriers = 0usize;
@@ -286,9 +292,10 @@ fn durable_broadcast_replays_with_stable_id() {
 
     let id = match job.events()[0].change() {
         Change::OutboxQueued { id, .. } => *id,
-        _ => panic!("expected queued outbox event"),
+        _ => panic!("the reservation must stage an outbox event"),
     };
-    // Staging is application: the entry exists before its barrier acknowledges, and replaying
+
+    // Staging applies the event. The entry exists before its barrier acknowledges, and replaying
     // the same event over the pre-stage snapshot must rebuild it identically.
     assert_eq!(
         machine
@@ -310,7 +317,8 @@ fn durable_broadcast_replays_with_stable_id() {
     );
 
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
-    // The view timer arms with the staged generation advance; the recovered outbox re-releases
+
+    // The view timer arms with the staged generation advance. The recovered outbox re-releases
     // at that barrier's acknowledgement.
     assert!(
         recovery.has(|effect| matches!(effect, Capability::Timer(TimerCommand::View(_)))),
@@ -331,6 +339,7 @@ fn durable_broadcast_replays_with_stable_id() {
 
     assert!(restored.live_snapshot_for_test().outbox().contains_key(&id));
 
+    // A second restart reissues the same effect.
     let mut restarted = Machine::<Sha256, FnDsa>::restore(
         Harness::observer().profile(),
         restored.live_snapshot_for_test(),
@@ -403,6 +412,7 @@ fn restore_rejects_mismatched_publication_obligation_rows() {
     let effect = queued_effect_id(&queued);
     machine.persist(&queued.persist_job(), Until::CursorAdvance);
 
+    // Restoring the entry with a discharge of the wrong family or for the wrong block fails.
     let canonical = machine.live_snapshot_for_test();
     let publication = canonical.outbox()[&effect].publication().clone();
     let with_discharge =
@@ -448,6 +458,7 @@ fn publication_discharge_table_enforces_exact_boundaries() {
     let certificate = EffectId::from_cursor(Cursor::new(12));
     let exit = EffectId::from_cursor(Cursor::new(13));
     let own_message = EffectId::from_cursor(Cursor::new(14));
+
     // The discharge table reads only the discharges, so every entry shares one publication.
     let publication = Publication::broadcast(Arc::new(Artifact::Nullification(
         symbolic_nullification(&machine, View::new(8), 0),
@@ -477,7 +488,7 @@ fn publication_discharge_table_enforces_exact_boundaries() {
             .map(|(_, until)| DischargeFamily::of(until))
             .collect::<Vec<_>>(),
         DischargeFamily::ALL,
-        "the table covers every discharge family once"
+        "the table must cover every discharge family once"
     );
     for (id, until) in discharges {
         machine.durable.state.outbox.insert(
@@ -486,6 +497,7 @@ fn publication_discharge_table_enforces_exact_boundaries() {
         );
     }
 
+    // Each trigger retires exactly the entries at or past its boundary.
     assert!(
         machine
             .obligations_retired_by_da(chain, Height::new(4))
@@ -547,6 +559,7 @@ fn barrier_acknowledgements_are_exact_and_ordered() {
         (machine, barrier)
     };
 
+    // An acknowledgement from the previous generation is stale.
     let (mut machine, barrier) = pending(2);
     let stale = machine
         .step(Input::Persisted(BarrierAck::new(
@@ -564,6 +577,7 @@ fn barrier_acknowledgements_are_exact_and_ordered() {
     assert_eq!(stale.status(), &StepStatus::StaleCompletion);
     assert!(stale.capabilities().is_empty());
 
+    // An acknowledgement that names an impossible barrier is fatal.
     for case in 0..5 {
         let (mut machine, barrier) = pending(2);
         let acknowledgement = match case {
@@ -602,6 +616,8 @@ fn barrier_acknowledgements_are_exact_and_ordered() {
         );
     }
 
+    // A repeat of an applied acknowledgement is stale until a later barrier is acknowledged, and
+    // fatal after.
     let (mut machine, first) = pending(2);
     let first_ack = first.ack();
     let applied = machine.step(Input::Persisted(first_ack)).unwrap();
@@ -625,6 +641,8 @@ fn barrier_acknowledgements_are_exact_and_ordered() {
         Err(StepError::CompletionMismatch)
     ));
 
+    // A barrier queued behind an unacknowledged one is not issued yet, so acknowledging it is
+    // fatal.
     let (mut machine, first) = pending(2);
     let _ = machine
         .reserve_test_effect(DurableEffect::broadcast(Arc::new(leader_artifact(
@@ -635,7 +653,7 @@ fn barrier_acknowledgements_are_exact_and_ordered() {
         .pipeline
         .staged
         .back()
-        .expect("the later barrier remains queued")
+        .expect("the later barrier must remain queued")
         .job
         .clone();
     assert_ne!(queued.id(), first.id());
@@ -658,6 +676,7 @@ fn signature_publication_waits_for_its_exact_barrier_acknowledgement() {
     let sign = sign_job(&reserved);
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
+    // Staging the signed proposal publishes nothing.
     let completed = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
@@ -675,6 +694,7 @@ fn signature_publication_waits_for_its_exact_barrier_acknowledgement() {
             .is_some()
     }));
 
+    // Acknowledgements with the wrong generation or cursor are fatal.
     assert!(matches!(
         machine.step(Input::Persisted(BarrierAck::new(
             barrier.id(),
@@ -693,6 +713,7 @@ fn signature_publication_waits_for_its_exact_barrier_acknowledgement() {
         Err(StepError::CompletionMismatch)
     ));
 
+    // The exact acknowledgement releases the proposal.
     let released = machine.persist(&barrier, Until::Step);
     assert!(matches!(released.status(), StepStatus::Accepted));
     assert!(matches!(
@@ -704,14 +725,14 @@ fn signature_publication_waits_for_its_exact_barrier_acknowledgement() {
 
 #[test]
 fn aggregate_publication_defers_to_the_signature_exposure_floor() {
-    // An aggregate certificate may embed one of our shares, so its publication must wait
-    // until every fresh local signature staged before it is durable. With such a signature
-    // pending, the aggregate defers; the signature's acknowledgement releases both.
+    // An aggregate certificate may embed one of this validator's shares, so its publication must
+    // wait until every fresh local signature staged before it is durable. With such a signature
+    // pending, the aggregate defers, and the signature's acknowledgement releases both.
     let (mut machine, completed) = unacknowledged_proposal();
     let signature_barrier = completed.persist_job();
 
-    // The signature is staged but not yet acknowledged: an aggregate queued now is unsafe to
-    // release, even though nothing in it is individually ours.
+    // The signature is staged but not yet acknowledged, so an aggregate queued now is unsafe to
+    // release even though none of its signatures is individually this validator's.
     let aggregate = Artifact::Nullification(symbolic_nullification(&machine, View::new(1), 7));
     let deferred = machine
         .reserve_test_effect(DurableEffect::broadcast(Arc::new(aggregate.clone())))
@@ -749,7 +770,7 @@ fn receipt_reports_follow_the_covering_signature_barrier() {
     assert!(core.receipt(receipt.clone()).is_none());
     core.enqueue(Input::Persisted(barrier.ack())).unwrap();
     let CoreTurn::Input(serviced) = core.next_action(|_| {}).unwrap() else {
-        panic!("the journal acknowledgement is the only queued input");
+        panic!("the journal acknowledgement must be the only queued input");
     };
     let mut receipts = serviced
         .transition
@@ -805,6 +826,8 @@ fn forwarding_requires_both_enqueue_and_local_signature_coverage() {
                 .any(|a| a.as_ref() == &proof),
             !local
         );
+
+        // The signature acknowledgement sends a locally exposed proof only after its custody.
         let ack = machine.persist(&signature, Until::Step);
         let custody = ack.capabilities().iter().position(
             |cap| matches!(cap, Capability::Retain(artifact) if artifact.as_ref() == &proof),
@@ -824,6 +847,9 @@ fn forwarding_requires_both_enqueue_and_local_signature_coverage() {
 fn a_peer_proof_cannot_overtake_an_earlier_withheld_history() {
     let (mut machine, signed) = unacknowledged_proposal();
     let signature = signed.persist_job();
+
+    // Observe L-QCs for views 3 and 4, with the view 3 copy exposed locally behind the
+    // unacknowledged signature. Neither is reported yet.
     let mut ids = Vec::new();
     for view in [3, 4] {
         let proposed = leader(&machine, view);
@@ -846,6 +872,8 @@ fn a_peer_proof_cannot_overtake_an_earlier_withheld_history() {
                 .any(|activity| matches!(activity, Activity::Proven { .. }))
         );
     }
+
+    // The signature acknowledgement reports both proofs in view order.
     let ack = machine.persist(&signature, Until::Step);
     let reported = ack
         .activities()
@@ -893,7 +921,7 @@ fn resolver_retention_defers_to_the_signature_exposure_floor() {
             matches!(capability, Capability::Retain(artifact)
             if artifact == &proof)
         }),
-        "the exact signature floor releases custody before the proof metadata is synced"
+        "the exact signature floor must release custody before the proof metadata is synced"
     );
 }
 
@@ -907,8 +935,8 @@ fn generation_ack_reissues_only_recovered_publications() {
     let start = restored.step(Input::RecoveryComplete).unwrap();
     let generation = start.persist_job();
 
-    // A live signing may complete before the generation barrier. Its
-    // reservation and signed event can share a later batch.
+    // A live signing may complete before the generation barrier. Its reservation and signed
+    // event can share a later batch.
     let proposed = leader(&restored, 3);
     let reservation = restored
         .reserve_test_effect(DurableEffect::sign(SignRequest::LeaderBlock(
@@ -928,6 +956,9 @@ fn generation_ack_reissues_only_recovered_publications() {
     let staged = restored.settle(completed, Until::Persist);
     let current = staged.persist_job();
     assert!(current.last_cursor() > generation.last_cursor());
+
+    // The generation acknowledgement reissues only the recovered proposal and reports no
+    // acceptance.
     let replayed = restored.persist(&generation, Until::Step);
     let proposals = |step: &crate::multimmit::machine::input::Step<FnDsa, Digest>| {
         step.capabilities()
@@ -947,6 +978,8 @@ fn generation_ack_reissues_only_recovered_publications() {
             .iter()
             .any(|a| matches!(a, Activity::ProtocolAccepted { .. }))
     );
+
+    // The later barrier publishes the live proposal and reports its acceptance.
     let published = restored.persist(&current, Until::Step);
     assert_eq!(
         proposals(&published),
@@ -975,6 +1008,9 @@ fn generation_ack_preserves_resolver_exposure_floors() {
         View::new(2),
         8,
     )));
+
+    // Defer one retention at the generation barrier and one past it. Acknowledging the barrier
+    // releases only the first.
     machine.pipeline.deferred_releases.push_back((
         barrier.last_cursor(),
         DeferredRelease::Retain(ready.clone()),
@@ -1008,7 +1044,10 @@ fn deferred_view_certificate_scan_survives_current_view_drives() {
     // reporting progress on every poll without ever assembling that certificate. The committee
     // is sized so one pass exceeds the budget on its own.
     const PARTICIPANTS: usize = 111;
+
+    // Limit the polls available to finish the scan so a lost continuation fails the test.
     const MAX_POLLS: usize = 64;
+
     let resources = ResourceLimits::new(
         NonZeroUsize::new(16 * 1024).unwrap(),
         NonZeroUsize::new(1_024).unwrap(),
@@ -1062,7 +1101,7 @@ fn deferred_view_certificate_scan_survives_current_view_drives() {
         }
     }
     let aggregate = aggregate
-        .unwrap_or_else(|| panic!("no V-QC assembly for the ready view after {polls} polls"));
+        .unwrap_or_else(|| panic!("the ready view's V-QC must assemble: none after {polls} polls"));
     assert_eq!(aggregate.leader().view(), View::new(2));
     assert_eq!(aggregate.messages().len(), quorum);
 }
@@ -1303,6 +1342,7 @@ fn replay_requires_the_views_first_vqc_forwarding_before_a_current_lqc_floor() {
         TransitionReason::FinalityFloor
     );
 
+    // Forwarding the derived V-QC first lets the floor advance.
     let derived = Arc::new(Artifact::Vqc(
         certificate.derive_vqc(machine.profile().codec()).unwrap(),
     ));
@@ -1335,9 +1375,9 @@ fn replay_requires_the_views_first_vqc_forwarding_before_a_current_lqc_floor() {
         Some(Artifact::Lqc(actual)) if actual == &certificate
     ));
 
-    // The forwarding duty is one V-QC per view, not one copy of every same-view transcript. A
-    // different V-QC may therefore satisfy that duty, while the L-QC's derived V-QC becomes
-    // the proposal anchor and must accompany any proposal that selects it.
+    // The forwarding duty is one V-QC per view, so a different V-QC of the same view satisfies it.
+    // The L-QC's derived V-QC still becomes the proposal anchor and must accompany any proposal
+    // that selects it.
     let alternate_votes = [0, 1, 2, 3, 5]
         .into_iter()
         .map(|signer| ViewMessage::Vote(view_vote(&machine, certificate.leader(), signer)))
@@ -1466,6 +1506,8 @@ fn proposal_parent_forwarding_provenance_survives_retirement() {
             Machine::<Sha256, FnDsa>::restore(profile.clone(), machine.live_snapshot_for_test())
                 .unwrap();
 
+        // Forward the exact parent or an alternate V-QC, then let the L-QC floor retire that
+        // forwarding. The live leader attaches the parent only when it forwarded the alternate.
         let forwarding_cursor = Cursor::zero().next().unwrap();
         restored
             .replay(DomainEvent::new(
@@ -1499,7 +1541,7 @@ fn proposal_parent_forwarding_provenance_survives_retirement() {
             .output
             .unwrap();
         let SignRequest::LeaderBlock(proposal) = &request else {
-            panic!("the view-two leader must propose");
+            panic!("the view 2 leader must propose");
         };
         assert_eq!(proposal.parent().exact().map(Arc::as_ref), Some(&parent));
         assert_eq!(proposal.attach_parent(), !forwarded_exact_parent);
@@ -1523,6 +1565,8 @@ fn proposal_parent_forwarding_provenance_survives_retirement() {
         assert_eq!(proposal.parent().exact().map(Arc::as_ref), Some(&parent));
         assert!(proposal.attach_parent());
 
+        // Replaying the proposal and its signature records the parent as a local artifact of the
+        // publication, and a restore derives the same references.
         let proposal_cursor = floor_cursor.next().unwrap();
         restored
             .replay(DomainEvent::new(
@@ -1668,6 +1712,7 @@ fn successor_forwarding_reuses_retired_artifact_capacity() {
         .profile();
     let (mut machine, _) = start_profile(profile.clone());
 
+    // Exit view 1 and publish a view 1 V-QC.
     let first = symbolic_nullification(&machine, View::new(1), 0);
     let first = observe(&mut machine, Artifact::Nullification(first));
     let forwarding = machine.verify(&first, true, Until::CursorAdvance);
@@ -1706,6 +1751,7 @@ fn successor_forwarding_reuses_retired_artifact_capacity() {
     let acknowledged = machine.live_snapshot_for_test();
     let forwarded = machine.verify(&successor, true, Until::CursorAdvance);
     let forwarding = forwarded.persist_job();
+
     // The exit derives beside the forwarding it reads, so one range retires the two exit
     // publications above, admits the successor's certificate, and retires what the new view
     // floor releases.
@@ -1722,6 +1768,7 @@ fn successor_forwarding_reuses_retired_artifact_capacity() {
     assert_eq!(machine.durable.state.outbox.len(), 8);
     assert_eq!(machine.durable.artifact_references.len(), 8);
 
+    // Replaying that range from the acknowledged snapshot reaches the same counts.
     let mut restored = Machine::<Sha256, FnDsa>::restore(profile.clone(), acknowledged).unwrap();
     for event in forwarding.events().iter().cloned() {
         restored.replay(event).unwrap();
@@ -1745,6 +1792,8 @@ fn replay_bounds_locally_created_view_certificates() {
     let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let mut cursor = Cursor::zero();
+
+    // Nine locally created view certificates fill the artifact budget, and a tenth fails.
     for view in 1..=9 {
         cursor = cursor.next().unwrap();
         let artifact = Arc::new(Artifact::Nullification(symbolic_nullification(
@@ -1786,6 +1835,7 @@ fn checkpoint_cut_retained_artifacts_list_each_holder_and_dedupe_by_id() {
     let nullification: Arc<Artifact<FnDsa, Digest>> = Arc::new(Artifact::Nullification(
         symbolic_nullification(&machine, view, 0),
     ));
+
     // The same certificate is both forwarded and the view's exit proof, held by separate
     // allocations as it is after a snapshot decode.
     machine
@@ -1802,8 +1852,9 @@ fn checkpoint_cut_retained_artifacts_list_each_holder_and_dedupe_by_id() {
     let id = nullification.id::<Sha256>();
     let cut = machine
         .checkpoint_cut()
-        .expect("a fresh machine is quiescent");
-    // Each holder reports its certificate; recovery verifies the certificate once by keeping the
+        .expect("a fresh machine must be quiescent");
+
+    // Each holder reports its certificate. Recovery verifies the certificate once by keeping the
     // first artifact per identifier.
     let held = cut
         .retained_artifacts()
@@ -1832,6 +1883,8 @@ fn replay_and_restore_count_signing_reservations_with_retained_artifacts() {
     let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     let mut restored = Machine::restore(profile.clone(), machine.live_snapshot_for_test()).unwrap();
     let mut forwarded_cursor = Cursor::zero();
+
+    // Forward eight view exits to fill the artifact budget.
     for view in 2..=9 {
         forwarded_cursor = forwarded_cursor.next().unwrap();
         let view = View::new(view);
@@ -1852,6 +1905,7 @@ fn replay_and_restore_count_signing_reservations_with_retained_artifacts() {
             .unwrap();
     }
 
+    // A two-artifact signing reservation does not fit, whether replayed or restored.
     let round = Round::new(restored.profile().protocol().epoch(), View::new(1));
     let requests = Arc::from([
         SignRequest::NoVote { round },
@@ -1912,6 +1966,8 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
             },
         )
     };
+
+    // Vote then nullify replays, and nullify then vote is rejected.
     let first = Cursor::zero().next().unwrap();
     let mut restored =
         Machine::<Sha256, FnDsa>::restore(profile.clone(), machine.live_snapshot_for_test())
@@ -1930,6 +1986,7 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
         TransitionReason::ViewState
     );
 
+    // A snapshot that reserves the nullify before the vote fails to restore.
     let snapshot = |reserved: &[&SignRequest<FnDsa, Digest>], local: &[Artifact<FnDsa, Digest>]| {
         let mut applied = machine.durable.state.clone();
         for request in reserved {
@@ -2147,6 +2204,7 @@ fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
     };
     restore(state.clone()).unwrap();
 
+    // A floor newer than the anchor, or a nullified-through view inconsistent with them, fails.
     let mut newer_floor = state.clone();
     newer_floor.signing_floor = Some(Arc::new(Artifact::Lqc(committee.lqc(View::new(2)))));
     assert_eq!(
@@ -2206,8 +2264,8 @@ fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
         state.exits.insert(view, proof);
     }
 
-    // At view 5 a retention of 2 retires through view 2, one view above the snapshot's floor: the
-    // node that wrote it retained more views. The snapshot restores as written.
+    // At view 5 a retention of 2 retires through view 2, one view above the snapshot's floor,
+    // because the node that wrote it retained more views. The snapshot restores as written.
     assert_eq!(profile.retention_floor(View::new(5)), View::new(2));
     let snapshot = Snapshot::new(machine.profile().protocol().epoch(), Role::Observer, state);
     let mut restored = Machine::restore(profile, snapshot).unwrap();
@@ -2266,7 +2324,7 @@ fn view_timer(effects: &[Capability<FnDsa, Digest>], view: View) -> ViewTimer {
             }
             _ => None,
         })
-        .expect("every entered view arms its timer")
+        .expect("every entered view must arm its timer")
 }
 
 /// Returns the timeout signing choice `effects` released for `view`, if any.
@@ -2308,7 +2366,7 @@ fn sign_timeout(
     drive_journaled(machine, signed.into_capabilities(), journal)
 }
 
-/// Exits `view` through a V-QC from the other validators, which leaves the view's own messages
+/// Exits `view` through a V-QC from the other validators. The view's own messages stay
 /// outstanding until the retention floor passes them. A nullification exit would retire them.
 fn exit_view_by_vqc(
     machine: &mut TestMachine,
@@ -2356,9 +2414,9 @@ fn validator_journal_written_under_a_larger_retention_replays_after_lowering_it(
     let mut checkpoint = None;
     let mut timeouts = Vec::new();
     for view in (1..=8).map(View::new) {
-        // Time the view out and leave its signing choice outstanding, except in view 3, whose
-        // timeout pair is signed and published before the view exits. Its publication stays
-        // outstanding across the tail's exits into views 7 and 8, between the two floors.
+        // Time the view out and leave its signing choice outstanding, but sign and publish view 3's
+        // timeout pair before the view exits. That publication stays outstanding across the tail's
+        // exits into views 7 and 8, between the two floors.
         let fired = machine
             .step(Input::TimerFired(view_timer(&effects, view)))
             .unwrap();
@@ -2373,7 +2431,7 @@ fn validator_journal_written_under_a_larger_retention_replays_after_lowering_it(
         if view == View::new(2) {
             let cut = machine
                 .checkpoint_cut()
-                .expect("the drained machine is quiescent");
+                .expect("the drained machine must be quiescent");
             checkpoint = Some((cut, journal.len()));
         }
         if view == View::new(6) {
@@ -2382,16 +2440,16 @@ fn validator_journal_written_under_a_larger_retention_replays_after_lowering_it(
     }
 
     // Under a retention of 4 the exit into view 9 retired through view 4, so view 5's timeout
-    // choice is still reserved; a retention of 2 would already have retired it.
+    // choice is still reserved. A retention of 2 would already have retired it.
     assert_eq!(machine.retired_view(), View::new(4));
     assert_eq!(lowered.retention_floor(View::new(9)), View::new(6));
     let (_, job) = timeouts
         .iter()
         .find(|(view, _)| *view == View::new(5))
-        .expect("view 5 reserved its timeout choice");
+        .expect("view 5 must have reserved its timeout choice");
     let job = job.clone();
     sign_timeout(&mut machine, &job, View::new(5), signer, &mut journal);
-    let (cut, checkpointed) = checkpoint.expect("the checkpoint was cut at view 3");
+    let (cut, checkpointed) = checkpoint.expect("the checkpoint must be cut on entering view 3");
     let tail = &journal[checkpointed..];
     assert!(
         tail.iter()
@@ -2452,13 +2510,14 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
             .step(Input::TimerFired(view_timer(&effects, view)))
             .unwrap();
         effects = drive_journaled(&mut machine, fired.into_capabilities(), &mut journal);
-        let job = timeout_job(&effects, view).expect("a timed out view reserves its timeout pair");
+        let job =
+            timeout_job(&effects, view).expect("a timed out view must reserve its timeout pair");
         effects.extend(sign_timeout(&mut machine, &job, view, signer, &mut journal));
         effects.extend(exit_view_by_vqc(&mut machine, view, &mut journal));
         if view == View::new(1) {
             let cut = machine
                 .checkpoint_cut()
-                .expect("the drained machine is quiescent");
+                .expect("the drained machine must be quiescent");
             checkpoint = Some((cut, journal.len()));
         }
     }
@@ -2471,7 +2530,7 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
     assert!(own_message_discharges(&machine) > lowered_steady_state);
 
     // Restored under the lowered retention, replay installs every journaled publication.
-    let (cut, checkpointed) = checkpoint.expect("the checkpoint was cut at view 2");
+    let (cut, checkpointed) = checkpoint.expect("the checkpoint must be cut on entering view 2");
     let mut restored = Machine::restore(lowered.clone(), cut).unwrap();
     for event in &journal[checkpointed..] {
         restored.replay(event.clone()).unwrap();
@@ -2490,7 +2549,7 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
         .step(Input::TimerFired(view_timer(&effects, view)))
         .unwrap();
     let effects = drive_journaled(&mut restored, fired.into_capabilities(), &mut live);
-    let job = timeout_job(&effects, view).expect("a timed out view reserves its timeout pair");
+    let job = timeout_job(&effects, view).expect("a timed out view must reserve its timeout pair");
     let outstanding = own_message_discharges(&restored);
     sign_timeout(&mut restored, &job, view, signer, &mut live);
     assert!(own_message_discharges(&restored) > outstanding);
@@ -2519,6 +2578,8 @@ fn replay_bounds_a_view_advance_floor_between_the_retired_and_exited_views() {
     let mut journal = Vec::new();
     let start = machine.step(Input::Start).unwrap();
     drive_journaled(&mut machine, start.into_capabilities(), &mut journal);
+
+    // Exit views 1 through 3 by nullification and find the last view advance.
     for view in (1..=3).map(View::new) {
         let nullification = symbolic_nullification(&machine, view, 0);
         let verification = observe(&mut machine, Artifact::Nullification(nullification));
@@ -2528,19 +2589,19 @@ fn replay_bounds_a_view_advance_floor_between_the_retired_and_exited_views() {
     let position = journal
         .iter()
         .rposition(|event| event.change().kind() == ChangeKind::ViewAdvanced)
-        .expect("the exit is journaled");
+        .expect("the exit must be journaled");
     let Change::ViewAdvanced {
         proof,
         floor: staged,
         retired_publications,
     } = journal[position].change().clone()
     else {
-        unreachable!("the selected event advances the view")
+        unreachable!("the selected event must advance the view")
     };
     assert_eq!(staged, View::new(2));
 
-    // Exiting view 3 with view 1 retired may retire through views 1 or 2, but never below the
-    // retired view nor the exited or entered view.
+    // Exiting view 3 with view 1 retired may retire through view 1 or 2. A floor below the
+    // retired view, or at the exited or entered view, is rejected.
     for (floor, accepted) in [
         (View::new(0), false),
         (View::new(1), true),
@@ -2592,6 +2653,7 @@ fn snapshot_requires_contiguous_completed_view_exits() {
         |state| Snapshot::new(machine.profile().protocol().epoch(), Role::Observer, state);
     Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot(valid.clone())).unwrap();
 
+    // A view zero, a missing exit, or an empty exit map fails.
     let mut zero = valid.clone();
     zero.view = View::zero();
     zero.exits.clear();
@@ -2623,6 +2685,7 @@ fn snapshot_requires_contiguous_completed_view_exits() {
         SnapshotReason::Exits
     );
 
+    // An exit for the current view fails as a view error.
     let future_proof = Arc::new(Artifact::Nullification(symbolic_nullification(
         &machine,
         View::new(2),
@@ -2648,12 +2711,16 @@ fn mismatched_effect_completion_preserves_outbox() {
             proposal_request(proposed.clone()),
         )))
         .unwrap();
+
     // Signing carries no signature out, so the request releases alongside its barrier.
     let [Capability::Released(sign), Capability::Journal(_)] = reserved.capabilities() else {
         panic!("a staged signing choice must release its request");
     };
     assert!(sign.request().sign_one().is_some());
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
+
+    // A completion for another leader block or from another signer is rejected and leaves the
+    // outbox unchanged.
     let wrong = leader(&machine, 3);
 
     assert!(matches!(
@@ -2706,6 +2773,8 @@ fn publication_attempt_ignores_an_unrelated_barrier() {
             .and_then(EffectExt::broadcast_one)
             .is_some()
     }));
+
+    // Staging an unrelated barrier keeps the first broadcast in the outbox.
     machine
         .reserve_test_effect(DurableEffect::broadcast(Arc::new(leader_artifact(
             &machine, 2,
@@ -2729,8 +2798,9 @@ fn signed_completion_survives_crash_before_barrier_acknowledgement() {
             proposal_request(proposed.clone()),
         )))
         .unwrap();
-    // The signing request releases at staging; the signed block's publication is what waits
-    // for durability below.
+
+    // The signing request releases at staging. The signed block's publication is what waits for
+    // durability below.
     let sign = reserved
         .find(|effect| match effect {
             Capability::Released(job) if job.request().sign_one().is_some() => Some(job.clone()),
@@ -2768,6 +2838,8 @@ fn signed_completion_survives_crash_before_barrier_acknowledgement() {
     };
     runner.append(&job).unwrap();
 
+    // A crash after the append restores the signed artifact and reissues its signing request and
+    // its publication.
     let recovery = runner.crash_and_restore().unwrap();
     assert_eq!(runner.inspect().ready_artifacts(), &[artifact_id]);
     assert_eq!(runner.inspect().outbox(), &[baseline, broadcast_id]);
@@ -2794,6 +2866,7 @@ fn signed_completion_survives_crash_before_barrier_acknowledgement() {
     assert_eq!(runner.inspect().outbox(), &[baseline, broadcast_id]);
     assert_eq!(runner.inspect().local_artifacts(), 1);
 
+    // A second crash restores the same state.
     let recovery = runner.crash_and_restore().unwrap();
     assert_eq!(runner.inspect().ready_artifacts(), &[artifact_id]);
     assert_eq!(runner.inspect().local_artifacts(), 1);
@@ -2808,6 +2881,7 @@ fn oversized_signing_completion_never_reaches_the_journal() {
     let mut machine = Machine::new(profile);
     let start = machine.step(Input::Start).unwrap();
     let started = machine.persist(&start.persist_job(), Until::CursorAdvance);
+
     // The producer's signing choice stages behind the generation barrier and its request
     // releases at staging.
     assert!(matches!(
@@ -2907,7 +2981,7 @@ fn each_chain_bounds_its_own_data_availability_duties() {
         .signing_reservations
         .insert(EffectId::from_cursor(Cursor::new(1)), blocks(0, 1..=bound));
 
-    // Chain zero is full; another chain still admits its duties.
+    // Chain zero is full, but another chain still admits its duties.
     assert!(!machine.sign_fits(&blocks(0, bound + 1..=bound + 1)));
     assert!(machine.sign_fits(&blocks(1, 1..=bound)));
     let credit = machine.da_credit();
@@ -2943,8 +3017,8 @@ fn signing_reservations_count_toward_the_duties_their_publications_will_carry() 
     assert!(machine.sign_fits(&blocks(1..=bound)));
     assert!(!machine.sign_fits(&blocks(1..=bound + 1)));
 
-    // Reserved signatures hold their publications' duties: one more block no longer fits, so
-    // the work waits instead of failing the transition that would publish it.
+    // Reserved signatures hold the duties their publications will carry. One more block does not
+    // fit, so the work waits at reservation and the transition that publishes it cannot fail.
     machine
         .durable
         .state
@@ -2960,7 +3034,8 @@ fn signing_reservations_count_toward_the_duties_their_publications_will_carry() 
     )]));
 }
 
-/// Builds a leader block for view whose encoded V-QC exceeds MAX_BATCH_BYTES.
+/// Builds a leader block for `view` whose encoding, and that of any certificate over it, exceeds
+/// [`MAX_BATCH_BYTES`].
 fn oversized_leader(
     profile: &Profile<Digest>,
     view: View,
@@ -2982,7 +3057,7 @@ fn oversized_leader(
                 vec![payload; payloads_per_chain],
                 codec.pipeline_depth(),
             )
-            .expect("oversized test chain proposal is valid")
+            .expect("an oversized test chain proposal must be valid")
         })
         .collect();
     LeaderBlock::new(
@@ -2992,10 +3067,10 @@ fn oversized_leader(
         proposals,
         codec,
     )
-    .expect("oversized test leader block is valid")
+    .expect("an oversized test leader block must be valid")
 }
 
-/// Returns a profile admitting oversized (> MAX_BATCH_BYTES) artifacts for persistence tests.
+/// Returns a profile that admits artifacts larger than [`MAX_BATCH_BYTES`].
 fn oversized_profile(role: Role) -> Profile<Digest> {
     let resources = ResourceLimits::new(
         NZUsize!(2 << 20),
@@ -3015,8 +3090,8 @@ fn oversized_profile(role: Role) -> Profile<Digest> {
         .profile()
 }
 
-/// Stages count unacknowledged single-event barriers, each exceeding MAX_BATCH_BYTES, and
-/// returns the journal barriers already emitted so callers can acknowledge them in order.
+/// Stages `count` unacknowledged single-event barriers, each larger than [`MAX_BATCH_BYTES`],
+/// and returns the journal barriers already emitted so callers can acknowledge them in order.
 fn stage_oversized_barriers(
     machine: &mut TestMachine,
     count: usize,
@@ -3035,7 +3110,7 @@ fn stage_oversized_barriers(
         assert!(artifact.encode_size() > MAX_BATCH_BYTES);
         let step = machine
             .reserve_test_effect(DurableEffect::broadcast(artifact))
-            .expect("staging one oversized barrier within capacity succeeds");
+            .expect("staging one oversized barrier within capacity must succeed");
         for capability in step.into_capabilities() {
             if let Capability::Journal(directive) = capability {
                 emitted.push_back(directive.job);
@@ -3053,7 +3128,7 @@ fn oversized_exit_forwarding_does_not_hit_persistence_capacity() {
     let journal = JournalConfig::from_profile(&profile, "oversized-exit".into(), page_cache);
     let (mut machine, _) = start_profile(profile);
 
-    // Build a view-1 V-QC whose durable forwarding event alone exceeds MAX_BATCH_BYTES.
+    // Build a view 1 V-QC whose durable forwarding event alone exceeds `MAX_BATCH_BYTES`.
     let block = oversized_leader(machine.profile(), View::new(1), b"exit-vqc");
     let codec = machine.profile().codec();
     let messages = (0..codec.view_quorum())
@@ -3063,13 +3138,13 @@ fn oversized_exit_forwarding_does_not_hit_persistence_capacity() {
     let artifact = Artifact::Vqc(exit_vqc);
     assert!(artifact.encode_size() > MAX_BATCH_BYTES);
 
-    // Fill the staging pipeline to one slot short of MAX_STAGED_BARRIERS so admission allows one
-    // more turn before blocking on persistence acknowledgements.
+    // Fill the staging pipeline to one slot short of `MAX_STAGED_BARRIERS`, so admission allows
+    // one more turn before blocking on persistence acknowledgements.
     let mut pending = stage_oversized_barriers(&mut machine, MAX_STAGED_BARRIERS - 1);
     assert!(machine.has_persistence_capacity());
 
-    // Observe and verify the oversized V-QC without running machine work yet, then drive through
-    // CoreState so drive_exit sees staged.len() == MAX_STAGED_BARRIERS - 1.
+    // Observe and verify the oversized V-QC without running machine work yet, so `drive_exit`
+    // later runs with `MAX_STAGED_BARRIERS - 1` barriers staged.
     let verification = observe(&mut machine, artifact);
     let verified = machine.verify(&verification, true, Until::Step);
     assert!(matches!(
@@ -3081,6 +3156,8 @@ fn oversized_exit_forwarding_does_not_hit_persistence_capacity() {
     ));
     assert_eq!(machine.staged_barriers(), MAX_STAGED_BARRIERS - 1);
 
+    // Drive `CoreState`, acknowledging barriers in order, until the exit lands. Each oversized
+    // single-event barrier fits one journal record.
     let mut core = CoreState::new(machine).unwrap();
     let mut exited = false;
     for _ in 0..64 {
@@ -3129,6 +3206,7 @@ fn oversized_finality_floor_does_not_hit_persistence_capacity() {
     let journal = JournalConfig::from_profile(&profile, "oversized-floor".into(), page_cache);
     let (mut machine, _) = start_profile(profile);
 
+    // Build a view 1 L-QC whose durable floor event alone exceeds `MAX_BATCH_BYTES`.
     let block = oversized_leader(machine.profile(), View::new(1), b"floor-lqc");
     let codec = machine.profile().codec();
     let votes = (0..codec.view_quorum())
@@ -3138,9 +3216,9 @@ fn oversized_finality_floor_does_not_hit_persistence_capacity() {
     let artifact = Artifact::Lqc(floor_lqc);
     assert!(artifact.encode_size() > MAX_BATCH_BYTES);
 
+    // Fill the staging pipeline to one slot short of `MAX_STAGED_BARRIERS` and verify the L-QC.
     let mut pending = stage_oversized_barriers(&mut machine, MAX_STAGED_BARRIERS - 1);
     assert!(machine.has_persistence_capacity());
-
     let verification = observe(&mut machine, artifact);
     let verified = machine.verify(&verification, true, Until::Step);
     assert!(matches!(
@@ -3151,6 +3229,7 @@ fn oversized_finality_floor_does_not_hit_persistence_capacity() {
         }
     ));
 
+    // Drive `CoreState`, acknowledging barriers in order, until the floor advances.
     let mut core = CoreState::new(machine).unwrap();
     for _ in 0..64 {
         match core.next_action(|_| {}).unwrap() {
@@ -3191,8 +3270,8 @@ fn multi_quantum_poll_stops_at_persistence_capacity_with_oversized_events() {
     let profile = oversized_profile(Role::Validator(Participant::new(0)));
     let (mut machine, _) = start_profile(profile);
 
-    // Reserve MAX_STAGED_BARRIERS + 2 leader-block signing requests whose signed artifacts each
-    // exceed MAX_BATCH_BYTES, acknowledge all reservations, then park every signing completion.
+    // Reserve `MAX_STAGED_BARRIERS + 2` leader block signing requests whose signed artifacts each
+    // exceed `MAX_BATCH_BYTES`. Acknowledge every reservation, then park every signing completion.
     let count = MAX_STAGED_BARRIERS + 2;
     let mut completions = Vec::with_capacity(count);
     let my_views: Vec<View> = (1u64..)
@@ -3225,8 +3304,8 @@ fn multi_quantum_poll_stops_at_persistence_capacity_with_oversized_events() {
             .unwrap();
     }
 
-    // One multi-quantum poll must stop cleanly once MAX_STAGED_BARRIERS are staged instead of
-    // failing with StepError::PersistenceCapacity.
+    // A multi-quantum poll must stop cleanly once `MAX_STAGED_BARRIERS` barriers are staged and
+    // never fail with `StepError::PersistenceCapacity`.
     let mut pending = VecDeque::new();
     let mut acked = 0usize;
     for _ in 0..32 {

@@ -1,10 +1,10 @@
 //! Durable machine snapshots, stored outside the safety journal.
 //!
-//! The store holds one acknowledged machine [`Snapshot`], atomically swapped in a
-//! [`Metadata`] store: writes land in the older of two blobs and only replace the newer once
-//! synced, so a crash mid-write always recovers the previous complete snapshot. Keeping
-//! the snapshot out of the journal decouples its size, which grows with the committee, from
-//! the journal's per-record bounds.
+//! The store holds one acknowledged machine [`Snapshot`] and swaps it atomically in a
+//! [`Metadata`] store. A write lands in the older of two blobs and replaces the newer only once
+//! synced, so a crash mid-write recovers the previous complete snapshot. The snapshot grows with
+//! the committee, so keeping it out of the journal frees its size from the journal's per-record
+//! bounds.
 
 use crate::{
     multimmit::{
@@ -74,7 +74,7 @@ where
 
     /// Durably replaces the newest snapshot.
     ///
-    /// Blocks until the swap is synced; callers off the hot path may run it on a task and
+    /// Completes once the swap is synced. Callers off the hot path may run it on a task and
     /// reclaim the store from the handle.
     pub async fn store(self, snapshot: Snapshot<S, D>) -> Result<Self, SnapshotError> {
         let inner = self
@@ -103,6 +103,7 @@ mod tests {
         },
     };
 
+    /// Partition reopened after a snapshot write or an interrupted replacement.
     const PARTITION: &str = "multimmit-checkpoints";
 
     type TestSnapshot = Snapshot<FnDsa, Sha256Digest>;
@@ -267,6 +268,7 @@ mod tests {
             let store = store.store(fixture.replacement).await.unwrap();
             drop(store);
 
+            // Corrupt the blob that holds the replacement.
             let (current, _) = context.open(PARTITION, b"left").await.unwrap();
             current
                 .write_at(0, b"malformed".to_vec(), WriteOptions::SYNC)
@@ -354,6 +356,7 @@ mod tests {
                 .unwrap();
                 let store = store.store(crash_first).await.unwrap();
 
+                // Crash while the replacement's sync is blocked.
                 pending.arm();
                 let DeferredSync { release, blocked } = next_pending_sync(&pending);
                 let _swap = context
@@ -363,6 +366,7 @@ mod tests {
                 drop(release);
             });
 
+        // The reopened store holds the first snapshot, and a replacement can then complete.
         let recovered_first = first;
         let completed_replacement = replacement.clone();
         let (_, checkpoint) =
@@ -381,6 +385,7 @@ mod tests {
                 assert_eq!(covered(&store), completed_replacement.cursor());
             });
 
+        // The completed replacement survives the next restart.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("recover_new"),

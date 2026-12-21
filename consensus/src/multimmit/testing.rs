@@ -21,22 +21,25 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
 
-/// The application block body the marshal tests store and deliver.
+/// The application block body the Marshal tests store and deliver.
 pub(crate) type TestBody = EmptyBlock<Sha256>;
 
 /// A span a [`SpanRecorder`] observed.
 #[derive(Clone, Debug)]
 pub(crate) struct RecordedSpan {
-    /// The registry identifier, which the registry reuses once the span closes.
+    /// The registry identifier. The registry may reuse it once the span closes.
     pub(crate) id: u64,
+    /// The span's static name.
     pub(crate) name: &'static str,
+    /// The registry identifier of the parent span, if any.
     pub(crate) parent: Option<u64>,
     /// Fields recorded at creation and by later `record` calls, rendered as strings.
     pub(crate) fields: EventMetadata,
     /// Names of the fields recorded as signed integers.
     pub(crate) signed: Vec<&'static str>,
-    /// When the span opened and closed, on the recorder's clock.
+    /// When the span opened, on the recorder's clock.
     pub(crate) opened_at: usize,
+    /// When the span closed, on the recorder's clock, or `None` while it is open.
     pub(crate) closed_at: Option<usize>,
 }
 
@@ -50,6 +53,7 @@ impl RecordedSpan {
 /// An event a [`SpanRecorder`] observed.
 #[derive(Clone, Debug)]
 pub(crate) struct RecordedEvent {
+    /// Fields the event recorded, rendered as strings.
     pub(crate) fields: EventMetadata,
     /// The outermost span of the event's scope, if it had one.
     pub(crate) root: Option<u64>,
@@ -57,6 +61,7 @@ pub(crate) struct RecordedEvent {
     pub(crate) at: usize,
 }
 
+/// The spans and events a [`SpanRecorder`] has seen, with the clock that orders them.
 #[derive(Default)]
 struct Records {
     spans: Vec<RecordedSpan>,
@@ -71,6 +76,7 @@ impl Records {
         at
     }
 
+    /// Returns the latest open span with identifier `id`, since closed spans may share it.
     fn open(&mut self, id: &Id) -> Option<&mut RecordedSpan> {
         let id = id.into_u64();
         self.spans

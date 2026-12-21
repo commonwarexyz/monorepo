@@ -36,10 +36,13 @@ macro_rules! ensure {
 
 /// The parent V-QC a signed leader block retains.
 struct SignedParent<S: Scheme, D: Digest> {
+    /// The parent's artifact identifier.
     id: ArtifactId<D>,
+    /// The parent's view.
     view: View,
+    /// The parent as a standalone V-QC artifact.
     artifact: Arc<Artifact<S, D>>,
-    /// Whether the proposal attaches the parent, which forwards it for its view.
+    /// Whether the proposal attaches the parent. Attaching it forwards the parent for its view.
     attached: bool,
 }
 
@@ -66,7 +69,7 @@ const fn reject(reason: TransitionReason) -> ReplayError {
 }
 
 impl<H: Hasher, S: Scheme> Machine<H, S> {
-    /// Applies one durable event: the single transition function for staging and replay.
+    /// Applies one durable event. Staging and replay both use this transition function.
     pub(crate) fn apply_event(
         &mut self,
         event: &DomainEvent<S, H::Digest>,
@@ -116,6 +119,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
+    /// Checks that the event belongs to this epoch and takes the next cursor.
     fn check_position(&self, event: &DomainEvent<S, H::Digest>) -> Result<(), ReplayError> {
         if event.epoch() != self.profile.protocol().epoch() {
             return Err(ReplayError::Context);
@@ -135,6 +139,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
+    /// Queues a signing reservation or publication under the identifier its event minted.
     fn apply_outbox_queued(
         &mut self,
         minted: EffectId,
@@ -163,8 +168,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
     }
 
-    /// Reserves a signing choice: records the choices it commits to, then holds it until its
-    /// artifacts are signed or it retires.
+    /// Reserves a signing choice. It records the choices the reservation commits to and holds the
+    /// reservation until its artifacts are signed or it retires.
     fn apply_signing_queued(
         &mut self,
         id: EffectId,
@@ -173,12 +178,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     ) -> Result<(), ReplayError> {
         ensure!(self.sign_fits(sign), Obligation);
         let requests = sign.requests();
+
+        // A proposal built on genesis has no parent to attach.
         if let [SignRequest::LeaderBlock(request)] = requests {
             ensure!(
                 !matches!(request.parent(), ProposalParent::Genesis) || !request.attach_parent(),
                 ProposalParent
             );
         }
+
+        // A produced header stays within the carry horizon, matches any header imported for its
+        // height, and extends the producer's chain by exactly one height.
         if let [SignRequest::TransactionBlock(header)] = requests {
             ensure!(!self.profile.protocol().opening(), ProducerHeight);
             ensure!(
@@ -198,6 +208,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .state
                 .certified_height(header.chain())
                 .ok_or(reject(TransitionReason::ProducerHeight))?;
+
             // Another process using this participant identity may have certified the parent.
             // That certificate is already durable earlier in the journal prefix.
             let parent_height = self.durable.state.produced_height.max(certified);
@@ -225,6 +236,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.durable.state.produced_height = header.height();
             self.note_carry_height(header.chain(), header.height());
         }
+
+        // Commit the DA votes and view choices, then hold the reservation.
         self.observe_da_votes(requests)?;
         for request in requests {
             self.views
@@ -245,7 +258,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    /// Advances each DA-vote request's chain to the request's height, which must be the next one.
+    /// Advances each DA-vote request's chain to the request's height. Each height must be exactly
+    /// one above the chain's DA safety height.
     fn observe_da_votes(
         &mut self,
         requests: &[SignRequest<S, H::Digest>],
@@ -295,11 +309,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     ChainState
                 );
             }
+
             // Most reservations touch one chain. Only allocate for additional chains.
             if *first.get_or_insert(header.chain()) != header.chain() {
                 others.insert(header.chain());
             }
         }
+
         // Each plane replaces its entire copy. Publish only the last snapshot for this
         // reservation, after validating every intermediate height in request order.
         for chain in first.into_iter().chain(others) {
@@ -308,6 +324,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
+    /// Replaces a completed signing reservation with the publication of its signed artifacts.
     fn apply_signed_artifacts(
         &mut self,
         minted: EffectId,
@@ -315,6 +332,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         publication: EffectId,
         artifacts: &ArtifactBatch<S, H::Digest>,
     ) -> Result<(), ReplayError> {
+        // Check the artifacts against their requests, the cache bounds, and the parent before
+        // any mutation.
         let Role::Validator(signer) = self.profile.role() else {
             return Err(reject(TransitionReason::Signing));
         };
@@ -359,6 +378,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             publication_effect.authorized::<H>(&self.profile),
             Unauthorized
         );
+
+        // An own-chain block above the safe ordered floor must match its carry entry.
         if let Some(own_chain) = self.profile.ordinary_producer_chain() {
             for artifact in artifacts.iter() {
                 if let Artifact::TransactionBlock(block) = artifact.as_ref()
@@ -385,6 +406,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
         }
 
+        // Retain the artifacts and any exact parent, then retire the reservation.
         if let Some(parent) = parent.as_ref()
             && !self.durable.state.local.contains_key(&parent.id)
         {
@@ -411,9 +433,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         debug_assert_eq!(
             references,
             Self::effect_artifact_ids(&DurableEffect::Publish(publication_effect.clone())),
-            "a signed publication carries its artifacts, then any exact parent, in order"
+            "a signed publication must reference its artifacts, then any exact parent, in order"
         );
-        // A publication whose items are all already ended is never queued.
+
+        // Skip queuing a publication whose items have all ended.
         let publish = self.discharges(&publication_effect).is_some();
         if publish {
             self.admit_durable_effect(publication, 0, references)?;
@@ -476,6 +499,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.advance_proposal_anchor(&parent.artifact)
     }
 
+    /// Advances a chain's certified tip to a new DA certificate and retires the publications it
+    /// makes obsolete.
     fn apply_da_certificate_advanced(
         &mut self,
         minted: EffectId,
@@ -580,6 +605,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
+    /// Retains a locally assembled V-QC, nullification, or L-QC.
     fn apply_view_certificate_created(
         &mut self,
         artifact: &Arc<Artifact<S, H::Digest>>,
@@ -599,14 +625,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         );
 
         self.insert_local(artifact_id, artifact)?;
-        // Record the assembly in view state as the live path does. Without this, a machine
-        // restored from a snapshot taken before this event would re-assemble a certificate it
-        // already has, and the duplicate is rejected on persistence.
+
+        // Record the assembly in view state as the live path does, so a machine restored from a
+        // snapshot taken before this event knows it holds the certificate. Assembling it again
+        // would produce a duplicate that persistence rejects.
         self.views
             .observe_durable_artifact(artifact)
             .map_err(|_| reject(TransitionReason::ViewState))
     }
 
+    /// Marks a certificate as forwarded for its view and queues its broadcast.
     fn apply_artifact_forwarded(
         &mut self,
         minted: EffectId,
@@ -662,6 +690,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.queue_publication(publication, effect, vec![artifact_id])
     }
 
+    /// Exits the current view with its forwarded V-QC or nullification and compacts history to
+    /// `floor`.
     fn apply_view_advanced(
         &mut self,
         proof_id: ArtifactId<H::Digest>,
@@ -685,6 +715,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .checked_add(1)
             .map(View::new)
             .ok_or(reject(TransitionReason::Overflow))?;
+
         // The floor never falls below the retired view, and a view retention of at least one keeps
         // the exited view itself retained.
         ensure!(
@@ -722,6 +753,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.compact_view_history(floor)
     }
 
+    /// Raises the signing floor to an L-QC and retires the signing and publications it makes
+    /// obsolete.
     fn apply_finality_floor_advanced(
         &mut self,
         proof: &Arc<Artifact<S, H::Digest>>,
@@ -732,14 +765,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Err(reject(TransitionReason::ArtifactKind));
         };
         let view = certificate.view();
-        // View position controls view and proposal progress. A delayed L-QC may still advance
-        // the proposal anchor after another exit advanced view.
+
+        // An L-QC below the current view is late. It leaves the view in place but may still
+        // advance the proposal anchor.
         let late = view < self.durable.state.view;
         let next = view
             .get()
             .checked_add(1)
             .map(View::new)
             .ok_or(reject(TransitionReason::Overflow))?;
+
+        // Take the anchor V-QC from the retained finality proof, or derive it from the L-QC.
         let retained = self.finality.finality_proof(proof);
         let (anchor, anchor_id, validated) = match retained.map(|proof| &proof.anchor) {
             Some(derived) => (
@@ -757,6 +793,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 )
             }
         };
+
+        // Check the floor's view, size, and retirement lists, and derive the safe ordered heights
+        // it implies.
         let proof_id = proof.id::<H>();
         let anchor_installs = view >= self.durable.state.proposal_anchor_view();
         ensure!(!late || view > self.signing_floor_view(), FinalityFloor);
@@ -790,7 +829,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     FinalityFloor
                 );
             }
-            // Journal replay has no worker derivations. Rebuild from the recorded L-QC.
+
+            // Without a retained finality proof, as during replay, rebuild the final tips from the
+            // recorded L-QC.
             let recovered;
             let final_tips = match retained.and_then(|proof| proof.tips.as_ref()) {
                 Some(tips) => tips,
@@ -819,6 +860,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             anchor_installs.then_some(anchor_id),
         ))?;
 
+        // Retire obsolete work, then install the floor, the safe ordered heights, the view, and
+        // the anchor.
         for id in retired_signing {
             self.retire_signing(*id)?;
         }
@@ -840,6 +883,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         && next > current
                 });
             self.durable.safe_ordered_heights = next_safe_ordered;
+
             // Raising the floor can only release pressure.
             if advanced && self.durable.carry_full {
                 self.refresh_carry_pressure();
@@ -893,7 +937,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    /// Checks that a new publication takes the identifier the event minted and is not held.
+    /// Checks that a new publication takes the identifier the event minted and is not already held.
     fn check_publication(
         &self,
         minted: EffectId,
@@ -963,7 +1007,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.store
                 .artifacts
                 .get_mut(&id)
-                .expect("future index references retained artifact")
+                .expect("future index must reference a retained artifact")
                 .future = false;
             self.note_retirement_candidate(id);
         }

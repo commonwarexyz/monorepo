@@ -1,4 +1,4 @@
-//! Known-message discharge: a held message can only fail an artifact, never pass one.
+//! Reusing verified votes, novotes, and DA certificates during batch verification.
 
 use super::*;
 
@@ -6,6 +6,7 @@ fn known_da_certificates_discharge_only_matching_anchors<S: Suite>() {
     let fixture = Fixture::<S>::new();
     let certificate = fixture.da_certificate(&fixture.header(0, 501));
     let other_header = fixture.da_certificate(&fixture.header(0, 502));
+
     // A certificate whose signature belongs to another header is a forgery for this one.
     let forged = DaCertificate::new(
         certificate.header().clone(),
@@ -29,10 +30,11 @@ fn known_da_certificates_discharge_only_matching_anchors<S: Suite>() {
         &[Verified::DaCertificate(&other_header)],
         // Holding the genuine certificate never excuses a different one for the same header.
         &[Verified::DaCertificate(&certificate)],
+        // With nothing held, the forged anchor fails verification.
         &[],
         // Holding the forgery is ignored for a block that anchors on the genuine certificate.
         &[Verified::DaCertificate(&forged)],
-        // Held ordinary messages never discharge an anchor.
+        // A certificate for another header leaves the forged anchor to fail verification.
         &[Verified::DaCertificate(&other_header)],
     ];
     let verdicts = fixture.verifier.verify_artifacts::<_, Sha256, Digest>(
@@ -50,7 +52,7 @@ fn known_da_certificates_discharge_only_matching_anchors<S: Suite>() {
     );
     assert_eq!(
         baseline, verdicts,
-        "held certificates must never change a verdict"
+        "only an exact anchor match may skip verification, and verdicts must agree"
     );
 }
 
@@ -75,6 +77,7 @@ impl<S: Suite> Certified<S> {
         let leader = fixture.leader(7);
         let quorum = fixture.codec.view_quorum();
         let votes = fixture.quorum_votes(&leader);
+
         // The last quorum member abstains in the V-QC, so both message kinds are covered.
         let novote = fixture.signers[quorum - 1]
             .sign_novote(fixture.round)
@@ -129,6 +132,7 @@ fn known_messages_discharge_certificate_transcripts<S: Suite>() {
         .chain(std::iter::once(Verified::NoVote(&certified.novote)))
         .collect::<Vec<_>>();
     let half_known = all_known[..quorum / 2].to_vec();
+
     // A signer's vote for another proposal reproduces no transcript term and is ignored.
     let other_leader = fixture.leader(8);
     let mismatched = fixture.signers[0]
@@ -136,6 +140,7 @@ fn known_messages_discharge_certificate_transcripts<S: Suite>() {
         .unwrap();
     let mut mismatched_known = all_known.clone();
     mismatched_known[0] = Verified::Vote(&mismatched);
+
     // A signer outside the transcript is ignored.
     let stranger = fixture.signers[quorum]
         .sign_vote(fixture.standard_body(&fixture.leader(7)))
@@ -143,6 +148,7 @@ fn known_messages_discharge_certificate_transcripts<S: Suite>() {
     let mut with_stranger = all_known.clone();
     with_stranger.push(Verified::Vote(&stranger));
 
+    // Complete, partial, mismatched, and extended known sets leave every verdict unchanged.
     let artifacts = [
         &Artifact::Vqc(certified.vqc.clone()),
         &Artifact::Lqc(certified.lqc.clone()),
@@ -174,7 +180,7 @@ fn known_messages_discharge_certificate_transcripts<S: Suite>() {
     assert_eq!(
         verdicts,
         [true, true, false, false, true, true, true, true, true],
-        "known messages must never change a verdict"
+        "reusing verified messages must preserve every verdict"
     );
     let baseline = verifier.verify_artifacts::<_, Sha256, Digest>(
         &mut test_rng(),
@@ -191,8 +197,8 @@ fn known_messages_discharge_certificate_transcripts_for_both_variants() {
     for_each_suite!(known_messages_discharge_certificate_transcripts);
 }
 
-/// Forged, misattributed, and malformed known messages never pass an invalid certificate, and
-/// a correct known set never passes a wrong bundle.
+/// Tests that a corrupted bundle or one from a different leader still fails with these
+/// mismatched messages. Callers must verify a message before supplying an exact match.
 fn hostile_known_messages_never_pass_a_certificate<S: Suite>() {
     let fixture = Fixture::<S>::new();
     let verifier = &fixture.verifier;
@@ -207,6 +213,7 @@ fn hostile_known_messages_never_pass_a_certificate<S: Suite>() {
         certified.votes[0].body().clone(),
         elsewhere.attestation().clone(),
     );
+
     // Signer 1's term, carrying signer 0's genuine signature over the same body.
     let misattributed = Vote::new(
         certified.votes[1].body().clone(),
@@ -215,6 +222,7 @@ fn hostile_known_messages_never_pass_a_certificate<S: Suite>() {
             signature: certified.votes[0].attestation().signature.clone(),
         },
     );
+
     // A known vote whose signature does not decode.
     let unreadable = Vote::new(
         certified.votes[2].body().clone(),
@@ -223,7 +231,8 @@ fn hostile_known_messages_never_pass_a_certificate<S: Suite>() {
             signature: malformed(),
         },
     );
-    // An abstention by signer 0, whose term in both certificates is a vote.
+
+    // An abstention by signer 0, while its term in both certificates is a vote.
     let abstention = fixture.signers[0].sign_novote(fixture.round).unwrap();
     let lqc_known = certified.lqc_known();
     let hostile = |replace: usize, message| {
@@ -272,13 +281,12 @@ fn hostile_known_messages_never_pass_a_certificate<S: Suite>() {
                     &Sequential
                 ),
                 [false],
-                "a known set passed an invalid certificate"
+                "the damaged or substituted bundle must fail verification"
             );
         }
     }
 
-    // A malformed or mismatched known message is never attached, so a valid certificate still
-    // passes. A forged or misattributed one may fail it but never changes an invalid verdict.
+    // An unreadable signature and a novote in a vote slot are both ignored.
     let valid = Artifact::Lqc(certified.lqc.clone());
     for (index, known) in hostile_sets.iter().enumerate() {
         let verdict = verifier.verify_artifacts::<_, Sha256, Digest>(
@@ -290,7 +298,7 @@ fn hostile_known_messages_never_pass_a_certificate<S: Suite>() {
         if index == 2 || index == 3 {
             assert!(
                 verdict,
-                "an unattachable known message failed a valid certificate"
+                "the verifier must ignore a message it cannot attach to the transcript"
             );
         }
     }

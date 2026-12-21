@@ -20,14 +20,21 @@ use commonware_p2p::{
 };
 use commonware_utils::{ordered::Set, test_rng};
 
-/// Each shard contains one singleton and five unordered pairs at `n=11, f=2`.
+/// Number of shards splitting the `n=11, f=2` placements. Each holds one singleton and five
+/// unordered pairs.
 const F2_PLACEMENT_SHARDS: usize = LARGE_PARTICIPANTS as usize;
 
 /// Scripted adversarial rounds before the fair synchronous suffix.
 const ROUNDS: usize = 2;
 
+/// First view of the fair synchronous suffix.
 const FAIR_SUFFIX_VIEW: View = View::new(3);
+
+/// View whose Byzantine leader censors the well-disseminated block.
 const CENSORSHIP_VIEW: View = View::new(1);
+
+/// View after the censored one. Its L-QC must finalize the censored block, and traced honest
+/// engines send nothing for later views.
 const CENSORSHIP_DEADLINE_VIEW: View = View::new(2);
 
 type NetworkSender = SimulatedSender<ed25519::PublicKey, deterministic::Context>;
@@ -46,6 +53,7 @@ struct InclusionEvents {
     votes: Vec<(usize, Vote<FnDsa, Sha256Digest>)>,
 }
 
+/// Records the verified blocks, DA votes, proposals, and votes that traced honest engines send.
 #[derive(Clone)]
 struct InclusionTrace {
     events: Arc<Mutex<InclusionEvents>>,
@@ -64,6 +72,7 @@ impl InclusionTrace {
         }
     }
 
+    /// Records a verified artifact `source` sends on `plane`, returning whether it is a DA vote.
     fn record(&self, source: usize, plane: u64, bytes: &[u8]) -> bool {
         match plane {
             0 => self.record_data(source, bytes),
@@ -213,7 +222,7 @@ impl DeliveryScript {
         let mut events = self.0.lock();
         assert!(
             events.held.replace(artifact).is_none(),
-            "one artifact is held"
+            "at most one artifact must be held"
         );
     }
 
@@ -226,7 +235,7 @@ impl DeliveryScript {
         };
         assert!(
             slot.replace(artifact).is_none(),
-            "delivery event is recorded once"
+            "each delivery event must be recorded once"
         );
     }
 
@@ -240,40 +249,49 @@ impl DeliveryScript {
 
     fn assert_complete(&self, source: &ed25519::PublicKey, signer: Participant) {
         let events = self.0.lock();
-        let held = events.held.as_ref().expect("prefix artifact was held");
+        let held = events
+            .held
+            .as_ref()
+            .expect("a prefix artifact must be held");
         let reordered = events
             .reordered
             .as_ref()
-            .expect("a distinct prefix artifact was delivered first");
+            .expect("a distinct prefix artifact must be delivered first");
         let duplicated = events
             .duplicated
             .as_ref()
-            .expect("the held artifact was delivered twice");
+            .expect("the held artifact must be delivered twice");
         let fair = events
             .fair
             .as_ref()
-            .expect("a fair-suffix artifact was delivered");
+            .expect("a fair-suffix artifact must be delivered");
 
         for artifact in [held, reordered, duplicated, fair] {
-            assert_eq!(&artifact.source, source, "authenticated source is exact");
-            assert_eq!(artifact.signer, signer, "protocol signer is exact");
+            assert_eq!(
+                &artifact.source, source,
+                "authenticated source must be exact"
+            );
+            assert_eq!(artifact.signer, signer, "protocol signer must be exact");
         }
         assert!(
             held.view < FAIR_SUFFIX_VIEW,
-            "held artifact is from the prefix"
+            "held artifact must be from the prefix"
         );
         assert!(
             reordered.view < FAIR_SUFFIX_VIEW,
-            "reordered artifact is from the prefix"
+            "reordered artifact must be from the prefix"
         );
         assert_ne!(
             held.id, reordered.id,
-            "two distinct artifacts are reordered"
+            "two distinct artifacts must be reordered"
         );
-        assert_eq!(held, duplicated, "the exact held artifact is duplicated");
+        assert_eq!(
+            held, duplicated,
+            "the exact held artifact must be duplicated"
+        );
         assert!(
             fair.view >= FAIR_SUFFIX_VIEW,
-            "fair artifact is from the suffix"
+            "fair artifact must be from the suffix"
         );
     }
 }
@@ -487,7 +505,7 @@ fn assert_selective_disclosure(
         .collect::<Vec<_>>();
     assert!(
         !transmissions.is_empty(),
-        "the shared Byzantine identity emitted a signature-verified attack-prefix broadcast"
+        "the shared Byzantine identity must emit a signature-verified attack-prefix broadcast"
     );
     for transmission in transmissions {
         let (primary, secondary) =
@@ -499,15 +517,18 @@ fn assert_selective_disclosure(
         let actual = transmission
             .broadcast_recipients
             .as_ref()
-            .expect("broadcast recipient set was recorded");
+            .expect("broadcast recipient set must be recorded");
         assert_eq!(
             transmission.artifact.source, identities[byzantine],
-            "the authenticated endpoint and protocol signer identify one participant"
+            "the authenticated endpoint and protocol signer must identify one participant"
         );
-        assert_eq!(actual, &expected, "the exact scripted mask is installed");
+        assert_eq!(
+            actual, &expected,
+            "the exact scripted mask must be installed"
+        );
         assert!(
             actual.len() < identities.len(),
-            "attack-prefix disclosure excludes at least one participant"
+            "attack-prefix disclosure must exclude at least one participant"
         );
     }
 }
@@ -516,20 +537,20 @@ fn assert_selective_disclosure(
 fn assert_producer_equivocation(slots: &TwinSlots, cluster: &Cluster<FnDsa>, byzantine: usize) {
     assert!(
         slots.has_producer_equivocation(cluster, byzantine),
-        "both halves built conflicting headers at one producer-chain position"
+        "both halves must build conflicting headers at one producer-chain position"
     );
 }
 
 /// Returns the view a scripted round runs at.
 ///
-/// Round `r` runs at view `r + 1`; view zero is synthetic genesis.
+/// Round `r` runs at view `r + 1`, and view zero is synthetic genesis.
 const fn round_view(round: usize) -> View {
     View::new(round as u64 + 1)
 }
 
 /// Returns the leader schedule that makes each scripted round's view elect that round's leader.
 ///
-/// The generator picks a leader per round; Multimmit elects `schedule[view % n]`. Placing each
+/// The generator picks a leader per round, and Multimmit elects `schedule[view % n]`. Placing each
 /// round's leader at its view's slot honors the scenario exactly, and the remaining slots keep
 /// their round-robin participants so later views stay well defined.
 fn schedule_for(scenario: &Scenario, participants: usize) -> LeaderSchedule {
@@ -538,15 +559,20 @@ fn schedule_for(scenario: &Scenario, participants: usize) -> LeaderSchedule {
         let slot = (round_view(round).get() as usize) % participants;
         order[slot] = Participant::from_usize(scripted.leader());
     }
-    LeaderSchedule::from_order(order, participants).expect("scenario leaders are committee members")
+    LeaderSchedule::from_order(order, participants)
+        .expect("scenario leaders must be committee members")
 }
 
-/// Two explicit view-scoped masks exercise selective disclosure before full synchrony.
+/// Returns a two-round scenario whose view-scoped masks exercise selective disclosure before full
+/// synchrony.
 fn placement_scenario(participants: usize) -> Scenario {
-    assert!(participants >= 4, "the placement scenario needs four roles");
+    assert!(
+        participants >= 4,
+        "the placement scenario must have at least four participants"
+    );
     assert!(
         participants <= u64::BITS as usize,
-        "participant masks fit in u64"
+        "participant masks must fit in u64"
     );
     let all = participant_mask(0..participants);
     let without = |participant: usize| all & !(1u64 << participant);
@@ -566,7 +592,7 @@ async fn launch_traced_honest(
         assert_eq!(
             cluster.reserve_slot(""),
             participant,
-            "committee storage slots stay in participant order"
+            "committee storage slots must stay in participant order"
         );
     }
 
@@ -574,6 +600,9 @@ async fn launch_traced_honest(
         let mut planes = Vec::new();
         for plane in 0..4u64 {
             let (sender, receiver) = cluster.tap(participant, plane).await;
+
+            // The forwarder records what each honest engine sends, withholds its DA votes, and
+            // drops every message for a view past the censorship deadline.
             let trace = trace.clone();
             let forwarder = move |origin: SplitOrigin,
                                   recipients: &Recipients<ed25519::PublicKey>,
@@ -595,7 +624,7 @@ async fn launch_traced_honest(
         }
         let [data, consensus, certificates, resolver] = planes
             .try_into()
-            .unwrap_or_else(|_| panic!("exactly four honest planes"));
+            .unwrap_or_else(|_| panic!("each honest engine must have exactly four planes"));
         Box::pin(cluster.launch_over(
             LaunchSpec::new(participant),
             Planes {
@@ -632,7 +661,7 @@ fn censorship_proposal(
                 payloads,
                 codec.pipeline_depth(),
             )
-            .expect("Byzantine proposal remains structurally valid")
+            .expect("Byzantine proposal must remain structurally valid")
         })
         .collect();
     let block = LeaderBlock::new(
@@ -642,10 +671,10 @@ fn censorship_proposal(
         proposals,
         codec,
     )
-    .expect("Byzantine proposal remains structurally valid");
+    .expect("Byzantine proposal must remain structurally valid");
     fixture.signers[1]
         .sign_leader_block(block)
-        .expect("participant one is the view-one leader")
+        .expect("participant one must be the view-one leader")
 }
 
 fn send_consensus(
@@ -658,7 +687,7 @@ fn send_consensus(
     assert_eq!(
         sender.send(Recipients::Some(recipients.clone()), frame, true),
         recipients,
-        "every selected recipient accepts the authenticated Byzantine frame"
+        "every selected recipient must accept the authenticated Byzantine frame"
     );
 }
 
@@ -712,7 +741,7 @@ async fn launch_scripted_honest(
         assert_eq!(
             cluster.reserve_slot(""),
             participant,
-            "committee storage slots stay in participant order"
+            "committee storage slots must stay in participant order"
         );
     }
 
@@ -743,7 +772,7 @@ async fn launch_scripted_honest(
         }
         let [data, consensus, certificates, resolver] = planes
             .try_into()
-            .unwrap_or_else(|_| panic!("exactly four honest planes"));
+            .unwrap_or_else(|_| panic!("each honest engine must have exactly four planes"));
         cluster
             .launch_over(
                 LaunchSpec::new(participant),
@@ -782,7 +811,7 @@ async fn run_placement_case(
 ) {
     assert!(
         !byzantine.is_empty() && byzantine.len() <= N5f1::max_faults(participants) as usize,
-        "the case uses a nonempty placement within the declared fault budget"
+        "the case must use a nonempty placement within the declared fault budget"
     );
     let mut distinct = byzantine.to_vec();
     distinct.sort_unstable();
@@ -790,9 +819,10 @@ async fn run_placement_case(
     assert_eq!(
         distinct.len(),
         byzantine.len(),
-        "Byzantine placements are disjoint"
+        "Byzantine placements must be disjoint"
     );
 
+    // Start the honest engines, then split each Byzantine identity into twin halves.
     let participants = participants as usize;
     let scenario = placement_scenario(participants);
     assert_eq!(scenario.rounds().len(), ROUNDS);
@@ -825,6 +855,7 @@ async fn run_placement_case(
         );
     }
 
+    // Every Byzantine broadcast in the scripted prefix reaches exactly its scenario mask.
     let mut running = honest.clone();
     running.extend(
         twins
@@ -840,6 +871,7 @@ async fn run_placement_case(
         assert_selective_disclosure(slots, participant, &scenario, &identities);
     }
 
+    // Each twin pair builds conflicting headers at one producer-chain position.
     cluster.produce_once();
     cluster
         .wait_produced(&honest, 1, Duration::from_secs(60))
@@ -848,6 +880,7 @@ async fn run_placement_case(
         wait_twin_equivocation(context, &mut cluster, slots, participant).await;
     }
 
+    // The fair suffix still finalizes every honest chain.
     cluster.observe_finality(&honest).await;
     require_fair_suffix_progress(&mut cluster, &honest, 2).await;
 }
@@ -874,7 +907,7 @@ fn run_f2_placement_shard(shard: usize) {
         .enumerate()
         .filter(|(ordinal, _)| ordinal % F2_PLACEMENT_SHARDS == shard)
         .collect::<Vec<_>>();
-    assert_eq!(cases.len(), 6, "every shard has equal work");
+    assert_eq!(cases.len(), 6, "every shard must have equal work");
 
     for (ordinal, byzantine) in cases {
         let executor = deterministic::Runner::timed(Duration::from_secs(900));
@@ -915,20 +948,22 @@ async fn rotate_byzantine_peer(
         .iter()
         .map(|index| identities[*index].clone())
         .collect::<Vec<_>>();
+
+    // Rotate the Byzantine identity out of the tracked peer set, and its traffic stops arriving.
     let mut manager = cluster.oracle().manager();
     assert!(
         manager
             .track(1, Set::from_iter_dedup(honest_identities))
             .accepted(),
-        "Byzantine peer is rotated out"
+        "Byzantine peer must be rotated out"
     );
     let removed = manager
         .peer_set(1)
         .await
-        .expect("removed peer set is installed");
+        .expect("removed peer set must be installed");
     assert!(
         removed.union().position(&probe.source).is_none(),
-        "Byzantine identity is absent from the installed peer set"
+        "Byzantine identity must be absent from the installed peer set"
     );
 
     let removed_marker = vec![0xa5; 32];
@@ -939,7 +974,7 @@ async fn rotate_byzantine_peer(
             true,
         ),
         vec![target.clone()],
-        "local submission remains accepted while the authenticated source is untracked"
+        "local submission must remain accepted while the authenticated source is untracked"
     );
     cluster.produce_once();
     cluster
@@ -948,23 +983,24 @@ async fn rotate_byzantine_peer(
     context.sleep(Duration::from_millis(10)).await;
     assert!(
         !probe.saw(&removed_marker),
-        "traffic from the rotated-out identity is not delivered"
+        "traffic from the rotated-out identity must not be delivered"
     );
     cluster.observe_finality(honest).await;
 
+    // Rotate it back in, and its traffic arrives again.
     assert!(
         manager
             .track(2, Set::from_iter_dedup(identities.clone()))
             .accepted(),
-        "Byzantine peer is rotated back in"
+        "Byzantine peer must be rotated back in"
     );
     let restored = manager
         .peer_set(2)
         .await
-        .expect("restored peer set is installed");
+        .expect("restored peer set must be installed");
     assert!(
         restored.union().position(&probe.source).is_some(),
-        "Byzantine identity is present after rotation"
+        "Byzantine identity must be present after rotation"
     );
     link_all(cluster.oracle(), &identities).await;
     let restored_marker = vec![0x5a; 32];
@@ -975,7 +1011,7 @@ async fn rotate_byzantine_peer(
             true,
         ),
         vec![target.clone()],
-        "the restored endpoint submits authenticated traffic"
+        "the restored endpoint must submit authenticated traffic"
     );
     for _ in 0..100 {
         if probe.saw(&restored_marker) {
@@ -985,7 +1021,7 @@ async fn rotate_byzantine_peer(
     }
     assert!(
         probe.saw(&restored_marker),
-        "traffic is observed after the peer is re-added"
+        "traffic must be observed after the peer is re-added"
     );
     cluster.observe_finality(honest).await;
 }
@@ -1001,7 +1037,7 @@ impl commonware_p2p::Receiver for ControlledReceiver {
     type Name = ed25519::PublicKey;
 
     fn capacity(&self) -> std::num::NonZeroUsize {
-        std::num::NonZeroUsize::new(1_024).expect("non-zero")
+        std::num::NonZeroUsize::new(1_024).expect("capacity must be non-zero")
     }
 
     async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
@@ -1020,7 +1056,7 @@ async fn cancel_pending_recv(
     receiver: &mut ScriptedReceiver<std::io::Error>,
 ) {
     select! {
-        result = receiver.recv() => panic!("scripted receive unexpectedly completed: {result:?}"),
+        result = receiver.recv() => panic!("scripted receive must stay pending: {result:?}"),
         _ = context.sleep(Duration::from_millis(1)) => {},
     }
 }
@@ -1064,17 +1100,20 @@ fn scripted_receiver_survives_cancelled_receives() {
             ScriptedDelivery::scripted(plan, probe),
         );
 
+        // Cancel receives while the pump waits and while it holds the first prefix artifact.
         cancel_pending_recv(&context, &mut receiver).await;
         sender.send((source.clone(), held.clone())).unwrap();
         acknowledgements.recv().await.unwrap();
         cancel_pending_recv(&context, &mut receiver).await;
 
+        // A second prefix artifact is delivered first, then the held artifact twice.
         sender.send((source.clone(), reordered.clone())).unwrap();
         acknowledgements.recv().await.unwrap();
         assert_eq!(receiver.recv().await.unwrap().1, reordered);
         assert_eq!(receiver.recv().await.unwrap().1, held);
         assert_eq!(receiver.recv().await.unwrap().1, held);
 
+        // A receive cancelled before the fair suffix loses nothing.
         cancel_pending_recv(&context, &mut receiver).await;
         sender.send((source.clone(), fair.clone())).unwrap();
         acknowledgements.recv().await.unwrap();
@@ -1109,14 +1148,15 @@ async fn disseminate_target(
             break;
         }
     }
-    let target = target.expect("every honest engine DA-votes the target before view-one voting");
+    let target =
+        target.expect("every honest engine must DA-vote the target before view-one voting");
     assert_eq!(target.header().chain().get(), producer as u32);
     assert_eq!(target.header().height().get(), 1);
     for &participant in honest {
         assert_eq!(
             cluster.inspect(participant).await.unwrap().view(),
             CENSORSHIP_VIEW,
-            "the well-disseminated block precedes every view-one vote"
+            "the well-disseminated block must precede every view-one vote"
         );
     }
     target
@@ -1137,7 +1177,7 @@ fn equivocating_proposals(
     assert_ne!(
         proposals[0].block().digest::<Sha256>(),
         proposals[1].block().digest::<Sha256>(),
-        "the leader equivocates"
+        "the leader must equivocate"
     );
     for (proposal, junk) in proposals.iter().zip(junk) {
         assert!(
@@ -1146,14 +1186,22 @@ fn equivocating_proposals(
                 .verify_leader_block(&mut test_rng(), proposal, &Sequential)
         );
         let chain = &proposal.block().proposals()[producer];
-        assert_eq!(chain.anchor().height().get(), 0, "the proposal is stale");
-        assert_eq!(chain.payloads(), &[junk], "the proposal carries junk");
-        assert_ne!(junk, target.body_digest(), "the honest block is omitted");
+        assert_eq!(
+            chain.anchor().height().get(),
+            0,
+            "the proposal must be stale"
+        );
+        assert_eq!(chain.payloads(), &[junk], "the proposal must carry junk");
+        assert_ne!(
+            junk,
+            target.body_digest(),
+            "the honest block must be omitted"
+        );
     }
     proposals
 }
 
-/// Waits for every `voters` participant's vote for `leader` and returns them.
+/// Waits up to 400 ms for each of `voters` to vote for `leader`, and returns the votes seen.
 async fn collect_votes(
     context: &deterministic::Context,
     trace: &InclusionTrace,
@@ -1198,7 +1246,7 @@ async fn wait_deadline_finality(
             return inspections;
         }
     }
-    panic!("every honest engine observes the next finalized leader");
+    panic!("every honest engine must observe the next finalized leader");
 }
 
 #[test_group("slow")]
@@ -1206,6 +1254,7 @@ async fn wait_deadline_finality(
 fn well_disseminated_block_survives_byzantine_leader_censorship() {
     let executor = deterministic::Runner::timed(Duration::from_secs(60));
     executor.start(|context| async move {
+        // Give the honest producer and the censoring leader different identities.
         const PRODUCER: usize = 0;
         const BYZANTINE: usize = 1;
 
@@ -1230,14 +1279,16 @@ fn well_disseminated_block_survives_byzantine_leader_censorship() {
         }
         cluster.await_ready(&honest).await;
 
+        // Every honest engine DA-votes the target, then the Byzantine leader signs two proposals
+        // that omit it.
         let target = disseminate_target(&context, &mut cluster, &trace, &honest, PRODUCER).await;
         let target_header = target.header();
         let target_ref = target_header.block_ref::<Sha256>();
         let [primary, secondary] = equivocating_proposals(&fixture, PRODUCER, target_header);
         let primary_digest = primary.block().digest::<Sha256>();
 
-        // A DA quorum votes for the primary proposal: support for the omitted block, but short of
-        // the n-f that finalizes it.
+        // A DA quorum votes for the primary proposal. That supports the omitted block but falls
+        // short of the n - f votes that would finalize it.
         let identities = cluster.identities();
         let primary_voters = &honest[..4];
         send_consensus(
@@ -1258,17 +1309,17 @@ fn well_disseminated_block_survives_byzantine_leader_censorship() {
             supporting
                 .iter()
                 .all(|(_, vote)| vote_counts_for(vote, &primary, target_header)),
-            "every correct primary vote independently counts for the omitted block"
+            "every correct primary vote must independently count for the omitted block"
         );
         for &participant in &honest {
             let inspection = cluster.inspect(participant).await.unwrap();
             assert!(
                 inspection.finality_floor() < CENSORSHIP_VIEW,
-                "four votes do not cross the view-one finality floor"
+                "four votes must not cross the view-one finality floor"
             );
             assert!(
                 inspection.chain_progress()[PRODUCER].finalized() < target_ref.height(),
-                "four votes establish support but cannot finalize the omitted block"
+                "four votes must not finalize the omitted block"
             );
         }
 
@@ -1303,10 +1354,10 @@ fn well_disseminated_block_survives_byzantine_leader_censorship() {
                 .unwrap()
                 .ready_artifacts()
                 .contains(&secondary_id),
-            "an honest engine authenticates the leader's pre-finality equivocation"
+            "an honest engine must authenticate the leader's pre-finality equivocation"
         );
 
-        // The leader's own vote completes n-f without counting for the omitted block.
+        // The leader's own vote completes n - f without counting for the omitted block.
         let byzantine_vote = fixture.vote(Participant::from_usize(BYZANTINE), &primary);
         assert!(
             fixture
@@ -1333,10 +1384,10 @@ fn well_disseminated_block_survives_byzantine_leader_censorship() {
         let inspections = wait_deadline_finality(&context, &mut cluster, &honest).await;
         let next_proposal = trace
             .proposal_at(CENSORSHIP_DEADLINE_VIEW)
-            .expect("the correct view-two leader proposes");
+            .expect("the correct view-two leader must propose");
         assert!(
             proposal_extends(&next_proposal, target_header),
-            "the independently reconstructed view-two proposal safely extends the target"
+            "the independently reconstructed view-two proposal must safely extend the target"
         );
         let deadline_digest = next_proposal.block().digest::<Sha256>();
         let deadline_votes = trace.votes_for(deadline_digest);
@@ -1346,16 +1397,16 @@ fn well_disseminated_block_survives_byzantine_leader_censorship() {
                 .filter(|(source, _)| honest.contains(source))
                 .count(),
             fixture.codec().view_quorum(),
-            "the exact next-view n-f pool is the paper deadline"
+            "the next-view pool must hold exactly n-f honest votes, the paper deadline"
         );
         for inspection in &inspections {
             assert!(
                 inspection.finality_floor() >= CENSORSHIP_VIEW,
-                "the next-view L-QC crosses the censored view's finality floor"
+                "the next-view L-QC must cross the censored view's finality floor"
             );
             assert!(
                 inspection.chain_progress()[PRODUCER].finalized() >= target_ref.height(),
-                "the next-view L-QC finalizes the well-disseminated block"
+                "the next-view L-QC must finalize the well-disseminated block"
             );
         }
     });
@@ -1454,6 +1505,8 @@ fn scripted_delivery_and_peer_rotation_recover_to_fairness() {
         let (mut attacker, _receiver) = cluster.tap(byzantine, 1).await;
         cluster.await_ready(&honest).await;
 
+        // The scripted node holds, reorders, and duplicates the source's prefix artifacts before
+        // the fair suffix.
         cluster.produce_once();
         cluster
             .wait_produced(&honest, 1, Duration::from_secs(60))
@@ -1470,6 +1523,7 @@ fn scripted_delivery_and_peer_rotation_recover_to_fairness() {
         }
         script.assert_complete(&source, Participant::from_usize(source_node));
 
+        // Rotating the Byzantine peer out and back in still recovers fair progress.
         let scripted_identity = cluster.identity(scripted_node);
         rotate_byzantine_peer(
             &context,
@@ -1487,7 +1541,7 @@ fn scripted_delivery_and_peer_rotation_recover_to_fairness() {
 
 #[test_traced]
 fn twin_halves_equivocate_without_extra_weight() {
-    // A fully connected split: both halves see every honest peer in every view, so honest nodes
+    // Both halves of a fully connected split see every honest peer in every view, so honest nodes
     // observe conflicting artifacts signed by one participant.
     let executor = deterministic::Runner::timed(Duration::from_secs(900));
     executor.start(|context| async move {
@@ -1505,6 +1559,7 @@ fn twin_halves_equivocate_without_extra_weight() {
             cluster.start_one(index).await;
         }
 
+        // Split the Byzantine participant into two halves that each reach every peer.
         let mut primary = Vec::new();
         let mut secondary = Vec::new();
         for plane in 0..4u64 {
@@ -1550,8 +1605,10 @@ fn twin_halves_equivocate_without_extra_weight() {
         let secondary_built = cluster.app(secondary_slot).log().lock().built;
         assert!(
             primary_built > 0 && secondary_built > 0,
-            "expected both halves to produce conflicting blocks (primary={primary_built}, secondary={secondary_built})"
+            "both halves must produce conflicting blocks (primary={primary_built}, secondary={secondary_built})"
         );
+
+        // Honest observers block the equivocating signer and nobody else.
         let byzantine_identity = cluster.identity(byzantine);
         let deadline = context.current() + Duration::from_secs(5);
         loop {
@@ -1560,7 +1617,7 @@ fn twin_halves_equivocate_without_extra_weight() {
                 blocked
                     .iter()
                     .all(|(_, target)| target == &byzantine_identity),
-                "twins execution blocked an honest identity: {blocked:?}"
+                "twins execution must never block an honest identity: {blocked:?}"
             );
             if blocked
                 .iter()
@@ -1571,7 +1628,7 @@ fn twin_halves_equivocate_without_extra_weight() {
             select! {
                 () = context.sleep(Duration::from_millis(1)) => {},
                 () = context.sleep_until(deadline) => {
-                    panic!("fully disseminated producer equivocation did not block its signer")
+                    panic!("fully disseminated producer equivocation must block its signer")
                 },
             }
         }

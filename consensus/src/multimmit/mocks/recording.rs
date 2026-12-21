@@ -119,7 +119,7 @@ impl<S: Scheme, D: Digest> RecordingReporter<S, D> {
             .lock()
             .activities
             .get(offset..)
-            .expect("activity offset is within the observed activities")
+            .expect("activity offset must be within the observed activities")
             .to_vec()
     }
 

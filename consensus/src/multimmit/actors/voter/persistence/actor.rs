@@ -26,7 +26,7 @@ use tracing::{Instrument as _, Span};
 
 /// The journal is taken only for the duration of one storage operation, and a failed operation
 /// stops the actor.
-const JOURNAL_PRESENT: &str = "the journal is present between storage operations";
+const JOURNAL_PRESENT: &str = "the journal must be present between storage operations";
 
 /// A storage failure and the root span that owns it.
 struct Fault {
@@ -83,10 +83,10 @@ enum Checkpoint<E: StorageContext, S: Scheme, D: Digest> {
     Storing {
         task: Handle<StoreResult<E, S, D>>,
         origin: CheckpointOrigin,
-        /// The write's span, which owns its failure.
+        /// The write's span. It owns a failure of the write.
         span: Span,
     },
-    /// The snapshot is durable; the journal prunes once no append is pending.
+    /// The snapshot is durable. The journal prunes once no append is pending.
     Stored {
         store: SnapshotStore<E, S, D>,
         origin: CheckpointOrigin,
@@ -128,7 +128,7 @@ where
     /// Creates the actor and its command mailbox.
     ///
     /// `context` labels the actor's metrics and task. The configured capacity bounds both the
-    /// queued commands and the appends awaiting durability: the actor stops receiving commands
+    /// queued commands and the appends awaiting durability. The actor stops receiving commands
     /// while that many appends are pending, so a stalled sync cannot turn prompt command intake
     /// into unbounded retention.
     pub(crate) fn new(context: E, config: Config<E, H, S, K>) -> (Self, Mailbox<H, S>) {
@@ -232,7 +232,7 @@ where
         Ok(())
     }
 
-    /// Returns whether the pending appends need a sync now.
+    /// Returns whether the pending appends demand a sync.
     fn demands_sync(&self) -> bool {
         self.sync.is_none()
             && !self.pending.is_empty()
@@ -251,7 +251,7 @@ where
             && self.pending.len() == self.sync.as_ref().map_or(0, |sync| sync.covered)
     }
 
-    /// Returns whether no append is pending, the precondition for rolling and pruning.
+    /// Returns whether no append is pending. Rolling and pruning require it.
     fn idle(&self) -> bool {
         self.pending.is_empty() && self.sync.is_none()
     }
@@ -269,8 +269,9 @@ where
         }
     }
 
-    /// Returns `error` owned by the oldest pending append, whose acknowledgement the voter awaits
-    /// first, or by `fallback` when none is pending.
+    /// Returns `error` owned by the oldest pending append, or by `fallback` when none is pending.
+    ///
+    /// The oldest append owns the failure because the voter awaits its acknowledgement first.
     fn append_fault(&self, error: Error, fallback: &Span) -> Fault {
         let root = self
             .pending
@@ -355,16 +356,17 @@ where
         let newest = self
             .pending
             .back()
-            .expect("a sync covers at least one append");
+            .expect("a sync must cover at least one append");
         let point = newest.point;
-        // The sync serves every covered barrier; the newest one parents the storage spans so
-        // fsyncs surface inside the round that paid for them instead of as detached roots.
+
+        // The sync serves every covered barrier. The newest barrier's span parents the storage
+        // spans, so each sync appears inside the round that waits on it.
         let span = newest.append.span.clone();
         let covered_bytes = self.pending_bytes;
         let oldest = self
             .pending
             .front()
-            .expect("a sync covers at least one append")
+            .expect("a sync must cover at least one append")
             .appended_at;
         let now = self.context.current();
         let oldest_urgent = self
@@ -403,7 +405,10 @@ where
     }
 
     async fn complete_sync(&mut self) {
-        let sync = self.sync.take().expect("a completed sync was in flight");
+        let sync = self
+            .sync
+            .take()
+            .expect("a completed sync must have been in flight");
         self.hooks.after_sync(sync.point, &*self.context).await;
         self.metrics.sync_in_flight.set(0);
         for _ in 0..sync.covered {
@@ -416,7 +421,7 @@ where
             } = self
                 .pending
                 .pop_front()
-                .expect("a completed sync covers retained appends");
+                .expect("a completed sync must cover retained appends");
             self.pending_bytes = self.pending_bytes.saturating_sub(encoded_size);
             self.metrics
                 .barrier_latency
@@ -450,7 +455,7 @@ where
             return Err(Error::Busy);
         }
         let Some(Checkpoint::Idle(store)) = self.checkpoint.take() else {
-            unreachable!("checked above");
+            unreachable!("an idle checkpoint store must be present");
         };
         let journal = self.journal.take().expect(JOURNAL_PRESENT);
         self.hooks.before_roll(&*self.context).await;
@@ -466,10 +471,10 @@ where
         Ok(())
     }
 
-    /// Records a durable snapshot; its prune runs once no append is pending.
+    /// Records a durable snapshot. Its prune runs once no append is pending.
     fn stored(&mut self, store: SnapshotStore<E, S, H::Digest>) {
         let Some(Checkpoint::Storing { origin, .. }) = self.checkpoint.take() else {
-            unreachable!("only a running snapshot write completes");
+            unreachable!("a completed snapshot write must have been running");
         };
         self.checkpoint = Some(Checkpoint::Stored { store, origin });
         self.emit(Output::Stored);
@@ -478,7 +483,7 @@ where
     /// Prunes the journal sections covered by the stored snapshot.
     async fn prune(&mut self) -> Result<(), Fault> {
         let Some(Checkpoint::Stored { store, origin }) = self.checkpoint.take() else {
-            unreachable!("only a stored snapshot is pruned behind");
+            unreachable!("a prune must follow a stored snapshot");
         };
         let span = checkpoint_span!(None, "multimmit.voter.checkpoint.prune", origin);
         let root = span.clone();
@@ -506,7 +511,7 @@ where
     }
 
     fn emit(&self, output: Output<S, H::Digest>) {
-        // A closed output means the voter stopped; the actor follows once its mailbox drops.
+        // A closed output means the voter stopped. The actor stops once its mailboxes drop.
         let _ = self.output.enqueue(output);
     }
 

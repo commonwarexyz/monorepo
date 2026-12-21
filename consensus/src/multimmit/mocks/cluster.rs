@@ -2,7 +2,7 @@
 //!
 //! The harness launches complete production engines (ingress, verifier, voter, resolver, storage)
 //! for one committee, with per-node crash/restart, link partitions, and finality assertions. It
-//! runs only under the deterministic runtime; wall-clock schedules replay exactly per seed.
+//! runs only under the deterministic runtime, so wall-clock schedules replay exactly per seed.
 
 #[cfg(test)]
 use crate::multimmit::storage::partitions;
@@ -54,8 +54,10 @@ use std::{
 #[cfg(test)]
 use std::{num::NonZeroU64, time::SystemTime};
 
-/// Mixed into the cluster seed for extra identities, keeping them apart from committee keys,
-/// which derive from `seed ^ (index + 1)`.
+/// Mixed into the cluster seed for extra identities.
+///
+/// Committee keys derive from `seed ^ (index + 1)`, so the mask keeps extra identities apart from
+/// them.
 const EXTRA_IDENTITY_SEED_MASK: u64 = 0xdead_beef;
 
 /// How often the wait helpers poll production and finality progress.
@@ -64,7 +66,8 @@ const PROGRESS_POLL: Duration = Duration::from_millis(100);
 /// How often [`Cluster::wait_view`] polls view progress.
 const VIEW_POLL: Duration = Duration::from_millis(10);
 
-/// Use the same logical page size when opening and sealing a cluster journal.
+/// Returns the page cache for cluster journals, so opening and sealing one share a logical page
+/// size.
 pub(crate) fn page_cache() -> CacheRef {
     CacheRef::new(paged::page_size(4_096), NZUsize!(8))
 }
@@ -137,7 +140,7 @@ impl<S: Fixture> ClusterReporter<S> {
         }
     }
 
-    /// Drops the callback, so nothing the engine reports from now on reaches the test.
+    /// Drops the callback, so later engine reports never reach the test.
     fn detach(&self) {
         self.callback.lock().take();
     }
@@ -167,26 +170,26 @@ impl<S: Fixture> Reporter for ClusterReporter<S> {
 pub struct ClusterOptions {
     /// Committee size.
     pub n: u32,
-    /// Deterministic key/epoch seed.
+    /// Seed for the deterministic keys and epoch.
     pub seed: u64,
     /// Extra non-committee network identities.
     pub extras: u32,
-    /// Explicit leader schedule; round-robin when absent.
+    /// Explicit leader schedule, or round-robin when absent.
     pub leaders: Option<LeaderSchedule>,
     /// Per-peer, per-plane message rate.
     ///
     /// A deployment rate-limits every plane. Multimmit exits a view as soon as its V-QC forms, so
-    /// its message rate is set by the network rather than by a timer, and a quota sized for one
-    /// view per second starves view exits while the producer chains keep running.
+    /// the network sets its message rate. A quota sized for one view per second starves view exits
+    /// while the producer chains keep running.
     pub quota: Quota,
     /// One-way link latency.
     pub latency: Duration,
     /// Uniform per-message link jitter.
     ///
-    /// Jitter desynchronizes the replicas' view and ordering schedules, which is what surfaces
+    /// Jitter desynchronizes the replicas' view and ordering schedules. That surfaces
     /// interleavings a uniform-latency cluster can never produce.
     pub jitter: Duration,
-    /// Empty-build retry interval.
+    /// Retry interval for a producer that declined to build.
     pub production: Duration,
     /// Retained views below the current one.
     pub view_retention: ViewDelta,
@@ -196,12 +199,12 @@ pub struct ClusterOptions {
     pub chain_limits: Option<Vec<PathLimits>>,
     /// Whether chains with `d = 0` and `e = 0` are payment chains.
     pub payments: bool,
-    /// The least time a view each engine leads runs before it proposes.
+    /// Minimum time each engine waits after entering a view it leads before proposing.
     pub min_view_duration: Option<Duration>,
 }
 
 impl Default for ClusterOptions {
-    /// A six-node committee over unlimited, low-latency, lossless links.
+    /// A six-node committee over effectively unlimited, low-latency, lossless links.
     fn default() -> Self {
         Self {
             n: 6,
@@ -238,7 +241,9 @@ impl ClusterOptions {
         Link {
             latency: self.latency,
             jitter: self.jitter,
-            success_rate: success_rate.try_into().expect("valid delivery probability"),
+            success_rate: success_rate
+                .try_into()
+                .expect("delivery probability must be valid"),
         }
     }
 }
@@ -293,7 +298,8 @@ impl<S: Fixture> Node<S> {
     }
 }
 
-/// Which slot an engine occupies, whose keys it signs with, and where its activity goes.
+/// Launch settings for one engine: its slot, the participant whose keys it signs with, and where
+/// its activity goes.
 pub struct LaunchSpec<S: Fixture> {
     slot: usize,
     signer: usize,
@@ -315,13 +321,13 @@ impl<S: Fixture> LaunchSpec<S> {
         }
     }
 
-    /// Import this identity's sealed ordinary choices after adoption.
+    /// Imports this identity's sealed ordinary choices after adoption.
     pub fn transfer(mut self, transfer: Sealed<Sha256Digest>) -> Self {
         self.transfer = Some(transfer);
         self
     }
 
-    /// Signs with `signer`'s key material, which a twin half sets to another participant.
+    /// Signs with `signer`'s key material. A twin half sets this to another participant.
     pub const fn signer(mut self, signer: usize) -> Self {
         self.signer = signer;
         self
@@ -349,11 +355,11 @@ impl<S: Fixture> LaunchSpec<S> {
 pub enum Launch<T> {
     /// The engine opened and started.
     Started,
-    /// The interrupt resolved first; the open was abandoned and nothing started.
+    /// The interrupt resolved first. The open was abandoned and nothing started.
     Interrupted(T),
 }
 
-/// The sender a cluster registers for one of its own planes; tests can block its recipients.
+/// The sender a cluster registers for one of its own planes. Tests can block its recipients.
 #[cfg(test)]
 type OwnSender = BlockingSender<SimulatedSender<ed25519::PublicKey, deterministic::Context>>;
 #[cfg(not(test))]
@@ -482,11 +488,11 @@ impl FinalityHistory {
         let restarted = inspection.generation() > self.generation;
         assert!(
             inspection.generation() >= self.generation,
-            "engine {node} generation regressed"
+            "engine {node} generation must not regress"
         );
         assert!(
             restarted || inspection.finality_floor() >= self.finality_floor,
-            "engine {node} finality floor regressed from {} to {}",
+            "engine {node} finality floor must not regress from {} to {}",
             self.finality_floor,
             inspection.finality_floor(),
         );
@@ -543,8 +549,9 @@ impl<S: Fixture> Cluster<S> {
         cluster
     }
 
-    /// Attach a committee to an existing network. Slots after the committee
-    /// can follow as verifier-only observers.
+    /// Attaches a committee to an existing network.
+    ///
+    /// Slots after the committee can follow as verifier-only observers.
     pub(crate) fn on_network(
         context: &deterministic::Context,
         options: ClusterOptions,
@@ -613,7 +620,8 @@ impl<S: Fixture> Cluster<S> {
         self.proposal_policy = policy;
     }
 
-    /// Selects real journal capacity demand for deterministic crash-cut tests.
+    /// Overrides the journal capacity while no engine runs, so deterministic crash-cut tests can
+    /// exercise real capacity demand.
     pub(crate) fn set_journal_capacity(&mut self, capacity: NonZeroUsize) {
         assert!(self.nodes.iter().all(|node| node.engine.is_none()));
         self.overrides.journal_capacity = Some(capacity);
@@ -660,11 +668,11 @@ impl<S: Fixture> Cluster<S> {
             let ready = self.nodes[index]
                 .engine
                 .as_mut()
-                .expect("engine launched")
+                .expect("engine must be launched")
                 .engine
                 .ready()
                 .await;
-            assert!(ready.is_ok(), "engine {index} becomes ready");
+            assert!(ready.is_ok(), "engine {index} must become ready");
         }
     }
 
@@ -676,17 +684,18 @@ impl<S: Fixture> Cluster<S> {
     /// Returns every producer chain, in chain order.
     pub fn all_chains(&self) -> Vec<u32> {
         let chains = u32::try_from(self.committee.config.producers().len())
-            .expect("chain count fits in u32");
+            .expect("chain count must fit in u32");
         (0..chains).collect()
     }
 
-    /// Returns the identity for `index` (committee first, then extras).
+    /// Returns the identity at `index`, where committee identities precede extras.
     pub fn identity(&self, index: usize) -> ed25519::PublicKey {
         self.identities[index].clone()
     }
 
-    /// Configure subsequent launches while already running validators keep
-    /// their own held sets and private signing journals.
+    /// Uses `committee` for later launches.
+    ///
+    /// Running validators keep their own held sets and private signing journals.
     #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn use_committee(&mut self, committee: Committee<S>) {
         assert_eq!(committee.identities, self.committee.identities);
@@ -748,7 +757,7 @@ impl<S: Fixture> Cluster<S> {
         self.await_ready(&nodes).await;
     }
 
-    /// Launches (or relaunches) the engine in `spec`'s slot over that slot's own four planes.
+    /// Launches or relaunches the engine in `spec`'s slot over that slot's own four planes.
     ///
     /// Re-registration replaces the previous instance's mailboxes, so a restarted node keeps
     /// receiving on the same four planes its peers already target.
@@ -758,7 +767,7 @@ impl<S: Fixture> Cluster<S> {
     }
 
     /// Launches like [`Self::launch`], unless `interrupt` resolves while the engine is still
-    /// opening: then the open is dropped mid-recovery and nothing starts.
+    /// opening. In that case the open is dropped mid-recovery and nothing starts.
     pub async fn launch_racing<T>(
         &mut self,
         spec: LaunchSpec<S>,
@@ -830,9 +839,9 @@ impl<S: Fixture> Cluster<S> {
 
     /// Launches the engine in `spec`'s slot over caller-supplied plane transports.
     ///
-    /// `spec`'s signer selects whose key material the engine uses, which a twin half sets to
-    /// another participant. The slot names the storage and application, so two halves of one
-    /// participant keep entirely separate durable state.
+    /// `spec`'s signer selects whose key material the engine uses. A twin half sets it to another
+    /// participant. The slot names the storage and application, so two halves of one participant
+    /// keep entirely separate durable state.
     pub async fn launch_over<Sn, R>(&mut self, spec: LaunchSpec<S>, planes: Planes<Sn, R>)
     where
         Sn: commonware_p2p::Sender<Name = ed25519::PublicKey>,
@@ -864,8 +873,9 @@ impl<S: Fixture> Cluster<S> {
         let reporter_handle = reporter.clone();
         self.ensure_slot(slot);
         let committee = &self.committee;
-        // Both halves of a twin share the signing participant's one network identity, which is
-        // what makes honest nodes attribute them to a single committee weight.
+
+        // Both halves of a twin share the signing participant's one network identity. That makes
+        // honest nodes attribute them to a single committee weight.
         let me = self.identities[signer].clone();
         let node = &mut self.nodes[slot];
         let generation = node.generation;
@@ -960,7 +970,7 @@ impl<S: Fixture> Cluster<S> {
     {
         let engine = select! {
             engine = Box::pin(Engine::open_with(context, config, self.overrides)) => {
-                engine.expect("engine opens")
+                engine.expect("engine must open")
             },
             interrupted = interrupt => return Err(interrupted),
         };
@@ -978,7 +988,7 @@ impl<S: Fixture> Cluster<S> {
     /// Reserves one extra slot for an engine a campaign launches itself and returns its index.
     ///
     /// The slot owns separate durable state, application instance, and scheduling. `salt` makes
-    /// the application build a different body for the same chain position, which forces a
+    /// the application build a different body for the same chain position. That forces a
     /// key-sharing twin to equivocate as a producer.
     pub fn reserve_slot(&mut self, salt: &'static str) -> usize {
         let application = MockApplication::builder().salt(salt).build();
@@ -1013,20 +1023,25 @@ impl<S: Fixture> Cluster<S> {
         self.crash_observing(index, None).await;
     }
 
-    /// Twins only require the surviving honest engines to remain responsive.
+    /// Crashes one engine like [`Self::crash`], observing only the `honest` survivors when given.
+    ///
+    /// Twins campaigns only require the surviving honest engines to remain responsive.
     pub(crate) async fn crash_observing(&mut self, index: usize, honest: Option<&[usize]>) {
-        let engine = self.nodes[index].engine.take().expect("engine is running");
+        let engine = self.nodes[index]
+            .engine
+            .take()
+            .expect("engine must be running");
 
         #[cfg(test)]
         let task_prefix = self.nodes[index]
             .hooks
             .task_prefix
             .take()
-            .expect("running engine has a task prefix");
+            .expect("running engine must have a task prefix");
         #[cfg(test)]
         assert!(
             count_running_tasks(&self.context, &task_prefix) > 0,
-            "engine {index} has no running tasks under {task_prefix} before abort"
+            "engine {index} must have running tasks under {task_prefix} before abort"
         );
 
         engine.abort();
@@ -1049,7 +1064,7 @@ impl<S: Fixture> Cluster<S> {
             let remaining = count_running_tasks(&self.context, &task_prefix);
             assert_eq!(
                 remaining, 0,
-                "engine {index} left {remaining} tasks under {task_prefix} after join"
+                "engine {index} must leave no tasks under {task_prefix} after join, found {remaining}"
             );
         }
     }
@@ -1058,7 +1073,7 @@ impl<S: Fixture> Cluster<S> {
     pub async fn restart(&mut self, index: usize) {
         assert!(
             self.nodes[index].engine.is_none(),
-            "crash before restarting"
+            "engine must be crashed before restarting"
         );
         self.launch(LaunchSpec::new(index)).await;
         self.await_ready(&[index]).await;
@@ -1140,7 +1155,7 @@ impl<S: Fixture> Cluster<S> {
         self.oracle
             .add_link(from, to, link)
             .await
-            .expect("network conditions are valid");
+            .expect("network conditions must be valid");
     }
 
     /// Severs every link between the two identity groups.
@@ -1172,9 +1187,8 @@ impl<S: Fixture> Cluster<S> {
 
     /// Allows every application to build one block on every `polls`-th refresh.
     ///
-    /// Large topologies use a slower rate: every producer building on every poll is a firehose
-    /// for a single-threaded simulation, and those tests are about topology rather than
-    /// throughput.
+    /// Large topologies use a lower rate. Every producer building on every poll floods a
+    /// single-threaded simulation, and those tests exercise topology, not throughput.
     pub fn produce_every(&mut self, polls: usize) {
         self.production_policy = ProductionPolicy::Every {
             interval: polls.max(1),
@@ -1209,7 +1223,9 @@ impl<S: Fixture> Cluster<S> {
         let link = Link {
             latency,
             jitter,
-            success_rate: success_rate.try_into().expect("valid delivery probability"),
+            success_rate: success_rate
+                .try_into()
+                .expect("delivery probability must be valid"),
         };
         let identities = self.identities.clone();
         for from in &identities {
@@ -1279,12 +1295,13 @@ impl<S: Fixture> Cluster<S> {
             .context
             .scan(&partition)
             .await
-            .unwrap_or_else(|error| panic!("scan engine {index} journal: {error}"))
+            .unwrap_or_else(|error| panic!("engine {index} journal scan must succeed: {error}"))
             .into_iter()
             .map(|name| {
-                let name: [u8; size_of::<u64>()] = name
-                    .try_into()
-                    .unwrap_or_else(|name: Vec<u8>| panic!("invalid journal blob name: {name:?}"));
+                let name: [u8; size_of::<u64>()] =
+                    name.try_into().unwrap_or_else(|name: Vec<u8>| {
+                        panic!("journal blob name must be a u64: {name:?}")
+                    });
                 u64::from_be_bytes(name)
             })
             .collect::<Vec<_>>();
@@ -1299,7 +1316,7 @@ impl<S: Fixture> Cluster<S> {
         self.context
             .scan(&partition)
             .await
-            .unwrap_or_else(|error| panic!("scan engine {index} checkpoints: {error}"))
+            .unwrap_or_else(|error| panic!("engine {index} checkpoint scan must succeed: {error}"))
             .len()
     }
 
@@ -1309,7 +1326,7 @@ impl<S: Fixture> Cluster<S> {
         self.oracle
             .blocked()
             .await
-            .expect("simulated network is live")
+            .expect("simulated network must be live")
     }
 
     /// Records monotonic finality progress for the listed nodes.
@@ -1318,7 +1335,7 @@ impl<S: Fixture> Cluster<S> {
             let inspection = self
                 .inspect(index)
                 .await
-                .unwrap_or_else(|| panic!("engine {index} failed"));
+                .unwrap_or_else(|| panic!("engine {index} must be running"));
             self.nodes[index].finality.observe(index, &inspection);
         }
     }
@@ -1357,7 +1374,7 @@ impl<S: Fixture> Cluster<S> {
                 let inspection = self
                     .inspect(index)
                     .await
-                    .unwrap_or_else(|| panic!("engine {index} failed"));
+                    .unwrap_or_else(|| panic!("engine {index} must be running"));
                 if !done(&inspection) {
                     reached = false;
                     break;
@@ -1383,7 +1400,7 @@ impl<S: Fixture> Cluster<S> {
             .await;
         assert!(
             reached,
-            "nodes {nodes:?} did not produce {blocks} blocks in time"
+            "nodes {nodes:?} must produce {blocks} blocks in time"
         );
     }
 
@@ -1401,7 +1418,7 @@ impl<S: Fixture> Cluster<S> {
                     inspection
                         .chain_progress()
                         .get(chain as usize)
-                        .unwrap_or_else(|| panic!("engine does not track chain {chain}"))
+                        .unwrap_or_else(|| panic!("engine must track chain {chain}"))
                         .finalized()
                         .get()
                         >= height
@@ -1410,7 +1427,7 @@ impl<S: Fixture> Cluster<S> {
             .await;
         assert!(
             reached,
-            "nodes {nodes:?} did not finalize height {height} on every chain in {chains:?} in time"
+            "nodes {nodes:?} must finalize height {height} on every chain in {chains:?} in time"
         );
     }
 
@@ -1428,7 +1445,7 @@ impl<S: Fixture> Cluster<S> {
                 inspection.view() >= view
             })
             .await;
-        assert!(reached, "nodes {nodes:?} did not reach view {view} in time");
+        assert!(reached, "nodes {nodes:?} must reach view {view} in time");
     }
 
     /// Observes monotonic local finality every progress poll for `duration`, without granting
@@ -1445,8 +1462,9 @@ impl<S: Fixture> Cluster<S> {
 ///
 /// Labels must be static and distinct so every engine's tasks and metrics stay distinguishable
 /// across slots and restarts. Each label is allocated once per process and kept reachable, so
-/// repeated clusters (such as fuzz iterations) reuse it rather than leaking a new one.
+/// repeated clusters (such as fuzz iterations) reuse it and leak nothing new.
 fn engine_label(slot: usize, generation: usize) -> &'static str {
+    // Reuse the same static label when the runtime replays a slot and generation.
     static LABELS: LazyLock<Mutex<HashMap<(usize, usize), &'static str>>> =
         LazyLock::new(Default::default);
     LABELS
@@ -1567,8 +1585,8 @@ mod tests {
             }
             cluster.await_ready(&cluster.all_nodes()).await;
 
-            // Crash each node while the committee is busy: whatever an engine reports once the
-            // crash is requested comes from a process that no longer exists.
+            // Crash each node while the committee is busy. Anything an engine reports after its
+            // crash is requested would come from an aborted process.
             for node in (0..6).cycle().take(12) {
                 context.sleep(Duration::from_millis(50)).await;
                 let reported = reporters[node].len();
@@ -1576,7 +1594,7 @@ mod tests {
                 assert_eq!(
                     reporters[node].len(),
                     reported,
-                    "engine {node} reported activity after its crash"
+                    "engine {node} must report no activity after its crash"
                 );
                 cluster
                     .launch(LaunchSpec::new(node).reporter(reporters[node].clone()))

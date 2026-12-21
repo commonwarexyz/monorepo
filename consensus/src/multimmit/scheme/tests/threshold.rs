@@ -8,6 +8,8 @@ fn da_certificates_need_an_exact_quorum_of_valid_shares<S: Suite>() {
     let da_votes = fixture.da_votes(&header);
     let da_quorum = fixture.codec.da_quorum();
     let mut rng = test_rng();
+
+    // Only an exact DA quorum assembles, and both verification modes build the same certificate.
     for count in [da_quorum - 1, da_quorum + 1] {
         assert_eq!(
             fixture
@@ -39,6 +41,7 @@ fn da_certificates_need_an_exact_quorum_of_valid_shares<S: Suite>() {
             .verify_da_certificate(&mut rng, &da_certificate, &Sequential)
     );
 
+    // A duplicate, forged, or unreadable share fails assembly in either verification mode.
     let mut duplicate = da_votes[..da_quorum].to_vec();
     duplicate[1] = duplicate[0].clone();
     let mut invalid = da_votes[..da_quorum].to_vec();
@@ -97,6 +100,8 @@ fn nullifications_need_an_exact_quorum<S: Suite>() {
     let nullify = fixture.nullifies(fixture.round);
     let quorum = fixture.codec.nullification_quorum();
     let mut rng = test_rng();
+
+    // Only an exact quorum assembles, and both verification modes build the same nullification.
     for count in [quorum - 1, quorum + 1] {
         assert_eq!(
             fixture
@@ -128,6 +133,7 @@ fn nullifications_need_an_exact_quorum<S: Suite>() {
             .verify_nullification(&mut rng, &nullification, &Sequential)
     );
 
+    // A duplicate or forged share fails assembly in either verification mode.
     let other_round = Round::new(
         fixture.round.epoch(),
         View::new(fixture.round.view().get() + 1),
@@ -158,6 +164,8 @@ fn nullifications_need_an_exact_quorum<S: Suite>() {
             );
         }
     }
+
+    // Shares for different rounds never form one nullification.
     let mut mixed = nullify[..quorum].to_vec();
     mixed[1] = fixture.signers[1].sign_nullify(other_round).unwrap();
     assert_eq!(
@@ -212,7 +220,8 @@ fn leader_verification_checks_embedded_da_certificates<S: Suite>() {
             .verifier
             .verify_leader_block(&mut rng, &tampered, &Sequential)
     );
-    // An anchor on a chain outside the epoch's configuration fails structurally.
+
+    // A certificate moved under a header from another epoch fails structurally.
     let foreign = fixture.da_certificate(&fixture.header(0, 502));
     let wrong_epoch = DaCertificate::<S, Digest>::new(
         TransactionBlockHeader::new(

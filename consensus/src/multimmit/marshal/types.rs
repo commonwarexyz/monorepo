@@ -32,14 +32,11 @@ pub trait LqcVerifier<H: Hasher, S: Scheme>: Send + 'static {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-/// Index of a block in the marshal's finalized stream.
+/// Index of a block in Marshal's finalized stream.
 ///
-/// Marshal delivers finalized blocks in order, and each delivered block takes the next index.
-/// Indices are canonical within a stream: every node assigns the same index to the same block,
-/// whether it replayed the stream from genesis or started from a state-sync floor. Index zero is
-/// the stream's genesis and is never delivered.
-///
-/// A block's height is its height in its own producer chain, so it differs from its index.
+/// Every node assigns the same index to a block, whether it replays from genesis or starts
+/// from a state-sync floor. Index zero is reserved for genesis. Delivery starts at one.
+/// A block's height counts only the blocks on its producer chain.
 ///
 /// Indices encode as a fixed-width big-endian `u64` so they can key fixed-size records.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -71,10 +68,9 @@ impl OutputIndex {
     ///
     /// # Panics
     ///
-    /// Panics if the index would overflow u64::MAX. A stream would have to deliver more than
-    /// `u64::MAX` blocks for this to happen.
+    /// Panics if the index is `u64::MAX`.
     pub const fn next(self) -> Self {
-        Self(self.0.checked_add(1).expect("output index overflow"))
+        Self(self.0.checked_add(1).expect("output index must fit in u64"))
     }
 
     /// Returns the previous index, or `None` if this is index zero.
@@ -147,7 +143,7 @@ pub enum Error {
     /// budget.
     #[error("marshal service is busy")]
     Busy,
-    /// The marshal service is no longer accepting work.
+    /// The marshal service has stopped accepting work.
     #[error("marshal service is closed")]
     Closed,
     /// Marshal refused the request, leaving its state unchanged. Retrying the same request
@@ -173,7 +169,7 @@ impl From<Cause> for Failure {
 /// Why marshal stopped.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Cause {
-    /// A storage operation failed; the store is not used again.
+    /// A storage operation failed, and the store is not used again.
     #[error("storage failed: {0}")]
     Storage(#[from] StorageError),
     /// The application dropped an acknowledgement without acknowledging it.
@@ -185,7 +181,7 @@ pub(crate) enum Cause {
     /// Authenticated proofs contradict each other: more faults than the protocol tolerates.
     #[error("authenticated proofs contradict each other: {0}")]
     Safety(&'static str),
-    /// History records consensus reported waited longer than their bound.
+    /// The history records waiting in the consensus feed exceeded their byte bound.
     #[error("the backlog of history records exceeded its bound")]
     Backlog,
     /// A marshal task failed.
@@ -201,9 +197,9 @@ pub type Custody = Completion<Error>;
 
 /// A state-sync floor from which marshal can resume ordering.
 ///
-/// The application snapshot is assumed to contain every block through `emitted`. Producer chains
-/// advance one height per output. The public index includes earlier outputs on departed
-/// chains in addition to the sum of `emitted`'s heights. Delivery resumes after it.
+/// The application snapshot must contain every block through `emitted`. Each output advances one
+/// producer chain by one height, so the floor's public index is the sum of `emitted`'s heights
+/// plus the earlier outputs on departed chains. Delivery resumes after the floor.
 ///
 /// Decoding checks only the floor's shape. Marshal authenticates a floor when it is installed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,14 +253,14 @@ impl<S: Scheme, D: Digest> Floor<S, D> {
     }
 }
 
-/// A floor's epoch is its anchor's, which the anchor's certificate signs.
+/// A floor takes the epoch its anchor's certificate signs.
 impl<S: Scheme, D: Digest> Epochable for Floor<S, D> {
     fn epoch(&self) -> Epoch {
         self.anchor.epoch()
     }
 }
 
-/// A floor's view is its anchor's, which the anchor's certificate signs.
+/// A floor takes the view its anchor's certificate signs.
 impl<S: Scheme, D: Digest> Viewable for Floor<S, D> {
     fn view(&self) -> View {
         self.anchor.view()
@@ -337,8 +333,8 @@ pub struct MarshalProgress<D: Digest> {
     pub delivered: OutputIndex,
     /// The highest output index durably acknowledged.
     pub acknowledged: OutputIndex,
-    /// Last durably acknowledged history commitment, or `None` while its
-    /// boundary is still owed even though the last block was acknowledged.
+    /// Last durably acknowledged history commitment, or `None` while the
+    /// boundary after the last acknowledged block is still owed.
     pub closed_history: Option<D>,
 }
 
@@ -362,6 +358,7 @@ mod tests {
         fn floors_round_trip_and_reject_invalid_frontiers() {
             let config = crate::multimmit::types::arbitrary_codec_config();
             for seed in 0..32 {
+                // A canonical floor round-trips, and a truncated encoding fails.
                 let floor = generate_value::<TestFloor>(seed);
                 let encoded = floor.encode();
                 assert_eq!(
@@ -372,6 +369,7 @@ mod tests {
                     TestFloor::decode_cfg(encoded.slice(..encoded.len() - 1), &config).is_err()
                 );
 
+                // A frontier out of chain order fails to decode.
                 let mut emitted = floor.emitted().to_vec();
                 emitted.swap(0, 1);
                 let shuffled = Floor::new(
@@ -384,6 +382,7 @@ mod tests {
                     Err(CodecError::Invalid(..))
                 ));
 
+                // A frontier whose heights overflow the output index fails to decode.
                 let overflowing = floor
                     .emitted()
                     .iter()

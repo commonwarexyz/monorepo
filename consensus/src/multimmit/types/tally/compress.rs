@@ -24,6 +24,7 @@ impl<D: Digest> Tally<D> {
         S: Scheme,
         I: IntoIterator<Item = (Participant, VoteBody<D>)>,
     {
+        // Sort votes by signer and reject any set that cannot form a transcript for this leader.
         let block = leader.block();
         let mut votes: Vec<_> = votes.into_iter().collect();
         votes.sort_by_key(|(signer, _)| *signer);
@@ -51,6 +52,7 @@ impl<D: Digest> Tally<D> {
             return Err(Error::Transcript);
         }
 
+        // Describe each vote against the reference extensions and the distinct replacement paths.
         let reference_extensions = canonical_reference(
             block,
             votes
@@ -80,6 +82,7 @@ impl<D: Digest> Tally<D> {
             })
             .collect();
 
+        // Record the signers and, in closing views, their payment reports.
         let signers = Signers::new(
             config
                 .participants()
@@ -129,7 +132,9 @@ fn deviation_for<S: Scheme, D: Digest>(
         .filter(|(_, (extension, reference))| extension != reference)
         .map(|(chain, (extension, _))| {
             let path = (!extension.is_empty()).then(|| {
-                let index = paths.binary_search(extension).expect("collected extension");
+                let index = paths
+                    .binary_search(extension)
+                    .expect("deviating extension must be a collected path");
                 NonZeroUsize::MIN.saturating_add(index)
             });
             ExtensionDeviation::new(ChainId::new(chain as u32), path)
@@ -141,8 +146,10 @@ fn deviation_for<S: Scheme, D: Digest>(
     Some(Deviation::new(signer, positions, extensions))
 }
 
-/// Selects the reference extension vector: the most common among votes at every proposal tip
-/// (or among all votes when none is), ties broken by the smallest encoding.
+/// Selects the reference extension vector, the most common among votes at every proposal tip.
+///
+/// When no vote is at every tip, the most common among all votes is selected. Ties go to the
+/// smallest encoding.
 pub(super) fn canonical_reference<'a, S: Scheme, D: Digest>(
     leader: &LeaderBlock<S, D>,
     votes: impl IntoIterator<Item = (&'a [Position], &'a [Extension<D>])>,
@@ -173,5 +180,5 @@ pub(super) fn canonical_reference<'a, S: Scheme, D: Digest>(
                 .then_with(|| right_value.encode().cmp(&left_value.encode()))
         })
         .map(|(extensions, _)| extensions.to_vec())
-        .expect("a tally always contains at least one vote")
+        .expect("a tally must contain at least one vote")
 }

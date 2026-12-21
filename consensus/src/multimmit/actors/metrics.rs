@@ -6,7 +6,9 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, CounterFamily, EncodeLabelSet, Gauge, MetricsExt as _},
 };
 
-/// A depth sampled by its single owner. Avoid atomic writes when the depth is unchanged.
+/// A current and peak depth sampled by its single owner.
+///
+/// Sampling skips the atomic write when the depth is unchanged.
 #[derive(Clone)]
 pub(in crate::multimmit) struct Depth {
     current: Gauge,
@@ -21,6 +23,7 @@ impl Depth {
         }
     }
 
+    /// Records the current depth and raises the peak to it.
     pub(in crate::multimmit) fn observe(&self, used: usize) {
         let value = i64::try_from(used).unwrap_or(i64::MAX);
         if self.current.get() != value {
@@ -29,6 +32,7 @@ impl Depth {
         }
     }
 
+    /// Raises the peak to `used` without changing the current depth.
     pub(in crate::multimmit) fn record_peak(&self, used: usize) {
         let value = i64::try_from(used).unwrap_or(i64::MAX);
         if self.peak.get() < value {
@@ -79,7 +83,9 @@ impl BudgetMetrics {
         limit
     }
 
-    /// Use the owner's count when a full queue can drain between samples.
+    /// Records usage with the owner's own count of saturation transitions.
+    ///
+    /// A queue that can fill and drain between samples counts its own transitions.
     pub(in crate::multimmit) fn observe_counted(
         &self,
         used: usize,
@@ -94,6 +100,7 @@ impl BudgetMetrics {
         self.used.observe(used);
     }
 
+    /// Records usage and counts a transition when it reaches `limit` from below.
     pub(in crate::multimmit) fn observe(&self, used: usize, limit: usize) {
         let limit = self.capacity(limit);
         if used >= limit as usize && self.used.get() < limit {
@@ -103,7 +110,8 @@ impl BudgetMetrics {
     }
 }
 
-/// Stage latency buckets in seconds: 1ms steps to 10ms, 5ms to 100ms, 10ms to 250ms, tail to 30s.
+/// Stage latency buckets in seconds: 1ms steps to 10ms, 5ms steps to 100ms, 10ms steps to 250ms,
+/// and a coarse tail to 30s.
 pub(super) const STAGE_LATENCY: [f64; 58] = [
     0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.01, 0.015, 0.02, 0.025, 0.03,
     0.035, 0.04, 0.045, 0.05, 0.055, 0.06, 0.065, 0.07, 0.075, 0.08, 0.085, 0.09, 0.095, 0.1, 0.11,

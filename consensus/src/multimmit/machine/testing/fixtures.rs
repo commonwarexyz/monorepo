@@ -60,6 +60,7 @@ pub(crate) struct CountingHasher(Sha256);
 
 #[cfg(any(test, not(target_arch = "wasm32")))]
 thread_local! {
+    // Digests computed by this thread since the last reset.
     static COUNTED_DIGESTS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -170,15 +171,14 @@ impl TestConfig {
         self
     }
 
-    /// Bounds each chain by its own entry of `limits`, in chain order, instead of the shared
-    /// depth and extension bound.
+    /// Applies the per-chain `limits` in chain order.
     #[cfg(test)]
     pub(crate) fn chain_limits(mut self, limits: Vec<PathLimits>) -> Self {
         self.chain_limits = Some(limits);
         self
     }
 
-    /// Runs payment chains (see [`Parameters::with_payments`]).
+    /// Sets the epoch's [payment mode](Parameters::with_payments).
     #[cfg(test)]
     pub(crate) const fn payments(mut self, payments: bool) -> Self {
         self.payments = payments;
@@ -198,7 +198,7 @@ impl TestConfig {
         self
     }
 
-    /// Uses `genesis` instead of [`synthetic_genesis`].
+    /// Sets the epoch's initial chain tips and history.
     pub(crate) fn genesis(mut self, genesis: EpochGenesis<Digest>) -> Self {
         self.genesis = Some(genesis);
         self
@@ -225,15 +225,15 @@ impl TestConfig {
             producers,
             PathLimits::new(self.pipeline_depth, self.extension_bound),
         )
-        .expect("test configuration is valid")
+        .expect("test configuration must be valid")
         .with_payments(self.payments);
         if let Some(limits) = self.chain_limits {
             parameters = parameters
                 .with_chain_limits(limits)
-                .expect("one path limit per chain");
+                .expect("chain limits must have one entry per chain");
         }
         Protocol::from_parameters(Arc::new(parameters), genesis)
-            .expect("test configuration is valid")
+            .expect("test configuration must be valid")
     }
 }
 
@@ -243,7 +243,7 @@ pub(crate) fn synthetic_genesis(epoch: Epoch, chains: usize) -> EpochGenesis<Dig
         .map(|chain| {
             let label = format!("genesis {chain}");
             BlockRef::new(
-                ChainId::new(u32::try_from(chain).expect("chain count is representable")),
+                ChainId::new(u32::try_from(chain).expect("chain count must fit in a chain id")),
                 Height::zero(),
                 digest(label.as_bytes()),
             )
@@ -256,7 +256,7 @@ pub(crate) fn synthetic_genesis(epoch: Epoch, chains: usize) -> EpochGenesis<Dig
         CertificateId::new(digest(b"lqc genesis")),
         tips,
     )
-    .expect("synthetic genesis is valid")
+    .expect("synthetic genesis must be valid")
 }
 
 /// Returns the commitment to `protocol`'s genesis history and tips.
@@ -280,7 +280,7 @@ pub(crate) fn genesis_leader(
                 Vec::new(),
                 protocol.codec_config().pipeline_depth(),
             )
-            .expect("a genesis proposal is valid")
+            .expect("a genesis proposal must be valid")
         })
         .collect();
     LeaderBlock::new(
@@ -290,7 +290,7 @@ pub(crate) fn genesis_leader(
         proposals,
         protocol.codec_config(),
     )
-    .expect("a genesis leader block is valid")
+    .expect("a genesis leader block must be valid")
 }
 
 /// Fabricates `signer`'s attributed signature.
@@ -317,7 +317,8 @@ where
 ///
 /// Every call for one round returns the same bytes.
 pub(crate) fn unsigned_nullification(round: Round) -> Nullification<FnDsa> {
-    Nullification::new(round, keys::certificate(0, 1)).expect("a symbolic nullification is valid")
+    Nullification::new(round, keys::certificate(0, 1))
+        .expect("a symbolic nullification must be valid")
 }
 
 /// Fabricates a DA certificate for `header` with placeholder signatures.
@@ -340,13 +341,13 @@ pub(crate) fn vote(
         vec![Extension::empty(); codec.chains()],
         codec,
     )
-    .expect("a symbolic vote is valid");
+    .expect("a symbolic vote must be valid");
     Vote::new(body, attestation(signer))
 }
 
 /// Fabricates a V-QC for `leader` over `messages`.
 ///
-/// Votes for another leader are left out of the designated tally; novotes are attributed.
+/// Votes for another leader are left out of the designated tally, and novotes are attributed.
 pub(crate) fn symbolic_vqc(
     leader: LeaderBlock<FnDsa, Digest>,
     messages: &[ViewMessage<FnDsa, Digest>],
@@ -360,15 +361,15 @@ pub(crate) fn symbolic_vqc(
         _ => None,
     });
     let tally = Tally::from_votes(DigestedLeader::new::<Sha256>(&leader), votes, codec)
-        .expect("symbolic votes tally");
+        .expect("symbolic votes must form a tally");
     let novoters = Signers::new(
-        u32::try_from(codec.participants()).expect("committee size is representable"),
+        u32::try_from(codec.participants()).expect("committee size must fit in a u32"),
         messages.iter().filter_map(|message| match message {
             ViewMessage::NoVote(vote) => Some(vote.signer()),
             ViewMessage::Vote(_) => None,
         }),
     )
-    .expect("symbolic novoters are distinct");
+    .expect("symbolic novoters must be distinct");
     Vqc::new(
         leader,
         tally,
@@ -377,7 +378,7 @@ pub(crate) fn symbolic_vqc(
         keys::bundle(0, messages.len()),
         codec,
     )
-    .expect("a symbolic V-QC is valid")
+    .expect("a symbolic V-QC must be valid")
 }
 
 /// Fabricates an L-QC for `leader` over `votes`.
@@ -393,9 +394,9 @@ pub(crate) fn symbolic_lqc<'a>(
             .map(|vote| (vote.signer(), vote.body().clone())),
         codec,
     )
-    .expect("symbolic votes tally");
+    .expect("symbolic votes must form a tally");
     Lqc::new(leader, tally, keys::bundle(0, codec.view_quorum()), codec)
-        .expect("a symbolic L-QC is valid")
+        .expect("a symbolic L-QC must be valid")
 }
 
 /// Where a crash interrupts one persistence barrier.
@@ -411,10 +412,14 @@ pub(crate) enum BarrierCut {
 
 #[cfg(test)]
 impl BarrierCut {
-    /// A symbolic append advances the durable prefix. The live actor also exercises
-    /// the physical write before sync, where either prefix can survive.
+    /// Every cut, in barrier order.
+    ///
+    /// A symbolic append advances the durable prefix at once. The live actor also exercises the
+    /// physical write before sync, where either prefix can survive.
     pub(crate) const ALL: [Self; 3] = [Self::BeforeAppend, Self::AfterAppend, Self::AfterAck];
 
+    /// Returns `before` when the cut loses the barrier's events and `after` once they are
+    /// durable.
     pub(crate) fn recovered<T>(self, before: T, after: T) -> T {
         match self {
             Self::BeforeAppend => before,
@@ -478,8 +483,8 @@ pub(crate) const TEST_RESOURCES: ResourceLimits = ResourceLimits::new(
 
 /// Derives the widest retention window `resources` can carry for a committee of `participants`.
 ///
-/// Production derives the bounds from the window; these tests fix the bounds first to drive the
-/// overflow paths that derivation avoids, so the window follows from them instead.
+/// Production derives the bounds from the window. These tests fix the bounds first to drive the
+/// overflow paths that derivation avoids, so here the window follows from the bounds.
 #[cfg(test)]
 pub(crate) fn retention_for(resources: ResourceLimits, participants: usize) -> ViewDelta {
     let live = u64::from(N5f1::quorum(participants)) + 3;
@@ -557,19 +562,19 @@ impl Harness {
         self
     }
 
-    /// Runs payment chains (see [`Parameters::with_payments`]).
+    /// Sets the epoch's [payment mode](Parameters::with_payments).
     pub(crate) const fn payments(mut self, payments: bool) -> Self {
         self.payments = payments;
         self
     }
 
-    /// Uses `resources` instead of [`TEST_RESOURCES`].
+    /// Overrides the default [`TEST_RESOURCES`].
     pub(crate) const fn resources(mut self, resources: ResourceLimits) -> Self {
         self.resources = resources;
         self
     }
 
-    /// Retains `retention` views instead of the widest the resources carry.
+    /// Sets how many earlier views the machine retains.
     pub(crate) const fn retention(mut self, retention: ViewDelta) -> Self {
         self.retention = Some(retention);
         self
@@ -618,7 +623,7 @@ impl Harness {
             },
             self.resources,
         )
-        .expect("test profile is valid")
+        .expect("test profile must be valid")
     }
 
     /// Starts a machine with this profile and acknowledges its generation barrier.

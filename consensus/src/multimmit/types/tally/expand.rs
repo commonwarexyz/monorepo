@@ -95,6 +95,7 @@ impl<D: Digest> Tally<D> {
         leader: &LeaderBlock<S, D>,
         config: CodecConfig,
     ) -> Result<(), Error> {
+        // A closing view carries one bounded report per signer, and no extensions or deviations.
         if config.closing(leader.view()) {
             let limit = config.report_limit().ok_or(Error::Transcript)?;
             if self.reports.len() != self.signers.count()
@@ -110,6 +111,8 @@ impl<D: Digest> Tally<D> {
         } else if !self.reports.is_empty() {
             return Err(Error::Transcript);
         }
+
+        // The reference extensions, signer set, and deviation order fit the configuration.
         if self.reference_extensions.len() != config.chains()
             || self
                 .reference_extensions
@@ -128,6 +131,8 @@ impl<D: Digest> Tally<D> {
             return Err(Error::Transcript);
         }
 
+        // Replacement paths are sorted, distinct, nonempty, within bounds, and each one is used by
+        // a well-formed deviation.
         if self
             .extension_paths
             .iter()
@@ -182,6 +187,7 @@ impl<D: Digest> Tally<D> {
             return Err(Error::Transcript);
         }
 
+        // Every expanded vote is valid for the leader, and the reference is the canonical choice.
         let expanded = self
             .signers
             .iter()

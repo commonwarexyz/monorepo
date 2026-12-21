@@ -20,8 +20,10 @@ use std::sync::Arc;
 
 type Block = SignedTransactionBlock<FnDsa, Digest>;
 
-/// The first event opens generation one. The next reserves the producer slot and
-/// the third records its signed block. The test supplies the exact subject.
+/// One signed producer slot and the journal positions it must occupy.
+///
+/// The first event opens generation one, the second reserves the producer slot, and the third
+/// records its signed block. The test supplies the exact block.
 #[derive(Clone)]
 pub(crate) struct SigningCase {
     pub(crate) block: Block,
@@ -30,6 +32,7 @@ pub(crate) struct SigningCase {
 }
 
 impl SigningCase {
+    /// Returns the case for `block` as the first slot signed after a fresh start.
     pub(crate) fn first(block: Block) -> Self {
         Self {
             block,
@@ -38,7 +41,8 @@ impl SigningCase {
         }
     }
 
-    /// Check captured outputs independently of the reducer's release policy.
+    /// Checks that `block` is reported and published only once its barrier is acknowledged,
+    /// independently of the reducer's release policy.
     pub(crate) fn check_outputs(
         &self,
         cut: BarrierCut,
@@ -64,12 +68,18 @@ impl SigningCase {
         assert_eq!(
             reported.as_slice(),
             expected.as_slice(),
-            "reporter at {cut:?}"
+            "the reporter must see the block only after acknowledgement at {cut:?}"
         );
-        assert_eq!(published, expected, "publication at {cut:?}");
+        assert_eq!(
+            published, expected,
+            "the block must publish only after acknowledgement at {cut:?}"
+        );
     }
 
+    /// Signs the slot on a fresh machine, stops at `cut`, crashes, and checks what recovery
+    /// keeps and reissues.
     pub(crate) fn exercise_machine(&self, profile: Profile<Digest>, cut: BarrierCut) {
+        // Start the machine and reserve the producer slot in generation one.
         let mut runner = Driver::<Sha256, FnDsa>::new(profile);
         let start = runner.submit(Input::Start).unwrap();
         runner.persist(&start.persist_job(), Until::Step);
@@ -87,6 +97,8 @@ impl SigningCase {
         assert_eq!(issued.generation(), Generation::new(self.generation));
         assert_eq!(issued.id().get(), 2);
         runner.persist(&reserved.persist_job(), Until::Step);
+
+        // Complete the signature and stage its publication behind the next barrier.
         let artifact = Arc::new(Artifact::TransactionBlock(self.block.clone()));
         let signed =
             || Input::SigningCompleted(SigningCompletion::new(issued, vec![Arc::clone(&artifact)]));
@@ -112,6 +124,8 @@ impl SigningCase {
             staged.activities(),
             published(&staged).as_ref(),
         );
+
+        // Advance the barrier to `cut`.
         match cut {
             BarrierCut::BeforeAppend => {}
             BarrierCut::AfterAppend => runner.append(&job).unwrap(),
@@ -120,6 +134,9 @@ impl SigningCase {
                 self.check_outputs(cut, ack.activities(), published(&ack).as_ref());
             }
         }
+
+        // Recovery holds the signing reservation when the cut lost the signed block. Otherwise it
+        // holds and reissues the block's publication.
         let recovery = runner.crash_and_restore().unwrap();
         let expected = cut.recovered(issued.id(), self.publication);
         assert_eq!(runner.inspect().outbox(), &[expected]);
@@ -128,6 +145,8 @@ impl SigningCase {
             published(&replayed).as_ref(),
             cut.recovered(None, Some(&self.block))
         );
+
+        // A completion from the previous process is stale.
         let stale = runner.submit(signed()).unwrap();
         assert_eq!(stale.status(), &StepStatus::StaleCompletion);
         assert!(stale.activities().is_empty() && stale.capabilities().is_empty());

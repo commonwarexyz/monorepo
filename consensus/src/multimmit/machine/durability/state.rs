@@ -42,10 +42,11 @@ pub(crate) enum Holder {
 /// One current-epoch ordinary producer block retained in the durable carry ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProducedCarry<S: Scheme, D: Digest> {
-    /// Reserved in this epoch without a current-epoch native signature recorded.
+    /// A header reserved in this epoch with no native signature recorded in this epoch.
     ///
-    /// Covers both unsigned native reservations (finished at seal) and carried headers
-    /// (`origin().is_some()`, whose original native envelope remains in `Protocol::import`).
+    /// Covers unsigned native reservations (finished at seal) and carried headers
+    /// (`origin().is_some()`). A carried header's original native envelope stays in
+    /// `Protocol::import`.
     Reserved(TransactionBlockHeader<D>),
     /// Native block (`origin().is_none()`) signed in this epoch, keeping the exact original
     /// producer envelope.
@@ -189,7 +190,8 @@ impl<S: Scheme, D: Digest> OrdinaryCarry<S, D> {
         }
     }
 
-    /// Drops every entry at or below `safe_ordered` in O(log L) per chain.
+    /// Drops every choice at or below its chain's `safe_ordered` height, and every produced entry
+    /// at or below the floor of `own_chain`.
     pub(in crate::multimmit::machine) fn trim(
         &mut self,
         safe_ordered: &[Height],
@@ -221,7 +223,7 @@ impl<S: Scheme, D: Digest> OrdinaryCarry<S, D> {
     }
 }
 
-/// The acknowledged protocol state, retained artifacts, and outstanding effects.
+/// The protocol state, retained artifacts, and outstanding effects as of the newest applied event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DurableState<S: Scheme, D: Digest> {
     /// The current view.
@@ -236,22 +238,22 @@ pub(crate) struct DurableState<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) cursor: Cursor,
     /// Each chain's highest block with an accepted DA certificate.
     pub(in crate::multimmit::machine) certified_tips: Vec<BlockRef<D>>,
-    /// Each chain's DA-vote frontier: this node's next DA vote on the chain must be exactly one
-    /// height above it. A validator raises it by voting or by accepting a higher certificate; an
-    /// observer mirrors its certified height.
+    /// Each chain's DA-vote frontier. This node's next DA vote on the chain must be exactly one
+    /// height above it. A validator raises it by voting or by accepting a higher certificate, and
+    /// an observer mirrors its certified height.
     pub(in crate::multimmit::machine) da_safety_heights: Vec<Height>,
-    /// Views at or below this one are retired: their slots, local artifacts, forwarded
-    /// certificates, and exits are no longer retained.
+    /// Views at or below this one are retired. Compaction drops their slots, local artifacts,
+    /// forwarded certificates, and exits.
     pub(in crate::multimmit::machine) retired_view: View,
-    /// The L-QC proving finality through the signing floor, which retires consensus signing at
-    /// or below its view.
+    /// The L-QC that sets the signing floor. Consensus signing at or below its view is retired.
     pub(in crate::multimmit::machine) signing_floor: Option<Arc<Artifact<S, D>>>,
     /// The V-QC this node's next proposal builds on.
     pub(in crate::multimmit::machine) proposal_anchor: Option<Arc<Artifact<S, D>>>,
     /// Every view above the proposal anchor's view and at or below this one is nullified, so a
     /// leader of the next view may build on the anchor.
     pub(in crate::multimmit::machine) proposal_nullified_through: View,
-    /// Artifacts this node signed, retained until their view retires.
+    /// Artifacts this node signed or assembled, retained until compaction or a newer certificate
+    /// releases them.
     pub(in crate::multimmit::machine) local: BTreeMap<ArtifactId<D>, Arc<Artifact<S, D>>>,
     /// Signing requests reserved but not yet completed.
     pub(in crate::multimmit::machine) signing_reservations: BTreeMap<EffectId, SignEffect<S, D>>,
@@ -263,8 +265,8 @@ pub(crate) struct DurableState<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) forwarded_nullifications: BTreeMap<View, Arc<Artifact<S, D>>>,
     /// The certificate each view was exited with.
     pub(in crate::multimmit::machine) exits: BTreeMap<View, Arc<Artifact<S, D>>>,
-    /// True while this state belongs exclusively to successor-epoch opening consensus before
-    /// predecessor adoption and any data-plane activity.
+    /// Whether this state belongs only to successor-epoch opening consensus, before predecessor
+    /// adoption and before any data-plane activity.
     pub(in crate::multimmit::machine) opening_only: bool,
     /// Durable current-epoch ordinary choices above the safe ordered floor.
     pub(in crate::multimmit::machine) carry: OrdinaryCarry<S, D>,
@@ -421,7 +423,7 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
         }
     }
 
-    /// Projects resolver evidence directly from durable custody.
+    /// Returns every view proof durable state retains, as resolver evidence.
     pub(crate) fn resolver_proofs(&self) -> Vec<ViewProof<S, D>> {
         let mut proofs = Vec::new();
         self.visit_retained(|_, retained| proofs.extend(retained.view_proof()));
@@ -458,8 +460,8 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
 
     /// Counts the artifact cache references durable state holds, per artifact.
     ///
-    /// An exit shares its proof with the forwarded certificate that holds its reference, and a
-    /// block awaiting a data-availability vote is charged as a signing reservation instead.
+    /// An exit shares its proof with the forwarded certificate that holds its reference. A block
+    /// awaiting a DA vote holds none, since its signing reservation's slot covers it.
     pub(crate) fn artifact_references<H: Hasher<Digest = D>>(
         &self,
     ) -> BTreeMap<ArtifactId<D>, usize> {

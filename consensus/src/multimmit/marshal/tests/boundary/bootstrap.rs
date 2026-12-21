@@ -1,5 +1,5 @@
-//! Follow as secondaries, then open a disjoint committee using only local
-//! observations and peer requests. No successor receives a candidate from the test.
+//! Incoming validators follow the old committee as secondaries, then open a disjoint committee
+//! from local observations and peer requests alone. The test hands no successor a candidate.
 
 use super::*;
 use crate::{
@@ -19,7 +19,9 @@ use commonware_p2p::{
 use commonware_resolver::{Consumer as _, Delivery as Response, Outcome};
 use commonware_utils::{ordered::Set, vec::NonEmptyVec};
 
+/// Participants of each committee.
 const N: usize = PARTICIPANTS as usize;
+
 type Incoming = FnDsa<FnDsa1024>;
 type Pull<'a> = Request<'a, Sha256, S, Incoming>;
 
@@ -34,6 +36,7 @@ fn prefix(slot: usize) -> String {
     format!("joining_{slot}")
 }
 
+/// Returns `next` opened with the `held` candidates.
 fn opening(next: &Committee<Incoming>, held: &[Arc<Candidate<D>>]) -> Committee<Incoming> {
     let mut member = next.clone();
     let protocol = next
@@ -45,6 +48,8 @@ fn opening(next: &Committee<Incoming>, held: &[Arc<Candidate<D>>]) -> Committee<
     member
 }
 
+/// Authenticates `proof` as a closing, recovers it from `segment`, and records the candidate in
+/// `bootstrap`.
 async fn acquire(
     request: &Pull<'_>,
     segment: &mut TestMailbox,
@@ -59,8 +64,9 @@ async fn acquire(
     candidate
 }
 
-/// Gate the voters until the producer has sent its block. Then cut its
-/// outbound traffic before it can send the certificate or propose the block.
+/// Holds the voters' verification until the producer has sent its block, then cuts the
+/// producer's outbound traffic before it can send the DA certificate or propose the block.
+/// Returns the block once the producer assembles its receipt.
 async fn withhold(
     old: &Cluster<S>,
     segments: &Harness,
@@ -110,12 +116,13 @@ async fn withhold(
         }
         context.sleep(Duration::from_millis(5)).await;
     }
-    panic!("producer failed to assemble a receipt before closing");
+    panic!("producer must assemble a receipt before closing");
 }
 
 #[test]
 fn a_closing_query_verifies_only_the_close_and_returns_before_history_connects() {
     runner(819).start(|context| async move {
+        // A closing proof over a frozen record whose parent no node holds, and an earlier proof.
         let old = roster::<S>(8);
         let genesis = old.config.genesis();
         let first = TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
@@ -137,6 +144,9 @@ fn a_closing_query_verifies_only_the_close_and_returns_before_history_connects()
         );
         let id = closing.id::<Sha256>();
         let early = make_quorum(&old, 1, &[]);
+
+        // A pending closing query asks peers for proofs. A proof that is not a close leaves it
+        // unresolved without any verification.
         let mut segments =
             Harness::with_script(context.child("segments"), Script::from_committee(old), 1).await;
         segments.start(0).await;
@@ -161,22 +171,24 @@ fn a_closing_query_verifies_only_the_close_and_returns_before_history_connects()
         assert_eq!(respond(early, first).await.unwrap(), Outcome::Unresolved);
         assert_eq!(node.verifier.started(), 0);
 
-        // The earlier record is withheld. The close is independently useful.
+        // The close resolves the query even though its parent record is withheld.
         assert!(matches!(
             respond(closing, frozen).await.unwrap(),
             Outcome::Resolved(_)
         ));
         commonware_macros::select! {
             proof = fetch => assert_eq!(proof.unwrap().id::<Sha256>(), id),
-            _ = context.sleep(Duration::from_secs(1)) => panic!("waited for missing history"),
+            _ = context.sleep(Duration::from_secs(1)) => panic!("closing query must return before history connects"),
         }
         assert_eq!(node.verifier.started(), 1);
+
+        // After a restart, the durable close answers without another verification.
         segments.crash(0).await;
         segments.start(0).await;
         let reopened = segments.mailbox(0);
         commonware_macros::select! {
             proof = reopened.fetch_closing() => assert_eq!(proof.unwrap().id::<Sha256>(), id),
-            _ = context.sleep(Duration::from_secs(1)) => panic!("lost the unconnected close"),
+            _ = context.sleep(Duration::from_secs(1)) => panic!("a restart must keep the unconnected close"),
         }
         assert_eq!(segments.nodes[0].as_ref().unwrap().verifier.started(), 0);
     });
@@ -185,6 +197,7 @@ fn a_closing_query_verifies_only_the_close_and_returns_before_history_connects()
 #[test]
 fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_payment() {
     runner(818).start(|context| async move {
+        // The old and incoming committees share one network with split peer sets.
         let old = roster::<S>(8);
         let next = roster::<Incoming>(9);
         let mut peers = old.identities.clone();
@@ -201,6 +214,8 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
         ).await;
         network.start();
         link_all(&oracle, &peers).await;
+
+        // Run the old committee beside a marshal segment for each node.
         let old_context = context.child("old");
         let mut active = Cluster::on_network(
             &old_context, options(8), old.clone(), oracle.clone(), peers.clone(),
@@ -208,6 +223,7 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
         let mut segments = Harness::on_network(
             context.child("segments"), Script::from_committee(old.clone()), oracle.clone(), peers,
         );
+
         // The last secondary misses all the live traffic.
         let live = (0..2*N-1).collect::<Vec<_>>();
         let mut reports = Vec::new();
@@ -220,6 +236,9 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
             reports.push(events);
         }
         active.await_ready(&live).await;
+
+        // The producer's payment block reaches the segments, but its DA certificate never
+        // reaches any peer before the old committee closes.
         let payment = Box::pin(withhold(&active, &segments, &reports[0], &context)).await;
         active.crash(0).await;
         segments.crash(0).await;
@@ -230,6 +249,8 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
                 Activity::ProtocolAccepted { artifact, .. } if matches!(artifact.as_ref(), Artifact::DaCertificate(_))
             )));
         }
+
+        // Each incoming validator acquires a closing candidate through its own segment.
         let request = Pull::new(&old.config, &old.verifier, &next.verifier).unwrap();
         let mut members = Vec::new();
         let mut books = Vec::new();
@@ -250,7 +271,7 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
                     Activity::Proven {proof, ..} if old.codec().closing(proof.lqc().view()) =>
                         Some(proof.lqc().clone()),
                     _ => None,
-                }).nth(i%2).expect("observer produced a closing proof")
+                }).nth(i%2).expect("observer must produce a closing proof")
             };
             let mut mailbox = segments.mailbox(slot);
             let candidate = acquire(&request, &mut mailbox, &mut book, proof).await;
@@ -263,7 +284,7 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
         }
         assert_ne!(books[0].held().unwrap(), books[1].held().unwrap());
 
-        // The same peers now sign for epoch 9. Keep the old holders reachable.
+        // Track the incoming committee for epoch 9 and keep the old holders reachable.
         oracle.manager().track(1, TrackedPeers::new(
             Set::from_iter_dedup(next.identities.clone()),
             Set::from_iter_dedup(old.identities.clone()),
@@ -281,6 +302,7 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
         }
         incoming.await_ready(&incoming.all_nodes()).await;
         Box::pin(converge(&context, &request, &segments, &mut incoming, &events, &mut members, &mut books)).await;
+
         // Reopen one validator from the old segment and its acquisition record
         // alone. Its journal can already name a parent on a competing ending.
         let slot = books.iter().position(|b| b.held().unwrap().len() > 1).unwrap();
@@ -290,7 +312,7 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
         let mut mailbox = segments.mailbox(N + slot);
         let mut held = Vec::new();
         for id in restored.held().unwrap().to_vec() {
-            let proof = mailbox.get_certificate(id).await.unwrap().expect("durable closing proof");
+            let proof = mailbox.get_certificate(id).await.unwrap().expect("held closing proof must be durable");
             held.push(acquire(&request, &mut mailbox, &mut restored, Arc::unwrap_or_clone(proof)).await);
         }
         members[slot] = opening(&next, &held);
@@ -299,12 +321,14 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
         incoming.launch(LaunchSpec::new(slot).reporter(events[slot].clone())).await;
         incoming.await_ready(&[slot]).await;
         incoming.wait_view(&[slot], View::new(6), TIMEOUT).await;
+
+        // Every member selects the same ending and delivers the withheld payment across a reopen.
         let mut chosen = None;
         for (i, member) in members.into_iter().enumerate() {
             let witness = events[i].activities().into_iter().find_map(|a| match a {
                 Activity::Proven { proof, .. } => Some(proof.lqc().clone()),
                 _ => None,
-            }).expect("each new member finalized");
+            }).expect("each new member must finalize");
             let selected = Selected::verify::<Sha256, _>(
                 &member.config, &member.verifier, &witness, &mut test_rng(), &Sequential,
             ).unwrap();
@@ -330,6 +354,9 @@ fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_pay
     });
 }
 
+/// Feeds each incoming validator's candidate requests to its bootstrap record and restarts it
+/// with every admitted candidate, until all members finalize. At least one candidate must come
+/// from a peer.
 async fn converge(
     context: &Context,
     request: &Pull<'_>,
@@ -387,10 +414,10 @@ async fn converge(
         if finalized == N {
             assert!(
                 fetched_from_peer,
-                "every competing ending was already local"
+                "at least one competing ending must come from a peer"
             );
             return;
         }
     }
-    panic!("successors did not converge");
+    panic!("successors must converge");
 }

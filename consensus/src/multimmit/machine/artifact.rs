@@ -50,6 +50,8 @@ impl<S: Scheme, D: Digest> Artifact<S, D> {
         self.identify_from_canonical_encoding::<H>(scratch)
     }
 
+    /// Prepares immutable admission keys from `encoded`. It must hold this artifact's canonical
+    /// encoding.
     pub(crate) fn identify_from_canonical_encoding<H: Hasher<Digest = D>>(
         self,
         encoded: &[u8],
@@ -79,6 +81,7 @@ impl<S: Scheme, D: Digest> Artifact<S, D> {
         }
     }
 
+    /// Returns the object this artifact must wait for before contextual admission.
     pub(crate) const fn dependency(&self) -> Option<Dependency<D>> {
         match self {
             Self::LeaderBlock(block) => Some(Dependency::Vqc(block.block().parent())),
@@ -97,6 +100,7 @@ impl<S: Scheme, D: Digest> Artifact<S, D> {
         }
     }
 
+    /// Returns the dependencies this artifact satisfies for waiting artifacts.
     pub(crate) fn provisions<H: Hasher<Digest = D>>(&self) -> Vec<Dependency<D>> {
         self.provisions_with_vqc_id::<H>(Vqc::id::<H>)
     }
@@ -164,7 +168,7 @@ impl<K: ArtifactKind<S, D>, S: Scheme, D: Digest> Held<K, S, D> {
 
     /// Returns the artifact's payload.
     pub(crate) fn get(&self) -> K::Target<'_> {
-        K::project(&self.artifact).expect("held artifacts match their kind")
+        K::project(&self.artifact).expect("held artifacts must match their kind")
     }
 }
 

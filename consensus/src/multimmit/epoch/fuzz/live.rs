@@ -1,5 +1,8 @@
-//! A continuing producer can reach only one other voter until the final epoch.
-//! Move the original block and the validators' private choices across real journals.
+//! Fuzzes one producer's block carried across epochs through real seals and journals.
+//!
+//! Until the final epoch, the continuing producer reaches only one other voter, so its block
+//! cannot be certified. Each seal carries the original block and the validators' DA choices
+//! into the next epoch, and the final epoch certifies the block.
 
 use crate::{
     Epochable as _, Viewable as _,
@@ -36,18 +39,29 @@ use commonware_runtime::{
 use commonware_utils::{NZU64, NZUsize, test_rng};
 use std::{collections::BTreeMap, sync::Arc, task::Poll, time::Duration};
 
+/// Upper bound on each wait for a view, readiness, or finalization.
 const TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Chain of the continuing producer.
 const CHAIN: ChainId = ChainId::new(0);
+
+/// Committee size of every epoch.
 const N: usize = 6;
 
+/// State carried from one fuzzed epoch to the next.
 #[derive(Default)]
 struct History {
+    /// Closing candidates of the previous epoch.
     endings: Vec<Arc<Candidate<D>>>,
+    /// Each validator's seal from the last epoch it participated in.
     seals: BTreeMap<ed25519::PublicKey, Sealed<D>>,
+    /// Verifiers of every epoch run so far.
     verifiers: Epochs<Sha256>,
+    /// The producer's first signed block, carried through every epoch.
     original: Option<TransactionBlockHeader<D>>,
 }
 
+/// Builds an epoch committee of the producer and `N - 1` validators sampled from `keys`.
 fn roster<S: Fixture>(
     epoch: u64,
     keys: &[ed25519::PrivateKey],
@@ -57,6 +71,7 @@ fn roster<S: Fixture>(
         .producers(vec![Participant::new(0)])
         .limits(PathLimits::new(0, 0))
         .build();
+
     // The producer is stable. Sample the other members without replacement,
     // allowing an absent validator to return at a different committee index.
     let mut pool = keys[1..].to_vec();
@@ -79,6 +94,7 @@ fn roster<S: Fixture>(
     c
 }
 
+/// Opens the successor from the previous epoch's candidates and activates it through Marshal.
 async fn open<S: Fixture>(
     context: &Context,
     cluster: &mut Cluster<S>,
@@ -86,6 +102,8 @@ async fn open<S: Fixture>(
     history: &History,
     schedule: &mut ByteSchedule<'_>,
 ) {
+    // Each member opens with its own candidate order behind a random partition. The partition
+    // then heals.
     let prior = PriorParticipation::Explicit(
         c.identities
             .iter()
@@ -122,6 +140,7 @@ async fn open<S: Fixture>(
     cluster.heal().await;
     cluster.wait_view(&members, View::new(4), TIMEOUT).await;
 
+    // Every member must prove finality of the same candidate.
     let mut chosen: Option<Selected<D>> = None;
     for (i, reporter) in reporters.into_iter().enumerate() {
         cluster.crash(i).await;
@@ -141,15 +160,21 @@ async fn open<S: Fixture>(
                 proven = true;
             }
         }
-        assert!(proven, "member {i} missed successor finality after healing");
+        assert!(
+            proven,
+            "member {i} must prove successor finality after healing"
+        );
     }
+
+    // Ordinary chains hand off no payment suffix, so Marshal ends the predecessor at output
+    // index zero and activates the successor.
     let selected = chosen.unwrap();
     let mut handoff = Handoff::open::<Sha256, _, _>(
         context.child("handoff"),
         "ordinary",
         selected.clone(),
         OutputIndex::zero(),
-        |_| async { unreachable!("ordinary chains have no payment suffix") },
+        |_| async { unreachable!("ordinary chains must not request a payment suffix") },
     )
     .await
     .unwrap();
@@ -165,6 +190,7 @@ async fn open<S: Fixture>(
     cluster.use_committee(c.clone());
 }
 
+/// Runs one epoch and, unless it is the last, seals every member for the next.
 async fn run_epoch<S: Fixture>(
     context: Context,
     mut c: Committee<S>,
@@ -172,6 +198,7 @@ async fn run_epoch<S: Fixture>(
     schedule: &mut ByteSchedule<'_>,
     last: bool,
 ) {
+    // Start the cluster and, after the first epoch, open it from the previous candidates.
     let options = ClusterOptions {
         min_view_duration: Some(Duration::from_millis(120)),
         jitter: Duration::from_millis(u64::from(schedule.byte() % 4)),
@@ -186,11 +213,17 @@ async fn run_epoch<S: Fixture>(
         .verifiers
         .register(c.config.clone(), c.verifier.clone())
         .unwrap();
+
+    // Until the last epoch, the producer reaches only voter 1, so its block cannot gather a
+    // DA certificate.
     if !last {
         for peer in 2..N {
             cluster.set_directed_success_rate(0, peer, 0.0).await;
         }
     }
+
+    // Launch every member. A returning member imports its seal, and one that chose the
+    // original block may vote for its carried header but not for a rival.
     let events = RecordingReporter::default();
     for (i, key) in c.identities.iter().enumerate() {
         let mut spec = LaunchSpec::new(i).reporter(events.clone());
@@ -221,10 +254,11 @@ async fn run_epoch<S: Fixture>(
         cluster.launch(spec).await;
     }
     cluster.await_ready(&nodes).await;
+
+    // In the first epoch, produce one block and wait until voter 1 has DA-voted for it, so
+    // recovery covers both the producer's envelope and an independent vote.
     if history.original.is_none() {
         cluster.produce_once();
-        // Require an independent voter to have seen the producer's signed block
-        // before testing recovery of both the envelope and the vote.
         assert!(
             cluster
                 .wait_until(&[1], TIMEOUT, Duration::from_millis(10), |state| {
@@ -236,6 +270,7 @@ async fn run_epoch<S: Fixture>(
         history.original = Some(ctx.header(payload));
     }
     let original = history.original.as_ref().unwrap();
+
     // Crash at a variable point in data renewal. Recovery must load the
     // imported choices from this partition without a second transfer.
     let restart = schedule.index() % N;
@@ -247,6 +282,8 @@ async fn run_epoch<S: Fixture>(
         .launch(LaunchSpec::new(restart).reporter(events.clone()))
         .await;
     cluster.await_ready(&[restart]).await;
+
+    // The last epoch finalizes the carried block. Earlier epochs run past the closing view.
     if last {
         cluster.wait_finalized_all(1, TIMEOUT).await;
     } else {
@@ -255,6 +292,9 @@ async fn run_epoch<S: Fixture>(
     for &i in &nodes {
         cluster.crash(i).await;
     }
+
+    // Every accepted DA vote and certificate carries the original block, and only the last
+    // epoch certifies it. Collect the distinct closing L-QCs.
     let mut closings = BTreeMap::new();
     let mut certified = false;
     for event in events.activities() {
@@ -278,6 +318,8 @@ async fn run_epoch<S: Fixture>(
     if last {
         return;
     }
+
+    // Carry two closing candidates into the next epoch and seal every member.
     history.endings = closings
         .values()
         .take(2)
@@ -300,6 +342,7 @@ async fn run_epoch<S: Fixture>(
     Box::pin(seal_members(&context, &cluster, &c, history, schedule)).await;
 }
 
+/// Seals every member after interrupting a first attempt, and checks the restored seals.
 async fn seal_members<S: Fixture>(
     context: &Context,
     cluster: &Cluster<S>,
@@ -327,6 +370,7 @@ async fn seal_members<S: Fixture>(
                 Participant::from_usize(i),
             )
         };
+
         // Drop a seal at a bounded suspension point and retry from storage.
         let polls = schedule.index() % 32;
         if polls != 0 {
@@ -339,6 +383,9 @@ async fn seal_members<S: Fixture>(
                 reschedule().await;
             }
         }
+
+        // The restored seal matches. Voter 1 keeps its DA choice for the original block, and
+        // the producer keeps its signed envelope.
         let sealed = seal().await.unwrap();
         let limits = SealLimits::new(NZUsize!(1), NZUsize!(8), NZUsize!(65536));
         let restored = Sealed::load(context.child("load"), &prefix, limits)
@@ -357,7 +404,10 @@ async fn seal_members<S: Fixture>(
                 .signed_blocks()
                 .next()
                 .unwrap_or_else(|| {
-                    panic!("lost producer envelope at epoch {}", c.config.epoch().get())
+                    panic!(
+                        "producer seal must keep its envelope at epoch {}",
+                        c.config.epoch().get()
+                    )
                 })
                 .clone();
             assert_eq!(
@@ -372,6 +422,7 @@ async fn seal_members<S: Fixture>(
     }
 }
 
+/// Runs two to five epochs, each with an FN-DSA parameter set chosen by `input`.
 pub(crate) fn exercise(input: &[u8]) {
     let mut schedule = ByteSchedule::cycling(input);
     let seed = u64::from_le_bytes(ByteSchedule::padded(input).take());

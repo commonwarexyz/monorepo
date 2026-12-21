@@ -99,6 +99,8 @@ fn verifier<T: Strategy, C: Strategy>(
     )
 }
 
+/// A receiver that yields queued frames. When `ready_after` is set, frames after the first
+/// `immediate` wait until it has elapsed.
 struct ReadyReceiver {
     messages: VecDeque<(Ed25519PublicKey, IoBuf)>,
     immediate: usize,
@@ -134,6 +136,7 @@ impl ReadyReceiver {
         }
     }
 
+    /// Yields `immediate` at once and `delayed` once `ready_after` has elapsed.
     fn staged(
         context: DeterministicContext,
         ready_after: Duration,
@@ -160,16 +163,22 @@ impl Receiver for ReadyReceiver {
     type Name = Ed25519PublicKey;
 
     fn capacity(&self) -> NonZeroUsize {
-        NonZeroUsize::new(1_024).expect("non-zero")
+        NonZeroUsize::new(1_024).expect("capacity must be non-zero")
     }
 
     async fn recv(&mut self) -> Result<(Self::Name, IoBuf), Self::Error> {
         if self.immediate > 0 {
             self.immediate -= 1;
-            return Ok(self.messages.pop_front().expect("immediate message exists"));
+            return Ok(self
+                .messages
+                .pop_front()
+                .expect("an immediate message must be queued"));
         }
         if let Some(ready_after) = self.ready_after {
-            let context = self.context.as_ref().expect("staged receiver has a clock");
+            let context = self
+                .context
+                .as_ref()
+                .expect("a staged receiver must have a clock");
             let ready_at = *self
                 .ready_at
                 .get_or_insert_with(|| context.current() + ready_after);
@@ -184,6 +193,7 @@ impl Receiver for ReadyReceiver {
     }
 }
 
+/// An ingress actor over [`ReadyReceiver`] planes, with the voter's observation queue exposed.
 struct ReadyHarness {
     mailbox: Mailbox,
     observations: mailbox::UnreliableReceiver<Observed<Ed25519PublicKey, FnDsa, Sha256Digest>>,
@@ -258,6 +268,7 @@ fn stalled_ingress_worker_does_not_block_control() {
     executor.start(move |context| async move {
         let committee = Committee::<FnDsa>::builder(84, 6).build();
         let epoch = committee.config.epoch();
+
         // The pool's workers never start, so the frame's decode job never returns.
         let strategy = mocks::pending(NonZeroUsize::new(2).unwrap());
         let (actor, mailbox): (TestActor<Rayon, Rayon>, _) = Actor::new(
@@ -301,16 +312,17 @@ fn stalled_ingress_worker_does_not_block_control() {
 
         // Let the actor take the frame and hand its decode to the stalled pool.
         context.sleep(Duration::from_millis(1)).await;
+
         // One credit more than the cohorts in flight is fatal, so servicing it stops the actor.
         assert!(mailbox.consumed(1).accepted());
         expect_within(
             &context,
             Duration::from_millis(10),
             &mut task,
-            "stalled worker blocked the ingress control mailbox",
+            "a stalled worker must not block the ingress control mailbox",
         )
         .await
-        .expect("ingress exits after servicing control");
+        .expect("ingress must exit after servicing control");
     });
 }
 
@@ -322,6 +334,9 @@ fn saturated_observation_handoff_preserves_admitted_certificate() {
         ingress_limits.cohort_items = NonZeroUsize::new(1).unwrap();
         let committee = Committee::<FnDsa>::builder(41, 6).build();
         let epoch = committee.config.epoch();
+
+        // A filler no-vote takes the only observation credit, and a certificate arrives one
+        // millisecond later.
         let filler = ConsensusMessage::<FnDsa, Sha256Digest>::NoVote(
             committee.novote(Participant::new(1), View::new(1)),
         );
@@ -349,30 +364,32 @@ fn saturated_observation_handoff_preserves_admitted_certificate() {
             NonZeroUsize::new(1).unwrap(),
         );
 
+        // The certificate waits in its lane while the filler holds the credit.
         context.sleep(Duration::from_millis(5)).await;
         let metrics = context.encode();
         assert!(
             metrics
                 .lines()
                 .any(|line| line == "batcher_decoded_total{plane=\"Certificate\"} 1"),
-            "certificate did not enter a bounded lane before credit returned: {metrics}"
+            "the certificate must decode into a lane before credit returns: {metrics}"
         );
         let filler = harness
             .observations
             .recv()
             .await
-            .expect("filler cohort was forwarded");
+            .expect("the filler cohort must be forwarded");
         assert!(matches!(
             &filler.artifacts[0].1.artifact,
             Artifact::NoVote(_)
         ));
         assert!(harness.mailbox.consumed(1).accepted());
 
+        // Returning the credit forwards the buffered certificate.
         context.sleep(Duration::from_millis(5)).await;
         let preserved = harness
             .observations
             .try_recv()
-            .expect("admitted certificate was preserved while the handoff was saturated");
+            .expect("the buffered certificate must be forwarded once credit returns");
         assert!(matches!(
             &preserved.artifacts[0].1.artifact,
             Artifact::Vqc(actual) if actual == &certificate
@@ -387,6 +404,9 @@ fn byzantine_replay_saturation_preserves_correct_peer_service() {
         let mut ingress_limits = IngressLimits::TEST;
         ingress_limits.cohort_items = NonZeroUsize::MIN;
         ingress_limits.lane_items = NonZeroUsize::new(4).unwrap();
+
+        // Peer 1 replays one no-vote eight times before peer 2 sends its own. One credit and
+        // single-artifact cohorts forward one artifact at a time.
         let committee = Committee::<FnDsa>::builder(86, 6).build();
         let epoch = committee.config.epoch();
         let replay = Envelope::new(
@@ -417,28 +437,30 @@ fn byzantine_replay_saturation_preserves_correct_peer_service() {
             NonZeroUsize::MIN,
         );
 
+        // The first replay takes the only credit.
         context.sleep(Duration::from_millis(10)).await;
         let first = harness
             .observations
             .recv()
             .await
-            .expect("the initial replay reached the bounded handoff");
+            .expect("the first replay must reach the voter");
         assert_eq!(first.artifacts[0].0, committee.identities[1]);
         assert!(harness.mailbox.consumed(1).accepted());
 
+        // The peer share caps the replays, so the correct peer is served within two more cohorts.
         let mut served_correct = false;
         for _ in 0..2 {
             let cohort = harness
                 .observations
                 .recv()
                 .await
-                .expect("admitted peers remain serviceable");
+                .expect("ingress must keep forwarding cohorts");
             served_correct |= cohort.artifacts[0].0 == committee.identities[2];
             assert!(harness.mailbox.consumed(1).accepted());
         }
         assert!(
             served_correct,
-            "one Byzantine identity delayed the correct peer beyond one f+1 rotation",
+            "one Byzantine identity must not delay the correct peer beyond one rotation of f+1 peers",
         );
     });
 }
@@ -552,7 +574,7 @@ impl Harness {
                 .observations
                 .recv()
                 .await
-                .expect("ingress stays running");
+                .expect("ingress must keep running");
             for (_, identified) in cohort.artifacts {
                 let artifact = identified.artifact;
                 let id = identified.id;
@@ -563,7 +585,7 @@ impl Harness {
                 assert_eq!(
                     id,
                     artifact.id::<Sha256>(),
-                    "forwarded identifier matches its artifact"
+                    "forwarded identifier must match its artifact"
                 );
                 artifacts.push(artifact);
             }
@@ -582,6 +604,7 @@ fn a_da_vote_is_dropped_unless_its_sender_is_its_signer() {
         let header =
             committee.transaction_header(ChainId::new(0), Sha256::hash(&[b"da vote header"]));
         let vote = committee.da_vote(Participant::from_usize(signer), header.clone());
+
         // Another peer first sends a vote naming the signer, carrying share bytes signed over a
         // different header, then the signer sends its own vote.
         let elsewhere =
@@ -612,29 +635,30 @@ fn a_da_vote_is_dropped_unless_its_sender_is_its_signer() {
             ReadyReceiver::new(Vec::new()),
         );
 
+        // Only the signer's own vote is forwarded, and the relayed one is counted as misattributed.
         let cohort = harness
             .observations
             .recv()
             .await
-            .expect("the signer's own share is admitted");
+            .expect("the signer's own share must be forwarded");
         assert!(harness.mailbox.consumed(1).accepted());
         assert_eq!(
             cohort.artifacts.len(),
             1,
-            "the misattributed share was dropped"
+            "the misattributed share must be dropped"
         );
         let (peer, identified) = &cohort.artifacts[0];
         assert_eq!(*peer, committee.identities[signer]);
         assert!(
             matches!(&identified.artifact, Artifact::DaVote(admitted) if admitted == &vote),
-            "the admitted artifact is the signer's own share",
+            "the forwarded artifact must be the signer's own share",
         );
 
         let metrics = context.encode();
         assert_eq!(
             metric_sum(&metrics, "batcher_dropped_misattributed_total", &[]),
             1.0,
-            "the misattributed share was not counted: {metrics}"
+            "the misattributed share must be counted: {metrics}"
         );
     });
 }
@@ -647,6 +671,7 @@ fn forwards_fair_cohorts_and_transaction_headers() {
         let commitment = Sha256::hash(&[b"transaction"]);
         let block = harness.committee.signed_block(ChainId::new(1), commitment);
 
+        // One peer sends a data block and another a consensus no-vote.
         let mut data = harness.sender(1, 0).await;
         let mut consensus = harness.sender(2, 1).await;
         data.send(
@@ -664,6 +689,7 @@ fn forwards_fair_cohorts_and_transaction_headers() {
             false,
         );
 
+        // Both are forwarded, and each decode is counted under its plane.
         let artifacts = harness.observed(2).await;
         assert!(
             artifacts
@@ -680,18 +706,19 @@ fn forwards_fair_cohorts_and_transaction_headers() {
         assert_eq!(
             metric_sum(&metrics, "batcher_decoded_total", &[("plane", "Data")]),
             1.0,
-            "data ingress was not counted by plane: {metrics}"
+            "data ingress must be counted by plane: {metrics}"
         );
         assert_eq!(
             metric_sum(&metrics, "batcher_decoded_total", &[("plane", "Consensus")]),
             1.0,
-            "consensus ingress was not counted by plane: {metrics}"
+            "consensus ingress must be counted by plane: {metrics}"
         );
     });
 }
 
 #[test_traced]
 fn continuously_ready_consensus_does_not_starve_other_planes() {
+    // Keep consensus ready for longer than a rotation across all three planes.
     const CONSENSUS_BACKLOG: u64 = 32;
     const SERVICE_BOUND: usize = 3;
 
@@ -701,6 +728,8 @@ fn continuously_ready_consensus_does_not_starve_other_planes() {
         ingress_limits.cohort_items = NonZeroUsize::new(1).unwrap();
         let committee = Committee::<FnDsa>::builder(39, 6).build();
         let epoch = committee.config.epoch();
+
+        // A consensus backlog is ready alongside one certificate and one data block.
         let consensus = (1..=CONSENSUS_BACKLOG)
             .map(|view| {
                 let message = ConsensusMessage::<FnDsa, Sha256Digest>::NoVote(
@@ -731,13 +760,14 @@ fn continuously_ready_consensus_does_not_starve_other_planes() {
             ReadyReceiver::new(certificates),
         );
 
+        // Single-artifact cohorts reach the other two planes within the service bound.
         let mut artifacts = Vec::new();
         while artifacts.len() < SERVICE_BOUND {
             let cohort = harness
                 .observations
                 .recv()
                 .await
-                .expect("ingress stays running");
+                .expect("ingress must keep running");
             artifacts.extend(
                 cohort
                     .artifacts
@@ -749,19 +779,20 @@ fn continuously_ready_consensus_does_not_starve_other_planes() {
             artifacts
                 .iter()
                 .any(|artifact| matches!(artifact, Artifact::Vqc(actual) if actual == &certificate)),
-            "certificate ingress exceeded the {SERVICE_BOUND}-selection service bound: {artifacts:?}",
+            "certificate ingress must be served within {SERVICE_BOUND} selections: {artifacts:?}",
         );
         assert!(
             artifacts.iter().any(
                 |artifact| matches!(artifact, Artifact::TransactionBlock(actual) if actual == &block)
             ),
-            "data ingress exceeded the {SERVICE_BOUND}-selection service bound: {artifacts:?}",
+            "data ingress must be served within {SERVICE_BOUND} selections: {artifacts:?}",
         );
     });
 }
 
 #[test_traced]
 fn partial_cohorts_flush_as_soon_as_credit_allows() {
+    // Only the first message is ready before the delayed backlog arrives.
     const CONSENSUS_BACKLOG: u64 = 32;
     const MAX_ITEMS_BEFORE_FLUSH: usize = 1;
 
@@ -783,6 +814,8 @@ fn partial_cohorts_flush_as_soon_as_credit_allows() {
                 )
             })
             .collect::<Vec<_>>();
+
+        // One no-vote is ready at once, and the rest arrive five milliseconds later.
         let consensus = ReadyReceiver::staged(
             context.child("staged_consensus"),
             Duration::from_millis(5),
@@ -802,10 +835,10 @@ fn partial_cohorts_flush_as_soon_as_credit_allows() {
             .observations
             .recv()
             .await
-            .expect("ingress stays running");
+            .expect("ingress must keep running");
         assert!(
             cohort.artifacts.len() <= MAX_ITEMS_BEFORE_FLUSH,
-            "a partial cohort waited for later ingress and admitted {} items",
+            "a partial cohort must flush before later ingress arrives, held {} items",
             cohort.artifacts.len(),
         );
     });
@@ -839,13 +872,14 @@ fn a_lone_data_artifact_is_forwarded_without_further_ingress() {
             .observations
             .recv()
             .await
-            .expect("ingress stays running");
+            .expect("ingress must keep running");
         assert_eq!(cohort.artifacts.len(), 1);
     });
 }
 
 #[test_traced]
 fn ingress_batches_into_full_cohorts_while_credit_is_held() {
+    // Queue enough votes to fill cohorts while the voter holds the credit.
     const CONSENSUS_BACKLOG: u64 = 32;
 
     let executor = DeterministicRunner::default();
@@ -880,25 +914,29 @@ fn ingress_batches_into_full_cohorts_while_credit_is_held() {
             .observations
             .recv()
             .await
-            .expect("ingress stays running");
-        assert_eq!(first.artifacts.len(), 1, "the first arrival flushed alone");
+            .expect("ingress must keep running");
+        assert_eq!(
+            first.artifacts.len(),
+            1,
+            "the first arrival must flush alone"
+        );
 
         // Every later arrival lands while the single credit is held, so it batches in the lanes.
         context.sleep(Duration::from_secs(1)).await;
         assert!(
             harness.observations.try_recv().is_err(),
-            "a cohort was forwarded without credit"
+            "a cohort must not be forwarded without credit"
         );
         assert!(harness.mailbox.consumed(1).accepted());
         let batched = harness
             .observations
             .recv()
             .await
-            .expect("ingress stays running");
+            .expect("ingress must keep running");
         assert_eq!(
             batched.artifacts.len(),
             ingress_limits.view_cohort_items.get(),
-            "the held backlog did not leave as a full view cohort",
+            "the held backlog must leave as a full view cohort",
         );
         assert_eq!(batched.plane, Plane::Consensus);
     });
@@ -910,6 +948,7 @@ fn rejects_malformed_and_wrong_epoch_traffic_without_blocking() {
     executor.start(|context| async move {
         let mut harness = Harness::new(&context, 32).await;
 
+        // One peer sends garbage and another a no-vote for the next epoch.
         let mut malformed = harness.sender(1, 1).await;
         malformed.send(
             Recipients::One(harness.me.clone()),
@@ -1007,7 +1046,7 @@ fn mismatched_exact_parent_forwards_no_artifacts() {
         }
         assert!(
             artifacts.is_empty(),
-            "a proposal with the wrong exact parent forwarded artifacts: {artifacts:?}",
+            "a proposal with the wrong exact parent must forward no artifacts: {artifacts:?}",
         );
     });
 }
@@ -1016,6 +1055,7 @@ fn mismatched_exact_parent_forwards_no_artifacts() {
 fn exact_proposal_capacity_rejection_forwards_neither_artifact() {
     let executor = DeterministicRunner::default();
     executor.start(|context| async move {
+        // A one-item lane cannot hold the two-artifact proposal group.
         let mut ingress_limits = IngressLimits::TEST;
         ingress_limits.lane_items = NonZeroUsize::new(1).unwrap();
         let mut harness = Harness::with_limits(&context, 38, ingress_limits).await;
@@ -1048,7 +1088,7 @@ fn exact_proposal_capacity_rejection_forwards_neither_artifact() {
         }
         assert!(
             artifacts.is_empty(),
-            "a partially admitted exact proposal forwarded artifacts: {artifacts:?}",
+            "a proposal group that overflows its lane must forward neither artifact: {artifacts:?}",
         );
     });
 }
@@ -1063,7 +1103,7 @@ fn a_relayed_da_vote_is_dropped_without_blocking_its_sender() {
             .transaction_header(ChainId::new(0), Sha256::hash(&[b"relayed share"]));
 
         // Peer two relays a share participant three signed. Honest votes are sent only by their
-        // signer, so the relayed share is dropped rather than admitted.
+        // signer, so ingress drops the relayed share.
         let mut relay = harness.sender(2, 0).await;
         relay.send(
             Recipients::One(harness.me.clone()),
@@ -1077,7 +1117,7 @@ fn a_relayed_da_vote_is_dropped_without_blocking_its_sender() {
             false,
         );
 
-        // The relaying peer is not blocked: its own share is still admitted.
+        // The relaying peer stays unblocked, so its own share is still forwarded.
         relay.send(
             Recipients::One(harness.me.clone()),
             harness
@@ -1088,7 +1128,7 @@ fn a_relayed_da_vote_is_dropped_without_blocking_its_sender() {
             false,
         );
 
-        // The signer's own copy is admitted.
+        // The signer's own copy is forwarded.
         let mut owner = harness.sender(3, 0).await;
         owner.send(
             Recipients::One(harness.me.clone()),
@@ -1107,20 +1147,20 @@ fn a_relayed_da_vote_is_dropped_without_blocking_its_sender() {
                 .filter(|artifact| matches!(artifact, Artifact::DaVote(vote) if vote.signer().get() == 3))
                 .count(),
             1,
-            "only the signer's own share is admitted",
+            "only the signer's own share must be forwarded",
         );
         assert!(
             artifacts
                 .iter()
                 .any(|artifact| matches!(artifact, Artifact::DaVote(vote) if vote.signer().get() == 2)),
-            "the relaying peer's own share is still serviced",
+            "the relaying peer's own share must still be forwarded",
         );
 
         let metrics = context.encode();
         assert_eq!(
             metric_sum(&metrics, "batcher_dropped_misattributed_total", &[]),
             1.0,
-            "the relayed share was not counted as misattributed: {metrics}"
+            "the relayed share must be counted as misattributed: {metrics}"
         );
     });
 }
@@ -1132,8 +1172,8 @@ fn saturated_observation_handoff_preserves_bounded_ingress() {
         let mut harness = Harness::new(&context, 35).await;
         let mut consensus = harness.sender(1, 1).await;
 
-        // Without consumption credits, ingress keeps bounded traffic in its lanes instead of
-        // destructively flushing more cohorts into a saturated handoff.
+        // Without consumption credits, ingress holds traffic in its bounded lanes and offers the
+        // full handoff no cohort it would drop.
         for view in 1..=200u64 {
             consensus.send(
                 Recipients::One(harness.me.clone()),
@@ -1153,15 +1193,16 @@ fn saturated_observation_handoff_preserves_bounded_ingress() {
             metrics
                 .lines()
                 .any(|line| line == "batcher_dropped_voter_cohorts_total 0"),
-            "handoff saturation dropped an admitted cohort: {metrics}"
+            "a saturated handoff must drop no cohort: {metrics}"
         );
         assert!(
             metrics
                 .lines()
                 .any(|line| line == "batcher_decoded_total{plane=\"Consensus\"} 200"),
-            "bounded lane admission stopped with the observation handoff: {metrics}"
+            "ingress must keep decoding while the observation handoff is full: {metrics}"
         );
 
+        // Returning one credit forwards another cohort.
         let first = harness.observations.recv().await.unwrap();
         assert!(!first.artifacts.is_empty());
         assert!(harness.mailbox.consumed(1).accepted());
@@ -1175,6 +1216,9 @@ fn consumption_credit_releases_multiple_cohorts() {
     DeterministicRunner::default().start(|context| async move {
         let mut harness = Harness::new(&context, 36).await;
         let mut consensus = harness.sender(1, 1).await;
+
+        // Eight no-votes use all eight credits one cohort at a time. Returning the eight credits
+        // at once lets the next round through.
         for round in 0..2 {
             for offset in 1..=8 {
                 consensus.send(

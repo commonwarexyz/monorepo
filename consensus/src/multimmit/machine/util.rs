@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Returns whether `a` and `b` have the same encoding.
 ///
-/// Artifacts hold received signatures and points lazily: comparing them as values decodes every
-/// point (a subgroup check each), while their encodings carry the received bytes unchanged. Codec
-/// encodings are canonical, so equal encodings are equal values.
+/// Artifacts hold received signatures and points lazily. Comparing them as values decodes every
+/// point with a subgroup check each, while their encodings carry the received bytes unchanged.
+/// Codec encodings are canonical, so equal encodings are equal values.
 pub(crate) fn same_encoding<T: Encode>(a: &T, b: &T) -> bool {
     a.encode_size() == b.encode_size() && a.encode() == b.encode()
 }
@@ -260,6 +260,7 @@ mod tests {
         assert_eq!(*list.upsert_min(3, Observation::new(5, 0), || "c"), "c");
         assert_eq!(*list.upsert_min(1, Observation::new(7, 0), || "a"), "a");
         assert_eq!(*list.upsert_min(2, Observation::new(5, 0), || "b"), "b");
+
         // Equal observations order by key.
         assert_eq!(keys(&list), [(2, 5, 0), (3, 5, 0), (1, 7, 0)]);
 
@@ -276,9 +277,10 @@ mod tests {
             "a"
         );
         assert_eq!(keys(&list), [(1, 4, 1), (2, 5, 0), (3, 5, 0)]);
-        let (key, first) = list.first().expect("records are held");
+        let (key, first) = list.first().expect("records must be held");
         assert_eq!((key, first.value), (1, "a"));
 
+        // Writes through the returned record persist, and removing every key empties the list.
         *list.upsert_min(3, Observation::new(5, 0), || unreachable!()) = "d";
         assert_eq!(list.remove(3).map(|record| record.value), Some("d"));
         assert!(list.remove(3).is_none());
@@ -303,6 +305,8 @@ mod tests {
     #[test]
     fn retirement_prefix_skips_the_live_suffix() {
         for live in [8, 16_384] {
+            // Draining checks only the retired keys and the first live one, while a full retain
+            // checks every key.
             let mut entries = (0..live).map(|key| (key, key)).collect::<BTreeMap<_, _>>();
             let mut expected = entries.clone();
             let mut full_checks = 0;
@@ -332,6 +336,9 @@ mod tests {
             ((View::new(1), 1), 2),
             ((View::new(u64::MAX), 0), 3),
         ]);
+
+        // Each drain removes exactly the entries at or below its view, and a repeated drain
+        // removes nothing.
         assert_eq!(
             drain_prefix(&mut entries, |(view, _)| *view <= View::zero()).count(),
             1

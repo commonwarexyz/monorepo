@@ -25,7 +25,7 @@ use commonware_p2p::Sender;
 use commonware_runtime::Supervisor as _;
 use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc};
 
-/// A result from one of the chain tasks, which share one queue to the voter.
+/// A result from one of the chain tasks. All chain tasks share one queue to the voter.
 pub(crate) enum ChainUpdate<S: Scheme, D: Digest> {
     /// An own-chain certificate from the DA recovery task.
     Recovered(DaUpdate<S, D>),
@@ -36,10 +36,10 @@ pub(crate) enum ChainUpdate<S: Scheme, D: Digest> {
 }
 
 /// Results beyond the queue's capacity are retained in arrival order, so no task blocks on the
-/// voter, but a chain's DA-vote offer replaces any offer of the same chain still retained: the
-/// machine keeps only a chain's latest offer and re-checks its generation, so a superseded offer
-/// carries nothing. Retained work is therefore at most one offer per chain plus the recovery
-/// certificates and receipts, which the recovery and receipt windows bound.
+/// voter. A chain's DA-vote offer replaces any retained offer of the same chain. The machine keeps
+/// only each chain's latest offer and re-checks its generation, so a superseded offer carries
+/// nothing. Retained work is therefore at most one offer per chain plus the recovery certificates
+/// and receipts, and the recovery and receipt windows bound those.
 impl<S: Scheme, D: Digest> mailbox::Policy for ChainUpdate<S, D> {
     type Overflow = VecDeque<Self>;
 
@@ -110,10 +110,10 @@ pub(crate) struct ChainTasks<T: VoterTypes> {
     da: Vec<DaTask<T>>,
     /// Each producer chain's plane, indexed by chain.
     planes: Vec<PlaneTask<T>>,
-    /// DA recovery certificates and every plane's DA-vote offers.
+    /// DA recovery certificates, receipts, and every plane's DA-vote offers.
     updates: Option<mailbox::Receiver<ChainUpdate<T::Scheme, DigestOf<T>>>>,
-    /// Keeps the result queue open for the voter's life, so tasks that all exit early never read
-    /// as a closed input that would stop the voter without a fatal error.
+    /// Keeps the result queue open for the voter's life, so it never reads as closed when every
+    /// task exits early. A closed input would stop the voter without a fatal error.
     _sender: Option<mailbox::Sender<ChainUpdate<T::Scheme, DigestOf<T>>>>,
 }
 
@@ -130,7 +130,7 @@ impl<T: VoterTypes> Default for ChainTasks<T> {
 }
 
 impl<T: VoterTypes> ChainTasks<T> {
-    /// Builds the tasks a validator runs under `profile`; an observer runs none.
+    /// Builds the tasks a validator runs under `profile`. An observer runs none.
     ///
     /// Every validator runs one plane per producer chain, and a producer runs one DA recovery task
     /// for its own chain.
@@ -228,7 +228,7 @@ impl<T: VoterTypes> ChainTasks<T> {
 
     /// Moves the tasks to process generation `generation`, seeded from `machine`.
     ///
-    /// The first generation starts each task; every later one reconfigures it.
+    /// The first generation starts each task, and every later one reconfigures it.
     pub(crate) fn enter(
         &mut self,
         generation: Generation,
@@ -308,8 +308,8 @@ where
 {
     /// Applies one result returned by a chain task.
     ///
-    /// Results from a superseded generation are dropped, as stale async completions are elsewhere:
-    /// a recovered certificate here, and a plane's offer by the machine's generation check.
+    /// Results from a superseded generation are dropped. This method drops stale certificates and
+    /// receipts, and the machine's generation check drops a stale DA-vote offer.
     pub(crate) fn chain_update(
         &mut self,
         update: ChainUpdate<T::Scheme, DigestOf<T>>,
@@ -388,7 +388,7 @@ mod tests {
             .map(|update| match update {
                 ChainUpdate::DaVoteReady(offer) => (offer.chain.get(), offer.ready_through.get()),
                 ChainUpdate::Recovered(_) | ChainUpdate::Receipt(_) => {
-                    unreachable!("only offers were retained")
+                    unreachable!("the overflow must retain only offers")
                 }
             })
             .collect::<Vec<_>>();

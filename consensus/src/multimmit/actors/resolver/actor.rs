@@ -56,9 +56,11 @@ use tracing::{Span, debug, error, info_span};
 
 /// The issuing context of one outstanding resolution job.
 struct Origin {
+    /// The root span that owns terminal failures from this job.
     root: Span,
-    /// The round that issued a view request; DA-certificate requests carry none.
+    /// The round that issued a view request. DA-certificate requests carry none.
     round: Option<Round>,
+    /// When the resolver accepted the job.
     started_at: SystemTime,
 }
 
@@ -140,7 +142,7 @@ pub(super) enum CodecCompletion<S: Scheme, D: Digest> {
     ///
     /// Retained proofs are shared with the serving state, while a completion hands the machine an
     /// owned proof. Copying a certificate deep-copies its transcript and signatures, so the copy
-    /// runs on the codec pool instead of the actor loop.
+    /// runs on the codec pool and keeps the actor loop free.
     Materialized {
         job: ResolutionJob,
         proof: ViewProof<S, D>,
@@ -149,11 +151,14 @@ pub(super) enum CodecCompletion<S: Scheme, D: Digest> {
 
 type CodecResult<S, D> = (Span, CodecCompletion<S, D>);
 type CodecResults<S, D> = Pool<'static, CodecResult<S, D>>;
+
 /// Jobs a retained proof completes, awaiting submission of its copy, with their issuing span.
 type PendingLocal<S, D> = BTreeMap<ResolutionJob, (Arc<ViewProof<S, D>>, Span)>;
 
-/// A panic while decoding peer input rejects that delivery. Local encoding failures
-/// propagate to the service instead.
+/// Decodes peer input on `strategy`, turning a worker panic into an unusable result.
+///
+/// A panic while decoding peer input rejects only that delivery. A panic in local codec work
+/// propagates through [`encode_local`].
 async fn decode_peer<T: Send + 'static>(
     strategy: impl Strategy,
     span: Span,
@@ -220,10 +225,13 @@ where
     D: Digest,
 {
     let (span, completion) = offload(strategy, 1, span, move |_| operation()).await;
-    (span, completion.expect("resolver codec worker panicked"))
+    (
+        span,
+        completion.expect("a resolver codec worker must not panic on local proofs"),
+    )
 }
 
-/// A peer delivery whose p2p response waits until the machine settles every job it completed.
+/// A peer delivery awaiting the first rejection or the last cancellation.
 struct Verdict {
     jobs: BTreeSet<Subscriber>,
     response: oneshot::Sender<bool>,
@@ -232,9 +240,9 @@ struct Verdict {
 /// How the machine settled a job that a peer delivery may be waiting on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
-    /// The machine retracted the job; deliveries waiting only on it settle as valid.
+    /// The machine retracted the job. Deliveries waiting only on it settle as valid.
     Cancelled,
-    /// The machine rejected the delivered proof; deliveries carrying it settle as invalid.
+    /// The machine rejected the delivered proof. Deliveries carrying it settle as invalid.
     Rejected,
 }
 
@@ -304,7 +312,7 @@ fn usable_certificate<S: Scheme, D: Digest>(
         .then_some(certificate)
 }
 
-/// Fetches and serves view proofs for one fixed epoch.
+/// Fetches and serves view proofs and DA certificates for one epoch.
 pub(crate) struct Actor<E, H, P, S, B, T>
 where
     E: Clock + Spawner + Metrics + Rng,
@@ -457,14 +465,21 @@ where
     fetcher: p2p::Mailbox<ResolverKey, P, Subscriber>,
     engine: Handle<()>,
     voter: Resolutions<S, H::Digest>,
+    /// The view proofs this node serves.
     state: State<S, H::Digest>,
     /// The durable DA certificate of each chain this node serves.
     certificates: BTreeMap<ChainId, StoredCertificate<S, H::Digest>>,
+    /// Machine jobs not yet settled, with their issuing context.
     outstanding: BTreeMap<Subscriber, Origin>,
+    /// Jobs a retained proof completes, awaiting submission of its copy.
     pending_local: PendingLocal<S, H::Digest>,
+    /// Peer deliveries awaiting the machine's verdict.
     verdicts: Verdicts,
+    /// Codec jobs in flight.
     codecs: CodecResults<S, H::Digest>,
+    /// Peer responses being encoded.
     serving: usize,
+    /// Most peer responses encoded at once.
     max_serving: usize,
     metrics: ActorMetrics,
     _hasher: PhantomData<H>,
@@ -498,7 +513,7 @@ where
                 span.in_scope(|| self.on_codec(completion));
             },
             Some(message) = self.mailbox.recv() else break => self.on_control(message),
-            // A closed query mailbox goes quiet instead of stopping the actor.
+            // A closed query mailbox goes quiet while the actor keeps running.
             query = some_or_pending(self.queries.recv()) => {
                 let Serve { view, responder } = query;
                 let _ = responder.send(self.state.proof(view));
@@ -540,8 +555,10 @@ where
         }
     }
 
-    /// Complete the subscribers that are still live after decoding. A replacement job
-    /// for the same key has a different identity and cannot inherit this delivery.
+    /// Completes the subscribers still live after decoding and registers the delivery's verdict.
+    ///
+    /// A replacement job for the same key has a different identity and cannot inherit this
+    /// delivery. An unusable value is answered as invalid at once.
     fn finish_delivery<J: Copy, V>(
         &mut self,
         values: Option<Vec<(J, V)>>,
@@ -681,8 +698,8 @@ where
 
     /// Starts one machine-issued DA-certificate request.
     ///
-    /// The request is always fetched: a node asks only for a certificate above every one it
-    /// holds, so its own retained certificate never answers it.
+    /// The request asks for a certificate above the node's durable height, so it goes directly
+    /// to peers.
     fn on_resolve_certificate(&mut self, request: CertificateRequest) {
         let job = request.job;
         let subscriber = Subscriber::Certificate(job);
@@ -792,8 +809,10 @@ where
         self.encode_response(span, operation);
     }
 
-    /// Bound peer work independently of local materialization and delivery verdicts.
-    /// Dropping an excess request lets the peer retry with another replica.
+    /// Encodes one peer response on the codec pool, within the serving limit.
+    ///
+    /// The limit bounds peer work apart from local materialization and delivery verdicts. Dropping
+    /// an excess request lets the peer retry with another replica.
     fn encode_response(
         &mut self,
         span: Span,
@@ -963,6 +982,7 @@ where
 struct Verdicts(Vec<Verdict>);
 
 impl Verdicts {
+    /// Tracks the jobs that can still reject this delivery. Accepts it immediately if none remain.
     fn register(&mut self, jobs: BTreeSet<Subscriber>, response: oneshot::Sender<bool>) {
         if jobs.is_empty() {
             response.send_lossy(true);
@@ -971,8 +991,10 @@ impl Verdicts {
         }
     }
 
-    /// A rejection invalidates every delivery carrying this job. Cancellation
-    /// succeeds only when no other job can reject the delivery.
+    /// Settles `job` in every delivery waiting on it.
+    ///
+    /// A rejection answers every delivery carrying `job` as invalid. A cancellation answers a
+    /// delivery as valid once no other job can reject it.
     fn settle(&mut self, job: Subscriber, outcome: Outcome) {
         let settled = self.0.extract_if(.., |verdict| {
             verdict.jobs.remove(&job) && (outcome == Outcome::Rejected || verdict.jobs.is_empty())

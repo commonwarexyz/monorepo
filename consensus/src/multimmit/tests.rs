@@ -1,11 +1,10 @@
 //! Deterministic multi-node Multimmit integration tests.
 //!
 //! Every scenario runs complete production engines through [`mocks::cluster::Cluster`]. Schedules
-//! are deterministic per seed; failures replay exactly.
+//! are deterministic per seed, so failures replay exactly.
 //!
-//! Protocol scenarios run on the ledger-backed [`Mock`] suite (see [`Suite`]). The cluster smoke
-//! tests and [`n7_f1_cluster_survives_crash_and_recovery`] run complete engines on every real
-//! suite.
+//! Protocol scenarios run on [`Suite`], the ledger-backed [`Mock`] suite. The cluster smoke tests
+//! and [`n7_f1_cluster_survives_crash_and_recovery`] run complete engines on every real suite.
 
 use super::{
     mocks::{
@@ -50,12 +49,13 @@ use std::{
 /// The suite protocol scenarios run on.
 ///
 /// Real signing and verification would dominate these scenarios without changing the protocol
-/// behaviour they check, and none of them asserts encoded sizes or signature semantics beyond what
+/// behavior they check, and none of them asserts encoded sizes or signature semantics beyond what
 /// [`Mock`] models.
 type Suite = Mock;
 
 #[test_traced]
 fn single_node_views_follow_the_minimum_view_duration() {
+    // Run through several minimum view durations to check the proposal cadence.
     const DURATION: Duration = Duration::from_millis(50);
     const RUN: Duration = Duration::from_secs(2);
 
@@ -73,21 +73,27 @@ fn single_node_views_follow_the_minimum_view_duration() {
         let start = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
         context.sleep(RUN).await;
         let end = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
 
         // Each view waits out the minimum duration before its proposal, and nothing else slows a
         // single node, so the views follow the duration without timing out.
         let views = end.get() - start.get();
         let most = RUN.as_millis() as u64 / DURATION.as_millis() as u64;
-        assert!(views <= most, "advanced {views} views in {RUN:?}");
-        assert!(views >= most / 2, "advanced only {views} views in {RUN:?}");
+        assert!(
+            views <= most,
+            "views must not outpace the minimum duration, advanced {views} views in {RUN:?}"
+        );
+        assert!(
+            views >= most / 2,
+            "views must keep pace with the minimum duration, advanced {views} views in {RUN:?}"
+        );
     });
 }
 
@@ -118,12 +124,15 @@ fn producer_subset_progresses_with_validator_only_nodes() {
 
         let all = cluster.all_nodes();
         for &node in &all {
-            let inspection = cluster.inspect(node).await.expect("engine remains live");
+            let inspection = cluster
+                .inspect(node)
+                .await
+                .expect("engine must remain live");
             assert_eq!(inspection.chain_progress().len(), producers.len());
             let expected = producers
                 .iter()
                 .position(|producer| usize::from(*producer) == node)
-                .map(|chain| u32::try_from(chain).expect("chain index is representable"));
+                .map(|chain| u32::try_from(chain).expect("chain index must fit u32"));
             assert_eq!(
                 inspection.producer().map(|producer| producer.chain().get()),
                 expected
@@ -133,6 +142,8 @@ fn producer_subset_progresses_with_validator_only_nodes() {
     });
 }
 
+/// Asserts that every bounded field of `inspection` stays within `profile`'s derived resource
+/// limits.
 fn assert_profile_resource_bounds(
     inspection: &Inspection<Sha256Digest>,
     profile: &Profile<Sha256Digest>,
@@ -154,7 +165,7 @@ fn assert_profile_resource_bounds(
             + inspection.ready_artifacts().len()
             + inspection.dropped_artifacts(),
         inspection.cached_artifacts(),
-        "every retained artifact has exactly one lifecycle state"
+        "every retained artifact must have exactly one lifecycle state"
     );
     assert_eq!(inspection.chain_progress().len(), profile.codec().chains());
     if let Some(producer) = inspection.producer() {
@@ -165,7 +176,7 @@ fn assert_profile_resource_bounds(
                     .protocol()
                     .chain_limits()
                     .get(producer.chain())
-                    .expect("the producer chain is in the epoch")
+                    .expect("the producer chain must be in the epoch")
                     .pipeline_window()
             )
         );
@@ -192,11 +203,14 @@ fn storage_sync_releaser_stops_across_restart() {
 fn checkpoint_compaction_soak_survives_a_bounded_restart() {
     let executor = DeterministicRunner::timed(Duration::from_secs(1800));
     executor.start(|context| async move {
+        // Exercise several checkpoint intervals and retention windows before restarting.
         const NODES: usize = 6;
         const RETENTION: u64 = 8;
         const CHECKPOINT_INTERVAL: u64 = RETENTION * 4;
         const REQUIRED_CURSOR_ADVANCE: u64 = CHECKPOINT_INTERVAL * 3;
         const REQUIRED_VIEW_ADVANCE: u64 = RETENTION * 4;
+
+        // Require progress on every chain within a bounded number of inspections.
         const BUILDS_PER_CHAIN: u64 = 4;
         const MAX_POLLS: usize = 12_000;
 
@@ -215,17 +229,18 @@ fn checkpoint_compaction_soak_survives_a_bounded_restart() {
         let all = cluster.all_nodes();
         let chains = cluster.all_chains();
         cluster.set_checkpoint_interval(
-            NonZeroU64::new(CHECKPOINT_INTERVAL).expect("checkpoint interval is non-zero"),
+            NonZeroU64::new(CHECKPOINT_INTERVAL).expect("checkpoint interval must be non-zero"),
         );
         cluster.start_all().await;
 
+        // Record each engine's starting view, journal cursor, and finality floor.
         let mut initial_views = [0u64; NODES];
         let mut initial_cursors = [0u64; NODES];
         let mut previous_views = [0u64; NODES];
         let mut previous_cursors = [0u64; NODES];
         let mut previous_finality_floors = [0u64; NODES];
         for &node in &all {
-            let inspection = cluster.inspect(node).await.expect("engine remains live");
+            let inspection = cluster.inspect(node).await.expect("engine must remain live");
             initial_views[node] = inspection.view().get();
             initial_cursors[node] = inspection.cursor().get();
             previous_views[node] = inspection.view().get();
@@ -234,14 +249,16 @@ fn checkpoint_compaction_soak_survives_a_bounded_restart() {
         }
 
         // Admit exactly four builds per producer. Consensus keeps advancing after production
-        // stops, so the remainder of the soak measures protocol and storage work rather than an
-        // unbounded synthetic workload.
+        // stops, so the rest of the soak exercises protocol and storage work under a bounded
+        // workload.
         for target in 1..=BUILDS_PER_CHAIN {
             cluster.produce_once();
             cluster.wait_produced(&all, target, Duration::from_secs(120)).await;
         }
         cluster.stop_producing();
 
+        // Poll until views, journal cursors, and finality advance and every engine has pruned its
+        // journal twice. No view, cursor, or finality floor may regress along the way.
         let mut observed_first_prune = [false; NODES];
         let mut observed_second_prune = [false; NODES];
         let mut max_finality_facts = [0usize; NODES];
@@ -253,18 +270,18 @@ fn checkpoint_compaction_soak_survives_a_bounded_restart() {
             let mut cursors_advanced = true;
             let mut chains_finalized = true;
             for &node in &all {
-                let inspection = cluster.inspect(node).await.expect("engine remains live");
+                let inspection = cluster.inspect(node).await.expect("engine must remain live");
                 let view = inspection.view().get();
                 let cursor = inspection.cursor().get();
                 let finality_floor = inspection.finality_floor().get();
-                assert!(view >= previous_views[node], "engine {node} regressed its view");
+                assert!(view >= previous_views[node], "engine {node} must not regress its view");
                 assert!(
                     cursor >= previous_cursors[node],
-                    "engine {node} regressed its journal cursor"
+                    "engine {node} must not regress its journal cursor"
                 );
                 assert!(
                     finality_floor >= previous_finality_floors[node],
-                    "engine {node} regressed its finality floor"
+                    "engine {node} must not regress its finality floor"
                 );
                 previous_views[node] = view;
                 previous_cursors[node] = cursor;
@@ -307,16 +324,17 @@ fn checkpoint_compaction_soak_survives_a_bounded_restart() {
                 break;
             }
         }
-        assert!(completed, "cluster did not complete the bounded storage soak");
+        assert!(completed, "cluster must complete the bounded storage soak");
         assert!(
             max_finality_facts.iter().all(|facts| *facts >= 2),
-            "jittered execution never exposed multiple concurrent finality facts: {max_finality_facts:?}"
+            "jittered execution must expose multiple concurrent finality facts: {max_finality_facts:?}"
         );
         for &node in &all {
             assert!(cluster.checkpoint_blobs(node).await > 0);
         }
 
-        let before = cluster.inspect(5).await.expect("engine remains live");
+        // Crash engine 5 and let its peers advance less than one retention window.
+        let before = cluster.inspect(5).await.expect("engine must remain live");
         let application = cluster.app(5).log();
         cluster.crash(5).await;
         cluster
@@ -330,33 +348,36 @@ fn checkpoint_compaction_soak_survives_a_bounded_restart() {
             let advanced = cluster
                 .inspect(node)
                 .await
-                .expect("peer remains live")
+                .expect("peer must remain live")
                 .view()
                 .get()
                 .saturating_sub(before.view().get());
             assert!(
                 advanced < RETENTION,
-                "peer {node} advanced {advanced} views during a within-retention restart"
+                "peer {node} must stay within retention during the restart, advanced {advanced} views"
             );
         }
 
+        // The restarted engine opens a new generation over the same application.
         cluster.restart(5).await;
-        let recovered = cluster.inspect(5).await.expect("engine restarts");
+        let recovered = cluster.inspect(5).await.expect("engine must restart");
         assert_eq!(recovered.generation(), Generation::new(before.generation().get() + 1));
         cluster.observe_finality(&all).await;
         assert!(Arc::ptr_eq(&application, &cluster.app(5).log()));
+
         // Recovery may discard the latest rolled section when no barrier reached it before the
-        // crash, it retains the first section the durable checkpoint does not cover, and a
-        // checkpoint published right after recovery prunes everything below the live section,
-        // whose blob only appears on its first append. The soak above already observed two
-        // completed rolls, so nothing beyond that uncovered section and the live suffix may
+        // crash, and it retains the first section the durable checkpoint does not cover. A
+        // checkpoint published right after recovery prunes everything below the live section, and
+        // the live section's blob appears only on its first append. The soak above already
+        // observed two completed rolls, so only that uncovered section and the live suffix may
         // survive the restart.
         let sections = cluster.journal_sections(5).await;
         assert!(
             sections.len() <= 2,
-            "restart retained more than the uncovered prefix and the live suffix: {sections:?}"
+            "restart must retain at most the uncovered prefix and the live suffix: {sections:?}"
         );
 
+        // Production resumes and every chain finalizes one more block.
         cluster.produce_once();
         cluster
             .wait_finalized_all(BUILDS_PER_CHAIN + 1, Duration::from_secs(360))
@@ -370,6 +391,7 @@ fn checkpoint_compaction_soak_survives_a_bounded_restart() {
 fn retained_artifacts_plateau_across_retention_windows() {
     let executor = DeterministicRunner::timed(Duration::from_secs(900));
     executor.start(|context| async move {
+        // Observe a full committee across successive view retention windows.
         const NODES: usize = 6;
         const RETENTION: u64 = 16;
         let mut cluster = Cluster::<Suite>::new(
@@ -383,7 +405,7 @@ fn retained_artifacts_plateau_across_retention_windows() {
         )
         .await;
         cluster.set_checkpoint_interval(
-            NonZeroU64::new(RETENTION * 4).expect("checkpoint interval is non-zero"),
+            NonZeroU64::new(RETENTION * 4).expect("checkpoint interval must be non-zero"),
         );
         let fixture = cluster.fixture();
         let bounds = Profile::new::<Suite>(
@@ -396,12 +418,12 @@ fn retained_artifacts_plateau_across_retention_windows() {
                 ..Tuning::default()
             },
         )
-        .expect("cluster profile is valid");
+        .expect("cluster profile must be valid");
         cluster.start_all().await;
         cluster.produce();
 
         // Advance every node past `target` while checking every variable-size Inspection field
-        // against the same profile-derived ceilings used by the engines.
+        // against the profile-derived ceilings the engines use.
         let advance_past = async |cluster: &mut Cluster<Suite>, target: u64| {
             for _ in 0..4000 {
                 cluster.refresh();
@@ -411,7 +433,7 @@ fn retained_artifacts_plateau_across_retention_windows() {
                     let inspection = cluster
                         .inspect(node)
                         .await
-                        .unwrap_or_else(|| panic!("engine {node} is still running"));
+                        .unwrap_or_else(|| panic!("engine {node} must still be running"));
                     lowest = lowest.min(inspection.view().get());
                     assert_profile_resource_bounds(&inspection, &bounds);
                 }
@@ -420,20 +442,21 @@ fn retained_artifacts_plateau_across_retention_windows() {
                         let checkpoints = cluster.checkpoint_blobs(node).await;
                         assert!(
                             (1..=2).contains(&checkpoints),
-                            "node {node} retained {checkpoints} checkpoint slots"
+                            "node {node} must retain one or two checkpoint slots, retained {checkpoints}"
                         );
+
                         // The post-checkpoint section is created lazily by its first append, so
                         // a fully covered journal may have no physical suffix.
                         let sections = cluster.journal_sections(node).await;
                         assert!(
                             sections.len() <= 2,
-                            "node {node} retained an invalid journal inventory: {sections:?}"
+                            "node {node} must retain at most two journal sections: {sections:?}"
                         );
                     }
                     return;
                 }
             }
-            panic!("cluster never advanced past view {target}");
+            panic!("cluster must advance past view {target}");
         };
 
         // Warm through the richest retained window, then keep checking the same independent
@@ -451,6 +474,7 @@ fn n7_f1_cluster_survives_crash_and_recovery() {
     executor.start(|context| async move {
         let mut cluster = Cluster::<FnDsa>::new(&context, ClusterOptions::new(81, 7)).await;
         cluster.start_all().await;
+
         // Keep production poll-driven so the prefix checker observes every bounded diagnostic
         // tail even when persistence becomes fast enough to order hundreds of blocks per tick.
         cluster.produce_every(1);
@@ -459,7 +483,7 @@ fn n7_f1_cluster_survives_crash_and_recovery() {
             .wait_finalized_all(1, Duration::from_secs(120))
             .await;
 
-        // Crash one validator uncleanly; the remaining n-1 = 6 >= n-f keep finalizing.
+        // Crash one validator uncleanly. The remaining n - 1 = 6 >= n - f keep finalizing.
         cluster.crash(6).await;
         let rest = [0usize, 1, 2, 3, 4, 5];
         cluster
@@ -475,7 +499,10 @@ fn n7_f1_cluster_survives_crash_and_recovery() {
     });
 }
 
+/// Crashes and restarts four nodes in turn under jitter, each long enough for its peers to pass
+/// its retention window, and returns the runtime's auditor state.
 fn run_hailstorm(seed: u64) -> String {
+    // Crash different validators in a fixed order while the retention window turns over.
     const NODES: usize = 6;
     const RETENTION: u64 = 4;
     const CRASHES: [usize; 4] = [5, 2, 4, 1];
@@ -506,11 +533,12 @@ fn run_hailstorm(seed: u64) -> String {
             .wait_finalized_all(finalized_height, Duration::from_secs(240))
             .await;
 
+        // Each restarted node must catch up beyond its retention window before the next crash.
         for crashed in CRASHES {
             let before = cluster
                 .inspect(crashed)
                 .await
-                .expect("engine remains live before crash");
+                .expect("engine must remain live before the crash");
             let generation = before.generation();
             let crashed_view = before.view();
             cluster.crash(crashed).await;
@@ -529,7 +557,7 @@ fn run_hailstorm(seed: u64) -> String {
             let recovered = cluster
                 .inspect(crashed)
                 .await
-                .expect("restarted engine remains live");
+                .expect("restarted engine must remain live");
             assert_eq!(
                 recovered.generation(),
                 Generation::new(generation.get() + 1)
@@ -568,7 +596,9 @@ fn hailstorm_restarts_catch_up_beyond_retention() {
 fn staggered_startup_recovers_after_initial_asynchrony() {
     let executor = DeterministicRunner::timed(Duration::from_secs(600));
     executor.start(|context| async move {
+        // Start the members of a one-fault committee at different times.
         const NODES: usize = 6;
+
         let mut cluster = Cluster::<Suite>::new(
             &context,
             ClusterOptions {
@@ -623,7 +653,7 @@ fn n11_f2_finalizes_under_partition_and_heal() {
 
         cluster.wait_finalized_all(1, Duration::from_secs(60)).await;
 
-        // Cut a two-node minority off; the nine-node majority is exactly n - f and keeps going.
+        // Cut a two-node minority off. The nine-node majority is exactly n - f and keeps going.
         let majority = [0usize, 1, 2, 3, 4, 5, 6, 7, 8];
         let minority = [9usize, 10];
         cluster.partition(&majority, &minority).await;
@@ -643,31 +673,37 @@ fn n11_f2_finalizes_under_partition_and_heal() {
     });
 }
 
+/// The validator that produces chain 5 in the isolation tests.
 const PAYMENT_PRODUCER: usize = 5;
 
+/// Asserts that no observer finalized chain 5 above `ceiling`.
 fn check_isolated_heights(heights: impl IntoIterator<Item = (usize, u64)>, ceiling: u64) {
     for (node, height) in heights {
         assert!(
             height <= ceiling,
-            "observer {node} finalized chain 5 at {height} above {ceiling}"
+            "observer {node} must not finalize chain 5 above {ceiling}, finalized {height}"
         );
     }
 }
 
 #[test]
-#[should_panic(expected = "observer 1 finalized chain 5 at 3 above 2")]
+#[should_panic(expected = "observer 1 must not finalize chain 5 above 2, finalized 3")]
 fn a_lagging_observer_cannot_hide_an_isolation_violation() {
     check_isolated_heights([(0, 0), (1, 3), (2, 2)], UNCERTIFIED_WINDOW);
 }
 
-/// Cut all incoming data-plane links to chain 5's producer while the other chains advance.
+/// Cuts every incoming data-plane link to chain 5's producer while the other chains advance, and
+/// checks that chain 5 finalizes no higher than `ceiling` and no remote DA vote reaches the
+/// producer.
 async fn finality_without_votes_at_the_producer(
     context: &deterministic::Context,
     payments: bool,
     ceiling: u64,
     timeout: Duration,
 ) {
+    // Isolate the same producer with and without payments enabled.
     const PRODUCER: usize = PAYMENT_PRODUCER;
+
     let mut options = ClusterOptions::new(94, 6);
     if payments {
         let mut limits = vec![PathLimits::new(2, 1); 6];
@@ -694,7 +730,10 @@ async fn finality_without_votes_at_the_producer(
         context.sleep(Duration::from_secs(2)).await;
         let mut heights = [0; PRODUCER];
         for &node in &others {
-            let inspection = cluster.inspect(node).await.expect("engine remains live");
+            let inspection = cluster
+                .inspect(node)
+                .await
+                .expect("engine must remain live");
             let chains = inspection.chain_progress();
             heights[node] = chains[PRODUCER].finalized().get();
             control[node] = chains[0].finalized().get();
@@ -703,7 +742,7 @@ async fn finality_without_votes_at_the_producer(
     }
     assert!(
         control.iter().all(|h| *h > 0),
-        "chain 0 stalled: {control:?}"
+        "chain 0 must progress at every observer: {control:?}"
     );
     assert!(!reporter.is_empty());
     for activity in reporter.activities() {
@@ -713,20 +752,21 @@ async fn finality_without_votes_at_the_producer(
             assert_eq!(
                 vote.signer().get() as usize,
                 PRODUCER,
-                "remote DA vote reached producer"
+                "only the producer's own DA votes must reach it"
             );
         }
     }
     cluster.observe_finality(&others).await;
 }
 
-/// A node that lost a certificate before GST, and that peers no longer send, recovers it: a
-/// validator cut off on every plane while the payment chain's producer certifies and its peers
-/// place its block, the producer then building nothing more, recovers the certificate of the
-/// placed tip once delivery recovers. No later proposal carries that certificate, since the chain
-/// no longer advances.
+/// A validator recovers a certificate it missed before GST even when no peer sends it again. The
+/// validator is cut off on every plane while the payment chain's producer certifies a block and its
+/// peers place it, and the producer then builds nothing more. Once delivery recovers, the validator
+/// recovers the certificate of the placed tip, although no later proposal carries it because the
+/// chain stops advancing.
 #[test_traced]
 fn a_validator_recovers_the_certificate_of_a_placed_payment_tip() {
+    // Let the payment producer advance while one validator misses its certificate.
     const PRODUCER: usize = PAYMENT_PRODUCER;
     const LAGGARD: usize = 0;
     let executor = DeterministicRunner::timed(Duration::from_secs(600));
@@ -765,7 +805,12 @@ fn a_validator_recovers_the_certificate_of_a_placed_payment_tip() {
         let certified = |inspection: &Inspection<Sha256Digest>| {
             inspection.chain_progress()[PRODUCER].certified()
         };
-        let behind = certified(&cluster.inspect(LAGGARD).await.expect("laggard is live"));
+        let behind = certified(
+            &cluster
+                .inspect(LAGGARD)
+                .await
+                .expect("laggard must be live"),
+        );
         assert!(
             cluster
                 .wait_until(
@@ -775,12 +820,12 @@ fn a_validator_recovers_the_certificate_of_a_placed_payment_tip() {
                     |inspection| { certified(inspection) > behind }
                 )
                 .await,
-            "peers certify the producer's next block without the laggard"
+            "peers must certify the producer's next block without the laggard"
         );
         cluster.app(PRODUCER).pause_building();
         let mut placed = Height::new(u64::MAX);
         for &node in &others {
-            let inspection = cluster.inspect(node).await.expect("peer is live");
+            let inspection = cluster.inspect(node).await.expect("peer must be live");
             placed = placed.min(certified(&inspection));
         }
 
@@ -799,18 +844,18 @@ fn a_validator_recovers_the_certificate_of_a_placed_payment_tip() {
                     |inspection| { certified(inspection) >= placed }
                 )
                 .await,
-            "the laggard recovers the certificate of the placed tip"
+            "the laggard must recover the certificate of the placed tip"
         );
     });
 }
 
 /// The pipeline window of chain 5 in [`finality_without_votes_at_the_producer`] without payment
-/// chains: how far it finalizes with no certificates at all.
+/// chains. The chain finalizes up to this height with no certificates at all.
 const UNCERTIFIED_WINDOW: u64 = 2;
 
-/// Only a payment chain's producer assembles its certificates, from the DA votes sent to it alone,
-/// so a producer that receives no vote certifies nothing and the chain, which places only
-/// certified blocks, finalizes nothing.
+/// Only a payment chain's producer assembles its certificates, from the DA votes sent to it alone.
+/// A producer that receives no vote certifies nothing, and the chain places only certified blocks,
+/// so it finalizes nothing.
 #[test_group("slow")]
 #[test_traced]
 fn payment_chain_stalls_when_its_producer_receives_no_vote() {
@@ -837,11 +882,13 @@ fn chain_without_payments_stalls_when_its_producer_receives_no_vote() {
     });
 }
 
-/// A certified-only chain, whose certificates only its producer recovers and publishes, still
-/// certifies and finalizes at every node.
+/// A certified-only chain still certifies and finalizes at every node, although only its producer
+/// recovers and publishes its certificates.
 #[test_traced]
 fn certified_only_chain_stays_live() {
+    // Run the last chain with no proposal suffix or vote extensions.
     const CHAIN: u32 = 5;
+
     let executor = DeterministicRunner::timed(Duration::from_secs(300));
     executor.start(|context| async move {
         let mut chain_limits = vec![PathLimits::new(2, 1); 6];
@@ -860,16 +907,19 @@ fn certified_only_chain_stays_live() {
         cluster
             .wait_finalized(&nodes, &[CHAIN], 4, Duration::from_secs(60))
             .await;
+
         // Without payment chains no producer forms receipts.
         assert_eq!(metric_total(&context.encode(), "receipts_total"), 0);
     });
 }
 
-/// A payment chain's producer collects `n - f` DA votes after each `n - 2f` certificate and forms
-/// receipts, while every node certifies and finalizes the chain.
+/// The producer can collect an `n - f` receipt after publishing an `n - 2f` certificate.
+/// Every node continues to finalize blocks on the payment chain.
 #[test_traced]
 fn a_payment_producer_forms_receipts() {
+    // Check receipts on the payment chain assigned to the last validator.
     const CHAIN: u32 = 5;
+
     let executor = DeterministicRunner::timed(Duration::from_secs(300));
     executor.start(|context| async move {
         let mut chain_limits = vec![PathLimits::new(2, 1); 6];
@@ -892,7 +942,7 @@ fn a_payment_producer_forms_receipts() {
         let receipts = metric_total(&context.encode(), "receipts_total");
         assert!(
             receipts >= 1,
-            "the payment producer formed {receipts} receipts"
+            "the payment producer must form receipts, formed {receipts}"
         );
     });
 }
@@ -913,7 +963,7 @@ fn stalled_producer_does_not_block_other_chains() {
                 ..Tuning::default()
             },
         )
-        .expect("cluster profile is valid");
+        .expect("cluster profile must be valid");
         cluster.start_all().await;
 
         // Producer five never returns a body. The other producers, including every scheduled
@@ -923,7 +973,7 @@ fn stalled_producer_does_not_block_other_chains() {
         let starting_view = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
         cluster
             .wait_finalized(&all, &[0, 1, 2, 3, 4], 3, Duration::from_secs(240))
@@ -937,13 +987,16 @@ fn stalled_producer_does_not_block_other_chains() {
             .await;
 
         for &node in &all {
-            let inspection = cluster.inspect(node).await.expect("engine remains live");
+            let inspection = cluster
+                .inspect(node)
+                .await
+                .expect("engine must remain live");
             assert_profile_resource_bounds(&inspection, &bounds);
             let stalled = inspection
                 .chain_progress()
                 .iter()
                 .find(|progress| progress.chain().get() == 5)
-                .expect("stalled chain is tracked");
+                .expect("stalled chain must be tracked");
             assert_eq!(stalled.known().get(), 0);
             assert_eq!(stalled.finalized().get(), 0);
         }
@@ -970,8 +1023,9 @@ fn certificate_first_delivery_preserves_other_chain_progress() {
             .await;
             cluster.set_proposal_policy(policy);
             cluster.start_all().await;
-            // Block the producer's data plane to the laggard, then relay only
-            // the certificate of the block the other validators just certified.
+
+            // Block the producer's data plane to the laggard, then relay only the certificate of
+            // the block the other validators just certified.
             cluster.block(Plane::Data, 0, 5);
             cluster.set_directed_success_rate(2, 5, 0.75).await;
             cluster.app(0).permit_builds(1);
@@ -1000,9 +1054,10 @@ fn certificate_first_delivery_preserves_other_chain_progress() {
             let reached = cluster
                 .wait_until(&[5], timeout, Duration::from_millis(10), certified)
                 .await;
-            assert!(reached, "{policy:?} did not deliver the certificate");
-            // The DA-vote watermark also advances on retirement. Check the actual
-            // application calls to distinguish certification from prior validation.
+            assert!(reached, "{policy:?} must deliver the certificate");
+
+            // The DA-vote watermark also advances on retirement. Check the actual application
+            // calls to distinguish certification from prior validation.
             assert!(cluster.app(5).log().lock().verifications.is_empty());
             let start = context.current();
             cluster.app(1).permit_builds(4);
@@ -1029,8 +1084,8 @@ fn lossy_jittered_network_converges_after_healing() {
             .wait_finalized_all(1, Duration::from_secs(120))
             .await;
 
-        // Messages are dropped and links have variable latency. This test does not script
-        // duplication, held delivery, or reordering, so it makes no claim about those faults.
+        // Messages are dropped and links have variable latency. Duplication, held delivery, and
+        // reordering are left to other scenarios.
         cluster
             .set_network_conditions(Duration::from_millis(40), Duration::from_millis(35), 0.55)
             .await;
@@ -1049,6 +1104,8 @@ fn lossy_jittered_network_converges_after_healing() {
     });
 }
 
+/// Returns whether `node` serves a proof for `view` that `accepts` approves within `rounds`
+/// polls.
 async fn wait_served(
     context: &impl commonware_runtime::Clock,
     cluster: &Cluster<Suite>,
@@ -1079,6 +1136,7 @@ fn duplicated_reordered_certificates_converge_after_healing() {
             .with_timeout(Some(Duration::from_secs(600))),
     );
     executor.start(|context| async move {
+        // Replay certificates from an extra peer to the isolated validator.
         const EXTRA: usize = 6;
         const TARGET: usize = 5;
         let mut cluster = Cluster::<Suite>::new(
@@ -1091,7 +1149,9 @@ fn duplicated_reordered_certificates_converge_after_healing() {
             },
         )
         .await;
-        // Capacity demand makes the exact future-exit prefix durable before the crash cut.
+
+        // A journal capacity of one makes the exact future-exit prefix durable before the crash
+        // cut.
         cluster.set_journal_capacity(NonZeroUsize::MIN);
         cluster.start_all().await;
         cluster.produce_once();
@@ -1104,13 +1164,14 @@ fn duplicated_reordered_certificates_converge_after_healing() {
             .await;
         cluster.stop_producing();
 
+        // Isolate the target and fabricate V-QCs for its current view and the next two.
         cluster.partition(&majority, &minority).await;
         let fixture = cluster.fixture();
         let epoch = fixture.config.epoch();
         let target_view = cluster
             .inspect(TARGET)
             .await
-            .expect("target remains live")
+            .expect("target must remain live")
             .view()
             .get();
         let current = fixture.vqc(View::new(target_view));
@@ -1120,7 +1181,7 @@ fn duplicated_reordered_certificates_converge_after_healing() {
         let recipient = Recipients::One(cluster.identity(TARGET));
 
         // Install each future exit before releasing its predecessor. The duplicate exercises
-        // idempotence while the restart proves that recovery still serves both future views.
+        // idempotence, and the restart checks that recovery serves both future views.
         for _ in 0..2 {
             let _ = sender.send(
                 recipient.clone(),
@@ -1138,7 +1199,7 @@ fn duplicated_reordered_certificates_converge_after_healing() {
                 |proof| matches!(proof, ViewProof::Vqc(proof) if proof.as_ref() == &later),
             )
             .await,
-            "target retained the later future V-QC"
+            "target must retain the later future V-QC"
         );
 
         let _ = sender.send(
@@ -1156,19 +1217,23 @@ fn duplicated_reordered_certificates_converge_after_healing() {
                 |proof| matches!(proof, ViewProof::Vqc(proof) if proof.as_ref() == &earlier),
             )
             .await,
-            "target retained the earlier future V-QC"
+            "target must retain the earlier future V-QC"
         );
 
+        // Once forwarding is durable, crash and restart the target.
         let mut durable = false;
         for _ in 0..400 {
-            let inspection = cluster.inspect(TARGET).await.expect("target remains live");
+            let inspection = cluster
+                .inspect(TARGET)
+                .await
+                .expect("target must remain live");
             if inspection.pending_barrier().is_none() {
                 durable = true;
                 break;
             }
             context.sleep(Duration::from_millis(25)).await;
         }
-        assert!(durable, "future exit forwarding becomes durable");
+        assert!(durable, "future exit forwarding must become durable");
 
         cluster.crash(TARGET).await;
         cluster.restart(TARGET).await;
@@ -1182,7 +1247,7 @@ fn duplicated_reordered_certificates_converge_after_healing() {
                 |proof| matches!(proof, ViewProof::Vqc(proof) if proof.as_ref() == &later),
             )
             .await,
-            "recovery serves the later future V-QC"
+            "recovery must serve the later future V-QC"
         );
 
         let requested = View::new(target_view + 1);
@@ -1200,7 +1265,7 @@ fn duplicated_reordered_certificates_converge_after_healing() {
                 }
             )
             .await,
-            "recovery serves the earlier future V-QC or a covering L-QC"
+            "recovery must serve the earlier future V-QC or a covering L-QC"
         );
         let _ = sender.send(
             recipient,
@@ -1221,7 +1286,7 @@ fn duplicated_reordered_certificates_converge_after_healing() {
                 },
             )
             .await,
-            "recovery serves the current V-QC or a covering L-QC"
+            "recovery must serve the current V-QC or a covering L-QC"
         );
         cluster
             .observe_finality_progress(&all, Duration::from_secs(2))
@@ -1241,7 +1306,9 @@ fn duplicated_reordered_certificates_converge_after_healing() {
 fn validator_recovers_durable_state_within_retention_window() {
     let executor = DeterministicRunner::timed(Duration::from_secs(900));
     executor.start(|context| async move {
+        // Restart the validator while its peers can still supply the missed views.
         const RETENTION: u64 = 16;
+
         let mut cluster = Cluster::<Suite>::new(
             &context,
             ClusterOptions {
@@ -1262,22 +1329,22 @@ fn validator_recovers_durable_state_within_retention_window() {
             .wait_finalized_all(1, Duration::from_secs(240))
             .await;
 
-        let before = cluster.inspect(5).await.expect("engine remains live");
+        let before = cluster.inspect(5).await.expect("engine must remain live");
         let produced_before = before.produced_blocks();
         let finalized_height_before = before
             .chain_progress()
             .iter()
             .map(|progress| progress.finalized().get())
             .min()
-            .expect("inspection covers every producer chain");
+            .expect("inspection must cover every producer chain");
         let crashed_view = before.view();
         let recovery_view = View::new(crashed_view.get() + 4);
         let application = cluster.app(5).log();
         let built_before = application.lock().built;
 
-        // This is a real restart: the validator has already built and durably authorized a signed
+        // This is a real restart. The validator has already built and durably authorized a signed
         // producer block. Its full actor tree stops before peers advance within the retained view
-        // horizon and the same storage partitions and application attachment are reopened.
+        // horizon, and then the same storage partitions and application attachment reopen.
         cluster.crash(5).await;
         cluster
             .wait_view(&peers, recovery_view, Duration::from_secs(12))
@@ -1286,24 +1353,26 @@ fn validator_recovers_durable_state_within_retention_window() {
             let view = cluster
                 .inspect(peer)
                 .await
-                .expect("peer remains live")
+                .expect("peer must remain live")
                 .view();
             let advanced = view.get().saturating_sub(crashed_view.get());
             assert!(advanced > 0 && advanced < RETENTION);
         }
 
+        // The restarted engine keeps its production state and application attachment.
         cluster.restart(5).await;
         assert!(Arc::ptr_eq(&application, &cluster.app(5).log()));
         let recovered = cluster
             .inspect(5)
             .await
-            .expect("restarted engine remains live");
+            .expect("restarted engine must remain live");
         assert_eq!(recovered.produced_blocks(), produced_before);
         cluster.observe_finality(&all).await;
         cluster
             .wait_view(&all, recovery_view, Duration::from_secs(12))
             .await;
 
+        // Production resumes on the recovered engine and finality advances.
         cluster.produce_once();
         cluster
             .wait_produced(&[5], produced_before + 1, Duration::from_secs(240))
@@ -1320,6 +1389,7 @@ fn validator_recovers_durable_state_within_retention_window() {
 fn all_validators_recover_durable_timeout_batch_before_certificate() {
     let executor = DeterministicRunner::timed(Duration::from_secs(300));
     executor.start(|context| async move {
+        // Use a peer outside the committee to witness the validators' timeout publications.
         const NODES: usize = 6;
         const EXTRA: usize = NODES;
         let stalled = View::new(1);
@@ -1349,10 +1419,12 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
         }
         cluster.await_ready(&online).await;
 
+        // Every online validator publishes a no-vote and a nullify for the stalled view, and never
+        // a vote.
         let bounds = fixture
             .codec()
             .encoded_bounds::<Suite, Sha256Digest>()
-            .expect("wire bounds are valid");
+            .expect("wire bounds must be valid");
         let wire = EnvelopeConfig {
             max_frame_bytes: bounds.max_consensus_frame_bytes(),
             epoch: fixture.config.epoch(),
@@ -1362,7 +1434,7 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
         let mut nullifiers = BTreeSet::new();
         for _ in 0..1000 {
             let (sender, message) = select! {
-                message = egress.recv() => message.expect("timeout publication remains observable"),
+                message = egress.recv() => message.expect("timeout publication must remain observable"),
                 () = context.sleep(Duration::from_millis(10)) => {
                     if novoters.len() == online.len() && nullifiers.len() == online.len() {
                         break;
@@ -1372,7 +1444,7 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
             };
             let message =
                 Envelope::<ConsensusMessage<Suite, Sha256Digest>>::decode_cfg(message, &wire)
-                    .expect("engine emits canonical consensus traffic")
+                    .expect("engine must emit canonical consensus traffic")
                     .into_payload();
             match message {
                 ConsensusMessage::NoVote(novote) if novote.round().view() == stalled => {
@@ -1392,7 +1464,7 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
                     nullifiers.insert(sender);
                 }
                 ConsensusMessage::Vote(vote) if vote.round().view() == stalled => {
-                    panic!("validator voted after durably choosing novote in view 1")
+                    panic!("a validator that durably chose novote in view 1 must not vote")
                 }
                 _ => {}
             }
@@ -1403,9 +1475,10 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
         assert_eq!(novoters.len(), online.len());
         assert_eq!(nullifiers.len(), online.len());
 
+        // Each validator holds its durable timeout batch and no exit proof, then crashes.
         let mut generations = BTreeMap::new();
         for &node in &online {
-            let inspection = cluster.inspect(node).await.expect("engine remains live");
+            let inspection = cluster.inspect(node).await.expect("engine must remain live");
             assert_eq!(inspection.view(), stalled);
             assert_eq!(inspection.local_artifacts(), 2);
             assert!(inspection.pending_barrier().is_none());
@@ -1416,24 +1489,26 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
             cluster.crash(node).await;
         }
 
+        // Restart on a healthy network. Each recovered engine opens a new generation.
         cluster
             .set_network_conditions(Duration::from_millis(2), Duration::ZERO, 1.0)
             .await;
         for &node in &online {
             cluster.restart(node).await;
-            let recovered = cluster.inspect(node).await.expect("engine restarts");
+            let recovered = cluster.inspect(node).await.expect("engine must restart");
             assert_eq!(
                 recovered.generation(),
                 Generation::new(generations[&node].get() + 1)
             );
         }
 
+        // The recovered timeout batches must exit view 1.
         let mut exited = false;
         for _ in 0..1000 {
             context.sleep(Duration::from_millis(10)).await;
             exited = true;
             for &node in &online {
-                let inspection = cluster.inspect(node).await.expect("engine remains live");
+                let inspection = cluster.inspect(node).await.expect("engine must remain live");
                 exited &= inspection.view() > stalled;
             }
             if exited {
@@ -1443,7 +1518,7 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
         if !exited {
             let mut stalled = Vec::new();
             for &node in &online {
-                let inspection = cluster.inspect(node).await.expect("engine remains live");
+                let inspection = cluster.inspect(node).await.expect("engine must remain live");
                 stalled.push((
                     node,
                     inspection.view(),
@@ -1454,9 +1529,10 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
                     inspection.outbox().len(),
                 ));
             }
-            panic!("recovered timeout batches did not exit view 1: {stalled:?}");
+            panic!("recovered timeout batches must exit view 1: {stalled:?}");
         }
 
+        // Every validator then serves an exit proof for view 1.
         for &node in &online {
             let mut retained = None;
             for _ in 0..100 {
@@ -1467,7 +1543,7 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
                 context.sleep(Duration::from_millis(10)).await;
             }
             match retained
-                .expect("engine retains evidence for the recovered view")
+                .expect("engine must retain evidence for the recovered view")
                 .as_ref()
             {
                 ViewProof::Nullification(proof) => {
@@ -1490,10 +1566,14 @@ fn all_validators_recover_durable_timeout_batch_before_certificate() {
 fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstrap() {
     let executor = DeterministicRunner::timed(Duration::from_secs(900));
     executor.start(|context| async move {
+        // Keep one validator offline for longer than the view retention window.
         const NODES: usize = 6;
         const OFFLINE: usize = NODES - 1;
         const RETENTION: u64 = 4;
+
+        // Let the online validators checkpoint while the missing validator falls behind.
         const CHECKPOINT_INTERVAL: u64 = 64;
+
         let peers = [0usize, 1, 2, 3, 4];
 
         let mut old = Cluster::<Suite>::new(
@@ -1512,9 +1592,10 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
         old.wait_finalized_all(1, Duration::from_secs(240)).await;
         old.stop_producing();
 
+        // Record the offline validator's durable progress before it crashes.
         let old_epoch = old.fixture().config.epoch();
         let old_identities = old.identities();
-        let before = old.inspect(OFFLINE).await.expect("engine remains live");
+        let before = old.inspect(OFFLINE).await.expect("engine must remain live");
         let stopped_view = before.view();
         let stopped_finality_floor = before.finality_floor();
         let produced_before = before.produced_blocks();
@@ -1523,7 +1604,7 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
             .iter()
             .map(|progress| progress.finalized().get())
             .min()
-            .expect("inspection covers every producer chain");
+            .expect("inspection must cover every producer chain");
         assert!(
             before
                 .chain_progress()
@@ -1534,8 +1615,8 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
         let application = old.app(OFFLINE).log();
         let built_before = application.lock().built;
 
-        // With n=6 and f=1, the remaining n-f validators can advance beyond the offline
-        // validator's retained recovery horizon without any greater-than-f execution.
+        // With n=6 and f=1, the remaining n - f validators can advance beyond the offline
+        // validator's retained recovery horizon with no more than f validators faulty.
         old.crash(OFFLINE).await;
         let view = stopped_view;
         for peer in peers {
@@ -1546,7 +1627,7 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
                     ViewProof::Lqc(proof) => proof.view() >= stopped_view,
                 })
                 .await,
-                "peer {peer} initially serves the stopped view"
+                "peer {peer} must initially serve the stopped view"
             );
         }
 
@@ -1554,7 +1635,7 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
         old.wait_view(&peers, beyond_retention, Duration::from_secs(24))
             .await;
         for peer in peers {
-            let inspection = old.inspect(peer).await.expect("peer remains live");
+            let inspection = old.inspect(peer).await.expect("peer must remain live");
             assert!(inspection.retired_view() >= stopped_view);
         }
 
@@ -1564,16 +1645,17 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
                     matches!(proof, ViewProof::Lqc(proof) if proof.view() >= stopped_view)
                 })
                 .await,
-                "peer {peer} does not serve an L-QC covering the retired view"
+                "peer {peer} must serve an L-QC covering the retired view"
             );
             old.block(Plane::Certificates, peer, OFFLINE);
         }
 
+        // With direct certificates blocked, the restarted engine resumes from a covering L-QC.
         old.restart(OFFLINE).await;
         let recovered = old
             .inspect(OFFLINE)
             .await
-            .expect("same-epoch engine recovers");
+            .expect("same-epoch engine must recover");
         assert_eq!(recovered.epoch(), old_epoch);
         assert!(recovered.view() >= stopped_view);
         assert_eq!(recovered.produced_blocks(), produced_before);
@@ -1585,11 +1667,11 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
         let resumed = old
             .inspect(OFFLINE)
             .await
-            .expect("same-epoch engine remains live");
+            .expect("same-epoch engine must remain live");
         assert!(resumed.view() > stopped_view);
         assert!(
             resumed.finality_floor() > stopped_finality_floor,
-            "L-QC did not advance the finality floor"
+            "the L-QC must advance the finality floor"
         );
         assert_eq!(resumed.produced_blocks(), produced_before);
         assert_eq!(application.lock().built, built_before);
@@ -1613,6 +1695,7 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
         }
         drop(old);
 
+        // A fresh committee in a new epoch starts from empty state.
         let mut new = Cluster::<Suite>::new(
             &context,
             ClusterOptions {
@@ -1633,7 +1716,10 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
         new.partition(left, right).await;
         new.start_all().await;
         for &node in &all {
-            let inspection = new.inspect(node).await.expect("new engine remains live");
+            let inspection = new
+                .inspect(node)
+                .await
+                .expect("new engine must remain live");
             assert_eq!(inspection.epoch(), new_epoch);
             assert_eq!(inspection.finality_floor(), View::zero());
             assert_eq!(inspection.produced_blocks(), 0);
@@ -1656,6 +1742,7 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
 fn resolver_recovers_exact_view_proof_after_rearmed_restart() {
     let executor = DeterministicRunner::timed(Duration::from_secs(600));
     executor.start(|context| async move {
+        // An extra peer gives the server a proof the target must fetch after restarting.
         const SERVER: usize = 0;
         const TARGET: usize = 5;
         const EXTRA: usize = 6;
@@ -1674,7 +1761,11 @@ fn resolver_recovers_exact_view_proof_after_rearmed_restart() {
         cluster.set_node_success_rate(TARGET, 0.0).await;
         cluster.block(Plane::Certificates, SERVER, TARGET);
 
-        let before = cluster.inspect(TARGET).await.expect("engine remains live");
+        // The server retains a V-QC for the target's current view while the target hears nothing.
+        let before = cluster
+            .inspect(TARGET)
+            .await
+            .expect("engine must remain live");
         let crashed_view = before.view();
         let finality_floor_before = before.finality_floor();
         let key = crashed_view;
@@ -1692,16 +1783,17 @@ fn resolver_recovers_exact_view_proof_after_rearmed_restart() {
                 matches!(proof, ViewProof::Vqc(proof) if proof.as_ref() == &certificate)
             })
             .await,
-            "serving engine retained the exact view proof"
+            "serving engine must retain the exact view proof"
         );
 
+        // After a restart the target lacks the proof while delivery stays cut.
         cluster.crash(TARGET).await;
         cluster.restart(TARGET).await;
         assert_eq!(
             cluster
                 .inspect(TARGET)
                 .await
-                .expect("restarted engine remains live")
+                .expect("restarted engine must remain live")
                 .finality_floor(),
             finality_floor_before
         );
@@ -1710,26 +1802,28 @@ fn resolver_recovers_exact_view_proof_after_rearmed_restart() {
             context.sleep(Duration::from_millis(25)).await;
         }
 
+        // Once healed, the target recovers the exact proof and leaves the view without moving its
+        // finality floor.
         cluster.heal_node(TARGET).await;
         assert!(
             wait_served(&context, &cluster, TARGET, key, 800, |proof| {
                 matches!(proof, ViewProof::Vqc(proof) if proof.as_ref() == &certificate)
             })
             .await,
-            "restart recovers the exact requested view proof"
+            "restart must recover the exact requested view proof"
         );
         for _ in 0..400 {
             let recovered = cluster
                 .inspect(TARGET)
                 .await
-                .expect("restarted engine remains live");
+                .expect("restarted engine must remain live");
             if recovered.view() > crashed_view {
                 assert_eq!(recovered.finality_floor(), finality_floor_before);
                 return;
             }
             context.sleep(Duration::from_millis(25)).await;
         }
-        panic!("recovered exact view proof did not advance the restarted engine");
+        panic!("recovered exact view proof must advance the restarted engine");
     });
 }
 
@@ -1737,6 +1831,7 @@ fn resolver_recovers_exact_view_proof_after_rearmed_restart() {
 fn authenticated_flood_services_engine_control_and_every_da_chain() {
     let executor = DeterministicRunner::timed(Duration::from_secs(600));
     executor.start(|context| async move {
+        // Run two validators and use a separate authenticated peer to flood the target.
         const SERVER: usize = 0;
         const TARGET: usize = 5;
         const EXTRA: usize = 6;
@@ -1761,8 +1856,9 @@ fn authenticated_flood_services_engine_control_and_every_da_chain() {
 
         let fixture = cluster.fixture();
         let epoch = fixture.config.epoch();
-        let before = cluster.inspect(TARGET).await.expect("target is live");
+        let before = cluster.inspect(TARGET).await.expect("target must be live");
 
+        // Flood the target with every remote chain's canonical blocks up to the pipeline depth.
         let (mut data, _) = cluster.tap(EXTRA, 0).await;
         let target = cluster.identity(TARGET);
         let mut flood = Vec::new();
@@ -1795,12 +1891,14 @@ fn authenticated_flood_services_engine_control_and_every_da_chain() {
                 }
             });
 
+        // Under the flood the target must still produce, persist, validate every remote chain, and
+        // service its view timer.
         let timeout_before = metric_total(&context.encode(), "voter_view_timeouts_total");
         cluster.produce();
 
         let mut serviced = false;
         for _ in 0..400 {
-            let inspection = cluster.inspect(TARGET).await.expect("target is live");
+            let inspection = cluster.inspect(TARGET).await.expect("target must be live");
             let remote_chains_validated = inspection.chain_progress()[..5]
                 .iter()
                 .all(|chain| chain.known().get() >= 1);
@@ -1816,12 +1914,13 @@ fn authenticated_flood_services_engine_control_and_every_da_chain() {
             }
             context.sleep(Duration::from_millis(10)).await;
         }
-        assert!(serviced, "flood starved an Engine service class");
+        assert!(serviced, "flood must not starve any engine service class");
         assert!(
             cluster.blocked_peers().await.is_empty(),
             "canonical authenticated traffic must not trigger peer blocking"
         );
 
+        // Restore delivery and start the rest of the committee so every node finalizes.
         for peer in 0..6 {
             if peer != TARGET {
                 cluster.set_directed_success_rate(peer, TARGET, 1.0).await;
@@ -1832,7 +1931,7 @@ fn authenticated_flood_services_engine_control_and_every_da_chain() {
             cluster.start_one(node).await;
         }
         cluster.await_ready(&[1, 2, 3, 4]).await;
-        flood_task.await.expect("bounded flood task completes");
+        flood_task.await.expect("bounded flood task must complete");
 
         cluster
             .wait_finalized_all(1, Duration::from_secs(240))
@@ -1846,18 +1945,18 @@ fn authenticated_flood_services_engine_control_and_every_da_chain() {
 fn finality_keeps_pace_with_production() {
     let executor = DeterministicRunner::timed(Duration::from_secs(900));
     executor.start(|context| async move {
+        // Sample every node several times per window and compare successive windows.
         const NODES: usize = 6;
         const WINDOWS: usize = 5;
         const POLLS: usize = 10;
 
-        // Deployment-shaped links: real one-way latency and a per-plane rate limit. Multimmit
-        // exits a view as soon as its V-QC forms, so its message rate follows the network rather
-        // than a timer, and both of these bound how fast finality can advance.
+        // Model both link delay and a rate limit on each plane. A V-QC can end the view
+        // immediately, so both limits affect how quickly finality can advance.
         let mut cluster = Cluster::<Suite>::new(
             &context,
             ClusterOptions {
                 quota: Quota::per_second(
-                    NonZeroU32::new(1024).expect("quota is non-zero"),
+                    NonZeroU32::new(1024).expect("quota must be non-zero"),
                 ),
                 latency: Duration::from_millis(25),
                 jitter: Duration::from_millis(25),
@@ -1870,7 +1969,7 @@ fn finality_keeps_pace_with_production() {
         cluster.start_all().await;
         cluster.produce_every(1);
 
-        // A node that keeps producing while finality stalls looks alive from the outside: its own
+        // A node that keeps producing while finality stalls looks alive from the outside. Its own
         // chain grows, its logs move, and nothing fails. Every window here therefore measures
         // finality progress, not liveness of the producers.
         let all = cluster.all_nodes();
@@ -1885,7 +1984,7 @@ fn finality_keeps_pace_with_production() {
                 let inspection = cluster
                     .inspect(node)
                     .await
-                    .unwrap_or_else(|| panic!("engine {node} is still running in window {window}"));
+                    .unwrap_or_else(|| panic!("engine {node} must still be running in window {window}"));
                 let finality_floor = inspection.finality_floor().get();
                 let progress = inspection
                     .chain_progress()
@@ -1905,7 +2004,7 @@ fn finality_keeps_pace_with_production() {
                 assert_eq!(
                     progress.len(),
                     NODES,
-                    "node {node} does not track every chain: {progress:?}"
+                    "node {node} must track every chain: {progress:?}"
                 );
                 if window == 0 {
                     previous_finality_floors[node] = finality_floor;
@@ -1915,20 +2014,20 @@ fn finality_keeps_pace_with_production() {
 
                 assert!(
                     finality_floor > previous_finality_floors[node],
-                    "node {node} advanced no finality floor in window {window}: floor={finality_floor} view={} produced={} resolutions={} progress={progress:?}",
+                    "node {node} must advance its finality floor in window {window}: floor={finality_floor} view={} produced={} resolutions={} progress={progress:?}",
                     inspection.view().get(),
                     inspection.produced_blocks(),
                     inspection.resolution_jobs(),
                 );
                 previous_finality_floors[node] = finality_floor;
 
-                // Sustained operation, not a single round: every producer chain must keep
-                // extending, not just the ones whose producer happens to lead often.
+                // Every producer chain must keep extending in every window, including chains whose
+                // producer rarely leads.
                 for (chain, (_, _, finalized)) in &progress {
                     let previous_finalized = previous_progress[node][chain].2;
                     assert!(
                         *finalized > previous_finalized,
-                        "node {node} finalized nothing from chain {chain} in window {window}: previous={previous_finalized} current={finalized} view={} floor={finality_floor} progress={progress:?}",
+                        "node {node} must finalize from chain {chain} in window {window}: previous={previous_finalized} current={finalized} view={} floor={finality_floor} progress={progress:?}",
                         inspection.view().get(),
                     );
                 }
@@ -1938,7 +2037,7 @@ fn finality_keeps_pace_with_production() {
                         progress
                             .values()
                             .all(|(_, _, finalized)| *finalized >= 2),
-                        "node {node} has a chain that stopped extending: {progress:?}"
+                        "every chain at node {node} must keep extending: {progress:?}"
                     );
                 }
 
@@ -1949,7 +2048,7 @@ fn finality_keeps_pace_with_production() {
                 let produced = inspection.produced_blocks();
                 assert!(
                     produced.saturating_sub(certified) <= 2,
-                    "node {node} produced {produced} but its chain is only certified to {certified}: view={} floor={finality_floor} progress={progress:?}",
+                    "node {node} must stay within the pipeline depth of its certified height, produced {produced} certified {certified}: view={} floor={finality_floor} progress={progress:?}",
                     inspection.view().get(),
                 );
             }
@@ -1960,8 +2059,8 @@ fn finality_keeps_pace_with_production() {
 
 #[test_traced]
 fn seed_swept_jittered_cluster_stays_live() {
-    // Vary the runtime schedule as well as link delivery so the sweep covers distinct completion
-    // orders rather than distinct committee keys under one schedule.
+    // Vary the runtime schedule as well as link delivery, with one committee across seeds, so the
+    // sweep covers distinct completion orders.
     for seed in 0..8u64 {
         let executor = DeterministicRunner::new(
             DeterministicConfig::new()
@@ -1990,7 +2089,7 @@ fn seed_swept_jittered_cluster_stays_live() {
                     ..Tuning::default()
                 },
             )
-            .expect("cluster profile is valid");
+            .expect("cluster profile must be valid");
             cluster.start_all().await;
             cluster.produce();
             cluster
@@ -1998,7 +2097,10 @@ fn seed_swept_jittered_cluster_stays_live() {
                 .await;
             let all = cluster.all_nodes();
             for &node in &all {
-                let inspection = cluster.inspect(node).await.expect("engine remains live");
+                let inspection = cluster
+                    .inspect(node)
+                    .await
+                    .expect("engine must remain live");
                 assert_profile_resource_bounds(&inspection, &bounds);
             }
             cluster.observe_finality(&all).await;
@@ -2049,7 +2151,7 @@ fn larger_smoke_topology_reaches_finality() {
 fn three_sequential_committees_rotate() {
     let executor = DeterministicRunner::timed(Duration::from_secs(1800));
     executor.start(|context| async move {
-        // Rotation is external: each committee is one complete cluster that makes durable
+        // Rotation is external. Each committee is one complete cluster that makes durable
         // progress on its own epoch label and partitions, and is then stopped by the deployment
         // before the next one starts.
         for epoch_index in 0..3u64 {
@@ -2073,10 +2175,9 @@ fn three_sequential_committees_rotate() {
 #[test_group("slow")]
 #[test_traced]
 fn node_with_hung_verifications_keeps_following_finality() {
-    // Reproduces the n=50 straggler wedge: application verifications that never
-    // resolve (bodies the network no longer serves) must not consume the node's
-    // ingress. The node must keep observing certificates, follow the finality
-    // frontier past its stuck views, and retire the dead work.
+    // Application verifications that never resolve, such as bodies the network no longer serves,
+    // must not consume the node's ingress. The node must keep observing certificates, follow the
+    // finality frontier past its stuck views, and retire the dead work.
     let executor = DeterministicRunner::timed(Duration::from_secs(1800));
     executor.start(|context| async move {
         let mut cluster = Cluster::<Suite>::new(
@@ -2087,26 +2188,25 @@ fn node_with_hung_verifications_keeps_following_finality() {
             },
         )
         .await;
-        cluster.set_checkpoint_interval(NonZeroU64::new(32).expect("non-zero"));
+        cluster.set_checkpoint_interval(NonZeroU64::new(32).expect("checkpoint interval must be non-zero"));
         cluster.start_all().await;
         cluster.produce_every(10);
 
         let all = cluster.all_nodes();
         cluster.wait_finalized_all(1, Duration::from_secs(60)).await;
 
-        // Every future verification on node 5 hangs, exactly like a block body
-        // the rest of the network has already evicted. Chain 5 is node 5's own
-        // producer chain, so its production may stall; every other chain and
-        // node 5's followership must be unaffected.
+        // Every future verification on node 5 hangs, like a block body the rest of the network has
+        // already evicted. Chain 5 is node 5's own producer chain, so its production may stall.
+        // Every other chain and node 5's followership must be unaffected.
         let _held = cluster.app(5).gate_verifications(512);
 
-        // The cluster keeps finalizing; node 5 must keep following views and the
-        // finality floor on certificate evidence alone, through several of its
-        // own checkpoint cadences and past its view-retention window.
+        // The cluster keeps finalizing, and node 5 must keep following views and the finality floor
+        // on certificate evidence alone, through several of its own checkpoint cadences and past
+        // its view-retention window.
         let held = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
         let target = View::new(held.get() + 128);
         cluster
@@ -2126,11 +2226,11 @@ fn node_with_hung_verifications_keeps_following_finality() {
         let floor = cluster
             .inspect(5)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .finality_floor();
         assert!(
             floor.get() + 64 >= target.get(),
-            "node 5 finality floor {floor} fell behind the cluster at view {target}"
+            "node 5 finality floor {floor} must stay within 64 views of the cluster at view {target}"
         );
     });
 }
@@ -2152,7 +2252,9 @@ fn late_first_start_catches_up_beyond_retention() {
             producers,
         )
         .await;
-        cluster.set_checkpoint_interval(NonZeroU64::new(32).expect("non-zero"));
+        cluster.set_checkpoint_interval(
+            NonZeroU64::new(32).expect("checkpoint interval must be non-zero"),
+        );
         for index in 0..6 {
             cluster.start_one(index).await;
         }
@@ -2166,7 +2268,7 @@ fn late_first_start_catches_up_beyond_retention() {
         let held = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
         cluster
             .wait_view(
@@ -2182,7 +2284,7 @@ fn late_first_start_catches_up_beyond_retention() {
         let target = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
         cluster
             .wait_view(&all, target, Duration::from_secs(96))
@@ -2210,7 +2312,9 @@ fn early_crash_long_gap_restart_catches_up() {
             producers,
         )
         .await;
-        cluster.set_checkpoint_interval(NonZeroU64::new(32).expect("non-zero"));
+        cluster.set_checkpoint_interval(
+            NonZeroU64::new(32).expect("checkpoint interval must be non-zero"),
+        );
         cluster.start_all().await;
         cluster.produce_every(10);
 
@@ -2222,7 +2326,7 @@ fn early_crash_long_gap_restart_catches_up() {
         let held = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
         cluster
             .wait_view(&rest, View::new(held.get() + 128), Duration::from_secs(96))
@@ -2232,7 +2336,7 @@ fn early_crash_long_gap_restart_catches_up() {
         let target = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
         cluster
             .wait_view(&all, target, Duration::from_secs(96))
@@ -2246,9 +2350,8 @@ fn early_crash_long_gap_restart_catches_up() {
 #[test_group("slow")]
 #[test_traced]
 fn stranded_follower_with_hung_verifications_rejoins() {
-    // The production wedge shape: a validator falls behind while its remaining
-    // verifications hang, then the network heals. It must jump forward on the
-    // newer certificates rather than wait on work nobody can complete.
+    // A validator falls behind with verifications that never finish. Once the network heals,
+    // newer certificates must let it catch up while those jobs are still pending.
     let executor = DeterministicRunner::timed(Duration::from_secs(1800));
     executor.start(|context| async move {
         let producers = (0..4).map(Participant::new).collect::<Vec<_>>();
@@ -2261,7 +2364,9 @@ fn stranded_follower_with_hung_verifications_rejoins() {
             producers,
         )
         .await;
-        cluster.set_checkpoint_interval(NonZeroU64::new(32).expect("non-zero"));
+        cluster.set_checkpoint_interval(
+            NonZeroU64::new(32).expect("checkpoint interval must be non-zero"),
+        );
         cluster.start_all().await;
         cluster.produce_every(10);
 
@@ -2269,14 +2374,14 @@ fn stranded_follower_with_hung_verifications_rejoins() {
         let majority = [0usize, 1, 2, 3, 4, 5];
         cluster.wait_finalized_all(1, Duration::from_secs(60)).await;
 
-        // Node 6 falls silent mid-flight with hung verifications, exactly like a
-        // node whose peers evicted the bodies it still waits on.
+        // Node 6 falls silent mid-flight with hung verifications, like a node whose peers evicted
+        // the bodies it still waits on.
         let _held = cluster.app(6).gate_verifications(512);
         cluster.partition(&majority, &[6]).await;
         let held = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
         cluster
             .wait_view(
@@ -2290,7 +2395,7 @@ fn stranded_follower_with_hung_verifications_rejoins() {
         let target = cluster
             .inspect(0)
             .await
-            .expect("engine remains live")
+            .expect("engine must remain live")
             .view();
         cluster
             .wait_view(&all, target, Duration::from_secs(96))
@@ -2301,10 +2406,8 @@ fn stranded_follower_with_hung_verifications_rejoins() {
     });
 }
 
-// The gated tails cover the two application arcs the engine drives: local block production, and
-// network observation through DA-vote signing. Each limit sits a few histogram buckets above the
-// slowest profile's reproducible baseline, which leaves deterministic scheduling headroom while
-// still failing on a regression.
+// Bound the upper percentiles of local build time and the time from observing a remote block
+// to signing its DA vote. Both profiles use the same limits, with room for scheduling delay.
 const BUILD_P95_LIMIT: Duration = Duration::from_millis(5);
 const BUILD_P99_LIMIT: Duration = Duration::from_millis(5);
 const DA_VOTE_P95_LIMIT: Duration = Duration::from_millis(60);
@@ -2319,20 +2422,32 @@ fn engine_profile_latency_stays_within_gates() {
         assert!(report.workload_views >= ENGINE_VIEW_ADVANCE);
         assert!(report.build_samples >= 100);
         assert!(report.da_vote_samples >= 50);
-        assert!(report.build_p95 <= BUILD_P95_LIMIT, "{report:?}");
-        assert!(report.build_p99 <= BUILD_P99_LIMIT, "{report:?}");
-        assert!(report.da_vote_p95 <= DA_VOTE_P95_LIMIT, "{report:?}");
-        assert!(report.da_vote_p99 <= DA_VOTE_P99_LIMIT, "{report:?}");
+        assert!(
+            report.build_p95 <= BUILD_P95_LIMIT,
+            "build p95 must stay within its gate: {report:?}"
+        );
+        assert!(
+            report.build_p99 <= BUILD_P99_LIMIT,
+            "build p99 must stay within its gate: {report:?}"
+        );
+        assert!(
+            report.da_vote_p95 <= DA_VOTE_P95_LIMIT,
+            "DA-vote p95 must stay within its gate: {report:?}"
+        );
+        assert!(
+            report.da_vote_p99 <= DA_VOTE_P99_LIMIT,
+            "DA-vote p99 must stay within its gate: {report:?}"
+        );
     }
 }
 
-/// A minority that alone leads stalls while the majority nullifies every view. The majority's own
-/// messages for nullified views retire with each exit instead of with the retention window, and
-/// after healing the minority catches up through the nullified views and finality resumes.
+/// With every leader on the minority side, the majority nullifies each view and retires its
+/// messages on exit. When the network heals, the minority catches up and finality resumes.
 #[test_traced]
 fn nullified_views_retire_own_messages_and_heal() {
     /// Views the majority nullifies while partitioned, within the retention window.
     const GAP: u64 = 30;
+
     /// Most outstanding publications a majority node may hold after the gap. Without retirement
     /// on nullification, each nullified view leaves its messages queued and the outbox exceeds
     /// the gap.
@@ -2378,7 +2493,7 @@ fn nullified_views_retire_own_messages_and_heal() {
             if majority.contains(&node) {
                 assert!(
                     inspection.outbox_len() <= MAX_OUTBOX,
-                    "node {node} holds {} publications after {GAP} nullified views",
+                    "node {node} must hold at most {MAX_OUTBOX} publications after {GAP} nullified views, holds {}",
                     inspection.outbox_len()
                 );
             }

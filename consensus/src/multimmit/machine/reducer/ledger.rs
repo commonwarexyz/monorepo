@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 /// reservations derived from it.
 ///
 /// The ledgers are derived from the state and kept in step with every applied transition, so
-/// occupancy and horizon checks read them in O(1) instead of re-deriving them from the state.
+/// occupancy and horizon checks read them in O(1) without walking the state.
 pub(crate) struct DurableLedger<S: Scheme, D: Digest> {
     /// The durable state as of the newest staged event.
     pub(in crate::multimmit::machine) state: DurableState<S, D>,
@@ -23,15 +23,15 @@ pub(crate) struct DurableLedger<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) artifact_references: BTreeMap<ArtifactId<D>, usize>,
     /// Artifact identifiers carried by every live outbox effect.
     ///
-    /// An identifier hashes the full encoded artifact, so each effect's set is computed once at
-    /// admission and reused for release and occupancy accounting instead of re-hashing multi-
-    /// kilobyte certificates on every durable transition.
+    /// An identifier hashes the full encoded artifact. Each effect's set is computed once at
+    /// admission, so release and occupancy accounting can skip hashing its certificates again on
+    /// every durable transition.
     pub(in crate::multimmit::machine) effect_ids: BTreeMap<EffectId, Vec<ArtifactId<D>>>,
     /// Artifacts the durable signing reservations promise.
     pub(in crate::multimmit::machine) signing_reservations: usize,
     /// Per-chain durable safe ordered heights derived from genesis and `state.signing_floor`.
     pub(in crate::multimmit::machine) safe_ordered_heights: Vec<Height>,
-    /// At least one ordinary chain has reached its signing or production horizon.
+    /// Set while at least one ordinary chain has reached its signing or production horizon.
     pub(in crate::multimmit::machine) carry_full: bool,
 }
 

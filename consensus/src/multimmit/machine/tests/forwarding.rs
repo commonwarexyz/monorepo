@@ -47,6 +47,7 @@ fn local_vqc_survives_a_crash_before_forwarding() {
     );
     machine.verify(&proposal, true, Until::CursorAdvance);
 
+    // The view-one messages are observed before three nullify shares for the same view.
     let messages = [
         ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
         ViewMessage::Vote(view_vote(&machine, &proposed, 1)),
@@ -80,6 +81,7 @@ fn local_vqc_survives_a_crash_before_forwarding() {
         panic!("nullify shares must be verified together");
     };
 
+    // The later nullify shares complete first and request no nullification recovery.
     let later_completed = machine
         .step(Input::Verified(observed_nullifies.all_valid()))
         .unwrap();
@@ -94,6 +96,7 @@ fn local_vqc_survives_a_crash_before_forwarding() {
             ))
     );
 
+    // The earlier view messages complete and assemble the V-QC that exits view one.
     let earlier_completed = machine
         .step(Input::Verified(observed_messages.all_valid()))
         .unwrap();
@@ -113,6 +116,7 @@ fn local_vqc_survives_a_crash_before_forwarding() {
         .unwrap();
     let completed = machine.settle(completed, Until::CursorAdvance);
     let acknowledged = machine.persist(&completed.persist_job(), Until::Step);
+
     // Crash between the retention barrier and the forwarding the scheduler is about to stage.
     let crashed = machine.live_snapshot_for_test();
     let retained = machine.settle(acknowledged, Until::CursorAdvance);
@@ -122,6 +126,7 @@ fn local_vqc_survives_a_crash_before_forwarding() {
             if matches!(artifact.as_ref(), Artifact::Vqc(_))
     ));
 
+    // Recovery stages the V-QC forwarding the crash interrupted.
     let mut restored = Machine::<Sha256, FnDsa>::restore(profile, crashed).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     let recovered = restored.persist(&recovery.persist_job(), Until::CursorAdvance);
@@ -137,6 +142,8 @@ fn local_vqc_survives_a_crash_before_forwarding() {
 fn forwarding_one_certificate_class_does_not_suppress_the_other() {
     let profile = Harness::observer().participants(6).profile();
     let (mut machine, _) = start_profile(profile.clone());
+
+    // A view-two nullification is forwarded and retires nothing.
     let view = View::new(2);
     let certificate = symbolic_nullification(&machine, view, 0);
     let nullification_job = observe(&mut machine, Artifact::Nullification(certificate));
@@ -154,6 +161,7 @@ fn forwarding_one_certificate_class_does_not_suppress_the_other() {
     assert!(matches!(artifact.as_ref(), Artifact::Nullification(_)));
     machine.persist(&nullification_forwarding, Until::CursorAdvance);
 
+    // A V-QC for the same view is forwarded as well and retires nothing.
     let proposed = leader(&machine, 2);
     let messages = vec![
         ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
@@ -178,6 +186,7 @@ fn forwarding_one_certificate_class_does_not_suppress_the_other() {
     assert!(matches!(artifact.as_ref(), Artifact::Vqc(_)));
     machine.persist(&forwarding, Until::CursorAdvance);
 
+    // Both publications stay in the outbox until a later exit replaces them, across a restore.
     let snapshot = machine.live_snapshot_for_test();
     assert!(snapshot.outbox().contains_key(nullification_publication));
     assert!(snapshot.outbox().contains_key(vqc_publication));
@@ -208,6 +217,7 @@ fn forwarding_one_certificate_class_does_not_suppress_the_other() {
             .contains_key(vqc_publication)
     );
 
+    // The view-three exit retires both publications.
     let successor = Artifact::Nullification(symbolic_nullification(
         &machine,
         View::new(view.get() + 1),
@@ -257,8 +267,10 @@ fn local_nullification_promotes_an_identical_pending_artifact() {
             Capability::Crypto(CryptoJob::RecoverNullification(job)) => Some(job.clone()),
             _ => None,
         })
-        .expect("a threshold quorum must request nullification recovery");
+        .expect("a quorum of nullify shares must trigger recovery");
 
+    // A peer's copy of the nullification is pending when the local recovery completes, so the
+    // local copy becomes ready.
     let certificate = symbolic_nullification(&machine, view, 0);
     let certificate_id = Artifact::Nullification(certificate.clone()).id::<Sha256>();
     let inbound = observe(&mut machine, Artifact::Nullification(certificate.clone()));
@@ -276,6 +288,7 @@ fn local_nullification_promotes_an_identical_pending_artifact() {
             .contains(&certificate_id)
     );
 
+    // The pending copy completes as stale, and the local copy is forwarded.
     let stale_worker = machine
         .step(Input::Verified(VerificationCompletion::new(
             inbound.issued(),
@@ -337,9 +350,11 @@ fn local_vqc_origin_reconciles_identical_pending_later_ingress() {
         panic!("view messages must be verified together");
     };
 
+    // A peer sends the V-QC the local messages assemble, and it waits in verification.
     let local = vqc(&machine, proposed, &local_messages);
     let inbound = observe(&mut machine, Artifact::Vqc(local.clone()));
 
+    // The local quorum assembles the same V-QC and forwards it.
     let ready = machine.step(Input::Verified(messages.all_valid())).unwrap();
     let ready = machine.settle(ready, Until::CursorAdvance);
     let aggregate = ready
@@ -363,6 +378,7 @@ fn local_vqc_origin_reconciles_identical_pending_later_ingress() {
             if matches!(artifact.as_ref(), Artifact::Vqc(actual) if actual == &local)
     ));
 
+    // The pending peer copy then completes as stale.
     let stale = machine.step(Input::Verified(inbound.all_valid())).unwrap();
     assert_eq!(
         stale.status(),
@@ -412,6 +428,8 @@ fn local_vqc_origin_precedes_identical_later_ingress() {
     let [Capability::Verify(messages)] = messages.capabilities() else {
         panic!("view messages must be verified together");
     };
+
+    // Peers send a competing V-QC and the identical one, and both verify first.
     let competing_messages = vec![
         ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
         ViewMessage::Vote(view_vote(&machine, &proposed, 1)),
@@ -432,6 +450,7 @@ fn local_vqc_origin_precedes_identical_later_ingress() {
     };
     machine.verify(certificates, true, Until::CursorAdvance);
 
+    // The local assembly completes and is the V-QC forwarded.
     let ready = machine.step(Input::Verified(messages.all_valid())).unwrap();
     let ready = machine.settle(ready, Until::CursorAdvance);
     let aggregate = ready
@@ -507,10 +526,12 @@ fn proposal_parent_suppresses_identical_local_assembly() {
     // A peer assembled the same V-QC from the same messages and it verifies first.
     let parent = vqc(&machine, proposed, &messages);
     let certificate = observe(&mut machine, Artifact::Vqc(parent.clone()));
+
     // The exit derives beside the forwarding it reads, so view two is already current here and
     // the proposal choice stages with the parent's completion.
     let proposal = machine.verify(&certificate, true, Until::CursorAdvance);
     assert_eq!(machine.inspect().view(), View::new(2));
+
     // The signing request releases with the step that stages the proposal choice.
     let sign = sign_job(&proposal);
 
@@ -574,6 +595,7 @@ fn forwarded_vqc_does_not_suppress_different_local_assembly() {
     );
     machine.verify(&proposal, true, Until::CursorAdvance);
 
+    // A V-QC from one transcript is retained and marked forwarded.
     let first_messages = vec![
         ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
         ViewMessage::Vote(view_vote(&machine, &proposed, 1)),
@@ -586,6 +608,8 @@ fn forwarded_vqc_does_not_suppress_different_local_assembly() {
     machine.views.retain_vqc_parent::<Sha256>(&first).unwrap();
     machine.views.observe_forwarded::<Sha256>(&first);
 
+    // A different local transcript still aggregates its own V-QC. That V-QC is retained without a
+    // second V-QC forwarding.
     let second_messages = vec![
         ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
         ViewMessage::Vote(view_vote(&machine, &proposed, 1)),
@@ -664,7 +688,8 @@ fn mismatched_nullification_recovery_preserves_the_job() {
         )))
         .unwrap();
     assert_eq!(parked.status(), &StepStatus::Accepted);
-    // The mismatch surfaces exactly once when the parked completion drains; the recovery job
+
+    // The mismatch surfaces exactly once when the parked completion drains. The recovery job
     // survives for the corrected certificate.
     assert!(matches!(
         machine.poll(NonZeroUsize::MIN),

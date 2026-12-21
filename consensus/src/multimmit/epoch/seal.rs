@@ -1,11 +1,11 @@
-//! Durable signing authority for one stopped or active validator.
+//! Durable signing authority of one validator in one epoch.
 //!
 //! [`bind`] commits the selected checkpoint and imported choices together before
 //! data signing. Restart reads both from the same local record.
 //!
-//! [`seal`] merges those choices with the final verified journal cut, retaining
+//! [`seal`] merges those choices with the final verified journal cut and keeps the
 //! obligations above the frozen prefix. If a producer signature is missing, the
-//! validator durably fences the partition before signing. Once the export is
+//! validator durably fences the partition before signing it. Once the export is
 //! complete, [`Sealed::load`] needs only the authority record.
 
 mod record;
@@ -51,7 +51,7 @@ pub struct SealConfig<'a, H: Hasher, S: Scheme> {
     pub prefix: &'a str,
     /// Active protocol for this epoch. The local record supplies any previously bound import.
     pub protocol: &'a Protocol<H::Digest>,
-    /// Epoch signer, or its public verifier when using [seal_for].
+    /// Epoch signer, or its public verifier when using [`seal_for`].
     pub scheme: &'a Generic<S>,
     /// Tuning used to decode the epoch's checkpoint and journal suffix.
     pub tuning: Tuning,
@@ -114,7 +114,8 @@ fn producer_identities<S: Scheme, D: Digest>(
         .collect()
 }
 
-/// Validates that a remapped imported transfer is consistent with `protocol` and `scheme`.
+/// Checks that a remapped imported transfer comes from `me` in its prior participation epoch
+/// and that every lock lies on a continuing ordinary chain of `protocol`.
 fn validate_imported_for_protocol<S: Scheme, D: Digest>(
     transfer: &Transfer<D>,
     protocol: &Protocol<D>,
@@ -124,6 +125,8 @@ fn validate_imported_for_protocol<S: Scheme, D: Digest>(
     if !protocol.codec_config().successor || matches!(protocol.state, EpochState::Root) {
         return Err(OpenError::InvalidArtifact);
     }
+
+    // The transfer comes from `me` in the last epoch it participated in.
     let my_id = participant_identity(scheme, me)?;
     if transfer.signer != my_id || transfer.epoch >= protocol.epoch() {
         return Err(OpenError::InvalidArtifact);
@@ -134,6 +137,9 @@ fn validate_imported_for_protocol<S: Scheme, D: Digest>(
     if expected != Some(transfer.epoch) {
         return Err(OpenError::InvalidArtifact);
     }
+
+    // Each DA choice lies on an ordinary chain whose producer has served without interruption
+    // since the transfer's epoch or earlier.
     let chains = protocol.codec_config().chains();
     for &(chain, height) in transfer.choices.keys() {
         if chain.index() >= chains
@@ -146,6 +152,9 @@ fn validate_imported_for_protocol<S: Scheme, D: Digest>(
             return Err(OpenError::InvalidArtifact);
         }
     }
+
+    // Each produced block is a carried header on `me`'s own ordinary chain. Its original epoch
+    // lies between the producer's continuity epoch and the transfer's epoch.
     let my_chain = protocol.producer_chain(me);
     for (&(chain, height), (header, envelope)) in &transfer.produced {
         if my_chain != Some(chain)
@@ -176,8 +185,10 @@ fn validate_imported_for_protocol<S: Scheme, D: Digest>(
     Ok(())
 }
 
-/// Resolves the effective remapped imported transfer from durable storage and any caller-staged
-/// import, rejecting conflicting second imports.
+/// Returns the remapped import from durable storage or from the caller's staged import.
+///
+/// Returns [`OpenError::InvalidArtifact`] if the two differ, if the import is invalid for
+/// `protocol`, or if an adopted returning validator has no import.
 fn resolve_imported<S: Scheme, D: Digest>(
     existing: Option<&Transfer<D>>,
     staged: Option<&Transfer<D>>,
@@ -199,7 +210,9 @@ fn resolve_imported<S: Scheme, D: Digest>(
         )?;
         return Ok(Some(transfer.clone()));
     }
-    // An opener can vote before importing. Adoption is the first time it can sign data.
+
+    // An opener can vote before importing. Adoption is the first time it can sign data, so a
+    // returning validator must have imported by then.
     if !protocol.opening()
         && let Some(me) = participant
         && protocol
@@ -215,8 +228,9 @@ fn resolve_imported<S: Scheme, D: Digest>(
 /// Binds a finite or successor epoch partition to its durable signing authority before any data
 /// signing, recovery, or actor startup.
 ///
-/// Persist the checkpoint and remapped transfer together on adoption. On restart,
-/// the same record supplies the transfer even after the previous journal is retired.
+/// The record stores the checkpoint and the remapped transfer together. On restart, it supplies
+/// the transfer even after the previous journal is retired. Returns [`OpenError::Sealed`] if
+/// the partition is fenced or sealed.
 pub(crate) async fn bind<E: Context, H: Hasher, S: Scheme>(
     context: E,
     prefix: &str,
@@ -232,6 +246,7 @@ pub(crate) async fn bind<E: Context, H: Hasher, S: Scheme>(
         .map_err(|_| OpenError::InvalidArtifact)?;
     let staged = protocol.imported();
 
+    // An existing open record must have the same owner and, once bound, the same checkpoint.
     let store = open_authority::<_, H::Digest>(context, prefix, limits).await?;
     let existing = store.get(&Unit);
     if let Some(record) = existing {
@@ -259,6 +274,7 @@ pub(crate) async fn bind<E: Context, H: Hasher, S: Scheme>(
         transfer.check_limits(limits)?;
     }
 
+    // Persist the record only when it changes.
     let target = AuthorityRecord {
         owner: binding.owner,
         checkpoint: binding.checkpoint,
@@ -273,8 +289,10 @@ pub(crate) async fn bind<E: Context, H: Hasher, S: Scheme>(
     Ok(protocol.with_transfer(effective_imported.map(Arc::new)))
 }
 
-/// Merge a verified replay cut into the remapped locks from the prior epoch.
-/// A carried reservation must already have its original envelope. Only a native
+/// Merges a verified replay cut with the remapped locks imported from the prior epoch.
+///
+/// Keeps only locks above `floor` and returns the export with the native headers that still
+/// need a signature. A carried reservation already has its original envelope, so only a native
 /// reservation can need a signature after a crash.
 fn collect_carry<S: Scheme, D: Digest>(
     epoch: Epoch,
@@ -290,6 +308,8 @@ fn collect_carry<S: Scheme, D: Digest>(
         choices: BTreeMap::new(),
         produced: BTreeMap::new(),
     };
+
+    // Keep imported locks above the floor.
     let outstanding = |chain: ChainId, height: Height| height > floor[chain.index()];
     if let Some(prior) = imported {
         for (&(chain, height), &digest) in &prior.choices {
@@ -303,6 +323,9 @@ fn collect_carry<S: Scheme, D: Digest>(
             }
         }
     }
+
+    // Add native locks above the floor. A native choice must agree with any imported one, and
+    // a produced header that was not imported must be native.
     let mut missing = Vec::new();
     if let Some(snapshot) = snapshot {
         let carry = snapshot.ordinary_carry();
@@ -350,8 +373,10 @@ fn collect_carry<S: Scheme, D: Digest>(
     ))
 }
 
-/// Check the exact export size before fencing. Each missing signature has a fixed
-/// width, so a budget error leaves the caller free to retry with a larger limit.
+/// Checks the exact export size, including missing signatures, against `limits` before fencing.
+///
+/// Each missing signature has a fixed width, so the size is known before signing. A limit
+/// error leaves the partition open, so the caller can retry with larger limits.
 fn check_export_size<S: Scheme, D: Digest>(
     export: &Sealed<D>,
     missing: &[TransactionBlockHeader<D>],
@@ -383,19 +408,18 @@ fn check_export_size<S: Scheme, D: Digest>(
     Ok(())
 }
 
-/// Seal one stopped epoch partition and export its unplaced ordinary choices.
+/// Seals one stopped epoch partition and exports its unplaced ordinary choices.
 ///
 /// Stop and join the engine before calling this. Reopening a fenced or sealed partition fails
 /// closed with [`OpenError::Sealed`].
 ///
-/// - Permanently fences the old partition before completing any lost native producer signatures.
-/// - Preserves unchanged original signed envelopes across multiple rotations (never re-signing
-///   carried headers under the new epoch's key).
-/// - Persists the cumulative [`Sealed`] export durably so [`Sealed::load`] can recover it later
-///   without the old key, protocol descriptor, or safety journal.
-/// - Supports idempotent retries with the exact same transition (even after the old journal is
-///   deleted), while failing closed on conflicting frozen prefixes, owners, checkpoints, or
-///   imports.
+/// Sealing permanently fences the partition before completing any lost native producer
+/// signature. Carried headers keep their original signed envelopes and are never re-signed under
+/// a later epoch's key. The cumulative [`Sealed`] export is persisted so [`Sealed::load`] can
+/// recover it without the old key, protocol descriptor, or safety journal.
+///
+/// A retry with the same transition returns the same export, even after the old journal is
+/// deleted. A conflicting frozen prefix, owner, checkpoint, or import fails closed.
 pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     context: E,
     config: SealConfig<'_, H, S>,
@@ -405,17 +429,19 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     seal_for(context, config, Some(ending), me).await
 }
 
-/// Seal the stopped partition of `me` using the epoch's public verifier.
+/// Seals the stopped partition of `me`, using the epoch's public verifier when the scheme has
+/// no signer.
 ///
-/// Pass the closing candidate when available. After state sync beyond retention, pass
-/// `None` to retire the signer using only its durable ordered heights. This can retain
-/// extra choices and original envelopes for already ordered blocks. It never establishes
-/// epoch finality. Retries must use the same mode.
+/// Pass the closing candidate when available. After state sync beyond retention, pass `None` to
+/// retire the signer using only its durable ordered heights. That mode can keep extra choices
+/// and original envelopes for blocks already ordered, and it never establishes epoch finality.
+/// Retries must use the same mode.
 ///
-/// Use this when walking through a missed epoch. The authority record binds the
-/// same participant as a normal signer open. If replay finds an unsigned native
-/// producer reservation, retry with that participant's signer. As with [seal],
-/// an empty partition must really have never been used by this validator.
+/// Use this when walking through a missed epoch. The authority record binds `me` exactly as a
+/// signer's open does. If replay finds an unsigned native producer reservation, this returns
+/// [`OpenError::SignerRequired`], and the caller retries with `me`'s signer. As with
+/// [`seal`], an empty partition seals with no choices, so it must be one this validator never
+/// used.
 pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     context: E,
     config: SealConfig<'_, H, S>,
@@ -452,14 +478,17 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         }
         frozen_digest::<H>(ending)
     } else {
-        // The checkpoint and fenced cursor fix the local floor. Keep the mode
-        // distinguishable even after a completed seal's journal is retired.
+        // Without a candidate, the checkpoint and fenced cursor fix the local floor. A separate
+        // domain keeps this mode distinct from any frozen prefix, even after a completed seal's
+        // journal is retired.
         let mut hasher = H::default();
         hasher
             .update(AUTHORITY_LOCAL_DOMAIN)
             .update(checkpoint.as_ref());
         hasher.finalize().1
     };
+
+    // Read the authority record with limits that cover any record this profile can write.
     let producers = producer_identities(protocol, scheme)?;
     let signer = participant_identity(scheme, me)?;
     let max_producers = NonZeroUsize::new(producers.len()).ok_or(OpenError::InvalidArtifact)?;
@@ -470,6 +499,7 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     let read_limits = SealLimits::from_profile(&base_profile, scheme)?.max(limits);
     let store = open_authority::<_, H::Digest>(context.child("seal"), prefix, read_limits).await?;
     let existing = store.get(&Unit);
+
     // A single L-QC may select the predecessor and close this epoch. An opening
     // record therefore has no checkpoint yet. Once bound, it cannot change.
     if let Some(record) = existing
@@ -478,6 +508,9 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     {
         return Err(OpenError::InvalidArtifact);
     }
+
+    // A fenced or completed seal must have the same frozen commitment. A completed seal returns
+    // its stored export.
     let (prior, fenced_cursor) = match existing.map(|record| &record.seal) {
         None => (None, None),
         Some(SealState::Open { imported }) => (imported.as_ref(), None),
@@ -511,6 +544,8 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         }
     };
 
+    // Replay the journal. A partition without a record must be empty, and a fenced one must end
+    // at its fenced cursor.
     let effective_imported =
         resolve_imported(prior, staged.as_deref(), protocol, scheme, Some(me))?;
     let profile = base_profile.with_transfer(effective_imported.clone().map(Arc::new));
@@ -530,7 +565,8 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         return Err(OpenError::InvalidArtifact);
     }
 
-    // Trim imported choices as well as native ones: both share one carry horizon.
+    // Trim imported choices with the same floor as native ones, since both share one carry
+    // horizon.
     let floor = match (ending, &snapshot) {
         (Some(ending), _) => ending.frozen().iter().map(|tip| tip.height()).collect(),
         (None, Some(snapshot)) => snapshot
@@ -551,6 +587,9 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         signer,
         producers,
     )?;
+
+    // A missing signature needs the signer. Check the export size before anything durable
+    // changes.
     if !missing.is_empty() && scheme.me().is_none() {
         return Err(OpenError::SignerRequired);
     }
@@ -601,7 +640,11 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
 }
 
 impl<D: Digest> Protocol<D> {
-    /// Require the last epoch this identity signed in, even across a gap in membership.
+    /// Returns the import from the last epoch `signer` participated in, even across a gap in
+    /// membership.
+    ///
+    /// Returns `None` for a root, opening, or first-time member. Returns
+    /// [`OpenError::InvalidArtifact`] if the import does not match that prior participation.
     pub(crate) fn transfer_for(&self, signer: &[u8]) -> Result<Option<&Transfer<D>>, OpenError> {
         let EpochState::Adopted(adopted) = &self.state else {
             return Ok(None);
@@ -626,16 +669,18 @@ impl<D: Digest> Protocol<D> {
         }
     }
 
-    /// Import this validator's sealed choices before starting the epoch, remapping locks by
-    /// stable producer identity and uninterrupted `since` continuity across slot changes and
-    /// signer absences.
+    /// Imports this validator's sealed choices before the epoch starts.
     ///
-    /// Once persisted by `Engine::open`, restarts hydrate the durable transfer automatically
-    /// without re-importing or retaining predecessor proofs.
+    /// Locks move to each chain's current slot by stable producer identity, for producers whose
+    /// uninterrupted `since` continuity covers the sealed epoch. This holds across slot changes
+    /// and absences of the signer. Once `Engine::open` persists the import, restarts load it
+    /// without importing again or keeping predecessor proofs.
     pub fn import(self, sealed: &Sealed<D>) -> Result<Self, Error> {
         sealed
             .validate_structure()
             .map_err(|_| Error::Configuration)?;
+
+        // The seal must come from this validator's last participation epoch.
         let epoch = self.epoch();
         if sealed.epoch() >= epoch {
             return Err(Error::Configuration);
@@ -676,6 +721,8 @@ impl<D: Digest> Protocol<D> {
             }
         }
 
+        // Remap each continuing ordinary chain's locks from its old slot to its current one,
+        // carrying produced headers into this epoch.
         let parameters = self.parameters().clone();
         let mut imported = Transfer {
             signer: sealed.signer().clone(),
@@ -722,13 +769,13 @@ impl<D: Digest> Protocol<D> {
         Ok(self.with_transfer(Some(Arc::new(imported))))
     }
 
-    /// Attach a checked local import without changing public epoch parameters.
+    /// Attaches a checked local import without changing public epoch parameters.
     pub(crate) fn with_transfer(mut self, transfer: Option<Arc<Transfer<D>>>) -> Self {
         if transfer.is_some() {
             match &mut self.state {
                 EpochState::Opening(opening) => Arc::make_mut(opening).imported = transfer,
                 EpochState::Adopted(active) => Arc::make_mut(active).imported = transfer,
-                EpochState::Root => unreachable!("an import requires a predecessor"),
+                EpochState::Root => unreachable!("a root epoch must not receive an import"),
             }
         }
         self

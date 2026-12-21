@@ -40,11 +40,14 @@ fn signing_oracle_detects_missing_or_swapped_directed_votes() {
         .iter()
         .map(|request| Arc::new(sign(request, 0)))
         .collect::<Vec<_>>();
+
+    // The independently derived publication matches the reducer's and differs from a reordered
+    // or truncated send.
     let expected = expected_publication(&requests, &artifacts, &producers);
     let actual = Publication::signed(&requests, &artifacts.into(), &protocol).unwrap();
     assert_eq!(actual, expected);
     let Publication::Send(sends) = actual else {
-        panic!("directed votes")
+        panic!("DA votes must publish as directed sends")
     };
     assert_ne!(
         expected,
@@ -54,10 +57,12 @@ fn signing_oracle_detects_missing_or_swapped_directed_votes() {
 }
 
 #[test]
-#[should_panic(expected = "signature escaped before its covering barrier")]
+#[should_panic(expected = "signature must not escape before its covering barrier")]
 fn proven_cannot_expose_a_vote_before_its_barrier() {
     let fixture = Fixture::new(2);
     let mut world = World::new(&fixture);
+
+    // Build a proven L-QC report that carries replica zero's view-one vote.
     let codec = fixture.profiles[0].codec();
     let Artifact::LeaderBlock(block) = &fixture.artifacts[VIEW_ONE_LEADER] else {
         unreachable!()
@@ -85,6 +90,7 @@ fn proven_cannot_expose_a_vote_before_its_barrier() {
         records: Arc::from([]),
     };
 
+    // The vote's covering barrier ends past the acknowledged cursor, so the report must panic.
     let state = &mut world.replicas[0];
     let first = &fixture.artifacts[VIEW_ONE_HONEST_VOTES];
     let Artifact::Vote(vote) = first else {
@@ -104,7 +110,7 @@ fn proven_cannot_expose_a_vote_before_its_barrier() {
 }
 
 #[test]
-#[should_panic(expected = "producer certificate escaped before its record was durable")]
+#[should_panic(expected = "producer certificate must not escape before its record is durable")]
 fn receipts_need_a_durable_producer_advance() {
     let fixture = Fixture::new(2);
     let mut world = World::new(&fixture);
@@ -117,7 +123,7 @@ fn receipts_need_a_durable_producer_advance() {
 }
 
 #[test]
-#[should_panic(expected = "producer bypassed durable publication")]
+#[should_panic(expected = "producer must publish its own certificate durably")]
 fn producer_cannot_forward_its_own_certificate() {
     let fixture = Fixture::new(2);
     let mut world = World::new(&fixture);
@@ -169,7 +175,7 @@ fn crash_prefix_can_interrupt_recovery() {
         .actions
         .iter()
         .position(|action| matches!(action.kind, ActionKind::CrashAndRestore))
-        .expect("the scenario contains a recovery prefix");
+        .expect("the scenario must contain a recovery prefix");
     let mut world = World::replay(&fixture, &plan.actions[..=crash]);
     let replica = plan.actions[crash].replica;
     assert!(
@@ -178,6 +184,8 @@ fn crash_prefix_can_interrupt_recovery() {
             .recovery_expected
             .is_some()
     );
+
+    // Crash again while recovery's publications are still expected, then drain.
     world.apply(Action::new(replica, ActionKind::CrashAndRestore));
     world.drive(
         replica,
@@ -190,7 +198,7 @@ fn crash_prefix_can_interrupt_recovery() {
 }
 
 #[test]
-#[should_panic(expected = "signature escaped before its covering barrier")]
+#[should_panic(expected = "signature must not escape before its covering barrier")]
 fn crash_prefix_oracle_rejects_unacknowledged_signature() {
     let plan = prefix_crash_plan();
     let fixture = Fixture::new(plan.blocks);
@@ -207,7 +215,9 @@ fn crash_prefix_oracle_rejects_unacknowledged_signature() {
                 .externally_injected
                 .contains(*artifact)
         })
-        .expect("the scenario exposes a locally signed artifact");
+        .expect("the scenario must expose a locally signed artifact");
+
+    // Move its covering barrier past the acknowledged cursor.
     let origin = state
         .signature_oracle
         .signing_events
@@ -227,6 +237,7 @@ mod successor_matrix {
     /// The suite these tests run on.
     type Suite = FnDsa;
 
+    /// A durable fact family that discharges a predecessor publication.
     #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum SuccessorFamily {
         Da,
@@ -235,6 +246,7 @@ mod successor_matrix {
         FinalityFloor,
     }
 
+    /// A released publication with its identity and issuing generation.
     #[derive(Clone, Debug)]
     struct PublicationWitness {
         id: EffectId,
@@ -242,6 +254,7 @@ mod successor_matrix {
         effect: DurableEffect<FnDsa, Digest>,
     }
 
+    /// Returns the persistence job of the only barrier `step` stages.
     fn only_persist(step: &Step<FnDsa, Digest>) -> PersistJob<FnDsa, Digest> {
         let jobs = step
             .capabilities()
@@ -292,17 +305,20 @@ mod successor_matrix {
             let acknowledged = runner.persist(&job, Until::Step);
             step = runner.settle(acknowledged, Until::Quiesce);
         }
-        panic!("the staged barriers did not drain")
+        panic!("the staged barriers must drain within eight acknowledgements")
     }
 
+    /// Returns the publication `id` among `effects`, panicking when it is absent.
     fn publication_witness(
         effects: &[Capability<FnDsa, Digest>],
         id: EffectId,
     ) -> PublicationWitness {
         find_publication(effects, id)
-            .unwrap_or_else(|| panic!("publication {id:?} was absent from {effects:?}"))
+            .unwrap_or_else(|| panic!("publication {id:?} must be present in {effects:?}"))
     }
 
+    /// Finds the publication `id` among `effects`, released directly or after its barrier's
+    /// enqueue.
     fn find_publication(
         effects: &[Capability<FnDsa, Digest>],
         id: EffectId,
@@ -325,6 +341,7 @@ mod successor_matrix {
         })
     }
 
+    /// Observes `artifact`, verifies it as valid, and settles the follow-up work.
     fn authenticate_one(
         runner: &mut Driver<Sha256, FnDsa>,
         artifact: Artifact<FnDsa, Digest>,
@@ -345,8 +362,8 @@ mod successor_matrix {
     }
 
     /// Answers recovery's request for the current view's exit with a V-QC from view one's honest
-    /// votes. A V-QC exit leaves the view's own messages to the retention floor, which a
-    /// nullification exit would retire.
+    /// votes. A V-QC exit leaves the view's own messages to the retention floor. A nullification
+    /// exit would retire them.
     fn acknowledge_recovery_exit(
         fixture: &Fixture,
         runner: &mut Driver<Sha256, FnDsa>,
@@ -362,7 +379,7 @@ mod successor_matrix {
             .expect("recovery must request the exact current-view exit");
         assert_eq!(resolution.view(), View::new(1));
         let Artifact::LeaderBlock(leader) = &fixture.artifacts[VIEW_ONE_LEADER] else {
-            unreachable!("the fixture's view-one leader block")
+            unreachable!("the fixture must hold the view-one leader block here")
         };
         let votes = (0..HONEST)
             .map(
@@ -370,7 +387,7 @@ mod successor_matrix {
                     Artifact::Vote(vote) => {
                         crate::multimmit::types::ViewMessage::Vote(vote.clone())
                     }
-                    _ => unreachable!("the fixture's view-one honest votes"),
+                    _ => unreachable!("the fixture must hold the view-one honest votes here"),
                 },
             )
             .collect::<Vec<_>>();
@@ -403,10 +420,13 @@ mod successor_matrix {
         }));
     }
 
+    /// Starts a machine whose durable outbox holds a predecessor publication for `family`, and
+    /// returns the machine with the publication as recovery reissued it.
     fn prepare_publication_case(
         fixture: &Fixture,
         family: SuccessorFamily,
     ) -> (Driver<Sha256, FnDsa>, PublicationWitness) {
+        // Build a profile and the predecessor publication the family's successor discharges.
         let tuning = Tuning {
             view_timeout: Duration::from_secs(1),
             production_interval: Duration::from_millis(100),
@@ -446,6 +466,8 @@ mod successor_matrix {
             }
         };
         let effect = DurableEffect::broadcast(Arc::new(predecessor));
+
+        // Start the machine and make the predecessor publication durable.
         let mut runner = Driver::new(profile);
         let started = runner.submit(Input::Start).unwrap();
         runner.persist(&only_persist(&started), Until::Step);
@@ -455,8 +477,9 @@ mod successor_matrix {
                 &mut runner,
                 Artifact::Nullification(unsigned_nullification(Round::new(epoch, View::new(1)))),
             );
+
             // The exit derives beside the forwarding it reads, so the publication belongs to
-            // the forwarding event rather than to the barrier's last cursor.
+            // the forwarding event, not to the barrier's last cursor.
             let publication = publication_witness(
                 forwarding.capabilities(),
                 forwarded_publication(&only_persist(&forwarding)),
@@ -476,6 +499,7 @@ mod successor_matrix {
             publication
         };
 
+        // Recovery reissues the predecessor in a new generation.
         let recovery = runner.crash_and_restore().unwrap();
         let recovered = runner.persist(&only_persist(&recovery), Until::Step);
         let reissued = publication_witness(recovered.capabilities(), initial.id);
@@ -488,6 +512,8 @@ mod successor_matrix {
         (runner, reissued)
     }
 
+    /// Stages the barrier whose durable fact discharges the predecessor of `family`, with the
+    /// replacement publication it reserves, if any.
     fn successor_barrier(
         fixture: &Fixture,
         runner: &mut Driver<Sha256, Suite>,
@@ -512,6 +538,7 @@ mod successor_matrix {
                 let expected = DurableEffect::broadcast(Arc::new(certificate.clone()));
                 let step = authenticate_one(runner, certificate);
                 let barrier = only_persist(&step);
+
                 // The certificate is published only once its record is durable.
                 assert!(
                     find_publication(
@@ -545,7 +572,8 @@ mod successor_matrix {
                 )));
                 let forwarded = authenticate_one(runner, first);
                 let drained = drain_barriers(runner, forwarded);
-                // Only acknowledgement bookkeeping remains: the first exit stages nothing
+
+                // Only acknowledgement bookkeeping remains. The first exit stages nothing
                 // further and owes no publication.
                 assert!(!drained.capabilities().iter().any(|effect| matches!(
                     effect,
@@ -558,6 +586,7 @@ mod successor_matrix {
                 )));
                 let target = authenticate_one(runner, second);
                 let barrier = only_persist(&target);
+
                 // The exit that retires the aged publication stages beside the forwarding fact
                 // it reads.
                 assert_eq!(
@@ -575,6 +604,7 @@ mod successor_matrix {
                 (barrier, None)
             }
             SuccessorFamily::FinalityFloor => {
+                // Verify view two's leader and votes to schedule its V-QC and L-QC.
                 let artifacts = core::iter::once(fixture.artifacts[VIEW_TWO_LEADER].clone())
                     .chain(
                         (0..HONEST)
@@ -602,8 +632,9 @@ mod successor_matrix {
                         _ => None,
                     })
                     .expect("the full-vote cohort must schedule its earlier V-QC");
+
                 // The finalized pool may release its aggregation with the same settle that
-                // scheduled the V-QC or only after the covering barrier is acknowledged.
+                // scheduled the V-QC, or only after the covering barrier is acknowledged.
                 let aggregation = ready.capabilities().iter().find_map(|effect| match effect {
                     Capability::Crypto(CryptoJob::AggregateLqc(job)) => Some(job.clone()),
                     _ => None,
@@ -627,6 +658,7 @@ mod successor_matrix {
                     })
                     .expect("the view-two full votes must schedule one L-QC");
 
+                // Complete and forward the V-QC.
                 let certificate = symbolic_vqc(
                     vqc.leader().clone(),
                     &vqc.messages().collect::<Vec<_>>(),
@@ -639,7 +671,7 @@ mod successor_matrix {
                             certificate,
                             runner.profile().codec(),
                         )
-                        .expect("symbolic V-QCs match their transcripts"),
+                        .expect("symbolic V-QCs must match their transcripts"),
                     ))))
                     .unwrap();
                 let completed = runner.settle(completed, Until::Quiesce);
@@ -652,6 +684,8 @@ mod successor_matrix {
                         .all(|effect| { !matches!(effect, Capability::Journal(_)) })
                 );
 
+                // Complete the L-QC and acknowledge barriers until one advances the finality
+                // floor. That barrier releases no replacement publication.
                 let certificate = symbolic_lqc(
                     aggregation.leader().clone(),
                     aggregation.votes(),
@@ -664,7 +698,7 @@ mod successor_matrix {
                             certificate,
                             runner.profile().codec(),
                         )
-                        .expect("symbolic L-QCs match their votes"),
+                        .expect("symbolic L-QCs must match their votes"),
                     ))))
                     .unwrap();
                 let mut step = runner.settle(created, Until::Quiesce);
@@ -678,7 +712,7 @@ mod successor_matrix {
                         })
                         .unwrap_or_else(|| {
                             panic!(
-                                "the finality path stalled after {iteration} barriers: {:?}",
+                                "the finality path must progress past {iteration} barriers: {:?}",
                                 step.capabilities()
                             )
                         });
@@ -696,11 +730,15 @@ mod successor_matrix {
                     let acknowledged = runner.persist(&barrier, Until::Step);
                     step = runner.settle(acknowledged, Until::Quiesce);
                 }
-                panic!("the admitted L-QC did not stage a finality-floor successor")
+                panic!(
+                    "the admitted L-QC must stage a finality-floor successor within four barriers"
+                )
             }
         }
     }
 
+    /// Crashes and restores the machine, and returns the recovery generation with the reissued
+    /// publications among `ids`.
     fn recover_publications(
         runner: &mut Driver<Sha256, FnDsa>,
         ids: &BTreeSet<EffectId>,
@@ -727,7 +765,10 @@ mod successor_matrix {
         (generation.get(), publications)
     }
 
+    /// Checks that recovery after `cut` of the successor barrier reissues exactly the
+    /// publications the durable prefix still owes.
     fn run_successor_case(fixture: &Fixture, family: SuccessorFamily, cut: BarrierCut) {
+        // The predecessor carries the family's discharge rule.
         let (mut runner, predecessor) = prepare_publication_case(fixture, family);
         let predicate = match family {
             SuccessorFamily::Da => DischargeFamily::BlockCertifiedAtLeast,
@@ -743,6 +784,8 @@ mod successor_matrix {
                 .iter()
                 .any(|rule| DischargeFamily::of(&rule.until()) == predicate)
         );
+
+        // Stage the successor barrier and stop it at `cut`.
         let (target, replacement) = successor_barrier(fixture, &mut runner, family);
         if replacement.is_some() {
             // A replacement publication is identified by the barrier's only event.
@@ -763,6 +806,8 @@ mod successor_matrix {
             }
         }
 
+        // Recovery reissues the predecessor when the cut lost the successor, and otherwise only
+        // the replacement, if any.
         let mut ids = BTreeSet::from([predecessor.id]);
         if replacement.is_some() {
             ids.insert(replacement_id);
@@ -773,7 +818,7 @@ mod successor_matrix {
                 *id == publication.id
                     && publication.generation == Generation::new(recovery_generation)
             }),
-            "failed {family:?} at {cut:?}: recovery generation {recovery_generation}, publications {actual:?}"
+            "reissued publications must carry the recovery generation for {family:?} at {cut:?}: recovery generation {recovery_generation}, publications {actual:?}"
         );
         let actual = actual
             .into_iter()
@@ -785,7 +830,10 @@ mod successor_matrix {
                 .map(|effect| BTreeMap::from([(replacement_id, effect)]))
                 .unwrap_or_default(),
         );
-        assert_eq!(actual, expected, "failed {family:?} at {cut:?}");
+        assert_eq!(
+            actual, expected,
+            "recovery must reissue the owed publications for {family:?} at {cut:?}"
+        );
     }
 
     #[test]
@@ -840,7 +888,7 @@ fn poll_budget_changes_latency_not_durable_semantics() {
         if let Some(expected) = &expected {
             assert_eq!(
                 &durable, expected,
-                "poll budget {budget} changed normalized durable or pending state"
+                "poll budget {budget} must not change normalized durable or pending state"
             );
         } else {
             expected = Some(durable);
@@ -853,7 +901,8 @@ fn restart_at_aggregation_drains_replayed_work() {
     // The retired view loses its nullification record while a durable
     // reference keeps the verified artifact cached. A retry must drain.
     exercise(&[0xa4]);
-    // The equivalent schedule in the original explicit selector format.
+
+    // The same schedule with explicit prefix-crash selector bytes.
     exercise(&[0xa4, 0, 0, 0, 0, 0, 0, 0, 0xa4, 0xa4, 0xa4]);
 }
 
@@ -889,6 +938,8 @@ fn honest_replicas_keep_compatible_finality_under_replayable_faults() {
             )
             .run();
 
+            // The same knobs without crashes or newest-first verification reach the same
+            // finality.
             let (_, canonical) = Scenario::new(
                 blocks,
                 from_fn(|replica| ReplicaKnobs {
@@ -908,6 +959,7 @@ fn honest_replicas_keep_compatible_finality_under_replayable_faults() {
                 canonical.inspections[0].finality_floor(),
             );
 
+            // The schedule replays to a drained world with the same durable outcome.
             let replay_fixture = Fixture::new(plan.blocks);
             let replayed = World::replay(&replay_fixture, &plan.actions);
             for replica in 0..REPLICAS {

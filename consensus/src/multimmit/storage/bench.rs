@@ -27,10 +27,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Jobs each append workload writes.
 const APPEND_RECORDS: usize = 256;
 
+/// Records the replay workload writes and then replays.
 const REPLAY_RECORDS: usize = 1_000;
 
+/// Counter that gives every workload run a fresh partition.
 static PARTITION_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn unique_partition(label: &str) -> String {
@@ -46,8 +49,8 @@ struct Harvest {
 }
 
 /// Drives a live single-participant observer through nullified views until it has collected at
-/// least `records` contiguous persistence jobs. `PersistJob` and `DomainEvent` are machine-issued
-/// only, so real machine output is the only public source of journal input.
+/// least `records` contiguous persistence jobs. Only the machine issues `PersistJob` and
+/// `DomainEvent` values, so real machine output is the only public source of journal input.
 fn harvest(records: usize, seed: u64) -> Harvest {
     let committee = Committee::<FnDsa>::builder(seed, 1).build();
     let profile: Profile<Digest> =
@@ -59,7 +62,7 @@ fn harvest(records: usize, seed: u64) -> Harvest {
         &mut machine,
         step.into_capabilities(),
         NonZeroUsize::MIN,
-        &mut |key| panic!("startup requires no resolution: {key:?}"),
+        &mut |key| panic!("startup must require no resolution: {key:?}"),
         &mut |job| jobs.push(job.clone()),
     );
     for view in 1.. {
@@ -107,7 +110,8 @@ async fn open_journal(
     recovery.finish().unwrap()
 }
 
-/// Appends `jobs` awaiting the previous sync just before the next append (depth-one pipeline).
+/// Appends `jobs` as a depth-one pipeline that awaits the previous sync just before the next
+/// append.
 async fn append_pipelined(
     mut journal: SafetyJournal<TokioContext, FnDsa, Digest>,
     jobs: &[PersistJob<FnDsa, Digest>],
@@ -127,7 +131,7 @@ async fn append_pipelined(
     journal
 }
 
-// The harvest is lazy so filtered runs of the other bench groups do not pay for it.
+// The harvest is lazy so filtered runs of other bench groups skip it.
 static HARVEST: LazyLock<Arc<Harvest>> =
     LazyLock::new(|| Arc::new(harvest(APPEND_RECORDS.max(REPLAY_RECORDS), 99)));
 

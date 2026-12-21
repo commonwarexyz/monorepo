@@ -30,7 +30,8 @@ pub(crate) struct PoolExtractor<D: Digest> {
     proposals: ProposalPaths<D>,
     signers_seen: Vec<bool>,
     position_counts: Vec<Vec<usize>>,
-    // Extension counts are exact above the proposal tip; proposal ranks use position_counts.
+    // Votes carrying each extension block. Counts are exact for blocks above the proposal tip.
+    // Proposal blocks are ranked by `position_counts`.
     support: Vec<BTreeMap<BlockRef<D>, usize>>,
     best_supported: Vec<Option<BlockRef<D>>>,
     max_child_support: Vec<BTreeMap<BlockRef<D>, usize>>,
@@ -108,7 +109,10 @@ impl<D: Digest> PoolExtractor<D> {
                 .ok_or(Error::Vote)? += 1;
             let path = paths.extension(chain)?;
             let proposal = self.proposals.chain(chain)?;
-            let proposal_tip = *proposal.last().expect("proposal includes its anchor");
+            let proposal_tip = *proposal
+                .last()
+                .expect("proposal path must include its anchor");
+
             // An extension may fork below the proposal tip or reproduce its exact suffix.
             let extends_proposal = path.get(proposal.len() - 1 - position) == Some(&proposal_tip);
             for block in &path[1..] {
@@ -119,19 +123,20 @@ impl<D: Digest> PoolExtractor<D> {
                     && block.height() > proposal_tip.height()
                     && self.best_supported[index].is_none_or(|best| deeper(*block, best))
                 {
-                    // Sticky support only grows; a qualified descendant remains qualified.
+                    // Sticky support only grows, so a qualified descendant remains qualified.
                     self.best_supported[index] = Some(*block);
                 }
             }
+
+            // Sticky votes only increase child support, so maxima never need rescanning.
             for pair in path.windows(2) {
                 let maximum = self.max_child_support[index].entry(pair[0]).or_default();
-                // Sticky votes only increase child support, so maxima never need rescanning.
                 *maximum = (*maximum).max(self.support[index][&pair[1]]);
             }
         }
         paths
             .index_extensions(&mut self.ancestry)
-            .expect("vote paths were prevalidated against the ancestry index");
+            .expect("prevalidated vote paths must fit the ancestry index");
         self.signers_seen[signer_index] = true;
         self.len += 1;
         Ok(true)
@@ -200,8 +205,8 @@ pub(crate) struct VqcExtraction<D: Digest> {
 impl<D: Digest> VqcExtraction<D> {
     /// Extracts ordering data from one authenticated V-QC transcript.
     ///
-    /// Production extraction flows through [`super::validate_vqc`], which reuses the leader digest
-    /// across derivations; this convenience wrapper serves tests and mocks.
+    /// This wrapper serves tests and mocks. [`super::validate_vqc`] derives the same tips and
+    /// reuses one leader digest across its derivations.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn new<H, S>(certificate: &Vqc<S, D>, config: CodecConfig) -> Result<Self, Error>
     where
@@ -688,6 +693,7 @@ impl<D: Digest> PreparedVotes<D> {
                 *children.entry(*child).or_default() += 1;
             }
         }
+
         // Every future carry beyond this tip must support one exact immediate child.
         // Unseen voters and Byzantine replacements can add at most unseen + f support.
         Ok(children.into_values().max().unwrap_or(0))
@@ -745,13 +751,15 @@ mod tests {
 
     #[test]
     fn settlement_bounds_child_support_and_unseen_voters_by_faults() {
-        // n = 6 tolerates f = 1; a pool of five votes leaves one voter unseen.
+        // n = 6 tolerates f = 1, and a pool of five votes leaves one voter unseen.
         let settlement = Settlement::new(config(6), 5).unwrap();
         assert!(settlement.settled(0));
         assert!(!settlement.settled(1));
+
         // Support that would overflow when unseen voters are added is never settled.
         assert!(!settlement.settled(usize::MAX));
 
+        // A complete pool has no unseen voters, and more votes than participants is an error.
         let complete = Settlement::new(config(6), 6).unwrap();
         assert!(complete.settled(1));
         assert!(!complete.settled(2));
@@ -776,6 +784,8 @@ mod tests {
             config,
         )
         .unwrap();
+
+        // Plant a different parent for the second block of chain 1's extension.
         let paths = VotePaths::new::<Sha256, FnDsa<FnDsa1024>>(
             DigestedLeader::with_digest(&leader, pool.leader),
             &pool.proposals,
@@ -791,6 +801,8 @@ mod tests {
         pool.ancestry
             .insert_parent(suffix[1], wrong_parent)
             .unwrap();
+
+        // The conflicting vote is rejected and leaves every field unchanged.
         let before = pool.clone();
         let signer = Participant::new(0);
         assert_eq!(
@@ -805,6 +817,8 @@ mod tests {
         assert_eq!(pool.max_child_support, before.max_child_support);
         assert_eq!(pool.ancestry, before.ancestry);
         assert_eq!(pool.len, before.len);
+
+        // The signer can still insert a valid vote, after which its entry is sticky.
         let valid = VoteBody::for_leader(
             DigestedLeader::new::<Sha256>(&leader),
             body.positions().to_vec(),

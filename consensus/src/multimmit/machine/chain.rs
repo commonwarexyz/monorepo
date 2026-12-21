@@ -3,8 +3,8 @@
 //!
 //! [`ChainState`] composes the per-chain DA state (`da.rs`), the local producer's pipeline
 //! (`producer.rs`), and the DA signing choices (`signing.rs`). Vote bodies and chain proposals are
-//! built in `vote_body.rs`. Verified blocks are routed to their chain plane (see
-//! `eligibility.rs`) through [`ValidatorCommand::Observe`].
+//! built in `vote_body.rs`. Verified blocks reach their chain plane in `eligibility.rs` through
+//! [`ValidatorCommand::Observe`].
 
 use super::{
     capability::{Capabilities, Capability, ChainCommand, ObservedBlock, ValidatorCommand},
@@ -42,21 +42,23 @@ pub(crate) struct ChainHeights {
     pub(crate) da_voted: Height,
 }
 
-/// Returns whether `participant` forwards unplaced certificates on entry to `view` (see
-/// [`ChainState::unplaced_certificates`]), among `participants` validators.
+/// Returns whether `participant` forwards [`ChainState::unplaced_certificates`] on entry to
+/// `view`, among `participants` validators.
 ///
 /// Each view's candidate forwarders are `f + 1` consecutive participants, so the next leader
-/// receives at most `f + 1` copies of each certificate per view. Only candidates holding the
-/// certificate send it, none sends to itself, and a producer never forwards its own chain's, so a
-/// view delivers a correct copy only when a candidate is such a correct holder. When every correct
-/// validator holds it, as with a correct producer, at least one candidate is correct, and a correct
-/// copy arrives unless every correct candidate is the producer or the next leader.
+/// receives at most `f + 1` copies of each certificate per view. A candidate sends only
+/// certificates it holds, never sends to itself, and never forwards its own chain's certificates.
+/// A view therefore delivers a correct copy only when some candidate is a correct holder.
+///
+/// When every correct validator holds the certificate, as with a correct producer, at least one
+/// candidate is correct. A correct copy then arrives unless every correct candidate is the producer
+/// or the next leader.
 ///
 /// The window advances by `f + 1` participants per view, so every validator is a candidate within
 /// any `ceil(n / (f + 1))` consecutive views of one pass over the `n`-entry leader schedule. Each
-/// pass also shifts the window by `f + 1`, so within `ceil(n / (f + 1))` passes, at most
-/// `n * ceil(n / (f + 1))` views, every validator is a candidate on the entry before every
-/// schedule position: a certificate one correct forwarder holds still reaches every scheduled
+/// pass also shifts the window by `f + 1`. Within `ceil(n / (f + 1))` passes, or at most
+/// `n * ceil(n / (f + 1))` views, every validator is therefore a candidate on the entry before
+/// every schedule position. A certificate that one correct forwarder holds reaches every scheduled
 /// leader, whatever the schedule.
 pub(crate) fn forwards_at(view: View, participant: Participant, participants: usize) -> bool {
     let Ok(count) = u32::try_from(participants) else {
@@ -75,29 +77,37 @@ pub(crate) fn forwards_at(view: View, participant: Participant, participants: us
 
 /// Chain state owned by the deterministic machine.
 ///
-/// The DA choices, producer headers, and DA signing reservations (see
-/// [`Self::reserve_signing`] and [`Self::replay_signing`]) mirror durable state; everything else
-/// is rebuildable from admitted artifacts and durable anchors.
+/// The DA choices, producer headers, and DA signing reservations mirror durable state. Everything
+/// else can be rebuilt from admitted artifacts and durable anchors. [`Self::reserve_signing`] and
+/// [`Self::replay_signing`] maintain the reservations.
 pub(crate) struct ChainState<S: Scheme, D: Digest> {
+    /// The epoch's codec configuration.
     pub(super) config: CodecConfig,
+    /// Whether the epoch's parameters enable payments.
     pub(super) payments: bool,
+    /// The epoch's lifecycle state. Closing reports derive their expected predecessor from it.
     pub(super) epoch_state: EpochState<D>,
+    /// The state transferred from the previous epoch. Its DA choices veto conflicting votes.
     pub(super) imported: Option<Arc<crate::multimmit::epoch::seal::Transfer<D>>>,
+    /// How this node selects anchors and blocks for its chain proposals.
     pub(super) proposal_policy: ProposalPolicy,
+    /// The epoch this state serves.
     pub(super) epoch: Epoch,
     /// This node's participant when it validates, or `None` when it observes.
     pub(super) me: Option<Participant>,
+    /// The number of DA votes that certify a block.
     pub(super) da_quorum: usize,
     /// Each chain's path limits.
     pub(super) limits: ChainLimits,
     /// The highest held certificate height each chain had above its placed tip at the last view
-    /// entry, which [`Self::unplaced_certificates`] reads.
+    /// entry. [`Self::unplaced_certificates`] reads and updates it.
     unplaced: Vec<Option<Height>>,
     /// Whether any chain is certified-only, so [`Self::unplaced_certificates`] has work to do.
     forwards: bool,
     /// Whether any chain's placement implies a certificate (`d = 0` and `e = 0`), so that
     /// certificates may need to be recovered from peers.
     implies_certificates: bool,
+    /// The per-chain DA state.
     pub(super) da: DaState<S, D>,
     /// The local producer's pipeline, when this node produces a chain.
     pub(super) producer: Option<ProducerState<D>>,
@@ -155,7 +165,9 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         }
     }
 
-    /// A previous choice vetoes conflicts but never supplies current availability.
+    /// Returns whether the previous epoch's DA choices permit a vote for `header`.
+    ///
+    /// A previous choice vetoes a conflicting header but never supplies current availability.
     pub(crate) fn permits_vote<H: Hasher<Digest = D>>(
         &self,
         header: &crate::multimmit::types::TransactionBlockHeader<D>,
@@ -166,14 +178,15 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             .is_none_or(|prior| *prior == header.digest::<H>())
     }
 
-    /// Returns whether any chain's placement implies a DA certificate; see
-    /// [`Self::placement_implies_certificate`].
+    /// Returns whether any chain's placement implies a DA certificate, as
+    /// [`Self::placement_implies_certificate`] defines it.
     pub(crate) const fn implies_certificates(&self) -> bool {
         self.implies_certificates
     }
 
-    /// Returns whether placing `chain` above a height implies a DA certificate at or above it: the
-    /// chain proposes no uncertified blocks (`d = 0`) and votes extend it by none (`e = 0`).
+    /// Returns whether placing `chain` above a height implies a DA certificate at or above that
+    /// height. This holds when the chain proposes no uncertified blocks (`d = 0`) and votes extend
+    /// it by none (`e = 0`).
     pub(crate) fn placement_implies_certificate(&self, chain: ChainId) -> bool {
         self.limits
             .get(chain)
@@ -189,8 +202,9 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         self.payments && self.placement_implies_certificate(chain)
     }
 
-    /// Returns how many blocks above `chain`'s certified anchor a producer builds and a validator
-    /// DA-votes. A chain outside the epoch takes the largest window of any chain.
+    /// Returns `chain`'s pipeline window: how many blocks a producer prepares above its window
+    /// base and a validator DA-votes above the certified anchor. A chain outside the epoch takes
+    /// the largest window of any chain.
     pub(super) fn pipeline_window(&self, chain: ChainId) -> u64 {
         let limits = self.limits.get(chain).unwrap_or(self.limits.max());
         u64::from(limits.pipeline_window())
@@ -208,12 +222,13 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     /// holds, so a producer that withholds its certificate from leaders would stall the chain. For
     /// each such chain, this returns the highest held certificate when a certificate held at the
     /// previous view entry is still above the placed tip. The cost is bounded at one certificate
-    /// per certified-only chain per view entry, and is often redundant: a leader that received the
-    /// certificate just after proposing still leaves it unplaced for one more view.
+    /// per certified-only chain per view entry. It is often redundant, since a leader that received
+    /// the certificate just after proposing still leaves it unplaced for one more view.
     ///
-    /// The chain this node produces is skipped: its certificates leave only through the producer's
-    /// durable publication, which retries until a later certificate supersedes it, so forwarding
-    /// sends only certificates this node received or recovered as a non-producer.
+    /// The chain this node produces is skipped. Its certificates leave only through the producer's
+    /// durable publication, and that publication retries until a later certificate supersedes it.
+    /// Forwarding therefore sends only certificates this node received or recovered as a
+    /// non-producer.
     pub(crate) fn unplaced_certificates(
         &mut self,
         placed: &[BlockRef<D>],
@@ -281,9 +296,10 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 self.advance_produced::<H>(block);
             }
         }
-        // The block store and its validations live in the chain's chain plane: route the new
-        // certified anchor so the plane settles them, and the surviving DA choices so its
-        // eligibility read-copy tracks this durable retirement.
+
+        // The chain plane owns the block store and its validations. Route the new certified anchor
+        // so the plane settles them, and the surviving DA choices so its eligibility read-copy
+        // tracks this durable retirement.
         self.capabilities.push(Capability::Validator(
             block.chain(),
             ValidatorCommand::AnchorAdvanced(block),
@@ -313,8 +329,8 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             .map(|(index, (floor, chain))| {
                 let certified = chain.certified_height();
 
-                // The chain plane owns the block store; its offered run's reach is the
-                // highest locally validated height the machine still tracks for this chain.
+                // The chain plane owns the block store. The reach of its offered run is the highest
+                // locally validated height the machine still tracks for this chain.
                 let locally_valid = Some(chain.ready_through);
                 let da_voted = chain
                     .local_da_votes
@@ -336,10 +352,10 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 .into_iter()
                 .flatten()
                 .max()
-                .expect("every chain has a floor");
+                .expect("every chain must have a floor");
 
-                // Retention drops DA votes at or below the retired frontier, so an empty vote map
-                // reports that frontier rather than dipping back to the genesis floor.
+                // Retention drops DA votes at or below the retired frontier. An empty vote map
+                // therefore reports that frontier, and never a height below the genesis floor.
                 let da_voted =
                     da_voted.unwrap_or_else(|| chain.data_retired_through.max(floor.height()));
 
@@ -378,12 +394,13 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 // The machine records producer ancestry before the block leaves for its chain's
                 // chain plane, so observation identity and order stay with the machine. The block
                 // store and application validation live in the plane. Competing blocks at one
-                // height are all routed; accountability, not this check, handles the equivocation.
+                // height are all routed, and accountability handles the equivocation.
                 if !self.da.record_header::<H>(block.header())? {
                     return Err(ChainError::ProducerConflict);
                 }
-                // Keep equivocation evidence but never let an ineligible
-                // rival displace the transferable block in the plane's offer.
+
+                // Keep the equivocation evidence, but never let an ineligible rival displace the
+                // transferable block in the plane's offer.
                 if !self.permits_vote::<H>(block.header()) {
                     return Ok(());
                 }
@@ -399,8 +416,8 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 ));
             }
             Artifact::DaVote(vote) => {
-                // Shares are only useful to the chain's producer, whose DA recovery task pools
-                // them and decides recovery. The machine keeps minting their observation identity.
+                // Only the chain's producer uses shares. Its DA recovery task pools them and
+                // decides recovery, while the machine still assigns their observation identity.
                 let chain = vote.header().chain();
                 if self.produces(chain) {
                     self.capabilities.push(Capability::ChainDa(
@@ -428,9 +445,9 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         artifact: &Artifact<S, D>,
     ) -> Result<(), ChainError> {
         match artifact {
-            // A block is routed to its chain plane only after producer-signature verification,
-            // so a rejected-unverified block was never stored by the machine nor routed: nothing
-            // to drop.
+            // A block is routed to its chain plane only after producer-signature verification.
+            // A block that failed verification was never stored by the machine or routed, so it
+            // leaves nothing to drop.
             Artifact::TransactionBlock(_) => {}
             Artifact::DaCertificate(certificate) => {
                 self.da.reject_certificate::<H>(id, certificate)?;
@@ -470,8 +487,8 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             .collect()
     }
 
-    /// Returns the eligible data-availability votes a validator may reserve; see
-    /// [`DaState::ready_votes`].
+    /// Returns the eligible DA votes a validator may reserve, as [`DaState::ready_votes`]
+    /// describes.
     pub(crate) fn ready_da_votes(
         &self,
         limit: usize,

@@ -8,13 +8,13 @@ use commonware_codec::EncodeSize as _;
 use commonware_cryptography::Hasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// A block's body held in memory ahead of delivery or a reply.
+/// Block bodies held in memory ahead of delivery or a reply.
 ///
-/// Bodies are evicted oldest first beyond the byte bound, except the pinned ones: the bodies of
-/// the next positions to dispatch, so read-ahead for final reports or lookups never evicts what
-/// delivery is about to need. At most as many bodies are pinned as maximum-size blocks fit the
-/// bound (at least one), so pinned bodies alone never exceed it. The eviction queue is lazy: a
-/// removed body leaves a stale entry that eviction skips, so removal is O(1).
+/// Bodies are evicted oldest first beyond the byte bound. The pinned bodies of the next positions
+/// to dispatch are kept, so other inserts never evict what delivery is about to need. At most as
+/// many bodies are pinned as maximum-size blocks fit the bound (at least one), so pinned bodies
+/// alone exceed it only when the bound is below one maximum-size block. Removal is O(1) and
+/// leaves a stale queue entry that eviction skips.
 pub(super) struct Hot<H: Hasher, B: Body<H>> {
     pub(super) blocks: HashMap<H::Digest, (u64, Block<H, B>)>,
     pub(super) order: VecDeque<(u64, H::Digest)>,
@@ -56,11 +56,15 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
         self.next += 1;
         self.blocks.insert(digest, (self.next, block));
         self.order.push_back((self.next, digest));
-        // Each entry is looked at once per call: pinned ones go to the back.
+
+        // Visit each queued entry at most once, since pinned entries return to the back.
         let mut budget = self.order.len();
         while self.bytes > self.max_bytes && self.blocks.len() > 1 && budget > 0 {
             budget -= 1;
-            let (seq, oldest) = self.order.pop_front().expect("bodies are queued");
+            let (seq, oldest) = self
+                .order
+                .pop_front()
+                .expect("the eviction queue must hold an entry for every visit");
             if self
                 .blocks
                 .get(&oldest)
@@ -72,9 +76,15 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
                 self.order.push_back((seq, oldest));
                 continue;
             }
-            let (_, evicted) = self.blocks.remove(&oldest).expect("checked above");
+            let (_, evicted) = self
+                .blocks
+                .remove(&oldest)
+                .expect("a current queue entry must name a held body");
             self.bytes -= evicted.encode_size();
         }
+
+        // Drop stale entries once they far outnumber held bodies, so removals cannot grow the
+        // queue without bound.
         if self.order.len() > 2 * self.blocks.len() + 16 {
             let blocks = &self.blocks;
             self.order
@@ -112,7 +122,7 @@ impl<H: Hasher, B: Body<H>> Hot<H, B> {
         self.bytes -= freed;
     }
 
-    /// Releases the body of a delivered block: the update owns it now.
+    /// Releases a delivered block's body. The dispatched update holds its own reference.
     pub(super) fn remove(&mut self, reference: BlockRef<H::Digest>) {
         if let Some((_, block)) = self.blocks.remove(&reference.digest()) {
             self.bytes -= block.encode_size();
@@ -156,7 +166,8 @@ mod tests {
         let mut hot = Hot::<Sha256, TestBody>::new(2 * size, size);
         hot.insert(Arc::clone(&blocks[0]));
         hot.insert(Arc::clone(&blocks[1]));
-        // The next delivery's body is pinned, so the second oldest goes instead.
+
+        // Pinning the next delivery's body makes the second oldest body the one evicted.
         hot.pin([blocks[0].reference()]);
         hot.insert(Arc::clone(&blocks[2]));
         assert!(hot.get(blocks[0].reference()).is_some());
@@ -164,7 +175,7 @@ mod tests {
         assert!(hot.get(blocks[2].reference()).is_some());
         assert_eq!(hot.bytes, 2 * size);
 
-        // A delivered body leaves at once; its stale queue entry is skipped later.
+        // A delivered body leaves at once. Eviction skips its stale queue entry later.
         hot.remove(blocks[0].reference());
         assert_eq!(hot.bytes, size);
         hot.insert(Arc::clone(&blocks[3]));
@@ -179,7 +190,8 @@ mod tests {
         let size = blocks[0].encode_size();
         let mut hot = Hot::<Sha256, TestBody>::new(2 * size, size);
         assert_eq!(hot.max_pinned(), 2);
-        // Delivery asks to pin more bodies than fit: only the first ones stay pinned.
+
+        // Asking to pin more bodies than fit pins only the first ones.
         hot.pin(blocks.iter().map(|block| block.reference()));
         for block in &blocks {
             hot.insert(Arc::clone(block));

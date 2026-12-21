@@ -12,18 +12,21 @@ use commonware_codec::{
 };
 use commonware_cryptography::{Digest, Hasher};
 
+/// Domain separator for tip-record commitments.
 const TIP_HISTORY_NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_TIP_HISTORY";
+
+/// Domain separator for the commitment preceding an epoch's first tip record.
 const GENESIS_HISTORY_NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_GENESIS_HISTORY";
 
 /// One compact commitment link for safe-to-extend producer tips.
 ///
 /// A leader block commits to the record derived from its parent V-QC. Validators reconstruct that
-/// record while validating and extending the parent; certificates carry only the commitment.
+/// record while validating and extending the parent. Certificates carry only the commitment.
 ///
 /// Besides the safe tips, a record carries the tip height each chain's proposal reached in the
-/// view that produced it. The ordering sweep places the blocks at or below that height, which the
-/// proposal pins, before any block above it, which only vote extensions endorse. Both vectors are
-/// committed because peers serve history records during catch-up.
+/// view that produced it. The ordering sweep places the blocks the proposal pins, at or below that
+/// height, before any block above it that only vote extensions endorse. Both vectors are committed
+/// because peers serve history records during catch-up.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TipRecord<D: Digest> {
     parent: D,
@@ -32,7 +35,8 @@ pub struct TipRecord<D: Digest> {
 }
 
 impl<D: Digest> TipRecord<D> {
-    /// Maximum size of a frozen record or a record accompanying a Marshal proof.
+    /// Returns the largest encoding of a record under `codec`, such as a frozen record or one
+    /// accompanying a Marshal proof.
     pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
         let chains = codec.chains();
         checked_sum(&[
@@ -133,7 +137,7 @@ pub fn genesis_history<H: Hasher>(genesis: &EpochGenesis<H::Digest>) -> H::Diges
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) fn genesis_tip_commitment<H: Hasher>(genesis: &EpochGenesis<H::Digest>) -> H::Digest {
     TipRecord::at_tips(genesis_history::<H>(genesis), genesis.tips().to_vec())
-        .expect("genesis tips are canonical")
+        .expect("genesis tips must be canonical")
         .commitment::<H>()
 }
 
@@ -171,6 +175,8 @@ mod tests {
             encoded_proposed.as_ref(),
         ]);
         let record = TipRecord::new(parent, tips.clone(), proposed).unwrap();
+
+        // The commitment binds the proposed heights as well as the tips.
         assert_ne!(
             record.commitment::<Sha256>(),
             TipRecord::at_tips(parent, tips)
@@ -178,6 +184,7 @@ mod tests {
                 .commitment::<Sha256>()
         );
 
+        // The commitment hashes the namespace, parent, tips, and proposed heights.
         assert_eq!(record.commitment::<Sha256>(), expected);
     }
 

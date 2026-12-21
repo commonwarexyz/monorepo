@@ -14,9 +14,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Votes and novotes this verifier verified, by view, for certificate transcript discharge.
 ///
-/// The machine attaches the votes it has already accepted when it admits a certificate, but at
-/// scale the view's votes are usually still queued for verification at that moment. Jobs consult
-/// this cache as they start, when the same verifier has typically just verified those votes.
+/// The machine attaches the votes it has already accepted when it admits a certificate. In large
+/// committees, most of the view's votes are still queued for verification at that moment. Jobs
+/// consult this cache as they start, by which time this verifier has usually verified those votes.
 pub(super) struct VerifiedVotes<S: Scheme, D: Digest> {
     views: BTreeMap<View, Vec<Arc<Artifact<S, D>>>>,
     per_view: usize,
@@ -43,7 +43,8 @@ impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
         if messages.len() < self.per_view {
             messages.push(Arc::clone(artifact));
         }
-        // Splitting only when a view falls out keeps the common case to one key comparison.
+
+        // Split only when the oldest view falls out, so the common case costs one key comparison.
         let cutoff = View::new(view.get().saturating_sub(Self::RETAINED_VIEWS));
         if self
             .views

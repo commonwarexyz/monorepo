@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// Pipelined chains everywhere except chain 0, which places only certified blocks.
+/// Returns pipelined limits for every chain but chain 0. Chain 0 gets `d = 0` and `e = 0`, so it
+/// places only certified blocks.
 fn receipt_limits() -> Vec<PathLimits> {
     let mut limits = vec![PathLimits::new(2, 2); PARTICIPANTS as usize];
     limits[0] = PathLimits::new(0, 0);
@@ -65,7 +66,8 @@ fn chains_are_held_to_their_own_pipeline_depth<S: Suite>() {
     let signer = receipts.config.leader(view).get() as usize;
     let mut rng = test_rng();
 
-    // A proposal within the largest depth but above chain 0's is unsigned and unverifiable.
+    // A proposal within the largest depth but above chain 0's cannot be signed, and a copy signed
+    // under uniform limits fails verification.
     let deep = leader(&receipts, view, 1);
     assert_eq!(
         receipts.signers[signer]
@@ -87,6 +89,7 @@ fn chains_are_held_to_their_own_pipeline_depth<S: Suite>() {
     let artifact = Artifact::LeaderBlock(forged);
     assert_expanded_artifacts(&receipts.verifier, &[&artifact], &[], &[false]);
 
+    // A block without payloads fits every chain's depth and verifies.
     let anchored = leader(&receipts, view, 0);
     let signed = receipts.signers[signer]
         .sign_leader_block(anchored)
@@ -151,7 +154,8 @@ fn chains_are_held_to_their_own_extension_bound<S: Suite>() {
     };
     let mut rng = test_rng();
 
-    // An extension within the largest bound but above chain 0's is unsigned and unverifiable.
+    // An extension within the largest bound but above chain 0's cannot be signed, and a copy
+    // signed under uniform limits fails verification.
     assert_eq!(
         receipts.signers[1].sign_vote(body(0)).unwrap_err(),
         Error::Types(TypesError::ExtensionLength)
@@ -168,6 +172,7 @@ fn chains_are_held_to_their_own_extension_bound<S: Suite>() {
             .verify_vote::<_, Sha256, _>(&mut rng, &forged, &Sequential)
     );
 
+    // The same extension on chain 1 fits its bound and verifies.
     let vote = receipts.signers[1].sign_vote(body(1)).unwrap();
     assert!(
         receipts
@@ -226,6 +231,7 @@ fn certificates_carrying_an_out_of_bound_vote_are_rejected<S: Suite>() {
             .is_err()
     );
 
+    // A quorum that extends chain 1 certifies under both bounds.
     let lqc = uniform
         .verifier
         .assemble_lqc::<_, Sha256, _>(&mut rng, block.clone(), &votes(1), &Sequential)
@@ -244,7 +250,8 @@ fn certificates_carrying_an_out_of_bound_vote_are_rejected_for_both_variants() {
 }
 
 fn vqcs_carrying_an_out_of_bound_conflicting_vote_are_rejected<S: Suite>() {
-    // The same keys under uniform limits that admit one extension digest and two.
+    // Two committees with the same keys, under uniform limits that admit one and two extension
+    // digests.
     let tight = Committee::<S>::builder(SEED, PARTICIPANTS)
         .namespace(NAMESPACE)
         .limits(PathLimits::new(2, 1))
@@ -258,7 +265,7 @@ fn vqcs_carrying_an_out_of_bound_conflicting_vote_are_rejected<S: Suite>() {
     let other = leader(&tight, view, 1);
     assert_ne!(block.digest::<Sha256>(), other.digest::<Sha256>());
 
-    // Designated votes fit both committees; the conflicting vote extends chain 0 by two digests.
+    // Designated votes fit both committees. The conflicting vote extends chain 0 by two digests.
     let designated = VoteBody::for_leader(
         DigestedLeader::new::<Sha256>(&block),
         vec![Position::new(0); PARTICIPANTS as usize],
@@ -295,6 +302,7 @@ fn vqcs_carrying_an_out_of_bound_conflicting_vote_are_rejected<S: Suite>() {
         .unwrap();
     assert_eq!(certificate.conflicting_votes().len(), 1);
 
+    // The V-QC verifies under the wide limits but not under the tight ones.
     assert!(
         wide.verifier
             .verify_vqc::<_, Sha256, _>(&mut rng, &certificate, &Sequential)

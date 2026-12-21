@@ -1,7 +1,7 @@
 //! Compact, reversible vote transcripts used by Multimmit quorum certificates.
 //!
 //! A [`Tally`] represents every vote for one leader block by a signer bit. Votes at every
-//! proposal tip that carry the tally's reference extensions need nothing more; any other vote
+//! proposal tip that carry the tally's reference extensions need nothing more. Any other vote
 //! carries a [`Deviation`] naming its lower positions and replacement extensions.
 //!
 //! `compress` builds the canonical tally from expanded votes, and `expand` reconstructs each
@@ -93,8 +93,9 @@ pub struct ExtensionDeviation {
 }
 
 impl ExtensionDeviation {
-    /// Creates an extension replacement for `chain`: `None` clears the chain, and `Some(index)`
-    /// selects the one-based extension path `index`.
+    /// Creates an extension replacement for `chain`.
+    ///
+    /// `None` clears the chain, and `Some(index)` selects the one-based extension path `index`.
     pub const fn new(chain: ChainId, extension: Option<NonZeroUsize>) -> Self {
         Self { chain, extension }
     }
@@ -249,7 +250,7 @@ impl<D: Digest> Tally<D> {
         &self.deviations
     }
 
-    /// Returns the payloads a deviation's replacement selects: empty when it clears the chain.
+    /// Returns the payloads a deviation's replacement selects, or none when it clears the chain.
     fn extension(&self, path: Option<NonZeroUsize>) -> Result<&[D], Error> {
         let Some(path) = path else {
             return Ok(&[]);
@@ -288,8 +289,12 @@ impl<D: Digest> Tally<D> {
                 extension_paths.len(),
             )?);
         }
+
+        // A closing view carries one payment report per signer.
         let reports = if config.closing(leader.view()) {
-            let limit = config.report_limit().expect("closing epoch");
+            let limit = config
+                .report_limit()
+                .expect("closing view must have a report limit");
             let range = RangeCfg::from(1..=limit);
             let count = signers.count();
             let mut reports = Vec::with_capacity(count.min(reader.remaining()));
@@ -330,6 +335,7 @@ impl<D: Digest> Tally<D> {
                 encoded_len(codec.pipeline_depth().saturating_sub(1))?,
             )?,
         ])?;
+
         // A reference comes from one vote, leaving at most (votes - 1) replacements per chain.
         let replaced = if codec.extension_bound() == 0 {
             0
@@ -466,6 +472,7 @@ impl<D: Digest> Read for ConflictingVote<D> {
 
     fn read_cfg(reader: &mut impl Buf, config: &Self::Cfg) -> Result<Self, CodecError> {
         let signer: Participant = ReadExt::read(reader)?;
+
         // The decoded ballot is already within `config`, so only the signer needs checking.
         let ballot = Ballot::read_cfg(reader, config)?;
         if usize::from(signer) >= config.participants() {

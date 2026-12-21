@@ -4,39 +4,38 @@
 //!
 //! Multimmit uses a separate certificate scheme for each of three roles.
 //!
-//! - The ordinary [`Bundler`] signs transaction blocks, leader blocks, votes, and novotes.
-//!   V-QCs and L-QCs carry a [`Bundle`](Bundler::Bundle) of attestations. Each certificate's
-//!   transcript identifies the [`OrdinarySubject`] each signer attested to.
+//! - The ordinary [`Bundler`] signs transaction blocks, leader blocks, votes, and novotes. V-QCs
+//!   and L-QCs carry a [`Bundle`](Bundler::Bundle) of attestations. Each certificate's transcript
+//!   identifies the [`OrdinarySubject`] each signer attested to.
 //! - The data-availability [`certificate::Scheme`] signs [`DaSubject`]s and forms DA certificates
 //!   at `n - 2f` ([`Available`]).
 //! - The nullification [`certificate::Scheme`] signs [`NullifySubject`]s and forms nullifications
 //!   at `2f + 1` ([`NullifyFaults`]).
 //!
-//! A role can only sign its own subject type, and every subject kind signs under its own
-//! namespace, so a signature of one role never verifies as another. A [`Scheme`] names one
-//! scheme per role, and [`Generic`] implements Multimmit's structural checks, signing,
-//! verification, and assembly once over any such suite. The [FN-DSA](fn_dsa) and [ML-DSA](ml_dsa)
-//! suites use one key per participant for all three roles and list one signature per signer.
+//! A role can only sign its own subject type. A [`Scheme`] names one scheme per role, and
+//! [`Generic`] implements Multimmit's structural checks, signing, verification, and assembly once
+//! over any such suite. The [FN-DSA](fn_dsa) and [ML-DSA](ml_dsa) suites use one key per
+//! participant for all three roles and list one signature per signer.
 //!
 //! # Receipts
 //!
-//! A payment chain's producer turns the DA votes of `n - f` validators into a receipt: a DA
-//! certificate whose signers it can count (see
-//! [`Parameters::payment_chain`](crate::multimmit::config::Parameters::payment_chain)). Threshold
-//! certificates hide their signers, so an epoch with payments needs a suite whose DA role is
-//! attributable. [`Scheme::da_signers`] counts a certificate's signers.
+//! On a [payment chain](crate::multimmit::config::Parameters::payment_chain), a valid DA
+//! certificate counts as a receipt when [`Scheme::da_signers`] reports at least `n - f` distinct
+//! signers. Payments require an attributable DA scheme because a threshold signature hides them.
 //!
 //! # Namespaces
 //!
-//! A deployment picks one globally unique base namespace. Every signed subject kind signs under
-//! the base namespace followed by its own suffix (for example `_VOTE` or `_DA_VOTE`), so a
-//! signature for one kind never verifies as another. [`Namespace`] holds the derived namespaces.
+//! Each deployment chooses a globally unique base namespace. [`Namespace`] appends a distinct
+//! suffix for each kind of message, such as `_VOTE` or `_DA_VOTE`. A signature for one kind
+//! cannot authenticate another.
 //!
 //! # Signed messages
 //!
-//! Every subject signs the canonical encoding of its object: a transaction-block header, a leader
-//! block, a vote body, or the round of a novote or nullify share. Each encoding starts with the
-//! object's epoch.
+//! Signers use the canonical encoding of a transaction-block header, leader block, vote body,
+//! or the round of a novote or nullify share. Each encoding starts with the object's epoch.
+//! A carried header starts with the carrying epoch, followed by its original epoch and chain.
+//! [`original`](crate::multimmit::types::TransactionBlockHeader::original) recovers the header
+//! its producer signed in the origin epoch.
 //!
 //! # Signing slots
 //!
@@ -47,11 +46,8 @@
 //!
 //! # Known messages
 //!
-//! Batch verification accepts [`Verified`] messages the node already checked. A known vote or
-//! novote is attached to the matching term of a certificate transcript (see
-//! [`Term`](commonware_cryptography::certificate::Term)), and a known DA certificate discharges
-//! the matching leader-block anchor. A forged or mismatched known message can fail an artifact
-//! but never pass one.
+//! Batch verification can reuse a [`Verified`] vote or novote in a certificate transcript.
+//! It can also reuse a DA certificate that anchors a leader block.
 
 use crate::{
     Epochable,
@@ -93,6 +89,7 @@ pub(crate) use generic::SignatureVerification;
 pub(crate) use generic::{CertificateVotes, DaRecoveryError};
 pub use generic::{Error, Generic};
 
+// The three roles share signing keys. Distinct suffixes bind each signature to its message kind.
 const TRANSACTION_BLOCK_SUFFIX: &[u8] = b"_TRANSACTION_BLOCK";
 const LEADER_BLOCK_SUFFIX: &[u8] = b"_LEADER_BLOCK";
 const DA_VOTE_SUFFIX: &[u8] = b"_DA_VOTE";
@@ -144,8 +141,8 @@ impl CertificateNamespace for Namespace {
 /// and [`Generic`] always calls role schemes with it.
 pub type RoleDigest = sha256::Digest;
 
-/// The field of a suite marker: it owns no values of its parameters and is always `Send` and
-/// `Sync`.
+/// The field of a suite marker. It owns no values of its parameters and is `Send` and `Sync`
+/// whatever they are.
 type Marker<T> = core::marker::PhantomData<fn() -> T>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,7 +347,7 @@ pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::
 
 /// A suite of signature schemes for Multimmit's three key roles.
 ///
-/// Implementors are marker types: protocol objects are generic over a suite, while a [`Generic`]
+/// Implementors are marker types. Protocol objects are generic over a suite, and a [`Generic`]
 /// holds one instance of each role scheme for an epoch. Every role must be constructed over the
 /// same ordered set of [`Self::Name`] identities.
 ///
@@ -358,7 +355,8 @@ pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::
 ///
 /// - Key registration for [`Self::Ordinary`] must rule out rogue-key attacks when bundling
 ///   attestations across subjects.
-/// - [`Self::Da`] forms certificates at `n - 2f` ([`Available`]), and [`Self::Nullify`] at `2f + 1`.
+/// - [`Self::Da`] forms certificates at `n - 2f` ([`Available`]), and [`Self::Nullify`] at
+///   `2f + 1`.
 pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// The name identifying each participant in the roster.
     type Name: Array;
@@ -394,23 +392,19 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
 
     /// Writes a stable, domain-unique identifier for this signature suite into `hasher`.
     ///
-    /// Implementations must feed fixed protocol constants rather than Rust type names so suite
-    /// commitments are portable across compilers and builds.
+    /// Use fixed protocol constants so the commitment is stable across compilers and builds.
     fn write_suite_id(hasher: &mut sha256::Sha256);
 }
 
-/// A locally verified message that can stand in for part of a batch-verified artifact.
+/// A message the caller has already verified under this epoch's namespaces and keys.
 ///
-/// A node that verified a vote or novote individually already holds its signature over that
-/// exact message. When a certificate's transcript reproduces the message, the known attestation
-/// is attached to that transcript term: schemes with unique, subtractable signatures discharge
-/// it without a pairing, and list schemes accept a listed signature equal to it, so a
-/// certificate built from messages the node has already seen verifies at little or no cost.
+/// Batch verification trusts these messages. Only supply a vote or novote after checking its
+/// signature for the exact signer and subject. The verifier attaches the attestation to the
+/// matching [term](commonware_cryptography::certificate::Term) in the certificate transcript.
+/// With individual signatures, a different signature for the same term still needs verification.
 ///
-/// A recovered data-availability certificate is likewise known for its header: a leader block
-/// anchoring a chain on a certificate the node already holds byte for byte needs no verification
-/// for that anchor. A differing certificate for the same header is still verified, so a known
-/// message can only remove work, never pass a forgery.
+/// A leader block can skip the check for an anchor only when the entire DA certificate matches.
+/// A different certificate for the same header still needs verification.
 #[derive(Debug)]
 pub enum Verified<'a, S: Scheme, D: Digest> {
     /// An ordinary vote whose signature has been verified.

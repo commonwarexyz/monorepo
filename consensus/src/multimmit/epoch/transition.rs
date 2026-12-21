@@ -35,8 +35,8 @@ pub enum Error {
     /// Transfer has yet to supply an authenticated ancestor or the full log.
     #[error("missing boundary data")]
     Missing,
-    /// Transfer needs this exact canonical block reference. Decode the
-    /// bytes as `BlockRef<D>` and authenticate the supplied header on retry.
+    /// Transfer needs the header of this exact block. The bytes encode its `BlockRef<D>`,
+    /// and the header supplied on retry must be authenticated against it.
     #[error("missing certified ancestor {0:?}")]
     MissingAncestor(Bytes),
     /// The cumulative output index would overflow.
@@ -86,27 +86,28 @@ impl<D: Digest> TailRange<D> {
 
 /// Authenticated previous participation for every member of a successor committee.
 ///
-/// The orchestrator must explicitly account for every member of the successor roster:
-/// - Any member present in the immediate predecessor epoch (`epoch - 1`) has mandatory prior
-///   participation `Some(epoch - 1)`.
-/// - Any member absent from `epoch - 1` must be explicitly declared as either fresh (`None`) or
-///   returning from an earlier epoch (`Some(earlier)` with `earlier < epoch - 1`).
+/// The orchestrator accounts for every member of the successor roster:
 ///
-/// Verification fails closed if an absent member is omitted or if any immediate predecessor
-/// member is misdeclared.
+/// - A member of the immediate predecessor epoch (`epoch - 1`) has prior participation
+///   `Some(epoch - 1)`.
+/// - A member absent from `epoch - 1` is declared fresh (`None`) or returning from an earlier
+///   epoch (`Some(earlier)` with `earlier < epoch - 1`).
+///
+/// Verification fails closed if an absent member is omitted or a member of the immediate
+/// predecessor is misdeclared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PriorParticipation {
     /// Every member of the successor committee participated in the immediate predecessor epoch
     /// (`epoch - 1`). Fails closed if any successor member was absent from `epoch - 1`.
     ImmediatePredecessor,
-    /// Explicit previous participation epoch for every successor committee member, in roster
-    /// order (length must equal the successor committee size).
+    /// Previous participation epoch of each successor committee member, in roster order. Its
+    /// length must equal the successor committee size.
     Explicit(Vec<Option<Epoch>>),
 }
 
 impl PriorParticipation {
-    /// Explicitly declares every member of a `participants`-sized committee as fresh (never
-    /// participated in any prior epoch). Fails closed if any member was in `epoch - 1`.
+    /// Declares every member of a `participants`-sized committee fresh, with no prior
+    /// participation. Verification fails closed if any member was in `epoch - 1`.
     pub fn fresh(participants: usize) -> Self {
         Self::Explicit(vec![None; participants])
     }
@@ -114,9 +115,9 @@ impl PriorParticipation {
     /// Starts from `Some(predecessor)` for every slot and applies explicit declarations for the
     /// members absent from `predecessor`.
     ///
-    /// Fails if any participant index is out of range, repeated, or declares an epoch `>= predecessor`.
-    /// Verification still fails closed if any non-overridden member was absent from `predecessor`
-    /// or any overridden member was present in `predecessor`.
+    /// Returns [`Error::Configuration`] if a participant index is out of range or repeated, or
+    /// declares an epoch `>= predecessor`. Verification fails closed if a member without a
+    /// declaration was absent from `predecessor`, or a declared member was present in it.
     pub fn with_returning(
         participants: usize,
         predecessor: Epoch,
@@ -160,17 +161,29 @@ impl PriorParticipation {
 /// The tail follows the old committee's slot order even if producers later move.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate<D: Digest> {
+    /// Epoch this candidate closes.
     epoch: Epoch,
+    /// Digest of the closing epoch's checkpoint.
     pub(crate) checkpoint: D,
+    /// Identifier of the closing L-QC.
     id: CertificateId<D>,
+    /// Encoded closing L-QC.
     proof: Bytes,
+    /// Maximum encoded size of `proof` under the closing epoch's codec.
     pub(crate) proof_limit: usize,
+    /// Last history commitment of the frozen prefix.
     history: D,
+    /// Tip of each chain through ordinary emission.
     frozen: Vec<BlockRef<D>>,
+    /// Last selected block on each chain, set once the payment cut finishes.
     tips: Vec<BlockRef<D>>,
+    /// Number of payment blocks selected above `frozen`.
     tail_len: u64,
+    /// Verified parent links from headers embedded in the closing reports.
     embedded: BTreeMap<BlockRef<D>, BlockRef<D>>,
+    /// Whether each chain is a payment chain.
     payments: Vec<bool>,
+    /// Predecessor adopted by the closing epoch, or `None` for a root epoch.
     pub(crate) predecessor: Option<CertificateId<D>>,
     /// Ordered roster identities of `epoch` (`O(roster)`).
     pub(crate) participants: Vec<Bytes>,
@@ -178,16 +191,17 @@ pub struct Candidate<D: Digest> {
     producers: Vec<Bytes>,
     /// Earliest epoch of uninterrupted production per chain in `epoch` (`O(chains)`).
     since: Vec<Epoch>,
+    /// Last cumulative output index, including the payment tail.
     through: u64,
 }
 
 impl<D: Digest> Candidate<D> {
-    /// Begin verifying an exact closing quorum.
+    /// Begins verifying an exact closing L-QC.
     ///
     /// Authenticates the L-QC, frozen prefix, and every embedded closing report
     /// once, then advances the bounded payment cut through embedded report headers.
-    /// Supply any missing certified ancestors incrementally via the returned
-    /// [`CandidateVerifier`] without restarting verification or retaining the full
+    /// Supply missing certified ancestors one at a time through the returned
+    /// [`CandidateVerifier`], without restarting verification or holding the full
     /// ancestry in memory.
     pub fn verify<H: Hasher<Digest = D>, S: Scheme>(
         protocol: &Protocol<D>,
@@ -205,6 +219,9 @@ impl<D: Digest> Candidate<D> {
             .authenticated_lqc_votes::<H>(rng, proof, strategy)
             .ok_or(Error::Proof)?;
         let id = proof.id::<H>();
+
+        // Each proposal anchors its chain's frozen tip at or above the genesis tip. The frozen
+        // blocks extend the cumulative output index.
         let mut frozen_through = protocol.start_index();
         let mut frozen = Vec::with_capacity(codec.chains());
         let mut payments = Vec::with_capacity(codec.chains());
@@ -230,6 +247,8 @@ impl<D: Digest> Candidate<D> {
             payments.push(protocol.payment_chain(tip.chain()));
         }
 
+        // Count each authenticated report toward its top and record the parent links its
+        // headers embed.
         let mut verified = BTreeSet::new();
         let mut embedded = BTreeMap::new();
         let mut coverage = BTreeMap::new();
@@ -240,8 +259,10 @@ impl<D: Digest> Candidate<D> {
                     if top.height() <= floor.height() {
                         return;
                     }
-                    // An inherited reference is terminal. Its signed suffix must
-                    // reach the frozen block without a single external lookup.
+
+                    // An inherited base is terminal, so its signed suffix must reach the
+                    // frozen block without any external lookup. Otherwise the report counts
+                    // for nothing.
                     if report.base().is_inherited()
                         && !report
                             .suffix()
@@ -267,10 +288,13 @@ impl<D: Digest> Candidate<D> {
                 })
                 .ok_or(Error::Proof)?;
         }
+
+        // A height qualifies once n - 3f reports cover it.
         let threshold = codec.participants() - 3 * codec.max_faults();
         let mut cut = PaymentCut::new(frozen.clone(), threshold, coverage)?;
         cut.advance(&embedded)?;
 
+        // Record the closing epoch's roster, producers, and continuity for successor checks.
         let proof_limit = codec
             .max_artifact_bytes::<S, D>()
             .ok_or(Error::Overflow)?
@@ -320,7 +344,7 @@ impl<D: Digest> Candidate<D> {
     pub const fn id(&self) -> CertificateId<D> {
         self.id
     }
-    /// Native proof including signer-specific reports.
+    /// Encoded closing L-QC, including signer-specific reports.
     pub const fn proof(&self) -> &Bytes {
         &self.proof
     }
@@ -360,13 +384,12 @@ impl<D: Digest> Candidate<D> {
 
 /// Resumable, bounded-memory verifier for a closing L-QC's payment cut.
 ///
-/// The verifier retains only a sparse descending frontier of size
-/// `O(committee * payment_chains)` plus the headers already embedded inside the
-/// closing proof. Supply each requested ancestor via [`Self::supply`] (or use
-/// [`Self::resolve`] / [`Self::resolve_async`]) until [`Self::wants`] returns
-/// `None`, then call [`Self::finish`].
+/// The verifier holds only a sparse frontier of `O(committee * payment_chains)` entries and
+/// the parent links embedded in the closing proof. Supply each ancestor that [`Self::wants`]
+/// requests with [`Self::supply`] until it returns `None`, then call [`Self::finish`].
+/// [`Self::resolve`] and [`Self::resolve_async`] run this loop with a fetch function.
 pub struct CandidateVerifier<H: Hasher> {
-    // Private until finish installs the verified tips and cumulative index.
+    // Kept private until `finish` installs the verified tips and cumulative index.
     candidate: Candidate<H::Digest>,
     cut: PaymentCut<H::Digest>,
 }
@@ -387,18 +410,17 @@ impl<H: Hasher> CandidateVerifier<H> {
         self.candidate.id()
     }
 
-    /// Returns the next certified ancestor block whose header must be supplied,
-    /// or `None` when the payment cut is ready for [`Self::finish`] (or has failed).
+    /// Returns the next certified ancestor whose header must be supplied. Returns `None` once
+    /// the payment cut is ready for [`Self::finish`] or has failed.
     pub const fn wants(&self) -> Option<BlockRef<H::Digest>> {
         self.cut.wants()
     }
 
-    /// Supply the header for the exact block currently requested by [`Self::wants`].
+    /// Supplies the header of the exact block that [`Self::wants`] requests.
     ///
-    /// Validates the header's canonical digest, chain, height, epoch, and native
-    /// payment evidence before advancing. An invalid header returns
-    /// `Err(Error::Proof)` without modifying verifier state, so the caller can
-    /// retry with another source.
+    /// Checks the header's canonical digest, chain, height, epoch, and native payment
+    /// evidence before advancing. An invalid header returns `Err(Error::Proof)` without
+    /// changing verifier state, so the caller can retry with another source.
     pub fn supply(&mut self, header: &TransactionBlockHeader<H::Digest>) -> Result<(), Error> {
         if let Some(error) = self.cut.failed() {
             return Err(error);
@@ -411,7 +433,7 @@ impl<H: Hasher> CandidateVerifier<H> {
             .supply_parent(header.parent_ref(), &self.candidate.embedded)
     }
 
-    /// Complete verification and return the compact [`Candidate`].
+    /// Completes verification and returns the compact [`Candidate`].
     ///
     /// Returns `Err(Error::MissingAncestor(_))` if [`Self::wants`] is still `Some`.
     pub fn finish(self) -> Result<Arc<Candidate<H::Digest>>, Error> {
@@ -429,7 +451,7 @@ impl<H: Hasher> CandidateVerifier<H> {
         Ok(Arc::new(candidate))
     }
 
-    /// Drive verification to completion using a synchronous ancestor lookup.
+    /// Drives verification to completion using a synchronous ancestor lookup.
     pub fn resolve<F>(mut self, mut fetch: F) -> Result<Arc<Candidate<H::Digest>>, Error>
     where
         F: FnMut(BlockRef<H::Digest>) -> Result<TransactionBlockHeader<H::Digest>, Error>,
@@ -441,7 +463,7 @@ impl<H: Hasher> CandidateVerifier<H> {
         self.finish()
     }
 
-    /// Drive verification to completion using a bounded asynchronous ancestor fetch.
+    /// Drives verification to completion using an asynchronous ancestor fetch.
     pub async fn resolve_async<F, Fut, E>(
         mut self,
         mut fetch: F,
@@ -484,7 +506,7 @@ pub struct Selected<D: Digest> {
 }
 
 impl<D: Digest> Selected<D> {
-    /// Verify finality of the successor's signed choice. Different witnesses
+    /// Verifies finality of the successor's signed choice of predecessor. Different witnesses
     /// can name the same predecessor.
     pub fn verify<H: Hasher<Digest = D>, S: Scheme>(
         successor: &Protocol<D>,
@@ -554,10 +576,11 @@ impl<D: Digest> Selected<D> {
     }
 }
 
+/// A held candidate and the successor genesis that inherits from it.
 type Prepared<D> = (Arc<Candidate<D>>, EpochGenesis<D>);
 
-/// One view-zero consensus parent can have several initial transaction logs.
-/// The application has attested local possession for every entry.
+/// Opening state of a successor epoch. Its view-zero consensus parent can have several initial
+/// transaction logs, and the application has attested local possession of every entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening<D: Digest> {
     pub(crate) prepared: BTreeMap<CertificateId<D>, Prepared<D>>,
@@ -570,27 +593,31 @@ pub struct Opening<D: Digest> {
 }
 
 impl<D: Digest> Opening<D> {
+    /// Genesis inherited from the local proposal preference.
     pub fn preferred(&self) -> &EpochGenesis<D> {
         &self.prepared[&self.preferred].1
     }
 
+    /// Held candidate `id`, if any.
     pub fn candidate(&self, id: CertificateId<D>) -> Option<&Arc<Candidate<D>>> {
         self.prepared.get(&id).map(|(candidate, _)| candidate)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// Genesis inherited from held candidate `id`, if any.
     pub fn genesis(&self, id: CertificateId<D>) -> Option<&EpochGenesis<D>> {
         self.prepared.get(&id).map(|(_, genesis)| genesis)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// Genesis inherited from each held candidate.
     pub fn bases(&self) -> impl Iterator<Item = &EpochGenesis<D>> {
         self.prepared.values().map(|(_, genesis)| genesis)
     }
 }
 
-/// Active epoch state bound to an immutable checkpoint, with no orphan opening candidates
-/// or selection witness retained.
+/// Active epoch state bound to an immutable checkpoint. It keeps no orphan opening candidates
+/// or selection witness.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adopted<D: Digest> {
     pub(crate) checkpoint: Arc<Checkpoint<D>>,
@@ -599,7 +626,7 @@ pub struct Adopted<D: Digest> {
 }
 
 impl<D: Digest> Protocol<D> {
-    /// Checks whether `scheme` matches this protocol parameters, suite, ordered identities,
+    /// Returns whether `scheme` matches this protocol's parameters, suite, ordered identities,
     /// producer continuity, and authenticated prior participation.
     pub fn matches_committee<S: Scheme>(&self, scheme: &Generic<S>) -> bool {
         if self.parameters() != scheme.parameters() || !self.parameters().fits_suite::<S, D>() {
@@ -608,6 +635,7 @@ impl<D: Digest> Protocol<D> {
         match &self.state {
             EpochState::Root => true,
             EpochState::Opening(opening) => {
+                // Each successor producer comes from its declared source slot, or is new.
                 let prior = &opening.prepared[&opening.preferred].0;
                 let previous_slots = prior
                     .producers
@@ -629,6 +657,8 @@ impl<D: Digest> Protocol<D> {
                 if !producers_match {
                     return false;
                 }
+
+                // Declared prior participation agrees with the preferred candidate's roster.
                 let prev_roster: HashSet<&[u8]> =
                     prior.participants.iter().map(Bytes::as_ref).collect();
                 let prev_epoch = prior.epoch;
@@ -672,12 +702,12 @@ impl<D: Digest> Protocol<D> {
         }
     }
 
-    /// Prepare one successor execution. The first candidate is the local proposal
+    /// Prepares one successor execution. The first candidate is the local proposal
     /// preference. All candidates share one set of signing slots.
     ///
-    /// Supply the authenticated producer mapping in successor slot order (a new producer has no
-    /// source) and the authenticated [`PriorParticipation`] of every successor committee member.
-    /// As with application block validation, `holds` is a custody promise: return true only after
+    /// Supply the authenticated producer mapping in successor slot order, where a new producer
+    /// has no source, and the authenticated [`PriorParticipation`] of every successor member.
+    /// `holds` is a custody promise, as in application block validation. Return true only after
     /// verifying and durably acquiring the entire log and all boundary data named by that exact
     /// proof. Before serving another candidate, acquire it and reopen with the expanded set under
     /// the same epoch partition. Never reset voting state.
@@ -696,6 +726,9 @@ impl<D: Digest> Protocol<D> {
         {
             return Err(Error::Configuration);
         }
+
+        // Map each successor chain to its source slot. A continuing producer keeps its `since`,
+        // and a new one starts in this epoch.
         let mut used = BTreeSet::new();
         let mut since = Vec::with_capacity(sources.len());
         for source in sources {
@@ -726,8 +759,8 @@ impl<D: Digest> Protocol<D> {
         self.prepare(opening, first, candidates, holds)
     }
 
-    /// Add acquired logs to an opening engine's held set. Preserve its
-    /// proposal preference, committee, slot assignments and imported choices.
+    /// Adds acquired logs to an opening engine's held set. Keeps its proposal preference,
+    /// committee, slot assignments, and imported choices.
     pub fn acquire(
         mut self,
         candidates: &[Arc<Candidate<D>>],
@@ -758,6 +791,9 @@ impl<D: Digest> Protocol<D> {
                 }
                 continue;
             }
+
+            // Every candidate closes the same epoch with the same frozen prefix, roster, and
+            // producers as the first.
             if opening.prepared.len() >= self.codec_config().candidate_limit()
                 || candidate.epoch != first.epoch
                 || candidate.checkpoint != first.checkpoint
@@ -770,6 +806,8 @@ impl<D: Digest> Protocol<D> {
             {
                 return Err(Error::Configuration);
             }
+
+            // Inherit each continuing chain's selected tip at its successor slot.
             let mut tips = self.genesis().tips().to_vec();
             for (tip, source) in tips.iter_mut().zip(&opening.sources) {
                 let Some(old) = source else { continue };
@@ -793,9 +831,10 @@ impl<D: Digest> Protocol<D> {
         Ok(self.begin_opening(opening))
     }
 
-    /// Activate the chosen log after durably recording its selection, discarding all orphan
-    /// opening candidates and binding the active protocol to the adopted checkpoint. Reopen
-    /// the same epoch journal with this descriptor before enabling data work.
+    /// Activates the selected log. Call this after durably recording the selection.
+    ///
+    /// Discards orphan opening candidates and binds the active protocol to the adopted
+    /// checkpoint. Reopen the same epoch journal with this descriptor before enabling data work.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn adopt(self, selected: &Selected<D>) -> Result<Self, Error> {
         match &self.state {

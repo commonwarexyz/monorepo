@@ -3,8 +3,8 @@
 //! Every network plane carries [`Envelope`]-framed canonical payloads. The envelope binds the wire
 //! version and epoch before any payload bytes are decoded, so traffic for another epoch is rejected
 //! without allocating payload state. Payload unions reuse the canonical protocol codecs from
-//! [`crate::multimmit::types`]; decoding rejects trailing bytes, non-canonical values, and any count
-//! or byte bound above the epoch codec profile.
+//! [`crate::multimmit::types`]. Decoding rejects trailing bytes, non-canonical values, and any
+//! count or byte bound above the epoch codec profile.
 
 use crate::{
     multimmit::{
@@ -26,18 +26,22 @@ use std::iter::once;
 /// The Multimmit wire-format version.
 pub const WIRE_VERSION: u8 = 0;
 
+// Data-plane message tags.
 const DATA_BLOCK: u8 = 0;
 const DATA_DA_VOTE: u8 = 1;
 const DATA_DA_CERTIFICATE: u8 = 2;
 
+// Consensus-plane message tags.
 const CONSENSUS_PROPOSAL: u8 = 0;
 const CONSENSUS_VOTE: u8 = 1;
 const CONSENSUS_NOVOTE: u8 = 2;
 const CONSENSUS_NULLIFY: u8 = 3;
 
+// Tags for whether a proposal attaches its parent V-QC.
 const PARENT_OMITTED: u8 = 0;
 const PARENT_ATTACHED: u8 = 1;
 
+// Certificate-plane message tags.
 const CERTIFICATE_NULLIFICATION: u8 = 0;
 const CERTIFICATE_VQC: u8 = 1;
 const CERTIFICATE_LQC: u8 = 2;
@@ -84,8 +88,8 @@ impl Plane {
 
     /// Returns whether the plane carries artifacts the round waits on.
     ///
-    /// Every consensus and certificate plane artifact is
-    /// [view-critical](Artifact::view_critical); no data plane artifact is.
+    /// Every consensus and certificate plane artifact is [view-critical](Artifact::view_critical),
+    /// and no data plane artifact is.
     pub const fn view_critical(self) -> bool {
         !matches!(self, Self::Data)
     }
@@ -102,7 +106,7 @@ pub struct EnvelopeConfig<C> {
     pub payload: C,
 }
 
-/// A version and epoch bound wire frame.
+/// A wire frame bound to the wire version and one epoch.
 ///
 /// Decoding fails before payload bytes are touched unless the frame names the exact expected
 /// epoch.
@@ -191,7 +195,7 @@ where
             0 => Ok(Self::Block(u.arbitrary()?)),
             1 => Ok(Self::DaVote(u.arbitrary()?)),
             2 => Ok(Self::DaCertificate(u.arbitrary()?)),
-            _ => unreachable!("generated data-message tag is bounded"),
+            _ => unreachable!("generated data-message tag must be at most 2"),
         }
     }
 }
@@ -305,7 +309,7 @@ where
             2 => Ok(Self::Vote(u.arbitrary()?)),
             3 => Ok(Self::NoVote(u.arbitrary()?)),
             4 => Ok(Self::Nullify(u.arbitrary()?)),
-            _ => unreachable!("generated consensus-message tag is bounded"),
+            _ => unreachable!("generated consensus-message tag must be at most 4"),
         }
     }
 }
@@ -420,7 +424,7 @@ where
             0 => Ok(Self::Nullification(u.arbitrary()?)),
             1 => Ok(Self::Vqc(u.arbitrary()?)),
             2 => Ok(Self::Lqc(u.arbitrary()?)),
-            _ => unreachable!("generated certificate-message tag is bounded"),
+            _ => unreachable!("generated certificate-message tag must be at most 2"),
         }
     }
 }
@@ -576,7 +580,7 @@ impl<D: Digest> Frame<D> {
     }
 }
 
-/// Malformed-frame campaign over every network plane, the body of the `fuzz_wire` target.
+/// Frame decoding and size checks for the three ingress channels.
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz {
     use super::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig};
@@ -593,10 +597,11 @@ pub(crate) mod fuzz {
     use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
     use core::fmt::Debug;
 
+    /// Frame bound for fuzzed envelopes, large enough for every template frame.
     const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
-    // A raw fuzzer rarely guesses an epoch, nested counts and valid curve points.
-    // Start at every message family and mutate inside its actual encoded bytes.
+    // Random bytes rarely form a valid epoch, nested counts, and signatures, so each case also
+    // mutates a valid frame of one message family.
     thread_local! {
         static FRAMES: Vec<Bytes> = signed_frames();
     }
@@ -650,6 +655,8 @@ pub(crate) mod fuzz {
             payload: CodecConfig::new(6, 2, PathLimits::new(2, 1)).unwrap(),
         };
         decode(input, &config);
+
+        // Flip a bit in, truncate, or extend a valid frame. An unmodified frame must decode.
         FRAMES.with(|frames| {
             let mut schedule = ByteSchedule::cycling(input);
             let template = &frames[schedule.index() % frames.len()];
@@ -666,6 +673,8 @@ pub(crate) mod fuzz {
             if operation == 3 {
                 assert!(accepted);
             }
+
+            // A bound one byte below the frame rejects it.
             let tight = EnvelopeConfig {
                 max_frame_bytes: bytes.len().saturating_sub(1),
                 ..config
@@ -674,12 +683,15 @@ pub(crate) mod fuzz {
         });
     }
 
+    /// Returns whether any plane accepts `input`.
     fn decode(input: &[u8], config: &EnvelopeConfig<CodecConfig>) -> bool {
         roundtrip::<DataMessage<FnDsa, Sha256Digest>>(input, config)
             | roundtrip::<ConsensusMessage<FnDsa, Sha256Digest>>(input, config)
             | roundtrip::<CertificateMessage<FnDsa, Sha256Digest>>(input, config)
     }
 
+    /// Returns whether `input` decodes as an `M` envelope. An accepted envelope must re-encode to
+    /// `input`.
     fn roundtrip<M>(input: &[u8], config: &EnvelopeConfig<CodecConfig>) -> bool
     where
         M: Codec<Cfg = CodecConfig> + PartialEq + Debug,
@@ -890,7 +902,7 @@ mod tests {
         let encoded = envelope(committee, message.clone()).encode();
         assert!(
             encoded.len() <= max_frame_bytes,
-            "{}-byte frame exceeds derived {max_frame_bytes}-byte bound",
+            "{}-byte frame must fit the derived {max_frame_bytes}-byte bound",
             encoded.len(),
         );
         let config = EnvelopeConfig {
@@ -902,6 +914,7 @@ mod tests {
         assert_eq!(decoded.into_payload(), message);
     }
 
+    /// Checks that every message variant decodes under its plane's derived frame bound.
     fn assert_derived_plane_bounds_accept_every_message_variant<S: Fixture>() {
         let committee = Committee::<S>::builder(11, 6)
             .namespace(b"_COMMONWARE_CONSENSUS_MULTIMMIT_WIRE_BOUNDS_TEST")
@@ -998,6 +1011,7 @@ mod tests {
             block: Box::new(block.clone()),
         };
 
+        // The frame holds the proposal tag, the omitted-parent tag, and the block.
         let encoded = envelope(&committee, message.clone()).encode();
         let mut expected = envelope_prefix(&committee);
         0u8.write(&mut expected);
@@ -1005,6 +1019,7 @@ mod tests {
         block.write(&mut expected);
         assert_eq!(encoded, expected.freeze());
 
+        // It decodes back and yields only the leader block.
         let decoded = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
             encoded,
             &config(&committee, committee.codec()),
@@ -1027,6 +1042,7 @@ mod tests {
             block: Box::new(block.clone()),
         };
 
+        // The frame holds the proposal tag, the attached-parent tag, the parent, and the block.
         let encoded = envelope(&committee, message.clone()).encode();
         let mut expected = envelope_prefix(&committee);
         0u8.write(&mut expected);
@@ -1035,6 +1051,7 @@ mod tests {
         block.write(&mut expected);
         assert_eq!(encoded, expected.freeze());
 
+        // It decodes back and yields the parent before the block.
         let decoded = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
             encoded,
             &config(&committee, committee.codec()),
@@ -1047,6 +1064,7 @@ mod tests {
         assert!(matches!(&artifacts[0], Artifact::Vqc(vqc) if vqc == &parent));
         assert!(matches!(&artifacts[1], Artifact::LeaderBlock(b) if b == &block));
 
+        // The same V-QC also round-trips on the certificate plane.
         let certificate = CertificateMessage::Vqc(parent);
         let encoded = envelope(&committee, certificate.clone()).encode();
         let decoded = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
@@ -1057,6 +1075,8 @@ mod tests {
         assert_eq!(decoded.into_payload(), certificate);
     }
 
+    /// Checks that `message` decodes under `max_frame_bytes`, and that a frame one byte longer
+    /// fails on its length before the version is read.
     fn assert_frame_limit_before_parsing<S: Fixture, M>(
         committee: &Committee<S>,
         message: M,
@@ -1075,10 +1095,11 @@ mod tests {
 
         Envelope::<M>::decode_cfg(encoded.clone(), &config).unwrap();
 
+        // Corrupt the version and pad the frame to the limit, since a short list prefix can leave
+        // room below its maximum encoded width. At the limit the version check runs, and one extra
+        // byte fails before it.
         let mut oversized = BytesMut::from(encoded.as_ref());
         oversized[0] ^= 1;
-        // A short list prefix can leave room below its maximum encoded width.
-        // At the limit the version check runs. One extra byte must fail before it.
         oversized.resize(max_frame_bytes, 0);
         assert!(matches!(
             Envelope::<M>::decode_cfg(oversized.clone().freeze(), &config),
@@ -1201,6 +1222,7 @@ mod tests {
             Sha256::hash(&[b"commitment"]),
         )
         .unwrap();
+
         // Decoding never checks the share, so a valid share over another header suffices.
         let share = committee
             .da_vote(
@@ -1229,7 +1251,7 @@ mod tests {
             assert_eq!(rotation[0], plane);
             let mut sorted = rotation;
             sorted.sort();
-            assert_eq!(sorted, Plane::ALL, "a rotation visits every plane once");
+            assert_eq!(sorted, Plane::ALL, "a rotation must visit every plane once");
         }
         assert_eq!(Plane::Consensus.next(), Plane::Certificate);
         assert_eq!(Plane::Certificate.next(), Plane::Data);
@@ -1260,11 +1282,12 @@ mod tests {
             Artifact::Lqc(committee.lqc(View::new(1))),
         ];
         for artifact in artifacts {
-            let frame = Frame::artifact::<Sha256, _>(epoch, &artifact).expect("ordinary artifact");
+            let frame = Frame::artifact::<Sha256, _>(epoch, &artifact)
+                .expect("non-proposal artifact must have an ordinary frame");
             assert_eq!(
                 frame.plane.view_critical(),
                 artifact.view_critical(),
-                "{:?} on the {} plane",
+                "{:?} must match the criticality of the {} plane",
                 artifact.kind(),
                 frame.plane.as_str(),
             );

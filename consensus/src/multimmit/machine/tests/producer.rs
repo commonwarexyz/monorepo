@@ -43,11 +43,13 @@ fn declined_build_retries_only_after_post_decline_delay() {
     };
     let build = build.clone();
 
+    // A second wake coalesces into the outstanding build.
     let coalesced = machine.step(Input::ProducerWake).unwrap();
     let coalesced = machine.settle(coalesced, Until::CursorAdvance);
     assert_eq!(coalesced.status(), &StepStatus::Accepted);
     assert!(coalesced.capabilities().is_empty());
 
+    // Declining the build arms a retry timer, and the timer issues the retry.
     let declined = machine
         .step(Input::BlockBuilt(BuildCompletion::new(
             build.issued(),
@@ -74,6 +76,8 @@ fn declined_build_retries_only_after_post_decline_delay() {
 #[test]
 fn prepared_builds_pipeline_and_authorize_only_the_custodied_prefix() {
     let mut machine = active_machine(Role::Validator(Participant::new(0)));
+
+    // Two builds prepare in a pipeline without signing, and the second fills the pipeline.
     let first = machine.step(Input::ProducerWake).unwrap();
     let first = machine.settle(first, Until::CursorAdvance);
     let first_build = first.build_job();
@@ -101,10 +105,11 @@ fn prepared_builds_pipeline_and_authorize_only_the_custodied_prefix() {
         machine
             .inspect()
             .producer()
-            .expect("the validator owns a producer chain")
+            .expect("a validator must own a producer chain")
             .pipeline_blocked()
     );
 
+    // Custody of the second block alone authorizes nothing.
     let out_of_order = machine
         .step(Input::BlockCustodied(CustodyCompletion::new(
             second_custody.issued(),
@@ -118,6 +123,7 @@ fn prepared_builds_pipeline_and_authorize_only_the_custodied_prefix() {
             .is_some()
     }));
 
+    // Custody of the first block authorizes both heights in order.
     let contiguous = machine
         .step(Input::BlockCustodied(CustodyCompletion::new(
             first_custody.issued(),
@@ -143,6 +149,8 @@ fn prepared_builds_pipeline_and_authorize_only_the_custodied_prefix() {
 #[test]
 fn matching_certificate_preserves_a_custodied_prepared_descendant() {
     let mut machine = active_machine(Role::Validator(Participant::new(0)));
+
+    // Prepare two blocks and complete custody of the second only.
     let ready = machine.step(Input::ProducerWake).unwrap();
     let first_build = (machine.settle(ready, Until::CursorAdvance)).build_job();
     let first = prepare_block(&mut machine, &first_build, digest(b"prepared first"));
@@ -157,6 +165,8 @@ fn matching_certificate_preserves_a_custodied_prepared_descendant() {
             .is_some()
     }));
 
+    // A DA certificate for the first block makes its custody completion stale, and the custodied
+    // second block then reserves its signature.
     let certificate =
         Artifact::DaCertificate(symbolic_da_certificate(first_custody.header().clone(), 1));
     let verification = observe(&mut machine, certificate);
@@ -188,6 +198,7 @@ fn divergent_certificate_discards_the_prepared_suffix() {
     let second_custody = second.custody_job();
     complete_custody(&mut machine, &second_custody);
 
+    // A certificate for a sibling of the first block cancels the orphaned custody.
     let sibling = TransactionBlockHeader::new(
         machine.profile().protocol().epoch(),
         first_build.parent().chain(),
@@ -215,6 +226,7 @@ fn divergent_certificate_discards_the_prepared_suffix() {
     assert_eq!(first_late.status(), &StepStatus::StaleCompletion);
     assert_eq!(second_late.status(), &StepStatus::StaleCompletion);
 
+    // Neither orphaned block is signed, and production restarts on the certified sibling.
     let steps = [&advanced, &cancelled, &first_late, &second_late, &persisted];
     assert!(
         steps
@@ -254,6 +266,7 @@ fn prepared_suffix_is_discarded_across_restart_without_authority() {
             .is_some()
     }));
 
+    // A restart from before the preparation makes its custody stale, and nothing is signed.
     let mut restored =
         Machine::<Sha256, FnDsa>::restore(Harness::builder(role).profile(), snapshot).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
@@ -290,6 +303,7 @@ fn producer_builds_after_an_external_own_chain_certificate() {
     .unwrap();
     let certificate = symbolic_da_certificate(first.clone(), 1);
 
+    // An external certificate for height one advances the own-chain tip without a publication.
     let verification = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
     let advanced = machine.verify(&verification, true, Until::CursorAdvance);
     let advanced_job = advanced.persist_job();
@@ -306,6 +320,7 @@ fn producer_builds_after_an_external_own_chain_certificate() {
     assert!(matches!(artifact.as_ref(), Artifact::DaCertificate(actual)
         if actual == &certificate));
 
+    // Replaying its events certifies the tip without counting the block as produced.
     let mut replayed = Machine::<Sha256, FnDsa>::restore(profile, before_certificate).unwrap();
     for event in advanced_job.events() {
         replayed.replay(event.clone()).unwrap();
@@ -316,6 +331,8 @@ fn producer_builds_after_an_external_own_chain_certificate() {
     );
     assert_eq!(replayed.durable.state.produced_height, Height::zero());
 
+    // Production builds height two on the certified block and reserves its signature without
+    // changing the outbox.
     let outbox_before = machine.live_snapshot_for_test().outbox().clone();
     let advanced = machine.persist(&advanced_job, Until::CursorAdvance);
     let build = advanced.build_job();
@@ -353,6 +370,7 @@ fn producer_builds_after_an_external_own_chain_certificate() {
         Some(effect.as_ref().clone())
     );
 
+    // Replay reproduces the same production counters and reservation.
     for event in completed_job.events() {
         replayed.replay(event.clone()).unwrap();
     }
@@ -386,6 +404,7 @@ fn superseded_build_waits_for_completion_before_building_on_new_parent() {
     .unwrap();
     let new_parent = new_parent_header.block_ref::<Sha256>();
 
+    // A producer choice on a twin parent supersedes the outstanding build, so a wake issues none.
     machine
         .chain
         .observe_producer_choice::<Sha256>(&new_parent_header)
@@ -399,6 +418,7 @@ fn superseded_build_waits_for_completion_before_building_on_new_parent() {
             .all(|effect| !matches!(effect, Capability::Application(AppJob::Build(_))))
     );
 
+    // A completion from another generation is stale and changes nothing.
     let mismatched = machine
         .step(Input::BlockBuilt(BuildCompletion::new(
             Issued::new(
@@ -417,6 +437,7 @@ fn superseded_build_waits_for_completion_before_building_on_new_parent() {
                 .is_some()
     }));
 
+    // The superseded build's completion is stale and releases a build on the new parent.
     let old_commitment = digest(b"old commitment");
     let completed = machine
         .step(Input::BlockBuilt(BuildCompletion::new(
@@ -456,6 +477,7 @@ fn empty_build_waits_for_its_exact_parent_timer() {
     };
     let build = build.clone();
 
+    // A completion from another generation is stale.
     let stale = machine
         .step(Input::BlockBuilt(BuildCompletion::new(
             Issued::new(
@@ -469,6 +491,8 @@ fn empty_build_waits_for_its_exact_parent_timer() {
     assert_eq!(stale.status(), &StepStatus::StaleCompletion);
     assert!(stale.capabilities().is_empty());
 
+    // An empty build arms one timer for its exact parent, and a later completion of the same
+    // build is stale.
     let empty = machine
         .step(Input::BlockBuilt(BuildCompletion::new(
             build.issued(),
@@ -495,6 +519,7 @@ fn empty_build_waits_for_its_exact_parent_timer() {
     assert_eq!(late.status(), &StepStatus::StaleCompletion);
     assert!(late.capabilities().is_empty());
 
+    // The timer issues a fresh build on the same parent.
     let elapsed = machine.step(Input::ProductionTimerFired(timer)).unwrap();
     let elapsed = machine.settle(elapsed, Until::CursorAdvance);
     let retry = elapsed.build_job();
@@ -506,6 +531,8 @@ fn empty_build_waits_for_its_exact_parent_timer() {
 fn crash_recovery_rejects_mismatched_old_resolution_completions_as_stale() {
     let profile = Harness::observer().participants(6).profile();
     let (mut machine, _) = start_profile(profile.clone());
+
+    // Issue resolution requests for three views, then restart and request them again.
     let keys = [View::new(2), View::new(3), View::new(4)];
     let old = keys.map(|key| {
         machine
@@ -536,6 +563,7 @@ fn crash_recovery_rejects_mismatched_old_resolution_completions_as_stale() {
             .unwrap()
     });
 
+    // A completion for each old request is stale, even with a mismatched proof.
     for (old, current) in old.into_iter().zip(current) {
         assert_ne!(old.issued().id(), current.issued().id());
         assert_ne!(old.issued().generation(), current.issued().generation());
@@ -570,6 +598,7 @@ fn producer_window_stops_before_the_third_uncertified_block() {
         let completed = machine.settle(completed, Until::CursorAdvance);
         let next = (height < 2).then(|| completed.build_job());
         let completed = complete_custody(&mut machine, &completed.custody_job());
+
         // The signing request releases with the step that stages the producer choice.
         assert!(completed.has(|effect| {
             matches!(
@@ -590,6 +619,7 @@ fn producer_window_stops_before_the_third_uncertified_block() {
     assert_eq!(blocked.status(), &StepStatus::Accepted);
     assert!(!blocked.has(Capability::is_build));
 
+    // A certificate for height two reopens the window, and production builds on it.
     let second = machine
         .live_snapshot_for_test()
         .signing_reservations()
@@ -612,8 +642,8 @@ fn producer_window_stops_before_the_third_uncertified_block() {
 #[test]
 fn certified_chain_state_plateaus_without_ordering() {
     // Chain dissemination is independent of total ordering. Once a higher DA certificate is
-    // accepted, the machine needs only that certified frontier and the bounded uncertified suffix;
-    // older blocks and certificates remain retrievable from storage. Keeping them in live state
+    // accepted, the machine needs only that certified frontier and the bounded uncertified suffix.
+    // Older blocks and certificates remain retrievable from storage. Keeping them in live state
     // until ordering would let one continuously certified chain exhaust every validator.
     let resources = TEST_RESOURCES
         .with_max_cached_artifacts(NZUsize!(512))
@@ -626,6 +656,7 @@ fn certified_chain_state_plateaus_without_ordering() {
     let (mut machine, _) = start_profile(profile);
     let mut parent = machine.profile().protocol().genesis().tips()[0];
 
+    // Validate and certify one hundred blocks on chain 0 without ordering any of them.
     for height in 1..=100u64 {
         let header = TransactionBlockHeader::new(
             machine.profile().protocol().epoch(),
@@ -653,10 +684,11 @@ fn certified_chain_state_plateaus_without_ordering() {
     assert!(machine.chain.da.retained_ancestry() <= 1);
     assert!(
         machine.inspect().cached_artifacts() <= 4,
-        "certified chain history remained live: {} artifacts",
+        "certified chain history must not remain live: {} artifacts",
         machine.inspect().cached_artifacts()
     );
 
+    // Recovery keeps the same bounds.
     let profile = machine.profile().clone();
     let mut restored =
         Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
@@ -681,6 +713,7 @@ fn validator_da_safety_state_plateaus_across_restarts() {
     let (mut machine, _) = start_profile(profile.clone());
     let mut parent = machine.profile().protocol().genesis().tips()[1];
 
+    // Validate, DA-vote, and certify forty blocks on chain 1, restarting every ten heights.
     for height in 1..=40u64 {
         let header = TransactionBlockHeader::new(
             machine.profile().protocol().epoch(),
@@ -693,6 +726,7 @@ fn validator_da_safety_state_plateaus_across_restarts() {
         let block = header.block_ref::<Sha256>();
 
         let vote_reserved = validate_block(&mut machine, header.clone(), parent.chain().get());
+
         // The signing request releases with the step that stages the DA choice.
         let sign = vote_reserved
             .find(|effect| match effect {
@@ -727,6 +761,7 @@ fn validator_da_safety_state_plateaus_across_restarts() {
         machine.drain_persisting(advanced);
         parent = block;
 
+        // The DA safety height follows the certified tip while live state stays bounded.
         assert_eq!(
             machine.live_snapshot_for_test().da_safety_heights()[1],
             Height::new(height)
@@ -750,6 +785,8 @@ fn validator_da_safety_state_plateaus_across_restarts() {
 #[test]
 fn recovery_reissues_the_exact_durable_producer_choice() {
     let mut machine = active_machine(Role::Validator(Participant::new(0)));
+
+    // Build and custody one block so its producer choice is durable.
     let ready = machine.step(Input::ProducerWake).unwrap();
     let ready = machine.settle(ready, Until::CursorAdvance);
     let build = ready.build_job();
@@ -773,6 +810,8 @@ fn recovery_reissues_the_exact_durable_producer_choice() {
         })
         .expect("producer choice must be durable");
 
+    // Recovery reissues that exact signing request and builds on the block without a production
+    // timer.
     let mut restored = Machine::<Sha256, FnDsa>::restore(
         Harness::validator(0).profile(),
         machine.live_snapshot_for_test(),
@@ -799,6 +838,7 @@ fn recovery_reissues_the_exact_durable_producer_choice() {
             .all(|effect| !matches!(effect, Capability::Timer(TimerCommand::Production(_))))
     );
 
+    // Declining the recovered build arms one production timer.
     let declined = restored
         .step(Input::BlockBuilt(BuildCompletion::new(
             next_build.issued(),
@@ -839,9 +879,11 @@ fn recovered_payloads_are_the_exact_local_producer_and_da_union() {
             },
             _ => None,
         })
-        .expect("the producer choice carries its complete recovery context");
+        .expect("the producer choice must carry its complete recovery context");
     machine.persist(&completed.persist_job(), Until::CursorAdvance);
 
+    // The custody choice already recorded the local producer's own DA root durably. Observing the
+    // block again only confirms it routes as custodied, and the machine needs no vote for it.
     let local_observation = observe(
         &mut machine,
         Artifact::TransactionBlock(SignedTransactionBlock::new(local.clone(), attestation(0))),
@@ -858,12 +900,12 @@ fn recovered_payloads_are_the_exact_local_producer_and_da_union() {
                 })
             )
         )),
-        "the local producer's own block routes to its chain plane as custodied and is valid \
+        "the local producer's own block must route to its chain plane as custodied and be valid \
          without an application re-validation"
     );
-    // The local producer's own DA root was already recorded durably through its custody choice
-    // above; the re-observation only confirms it routes as custodied and needs no vote from the machine.
 
+    // A validated remote block records a DA custody root, and a certificate-only block records
+    // none.
     let remote_parent = machine.profile().protocol().genesis().tips()[1];
     let remote = TransactionBlockHeader::new(
         machine.profile().protocol().epoch(),
@@ -892,6 +934,7 @@ fn recovered_payloads_are_the_exact_local_producer_and_da_union() {
     let verified = machine.verify(&observed, true, Until::CursorAdvance);
     machine.persist(&verified.persist_job(), Until::CursorAdvance);
 
+    // Recovery verifies the local and remote roots once each.
     let restored = Machine::<Sha256, FnDsa>::restore(
         recovery_profile.clone(),
         machine.live_snapshot_for_test(),
@@ -903,9 +946,10 @@ fn recovered_payloads_are_the_exact_local_producer_and_da_union() {
             (Context::from(&local), local.body_digest()),
             (Context::from(&remote), remote.body_digest()),
         ],
-        "the duplicate local producer/DA root is verified once and certificate-only roots are excluded"
+        "the duplicate local producer and DA root must be verified once, and certificate-only roots must be excluded"
     );
 
+    // Certifying the remote block retires its root.
     let observed = observe(
         &mut machine,
         Artifact::DaCertificate(symbolic_da_certificate(remote, 3)),
@@ -918,9 +962,10 @@ fn recovered_payloads_are_the_exact_local_producer_and_da_union() {
     assert_eq!(
         restored.recovered_payloads(),
         vec![(Context::from(&local), local.body_digest())],
-        "a durable certificate retires the covered DA custody root"
+        "a durable certificate must retire the covered DA custody root"
     );
 
+    // An observer recovers no payloads.
     let observer_profile = Harness::observer().participants(6).profile();
     let observer = Machine::<Sha256, FnDsa>::restore(
         observer_profile.clone(),
@@ -961,6 +1006,8 @@ fn an_issued_build_reserves_its_durable_completion_capacity() {
     let ready = machine.step(Input::ProducerWake).unwrap();
     let ready = machine.settle(ready, Until::CursorAdvance);
     let build = ready.build_job();
+
+    // Fill the outbox up to the build's reserved slot.
     let limit = machine.profile().resources().max_outbox_effects();
     let mut filler_view = 10;
     loop {
@@ -971,11 +1018,12 @@ fn an_issued_build_reserves_its_durable_completion_capacity() {
                 machine.persist(&reserved.persist_job(), Until::CursorAdvance);
             }
             Err(StepError::OutboxFull) => break,
-            Err(error) => panic!("unexpected filler rejection: {error:?}"),
+            Err(error) => panic!("a filler must be accepted until the outbox is full: {error:?}"),
         }
     }
     assert_eq!(machine.inspect().outbox().len(), limit - 1);
 
+    // The build still completes into its reserved slot.
     let completed = machine
         .step(Input::BlockBuilt(BuildCompletion::new(
             build.issued(),
@@ -1008,6 +1056,8 @@ fn an_issued_build_reserves_its_durable_artifact_capacity() {
     let ready = machine.step(Input::ProducerWake).unwrap();
     let ready = machine.settle(ready, Until::CursorAdvance);
     let build = ready.build_job();
+
+    // Fill local artifact capacity up to the build's reservation.
     let mut filler_view = 10;
     loop {
         let filler = Arc::new(leader_artifact(&machine, filler_view));
@@ -1017,10 +1067,13 @@ fn an_issued_build_reserves_its_durable_artifact_capacity() {
                 machine.persist(&reserved.persist_job(), Until::CursorAdvance);
             }
             Err(StepError::LocalArtifactReservation) => break,
-            Err(error) => panic!("unexpected filler rejection: {error:?}"),
+            Err(error) => panic!(
+                "a filler must be accepted until local artifact capacity is reserved: {error:?}"
+            ),
         }
     }
 
+    // The build still completes and persists into its reserved capacity.
     let completed = machine
         .step(Input::BlockBuilt(BuildCompletion::new(
             build.issued(),
@@ -1050,6 +1103,7 @@ fn recovered_chain_signing_reservations_use_global_capacity() {
     let chain = ChainId::new(1);
     let mut parent = machine.profile().protocol().genesis().tips()[chain.get() as usize];
 
+    // Validate and certify `chain_capacity` blocks on chain 1.
     for height in 1..=chain_capacity {
         let header = TransactionBlockHeader::new(
             machine.profile().protocol().epoch(),
@@ -1072,6 +1126,7 @@ fn recovered_chain_signing_reservations_use_global_capacity() {
         machine.drain_persisting(advanced);
     }
 
+    // After recovery those reservations count against global capacity without exhausting it.
     let mut recovered = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = recovered.step(Input::RecoveryComplete).unwrap();
     recovered.persist(&recovery.persist_job(), Until::CursorAdvance);
@@ -1083,6 +1138,7 @@ fn recovered_chain_signing_reservations_use_global_capacity() {
     let global_artifacts = recovered.durable.state.artifact_occupancy::<Sha256>();
     assert!(global_artifacts < recovered.profile().resources().max_cached_artifacts());
 
+    // One more remote block still reserves a DA vote.
     let header = TransactionBlockHeader::new(
         recovered.profile().protocol().epoch(),
         chain,

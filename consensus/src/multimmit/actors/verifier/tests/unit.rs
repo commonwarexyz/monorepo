@@ -42,6 +42,7 @@ fn verifier(context: deterministic::Context, committee: &Committee<FnDsa>) -> Te
     .0
 }
 
+/// Records the parent span name of every verifier worker span.
 #[derive(Clone, Default)]
 struct VerificationSpans(Arc<Mutex<Vec<Option<&'static str>>>>);
 
@@ -97,6 +98,8 @@ fn verification_dispatch_wait_is_observed_when_first_polled() {
                 .encode()
                 .contains("verification_dispatch_wait_count 0\n")
         );
+
+        // Polling submits the job, so dispatch covers the whole wait.
         let (_, result) = verification.await;
         assert!(
             result
@@ -145,6 +148,9 @@ fn verification_trace_levels_preserve_round_prerequisites() {
                         Artifact::NoVote(committee.novote(Participant::new(0), View::new(1))),
                     ],
                 ];
+
+                // Only the bulk job in case zero traces below info level. Every worker span is a
+                // child of the round span, and each completion hands the round span back.
                 let root = info_span!(parent: None, "test.round");
                 for (index, artifacts) in cases.into_iter().enumerate() {
                     let id = JobId::new(index as u64);
@@ -184,7 +190,7 @@ fn verification_trace_levels_preserve_round_prerequisites() {
                     assert_eq!(
                         recorded.len() - before,
                         usize::from(visible),
-                        "case {index} at {level}"
+                        "case {index} at {level} must record a worker span exactly when visible"
                     );
                     if visible {
                         assert_eq!(recorded.last(), Some(&Some("test.round")));
@@ -213,7 +219,7 @@ fn verified_votes_retain_a_bounded_window_per_view() {
     assert_eq!(cache.known(View::new(5)).len(), 4);
     assert!(cache.known(View::new(6)).is_empty());
 
-    // A vote sixteen views ahead keeps view 5; one more evicts it.
+    // A vote sixteen views ahead keeps view 5. One more view evicts it.
     cache.record(View::new(21), &vote(21, 0));
     assert_eq!(cache.known(View::new(5)).len(), 4);
     cache.record(View::new(22), &vote(22, 0));

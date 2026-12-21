@@ -100,10 +100,10 @@ pub(crate) enum Message<H: Hasher, S: Scheme, B: Body<H>> {
     },
 }
 
-/// Most verified L-QCs the feed holds; older ones are dropped first.
+/// Most verified L-QCs the feed holds. A newer one beyond this drops the oldest.
 const LANE_PROOFS: usize = 16;
 
-/// Most placement runs the feed holds; older ones are dropped first.
+/// Most placement runs the feed holds. A newer one beyond this drops the oldest.
 const LANE_PLACEMENTS: usize = 4096;
 
 /// What consensus reported since the owner last drained the feed.
@@ -170,12 +170,14 @@ impl<S: Scheme, D: Digest> Drop for Feed<S, D> {
 
 /// The consensus feed: a lane that never blocks consensus.
 ///
-/// Placement runs and older L-QCs are dropped under pressure: placement only hints at fetches,
-/// and the newest L-QC authenticates every record below it. Records are never dropped; when
-/// their backlog exceeds its bound, marshal stops rather than lose a link of the history.
+/// Placement runs and older L-QCs are dropped under pressure, since placement only hints at
+/// fetches and the newest L-QC authenticates every record below it. Records are never dropped.
+/// When their backlog exceeds its bound, marshal stops, because a lost record would break a link
+/// of the history.
 pub(crate) struct Lane<S: Scheme, D: Digest> {
-    /// None permanently closes admission on overflow or owner shutdown.
+    /// Set to `None` on overflow or owner shutdown. Admission then stays closed.
     fed: Mutex<Option<Fed<S, D>>>,
+
     signal: mpsc::Sender<()>,
     max_record_bytes: usize,
     backlog: BudgetMetrics,
@@ -205,9 +207,10 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
         ) {
             return Feedback::Ok;
         }
-        // Signal under the lock. The owner cannot drain until this report is complete.
-        // A full signal queue already guarantees a drain. Feed::drop closes
-        // admission under this same lock before dropping the receiver.
+
+        // Signal under the lock, so the owner cannot drain until this report is complete. A full
+        // signal queue already guarantees a drain. `Feed::drop` closes admission under this same
+        // lock before dropping the receiver.
         let _ = self.signal.try_send(());
         match activity {
             Activity::Proven {
@@ -250,7 +253,7 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
                     *slot = Some(slot.map_or(released, |known| known.max(released)));
                 }
             }
-            _ => unreachable!("only feed activities reach the lane"),
+            _ => unreachable!("activity must be one the feed admits"),
         }
         Feedback::Ok
     }
@@ -271,7 +274,7 @@ pub(crate) enum Delivered<H: Hasher, S: Scheme, B: Body<H>> {
         records: Vec<Committed<H::Digest>>,
         verdict: oneshot::Sender<Outcome>,
     },
-    /// The server no longer retains `before`.
+    /// The server has pruned `before`.
     Pruned {
         before: H::Digest,
         verdict: oneshot::Sender<Outcome>,
@@ -342,7 +345,8 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
         }
     }
 
-    /// Decodes `value` for `key`, returning `None` when it does not answer the key.
+    /// Decodes `value` for `key`, handing back the verdict sender when the value does not answer
+    /// the key.
     fn decode(
         &self,
         key: Key<H::Digest>,
@@ -463,7 +467,8 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Producer for Bridge<H, S, B> {
 
     fn produce(&mut self, key: Self::Key) -> oneshot::Receiver<Bytes> {
         let (reply, receiver) = oneshot::channel();
-        // A busy owner drops the request: the peer asks another server.
+
+        // A busy owner drops the request, and the peer asks another server.
         let _ = self.requests.try_send(Request { key, reply });
         receiver
     }

@@ -2,7 +2,8 @@
 //!
 //! A position is dispatched only when its proof, the identity path from its tip down to it, and
 //! its body are durable, and the acknowledgement window has room. Acknowledgements drain in
-//! order; each drained group is written to the progress record, one write at a time.
+//! order. Each progress-record write takes every acknowledgement drained since the previous one,
+//! and one write runs at a time.
 
 use super::{Error, Event, Ledger, Probe, failed, order::Slot};
 use crate::{
@@ -66,6 +67,7 @@ where
         for need in needs {
             self.want(need.block, need.low);
         }
+
         // A resolved position whose block is not held yet still needs it.
         let unheld = self
             .order
@@ -105,15 +107,19 @@ where
                     .is_some_and(|block| self.blocks.known(block));
                 break;
             };
-            let block = slot.block.expect("ready positions are resolved");
+            let block = slot.block.expect("a ready position must be resolved");
             let Some(body) = self.hot.get(block).cloned() else {
                 self.read_body(block);
                 break;
             };
-            let slot = self.order.pop().expect("a ready position is first");
+            let slot = self
+                .order
+                .pop()
+                .expect("a ready position must be at the front");
             self.hot.remove(block);
             self.dispatch(slot, body)?;
         }
+
         // Read the bodies of the next positions ahead of their turn, no more than the hot cache
         // pins.
         let read_ahead = READ_AHEAD.min(self.hot.max_pinned());
@@ -125,6 +131,7 @@ where
             .filter_map(|slot| slot.block)
             .filter(|block| self.hot.get(*block).is_none() && self.blocks.durable(*block))
             .collect::<Vec<_>>();
+
         // The next positions' bodies stay in memory until dispatched.
         let next = self
             .order
@@ -157,7 +164,10 @@ where
                 "a record closed behind the delivered stream",
             )));
         }
-        let boundary = self.order.pop_boundary().expect("a boundary is first");
+        let boundary = self
+            .order
+            .pop_boundary()
+            .expect("the boundary just returned must be at the front");
         let update = Update::Boundary {
             through: self.global_index(boundary.through)?,
             record: boundary.record,
@@ -193,7 +203,7 @@ where
 
     /// Writes the acknowledged cut once the previous write is durable.
     pub(super) fn drive_meta(&mut self) {
-        // Only a fenced install holds acknowledgements back: until then they stay durable.
+        // A fenced install and a prune waiting on its record hold acknowledgement writes back.
         if self.writing.is_some()
             || self
                 .install
@@ -214,12 +224,12 @@ where
         self.write_meta(state, super::floor::Writer::Ack);
     }
 
-    /// Starts writing `state` for `writer`, which continues once it is durable.
+    /// Starts writing `state` to the progress record. `writer` continues once it is durable.
     pub(super) fn write_meta(&mut self, state: State<H::Digest>, writer: super::floor::Writer) {
         let job = self
             .meta
             .start(state)
-            .expect("one progress-record write runs at a time");
+            .expect("only one progress-record write must run at a time");
         debug_assert!(self.writing.is_none());
         self.writing = Some(writer);
         self.spawn("meta", job.run(), Event::Meta);
@@ -235,7 +245,8 @@ where
             return;
         }
         if self.asked.requests_head(&block) {
-            // A caller's single-block request now also serves the order.
+            // A caller's single-block request in flight also serves the order. A wanted block
+            // takes the request over, so it outlives the caller.
             if !speculative {
                 self.public_fetches.remove(&Key::Blocks {
                     head: block,
@@ -244,8 +255,10 @@ where
             }
             return;
         }
-        // A public fetch can borrow even the last block's credit while the order is idle.
-        // Reclaim it for progress, leaving the caller parked for the next free slot.
+
+        // A speculative probe leaves budget for one more block. A public fetch may hold the last
+        // block of budget while the order is idle, so cancel it for the order. Its caller stays
+        // parked and fetches again once budget frees.
         let bytes = self.limits.max_block_bytes.get() as u64;
         if speculative && !self.admits(bytes.saturating_mul(2)) {
             return;
@@ -261,7 +274,8 @@ where
             };
             self.cancel_request(key);
         }
-        // The broadcast buffer is local: try it before asking peers.
+
+        // The broadcast buffer is local, so try it before asking peers.
         let buffer = self.buffer.clone();
         self.buffering.insert(block);
         self.spawn(
@@ -280,14 +294,16 @@ where
     /// Fetches `head` and its ancestors down to `low` from peers.
     pub(super) fn fetch_range(&mut self, head: BlockRef<H::Digest>, probe: Probe) {
         let Probe { low, speculative } = probe;
+
         // The buffer probe already reserved one block. Extend the request only into free
         // space. Each missing ancestor is requested again until the path is complete.
         let available =
             (self.limits.max_fetch_bytes.get() as u64).saturating_sub(self.fetch_bytes());
         let block = self.limits.max_block_bytes.get() as u64;
         let response = self.limits.max_response_bytes.get() as u64;
-        // A stalled placement hint may never receive a response. Leave a full probe for
-        // the authenticated order, even when the hint would fill an entire range.
+
+        // A speculative request for a placement hint may never be answered, so it leaves room
+        // for one block the order can fetch, even when the hint would fill an entire range.
         let slots = (available / block).saturating_sub(u64::from(speculative));
         let per_response = slots.min(response / block).min(u64::from(MAX_BLOCKS));
         if per_response == 0 {
@@ -298,7 +314,8 @@ where
             .get()
             .saturating_sub(low.get())
             .saturating_add(1);
-        let len = NonZeroU16::new(span.min(per_response) as u16).expect("probe reserved a block");
+        let len = NonZeroU16::new(span.min(per_response) as u16)
+            .expect("a probe must request at least one block");
         self.issue(Key::Blocks { head, len }, u64::from(len.get()) * block);
     }
 
@@ -309,12 +326,14 @@ where
         }
     }
 
-    /// Returns whether a request reserving `reserve` bytes fits the budget now. Fetched blocks
-    /// not yet appended count against it until their append runs.
+    /// Returns whether a request reserving `reserve` bytes fits the fetch budget. Fetched blocks
+    /// count against it until their append runs.
     pub(super) fn admits(&self, reserve: u64) -> bool {
         reserve <= (self.limits.max_fetch_bytes.get() as u64).saturating_sub(self.fetch_bytes())
     }
 
+    /// Returns the fetch budget in use by requests in flight, buffer reads, and fetched blocks
+    /// awaiting their append.
     pub(super) fn fetch_bytes(&self) -> u64 {
         self.asked.bytes()
             + self.buffering.len() as u64 * self.limits.max_block_bytes.get() as u64
@@ -334,9 +353,10 @@ where
         let _ = self.resolver.fetch(key);
     }
 
-    /// Asks the resolver again for every request in flight longer than [`REASSERT`]: demand is
-    /// level triggered, so a request the resolver lost (or kept sending to unresponsive peers) is
-    /// never waited on forever. Fetching a key in flight is idempotent.
+    /// Asks the resolver again for every request in flight longer than [`REASSERT`].
+    ///
+    /// A request the resolver lost, or keeps sending to unresponsive peers, is never waited on
+    /// forever. Fetching a key already in flight is idempotent.
     pub(super) fn reassert(&mut self) {
         let now = self.context.current();
         let Some(before) = now.checked_sub(REASSERT) else {
@@ -358,7 +378,9 @@ where
                 continue;
             };
             let delivered = self.delivery.tips()[chain].height();
-            // Hints far beyond delivery would only grow memory; the order wants them in time.
+
+            // Skip hints delivery has passed or that lie far ahead of it. Blocks fetched far
+            // ahead would only hold memory until the order needs them.
             if low <= delivered || tip.height().get() > delivered.get() + window {
                 if low <= delivered {
                     self.hints[chain] = None;
@@ -442,8 +464,10 @@ where
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
-                // A peer still running the epoch may have no close yet.
-                // Reject an earlier view before it takes the verification slot.
+
+                // One proof is verified at a time. Without `after`, a peer still running the
+                // epoch may offer an L-QC that does not close it, so reject that before it takes
+                // the verification slot.
                 if self.verifying_proof || (after.is_none() && !self.codec.closing(lqc.view())) {
                     let _ = verdict.send(Outcome::Unresolved);
                     return Ok(());
@@ -465,7 +489,9 @@ where
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
-                // Missing keys must not occupy verification slots while waiting on peers.
+
+                // While every verification slot is busy, leave the fetch in flight for another
+                // response.
                 if self.verifying_lqcs.len() >= self.limits.max_serving.get() {
                     let _ = verdict.send(Outcome::Unresolved);
                     return Ok(());
@@ -489,6 +515,7 @@ where
     pub(super) fn trim(&mut self) {
         let proofs = &self.proofs;
         let index = proofs.index();
+
         // Opened cuts above the acknowledged history may still project late L-QCs' ends.
         let Some(floor) = index.ordinal(&self.delivery.acknowledged().history) else {
             return;
@@ -513,6 +540,7 @@ where
         self.facts.retain(|id, _| keep(id));
         self.lqcs.retain(|id, _| keep(id));
         self.cuts.retain(|id, _| index.cut_of(id).is_some());
+
         // Ends at or below the delivered output are written or will never be reached.
         let delivered = self.delivery.index();
         self.ends.trim(keep, delivered);

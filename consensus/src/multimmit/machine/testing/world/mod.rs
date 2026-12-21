@@ -54,20 +54,46 @@ use std::{
     sync::Arc,
 };
 
+/// The committee size.
 const PARTICIPANTS: usize = 6;
+
+/// The participant each simulated replica runs as.
 const REPLICA_PARTICIPANTS: [usize; 3] = [0, 3, 4];
+
+/// The number of simulated replicas.
 const REPLICAS: usize = REPLICA_PARTICIPANTS.len();
+
+/// The number of honest voters in each fixture view, exactly one view quorum.
 const HONEST: usize = 5;
+
+/// The participant that casts the fixture's Byzantine votes.
 const BYZANTINE: usize = 5;
+
+/// The namespace world replicas sign under.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MACHINE_WORLD_TEST";
 
+/// Fixture index of the signed view-one leader block.
 const VIEW_ONE_LEADER: usize = 0;
+
+/// Fixture index of the first of the [`HONEST`] view-one votes.
 const VIEW_ONE_HONEST_VOTES: usize = 1;
+
+/// Fixture index of the Byzantine view-one vote at the honest positions.
 const VIEW_ONE_BYZANTINE_FULL: usize = 6;
+
+/// Fixture index of the conflicting Byzantine view-one vote at empty positions.
 const VIEW_ONE_BYZANTINE_EMPTY: usize = 7;
+
+/// Fixture index of the signed view-two leader block.
 const VIEW_TWO_LEADER: usize = 8;
+
+/// Fixture index of the first of the [`HONEST`] view-two votes.
 const VIEW_TWO_VOTES: usize = 9;
+
+/// Fixture index of the Byzantine view-two vote.
 const VIEW_TWO_BYZANTINE_VOTE: usize = 14;
+
+/// Fixture index of the first transaction block. Blocks follow by height, then by chain.
 const FIRST_TRANSACTION_BLOCK: usize = 15;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -364,8 +390,8 @@ struct Replica {
 /// The replica's machine, its simulated chain planes, and the effects awaiting execution.
 struct ReplicaDriver {
     runner: Driver<Sha256, FnDsa>,
-    // The per-chain remote chain planes the runtime tasks own, simulated inline here so the
-    // pure-Core world drives the same DA-vote offers the tasks would.
+    // The runtime's per-chain validator tasks, simulated inline so the world drives the same
+    // DA-vote offers those tasks would.
     validators: Vec<InlineChain>,
     pending: VecDeque<Capability<FnDsa, Digest>>,
     view_timer: Option<ViewTimer>,
@@ -542,7 +568,8 @@ impl<'a> World<'a> {
 
     fn apply(&mut self, action: Action) {
         let replica = action.replica;
-        // Actions that complete an input return its step; the rest update the world directly.
+
+        // Actions that complete an input return its step. The rest update the world directly.
         let step = match action.kind {
             ActionKind::Block => {
                 let Capability::Quarantine(participants) =
@@ -552,13 +579,13 @@ impl<'a> World<'a> {
                 };
                 assert!(
                     !participants.is_empty(),
-                    "blocking requires attributed evidence"
+                    "blocking must carry attributed evidence"
                 );
                 assert!(
                     participants
                         .iter()
                         .all(|participant| *participant == Participant::from_usize(BYZANTINE)),
-                    "symbolic execution attributed a fault to an honest participant: {participants:?}"
+                    "quarantine must name only the Byzantine participant: {participants:?}"
                 );
                 None
             }
@@ -590,7 +617,7 @@ impl<'a> World<'a> {
                     .driver
                     .view_timer
                     .take()
-                    .expect("a timer action requires an armed view timer");
+                    .expect("a timer action must find an armed view timer");
                 Some(
                     self.replicas[replica]
                         .driver
@@ -604,7 +631,7 @@ impl<'a> World<'a> {
                     .driver
                     .production_timer
                     .take()
-                    .expect("a timer action requires an armed production timer");
+                    .expect("a timer action must find an armed production timer");
                 Some(
                     self.replicas[replica]
                         .driver
@@ -681,7 +708,7 @@ impl<'a> World<'a> {
                 let result = self
                     .fixture
                     .resolution(job.view())
-                    .expect("the fair suffix supplies every requested block");
+                    .expect("the fixture must supply every requested view proof");
                 Some(
                     self.replicas[replica]
                         .driver
@@ -758,7 +785,10 @@ impl<'a> World<'a> {
         let Capability::Released(job) = self.take(replica, order, select) else {
             unreachable!()
         };
-        let requests = job.request().sign_requests().expect("selected signing job");
+        let requests = job
+            .request()
+            .sign_requests()
+            .expect("the selected job must sign");
         let artifacts = requests
             .iter()
             .map(|request| Arc::new(sign(request, REPLICA_PARTICIPANTS[replica])))
@@ -813,7 +843,7 @@ impl<'a> World<'a> {
                     certificate,
                     self.fixture.profiles[replica].codec(),
                 )
-                .expect("symbolic V-QCs match their transcripts"),
+                .expect("symbolic V-QCs must match their transcripts"),
             ))))
             .unwrap()
     }
@@ -841,7 +871,7 @@ impl<'a> World<'a> {
                     certificate,
                     self.fixture.profiles[replica].codec(),
                 )
-                .expect("symbolic L-QCs match their votes"),
+                .expect("symbolic L-QCs must match their votes"),
             ))))
             .unwrap()
     }
@@ -901,7 +931,7 @@ impl<'a> World<'a> {
                     .submit(Input::Verified(completion))
                     .unwrap_or_else(|error| {
                         panic!(
-                            "replica {replica} failed verification in view {:?} for {artifacts:?}: {error:?}",
+                            "replica {replica} must accept verification in view {:?} for {artifacts:?}: {error:?}",
                             self.replicas[replica].driver.runner.inspect().view(),
                         )
                     })
@@ -914,6 +944,7 @@ impl<'a> World<'a> {
             .runner
             .poll_with(self.poll_budget)
             .unwrap();
+
         // The voter opens a vote-build span before a poll the machine says begins the pass, so
         // that poll must begin it.
         assert!(
@@ -921,7 +952,7 @@ impl<'a> World<'a> {
                 .vote_builds
                 .into_iter()
                 .any(|build| matches!(build, VoteBuild::Started { .. })),
-            "a poll reported as beginning the vote pass did not begin it"
+            "a poll reported as beginning the vote pass must begin it"
         );
         self.replicas[replica].driver.poll_ready = self.replicas[replica]
             .driver
@@ -939,8 +970,11 @@ impl<'a> World<'a> {
         self.assert_invariants(replica);
     }
 
-    /// Reconstruct each authorized path at the instant the reservation enters the journal.
-    /// A later certificate may validly supersede a choice on a rival branch.
+    /// Checks that each DA vote a signing reservation in `event` authorizes extends its chain's
+    /// path at the instant the reservation enters the journal.
+    ///
+    /// The path is rebuilt from the certified anchor and the chosen blocks, because a later
+    /// certificate may validly supersede a choice on a rival branch.
     fn assert_da_parents(machine: &Machine<Sha256, FnDsa>, event: &DomainEvent<FnDsa, Digest>) {
         let Change::OutboxQueued { effect, .. } = event.change() else {
             return;
@@ -979,6 +1013,8 @@ impl<'a> World<'a> {
         let coordinate = || {
             format!("action {action_index} {action:?}, replica {replica}, fuzz {fuzz_coordinate:?}")
         };
+
+        // Replay the journal from the checkpoint and check that it ends at the appended cut.
         let state = &self.replicas[replica];
         let runner = &state.driver.runner;
         runner.machine().assert_artifact_indices();
@@ -989,75 +1025,76 @@ impl<'a> World<'a> {
         .expect("the invariant replay checkpoint must restore");
         for event in runner.journal() {
             Self::assert_da_parents(&replayed, event);
-            replayed
-                .replay(event.clone())
-                .unwrap_or_else(|error| panic!("{}: replay failed: {error:?}", coordinate()));
+            replayed.replay(event.clone()).unwrap_or_else(|error| {
+                panic!("{}: the journal must replay: {error:?}", coordinate())
+            });
         }
         let snapshot = replayed.live_snapshot_for_test();
         assert_eq!(
             snapshot.cursor(),
             state.driver.appended_cursor,
-            "{}: replay did not end at the exact appended cut",
+            "{}: replay must end at the exact appended cut",
             coordinate()
         );
         assert!(
             state.driver.acknowledged_cursor <= state.driver.appended_cursor,
-            "{}: acknowledgement passed the durable journal cut",
+            "{}: acknowledgement must not pass the durable journal cut",
             coordinate()
         );
 
+        // Check the production resource ceilings and lifecycle counts.
         let inspection = runner.inspect();
         let resources = self.fixture.profiles[replica].resources();
         let progress = runner.machine().progress();
         assert!(
             progress.artifact_cache_occupancy <= resources.max_cached_artifacts(),
-            "{}: promised artifact slots exceed capacity",
+            "{}: promised artifact slots must fit capacity",
             coordinate()
         );
         assert!(
             progress.outbox_occupancy <= resources.max_outbox_effects(),
-            "{}: promised outbox slots exceed capacity",
+            "{}: promised outbox slots must fit capacity",
             coordinate()
         );
         assert!(
             progress.dependency_waiters <= resources.max_dependency_waiters(),
-            "{}: dependency slots exceed capacity",
+            "{}: dependency slots must fit capacity",
             coordinate()
         );
         assert!(
             progress.verification_artifacts
                 <= progress.verification_jobs * resources.max_verification_batch(),
-            "{}: verification ticket bound exceeded",
+            "{}: verification tickets must fit their job bound",
             coordinate()
         );
         assert!(
             runner.machine().staged_barriers() <= MAX_STAGED_BARRIERS,
-            "{}: staged barrier bound exceeded",
+            "{}: staged barriers must fit their bound",
             coordinate()
         );
         assert!(
             inspection.cached_artifacts() <= resources.max_cached_artifacts(),
-            "{}: cached artifact bound exceeded",
+            "{}: cached artifacts must fit their bound",
             coordinate()
         );
         assert!(
             inspection.retained_artifact_references() <= resources.max_cached_artifacts(),
-            "{}: durable artifact-reference bound exceeded",
+            "{}: durable artifact references must fit their bound",
             coordinate()
         );
         assert!(
             inspection.verification_jobs().len() <= resources.max_inflight_verifications(),
-            "{}: verification service bound exceeded",
+            "{}: verification jobs must fit the service bound",
             coordinate()
         );
         assert!(
             inspection.future_artifacts() <= resources.max_future_artifacts(),
-            "{}: future-artifact bound exceeded",
+            "{}: future artifacts must fit their bound",
             coordinate()
         );
         assert!(
             inspection.outbox().len() <= resources.max_outbox_effects(),
-            "{}: durable outbox bound exceeded",
+            "{}: the durable outbox must fit its bound",
             coordinate()
         );
         assert!(
@@ -1065,10 +1102,11 @@ impl<'a> World<'a> {
                 + inspection.waiting_artifacts()
                 + inspection.ready_artifacts().len()
                 <= inspection.cached_artifacts(),
-            "{}: artifact lifecycle counts exceed retained artifacts",
+            "{}: artifact lifecycle counts must not exceed retained artifacts",
             coordinate()
         );
 
+        // Every exposed local signature has a durable origin that an acknowledged barrier covers.
         for artifact in state.signature_oracle.exposed_signatures.values() {
             if state
                 .signature_oracle
@@ -1083,13 +1121,13 @@ impl<'a> World<'a> {
                 .get(artifact)
                 .unwrap_or_else(|| {
                     panic!(
-                        "{}: exposed local signature has no durable origin",
+                        "{}: an exposed local signature must have a durable origin",
                         coordinate()
                     )
                 });
             assert!(
                 origin.covering_cursor <= state.driver.acknowledged_cursor,
-                "{}: signature escaped before its covering barrier",
+                "{}: a signature must not escape before its covering barrier",
                 coordinate()
             );
         }
@@ -1140,7 +1178,7 @@ impl<'a> World<'a> {
                 let view = certificate.view();
                 let derived = certificate
                     .derive_vqc(self.fixture.profiles[replica].codec())
-                    .expect("the independently completed L-QC derives its exact V-QC");
+                    .expect("the independently completed L-QC must derive its exact V-QC");
                 SuccessorCandidate {
                     event: OracleEvent::Exit(view),
                     followups: vec![OracleEvent::FinalityFloor(view)],
@@ -1240,7 +1278,7 @@ impl<'a> World<'a> {
         let job = jobs
             .iter()
             .find(|job| job.items().len() >= 2)
-            .expect("malformed verification requires a two-item job");
+            .expect("malformed verification must find a job with two items");
         let mut verdicts = job
             .items()
             .iter()
@@ -1261,7 +1299,7 @@ impl<'a> World<'a> {
                 let foreign = jobs
                     .iter()
                     .find(|candidate| candidate.issued().id() != job.issued().id())
-                    .expect("foreign-ticket coverage requires another live job");
+                    .expect("foreign-ticket coverage must find another live job");
                 verdicts[1] = Verdict::new(foreign.items()[0].ticket(), true);
                 job.issued().generation()
             }
@@ -1330,7 +1368,7 @@ impl<'a> World<'a> {
             .append(job)
             .unwrap_or_else(|error| {
                 panic!(
-                    "replica {replica} failed journal admission in view {:?} for barrier {} with events {:?}: {error:?}",
+                    "replica {replica} must append to its journal in view {:?} for barrier {} with events {:?}: {error:?}",
                     self.replicas[replica].driver.runner.inspect().view(),
                     job.id().get(),
                     job.events(),
@@ -1350,7 +1388,7 @@ impl<'a> World<'a> {
             .acknowledge(job)
             .unwrap_or_else(|error| {
                 panic!(
-                    "replica {replica} failed journal acknowledgement in view {:?} for barrier {} with events {:?}: {error:?}",
+                    "replica {replica} must acknowledge its journal in view {:?} for barrier {} with events {:?}: {error:?}",
                     self.replicas[replica].driver.runner.inspect().view(),
                     job.id().get(),
                     job.events(),
@@ -1376,13 +1414,15 @@ impl<'a> World<'a> {
             .flat_map(DurableJob::forwarded_proofs)
             .map(|artifact| artifact.id::<Sha256>())
             .collect::<BTreeSet<_>>();
-        // A proposal's block and parent are not staged for resolver custody.
+
+        // Every artifact a released publication retains is staged for resolver custody. A
+        // proposal's block and parent are not staged.
         for job in released {
             job.request().visit_retained(|retained| {
                 if let Retained::Artifact(artifact) = retained {
                     assert!(
                         staged.contains(&artifact.id::<Sha256>()),
-                        "publication released without resolver custody"
+                        "a released publication's artifacts must be staged for resolver custody"
                     );
                 }
             });
@@ -1442,6 +1482,8 @@ impl<'a> World<'a> {
     fn crash_and_restore(&mut self, replica: usize) -> Step<FnDsa, Digest> {
         let durable = self.replicas[replica].driver.appended_cursor;
         let expected = self.expected_publications(replica, durable);
+
+        // Drop the volatile work and every oracle record past the durable cut.
         let state = &mut self.replicas[replica];
         state.driver.pending.clear();
         state.signature_oracle.pending_signings.clear();
@@ -1472,6 +1514,7 @@ impl<'a> World<'a> {
             .publications
             .retain(|id, _| id.get() <= durable.get());
         let step = state.driver.runner.crash_and_restore().unwrap();
+
         // Restoring the journal confirms the entire surviving prefix, including
         // an append that crashed before its acknowledgement reached the machine.
         state.driver.acknowledged_cursor = durable;
@@ -1681,7 +1724,7 @@ impl<'a> World<'a> {
         assert_eq!(
             &actual,
             &expected,
-            "cursor {cursor:?}, oracle events {:?}, pending successors {:?}",
+            "the durable outbox must match the oracle at cursor {cursor:?}, oracle events {:?}, pending successors {:?}",
             self.replicas[replica].publication_oracle.protocol_events,
             self.replicas[replica].publication_oracle.pending_successors,
         );
@@ -1727,7 +1770,7 @@ impl<'a> World<'a> {
             let publication = job
                 .request()
                 .publication()
-                .expect("recovery reissues only publications");
+                .expect("recovery must reissue only publications");
             assert!(
                 actual
                     .insert(job.issued().id(), publication.clone())
@@ -1763,8 +1806,8 @@ impl<'a> World<'a> {
                 self.record_persist_job(replica, &directive.job);
             }
             match effect {
-                // The runtime routes these to the per-chain validator tasks; the pure-Core world
-                // drives the same planes inline and offers the resulting run back to the machine.
+                // The runtime routes these to the per-chain validator tasks. The world drives the
+                // same planes inline and offers the resulting run back to the machine.
                 Capability::Validator(chain, command) => {
                     let state = &mut self.replicas[replica];
                     if matches!(command, ValidatorCommand::Observe(_)) {
@@ -1802,12 +1845,12 @@ impl<'a> World<'a> {
                     continue;
                 }
                 Capability::Timer(TimerCommand::Pace(_)) => {
-                    unreachable!("world tunings do not pace leaders")
+                    unreachable!("world tunings must not pace leaders")
                 }
-                // The data-availability recovery tasks run on tasks the pure-Core world does
-                // not host, so forwarded shares and anchor confirmations have no collaborator
-                // here. Dropping them matches the pre-sharding machine, which pooled shares
-                // silently; these scenarios certify own blocks through observed certificates.
+
+                // The world hosts no DA recovery tasks, so forwarded shares and anchor
+                // confirmations have no recipient here. The world drops them, and these scenarios
+                // certify their own blocks through observed certificates.
                 Capability::ChainDa(..) => {
                     continue;
                 }
@@ -1831,7 +1874,7 @@ impl<'a> World<'a> {
         let publication = job
             .request()
             .publication()
-            .expect("publication attempts carry publications");
+            .expect("a publication attempt must carry a publication");
         self.record_known_publication(replica, job.issued().id(), publication.clone());
         assert!(
             self.replicas[replica]
@@ -1840,7 +1883,8 @@ impl<'a> World<'a> {
                 .insert((job.issued().id(), job.issued().generation()))
         );
 
-        // A proposal's block and parent are not successor candidates.
+        // Record the protocol event of each successor candidate the publication retains. A
+        // proposal's block and parent are not successor candidates.
         let mut published = Vec::new();
         job.request().visit_retained(|retained| {
             if let Retained::Artifact(artifact) = retained {
@@ -1966,7 +2010,7 @@ impl<'a> World<'a> {
     ///
     /// [`Until::Persist`] stops as soon as a persistence barrier is pending. [`Until::Quiesce`]
     /// applies each pending barrier first and stops when nothing else is schedulable, asserting a
-    /// full local drain when `local` is set. No other stop condition applies here.
+    /// full local drain when `local` is set. Other [`Until`] variants panic.
     fn drive(
         &mut self,
         replica: usize,
@@ -1995,23 +2039,23 @@ impl<'a> World<'a> {
                     action
                 }
                 Until::Step | Until::CursorAdvance => {
-                    unreachable!("the world drives to a barrier or to quiescence")
+                    unreachable!("the world must drive to a barrier or to quiescence")
                 }
             };
             self.apply(action);
         }
-        panic!("fair effect scheduling did not reach {until:?}");
+        panic!("fair effect scheduling must reach {until:?} within the turn limit");
     }
 
     fn assert_locally_drained(&self, replica: usize) {
         let state = &self.replicas[replica];
         assert!(
             !state.driver.poll_ready,
-            "machine-owned scheduler work was stranded"
+            "machine-owned scheduler work must not be stranded"
         );
         assert!(
             state.driver.pending.is_empty(),
-            "the machine executor left pending effects: {:?}",
+            "the machine executor must leave no pending effects: {:?}",
             state.driver.pending
         );
         let inspection = state.driver.runner.inspect();
@@ -2100,6 +2144,7 @@ impl<'a> World<'a> {
     }
 }
 
+/// What the durable oracle events have established so far.
 #[derive(Debug)]
 struct SuccessorState {
     certified: BTreeMap<ChainId, Height>,
@@ -2107,6 +2152,7 @@ struct SuccessorState {
     retention_floor: View,
 }
 
+/// Folds `events` into the certified heights, highest exit, and retention floor they establish.
 fn successor_state(
     events: impl IntoIterator<Item = OracleEvent>,
     view_retention: u64,
@@ -2144,6 +2190,7 @@ fn successor_state(
 }
 
 impl PublicationRule {
+    /// Returns whether `state` discharges the publication this rule guards.
     fn satisfied_by(&self, state: &SuccessorState) -> bool {
         match *self {
             Self::Block(chain, height) | Self::Vote(chain, height) => state
@@ -2194,8 +2241,9 @@ fn publication_rule(artifact: &Artifact<FnDsa, Digest>) -> PublicationRule {
     }
 }
 
-/// Derive the exact wire audience and order from the authorized requests. The
-/// reducer independently constructs the actual publication from signed artifacts.
+/// Derives the exact wire audience and order of a signing batch's publication from its
+/// authorized requests. The reducer independently constructs the actual publication from the
+/// signed artifacts.
 fn expected_publication(
     requests: &[SignRequest<FnDsa, Digest>],
     artifacts: &[Arc<Artifact<FnDsa, Digest>>],
@@ -2234,7 +2282,7 @@ fn expected_publication(
             SignRequest::Nullify { round: right },
         ] if left == right => Publication::Broadcast(artifacts.into()),
         [_] => Publication::Broadcast(artifacts.into()),
-        _ => panic!("unexpected signing batch"),
+        _ => panic!("a signing batch must have a known publication shape"),
     }
 }
 
@@ -2265,7 +2313,7 @@ fn sign(request: &SignRequest<FnDsa, Digest>, replica: usize) -> Artifact<FnDsa,
 
 fn delivery_correlation(effect: &Capability<FnDsa, Digest>) -> (EffectId, Generation) {
     let Capability::Released(job) = effect else {
-        unreachable!("delivery actions only consume publication effects")
+        unreachable!("delivery actions must consume only publication effects")
     };
     assert!(matches!(job.request(), DurableEffect::Publish(_)));
     (job.issued().id(), job.issued().generation())
@@ -2328,6 +2376,9 @@ impl Scenario {
         (plan, durable)
     }
 
+    /// Starts every replica and lets replica zero build twice. Each replica then receives two
+    /// transaction blocks and the view-one leader, and rejects a malformed and then an invalid
+    /// verification completion.
     fn start_and_reject_malformed(&self, world: &mut World<'_>) {
         for replica in 0..REPLICAS {
             world.apply(Action::new(replica, ActionKind::Start));
@@ -2403,6 +2454,8 @@ impl Scenario {
         }
     }
 
+    /// Delivers `view`'s proposal and votes to each replica, leaving out the replica's own vote,
+    /// and checks that the replica leaves the view and finalizes a pool in view one.
     fn deliver_view(&self, world: &mut World<'_>, view: View) {
         for (replica, omitted) in REPLICA_PARTICIPANTS.into_iter().enumerate() {
             let knobs = &self.replicas[replica];
@@ -2417,7 +2470,7 @@ impl Scenario {
                     },
                 ),
                 2 => (VIEW_TWO_LEADER, VIEW_TWO_VOTES, VIEW_TWO_BYZANTINE_VOTE),
-                _ => unreachable!("the scenario drives two views"),
+                _ => unreachable!("the scenario must drive only views one and two"),
             };
             let mut messages = (0..HONEST)
                 .filter(|signer| *signer != omitted)
@@ -2451,6 +2504,7 @@ impl Scenario {
         }
     }
 
+    /// Delivers every transaction block to replicas zero and two.
     fn deliver_early_blocks(&self, world: &mut World<'_>) {
         for replica in (0..REPLICAS).step_by(2) {
             let transactions =
@@ -2463,6 +2517,8 @@ impl Scenario {
         }
     }
 
+    /// Redelivers both views' leaders and votes, except the replica's own votes, and every
+    /// transaction block.
     fn redeliver_transcripts(&self, world: &mut World<'_>) {
         for (replica, participant) in REPLICA_PARTICIPANTS.into_iter().enumerate() {
             let mut artifacts = vec![
@@ -2491,6 +2547,8 @@ impl Scenario {
         }
     }
 
+    /// Signs each replica's next released request and crashes it at its configured barrier cut,
+    /// then drives every replica to quiescence.
     fn crash_at_signing_barriers(&self, world: &mut World<'_>) {
         for replica in (0..REPLICAS).rev() {
             let verification = order(self.replicas[replica].newest_verification);
@@ -2536,6 +2594,8 @@ impl Scenario {
         }
     }
 
+    /// Crashes and restores each replica once more, then checks that every replica finalized,
+    /// drained, and exercised each kind of work.
     fn check_recovery(&self, world: &mut World<'_>) {
         for (replica, knobs) in self.replicas.iter().enumerate() {
             assert!(
@@ -2594,6 +2654,8 @@ const fn order(newest: bool) -> CompletionOrder {
     }
 }
 
+/// Returns the fixture indices of the first `blocks` transaction blocks, newest first when
+/// `reverse` is set.
 fn transaction_order(blocks: usize, reverse: bool) -> Vec<usize> {
     let range = FIRST_TRANSACTION_BLOCK..FIRST_TRANSACTION_BLOCK + blocks;
     if reverse {

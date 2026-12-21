@@ -102,6 +102,9 @@ fn ready_ingress_batches_before_flush_without_waiting() {
             let actor =
                 ingress_actor::<Sha256, _>(context.child("batcher"), &committee, Sequential);
             let mut ingress = idle_ingress(&actor);
+
+            // Queue ready no-votes, optionally ahead of a pending job, and drain at most
+            // `capacity` of them without advancing time.
             let mut expected_bytes = 0;
             let admitted = ready_count.min(capacity);
             let now = context.current();
@@ -127,7 +130,7 @@ fn ready_ingress_batches_before_flush_without_waiting() {
                 .jobs
                 .next_completed()
                 .now_or_never()
-                .expect("first completion is ready");
+                .expect("the first completion must be ready");
             ingress
                 .drain_ready(
                     Arrival {
@@ -145,6 +148,7 @@ fn ready_ingress_batches_before_flush_without_waiting() {
             );
             assert_eq!(context.current(), now);
 
+            // Each flush forwards at most two artifacts and then waits for its credit.
             let voter_context = context.child("voter");
             let (
                 voter,
@@ -160,7 +164,7 @@ fn ready_ingress_batches_before_flush_without_waiting() {
                 assert_eq!(ingress.inflight, 1);
                 let cohort = observations
                     .try_recv()
-                    .expect("ready ingress flushes with credit");
+                    .expect("ready ingress must flush while credit remains");
                 assert_eq!(cohort.artifacts.len(), (admitted - forwarded).min(2));
                 assert_eq!(cohort.plane, Plane::Consensus);
                 forwarded += cohort.artifacts.len();
@@ -168,7 +172,7 @@ fn ready_ingress_batches_before_flush_without_waiting() {
                 ingress.flush(&context, &voter, &actor.metrics).unwrap();
                 assert!(
                     observations.try_recv().is_err(),
-                    "held credit prevents another cohort"
+                    "no further cohort must be forwarded while the credit is held"
                 );
                 assert_eq!(ingress.lanes.items(), admitted - forwarded);
                 ingress.consume(1).unwrap();
@@ -178,7 +182,7 @@ fn ready_ingress_batches_before_flush_without_waiting() {
             assert_eq!(context.current(), now);
             assert!(
                 ingress.consume(1).is_err(),
-                "a credit beyond the cohorts in flight is fatal"
+                "a credit beyond the cohorts in flight must be fatal"
             );
         });
     }
@@ -191,6 +195,9 @@ fn ready_ingress_rotates_after_invalid_results_and_stops_at_budget() {
         let actor = ingress_actor::<Sha256, _>(context.child("batcher"), &committee, Sequential);
         let mut ingress = idle_ingress(&actor);
         let now = context.current();
+
+        // Queue two consensus no-votes, an undecodable and a valid certificate, and a data block
+        // ahead of a pending job.
         let peer = committee.identities[1].clone();
         for view in 2..=3 {
             ingress.consensus.jobs.push(std::future::ready(ready(
@@ -221,6 +228,9 @@ fn ready_ingress_rotates_after_invalid_results_and_stops_at_budget() {
             now,
         )));
         ingress.data.jobs.push(pending());
+
+        // A budget of three takes the first no-vote, the undecodable certificate, and the data
+        // block. An invalid result still uses budget and rotates the plane.
         let first = ready(
             &peer,
             LaneId::Consensus,
@@ -247,6 +257,8 @@ fn ready_ingress_rotates_after_invalid_results_and_stops_at_budget() {
             ),
             (2, 1, 1)
         );
+
+        // A budget of four drains the remaining ready jobs and stops at the pending one.
         let first = ingress
             .consensus
             .jobs
@@ -283,6 +295,8 @@ fn ready_ingress_propagates_worker_panics() {
         let committee = Committee::<FnDsa>::builder(40, 6).build();
         let actor = ingress_actor::<Sha256, _>(context.child("batcher"), &committee, Sequential);
         let mut ingress = idle_ingress(&actor);
+
+        // A panicked first arrival is fatal.
         assert!(
             ingress
                 .drain_ready(
@@ -297,6 +311,7 @@ fn ready_ingress_propagates_worker_panics() {
         );
         assert_eq!(ingress.lanes.items(), 0);
 
+        // A panic behind a ready arrival is fatal once the arrival is buffered.
         ingress
             .consensus
             .jobs
@@ -324,6 +339,7 @@ fn ready_ingress_propagates_worker_panics() {
     });
 }
 
+/// A receiver that yields queued frames and then reports a closed channel.
 #[derive(Debug, Default)]
 struct RawReceiver(VecDeque<(ed25519::PublicKey, IoBuf)>);
 
@@ -332,7 +348,7 @@ impl Receiver for RawReceiver {
     type Name = ed25519::PublicKey;
 
     fn capacity(&self) -> NonZeroUsize {
-        NonZeroUsize::new(1_024).expect("non-zero")
+        NonZeroUsize::new(1_024).expect("capacity must be non-zero")
     }
 
     async fn recv(&mut self) -> Result<(Self::Name, IoBuf), Self::Error> {
@@ -389,7 +405,7 @@ fn ingress_reports_one_outcome_per_frame() {
             group,
         }) = receiver.recv().await
         else {
-            panic!("the proposal frame decodes");
+            panic!("the proposal frame must decode");
         };
         assert_eq!(from, peer);
         assert_eq!(lane, LaneId::Consensus);
@@ -408,6 +424,8 @@ fn ingress_reports_one_outcome_per_frame() {
 fn leader_ingress_progresses_while_data_workers_are_occupied() {
     deterministic::Runner::default().start(|context| async move {
         let committee = Committee::<FnDsa>::builder(40, 6).build();
+
+        // Occupy both pool workers until the barrier releases them.
         let pool = mocks::Explorer::parallel(&rayon());
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let blockers = (0..2)
@@ -420,6 +438,9 @@ fn leader_ingress_progresses_while_data_workers_are_occupied() {
             })
             .collect::<Vec<_>>();
         barrier.wait();
+
+        // The data plane waits on the occupied pool while the critical planes decode on their
+        // sequential strategy.
         let actor = ingress_actor::<Sha256, _>(context.child("batcher"), &committee, pool);
         let raw = || {
             RawReceiver(VecDeque::from([(
@@ -446,6 +467,7 @@ fn leader_ingress_progresses_while_data_workers_are_occupied() {
                 }))
             ));
         }
+
         // The data decode runs on the pool, outside the deterministic runtime, so wait for it
         // without yielding to a runtime that would otherwise see no runnable task and stall.
         assert!(matches!(
@@ -487,10 +509,15 @@ fn frame_credit_limits_data_and_reserves_a_critical_worker() {
             )
         };
         let mut ingress = actor.ingress(raw(), raw(), raw());
+
+        // Whichever plane is scanned first, the data plane holds two frames and the critical
+        // planes share one job, leaving a critical worker free.
         for plane in [Plane::Consensus, Plane::Certificate, Plane::Data] {
             ingress.next = plane;
             assert!(ingress.recv().now_or_never().is_none());
-            // Reserve full frames even when the previous ones were short.
+
+            // The data lane fits two maximum-sized frames, so it takes two frames although each is
+            // one byte.
             assert_eq!(ingress.data.receiver.0.len(), 6);
             assert_eq!(ingress.data.jobs.len(), 2);
             assert_eq!(
@@ -510,6 +537,8 @@ fn frame_credit_limits_data_and_reserves_a_critical_worker() {
 fn pending_decodes_do_not_stall_ingress_receives() {
     deterministic::Runner::default().start(|context| async move {
         let committee = Committee::<FnDsa>::builder(40, 6).build();
+
+        // Occupy both pool workers until the barrier releases them.
         let pool = mocks::Explorer::parallel(&rayon());
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let blockers = (0..2)
@@ -523,6 +552,8 @@ fn pending_decodes_do_not_stall_ingress_receives() {
             .collect::<Vec<_>>();
         barrier.wait();
         let actor = ingress_actor::<Sha256, _>(context.child("batcher"), &committee, pool);
+
+        // Repeated cancelled receives fill each plane to capacity and take no further frames.
         let peer = committee.identities[1].clone();
         let mut receivers = Plane::ALL.map(|plane| {
             let raw = RawReceiver(
@@ -539,6 +570,8 @@ fn pending_decodes_do_not_stall_ingress_receives() {
                 assert_eq!(receiver.receiver.0.len(), 16 - receiver.capacity);
             }
         }
+
+        // Once the workers are released, every frame decodes and each receiver ends.
         barrier.wait();
         futures::executor::block_on(futures::future::join_all(blockers));
         for receiver in &mut receivers {
@@ -566,7 +599,9 @@ fn closed_ingress_drains_owned_completion_after_cancellation() {
         );
         let mut receiver =
             actor.receiver(RawReceiver::default(), Plane::Data, actor.strategy.clone());
-        // Leave credit to observe the closed channel while one job is outstanding.
+
+        // Leave credit to observe the closed channel while one job is outstanding. Cancelled
+        // receives record the closure and keep the job.
         assert!(receiver.capacity > 1);
         let (send, receive) = futures::channel::oneshot::channel();
         receiver.jobs.push(async { receive.await.unwrap() });
@@ -575,6 +610,8 @@ fn closed_ingress_drains_owned_completion_after_cancellation() {
             assert!(receiver.closed);
             assert_eq!(receiver.jobs.len(), 1);
         }
+
+        // The owned completion still drains, and then the receiver ends.
         assert!(
             send.send(IngressOutcome::Invalid {
                 reason: InvalidIngress::Decode
@@ -635,7 +672,7 @@ fn ingress_catches_inline_and_offloaded_identification_panics() {
             let mut receiver = actor.receiver(raw, Plane::Consensus, actor.strategy.clone());
             let result = if pooled {
                 // Driving from a pool member lets Rayon execute the job without an external wake.
-                // A hand-off needs a multi-worker pool, which the inline strategy lacks.
+                // Only a multi-worker pool can hand off, so the inline strategy is driven directly.
                 futures::executor::block_on(
                     mocks::Explorer::parallel(&strategy)
                         .spawn(1, move |_| futures::executor::block_on(receiver.recv())),
@@ -649,5 +686,6 @@ fn ingress_catches_inline_and_offloaded_identification_panics() {
 }
 
 fn rayon() -> Rayon {
-    Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap())).expect("compute pool starts")
+    Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
+        .expect("compute pool must start")
 }

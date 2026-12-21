@@ -27,8 +27,10 @@ use std::time::Duration;
 
 type Suite = FnDsa;
 
-/// Three votes designate a proposal, while the two abstainers and one faulty voter
-/// can also nullify the same view. The recovering validator is outside both sets.
+/// Returns a V-QC and a nullification that both exit view one.
+///
+/// Three votes designate a proposal, while the two abstainers and one faulty voter can also
+/// nullify the same view. The recovering validator is outside both sets.
 fn exits(committee: &Committee<Suite>) -> (Vqc<Suite, D>, Nullification<Suite>) {
     let view = View::new(1);
     let block = committee.leader_block(view);
@@ -53,6 +55,7 @@ fn exits(committee: &Committee<Suite>) -> (Vqc<Suite, D>, Nullification<Suite>) 
     (vqc, nullification)
 }
 
+/// Returns the node's next view-two vote on `replies`.
 async fn second_view_vote(
     node: &Node,
     replies: &mut impl Receiver<Name = ed25519::PublicKey>,
@@ -73,7 +76,9 @@ async fn second_view_vote(
     }
 }
 
-/// Enter view two on a V-QC, then receive a proposal skipping view one above genesis.
+/// Enters view two on a V-QC, then sends a proposal that skips view one above genesis.
+///
+/// Returns the proposal's digest and the peer's receiver of the node's replies.
 async fn skip_first_view(
     context: &Context,
     node: &mut Node,
@@ -111,15 +116,16 @@ fn resolver_port_receives_machine_issued_requests() {
         let (_, mut replies) = skip_first_view(&context, &mut node, vqc).await;
         select! {
             request = node.resolver.recv() => {
-                let Requested(ResolveRequest { job, .. }) = request.expect("voter stays running");
+                let Requested(ResolveRequest { job, .. }) = request.expect("the voter must keep running");
                 assert_eq!(job.view(), View::new(1));
                 assert_eq!(job.requirement, ViewRequirement::Nullification);
             },
-            () = context.sleep(Duration::from_millis(200)) => panic!("missing gap request"),
+            () = context.sleep(Duration::from_millis(200)) => panic!("the voter must request the skipped view's proof"),
         }
-        // The scripted peer withholds the proof. There can be no direct vote yet.
+
+        // The scripted resolver withholds the proof, so no vote can follow yet.
         select! {
-            _ = second_view_vote(&node, &mut replies) => panic!("a vote escaped without the skipped-view nullification"),
+            _ = second_view_vote(&node, &mut replies) => panic!("a vote must wait for the skipped-view nullification"),
             () = context.sleep(Duration::from_millis(50)) => {},
         }
     });
@@ -135,7 +141,8 @@ fn skipped_view_nullification_resolves_from_a_peer_node() {
         let expected = Artifact::<Suite, D>::Nullification(nullification.clone()).id::<Sha256>();
         let voter = NodeBuilder::new(seed, Role::Validator(Participant::new(0)), "voter")
             .network(committee, oracle.clone(), 0)
-            // Five possible peers, only one serving. Allow retries within the 500 ms view.
+            // Only one of five possible peers serves, so a short fetch timeout allows retries
+            // within the 500 ms view.
             .limits(|limits| limits.fetch_timeout = NZDuration!(Duration::from_millis(15)))
             .production_resolver();
         let mut node = Box::pin(voter.start(&context)).await;
@@ -164,7 +171,7 @@ fn skipped_view_nullification_resolves_from_a_peer_node() {
                 assert_eq!(vote.body().leader(), leader);
                 assert!(node.committee.verifier.verify_vote::<_,commonware_cryptography::Sha256,_>(&mut test_rng(), &vote, &Sequential));
             },
-            () = context.sleep(Duration::from_millis(450)) => panic!("gap retrieval did not enable a vote before timeout"),
+            () = context.sleep(Duration::from_millis(450)) => panic!("gap retrieval must enable a vote before the view times out"),
         }
         assert!(node.inspect().await.ready_artifacts().contains(&expected));
     });

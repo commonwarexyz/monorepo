@@ -1,26 +1,26 @@
-//! Acquire an epoch ending before or after successor selection.
+//! Acquire the ending of an old epoch before or after the successor selects it.
 //!
-//! An incoming validator follows the old committee as a secondary. Use
-//! [Request::closing] on its live closing proof or [Mailbox::fetch_closing]
-//! if it missed the close. [Closing::recover] and application custody precede
-//! [Bootstrap::remember] and opening votes. Use [Bootstrap::needed] and
-//! [Mailbox::fetch_certificate] for alternatives. Keep the old segment reachable.
+//! An incoming validator follows the old committee as a secondary. It passes its live closing
+//! proof to [Request::closing], or fetches one with [Mailbox::fetch_closing] if it missed the
+//! close. [Closing::recover] and application custody must complete before [Bootstrap::remember]
+//! and any opening vote. Use [Bootstrap::needed] and [Mailbox::fetch_certificate] to acquire
+//! alternative candidates. Keep the old segment reachable.
 //!
 //! # Recovering an already selected ending
 //!
-//! Attach [Archive] and [Responses] to a dedicated `commonware_resolver::p2p`
-//! channel keyed by the old epoch number. Size the channel for [Request::max_size]
-//! plus resolver framing. Keep the corresponding old Marshal segments reachable
-//! for history, block and payment lookups, even after stopping consensus.
+//! Attach [Archive] and [Responses] to a dedicated `commonware_resolver::p2p` channel keyed by
+//! the old epoch number. Size the channel for [Request::max_size] plus resolver framing. Keep the
+//! corresponding old Marshal segments reachable for history, block and payment lookups, even
+//! after stopping consensus.
 //!
-//! On startup, a stall or a future-epoch hint, start with the application's last
-//! adopted protocol. [Client::acquire] checks the durable link before asking
-//! peers. [Boundary::recover] drives the old segment
-//! through its final acknowledged record. After application custody, use
-//! [Protocol::open_successor] with [Request::sources] and authenticate the returned
-//! witness with [super::epochs::Epochs::select]. Complete [Handoff] before
-//! advancing the durable application cursor and repeating with the next roster.
-//! A newer hint never changes which epoch is needed first.
+//! On startup, after a stall, or on a future-epoch hint, start with the application's last
+//! adopted protocol. A newer hint never changes which epoch is needed first.
+//!
+//! [Client::acquire] checks the durable link before asking peers. [Boundary::recover] drives the
+//! old segment through its final acknowledged record. After application custody, use
+//! [Protocol::open_successor] with [Request::sources] and authenticate the returned witness with
+//! [super::epochs::Epochs::select]. Complete [Handoff] before advancing the durable application
+//! cursor and repeating with the next roster.
 
 mod bootstrap;
 use super::{
@@ -76,8 +76,8 @@ pub enum Error {
     Segment(#[from] super::Error),
 }
 
-/// Serve only explicitly retained, authenticated proof pairs. Peer-chosen keys
-/// never open a storage partition. Rebuild with [Self::restore] on restart.
+/// Serves only retained, authenticated proof pairs. Peer-chosen keys never open
+/// a storage partition. Rebuild with [Self::restore] on restart.
 #[derive(Clone)]
 pub struct Archive {
     capacity: NonZeroUsize,
@@ -85,8 +85,8 @@ pub struct Archive {
 }
 
 impl Archive {
-    /// Retain at most `capacity` epochs. Retirement is explicit so inserting a
-    /// newer link cannot silently strand a lagging reader.
+    /// Retain at most `capacity` epochs. Only [Self::retire] removes a link, so
+    /// publishing a newer link cannot strand a lagging reader.
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
             capacity,
@@ -108,9 +108,9 @@ impl Archive {
         )
     }
 
-    /// Republish a link from local handoff storage after a server restart.
-    /// The link was authenticated when written. Readers verify both signatures
-    /// again. No historical keys or payment spool are needed to serve it.
+    /// Republish a link from local handoff storage after a server restart. The
+    /// link was authenticated when written, and readers verify both signatures
+    /// again. Serving it needs neither historical keys nor the payment spool.
     ///
     /// `max_bytes` bounds each native proof. An absent link returns
     /// [TransitionError::Missing]. As in [Self::publish], false means full.
@@ -185,9 +185,11 @@ impl Consumer for Responses {
     }
 }
 
-/// One outstanding request per orchestrator.
+/// Receives the [Responses] of one orchestrator. The orchestrator has at most
+/// one outstanding request.
 pub struct Client(mpsc::Receiver<Response>);
 
+/// Clears the resolver's demand when acquisition returns or is cancelled.
 struct Demand<'a, R: Resolver<Key = U64, Subscriber = ()>>(&'a mut R);
 
 impl<R: Resolver<Key = U64, Subscriber = ()>> Drop for Demand<'_, R> {
@@ -203,14 +205,15 @@ impl Client {
         (Self(rx), Responses(tx))
     }
 
-    /// Resume from the local link under the same prefix as [Handoff::open].
-    /// Otherwise ask now and keep demand live until success or cancellation.
-    /// The resolver handles peer rotation and network timeouts. Reassertion
-    /// covers local queue pressure even when no future-epoch hint arrives.
+    /// Resume from the local link under the same prefix as [Handoff::open], or
+    /// else request the link from peers and keep the demand live until success
+    /// or cancellation. The resolver handles peer rotation and network timeouts.
+    /// Reasserting the fetch every five seconds covers local queue pressure even
+    /// when no future-epoch hint arrives.
     ///
-    /// Authenticate both descriptors first. The resolver can block a peer whose
-    /// response fails verification under them. A missing response cannot prove
-    /// pruning. Cancel the call when switching to application state sync.
+    /// Authenticate both descriptors first, so the resolver can block a peer
+    /// whose response fails verification under them. A missing response cannot
+    /// prove pruning. Cancel the call when switching to application state sync.
     /// Use a dedicated resolver, since cancellation clears its demand.
     pub async fn acquire<H: Hasher, S: Scheme, N: Scheme>(
         &mut self,
@@ -263,8 +266,8 @@ impl Client {
     }
 }
 
-/// The two authenticated committees known at the start of the old epoch.
-/// The next committee needs neither a preferred candidate nor an active engine.
+/// The two authenticated committees known at the start of the old epoch. The
+/// next committee needs neither a preferred candidate nor an active engine.
 pub struct Request<'a, H: Hasher, S: Scheme, N: Scheme> {
     protocol: &'a Protocol<H::Digest>,
     current: &'a Generic<S>,
@@ -397,9 +400,9 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
         Ok(Boundary { closing, witness })
     }
 
-    /// Authenticate a candidate before the successor has selected an ending.
-    /// Use a live observer's proof, [Mailbox::fetch_closing] after a missed close,
-    /// or [Mailbox::fetch_certificate] for a specific opening proposal.
+    /// Authenticate a candidate before the successor has selected an ending. Use
+    /// a live observer's proof, [Mailbox::fetch_closing] after a missed close, or
+    /// [Mailbox::fetch_certificate] for a specific opening proposal.
     pub fn closing(
         &self,
         closing: Lqc<S, H::Digest>,
@@ -460,8 +463,8 @@ pub struct Closing<H: Hasher, S: Scheme> {
 
 impl<H: Hasher, S: Scheme> Closing<H, S> {
     /// Resolve certified ancestry, retain payment bodies, and wait for durable
-    /// acknowledgement of the frozen record. The application must also keep
-    /// the candidate proof and verify its execution dependencies before voting.
+    /// acknowledgement of the frozen record. The application must also keep the
+    /// candidate proof and verify its execution dependencies before voting.
     /// Only a selected [Handoff] delivers payments beyond the frozen prefix.
     pub async fn recover<B: Body<H>>(
         self,

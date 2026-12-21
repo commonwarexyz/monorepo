@@ -24,7 +24,7 @@ pub(crate) enum CheckpointPhase {
     Idle,
     /// The journal rolled and the snapshot is being written.
     Writing,
-    /// The snapshot is durable; authority-producing input waits until no append is outstanding.
+    /// The snapshot is durable. Authority-producing input waits until no append is outstanding.
     Stored,
     /// The journal prunes behind the snapshot.
     Pruning,
@@ -35,15 +35,16 @@ pub(crate) enum CheckpointPhase {
 pub(crate) struct Ledger {
     /// Admitted appends whose durability has not been received.
     outstanding: usize,
+    /// Progress of the current checkpoint.
     checkpoint: CheckpointPhase,
     /// Acknowledged journal events since the last checkpoint cut.
     events: u64,
+    /// Acknowledged events that make a checkpoint due.
     interval: NonZeroU64,
 }
 
 impl Ledger {
-    /// Starts with `events` acknowledged since the newest checkpoint and a checkpoint every
-    /// `interval` events.
+    /// Counts the `events` replayed since the last checkpoint toward the next checkpoint.
     pub(crate) const fn new(events: u64, interval: NonZeroU64) -> Self {
         Self {
             outstanding: 0,
@@ -124,7 +125,7 @@ impl Ledger {
         Ok(())
     }
 
-    /// Lifts the checkpoint fence once no append is outstanding, which lets the actor prune.
+    /// Lifts the checkpoint fence once no append is outstanding, so the actor can prune.
     fn settle(&mut self) {
         if self.checkpoint == CheckpointPhase::Stored && self.outstanding == 0 {
             self.checkpoint = CheckpointPhase::Pruning;
@@ -140,7 +141,7 @@ pub(crate) struct Persistence<H: Hasher, S: Scheme> {
 }
 
 impl<H: Hasher, S: Scheme> Persistence<H, S> {
-    /// Tracks the actor behind `mailbox`, whose results arrive on `output`.
+    /// Tracks the actor behind `mailbox`. Its results arrive on `output`.
     pub(crate) const fn new(
         mailbox: Mailbox<H, S>,
         output: mailbox::Receiver<Output<S, H::Digest>>,
@@ -210,8 +211,8 @@ where
 {
     /// Appends one barrier and releases the work it authorizes on admission.
     ///
-    /// Barriers pipeline: the journal appends behind in-flight syncs, and their acknowledgements
-    /// arrive strictly in cursor order.
+    /// Barriers are pipelined. The journal appends behind in-flight syncs, and their
+    /// acknowledgements arrive strictly in cursor order.
     pub(crate) fn persist(
         &mut self,
         directive: PersistDirective<T::Scheme, DigestOf<T>>,
@@ -223,8 +224,8 @@ where
             ..
         } = directive;
 
-        // A dedicated span makes each barrier's wall time (append, fsync, acknowledgement)
-        // visible per round; staging stalls behind exactly this interval.
+        // A dedicated span makes each barrier's wall time visible per round, from append through
+        // sync to acknowledgement. Staging stalls behind exactly this interval.
         let span = info_span!(
             "multimmit.voter.persist",
             epoch = self.epoch.get().traced(),
@@ -273,7 +274,7 @@ where
         }
     }
 
-    /// Returns the failure a closed output stands for: the actor stopped without reporting why.
+    /// Returns the failure a closed output stands for. The actor stopped without reporting why.
     pub(crate) fn persistence_closed(&self) -> Output<T::Scheme, DigestOf<T>> {
         Output::Failed {
             root: self.round_span(),
@@ -283,8 +284,8 @@ where
 
     /// Returns whether the persistence output can be received now.
     ///
-    /// A durability takes a persistence-completion slot in the core; checkpoint progress and
-    /// failures take none, so they are received even while that lane is full.
+    /// A durability acknowledgement takes a persistence-completion slot in the core. Checkpoint
+    /// progress and failures take none, so they are received even while that lane is full.
     pub(crate) fn persistence_receivable(&self) -> bool {
         let ledger = self.persistence.ledger();
         ledger.expects_output()
@@ -308,9 +309,10 @@ where
 
     /// Cuts a checkpoint once it is due and every staged barrier is acknowledged.
     pub(crate) fn maybe_checkpoint(&mut self) -> Result<(), Fatal> {
-        // A snapshot is only valid at a quiescent staging pipeline: every staged batch is
-        // acknowledged and nothing is emitted-but-unappended. Reaching the checkpoint cadence
-        // closes authority-producing ingress until that finite prefix drains and the cut is made.
+        // A snapshot is only valid while the staging pipeline is quiescent. Every staged batch
+        // must be acknowledged, and nothing emitted may wait unappended. Reaching the checkpoint
+        // cadence closes authority-producing ingress until that finite prefix drains and the cut
+        // is made.
         if !self.persistence.ledger.due() {
             return Ok(());
         }
@@ -328,8 +330,9 @@ where
             "multimmit.voter.checkpoint",
             origin
         );
-        // Roll the journal to a fresh section: once the snapshot is durable, every prior
-        // section is covered and prunable as a whole.
+
+        // Roll the journal to a fresh section. Once the snapshot is durable, every prior section
+        // is covered and can be pruned as a whole.
         let roll = checkpoint_span!(None, "multimmit.voter.checkpoint.roll", origin);
         roll.follows_from(checkpoint.id());
         self.persistence.checkpoint(cut, origin, roll)
@@ -341,28 +344,31 @@ mod tests {
     use super::*;
     use commonware_utils::NZU64;
 
+    /// Acknowledged events between checkpoint attempts.
     const INTERVAL: NonZeroU64 = NZU64!(4);
 
     #[test]
     fn checkpoint_fence_holds_until_outstanding_appends_drain() {
+        // Reaching the cadence fences authority until the cut.
         let mut ledger = Ledger::new(INTERVAL.get(), INTERVAL);
-        assert!(ledger.fenced(), "reaching the cadence fences authority");
+        assert!(ledger.fenced(), "reaching the cadence must fence authority");
         assert!(ledger.due());
         ledger.cut();
         assert_eq!(ledger.checkpoint, CheckpointPhase::Writing);
         assert!(
             !ledger.fenced(),
-            "the cut reopens authority while the snapshot is written"
+            "the cut must reopen authority while the snapshot is written"
         );
         assert!(ledger.expects_output());
 
+        // A stored snapshot fences authority until the outstanding appends drain.
         ledger.admitted();
         ledger.admitted();
         ledger.stored().unwrap();
         assert_eq!(ledger.checkpoint, CheckpointPhase::Stored);
         assert!(
             ledger.fenced(),
-            "a stored snapshot fences authority while appends are outstanding"
+            "a stored snapshot must fence authority while appends are outstanding"
         );
         assert!(!ledger.due());
 
@@ -370,12 +376,18 @@ mod tests {
         assert!(ledger.fenced());
         ledger.acknowledged(1).unwrap();
         assert_eq!(ledger.checkpoint, CheckpointPhase::Pruning);
-        assert!(!ledger.fenced(), "the drained journal lets the actor prune");
+        assert!(
+            !ledger.fenced(),
+            "a drained journal must let the actor prune"
+        );
 
         // Appends admitted while the prune runs do not re-arm the fence.
         ledger.admitted();
         assert!(!ledger.fenced());
-        assert!(!ledger.due(), "one checkpoint runs at a time");
+        assert!(
+            !ledger.due(),
+            "a second checkpoint must not be due while one runs"
+        );
         ledger.pruned().unwrap();
         assert_eq!(ledger.checkpoint, CheckpointPhase::Idle);
         assert!(ledger.expects_output());

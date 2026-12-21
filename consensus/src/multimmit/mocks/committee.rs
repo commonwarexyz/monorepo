@@ -1,4 +1,4 @@
-//! A complete epoch committee with real cryptographic material.
+//! A complete epoch committee with deterministic key material.
 
 use super::{
     NAMESPACE,
@@ -24,7 +24,7 @@ use commonware_parallel::Sequential;
 use commonware_utils::{Participant, TestRng, test_rng};
 use std::{marker::PhantomData, sync::Arc};
 
-/// One complete epoch committee with real cryptographic material.
+/// One complete epoch committee dealt for a [`Fixture`] suite.
 #[derive(Clone)]
 pub struct Committee<S: Fixture> {
     /// The validated immutable epoch configuration.
@@ -41,9 +41,9 @@ pub struct Committee<S: Fixture> {
 
 /// Builds a [`Committee`] with deterministic keys derived from a seed.
 ///
-/// Unless set otherwise, the committee signs under the mock namespace, every participant produces
-/// the chain at its own index, pipelines every chain at depth two with extension bound one,
-/// runs no payment chains, and elects leaders round-robin.
+/// Unless set otherwise, the committee signs under the mock namespace and each participant produces
+/// the chain at its own index. Every chain has pipeline depth two and extension bound one, payment
+/// chains are off, and leaders rotate round-robin.
 pub struct CommitteeBuilder<S: Fixture> {
     seed: u64,
     participants: u32,
@@ -81,8 +81,10 @@ impl<S: Fixture> CommitteeBuilder<S> {
         self
     }
 
-    /// Runs payment chains: every chain with `d = 0` and `e = 0` becomes one (see
-    /// [`Parameters::payment_chain`](crate::multimmit::config::Parameters::payment_chain)).
+    /// Enables or disables payment chains.
+    ///
+    /// With payments on, every chain with `d = 0` and `e = 0` is a
+    /// [payment chain](crate::multimmit::config::Parameters::payment_chain).
     pub const fn payments(mut self, payments: bool) -> Self {
         self.payments = payments;
         self
@@ -115,10 +117,10 @@ impl<S: Fixture> CommitteeBuilder<S> {
         if let Some(limits) = self.chain_limits {
             parameters = parameters
                 .with_chain_limits(limits)
-                .expect("one path limit per chain");
+                .expect("chain limits must name one path limit per chain");
         }
         let config = Protocol::from_parameters(Arc::new(parameters), config.genesis().clone())
-            .expect("parameters keep their genesis");
+            .expect("parameters must keep their genesis");
         let mut network_keys = (0..self.participants)
             .map(|index| ed25519::PrivateKey::from_seed(self.seed ^ (u64::from(index) + 1)))
             .collect::<Vec<_>>();
@@ -170,7 +172,7 @@ impl<S: Fixture> Committee<S> {
         let config = self
             .config
             .with_leaders(leaders)
-            .expect("schedule matches the committee");
+            .expect("schedule must match the committee");
         let parameters = config.parameters();
         let signers = self
             .signers
@@ -205,7 +207,7 @@ impl<S: Fixture> Committee<S> {
             parent.digest(),
             commitment,
         )
-        .expect("height one is a live header")
+        .expect("height one must be a live header")
     }
 
     /// Returns a producer-signed height-one transaction block for `chain`.
@@ -217,10 +219,10 @@ impl<S: Fixture> Committee<S> {
         let producer = self
             .config
             .producer(chain)
-            .expect("producer chain is configured");
+            .expect("producer chain must be configured");
         self.signers[producer.get() as usize]
             .sign_transaction_block(self.transaction_header(chain, commitment))
-            .expect("producer owns its chain")
+            .expect("producer must own its chain")
     }
 
     /// Returns `signer`'s data-availability share for `header`.
@@ -231,7 +233,7 @@ impl<S: Fixture> Committee<S> {
     ) -> DaVote<S, Sha256Digest> {
         self.signers[signer.get() as usize]
             .sign_da_vote(header)
-            .expect("signer holds a DA share")
+            .expect("signer must hold a DA share")
     }
 
     /// Returns a DA certificate for `header` recovered from the first DA quorum's shares.
@@ -247,36 +249,36 @@ impl<S: Fixture> Committee<S> {
             .map(|signer| {
                 signer
                     .sign_da_vote(header.clone())
-                    .expect("signer holds a DA share")
+                    .expect("signer must hold a DA share")
             })
             .collect::<Vec<_>>();
         self.verifier
             .assemble_da_certificate_optimistic(&mut test_rng(), &votes, &Sequential)
-            .expect("a DA quorum recovers its certificate")
+            .expect("a DA quorum must recover its certificate")
     }
 
     /// Returns `signer`'s abstention for `view`.
     pub fn novote(&self, signer: Participant, view: View) -> NoVote<S> {
         self.signers[signer.get() as usize]
             .sign_novote(Round::new(self.config.epoch(), view))
-            .expect("signer holds an ordinary key")
+            .expect("signer must hold an ordinary key")
     }
 
     /// Returns `signer`'s nullification share for `view`.
     pub fn nullify(&self, signer: Participant, view: View) -> Nullify<S> {
         self.signers[signer.get() as usize]
             .sign_nullify(Round::new(self.config.epoch(), view))
-            .expect("signer holds a nullification share")
+            .expect("signer must hold a nullification share")
     }
 
-    /// Recovers a complete nullification for `view` from the first `2f+1` signers.
+    /// Recovers a complete nullification for `view` from the first `2f + 1` signers.
     pub fn nullification(&self, view: View) -> Nullification<S> {
         let shares = (0..self.codec().nullification_quorum())
             .map(|signer| self.nullify(Participant::from_usize(signer), view))
             .collect::<Vec<_>>();
         self.verifier
             .assemble_nullification(&mut test_rng(), &shares, &Sequential)
-            .expect("quorum of valid shares recovers")
+            .expect("a quorum of valid shares must recover")
     }
 
     /// Returns the scheduled leader's signed empty proposal for `view` above `parent`.
@@ -286,14 +288,14 @@ impl<S: Fixture> Committee<S> {
         parent: &Vqc<S, Sha256Digest>,
     ) -> SignedLeaderBlock<S, Sha256Digest> {
         let (tips, _) = VqcExtraction::new::<Sha256, S>(parent, self.codec())
-            .expect("fixture parent V-QC extracts")
+            .expect("fixture parent V-QC must extract")
             .into_parts();
         let history = TipRecord::new(
             parent.leader().history(),
             tips.blocks().to_vec(),
             parent.leader().proposed_heights(),
         )
-        .expect("fixture tips are canonical")
+        .expect("fixture tips must be canonical")
         .commitment::<Sha256>();
         self.empty_leader_block(view, parent.id::<Sha256>(), history)
     }
@@ -326,7 +328,7 @@ impl<S: Fixture> Committee<S> {
                     Vec::new(),
                     codec.pipeline_depth(),
                 )
-                .expect("empty proposal is valid")
+                .expect("empty proposal must be valid")
             })
             .collect();
         let block = LeaderBlock::new(
@@ -336,11 +338,11 @@ impl<S: Fixture> Committee<S> {
             proposals,
             codec,
         )
-        .expect("anchored proposal is valid");
+        .expect("anchored proposal must be valid");
         let leader = self.config.leader(view);
         self.signers[leader.get() as usize]
             .sign_leader_block(block)
-            .expect("scheduled leader signs its proposal")
+            .expect("scheduled leader must sign its proposal")
     }
 
     /// Returns `signer`'s complete zero-position vote for `block`.
@@ -356,13 +358,13 @@ impl<S: Fixture> Committee<S> {
             vec![Extension::empty(); codec.chains()],
             codec,
         )
-        .expect("zero positions are valid for an empty proposal");
+        .expect("zero positions must be valid for an empty proposal");
         self.signers[signer.get() as usize]
             .sign_vote(body)
-            .expect("signer holds an ordinary key")
+            .expect("signer must hold an ordinary key")
     }
 
-    /// Assembles a real V-QC for `view` from the first `n-f` signers' votes.
+    /// Assembles a V-QC for `view` from the first `n - f` signers' votes.
     pub fn vqc(&self, view: View) -> Vqc<S, Sha256Digest> {
         let block = self.leader_block(view);
         let messages = (0..self.codec().view_quorum())
@@ -375,10 +377,10 @@ impl<S: Fixture> Committee<S> {
                 &messages,
                 &Sequential,
             )
-            .expect("quorum of valid votes aggregates")
+            .expect("a quorum of valid votes must aggregate")
     }
 
-    /// Assembles a real L-QC for `view` from the first `n-f` signers' votes.
+    /// Assembles an L-QC for `view` from the first `n - f` signers' votes.
     pub fn lqc(&self, view: View) -> Lqc<S, Sha256Digest> {
         let block = self.leader_block(view);
         let votes = (0..self.codec().view_quorum())
@@ -391,7 +393,7 @@ impl<S: Fixture> Committee<S> {
                 &votes,
                 &Sequential,
             )
-            .expect("quorum of valid votes aggregates")
+            .expect("a quorum of valid votes must aggregate")
     }
 }
 

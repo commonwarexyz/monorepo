@@ -1,6 +1,6 @@
 //! Suites that use one signing key per participant and list individual signatures.
 
-// The family tag and key and signature widths identify the parameter set across backends.
+// The family tag and the key and signature widths identify the parameter set across backends.
 // Each family supplies its own certificate wrapper for the three subject types.
 macro_rules! individual_suite {
     ($id:literal, $crypto:ident, $certificate:ident) => {
@@ -21,14 +21,14 @@ macro_rules! individual_suite {
             $crypto::$certificate!(OrdinarySubject, Namespace, N5f1);
         }
 
-        /// Data-availability certificates at `n-2f` or more, listing their signers.
+        /// Data-availability keys whose certificates list at least `n - 2f` signers.
         pub mod da {
             use crate::multimmit::scheme::{Available, DaSubject, Namespace};
 
             $crypto::$certificate!(&'a DaSubject, Namespace, Available);
         }
 
-        /// Nullifications at `2f+1`.
+        /// Nullification keys whose certificates list at least `2f + 1` signers.
         pub mod nullify {
             use crate::multimmit::scheme::{Namespace, NullifyFaults, NullifySubject};
 
@@ -102,8 +102,8 @@ macro_rules! individual_suite {
         impl<P: Array, V: Variant> Scheme<P, V> {
             /// Creates a signer for the participant whose key is `private_key`.
             ///
-            /// `participants` maps each identity to its public key. Fails when the key is not one of
-            /// the participants' keys or the participants do not match the epoch configuration.
+            /// `participants` maps each identity to its public key. Fails when the key is not one
+            /// of the participants' keys or the participants do not match the epoch configuration.
             pub fn signer(
                 parameters: &Arc<Parameters>,
                 participants: BiMap<P, PublicKey<V>>,
@@ -125,7 +125,10 @@ macro_rules! individual_suite {
                 Generic::new(parameters, ordinary, da, nullify, suite_keys)
             }
 
-            /// Creates a verifier for `participants`, which maps each identity to its public key.
+            /// Creates a verifier for the committee.
+            ///
+            /// `participants` maps each identity to its public key. Fails when the participants do
+            /// not match the epoch configuration.
             pub fn verifier(
                 parameters: &Arc<Parameters>,
                 participants: BiMap<P, PublicKey<V>>,

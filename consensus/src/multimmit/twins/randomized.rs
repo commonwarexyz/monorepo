@@ -31,11 +31,14 @@ use std::{
     time::SystemTime,
 };
 
+/// Most input bytes that drive one case's schedule.
 const MAX_SCHEDULE_BYTES: usize = 768;
-// Covers the largest live artifact window configured by this campaign.
+
+/// Delivered frames kept per observer, covering the largest live artifact window this campaign
+/// configures.
 const MAX_DELIVERED_EVIDENCE: usize = 2_048;
 
-/// Observed actions, rather than requested adversarial behavior.
+/// Counts of the adversarial actions and outcomes a case actually observed.
 #[derive(Debug, Default)]
 struct Coverage {
     dropped: usize,
@@ -307,7 +310,8 @@ impl ObserverClaims {
     }
 }
 
-/// Independently indexes only claims whose signatures it verifies for each observer.
+/// Indexes, per observer, the target claims whose signatures it verifies, and records which targets
+/// those claims prove faulty.
 struct AccountabilityOracle {
     verifier: Generic<FnDsa>,
     rng: TestRng,
@@ -425,7 +429,7 @@ impl AccountabilityOracle {
             let vote = certificate
                 .tally()
                 .vote(digested, signer, self.codec)
-                .expect("a verified V-QC has a reversible tally");
+                .expect("a verified V-QC must have a reversible tally");
             self.claims(observer).record_vote(signer, &vote);
         }
         for signer in certificate.novoters().iter() {
@@ -441,7 +445,7 @@ impl AccountabilityOracle {
             }
             let vote = conflicting
                 .vote_body(leader.round())
-                .expect("a verified V-QC has a reversible conflicting vote");
+                .expect("a verified V-QC must have a reversible conflicting vote");
             self.claims(observer)
                 .record_vote(conflicting.signer(), &vote);
         }
@@ -463,7 +467,7 @@ impl AccountabilityOracle {
             let vote = certificate
                 .tally()
                 .vote(leader, signer, self.codec)
-                .expect("a verified L-QC has a reversible tally");
+                .expect("a verified L-QC must have a reversible tally");
             self.claims(observer).record_vote(signer, &vote);
         }
     }
@@ -550,7 +554,7 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
         if let Some(previous) = self.producer_parents.insert(block, parent) {
             assert_eq!(
                 previous, parent,
-                "one producer block has conflicting parents"
+                "one producer block must not have conflicting parents"
             );
         }
         self.validate_producer_histories(node);
@@ -573,7 +577,7 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
                 parent.digest(),
                 *payload,
             )
-            .expect("validated proposal and vote paths cannot overflow");
+            .expect("validated proposal and vote paths must not overflow");
             self.record_header(node, &header);
             parent = header.block_ref::<Sha256>();
             path.push(parent);
@@ -625,9 +629,12 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
         Some(descendant == ancestor)
     }
 
-    /// A final rank or extension excludes a rival certificate. An inherited tip may
-    /// have only f + 1 supporters. In that case require an actual certified jump
-    /// on the later leader's authenticated ancestry (paper Section 4.2, Lemma 13).
+    /// Returns whether the finalized tip `later` is compatible with the earlier finalized tip
+    /// `earlier`, or `None` while their ancestry is unknown.
+    ///
+    /// A final rank or extension excludes a rival certificate. An inherited tip may have only
+    /// `f + 1` supporters, so compatibility then requires a certified jump on the later leader's
+    /// authenticated ancestry (paper Section 4.2, Lemma 13).
     fn compatible_tips(
         &self,
         earlier: BlockRef<Sha256Digest>,
@@ -693,7 +700,7 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
                     if let Some(compatible) = self.compatible_tips(ancestor, descendant) {
                         assert!(
                             compatible,
-                            "honest nodes finalized incompatible producer histories on chain \
+                            "honest nodes must finalize compatible producer histories on chain \
                              {chain_id} at heights {} and {} (latest reporter: {node})",
                             ancestor.height(),
                             descendant.height(),
@@ -722,12 +729,15 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
         parent: CertificateId<Sha256Digest>,
     ) {
         if let Some(previous) = self.leader_views.insert(leader, view) {
-            assert_eq!(previous, view, "one leader digest has conflicting views");
+            assert_eq!(
+                previous, view,
+                "one leader digest must not have conflicting views"
+            );
         }
         if let Some(previous) = self.leader_parents.insert(leader, parent) {
             assert_eq!(
                 previous, parent,
-                "one leader digest has conflicting parents"
+                "one leader digest must not have conflicting parents"
             );
         }
     }
@@ -738,7 +748,7 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
         if let Some(previous) = self.leader_blocks.insert(digest, leader.clone()) {
             assert_eq!(
                 previous, *leader,
-                "one leader digest has conflicting bodies"
+                "one leader digest must not have conflicting bodies"
             );
         }
         for proposal in leader.proposals() {
@@ -772,14 +782,14 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
             let vote = certificate
                 .tally()
                 .vote(digested, signer, codec)
-                .expect("a decoded V-QC has a reversible tally");
+                .expect("a decoded V-QC must have a reversible tally");
             self.record_vote_body(node, &vote);
         }
         let id = certificate.id::<Sha256>();
         if let Some(previous) = self.certificates.insert(id, leader) {
             assert_eq!(
                 previous, leader,
-                "one certificate names conflicting leaders"
+                "one certificate must not name conflicting leaders"
             );
         }
     }
@@ -795,8 +805,10 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
         let Some(bounds) = codec.encoded_bounds::<S, Sha256Digest>() else {
             return;
         };
+
         // Structurally decoded paths are digest-addressed hints. Agreement checks traverse them
-        // only from machine-reported finality identities, which authenticate the referenced bytes.
+        // only from machine-reported finality identities. Those identities authenticate the
+        // referenced bytes.
         match plane {
             0 => {
                 let config = EnvelopeConfig {
@@ -859,7 +871,7 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
                     CertificateMessage::Lqc(certificate) => {
                         let derived = certificate
                             .derive_vqc(codec)
-                            .expect("a decoded L-QC derives its equivalent V-QC");
+                            .expect("a decoded L-QC must derive its equivalent V-QC");
                         self.record_vqc(node, &derived, codec);
                     }
                     CertificateMessage::Nullification(_) => {}
@@ -902,7 +914,7 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
                 {
                     assert!(
                         compatible,
-                        "honest nodes finalized incompatible leader histories \
+                        "honest nodes must finalize compatible leader histories \
                          (latest reporter: {node})"
                     );
                 }
@@ -936,7 +948,7 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
         if let Some(previous) = self.leaders.insert(view, leader) {
             assert_eq!(
                 previous, leader,
-                "honest nodes finalized different leaders at view {view} (latest reporter: {node})"
+                "honest nodes must finalize the same leader at view {view} (latest reporter: {node})"
             );
         }
         for block in blocks {
@@ -945,7 +957,7 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
                 assert_eq!(
                     previous,
                     *block,
-                    "honest nodes finalized different producer blocks at chain {} height {} \
+                    "honest nodes must finalize the same producer block at chain {} height {} \
                      (latest reporter: {node})",
                     block.chain(),
                     block.height()
@@ -964,7 +976,7 @@ impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
         if let Some(previous) = self.facts.insert(fact.id(), fact.clone()) {
             assert_eq!(
                 previous, *fact,
-                "one finality evidence identifier has conflicting facts"
+                "one finality evidence identifier must not have conflicting facts"
             );
         }
         self.record_leader(fact.round().view(), fact.leader(), fact.parent());
@@ -1007,7 +1019,7 @@ impl crate::Reporter for ActivityReporter {
                     Artifact::Lqc(certificate) => {
                         let derived = certificate
                             .derive_vqc(self.codec)
-                            .expect("accepted L-QC derives its equivalent V-QC");
+                            .expect("accepted L-QC must derive its equivalent V-QC");
                         agreement.record_vqc(self.node, &derived, self.codec);
                     }
                     _ => {}
@@ -1071,7 +1083,10 @@ impl Safety {
         }
     }
 
-    // Preserve the observer's evidence and the original healing deadline across restart.
+    /// Launches `participant` behind randomized delivery pumps that record its evidence.
+    ///
+    /// A relaunch after a crash keeps the observer's delivered evidence and the original healing
+    /// deadline.
     async fn launch(
         &mut self,
         context: &deterministic::Context,
@@ -1109,7 +1124,7 @@ impl Safety {
         }
         let [data, consensus, certificates, resolver] = planes
             .try_into()
-            .unwrap_or_else(|_| panic!("exactly four network planes"));
+            .unwrap_or_else(|_| panic!("each engine must have exactly four network planes"));
         cluster
             .launch_over(
                 LaunchSpec::new(participant).reporter(self.reporter(participant)),
@@ -1130,7 +1145,7 @@ impl Safety {
             let inspection = cluster
                 .inspect(node)
                 .await
-                .expect("honest engine stays live");
+                .expect("honest engine must stay live");
             complete &= honest
                 .iter()
                 .all(|producer| inspection.chain_progress()[*producer].finalized().get() >= 2);
@@ -1146,22 +1161,25 @@ impl Safety {
         let agreement = self.agreement.lock();
         assert!(
             agreement.leader_histories_complete(),
-            "finalized leaders require a complete authenticated ancestry path"
+            "finalized leaders must have a complete authenticated ancestry path"
         );
         assert!(
             agreement.producer_histories_complete(),
-            "finalized producer tips require complete authenticated ancestry paths"
+            "finalized producer tips must have complete authenticated ancestry paths"
         );
     }
 }
 
 /// Runs one bounded case. Input bytes seed runtime scheduling and directly select topology, twin
 /// masks, delivery actions, and link perturbations.
+///
+/// Returns the `(observer, target)` pairs honest observers blocked with objective evidence.
 pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
     let seed = u64::from_le_bytes(ByteSchedule::padded(input).take());
     let mut schedule = ByteSchedule::cycling(&input[..input.len().min(MAX_SCHEDULE_BYTES)]);
     let flags = schedule.byte();
-    // Reserve a quadrant for the larger committee, including the original 255 selector.
+
+    // Flag values from 192 up, a quarter of the range, select the larger committee.
     let participants = if flags >= 192 {
         LARGE_PARTICIPANTS
     } else {
@@ -1183,7 +1201,7 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
             .collect(),
         participants as usize,
     )
-    .expect("a permutation is a valid leader schedule");
+    .expect("a permutation must be a valid leader schedule");
     let all = participant_mask(0..participants as usize);
     let rounds = usize::from(schedule.byte() % 4) + 1;
     let scenario = Scenario::new(
@@ -1268,14 +1286,14 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
             let observer = block_identities
                 .iter()
                 .position(|identity| identity == &observer)
-                .expect("a blocking observer belongs to the committee");
+                .expect("a blocking observer must belong to the committee");
             if !block_honest.contains(&observer) {
                 return;
             }
             let target = block_identities
                 .iter()
                 .position(|identity| identity == &target)
-                .expect("a blocked target belongs to the committee");
+                .expect("a blocked target must belong to the committee");
             let snapshot = delivered[&observer].lock().clone();
             block_snapshots.lock().push(BlockSnapshot {
                 observer,
@@ -1311,8 +1329,8 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
         cluster.await_ready(&honest).await;
         cluster.produce_once();
         if flags & 32 != 0 {
-            // Sign two incompatible first-height headers with the actual faulty key.
-            // Both pass through the honest receiver pump and its independent evidence log.
+            // Sign two incompatible first-height headers with the actual faulty key. Both pass
+            // through the honest receiver pump and its independent evidence log.
             let chain = ChainId::new(byzantine[0] as u32);
             for branch in [0, 1] {
                 let block = fixture.signed_block(chain, Sha256::hash(&[b"fork", &[branch]]));
@@ -1352,7 +1370,9 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
         context
             .sleep_until(deadline + Duration::from_millis(20))
             .await;
-        // Link changes inspect only honest engines: faulty twin processes may have exited.
+
+        // Heal every directed link without observing finality, since faulty twin processes may
+        // have exited.
         for from in 0..participants as usize {
             for to in 0..participants as usize {
                 if from != to {
@@ -1378,18 +1398,18 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
                 let observer = identities
                     .iter()
                     .position(|identity| identity == observer)
-                    .expect("a blocking observer belongs to the committee");
+                    .expect("a blocking observer must belong to the committee");
                 let target = identities
                     .iter()
                     .position(|identity| identity == target)
-                    .expect("a blocked target belongs to the committee");
+                    .expect("a blocked target must belong to the committee");
                 (observer, target)
             })
             .collect::<BTreeSet<_>>();
         for &(_, target) in &blocked {
             assert!(
                 byzantine.contains(&target),
-                "honest participant {target} was blocked without objective evidence"
+                "honest participant {target} must never be blocked"
             );
         }
         let snapshots = safety.block_snapshots.lock();
@@ -1404,8 +1424,8 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
                     safety.seed,
                     safety.targets.clone(),
                 ),
-                "honest observer {} blocked participant {} before receiving authenticated \
-                 conflicting claims from that signer",
+                "honest observer {} must receive authenticated conflicting claims from \
+                 participant {} before blocking it",
                 snapshot.observer,
                 snapshot.target,
             );
@@ -1415,7 +1435,7 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
             blocked
                 .iter()
                 .all(|pair| !honest.contains(&pair.0) || objective_blocks.contains(pair)),
-            "every honest-node block has a synchronous evidence snapshot"
+            "every honest-node block must have a synchronous evidence snapshot"
         );
         drop(snapshots);
         for (&participant, slots) in byzantine.iter().zip(&twins) {
@@ -1491,14 +1511,20 @@ fn accountability_oracle_requires_delivered_verified_evidence() {
     let target = first.signer();
 
     deliver_data(&mut oracle, &fixture, 0, DataMessage::Block(first.clone()));
-    assert!(!oracle.proves(0, target), "one claim is not evidence");
+    assert!(
+        !oracle.proves(0, target),
+        "one claim must not prove equivocation"
+    );
 
     let forged = SignedTransactionBlock::new(second.header().clone(), first.attestation().clone());
     deliver_data(&mut oracle, &fixture, 0, DataMessage::Block(forged));
-    assert!(!oracle.proves(0, target), "a forged claim is not evidence");
+    assert!(
+        !oracle.proves(0, target),
+        "a forged claim must not prove equivocation"
+    );
     assert!(
         !oracle.proves(1, target),
-        "claims delivered elsewhere are not observer evidence"
+        "claims delivered elsewhere must not count as observer evidence"
     );
 
     deliver_data(&mut oracle, &fixture, 0, DataMessage::Block(second));
@@ -1511,6 +1537,7 @@ fn accountability_oracle_covers_wire_equivocation_families() {
     let fixture = Committee::<FnDsa>::builder(11, PARTICIPANTS).build();
     let mut oracle = oracle(&fixture);
 
+    // A producer signs a height-two block whose parent is not its own height-one block.
     let first = fixture.signed_block(ChainId::new(0), Sha256::hash(&[b"parent"]));
     let adjacent = TransactionBlockHeader::new(
         fixture.config.epoch(),
@@ -1525,6 +1552,7 @@ fn accountability_oracle_covers_wire_equivocation_families() {
     deliver_data(&mut oracle, &fixture, 0, DataMessage::Block(adjacent));
     assert!(oracle.proves(0, Participant::new(0)));
 
+    // A leader signs two proposals for one view.
     let plain_leader = fixture.leader_block(View::new(2));
     let parent = fixture.vqc(View::new(1));
     let parented_leader = fixture.leader_block_with_parent(View::new(2), &parent);
@@ -1548,6 +1576,7 @@ fn accountability_oracle_covers_wire_equivocation_families() {
     );
     assert!(oracle.proves(1, plain_leader.signer()));
 
+    // A participant votes for two leader blocks in one view.
     let first_vote = fixture.vote(Participant::new(3), &plain_leader);
     let second_vote = fixture.vote(Participant::new(3), &parented_leader);
     deliver_consensus(&mut oracle, &fixture, 2, ConsensusMessage::Vote(first_vote));
@@ -1559,12 +1588,14 @@ fn accountability_oracle_covers_wire_equivocation_families() {
     );
     assert!(oracle.proves(2, Participant::new(3)));
 
+    // A participant both votes and abstains in one view.
     let vote = fixture.vote(Participant::new(4), &plain_leader);
     let novote = fixture.novote(Participant::new(4), View::new(2));
     deliver_consensus(&mut oracle, &fixture, 3, ConsensusMessage::Vote(vote));
     deliver_consensus(&mut oracle, &fixture, 3, ConsensusMessage::NoVote(novote));
     assert!(oracle.proves(3, Participant::new(4)));
 
+    // A participant DA-votes two headers at one chain height.
     let first_header = fixture.transaction_header(ChainId::new(0), Sha256::hash(&[b"da first"]));
     let second_header = fixture.transaction_header(ChainId::new(0), Sha256::hash(&[b"da second"]));
     deliver_data(
@@ -1586,6 +1617,8 @@ fn accountability_oracle_covers_wire_equivocation_families() {
 fn accountability_oracle_expands_authenticated_certificate_transcripts() {
     let fixture = Committee::<FnDsa>::builder(13, PARTICIPANTS).build();
     let mut oracle = oracle(&fixture);
+
+    // Participant 0 votes in the L-QC transcript and abstains in the V-QC transcript of one view.
     let leader = fixture.leader_block(View::new(1));
     let messages =
         std::iter::once(ViewMessage::NoVote(
@@ -1613,7 +1646,7 @@ fn accountability_oracle_expands_authenticated_certificate_transcripts() {
     );
     assert!(
         !oracle.proves(0, Participant::new(0)),
-        "one authenticated certificate transcript is not evidence"
+        "one authenticated certificate transcript must not prove equivocation"
     );
     deliver_certificate(&mut oracle, &fixture, 0, CertificateMessage::Vqc(vqc));
     assert!(oracle.proves(0, Participant::new(0)));
@@ -1623,6 +1656,7 @@ fn accountability_oracle_expands_authenticated_certificate_transcripts() {
 fn randomized_twins_smoke() {
     exercise(&0u64.to_le_bytes());
     exercise(&[10, 10, 1]);
+
     // Large committee, two twin identities, crafted fork, small journal and restart.
     exercise(&[255, 1, 4, 5, 2, 3]);
 }
@@ -1634,7 +1668,10 @@ fn randomized_twins_correlates_blocks_with_observer_evidence() {
     let mut input = [0; MAX_SCHEDULE_BYTES];
     input[2..7].copy_from_slice(&[5, 4, 0, 2, 1]);
     let outcome = exercise(&input);
-    assert!(outcome.contains(&(0, 3)), "objective blocks: {outcome:?}");
+    assert!(
+        outcome.contains(&(0, 3)),
+        "observer 0 must block participant 3, objective blocks: {outcome:?}"
+    );
 }
 
 #[test]
@@ -1655,7 +1692,7 @@ fn reporter_oracle_distinguishes_incomplete_ancestry_from_conflict() {
 }
 
 #[test]
-#[should_panic(expected = "honest nodes finalized different leaders")]
+#[should_panic(expected = "honest nodes must finalize the same leader")]
 fn reporter_oracle_rejects_conflicting_finality() {
     let mut agreement = Agreement::<FnDsa>::default();
     agreement.record(0, View::new(7), Sha256::hash(&[b"left"]), &[]);
@@ -1663,7 +1700,7 @@ fn reporter_oracle_rejects_conflicting_finality() {
 }
 
 #[test]
-#[should_panic(expected = "honest nodes finalized different producer blocks")]
+#[should_panic(expected = "honest nodes must finalize the same producer block")]
 fn reporter_oracle_rejects_distinct_blocks_at_the_same_height() {
     let mut agreement = Agreement::<FnDsa>::default();
     for node in 0..2 {
@@ -1674,7 +1711,7 @@ fn reporter_oracle_rejects_distinct_blocks_at_the_same_height() {
 }
 
 #[test]
-#[should_panic(expected = "honest nodes finalized incompatible producer histories")]
+#[should_panic(expected = "honest nodes must finalize compatible producer histories")]
 fn reporter_oracle_rejects_cross_height_forks() {
     let epoch = Epoch::new(1);
     let chain = ChainId::new(0);
@@ -1704,7 +1741,7 @@ fn reporter_oracle_rejects_cross_height_forks() {
 }
 
 #[test]
-#[should_panic(expected = "honest nodes finalized incompatible leader histories")]
+#[should_panic(expected = "honest nodes must finalize compatible leader histories")]
 fn reporter_oracle_rejects_cross_view_leader_forks() {
     let left = Sha256::hash(&[b"left"]);
     let right = Sha256::hash(&[b"right"]);
@@ -1721,7 +1758,7 @@ fn reporter_oracle_rejects_cross_view_leader_forks() {
 }
 
 #[test]
-#[should_panic(expected = "one finality evidence identifier has conflicting facts")]
+#[should_panic(expected = "one finality evidence identifier must not have conflicting facts")]
 fn reporter_oracle_rejects_conflicting_exact_evidence() {
     let evidence = FinalityId::Direct(Sha256::hash(&[b"evidence"]));
     let parent = CertificateId::new(Sha256::hash(&[b"parent"]));

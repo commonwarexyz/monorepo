@@ -14,7 +14,10 @@ use crate::multimmit::{
 };
 use commonware_cryptography::{Sha256, sha256::Digest};
 
-/// Fixtures start at a supplied cut. World keeps a plane per chain and applies commands in order.
+/// A chain plane that accepts every observed block as valid.
+///
+/// Fixtures start it at a supplied anchor. The world keeps one plane per chain and applies its
+/// commands in order.
 pub(crate) struct InlineChain {
     chain: ChainId,
     window: usize,
@@ -22,6 +25,7 @@ pub(crate) struct InlineChain {
 }
 
 impl InlineChain {
+    /// Creates the plane for the chain of `anchor`, starting at `anchor`.
     pub(crate) fn new(
         profile: &Profile<Digest>,
         anchor: BlockRef<Digest>,
@@ -32,7 +36,7 @@ impl InlineChain {
             .protocol()
             .chain_limits()
             .get(chain)
-            .expect("configured chain")
+            .expect("the anchor's chain must be configured")
             .pipeline_window();
         let items = validation_parallelism(profile);
         let bytes = items.saturating_mul(profile.resources().max_artifact_bytes());
@@ -50,6 +54,7 @@ impl InlineChain {
         }
     }
 
+    /// Applies one validator command.
     pub(crate) fn apply(&mut self, command: ValidatorCommand<FnDsa, Digest>) {
         match command {
             ValidatorCommand::Observe(observed) => {
@@ -67,6 +72,7 @@ impl InlineChain {
         }
     }
 
+    /// Completes every ready validation as valid and offers the eligible run as DA votes.
     pub(crate) fn offer(&mut self, generation: Generation) -> DaVotesOffer<FnDsa, Digest> {
         while let Some(job) = self.eligibility.ready_validation() {
             self.eligibility

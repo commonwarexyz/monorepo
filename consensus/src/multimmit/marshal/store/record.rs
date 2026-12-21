@@ -111,6 +111,7 @@ mod tests {
     #[test]
     fn values_persist_and_the_size_bound_rejects_before_mutation() {
         deterministic::Runner::default().start(|context| async move {
+            // A synced value, then a staged value synced later, both persist.
             let bound = NonZeroUsize::new(blob_size(&7u64).unwrap()).unwrap();
             let mut record = DurableRecord::<_, u64>::init(
                 context.child("first"),
@@ -128,6 +129,7 @@ mod tests {
             assert_eq!(record.get().unwrap(), Some(&9));
             drop(record);
 
+            // A value over the bound is rejected before anything changes.
             let mut record = DurableRecord::<_, (u64, u64)>::init(
                 context.child("reopen"),
                 "durable_record_pair".into(),
@@ -142,6 +144,8 @@ mod tests {
                 Err(Error::Inconsistent(_))
             ));
             assert_eq!(record.get().unwrap(), None);
+
+            // Without a bound, the same value is stored.
             let mut unbounded = DurableRecord::<_, (u64, u64)>::init(
                 context.child("unbounded"),
                 "durable_record_unbounded".into(),
@@ -152,6 +156,7 @@ mod tests {
             .unwrap();
             unbounded.put_sync((1, 2)).await.unwrap();
 
+            // Reopening the first partition finds the last synced value.
             let reopened = DurableRecord::<_, u64>::init(
                 context.child("second"),
                 "durable_record".into(),

@@ -1,13 +1,14 @@
 //! Allocation budgets of the Multimmit machine's hot paths.
 //!
-//! Counting needs a global allocator, which would tax every unit test in the library binary, so
-//! these tests run in their own binary.
+//! Counting needs a global allocator. Installing one in the library's test binary would tax every
+//! unit test there, so these tests run in their own binary.
 
 use commonware_consensus::multimmit::test_utils::benchmarks::{HotPathOperations, IdleOperations};
 use core::{alloc::GlobalAlloc, cell::Cell};
 use std::alloc::{Layout, System};
 
 thread_local! {
+    // Count allocations only on the thread measuring the operation.
     static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
@@ -69,7 +70,7 @@ fn count_allocations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
     COUNT_ALLOCATIONS.with(|enabled| {
         assert!(
             !enabled.replace(true),
-            "allocation counters cannot be nested"
+            "allocation counters must not be nested"
         );
     });
     ALLOCATIONS.with(|count| count.set(0));
@@ -89,6 +90,7 @@ fn hot_path_allocation_budgets_are_stable() {
     let (references_signature, reference) = count_allocations(|| operations.signature_reference());
 
     assert!(references_signature);
+
     // A classified cohort allocates its results, and a step that emits capabilities allocates
     // their vector. Debug builds also authenticate the supplied artifact ID again before
     // classifying a duplicate.

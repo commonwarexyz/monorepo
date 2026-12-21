@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 /// Compact result of a completed payment cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CutResult<D: Digest> {
+    /// Highest qualifying block on each chain, or its frozen block when none qualifies.
     pub(crate) tips: Vec<BlockRef<D>>,
+    /// Number of blocks between the frozen blocks and `tips`, summed over all chains.
     pub(crate) tail_len: u64,
 }
 
@@ -19,12 +21,13 @@ struct FrontierEntry<D: Digest> {
     highest: Option<BlockRef<D>>,
 }
 
-/// Bounded-memory descending frontier reducer for payment cuts.
+/// Walks reported payment tops down to the frozen blocks with bounded memory.
 ///
-/// Each active frontier entry steps strictly down by one height to its parent,
-/// merging exact `BlockRef<D>` keys. Consequently the frontier never exceeds
-/// the initial number of distinct reported tops (`O(committee * payment_chains)`),
-/// regardless of payment tail length.
+/// Each report counts for its top and every ancestor. On each chain, the cut is the highest
+/// block that descends from the frozen block and that at least `threshold` reports cover. Each
+/// frontier entry steps down exactly one height to its parent, and entries that reach the same
+/// `BlockRef<D>` merge. The frontier therefore never holds more entries than the distinct
+/// reported tops (`O(committee * payment_chains)`), whatever the payment tail length.
 pub(crate) struct PaymentCut<D: Digest> {
     frozen: Vec<BlockRef<D>>,
     tips: Vec<BlockRef<D>>,
@@ -51,6 +54,9 @@ impl<D: Digest> PaymentCut<D> {
                 *total = total.checked_add(count).ok_or(Error::Overflow)?;
             }
         }
+
+        // A chain whose reports above its frozen block total less than `threshold` cannot
+        // qualify, so its tops never enter the frontier and never request ancestors.
         let mut frontier = BTreeMap::new();
         for (block, count) in coverage {
             let i = block.chain().index();
@@ -94,8 +100,8 @@ impl<D: Digest> PaymentCut<D> {
         self.frontier.len() + usize::from(self.pending.is_some())
     }
 
-    /// Advance the descending frontier using only embedded report parent links
-    /// until an external parent is required or the frontier is exhausted.
+    /// Advances the frontier through parent links embedded in reports until it needs an
+    /// external parent or empties.
     pub(crate) fn advance(
         &mut self,
         embedded: &BTreeMap<BlockRef<D>, BlockRef<D>>,
@@ -127,8 +133,8 @@ impl<D: Digest> PaymentCut<D> {
         Ok(())
     }
 
-    /// Supply the verified parent reference for the currently pending block,
-    /// then advance through any subsequent embedded links.
+    /// Supplies the verified parent of the pending block, then advances through later
+    /// embedded links.
     pub(crate) fn supply_parent(
         &mut self,
         parent: BlockRef<D>,
@@ -154,7 +160,9 @@ impl<D: Digest> PaymentCut<D> {
             self.failed = Some(Error::Proof);
             return Err(Error::Proof);
         }
-        // Propagate the highest qualifying descendant down supported ancestry.
+
+        // Carry the highest qualifying descendant down to the parent. A block with no
+        // qualifying descendant qualifies itself once its count reaches `threshold`.
         let marker = entry
             .highest
             .or_else(|| (entry.count >= self.threshold).then_some(block));
@@ -166,7 +174,8 @@ impl<D: Digest> PaymentCut<D> {
             self.failed = Some(Error::Overflow);
             Error::Overflow
         })?;
-        // Two qualifying siblings would require more than n - f reports.
+
+        // Two qualifying children of one parent would require more than n - f reports.
         if let Some(tip) = marker {
             if target.highest.is_some() {
                 self.failed = Some(Error::Conflict);
@@ -206,8 +215,10 @@ impl<D: Digest> PaymentCut<D> {
     }
 }
 
-/// Count one vote for every ancestor of a report top, regardless of the
-/// distance between its certified base and the emitted prefix.
+/// Runs a [`PaymentCut`] to completion and fetches each parent that `paths` does not embed.
+///
+/// Each report counts for every ancestor of its top, however far its certified base lies
+/// below the emitted prefix.
 #[cfg(any(test, all(not(target_arch = "wasm32"), feature = "mocks")))]
 pub(crate) fn payment_cut<D: Digest>(
     frozen: &[BlockRef<D>],
@@ -241,6 +252,8 @@ mod tests {
 
     #[test]
     fn long_payment_cut_keeps_sparse_frontier_bounded() {
+        // One branch holds tops with three and two reports. A rival branch with one report
+        // forks off it and ends on a different block at the floor height.
         let chain = 0u32;
         let floor = block_ref(chain, 0, 0);
         let depth = 5_000u64;
@@ -249,6 +262,8 @@ mod tests {
         let rival = block_ref(chain, depth - 3, 1);
         let coverage = BTreeMap::from([(tip_a, 3), (tip_b, 2), (rival, 1)]);
         let empty = BTreeMap::new();
+
+        // Serve every parent from outside the reports and track the largest frontier.
         let mut cut = PaymentCut::new(vec![floor], 3, coverage).unwrap();
         cut.advance(&empty).unwrap();
         let mut max_frontier = cut.frontier_len();
@@ -271,9 +286,12 @@ mod tests {
             };
             cut.supply_parent(parent, &empty).unwrap();
         }
+
+        // The frontier never exceeds the three distinct tops, and only the top with three
+        // reports qualifies.
         assert!(
             max_frontier <= 3,
-            "frontier grew to {max_frontier} on a {depth}-block tail"
+            "frontier must stay within 3 tops, grew to {max_frontier} on a {depth}-block tail"
         );
         let result = cut.finish().unwrap();
         assert_eq!(result.tips, vec![tip_a]);
@@ -292,7 +310,7 @@ mod tests {
             Err(Error::Conflict)
         );
 
-        // Two chains whose combined tail lengths exceed u64::MAX must overflow cleanly.
+        // Two chains whose combined tail lengths exceed `u64::MAX` return an overflow error.
         let f0 = block_ref(0, 0, 0);
         let t0 = block_ref(0, u64::MAX, 0);
         let f1 = block_ref(1, 0, 0);
@@ -335,6 +353,7 @@ mod tests {
             (mid, floor),
             (rival_child, rival_floor),
         ]);
+
         // Neither left (2) nor right (2) qualifies alone, but mid reaches 4 >= 3.
         // Rival child has 3 votes on a rival floor and must not affect the result.
         let coverage = BTreeMap::from([(left, 2), (right, 2), (rival_child, 3)]);

@@ -1,5 +1,7 @@
-//! Machine benchmarks: work polls, obligation discharge, ingress admission, and V-QC completion on
-//! a 50-participant committee.
+//! Machine benchmarks: work polls, obligation discharge, ingress admission, and V-QC completion.
+//!
+//! Obligation discharge runs on a committee of [`DISCHARGE_PARTICIPANTS`], and every other workload
+//! runs on a committee of [`PARTICIPANTS`].
 
 use super::fabric::{self, BenchArtifact};
 use crate::{
@@ -39,8 +41,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Committee size of every workload except obligation discharge.
 const PARTICIPANTS: usize = 50;
+
+/// Pipeline depth of the protocols the fixtures fabricate.
 const PIPELINE_DEPTH: u32 = 64;
+
 /// Committee size of the obligation-discharge fixture.
 const DISCHARGE_PARTICIPANTS: usize = 6;
 
@@ -52,6 +58,9 @@ fn empty_leader(protocol: &Protocol<Digest>) -> SignedLeaderBlock<FnDsa, Digest>
     )
 }
 
+/// Drains a validator machine to idle and answers each DA-vote signing request through `signed`.
+///
+/// A `None` from `signed` leaves that request unanswered.
 fn drain_validator(
     machine: &mut fabric::BenchMachine,
     effects: fabric::BenchCapabilities,
@@ -68,8 +77,9 @@ fn drain_validator(
                     effects.extend(fabric::verify_all_true(machine, &job));
                     continue;
                 }
-                // Drive the chain plane inline: the routed block is valid, so offer it
-                // as the chain's eligible run for the machine to reserve, exactly as a task would.
+
+                // Drive the chain plane inline. The routed block is valid, so offer it as the
+                // chain's eligible run for the machine to reserve, as a chain-plane task would.
                 Capability::Validator(
                     _,
                     ValidatorCommand::Observe(ObservedBlock { block, .. }),
@@ -96,12 +106,12 @@ fn drain_validator(
                         };
                         machine.step(Input::SigningCompleted(completion)).unwrap()
                     }
-                    Some(_) => panic!("unexpected signing request in discharge setup"),
+                    Some(_) => panic!("discharge setup must request only DA-vote signatures"),
                     None => continue,
                 },
                 Capability::Resolver(ResolverCommand::Resolve(_)) => continue,
                 effect if fabric::inert(&effect) => continue,
-                other => panic!("unexpected discharge-setup effect: {other:?}"),
+                other => panic!("discharge setup must not receive effect {other:?}"),
             };
             effects.extend(step.into_capabilities());
         }
@@ -115,6 +125,8 @@ fn drain_validator(
     }
 }
 
+/// Delivers `header`'s block and drains until this validator's signed DA vote on it is an
+/// outstanding obligation.
 fn add_vote_obligation(machine: &mut fabric::BenchMachine, header: TransactionBlockHeader<Digest>) {
     let producer = header.chain().get();
     let artifact =
@@ -123,6 +135,8 @@ fn add_vote_obligation(machine: &mut fabric::BenchMachine, header: TransactionBl
     drain_validator(machine, effects, Some);
 }
 
+/// Returns a validator machine that holds one unanswered DA-vote signing request, with that
+/// request's completion.
 fn local_sign_completion_fixture() -> (fabric::BenchMachine, SigningCompletion<FnDsa, Digest>) {
     let protocol = fabric::protocol(DISCHARGE_PARTICIPANTS, PIPELINE_DEPTH);
     let profile = Profile::new::<FnDsa>(
@@ -145,16 +159,20 @@ fn local_sign_completion_fixture() -> (fabric::BenchMachine, SigningCompletion<F
     let effects = fabric::absorb(&mut machine, vec![artifact]);
     let mut completion = None;
     drain_validator(&mut machine, effects, |signed| {
-        assert!(completion.is_none(), "fixture issued one DA-vote signature");
+        assert!(
+            completion.is_none(),
+            "fixture must issue exactly one DA-vote signature"
+        );
         completion = Some(signed);
         None
     });
     (
         machine,
-        completion.expect("fixture reaches one DA-vote signing request"),
+        completion.expect("fixture must reach one DA-vote signing request"),
     )
 }
 
+/// Drains `effects` until the machine stages its next persistence job, and returns that job.
 fn next_persist(
     machine: &mut fabric::BenchMachine,
     effects: fabric::BenchCapabilities,
@@ -174,7 +192,7 @@ fn next_persist(
                 | Capability::Retire(_)
                 | Capability::Forward(_)
                 | Capability::Resolver(_) => {}
-                other => panic!("unexpected pre-publication effect: {other:?}"),
+                other => panic!("pre-publication drain must not receive effect {other:?}"),
             }
         }
         let polled = machine.poll(NonZeroUsize::new(1_024).unwrap()).unwrap();
@@ -182,11 +200,13 @@ fn next_persist(
         effects.extend(polled.into_capabilities());
         assert!(
             work_remaining || !effects.is_empty(),
-            "signed completion did not stage persistence"
+            "signed completion must stage persistence"
         );
     }
 }
 
+/// A validator snapshot with outstanding DA-vote obligations, and the certificate that retires one
+/// of them.
 struct DischargeFixture {
     profile: Profile<Digest>,
     snapshot: Snapshot<FnDsa, Digest>,
@@ -194,6 +214,8 @@ struct DischargeFixture {
     retired: EffectId,
 }
 
+/// Builds a [`DischargeFixture`] with `obligations` outstanding DA votes. The certificate retires
+/// the vote on the target block at chain 1.
 fn discharge_fixture(obligations: usize) -> DischargeFixture {
     let protocol = fabric::protocol(DISCHARGE_PARTICIPANTS, PIPELINE_DEPTH);
     let profile = Profile::new::<FnDsa>(
@@ -240,7 +262,7 @@ fn discharge_fixture(obligations: usize) -> DischargeFixture {
                 .then_some(*id)
             })
         })
-        .expect("target vote has a typed obligation");
+        .expect("target vote must have a typed obligation");
 
     DischargeFixture {
         profile,
@@ -250,6 +272,8 @@ fn discharge_fixture(obligations: usize) -> DischargeFixture {
     }
 }
 
+/// Restores the fixture, verifies its certificate, and returns the machine, the effects that stage
+/// the certificate's durable successor, and the host time that staging took.
 fn stage_discharge(
     fixture: &DischargeFixture,
 ) -> (fabric::BenchMachine, Capabilities<FnDsa, Digest>, Duration) {
@@ -270,7 +294,7 @@ fn stage_discharge(
             Capability::Verify(job) => Some(job.clone()),
             _ => None,
         })
-        .expect("certificate enters verification");
+        .expect("certificate must enter verification");
     let completion = verification.all_valid();
 
     let start = Instant::now();
@@ -401,7 +425,7 @@ impl fmt::Display for MachineScenario {
     }
 }
 
-/// Hot-path machine operations, each prepared to run once, whose allocations a test counts.
+/// Hot-path machine operations, each prepared to run once so a test can count its allocations.
 pub struct HotPathOperations {
     duplicate_machine: fabric::BenchMachine,
     duplicate_input: Option<Input<FnDsa, Digest>>,
@@ -449,7 +473,7 @@ impl HotPathOperations {
         let input = self
             .duplicate_input
             .take()
-            .expect("duplicate ingress is counted once");
+            .expect("duplicate ingress must run only once");
         self.duplicate_machine.step(input).unwrap();
     }
 
@@ -458,7 +482,7 @@ impl HotPathOperations {
         let completion = self
             .sign_completion
             .take()
-            .expect("sign completion is counted once");
+            .expect("sign completion must run only once");
         self.sign_machine
             .step(Input::SigningCompleted(completion))
             .unwrap();
@@ -469,7 +493,7 @@ impl HotPathOperations {
         let acknowledgement = self
             .release_acknowledgement
             .take()
-            .expect("publication release is counted once");
+            .expect("publication release must run only once");
         self.release_machine
             .step(Input::Persisted(acknowledgement))
             .unwrap();
@@ -491,7 +515,7 @@ impl Default for HotPathOperations {
     }
 }
 
-/// Machine operations that find no work, whose allocations a test counts.
+/// Machine operations that find no work, prepared so a test can count their allocations.
 pub struct IdleOperations {
     coalesced: fabric::BenchMachine,
     idle: fabric::BenchMachine,
@@ -529,7 +553,7 @@ impl Default for IdleOperations {
     }
 }
 
-/// Executes one fixed workload and returns only its measured region.
+/// Executes one fixed workload and returns the host time of its measured region.
 pub fn run_machine(scenario: MachineScenario) -> Duration {
     match scenario {
         MachineScenario::Poll { artifacts, budget } => run_poll(artifacts, budget),
@@ -551,6 +575,8 @@ fn run_poll(artifacts: usize, budget: usize) -> Duration {
     let genesis = protocol.genesis().tips().to_vec();
     let mut headers: Vec<Vec<TransactionBlockHeader<Digest>>> = vec![Vec::new(); PARTICIPANTS];
     let mut cohorts: Vec<Vec<BenchArtifact>> = Vec::new();
+
+    // Fabricate `artifacts` producer headers, one height at a time across the chains.
     let mut remaining = artifacts;
     let mut height = 1u64;
     while remaining > 0 {
@@ -584,6 +610,7 @@ fn run_poll(artifacts: usize, budget: usize) -> Duration {
         height += 1;
     }
 
+    // The leader proposes each chain's first block, and a view quorum votes for it.
     let anchor = genesis_tip_history(&protocol);
     let proposals = genesis
         .iter()
@@ -602,6 +629,8 @@ fn run_poll(artifacts: usize, budget: usize) -> Duration {
     let votes = (0..protocol.codec_config().view_quorum())
         .map(|signer| fabric::vote(&protocol, leader.block(), signer as u32, 1))
         .collect::<Vec<_>>();
+
+    // Stage every input before the measured drain.
     let mut machine = fabric::start(profile);
     let mut staged = Capabilities::new();
     for cohort in cohorts {
@@ -621,9 +650,15 @@ fn run_poll(artifacts: usize, budget: usize) -> Duration {
         &mut machine,
         staged,
         NonZeroUsize::new(budget).unwrap(),
-        &mut |job| panic!("unexpected resolution: {:?}", job.view()),
+        &mut |job| {
+            panic!(
+                "the poll workload must not request resolution: {:?}",
+                job.view()
+            )
+        },
     );
     let elapsed = started.elapsed();
+
     // The vote quorum finalizes each chain's one proposed block in the leader's pool. Without an
     // L-QC the finality floor stays at genesis.
     let inspection = machine.inspect();
@@ -656,6 +691,9 @@ fn run_ingress_admission() -> Duration {
     let leader = empty_leader(&protocol);
     let vote = Artifact::Vote(fabric::vote(&protocol, leader.block(), 0, 0));
     let mut machine = fabric::start::<CountingHasher>(fabric::observer(protocol));
+
+    // Identifying a vote takes a fixed number of hashes. Admission must add none beyond one
+    // debug-build rehash.
     CountingHasher::take();
     let probe = vote.clone();
     let _ = probe.id::<CountingHasher>();
@@ -715,13 +753,13 @@ fn run_observe_duplicates() -> Duration {
     let elapsed = started.elapsed();
     assert!(
         step.into_capabilities().is_empty(),
-        "duplicates stage nothing"
+        "duplicates must stage nothing"
     );
     elapsed
 }
 
 fn run_vqc_completion(payloads: u32, extensions: u32) -> Duration {
-    let participants = u32::try_from(PARTICIPANTS).expect("the committee size is representable");
+    let participants = u32::try_from(PARTICIPANTS).expect("the committee size must fit u32");
     let protocol = TestConfig::new(PARTICIPANTS)
         .depth(payloads.div_ceil(participants).max(2))
         .extensions(extensions.div_ceil(participants).max(1))
@@ -776,6 +814,7 @@ fn run_vqc_completion(payloads: u32, extensions: u32) -> Duration {
     )
     .unwrap();
 
+    // A leader block and a unanimous view quorum lead the machine to one V-QC aggregation.
     let mut machine = fabric::start(fabric::observer(protocol.clone()));
     let leader = SignedLeaderBlock::new(proposed.clone(), attestation(protocol.leader(view).get()));
     let mut aggregation = None;
@@ -791,10 +830,11 @@ fn run_vqc_completion(payloads: u32, extensions: u32) -> Duration {
             assert!(aggregation.replace(job).is_none());
         }
     }
-    let job = aggregation.expect("a unanimous transcript reserves a view certificate");
+    let job = aggregation.expect("a unanimous transcript must reserve a V-QC aggregation");
     let certificate = symbolic_vqc(proposed, &job.messages().collect::<Vec<_>>(), codec);
     let completion = VqcAggregateCompletion::prepare::<Sha256>(&job, certificate, codec).unwrap();
 
+    // Measure the completion through its durable staging.
     let started = Instant::now();
     let mut effects = machine
         .step(Input::Crypto(CryptoCompletion::Vqc(Box::new(completion))))
@@ -813,12 +853,13 @@ fn run_vqc_completion(payloads: u32, extensions: u32) -> Duration {
         effects
             .iter()
             .any(|effect| matches!(effect, Capability::Journal(_))),
-        "the completed certificate stages its durable retention"
+        "the completed certificate must stage its durable retention"
     );
     elapsed
 }
 
-/// Acknowledges every barrier `effects` lead to and returns the V-QC aggregation they issue, if any.
+/// Acknowledges every barrier `effects` lead to and returns the V-QC aggregation they issue, if
+/// any.
 fn drain_to_aggregation(
     machine: &mut fabric::BenchMachine,
     effects: fabric::BenchCapabilities,
@@ -838,7 +879,7 @@ fn drain_to_aggregation(
                 Capability::Released(job) if job.request().publication().is_some() => {}
                 Capability::Resolver(ResolverCommand::Resolve(_)) => {}
                 effect if fabric::inert(&effect) => {}
-                other => panic!("unexpected V-QC completion setup effect: {other:?}"),
+                other => panic!("V-QC completion setup must not receive effect {other:?}"),
             }
         }
         let polled = machine.poll(NonZeroUsize::MIN).unwrap();

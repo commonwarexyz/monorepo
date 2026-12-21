@@ -61,7 +61,7 @@ pub(super) type VqcRecords<S, D> =
 /// What proves a proposal parent.
 #[derive(Clone, Debug)]
 pub(super) enum ParentProof<S: Scheme, D: Digest> {
-    /// The epoch's genesis anchor, which no certificate proves.
+    /// The epoch's genesis anchor. It has no certificate.
     Genesis,
     /// The V-QC that certified the parent.
     Vqc(Held<VqcKind, S, D>),
@@ -70,18 +70,26 @@ pub(super) enum ParentProof<S: Scheme, D: Digest> {
 /// A certified block later proposals may build on, with the tips it fixes.
 #[derive(Clone, Debug)]
 pub(super) struct ParentRecord<S: Scheme, D: Digest> {
+    /// The identifier of the certificate that proves the parent.
     pub(super) id: CertificateId<D>,
+    /// The view the parent's V-QC certified, or zero for a genesis anchor.
     pub(super) view: View,
+    /// The history commitment [`Self::tip_record`] builds on.
     pub(super) history: D,
+    /// The canonical encoding of the proof. Two proofs with one identifier must encode equally.
     pub(super) canonical: Bytes,
+    /// What proves the parent.
     pub(super) proof: ParentProof<S, D>,
+    /// Each chain's tip the parent fixes.
     pub(super) tips: Arc<Tips<D>>,
     /// Each chain's proposed tip height in the view this record's V-QC certified.
     pub(super) proposed: Vec<Height>,
-    /// The commitment of [`Self::tip_record`], which a child leader block names as its history.
-    /// Validation computes it once because every proposal validity check compares against it;
+    /// The commitment of [`Self::tip_record`]. A child leader block names it as its history.
+    /// Validation computes it once because every proposal validity check compares against it.
     /// `None` when the tips and proposed heights do not form a tip record.
     pub(super) child_history: Option<D>,
+    /// The number of view messages the V-QC aggregates, so anchor selection can prefer the
+    /// best-supported parent.
     pub(super) messages: usize,
 }
 
@@ -126,7 +134,9 @@ impl<S: Scheme, D: Digest> ArtifactKind<S, D> for ViewMessageKind {
 /// How a view message counts toward a V-QC for one target.
 #[derive(Copy, Clone)]
 pub(super) enum VqcEligibility {
+    /// A valid vote for the target.
     Target,
+    /// A vote for another leader, or a novote.
     Other,
 }
 
@@ -156,6 +166,7 @@ impl<S: Scheme, D: Digest> Held<ViewMessageKind, S, D> {
     }
 }
 
+/// Returns whether `message` is a novote or a vote for a leader other than `voted`'s.
 fn message_opposes<S: Scheme, D: Digest>(
     message: MessageRef<'_, S, D>,
     voted: &VoteBody<D>,
@@ -379,8 +390,9 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         let Some(certificate) = Held::<VqcKind, S, D>::try_new(artifact) else {
             return Err(ViewError::Certificate);
         };
-        // A retained Arc owns the validation of this immutable certificate. Other
-        // allocations, including decoded copies, must establish their own validity.
+
+        // A retained `Arc` already validated this immutable certificate, so the same allocation
+        // skips validation. Other allocations, decoded copies included, are validated again.
         if let Some(ids) = self.parents_by_view.get(&certificate.get().view()) {
             for id in ids {
                 if matches!(
@@ -418,9 +430,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             tips,
             child_history,
         } = validated.into_parts();
-        // All closing descendants freeze the same ordered prefix. Likewise,
-        // before the first successor advance there is just one opening of
-        // the inherited tips, regardless of how many views select it.
+
+        // A frozen leader reuses its record's opening, since all closing descendants freeze the
+        // same ordered prefix. Before the first successor advance, the inherited tips have one
+        // opening however many views select them, so a leader matching its predecessor parent
+        // reuses that parent's opening.
         let leader = certificate.leader();
         let initial = leader
             .predecessor()
@@ -514,20 +528,25 @@ mod tests {
         )));
         let proposal = Arc::new(leader_artifact(&machine, 1));
 
-        let message = Held::<ViewMessageKind, _, _>::try_new(&vote).expect("votes are messages");
+        // View-message handles project and attribute votes and novotes, and other kinds reject
+        // them.
+        let message =
+            Held::<ViewMessageKind, _, _>::try_new(&vote).expect("a vote must be a view message");
         let MessageRef::Vote(held) = message.get() else {
-            panic!("a vote projects as a vote");
+            panic!("a vote must project as a vote");
         };
         assert_eq!(held.body().leader(), block.digest::<Sha256>());
         assert_eq!(message.author(), (View::new(1), Participant::new(2)));
-        let message =
-            Held::<ViewMessageKind, _, _>::try_new(&novote).expect("novotes are messages");
+        let message = Held::<ViewMessageKind, _, _>::try_new(&novote)
+            .expect("a novote must be a view message");
         assert_eq!(message.author(), (View::new(1), Participant::new(3)));
         assert!(Held::<ViewMessageKind, _, _>::try_new(&proposal).is_none());
         assert!(Held::<LeaderBlockKind, _, _>::try_new(&vote).is_none());
         assert!(Held::<NullifyKind, _, _>::try_new(&vote).is_none());
 
-        let held = Held::<LeaderBlockKind, _, _>::try_new(&proposal).expect("a leader block");
+        // A leader-block handle widens to a designating handle over the same allocation.
+        let held = Held::<LeaderBlockKind, _, _>::try_new(&proposal)
+            .expect("a proposal must hold a leader block");
         assert!(Arc::ptr_eq(held.arc(), &proposal));
         let designating: Held<DesignatingKind, _, _> = held.widen();
         assert_eq!(designating.get(), &block);

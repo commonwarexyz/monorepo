@@ -1,9 +1,9 @@
 //! Proofs: what consensus and peers report, the order's target, and record walks.
 //!
 //! Every L-QC consensus verifies arrives with the finality it proves and the history records
-//! placed since the last one; records are stored at once, connected or not. The order is fed up
-//! to the strongest durable L-QC whose leader history is durable and connected (its target). An
-//! L-QC whose history does not connect starts a walk: records are fetched backward from its
+//! placed since the last one. Records are stored at once, connected or not. The order is fed up
+//! to its target, the strongest durable L-QC whose leader history is durable and connected. An
+//! L-QC whose history does not connect starts a walk. Records are fetched backward from its
 //! history, each authenticated by the one after it, until they meet the stored chain.
 
 use super::{
@@ -35,10 +35,10 @@ use std::{sync::Arc, time::SystemTime};
 pub(super) struct Walk<D: commonware_cryptography::Digest> {
     /// The history the walk connects.
     target: D,
-    /// The missing commitment reached through stored records. Newer targets
-    /// can share this same request and its start time.
+    /// The first missing record, reached from `target` through stored records. A newer target
+    /// that reaches it shares this request and its start time.
     before: D,
-    /// When this walk first needed the current missing record. Retries keep that time.
+    /// When the walk first needed `before`. Retries keep that time.
     since: SystemTime,
 }
 
@@ -113,15 +113,18 @@ where
         if proof.lqc().leader().predecessor() != self.base.predecessor {
             return;
         }
-        // Distinct quorums for the same leader can prove different prefix lengths.
-        // At the floor only a strict extension of the acknowledged cut can help.
+
+        // Distinct quorums for the same leader can prove different prefix lengths. At the
+        // floor's view, only an L-QC that strictly extends the acknowledged cut is kept.
         let durable = self.meta.durable();
         let floor_view = durable
             .floor
             .and_then(|floor| self.proofs.index().lqc(&floor))
             .map(|entry| entry.view);
-        // Different closing quorums can end at the same floor but carry
-        // different payment reports. Keep them available by exact ID.
+
+        // Different closing quorums can end at the same floor but carry different payment
+        // reports. Keep every closing L-QC at the base, so each stays available by its exact
+        // identifier.
         let closing_at_base = proof.lqc().leader().frozen().is_some()
             && proof.lqc().leader().history() == durable.base;
         if let Some(floor) = floor_view
@@ -178,7 +181,7 @@ where
         self.ends.indexed(lqcs, self.proofs.index());
     }
 
-    /// Records connected to the stored chain.
+    /// Cancels the walk once its target connects to the stored chain.
     pub(super) fn on_connected(&mut self, connected: &[H::Digest]) {
         if let Some(walk) = &self.walk
             && (self.proofs.index().ordinal(&walk.target).is_some()
@@ -191,7 +194,7 @@ where
     /// Chooses the target and feeds the order toward it.
     ///
     /// The target is the strongest durable L-QC at the highest connected ordinal at or above the
-    /// queued one: the index keeps L-QCs by their history's ordinal, so choosing costs only the
+    /// queued one. The index keeps L-QCs by their history's ordinal, so choosing reads only the
     /// L-QCs at that ordinal. Their facts and their record are read first when not in memory.
     pub(super) fn drive_feed(&mut self) -> Result<(), Error> {
         if self
@@ -216,6 +219,7 @@ where
             let Some((_, first)) = durable.first() else {
                 continue;
             };
+
             // Every L-QC here shares one leader history, so one record scores them all.
             let history = first.history;
             let tips = match self.records.get(&history) {
@@ -254,6 +258,7 @@ where
                     fact: Arc::clone(fact),
                     strength,
                 };
+
                 // The newest view breaks ties, so the choice never depends on storage order.
                 if best.as_ref().is_none_or(|(best, view)| {
                     (candidate.strength, entry.view) > (best.strength, *view)
@@ -272,6 +277,7 @@ where
         let Some((best, _)) = best else {
             return Ok(());
         };
+
         // A target the order already swept is replaced only by a stronger or later one.
         if let Some(current) = &self.target
             && self.order.swept() == Some(current.id)
@@ -288,6 +294,7 @@ where
             }
             fed = self.feed_toward(&best);
         }
+
         // Read the records the next openings need, a few at a time.
         if matches!(fed, Feed::Record(_) | Feed::Ahead | Feed::Unprojected(_)) {
             let from = self.order.queued() + 1;
@@ -305,7 +312,8 @@ where
             }
         }
         self.target = Some(best);
-        // Openings just queued place new ends; project them before anything is dispatched.
+
+        // Openings just queued place new ends. Project them before anything is dispatched.
         self.settle_ends();
         Ok(())
     }
@@ -343,7 +351,7 @@ where
         };
         let (missing, closed) = self.ends.settle(&view);
         for id in missing {
-            // Reads and derivations already in flight are not started again; a read the store
+            // Reads and derivations already in flight are not started again. A read the store
             // cannot start yet is retried on a later call.
             if self.lqcs.contains_key(&id) {
                 self.extract(id);
@@ -385,7 +393,7 @@ where
     }
 
     /// Writes the cut entries of the L-QCs whose order delivery just completed at output
-    /// index, with the exact last delivered block of every chain as their boundary.
+    /// `index`, with the exact last delivered block of every chain as their boundary.
     pub(super) fn write_cut_entries(&mut self, index: u64) {
         let view = super::ends::View {
             index: self.proofs.index(),
@@ -432,6 +440,7 @@ where
                 verdict,
             } => {
                 self.verifying_proof = false;
+
                 // A floor install or a new history can retire the query during verification.
                 let key = Key::Proofs { after };
                 if !self.asked.in_flight(&key)
@@ -461,7 +470,7 @@ where
             Verify::Fetched(id, verdict) => {
                 self.verifying_lqcs.remove(&id);
                 let Some((proof, fact)) = verified else {
-                    // Return retry ownership to the normal cancellation path even if the
+                    // Reissue the fetch as a public fetch, so the lookup driver cancels it if the
                     // last caller left during verification.
                     let key = Key::Lqc { id };
                     self.public_fetches.insert(key);
@@ -470,6 +479,7 @@ where
                     let _ = verdict.send(Outcome::Invalid);
                     return;
                 };
+
                 // An exact lookup can be answered even below the installed floor.
                 self.answer_certificate(id, Arc::new(proof.lqc().clone()));
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
@@ -499,8 +509,8 @@ where
         self.last_ask = None;
     }
 
-    /// Follow the newest disconnected history down to the first missing record.
-    /// Floor installation skips its own history.
+    /// Walks from the newest unconnected history down to its first missing record and requests
+    /// it. A floor install skips its own history.
     fn drive_records(&mut self, now: SystemTime) {
         let installing = self.install.as_ref().map(|install| install.commitment());
         let index = self.proofs.index();
@@ -515,8 +525,8 @@ where
 
         let mut before = target;
         loop {
-            // A descendant reaching the previous target shares its entire
-            // known prefix. Resume at the gap instead of retracing that prefix.
+            // A newer target that reaches the previous target shares its whole known prefix, so
+            // resume at the previous walk's gap.
             if let Some(walk) = &self.walk
                 && before == walk.target
             {
@@ -556,8 +566,9 @@ where
         self.issue(Key::Records { before }, 0);
     }
 
-    /// Unlike an incremental history query, a close may share the current
-    /// history and output index. Always ask for the newest proof in that case.
+    /// Answers bootstrap requests for a durable closing L-QC, asking peers for the newest proof
+    /// while none is stored. A close may share the current history and output index, so the
+    /// request names no `after` history.
     fn drive_closing(&mut self) {
         let key = Key::Proofs { after: None };
         self.closing_waiters.sweep();
@@ -568,8 +579,9 @@ where
                 }
                 return;
             };
-            // The proof authenticates its own frozen record. Recovering the
-            // rest of the prefix is a separate walk and may take much longer.
+
+            // The proof authenticates its own frozen record. Recovering the rest of the prefix
+            // is a separate walk and may take much longer.
             if self
                 .proofs
                 .index()

@@ -21,8 +21,10 @@ where
         let value = generate_value::<T>(seed);
         let encoded = value.encode();
         let decoded = T::decode_cfg(encoded.clone(), &cfg)
-            .expect("generated value should decode under its codec config");
+            .expect("generated value must decode under its codec config");
         assert_eq!(decoded, value);
+
+        // A truncated encoding fails to decode.
         assert!(T::decode_cfg(encoded.slice(..encoded.len() - 1), &cfg).is_err());
     }
 }

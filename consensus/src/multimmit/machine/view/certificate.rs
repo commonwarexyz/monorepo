@@ -182,14 +182,14 @@ impl<S: Scheme, D: Digest> VqcAggregateCompletion<S, D> {
     pub(crate) const fn derived(&self) -> &DerivedVqc<S, D> {
         self.derived
             .as_ref()
-            .expect("the derivation is taken only when the certificate is admitted")
+            .expect("the derivation must be taken only once, at admission")
     }
 
     /// Takes the validation the worker derived, once the certificate is admitted.
     pub(crate) fn take_validated(&mut self) -> ValidatedVqc<D> {
         self.derived
             .take()
-            .expect("the derivation is taken only when the certificate is admitted")
+            .expect("the derivation must be taken only once, at admission")
             .validated
     }
 
@@ -312,12 +312,13 @@ impl<S: Scheme, D: Digest> CertificateScan<S, D> {
 /// What one scan step did, with the phase the scan continues in.
 #[derive(Debug)]
 enum ScanStep<S: Scheme, D: Digest> {
-    /// The step visited one retained participant or target, which costs one unit of budget.
+    /// The step visited one retained participant or target and costs one unit of budget.
     Advanced(CertificateScanPhase<S, D>),
     /// The step only moved to the next phase.
     Moved(CertificateScanPhase<S, D>),
 }
 
+/// The phase a certificate scan resumes in.
 #[derive(Clone, Debug)]
 enum CertificateScanPhase<S: Scheme, D: Digest> {
     CountSupport(CountSupport),
@@ -409,6 +410,7 @@ fn next_after<K: Copy + Ord, T>(entries: &BTreeMap<K, T>, cursor: Option<K>) -> 
         .map(|(key, value)| (*key, value))
 }
 
+/// Keeps the `limit` smallest values pushed into the max-heap `values`.
 fn retain_smallest(values: &mut BinaryHeap<u64>, value: u64, limit: usize) {
     values.push(value);
     if values.len() > limit {
@@ -469,7 +471,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     fn scanned_leader(&self, view: View, target: D) -> &LeaderRecord<S, D> {
         self.entry(view)
             .and_then(|entry| entry.leaders.get(&target))
-            .expect("a scanned target's leader is retained")
+            .expect("a scanned target's leader must be retained")
     }
 
     /// Returns the observation of the assembly job in flight for `kind` in `view`.
@@ -506,9 +508,10 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             });
         }
         let mut processed = 0;
+
         // A scan already in progress for another view finishes first. Discarding it would let
         // the current view and a deferred ready view reset each other's partial scans on
-        // alternating drives, which never terminates once one pass exceeds a service budget.
+        // alternating drives. Once one pass exceeds a service budget, neither scan would finish.
         if let Some(mut other) = self.certificate_scan.take_if(|scan| scan.view != view) {
             if !self.run_scan(&mut other, &mut processed, budget) {
                 self.certificate_scan = Some(other);
@@ -668,12 +671,12 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             let cohort = *phase
                 .message_cohorts
                 .peek()
-                .expect("a quorum fills the message cohort heap")
+                .expect("a quorum must fill the message cohort heap")
                 .max(
                     phase
                         .target_cohorts
                         .peek()
-                        .expect("a designation quorum fills the target cohort heap"),
+                        .expect("a designation quorum must fill the target cohort heap"),
                 )
                 .max(
                     &self
@@ -844,7 +847,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                 scan.nullification = Some(PreparedNullification {
                     observation: phase
                         .observation
-                        .expect("selected shares have an observation"),
+                        .expect("selected shares must have an observation"),
                     shares: phase.shares.into(),
                 });
             }
@@ -894,12 +897,16 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                 .is_ok();
                 let materialized =
                     self.vqc_transcript_materialized::<H>(&leader, &prepared.messages, self.config);
+
+                // An invalid transcript, or one a retained parent already carries once an exit
+                // was forwarded, is marked assembled without issuing a job.
                 if !valid || exit_covered && materialized {
                     self.entry_mut(candidate.transcript.view)
                         .vqc
                         .assembled
                         .insert(candidate.transcript.target, candidate.transcript.messages);
-                    // An assembled transcript is a forwarding input.
+
+                    // An assembled transcript changes the view's forwarding candidates.
                     self.forward_scans.remove(&candidate.transcript.view);
                     rescan = materialized;
                 } else {
@@ -935,8 +942,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         Ok(())
     }
 
-    /// Returns the certificate a completed scan may assemble next: the earliest candidate exit
-    /// that no unresolved or held exit precedes and that is not already pending or assembled.
+    /// Returns the certificate a completed scan may assemble next. It is the earliest candidate
+    /// exit that no unresolved or held exit precedes and that is not already pending or assembled.
     fn select_prepared(&self, scan: CertificateScan<S, D>) -> Option<PreparedCertificate<S, D>> {
         let view = scan.view;
         let vqc_forwarded = self.vqc_forwarded(view);
@@ -1141,9 +1148,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
 
     /// Releases a certificate job without an assembled certificate and re-derives readiness.
     ///
-    /// The retained shares survive the job, so the view re-enters the ready set on the same
-    /// call when its quorum still holds, instead of waiting behind a pending marker whose
-    /// completion was consumed.
+    /// The retained shares survive the job, so the view re-enters the ready set in the same call
+    /// when its quorum still holds. No pending marker is left waiting on a consumed completion.
     fn release_certificate_job(&mut self, job: ViewCertificateJob<S, D>) {
         match job {
             ViewCertificateJob::Nullification { job, .. } => {
@@ -1162,6 +1168,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         }
     }
 
+    /// Returns whether no transcript was assembled for the candidate's target, or `candidate`
+    /// strictly extends it.
     fn vqc_transcript_is_new(&self, candidate: &VqcTranscript<D>) -> bool {
         let Some(previous) = self
             .entry(candidate.view)
@@ -1175,6 +1183,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                 .all(|message| candidate.messages.contains(message))
     }
 
+    /// Returns whether a retained parent V-QC in the leader's view aggregates exactly `messages`.
     fn vqc_transcript_materialized<H: Hasher<Digest = D>>(
         &self,
         leader: &LeaderBlock<S, D>,

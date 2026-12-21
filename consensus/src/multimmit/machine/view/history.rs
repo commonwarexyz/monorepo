@@ -1,24 +1,13 @@
-//! Leader history records, each reported once.
+//! Reconstruct and report a leader's safe-tip history from its parent V-QC.
 //!
-//! A leader block commits to the safe-tip opening of its parent V-QC. The opening is
-//! reconstructible only while that parent is retained as a proposal parent, so every source that
-//! learns of a leader (its own admission, its finality, or a certificate for it) offers the leader
-//! here, and the record is reported the first time the leader and its parent are both known.
+//! Admission, finality, and certificate verification can all supply the same leader.
+//! If the parent is missing, keep the leader until its parent arrives or the report floor
+//! reaches its view.
 //!
-//! # Exactly once
-//!
-//! Above the report floor (the finality retention floor), reported leaders are remembered by view
-//! and digest. Below it, a leader can only be reported again through its retained parent, so the
-//! marker moves onto that parent and is dropped with it; these markers are bounded by the parents
-//! retirement keeps. A leader is reported twice only if its parent is retired, retained again
-//! from a fresh copy of its V-QC, and the leader, already below the report floor, is offered
-//! again. A restarted engine starts with no markers and may report a leader once more.
-//!
-//! # Late parents
-//!
-//! A leader offered before its parent is retained waits, keyed by the parent, and is reported
-//! when the parent is retained. A leader whose parent is not retained before the leader falls to
-//! the report floor is never reported.
+//! Above the floor, a marker keyed by view and leader digest suppresses repeat reports.
+//! At the floor, move the marker to the retained parent. Retiring the parent drops the marker,
+//! so reacquiring that parent and seeing its child again can produce another report.
+//! A restarted engine starts with no markers.
 
 use crate::{
     Viewable as _,
@@ -49,7 +38,7 @@ pub(crate) struct LeaderHistory<D: Digest> {
 }
 
 impl<D: Digest> LeaderHistory<D> {
-    /// Describes `block`, whose digest is `leader`.
+    /// Describes `block` with its digest `leader`.
     pub(crate) fn new<S: Scheme>(block: &LeaderBlock<S, D>, leader: D) -> Self {
         Self {
             view: block.view(),
@@ -67,15 +56,16 @@ impl<D: Digest> LeaderHistory<D> {
 /// A reconstructed history record not yet handed to the reporter.
 pub(crate) type HistoryRecord<D> = (LeaderHistory<D>, Arc<TipRecord<D>>);
 
-/// Which leaders were reported, which wait on their parent, and the records not yet drained.
+/// Tracks reported leaders, leaders waiting for a parent, and records awaiting delivery.
 pub(super) struct HistoryReports<D: Digest> {
-    /// Leaders at or below this view are no longer remembered by view.
+    /// The report floor. Reported leaders at or below it are remembered by parent in `retired`.
     floor: View,
     /// Reported leaders above the floor, with the parent each was reconstructed from.
     reported: BTreeMap<(View, D), CertificateId<D>>,
     /// Reported leaders at or below the floor, by the retained parent they name.
     ///
-    /// Entries are dropped with their parent, which no other leader can be reconstructed from.
+    /// An entry is dropped with its parent, since a leader can be reconstructed only while its
+    /// parent is retained.
     retired: BTreeMap<CertificateId<D>, Vec<(View, D)>>,
     /// Leaders above the floor whose parent is not retained, by that parent.
     awaiting: BTreeMap<CertificateId<D>, Vec<LeaderHistory<D>>>,
@@ -110,7 +100,7 @@ impl<D: Digest> HistoryReports<D> {
         }
     }
 
-    /// Queues the record of `source`, which was not reported, and marks it reported.
+    /// Queues the record of the unreported `source` and marks it reported.
     pub(super) fn record(&mut self, source: LeaderHistory<D>, record: Arc<TipRecord<D>>) {
         if source.view > self.floor {
             self.reported.insert(source.key(), source.parent);
@@ -254,6 +244,7 @@ mod tests {
         assert!(reports.reported(&kept));
         assert!(!reports.reported(&dropped));
 
+        // Retiring the parent forgets the marker of its child.
         reports.retire_parents(&[retained]);
         assert!(!reports.reported(&kept));
         assert!(reports.retired.is_empty());
@@ -264,11 +255,14 @@ mod tests {
         let mut reports = HistoryReports::default();
         let early = source(2, 1, 1);
         let late = source(3, 2, 1);
+
+        // Park two leaders on one parent, the first one twice.
         reports.await_parent(early);
         reports.await_parent(early);
         reports.await_parent(late);
+
+        // The floor drops the leader at view 2, and parking it again does nothing.
         reports.retire_through(View::new(2), |_| false);
-        // A leader at or below the floor is no longer awaited, nor parked anew.
         reports.await_parent(early);
         assert_eq!(reports.take_awaiting(&early.parent), [late]);
         assert!(reports.awaiting.is_empty());

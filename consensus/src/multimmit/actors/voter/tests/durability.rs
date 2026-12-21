@@ -41,12 +41,18 @@ use commonware_runtime::{
 };
 use commonware_utils::{NZU64, test_rng};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+/// The journal storage call a stall test holds.
 #[derive(Copy, Clone)]
 enum JournalStall {
+    /// The next append.
     Append,
+    /// The next sync start.
     StartSync,
 }
 
+/// Holds one journal storage call and checks that voter control, peer verification, and the view
+/// timer keep running.
 async fn assert_journal_stall_does_not_block_voter(
     context: &DeterministicContext,
     seed: u64,
@@ -64,6 +70,8 @@ async fn assert_journal_stall_does_not_block_voter(
         })
         .start(context)
         .await;
+
+    // Hold the next journal call, and drive the voter into it with a remote block.
     let mut gate = match stall {
         JournalStall::Append => gates.arm_next_append(),
         JournalStall::StartSync => gates.arm_next_start_sync(),
@@ -83,15 +91,16 @@ async fn assert_journal_stall_does_not_block_voter(
     select! {
         () = gate.wait_entered() => {},
         () = context.sleep(Duration::from_secs(1)) => {
-            panic!("voter did not reach the armed journal storage call");
+            panic!("the voter must reach the armed journal storage call");
         },
     }
 
+    // Voter control answers, and a peer vote still reaches the machine.
     let baseline = expect_within(
         context,
         Duration::from_millis(100),
         node.inspect(),
-        "pending journal storage blocked voter control",
+        "pending journal storage must not block voter control",
     )
     .await
     .waiting_artifacts();
@@ -109,7 +118,7 @@ async fn assert_journal_stall_does_not_block_voter(
             context,
             Duration::from_millis(100),
             node.inspect(),
-            "pending journal storage blocked voter control",
+            "pending journal storage must not block voter control",
         )
         .await;
         if inspection.waiting_artifacts() > baseline {
@@ -118,11 +127,12 @@ async fn assert_journal_stall_does_not_block_voter(
         select! {
             () = context.sleep(Duration::from_millis(10)) => {},
             () = context.sleep_until(peer_deadline) => {
-                panic!("pending journal storage blocked peer verification or machine service");
+                panic!("pending journal storage must not block peer verification or machine service");
             },
         }
     }
 
+    // The view timer still fires, and voter control still answers afterwards.
     let metric = format!("{instance}_voter_view_timeouts_total 1");
     let timer_deadline = context.current() + Duration::from_secs(1);
     loop {
@@ -133,7 +143,7 @@ async fn assert_journal_stall_does_not_block_voter(
         select! {
             () = context.sleep(Duration::from_millis(10)) => {},
             () = context.sleep_until(timer_deadline) => {
-                panic!("pending journal storage blocked the view timer: {metrics}");
+                panic!("pending journal storage must not block the view timer: {metrics}");
             },
         }
     }
@@ -141,7 +151,7 @@ async fn assert_journal_stall_does_not_block_voter(
         context,
         Duration::from_millis(100),
         node.inspect(),
-        "voter control stopped after servicing the timer",
+        "voter control must keep running after servicing the timer",
     )
     .await;
 
@@ -185,6 +195,8 @@ fn stalled_journal_sync_bounds_staged_persistence() {
             })
             .start(&context)
             .await;
+
+        // Hold the next journal sync, then enter view 2 with an L-QC.
         let mut sync = gates.arm_next_start_sync();
         let (mut certificates_tx, _) = node.peer(2, 2).await;
         certificates_tx.send(
@@ -193,7 +205,7 @@ fn stalled_journal_sync_bounds_staged_persistence() {
             true,
         );
 
-
+        // Feed chained L-QCs until staged persistence reaches its ceiling, then two more views.
         let metric = "staged_bound_voter_staged_batches";
         let ceiling = MAX_STAGED_BARRIERS as f64;
         let mut parent = node.committee.vqc(View::new(1));
@@ -213,12 +225,12 @@ fn stalled_journal_sync_bounds_staged_persistence() {
                 .committee
                 .verifier
                 .assemble_lqc::<_, Sha256, _>(&mut test_rng(), block.block().clone(), &votes, &Sequential)
-                .expect("quorum of chained votes aggregates");
+                .expect("a quorum of chained votes must aggregate");
             parent = node
                 .committee
                 .verifier
                 .assemble_vqc::<_, Sha256, _>(&mut test_rng(), block.block().clone(), &messages, &Sequential)
-                .expect("quorum of chained view messages aggregates");
+                .expect("a quorum of chained view messages must aggregate");
             certificates_tx.send(
                 Recipients::One(node.me.clone()),
                 node.envelope(CertificateMessage::Lqc(lqc)).encode(),
@@ -251,20 +263,22 @@ fn stalled_journal_sync_bounds_staged_persistence() {
                     () = context.sleep(Duration::from_millis(1)) => {},
                     () = context.sleep_until(deadline) => {
                         let inspection = node.inspect().await;
-                        panic!("chained L-QC did not advance view {view}: {inspection:?}");
+                        panic!("the chained L-QC must advance view {view}: {inspection:?}");
                     },
                 }
             }
         }
 
+        // While the sync is held, staged persistence stays at its ceiling and the view stays
+        // fenced.
         select! {
             () = sync.wait_entered() => {},
             () = context.sleep(Duration::from_secs(1)) => {
-                panic!("voter did not reach the armed journal sync");
+                panic!("the voter must reach the armed journal sync");
             },
         }
 
-        let ceiling_view = ceiling_view.expect("staged persistence reached its ceiling");
+        let ceiling_view = ceiling_view.expect("staged persistence must reach its ceiling");
         assert_eq!(last_submitted_view, ceiling_view + 2);
         let encoded = context.encode();
         assert_eq!(metric_sum(&encoded, metric, &[]), ceiling, "{encoded}");
@@ -282,10 +296,11 @@ fn stalled_journal_sync_bounds_staged_persistence() {
             &context,
             Duration::from_millis(100),
             node.inspect(),
-            "the persistence fence blocked voter control",
+            "the persistence fence must not block voter control",
         )
         .await;
 
+        // Releasing the sync drains staged persistence and resumes view progress.
         sync.release();
         let deadline = context.current() + Duration::from_secs(2);
         loop {
@@ -298,7 +313,7 @@ fn stalled_journal_sync_bounds_staged_persistence() {
             select! {
                 () = context.sleep(Duration::from_millis(10)) => {},
                 () = context.sleep_until(deadline) => {
-                    panic!("persistence did not fully drain and resume after sync completed: {encoded}");
+                    panic!("persistence must fully drain and resume after the sync completes: {encoded}");
                 },
             }
         }
@@ -330,7 +345,7 @@ fn quiet_voter_syncs_its_buffered_journal_prefix_on_demand() {
             select! {
                 () = context.sleep(Duration::from_millis(1)) => {},
                 () = context.sleep_until(deadline) => {
-                    panic!("the L-QC did not advance the view: {inspection:?}");
+                    panic!("the L-QC must advance the view: {inspection:?}");
                 },
             }
         }
@@ -353,7 +368,7 @@ fn quiet_voter_syncs_its_buffered_journal_prefix_on_demand() {
             select! {
                 () = context.sleep(Duration::from_millis(1)) => {},
                 () = context.sleep_until(deadline) => {
-                    panic!("the flush left the journal prefix unsynced: {inspection:?}");
+                    panic!("the flush must sync the journal prefix: {inspection:?}");
                 },
             }
         }
@@ -365,16 +380,23 @@ fn quiet_voter_syncs_its_buffered_journal_prefix_on_demand() {
     });
 }
 
+/// A crash point in the lifecycle of the first signed block.
 #[derive(Clone, Copy, Debug)]
 enum DurabilityCut {
+    /// A cut from the machine's barrier matrix.
     Journal(BarrierCut),
+    /// After the publication's append, before the sync that covers it starts.
     AppendBeforeSync,
+    /// Before the checkpoint roll that follows the published block.
     BeforeCheckpoint,
+    /// After the checkpoint snapshot, before its prune.
     CheckpointBeforePrune,
+    /// After the checkpoint prune completes.
     AfterSuccessfulPrune,
 }
 
 impl DurabilityCut {
+    /// Returns whether the cut lies in the checkpoint lifecycle.
     const fn checkpointing(self) -> bool {
         matches!(
             self,
@@ -382,6 +404,7 @@ impl DurabilityCut {
         )
     }
 
+    /// Returns whether the signed block's subject is durable at the cut.
     const fn durable_subject(self) -> bool {
         matches!(
             self,
@@ -393,12 +416,14 @@ impl DurabilityCut {
     }
 }
 
+/// The calibrated signing case and the durable effects expected before publication.
 #[derive(Clone)]
 struct DurableScenario {
     signing: SigningCase,
     before_publication: DurableLedger,
 }
 
+/// Records every data-plane exposure for `duration`.
 async fn collect_data_exposure(
     context: &DeterministicContext,
     node: &Node,
@@ -410,12 +435,12 @@ async fn collect_data_exposure(
     loop {
         select! {
             result = receiver.recv() => {
-                let (_, bytes) = result.expect("network stays up");
+                let (_, bytes) = result.expect("the network must stay up");
                 let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     bytes,
                     &node.envelope_cfg(node.committee.codec()),
                 )
-                .expect("canonical envelope");
+                .expect("the node must emit canonical envelopes");
                 exposure.record(node, envelope.into_payload());
             },
             () = context.sleep_until(deadline) => return,
@@ -423,6 +448,7 @@ async fn collect_data_exposure(
     }
 }
 
+/// Returns the ledger of one block broadcast in `generation`.
 fn exact_block_publication(
     id: EffectId,
     generation: u64,
@@ -437,6 +463,7 @@ fn exact_block_publication(
     )])
 }
 
+/// Returns the exact durable effects of producing and DA-voting `block` in `generation`.
 fn exact_durable_ledger(
     committee: &Committee<FnDsa>,
     block: &SignedTransactionBlock<FnDsa, Sha256Digest>,
@@ -476,6 +503,7 @@ fn exact_durable_ledger(
     ])
 }
 
+/// Returns the effects of [`exact_durable_ledger`] that publish nothing.
 fn exact_private_ledger(
     committee: &Committee<FnDsa>,
     block: &SignedTransactionBlock<FnDsa, Sha256Digest>,
@@ -491,6 +519,7 @@ fn exact_private_ledger(
         .collect()
 }
 
+/// Runs an uninterrupted node to fix the expected block and durable effect ledger.
 fn calibrate_durable_scenario(seed: u64) -> DurableScenario {
     let role = Role::Validator(Participant::new(0));
     let application = MockApplication::new();
@@ -540,7 +569,10 @@ fn calibrate_durable_scenario(seed: u64) -> DurableScenario {
         .await;
 
         let ledger = hooks.durable_effects();
-        assert_eq!(ledger, expected_ledger, "the fixture ledger changed");
+        assert_eq!(
+            ledger, expected_ledger,
+            "the durable ledger must match the fixture"
+        );
         DurableScenario {
             signing,
             before_publication,
@@ -548,6 +580,7 @@ fn calibrate_durable_scenario(seed: u64) -> DurableScenario {
     })
 }
 
+/// Crashes a node at `cut`, then recovers it and checks its exposure and obligations.
 fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: u64) {
     let application = MockApplication::new();
     application.pause_building();
@@ -601,6 +634,8 @@ impl DurableScenario {
         let (_, mut data_rx) = node.peer(1, 0).await;
         let mut exposure = ExposureLedger::default();
 
+        // Checkpoint cuts and the after-acknowledgement cut first let the block publish. The
+        // other journal cuts gate the publication's own storage call.
         let mut gate = if cut.checkpointing()
             || matches!(cut, DurabilityCut::Journal(BarrierCut::AfterAck))
         {
@@ -637,7 +672,7 @@ impl DurableScenario {
                 DurabilityCut::BeforeCheckpoint => first_gates.arm_next_roll(),
                 DurabilityCut::CheckpointBeforePrune => first_gates.arm_next_before_prune(),
                 DurabilityCut::AfterSuccessfulPrune => first_gates.arm_next_after_prune(),
-                _ => unreachable!("checkpoint cuts were filtered"),
+                _ => unreachable!("this branch must handle only checkpoint cuts"),
             }
         } else {
             let generation = Generation::new(self.signing.generation);
@@ -652,15 +687,17 @@ impl DurableScenario {
                 DurabilityCut::Journal(BarrierCut::AfterAppend) => {
                     first_gates.arm_after_sync_covering(generation, cursor)
                 }
-                _ => unreachable!("journal cuts were filtered"),
+                _ => unreachable!("this branch must handle only journal cuts"),
             };
             application.permit_builds(1);
             gate
         };
+
+        // Crash at the gate after collecting what the node exposed.
         select! {
             () = gate.wait_entered() => {},
             () = context.sleep(Duration::from_secs(2)) => {
-                panic!("{cut:?} did not reach its exact storage coordinate");
+                panic!("{cut:?} must reach its exact storage coordinate");
             },
         }
 
@@ -705,7 +742,7 @@ impl DurableScenario {
         assert_eq!(
             first_hooks.durable_effects(),
             self.before_publication,
-            "{cut:?} executed a durable effect outside the calibrated pre-release map"
+            "{cut:?} must execute only the calibrated pre-release effects"
         );
         assert!(
             slot_publications(
@@ -714,7 +751,7 @@ impl DurableScenario {
                 expected.header().height(),
             )
             .is_empty(),
-            "{cut:?} executed its publication before acknowledgement"
+            "{cut:?} must not execute its publication before acknowledgement"
         );
     }
 
@@ -743,12 +780,12 @@ impl DurableScenario {
             let sections = context
                 .scan(&partition)
                 .await
-                .expect("recovered journal partition remains readable");
+                .expect("the recovered journal partition must remain readable");
             assert!(
                 sections
                     .iter()
                     .all(|name| name.as_slice() != 0u64.to_be_bytes()),
-                "startup did not complete checkpoint-covered pruning"
+                "startup must complete checkpoint-covered pruning"
             );
         }
         let (_, mut data_rx) = node.peer(1, 0).await;
@@ -790,12 +827,12 @@ impl DurableScenario {
         if cut.durable_subject() {
             assert_eq!(
                 block, expected,
-                "{cut:?} forgot its durable signing subject"
+                "{cut:?} must keep its durable signing subject"
             );
         } else {
             assert!(
                 block == expected || block == alternate,
-                "{cut:?} exposed a block outside the two independently constructed subjects"
+                "{cut:?} must expose one of the two independently constructed subjects"
             );
         }
         assert_eq!(
@@ -809,7 +846,7 @@ impl DurableScenario {
                 })
                 .count(),
             1,
-            "{cut:?} exposed more than one artifact for the signing slot"
+            "{cut:?} must expose exactly one artifact for the signing slot"
         );
 
         let publications = slot_publications(
@@ -825,13 +862,13 @@ impl DurableScenario {
                     self.signing.generation + 1,
                     expected,
                 ),
-                "{cut:?} did not reissue the exact durable obligation"
+                "{cut:?} must reissue the exact durable obligation"
             );
         } else {
             let publication_entries = publications.iter().collect::<Vec<_>>();
             let [(id, attempts)] = publication_entries.as_slice() else {
                 panic!(
-                    "{cut:?} did not issue exactly one recovered slot obligation: {publications:?}"
+                    "{cut:?} must issue exactly one recovered slot obligation: {publications:?}"
                 );
             };
             assert_eq!(attempts.len(), 1);
@@ -899,6 +936,8 @@ fn payment_receipt_waits_for_the_da_advance_after_signing() {
             })
             .start(&context)
             .await;
+
+            // The producer signs a block and publishes its own DA vote.
             let (_, mut data) = node.peer(5, 0).await;
             application.permit_builds(1);
             let header = next_block(&node, &mut data).await;
@@ -908,6 +947,8 @@ fn payment_receipt_waits_for_the_da_advance_after_signing() {
                         if vote.header() == &header))
             })
             .await;
+
+            // Assemble the expected receipt from a receipt quorum of DA votes.
             let votes = (0..node.committee.verifier.receipt_quorum())
                 .map(|signer| {
                     node.committee
@@ -944,6 +985,9 @@ fn payment_receipt_waits_for_the_da_advance_after_signing() {
                     advance.wait_entered().await;
                 }
             }
+
+            // The DA advance is held after its sync. The voter assembles the receipt but withholds
+            // it until that advance is acknowledged.
             let point = *gates.appends().last().unwrap();
             assert_eq!(point.previous.get(), signed.get());
             while metric_total(&context.encode(), "voter_receipts_total") == 0 {
@@ -956,6 +1000,8 @@ fn payment_receipt_waits_for_the_da_advance_after_signing() {
                 assert!(receipts().is_empty());
                 return;
             }
+
+            // Once the advance is acknowledged, the reporter receives exactly the expected receipt.
             advance.release();
             while receipts().is_empty() {
                 context.sleep(Duration::from_millis(1)).await;

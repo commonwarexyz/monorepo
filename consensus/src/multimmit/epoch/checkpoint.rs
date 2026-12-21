@@ -1,13 +1,14 @@
 //! Public, application-authenticated checkpoints of active Multimmit epochs.
 //!
-//! A [`Checkpoint`] captures all cross-epoch state required to resume an active epoch in
+//! A [`Checkpoint`] holds the cross-epoch state needed to resume an active epoch in
 //! `O(roster + chains)` space without replaying earlier epoch proofs:
-//! - exact epoch, deployment namespace (configuration manifest), profile commitment, ordered
-//!   participant identities, and suite/keys commitment;
-//! - adopted predecessor closing proof identifier, inherited genesis, and cumulative output index
-//!   (including departed chains);
-//! - uninterrupted producer continuity epoch (`since`) per active chain; and
-//! - authenticated previous participation epoch per current roster member.
+//!
+//! - the epoch, deployment namespace (configuration manifest), profile commitment, ordered
+//!   participant identities, and suite/keys commitment
+//! - the adopted predecessor's closing proof identifier, the inherited genesis, and the
+//!   cumulative output index, including blocks of departed chains
+//! - for each active chain, the first epoch of its producer's uninterrupted run (`since`)
+//! - for each current roster member, the authenticated epoch of its previous participation
 //!
 //! Checkpoints are application-authenticated inputs, in the same trust class as committee
 //! descriptors. Never trust an unauthenticated checkpoint received from a peer.
@@ -62,27 +63,24 @@ impl CheckpointConfig {
     }
 }
 
-/// Stable binding values for signing-authority persistence.
-///
-/// - `owner` stays invariant across an epoch lifecycle (`Opening` -> `acquire` -> `Adopted`
-///   and [`Protocol::resume`]), committing to epoch, namespace, profile, suite/keys, ordered
-///   identities, per-roster prior participation, and local signer slot.
-/// - `checkpoint` is `None` while opening (before predecessor selection is fixed) and
-///   `Some(checkpoint.digest::<H>())` once active (root, adopted, or resumed).
+/// Values that bind persisted signing authority to one epoch and signer slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct AuthorityBinding<D: Digest> {
-    /// Epoch-owner commitment, invariant from opening through adoption or resume.
+    /// Commitment to the epoch, namespace, profile, suite/keys, ordered identities, each roster
+    /// member's prior participation, and the local signer slot. It stays the same from
+    /// `Opening` through `acquire` to `Adopted`, and after [`Protocol::resume`].
     pub owner: D,
-    /// Active checkpoint commitment once predecessor selection is fixed, or `None` while opening.
+    /// `checkpoint.digest::<H>()` once the epoch is active (root, adopted, or resumed), or
+    /// `None` while it is opening and predecessor selection is not fixed.
     pub checkpoint: Option<D>,
 }
 
-/// Versioned, bounded trusted checkpoint of one active epoch (`O(roster + chains)`).
+/// Versioned, trusted checkpoint of one active epoch in `O(roster + chains)` space.
 ///
-/// Resuming from a trusted checkpoint via [`Protocol::resume`] produces the exact same active
-/// [`Protocol`], Marshal ordering commitment, and signing-authority binding as full epoch replay
-/// with no earlier proofs or orphan candidates.
+/// Resuming from it with [`Protocol::resume`] yields the same active [`Protocol`], Marshal
+/// ordering commitment, and signing-authority binding as replaying the full epoch history, without
+/// earlier proofs or orphan candidates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint<D: Digest> {
     namespace: Bytes,
@@ -129,7 +127,8 @@ impl<D: Digest> Checkpoint<D> {
 
     /// Exports a trusted checkpoint for an active (root, adopted, or resumed) epoch.
     ///
-    /// Fails closed if `protocol` is still opening or does not match `scheme`.
+    /// Returns [`Error::Configuration`] if `protocol` is still opening or does not match
+    /// `scheme`.
     pub fn from_active<S: Scheme>(
         protocol: &Protocol<D>,
         scheme: &Generic<S>,
@@ -140,7 +139,9 @@ impl<D: Digest> Checkpoint<D> {
         if let Some(existing) = protocol.checkpoint() {
             return Ok(existing.clone());
         }
-        // Root epoch without a stored checkpoint.
+
+        // Only a root epoch started from its parameters lacks a stored checkpoint. Build one from
+        // its genesis and committee.
         let epoch = protocol.epoch();
         let codec = protocol.codec_config();
         let identities = scheme
@@ -163,7 +164,10 @@ impl<D: Digest> Checkpoint<D> {
         )
     }
 
-    /// Validates all internal consistency and overflow invariants of this checkpoint.
+    /// Checks that the fields agree with each other.
+    ///
+    /// Returns [`Error::Overflow`] if the inherited tip heights overflow a `u64`, and
+    /// [`Error::Configuration`] for any other inconsistency.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         let epoch = self.genesis.epoch();
         let participants = self.identities.len();
@@ -178,6 +182,7 @@ impl<D: Digest> Checkpoint<D> {
             return Err(Error::Configuration);
         }
 
+        // Identities are non-empty and distinct, and tips are ordered by chain index.
         let mut seen = HashSet::with_capacity(participants);
         for identity in &self.identities {
             if identity.is_empty() || !seen.insert(identity.as_ref()) {
@@ -191,6 +196,10 @@ impl<D: Digest> Checkpoint<D> {
             }
         }
 
+        // A successor's genesis names its predecessor as both V-QC and L-QC. Each chain with an
+        // inherited block started production before this epoch, the inherited heights fit within
+        // the start index, and every prior participation precedes this epoch. A root epoch starts
+        // every chain empty in this epoch, with no prior participation.
         match self.predecessor {
             Some(id) => {
                 if epoch.get() == 0 || self.genesis.vqc() != id || self.genesis.lqc() != id {
@@ -237,15 +246,15 @@ impl<D: Digest> Checkpoint<D> {
         Ok(())
     }
 
-    /// Canonical domain-separated digest committing to every field and version of this checkpoint.
+    /// Returns the domain-separated digest of the canonical encoding, version included.
     pub fn digest<H: Hasher<Digest = D>>(&self) -> D {
         let mut hasher = H::default();
         hasher.update(CHECKPOINT_DOMAIN).update(&self.encode());
         hasher.finalize().1
     }
 
-    /// Returns whether `scheme` matches this checkpoint epoch, suite/keys commitment, and
-    /// exact ordered participant identities.
+    /// Returns whether `scheme` matches this checkpoint's epoch, namespace, profile commitment,
+    /// suite/keys commitment, and ordered participant identities.
     pub fn matches_scheme<S: Scheme>(&self, scheme: &Generic<S>) -> bool {
         if scheme.epoch() != self.epoch()
             || scheme.parameters().namespace() != self.namespace.as_ref()
@@ -409,10 +418,9 @@ impl<D: Digest> Protocol<D> {
     /// Resumes an active epoch directly from application-authenticated `parameters` and
     /// `checkpoint`, requiring no earlier epoch proofs, candidates, or selection witness.
     ///
-    /// Construct the epoch [`Generic`] scheme from the returned protocol
-    /// [`Protocol::parameters`]. Every engine, verifier, and archive boundary checks
-    /// [`Protocol::matches_committee`] to bind the scheme suite, public keys, and ordered
-    /// identities to `checkpoint`.
+    /// Construct the epoch's [`Generic`] scheme from the returned [`Protocol::parameters`].
+    /// Engines, verifiers, and archive boundaries check [`Protocol::matches_committee`] to bind
+    /// the scheme's suite, public keys, and ordered identities to `checkpoint`.
     pub fn resume(parameters: Arc<Parameters>, checkpoint: Checkpoint<D>) -> Result<Self, Error> {
         checkpoint.validate()?;
         let codec = parameters.codec_config();
@@ -457,7 +465,10 @@ impl<D: Digest> Protocol<D> {
             return Err(Error::Configuration);
         }
 
+        /// Version of the owner commitment layout.
         const OWNER_VERSION: u8 = 1;
+
+        // Length-prefix every variable field so distinct owners never share a hash input.
         let mut hasher = H::default();
         hasher
             .update(AUTHORITY_OWNER_DOMAIN)
@@ -478,6 +489,7 @@ impl<D: Digest> Protocol<D> {
         }
         let owner = hasher.finalize().1;
 
+        // An opening epoch has no checkpoint until predecessor selection is fixed.
         let checkpoint = if self.opening() {
             None
         } else {
@@ -497,11 +509,14 @@ mod arbitrary_impl {
     };
     use ::arbitrary::{Arbitrary, Result as ArbitraryResult, Unstructured};
 
+    /// Longest namespace the checkpoint generator can produce, in bytes.
     pub(super) const MAX_NAMESPACE_BYTES: usize = 64;
+
+    /// Longest identity the checkpoint generator can produce, including its index.
     pub(super) const MAX_IDENTITY_BYTES: usize = 32;
 
     fn codec_config() -> CodecConfig {
-        CodecConfig::new(6, 6, PathLimits::new(2, 2)).expect("valid arbitrary codec config")
+        CodecConfig::new(6, 6, PathLimits::new(2, 2)).expect("arbitrary codec config must be valid")
     }
 
     #[cfg(test)]
@@ -530,6 +545,7 @@ mod arbitrary_impl {
             let profile: RoleDigest = u.arbitrary()?;
             let suite_keys: RoleDigest = u.arbitrary()?;
 
+            // A big-endian index prefix keeps every identity non-empty and distinct.
             let mut identities = Vec::with_capacity(participants);
             for idx in 0..participants {
                 let tail_len = u.int_in_range(0..=(MAX_IDENTITY_BYTES - 4))?;
@@ -561,8 +577,8 @@ mod arbitrary_impl {
                         ))
                     })
                     .collect::<ArbitraryResult<Vec<_>>>()?;
-                let genesis =
-                    EpochGenesis::new(epoch, leader, vqc, lqc, tips).expect("valid root genesis");
+                let genesis = EpochGenesis::new(epoch, leader, vqc, lqc, tips)
+                    .expect("root genesis must be valid");
                 let since = vec![epoch; chains];
                 let last_participation = vec![None; participants];
                 return Ok(Self::new_checked(
@@ -576,10 +592,12 @@ mod arbitrary_impl {
                     since,
                     last_participation,
                 )
-                .expect("valid root checkpoint"));
+                .expect("root checkpoint must be valid"));
             }
 
             let pred = CertificateId::new(u.arbitrary()?);
+
+            // Cap each inherited height so their sum, and the start index above it, fit in a `u64`.
             let max_per_chain = u64::MAX / (chains as u64).max(1) / 2;
             let mut tips = Vec::with_capacity(chains);
             let mut since = Vec::with_capacity(chains);
@@ -614,7 +632,7 @@ mod arbitrary_impl {
                 })
                 .collect::<ArbitraryResult<Vec<_>>>()?;
             let genesis = EpochGenesis::new(epoch, leader, pred, pred, base_tips)
-                .expect("valid base genesis")
+                .expect("base genesis must be valid")
                 .inherit(pred, tips);
 
             let mut last_participation = Vec::with_capacity(participants);
@@ -639,7 +657,7 @@ mod arbitrary_impl {
                 since,
                 last_participation,
             )
-            .expect("valid successor checkpoint"))
+            .expect("successor checkpoint must be valid"))
         }
     }
 }
@@ -660,7 +678,7 @@ mod conformance {
             let value = generate_value::<Checkpoint<Sha256Digest>>(seed);
             let encoded = value.encode();
             let decoded = Checkpoint::<Sha256Digest>::decode_cfg(encoded.clone(), &cfg)
-                .expect("generated checkpoint should decode");
+                .expect("generated checkpoint must decode");
             assert_eq!(decoded, value);
             assert!(
                 Checkpoint::<Sha256Digest>::decode_cfg(encoded.slice(..encoded.len() - 1), &cfg)

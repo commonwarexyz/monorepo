@@ -29,16 +29,19 @@ use std::sync::Arc;
 /// Additional data covered by a producer signature and every DA vote.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum Evidence<D: Digest> {
+    /// A block produced in its own epoch and chain.
     Native,
+    /// A block carried into a later epoch, naming its original epoch and chain.
     Carried(Epoch, ChainId),
+    /// A payment block bound to a current-epoch L-QC.
     Payment(CertificateId<D>),
 }
 
 /// Consensus metadata associated with one application payload.
 ///
 /// The same value is supplied when a producer builds a payload and when another validator checks
-/// it. Every field is reconstructible from the signed transaction-block header; transient mempool
-/// state and payload-storage details are deliberately excluded.
+/// it. Every field is reconstructible from the signed transaction-block header. The context holds
+/// no transient mempool state or payload-storage details.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Context<D: Digest> {
     epoch: Epoch,
@@ -68,8 +71,10 @@ impl<D: Digest> Context<D> {
         })
     }
 
-    /// Origin of a carried ordinary block. The application must verify the
-    /// original producer signature and the authorized chain mapping at custody.
+    /// Returns the original epoch and chain of a carried ordinary block.
+    ///
+    /// The application must verify the original producer signature and the authorized chain
+    /// mapping at custody.
     pub const fn origin(self) -> Option<(Epoch, ChainId)> {
         match self.evidence {
             Evidence::Carried(epoch, chain) => Some((epoch, chain)),
@@ -77,8 +82,10 @@ impl<D: Digest> Context<D> {
         }
     }
 
-    /// Current-epoch L-QC whose executed prefix the application must use to
-    /// validate this payment and the complete path above that prefix.
+    /// Returns the current-epoch L-QC a payment block references.
+    ///
+    /// The application must use that L-QC's executed prefix to validate this payment and the
+    /// complete path above that prefix.
     pub const fn reference(self) -> Option<CertificateId<D>> {
         match self.evidence {
             Evidence::Payment(id) => Some(id),
@@ -86,8 +93,9 @@ impl<D: Digest> Context<D> {
         }
     }
 
-    /// Bind a payment block to a checked leader certificate. For the first
-    /// block above a cut its signed parent digest also commits to that cut.
+    /// Binds a payment block to the checked leader certificate `reference`.
+    ///
+    /// For the first block above a cut, its signed parent digest also commits to that cut.
     pub const fn payment(mut self, reference: CertificateId<D>) -> Self {
         self.evidence = Evidence::Payment(reference);
         self
@@ -130,8 +138,8 @@ impl<D: Digest> From<&TransactionBlockHeader<D>> for Context<D> {
 /// The protocol metadata that identifies one application block.
 ///
 /// Multimmit leaves the application block body and its encoding to the attached application. This
-/// header binds the chain coordinates, canonical parent identity, and the digest of that
-/// external body. The block's protocol identity is the digest of the complete header.
+/// header binds the chain coordinates, canonical parent identity, and the digest of that external
+/// body. The block's protocol identity is the digest of the complete header.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TransactionBlockHeader<D: Digest> {
     context: Context<D>,
@@ -163,8 +171,10 @@ impl<D: Digest> TransactionBlockHeader<D> {
         }
     }
 
-    /// The immutable producer header, before the current committee authenticated
-    /// the availability of this block. Its digest stays fixed when slots change.
+    /// Returns the header as its producer signed it, before the current committee authenticated
+    /// this block's availability.
+    ///
+    /// Its digest stays fixed when the block is carried into a later epoch.
     pub fn original(&self) -> Self {
         let mut header = self.clone();
         if let Some((epoch, chain)) = header.context.origin() {
@@ -289,12 +299,12 @@ impl<D: Digest> TransactionBlockHeader<D> {
         let height = self
             .height()
             .previous()
-            .expect("live producer headers are above the genesis height");
+            .expect("live producer header must be above the genesis height");
         BlockRef::new(self.chain(), height, self.parent())
     }
 
-    /// Returns the largest encoding of a header without its chain identifier, whose width varies
-    /// by chain.
+    /// Returns the largest encoding of a header without its chain identifier. That identifier's
+    /// width varies by chain.
     pub(super) fn max_encode_size_without_chain(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
             if codec.successor || codec.closing_view().is_some() {
@@ -332,8 +342,9 @@ impl<D: Digest> Write for TransactionBlockHeader<D> {
     fn write(&self, buf: &mut impl BufMut) {
         self.context.epoch.write(buf);
         self.context.chain.write(buf);
-        // Height zero is reserved. It introduces an origin-qualified header
-        // without changing the encoding of native blocks.
+
+        // Height zero is reserved for genesis, so a leading zero height marks carried or payment
+        // evidence without changing the encoding of native blocks.
         match self.context.evidence {
             Evidence::Native => {}
             Evidence::Carried(epoch, chain) => {
@@ -406,7 +417,7 @@ impl<D: Digest> EncodeSize for TransactionBlockHeader<D> {
     }
 }
 
-/// An application block body: canonically encoded and identified by a digest from `H`.
+/// An application block body with a canonical encoding and a digest from `H`.
 pub trait Body<H: Hasher>: Codec + Digestible<Digest = H::Digest> {}
 
 impl<H: Hasher, T: Codec + Digestible<Digest = H::Digest>> Body<H> for T {}
@@ -414,7 +425,7 @@ impl<H: Hasher, T: Codec + Digestible<Digest = H::Digest>> Body<H> for T {}
 /// A complete producer-chain block.
 ///
 /// The header carries all protocol metadata and commits to the opaque application body. The
-/// block's canonical consensus identity is the digest of that header; the header's `body_digest`
+/// block's canonical consensus identity is the digest of that header. The header's `body_digest`
 /// is checked against the body when the two are paired or decoded.
 pub struct TransactionBlock<H: Hasher, B> {
     header: TransactionBlockHeader<H::Digest>,
@@ -907,7 +918,7 @@ impl<S: Scheme, D: Digest> ChainProposal<S, D> {
     }
 
     /// Returns the largest encoding of a proposal under `codec` without the chain identifier in
-    /// its anchor, whose width varies by chain.
+    /// its anchor. That identifier's width varies by chain.
     ///
     /// A certificate anchor is larger than a tip anchor.
     pub(super) fn max_encode_size_without_chain(codec: CodecConfig) -> Option<usize> {
@@ -968,8 +979,11 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         Self::with_predecessor(round, parent, None, history, proposals, limits)
     }
 
-    /// A successor leader names the same closing proof as its parent, or names
-    /// that proof directly as its view-zero parent when opening the epoch.
+    /// Creates a live-view leader block that names the previous epoch's closing proof
+    /// `predecessor`, if any.
+    ///
+    /// A successor leader names the same closing proof as its parent, or names that proof
+    /// directly as its view-zero parent when opening the epoch.
     pub fn with_predecessor(
         round: Round,
         parent: CertificateId<D>,
@@ -990,8 +1004,10 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         Ok(block)
     }
 
-    /// Construct a closing proposal. Its frozen record supplies every
-    /// proposal tip and opens the history even after the parent retires.
+    /// Creates a closing proposal from `record`.
+    ///
+    /// The frozen record supplies every proposal tip and opens the history even after the parent
+    /// retires.
     pub fn closing<H: Hasher<Digest = D>>(
         round: Round,
         parent: CertificateId<D>,
@@ -1040,7 +1056,8 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
             .is_none_or(|record| record.commitment::<H>() == self.history)
     }
 
-    /// Opening of the common history fixed by all closing descendants.
+    /// Returns the history opening that all closing descendants fix, present only on a closing
+    /// proposal.
     pub const fn frozen(&self) -> Option<&Arc<TipRecord<D>>> {
         self.frozen.as_ref()
     }
@@ -1093,12 +1110,13 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         self.round
     }
 
-    /// Exact closing L-QC chosen by this leader's ancestry.
+    /// Returns the exact closing L-QC this leader's ancestry chose, present only in a successor
+    /// epoch.
     pub const fn predecessor(&self) -> Option<CertificateId<D>> {
         self.predecessor
     }
 
-    /// Returns the parent V-QC identifier or, at opening, the predecessor proof ID.
+    /// Returns the parent V-QC identifier or, at opening, the predecessor proof identifier.
     pub const fn parent(&self) -> CertificateId<D> {
         self.parent
     }
@@ -1113,7 +1131,7 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         &self.proposals
     }
 
-    /// Returns each chain's proposed tip height: the anchor plus the payloads above it.
+    /// Returns each chain's proposed tip height, the anchor height plus the payloads above it.
     pub fn proposed_heights(&self) -> Vec<Height> {
         self.proposals
             .iter()
@@ -1409,6 +1427,7 @@ mod tests {
 
     #[test]
     fn transaction_header_identity_binds_complete_ancestry() {
+        // Headers that differ only in their parent have distinct identities.
         let commitment = digest(b"application block");
         let left = TransactionBlockHeader::new(
             Epoch::new(7),
@@ -1433,6 +1452,7 @@ mod tests {
         assert_eq!(left_ref.digest(), left.digest::<Sha256>());
         assert_eq!(right_ref.digest(), right.digest::<Sha256>());
 
+        // Children with the same payload inherit that difference.
         let left_child = TransactionBlockHeader::new(
             Epoch::new(7),
             ChainId::new(1),
@@ -1546,11 +1566,13 @@ mod tests {
         )
         .unwrap();
 
+        // Construction rejects a body whose digest differs from the header's commitment.
         assert_eq!(
             TransactionBlock::<Sha256, _>::new(header.clone(), MockBody(14)),
             Err(Error::Commitment)
         );
 
+        // Decoding rejects the same mismatch.
         let mut encoded = header.encode().to_vec();
         MockBody(14).write(&mut encoded);
         assert!(TransactionBlock::<Sha256, MockBody>::decode(encoded).is_err());

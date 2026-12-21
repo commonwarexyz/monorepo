@@ -46,7 +46,7 @@ fn sign_self_admits_before_publication_attempt() {
 
     let artifact = Artifact::LeaderBlock(SignedLeaderBlock::new(proposed, attestation(0)));
     let Artifact::LeaderBlock(expected) = &artifact else {
-        unreachable!("the test constructs a leader artifact")
+        unreachable!("the artifact must be a leader block")
     };
     let id = artifact.id::<Sha256>();
     let completed = machine
@@ -56,6 +56,7 @@ fn sign_self_admits_before_publication_attempt() {
         )))
         .unwrap();
     assert!(matches!(completed.status(), StepStatus::Accepted));
+
     // The parked completion self-admits when the scheduler stages it, before any barrier
     // acknowledgement and before any publication attempt. Its signed transition reaches the
     // journal immediately so it can join the sync pipeline behind the signing authorization.
@@ -175,6 +176,7 @@ fn signed_completion_reaches_the_journal_behind_an_inflight_barrier() {
             proposal_request(proposed.clone()),
         )))
         .unwrap();
+
     // Signing carries no signature out, so the request releases alongside its barrier.
     let [Capability::Released(sign), Capability::Journal(_)] = reserved.capabilities() else {
         panic!("a staged signing choice must release its request");
@@ -265,7 +267,7 @@ fn signed_completion_reaches_the_journal_behind_an_inflight_barrier() {
             .capabilities()
             .iter()
             .all(|effect| !matches!(effect, Capability::Journal(_))),
-        "the signed transition was already handed to the journal"
+        "the signed transition must reach the journal only once"
     );
 
     assert!(!resumed.activities().iter().any(reported));
@@ -310,6 +312,7 @@ fn one_poll_emits_at_most_one_persistence_range() {
     .unwrap();
     let (mut machine, _) = start_profile(profile);
 
+    // Each of three signed proposals stages its own persistence range.
     let signer = Participant::new(1);
     let mut view = 2;
     for _ in 0..3 {
@@ -351,6 +354,7 @@ fn one_poll_emits_at_most_one_persistence_range() {
         view += 1;
     }
 
+    // Broadcasts reserved while those ranges are in flight stage no journal job.
     for filler in 10..42 {
         let step = machine
             .reserve_test_effect(DurableEffect::broadcast(Arc::new(leader_artifact(
@@ -365,6 +369,8 @@ fn one_poll_emits_at_most_one_persistence_range() {
         );
     }
 
+    // A signed proposal queued behind that backlog takes two polls, and each poll emits exactly
+    // one range.
     while machine
         .profile()
         .protocol()

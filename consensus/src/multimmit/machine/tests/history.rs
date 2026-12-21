@@ -1,5 +1,5 @@
-//! Leader history reporting: every admitted or finalized leader reports its safe-tip history
-//! record exactly once, as soon as the record is reconstructible.
+//! Tests for reconstructing a leader's safe-tip history from its parent and suppressing
+//! duplicate reports while the parent is retained.
 
 use super::fixtures::{
     Harness, TestMachine, attestation, leader, leader_extending_view_one_vqc, lqc, observe,
@@ -109,9 +109,8 @@ fn certificate(machine: &TestMachine, block: &TestLeader) -> TestArtifact {
     Artifact::Lqc(lqc(machine, block.clone(), &votes))
 }
 
-/// Regression: an L-QC raises the retired view to its own view, so the leader's proposal,
-/// arriving afterwards, is promoted and forgotten in one pass. History used to be reported only
-/// from a surviving proposal promotion, so this finalized leader never reported its record.
+/// An L-QC raises the retired view to its own view, so a proposal that arrives afterwards is
+/// promoted and forgotten in one pass. The finalized leader must still report its history record.
 #[test]
 fn history_is_reported_for_a_leader_finalized_before_its_proposal() {
     let (mut machine, _) = start_profile(observer());
@@ -136,7 +135,7 @@ fn history_is_reported_for_certificate_only_finality() {
     assert_eq!(histories(&activities), [key(&block)]);
 }
 
-/// A V-QC designates the leader and votes finalize it; its proposal never arrives.
+/// A V-QC designates the leader and votes finalize it. Its proposal never arrives.
 #[test]
 fn history_is_reported_for_a_leader_finalized_from_a_vqc_and_votes() {
     let (mut machine, _) = start_profile(observer());
@@ -152,8 +151,8 @@ fn history_is_reported_for_a_leader_finalized_from_a_vqc_and_votes() {
     assert_eq!(histories(&activities), [key(&block)]);
 }
 
-/// A leader whose view an L-QC for a later view already retired is finalized by its votes; its
-/// proposal is authenticated but forgotten as soon as it is ready.
+/// An L-QC for a later view retires the leader's view before the leader arrives. Its proposal is
+/// authenticated but forgotten as soon as it is ready, and its votes still finalize it.
 #[test]
 fn history_is_reported_for_a_leader_finalized_after_its_view_retired() {
     let (mut machine, _) = start_profile(observer());
@@ -174,7 +173,7 @@ fn history_is_reported_for_a_leader_finalized_after_its_view_retired() {
 }
 
 /// The finality floor an L-QC raises retires the finalized leader's parent, so the record must be
-/// reconstructed when the leader finalizes rather than when its proposal arrives.
+/// reconstructed when the leader finalizes, while the parent is still held.
 #[test]
 fn history_is_reported_before_the_finality_floor_retires_the_parent() {
     let (mut machine, _) = start_profile(observer());

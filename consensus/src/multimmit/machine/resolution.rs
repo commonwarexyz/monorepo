@@ -1,13 +1,13 @@
 //! Bounded view-proof and DA-certificate requests and completions.
 //!
-//! The machine asks the resolver for a view proof (a V-QC, nullification, or covering L-QC) when
-//! it needs one it has not received. At most one request is outstanding per view, and it is
-//! cancelled once the machine no longer needs the proof, however the proof arrived.
+//! The machine requests view proofs to leave a view, check a skipped view, or learn whether
+//! a peer holds a newer L-QC. It keeps at most one request per view and cancels it when the
+//! proof arrives by any route or the need for it ends.
 //!
-//! It also asks for a DA certificate when a chain whose placement implies a certificate (no
-//! pipeline and no extensions) is placed above every certificate it holds: messages before GST
-//! may be lost, and once peers place a block they no longer send its certificate. At most one
-//! such request is outstanding per chain.
+//! On a chain with zero proposal depth and no vote extensions, advancing the tip requires a DA
+//! certificate. If the tip stays ahead of the local certified height for a view, the machine
+//! asks peers for a newer certificate. This recovers a missed broadcast even after peers stop
+//! forwarding the certificate. At most one request is outstanding per chain.
 
 use super::{
     capability::Capabilities,
@@ -84,17 +84,20 @@ impl SequenceId for ResolutionId {
     }
 }
 
-/// Why we need a view proof. A covering L-QC satisfies every request.
+/// Why the machine needs a view proof. A covering L-QC satisfies every request.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ViewRequirement {
+    /// Any proof that covers the view.
     Exit,
+    /// A nullification or covering L-QC. A V-QC does not satisfy it.
     Nullification,
-    /// Ask a peer for its floor using the ordinary exit query. A peer behind
-    /// that floor may return an exact exit, ending this view's probe.
+    /// Ask a peer for its floor using the ordinary exit query. A peer behind that floor may return
+    /// an exact exit, ending this view's probe.
     FloorProbe,
 }
 
 impl ViewRequirement {
+    /// Returns whether `proof` satisfies this requirement for `view`.
     pub(crate) fn accepts<S: Scheme, D: Digest>(self, view: View, proof: &ViewProof<S, D>) -> bool {
         proof.covers(view) && !(self == Self::Nullification && matches!(proof, ViewProof::Vqc(_)))
     }
@@ -251,12 +254,12 @@ pub(crate) enum ResolutionError {
     IdentifierExhausted,
 }
 
-/// Machine-wide ownership of bounded view-proof requests.
+/// Outstanding view-proof and DA-certificate requests.
 ///
-/// Jobs remain keyed by view while an attempt is in flight or its decoded artifact is undergoing
-/// ordinary verification. Removing a failed attempt permits the same view to be
-/// retried with a fresh identifier while retaining the process generation.
+/// A request keeps its slot by view or chain through the fetch and verification. A retry gets
+/// a fresh identifier so a late response cannot complete the new job.
 pub(crate) struct ResolutionState<S: Scheme, D: Digest> {
+    /// View-proof requests, at most one per view.
     records: BTreeMap<View, ResolutionRecord<D>>,
     /// DA-certificate requests, at most one per chain.
     certificates: BTreeMap<ChainId, CertificateRecord<S, D>>,
@@ -267,10 +270,11 @@ pub(crate) struct ResolutionState<S: Scheme, D: Digest> {
     /// The highest DA certificate per chain carried by an authenticated proof (a V-QC or L-QC
     /// embeds its leader block), waiting to be admitted and verified like any certificate.
     pub(super) carried: BTreeMap<ChainId, DaCertificate<S, D>>,
+    /// The identifier sequence shared by view-proof and DA-certificate requests.
     ids: IdSequence<ResolutionId>,
     /// Resolver capabilities waiting to be emitted.
     pub(super) capabilities: Capabilities<S, D>,
-    /// Current view in which finality-floor recovery was last probed.
+    /// The current view at the last finality-floor recovery probe.
     pub(super) floor_probe_view: View,
 }
 
@@ -288,7 +292,7 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
         }
     }
 
-    /// Issues one deduplicated job without exceeding the shared dependency-work bound.
+    /// Issues a job for `view`, unless one is outstanding or `limit` requests already are.
     pub(crate) fn request(
         &mut self,
         generation: Generation,
@@ -337,7 +341,7 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
         }
     }
 
-    /// Returns the views whose returned proof is `artifact`, now verified.
+    /// Returns the views whose returned proof is `artifact`, once it has passed verification.
     pub(crate) fn verification_ready(&mut self, artifact: ArtifactId<D>) -> Vec<View> {
         self.records
             .iter()
@@ -453,7 +457,7 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
                 let CertificateStatus::Held(certificate) =
                     core::mem::replace(&mut record.status, CertificateStatus::InFlight)
                 else {
-                    unreachable!("matched above");
+                    unreachable!("the status must be held, as matched above");
                 };
                 held.push((*chain, certificate));
             }
@@ -461,7 +465,8 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
         held
     }
 
-    /// Returns the chains whose returned certificate is `artifact`, now verified.
+    /// Returns the chains whose returned certificate is `artifact`, once it has passed
+    /// verification.
     pub(crate) fn certificate_verification_ready(&self, artifact: ArtifactId<D>) -> Vec<ChainId> {
         self.certificates
             .iter()

@@ -1,9 +1,9 @@
 //! Encode-once retry scheduler for publications the machine asked to send.
 //!
-//! Entries leave only when the machine retires them. An entry is retried with bounded backoff while
-//! local submission is incomplete, then at a slower repair interval. Retries reuse the bytes encoded
-//! at install. Relay acceptance gates the first header attempt and is refreshed at the heartbeat
-//! while the entry is live.
+//! Entries leave only when the machine retires them. An entry is retried with bounded backoff
+//! while local submission is incomplete, then at a slower repair interval. Retries reuse the bytes
+//! encoded at install. Relay acceptance gates the first header attempt and is refreshed at the
+//! heartbeat while the entry is live.
 
 use super::VoterLimits;
 use crate::{
@@ -96,6 +96,7 @@ pub(super) struct Due<P, D: Digest> {
     pub(crate) view: View,
 }
 
+/// One outstanding publication and its retry state.
 struct Entry<P, D: Digest> {
     generation: Generation,
     attempts: u64,
@@ -202,7 +203,8 @@ impl<P: Clone, D: Digest> Egress<P, D> {
 
     /// Installs or replaces one outstanding publication and schedules an immediate attempt.
     ///
-    /// Reinstallation (recovery reissue) resets volatile retry state only.
+    /// Reinstalling an effect, as a recovery reissue does, replaces its entry and resets its
+    /// volatile retry state.
     pub(super) fn install(
         &mut self,
         id: EffectId,
@@ -231,10 +233,13 @@ impl<P: Clone, D: Digest> Egress<P, D> {
         );
         if let Some(replaced) = replaced {
             let removed = self.deadlines.remove(&(Self::deadline(&replaced), id));
-            debug_assert!(removed, "every publication has one retry deadline");
+            debug_assert!(removed, "every publication must have one retry deadline");
         }
         let inserted = self.deadlines.insert((now, id));
-        debug_assert!(inserted, "publication retry deadlines are unique by effect");
+        debug_assert!(
+            inserted,
+            "publication retry deadlines must be unique by effect"
+        );
     }
 
     /// Returns the number of outstanding publications.
@@ -242,12 +247,12 @@ impl<P: Clone, D: Digest> Egress<P, D> {
         self.entries.len()
     }
 
-    /// Removes publications retired by a machine-owned semantic supersession.
+    /// Removes the publications the machine retired.
     pub(super) fn retire(&mut self, retired: &[EffectId]) {
         for id in retired {
             if let Some(entry) = self.entries.remove(id) {
                 let removed = self.deadlines.remove(&(Self::deadline(&entry), *id));
-                debug_assert!(removed, "every publication has one retry deadline");
+                debug_assert!(removed, "every publication must have one retry deadline");
             }
         }
     }
@@ -257,7 +262,11 @@ impl<P: Clone, D: Digest> Egress<P, D> {
         self.deadlines.first().map(|(deadline, _)| *deadline)
     }
 
-    /// Collects at most `limit` transmissions due at `now` and advances their bounded backoff.
+    /// Collects at most `limit` publication attempts due at `now` and advances their bounded
+    /// backoff.
+    ///
+    /// Among publications sharing the earliest deadline, collection resumes after the last one
+    /// the previous call serviced.
     pub(super) fn due(&mut self, now: SystemTime, limit: usize) -> Vec<Due<P, D>> {
         let mut due = Vec::with_capacity(limit.min(self.entries.len()));
         let mut scheduled = Vec::with_capacity(due.capacity());
@@ -293,7 +302,7 @@ impl<P: Clone, D: Digest> Egress<P, D> {
         }
         for key in &scheduled {
             let removed = self.deadlines.remove(key);
-            debug_assert!(removed, "selected retry deadlines remain indexed");
+            debug_assert!(removed, "selected retry deadlines must remain indexed");
         }
         self.retry_cursor = scheduled.last().copied();
         for (_, id) in scheduled {
@@ -301,22 +310,25 @@ impl<P: Clone, D: Digest> Egress<P, D> {
                 let entry = self
                     .entries
                     .get_mut(&id)
-                    .expect("retry deadlines reference live publications");
+                    .expect("retry deadlines must reference live publications");
                 let attempt = entry.attempt(id, now, self.config.retry_ceiling);
                 (Self::deadline(entry), attempt)
             };
             let inserted = self.deadlines.insert((next, id));
-            debug_assert!(inserted, "a serviced publication receives one new deadline");
+            debug_assert!(
+                inserted,
+                "a serviced publication must receive one new deadline"
+            );
             due.push(attempt);
         }
         due
     }
 
-    /// Claims one immediate attempt for a single publication, advancing its bounded
-    /// backoff exactly as [`Self::due`] would.
+    /// Claims one immediate attempt for a publication and advances its bounded backoff exactly as
+    /// [`Self::due`] would.
     ///
-    /// Used to transmit a freshly installed publication inline, leaving the scheduled
-    /// path to carry retries only. Returns `None` for an unknown effect.
+    /// A freshly installed publication transmits inline through this claim, so the scheduled path
+    /// carries only retries. Returns `None` for an unknown effect.
     pub(super) fn claim(&mut self, id: EffectId, now: SystemTime) -> Option<Due<P, D>> {
         let retry_ceiling = self.config.retry_ceiling;
         self.update(id, |entry| entry.attempt(id, now, retry_ceiling))
@@ -385,9 +397,12 @@ impl<P: Clone, D: Digest> Egress<P, D> {
         let result = f(entry);
         let next = Self::deadline(entry);
         let removed = self.deadlines.remove(&(prior, id));
-        debug_assert!(removed, "every publication has one retry deadline");
+        debug_assert!(removed, "every publication must have one retry deadline");
         let inserted = self.deadlines.insert((next, id));
-        debug_assert!(inserted, "an updated publication keeps one retry deadline");
+        debug_assert!(
+            inserted,
+            "an updated publication must keep one retry deadline"
+        );
         Some(result)
     }
 }
@@ -457,7 +472,7 @@ mod tests {
             payload: committee.codec(),
         };
         Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(transmission.bytes, &config)
-            .expect("the proposal frame decodes")
+            .expect("the proposal frame must decode")
             .into_payload()
             .into_artifacts()
             .collect()
@@ -503,7 +518,9 @@ mod tests {
         egress.install(id, Generation::new(0), Vec::new(), now, View::zero());
 
         assert_eq!(egress.due(now, usize::MAX).len(), 1);
-        let deadline = egress.next_attempt().expect("the retry remains scheduled");
+        let deadline = egress
+            .next_attempt()
+            .expect("the retry must remain scheduled");
         assert!(deadline >= now);
         assert_eq!(egress.due(deadline, usize::MAX).len(), 1);
     }
@@ -527,7 +544,9 @@ mod tests {
             let mut due_at = now;
             for _ in 0..3 {
                 assert_eq!(egress.due(due_at, usize::MAX).len(), 1);
-                due_at = egress.next_attempt().expect("rejected retry remains live");
+                due_at = egress
+                    .next_attempt()
+                    .expect("a rejected retry must remain live");
             }
 
             drop(round);
@@ -535,12 +554,17 @@ mod tests {
                 round_closed.load(Ordering::Relaxed),
                 "the durable retry must not own its installation round span"
             );
-            assert_eq!(egress.len(), 1, "the rejected obligation remains installed");
+            assert_eq!(
+                egress.len(),
+                1,
+                "the rejected obligation must remain installed"
+            );
         });
     }
 
     #[test]
     fn saturated_deadline_rotates_across_bounded_turns() {
+        // Schedule one more publication than a turn can service.
         const LIMIT: usize = 2;
 
         let limits = EgressConfig {
@@ -562,7 +586,9 @@ mod tests {
         while egress.next_attempt() == Some(now) {
             egress.due(now, LIMIT);
         }
-        let saturated = egress.next_attempt().expect("retries remain scheduled");
+        let saturated = egress
+            .next_attempt()
+            .expect("retries must remain scheduled");
 
         let first = egress.due(saturated, LIMIT);
         let second = egress.due(saturated, LIMIT);
@@ -611,7 +637,7 @@ mod tests {
         assert_eq!(egress.next_attempt(), Some(now));
         let attempts = egress.due(now, usize::MAX);
         let [attempt] = attempts.as_slice() else {
-            panic!("exact reinstallation did not produce one attempt");
+            panic!("exact reinstallation must produce one attempt");
         };
         assert_eq!(attempt.generation, Generation::new(1));
         assert_eq!(egress.deadlines.len(), 1);
@@ -629,24 +655,30 @@ mod tests {
         let mut egress = Egress::<(), Sha256Digest>::new(Epoch::new(81), limits);
         egress.install(id, Generation::new(0), Vec::new(), now, View::zero());
 
-        let first = egress.claim(id, now).expect("installed publication claims");
+        // The inline claim takes the immediate attempt.
+        let first = egress
+            .claim(id, now)
+            .expect("an installed publication must be claimable");
         assert_eq!(first.retries, 0);
         assert!(first.transmit_due);
         assert_eq!(
             egress.next_attempt(),
             Some(now + Duration::from_millis(10)),
-            "the claimed attempt consumes the immediate deadline"
+            "the claimed attempt must consume the immediate deadline"
         );
         assert!(
             egress.due(now, usize::MAX).is_empty(),
-            "no immediate retry remains after the inline claim"
+            "no immediate retry must remain after the inline claim"
         );
 
-        let retry_at = egress.next_attempt().expect("retry remains scheduled");
+        // The next scheduled attempt counts the claim as an earlier attempt.
+        let retry_at = egress
+            .next_attempt()
+            .expect("a retry must remain scheduled");
         let retry = egress
             .due(retry_at, usize::MAX)
             .pop()
-            .expect("retry is due");
+            .expect("a retry must be due");
         assert_eq!(retry.retries, 1);
         assert!(
             egress
@@ -674,12 +706,12 @@ mod tests {
                 assert_eq!(
                     egress.deadlines.len(),
                     egress.entries.len(),
-                    "deadline index and entry set diverged"
+                    "the deadline index must match the entry set"
                 );
                 for (id, entry) in &egress.entries {
                     assert!(
                         egress.deadlines.contains(&(Egress::deadline(entry), *id)),
-                        "entry {id:?} lost its deadline"
+                        "entry {id:?} must keep its deadline"
                     );
                 }
             };
@@ -744,8 +776,8 @@ mod tests {
                 }
                 check_index(&egress);
 
-                // Liveness sweep: far past every pacing horizon, one unbounded drain must
-                // surface every live publication as transmit-due.
+                // Far past every pacing horizon, one unbounded drain must surface every live
+                // publication as transmit-due.
                 if op % 97 == 96 {
                     now += horizon;
                     let drained = egress.due(now, usize::MAX);
@@ -755,7 +787,7 @@ mod tests {
                     expected.sort_unstable();
                     assert_eq!(
                         ids, expected,
-                        "seed {seed} op {op}: starved publications survived the horizon"
+                        "seed {seed} op {op}: every live publication must be due by the horizon"
                     );
                     assert!(
                         drained.iter().all(|due| due.transmit_due),
@@ -774,7 +806,9 @@ mod tests {
     fn accepted_publication_settles_without_healthy_path_retry() {
         let (mut egress, id, now, _) = installed_egress(82);
 
-        let first = egress.claim(id, now).expect("installed publication claims");
+        let first = egress
+            .claim(id, now)
+            .expect("an installed publication must be claimable");
         assert!(first.transmit_due);
         assert!(egress.submitted(
             id,
@@ -798,7 +832,9 @@ mod tests {
     fn accepted_publication_remains_repairable() {
         let (mut egress, id, now, limits) = installed_egress(83);
 
-        egress.claim(id, now).expect("installed publication claims");
+        egress
+            .claim(id, now)
+            .expect("an installed publication must be claimable");
         assert!(egress.submitted(
             id,
             now,
@@ -817,7 +853,10 @@ mod tests {
                 .due(repair_at - Duration::from_nanos(1), 1)
                 .is_empty()
         );
-        let repair = egress.due(repair_at, 1).pop().expect("repair is due");
+        let repair = egress
+            .due(repair_at, 1)
+            .pop()
+            .expect("the repair must be due");
         assert!(repair.transmit_due);
         assert_eq!(repair.retries, 1);
         assert!(repair.delivered);
@@ -831,7 +870,9 @@ mod tests {
     fn rejected_publication_keeps_initial_retry() {
         let (mut egress, id, now, limits) = installed_egress(84);
 
-        egress.claim(id, now).expect("installed publication claims");
+        egress
+            .claim(id, now)
+            .expect("an installed publication must be claimable");
 
         assert!(
             egress
@@ -842,7 +883,7 @@ mod tests {
         let retry = egress
             .due(retry_at, 1)
             .pop()
-            .expect("rejected publication retries promptly");
+            .expect("a rejected publication must retry promptly");
         assert_eq!(retry.retries, 1);
         assert!(!retry.delivered);
         assert!(egress.submitted(
@@ -867,7 +908,9 @@ mod tests {
     #[test]
     fn incomplete_repair_returns_to_initial_backoff() {
         let (mut egress, id, now, limits) = installed_egress(85);
-        egress.claim(id, now).expect("installed publication claims");
+        egress
+            .claim(id, now)
+            .expect("an installed publication must be claimable");
         egress.submitted(
             id,
             now,
@@ -881,7 +924,10 @@ mod tests {
             + limits
                 .retry_initial
                 .saturating_mul(FIRST_COMPLETE_REPAIR_MULTIPLIER);
-        egress.due(repair_at, 1).pop().expect("repair is due");
+        egress
+            .due(repair_at, 1)
+            .pop()
+            .expect("the repair must be due");
         egress.submitted(
             id,
             repair_at,
@@ -898,7 +944,7 @@ mod tests {
         let retry = egress
             .due(repair_at + limits.retry_initial, 1)
             .pop()
-            .expect("incomplete repair retries promptly");
+            .expect("an incomplete repair must retry promptly");
         assert_eq!(retry.retries, 2);
     }
 
@@ -935,11 +981,13 @@ mod tests {
         };
         let mut egress = Egress::<(), Sha256Digest>::new(Epoch::new(80), limits);
 
+        // The frame relays the canonical header digest, not the body digest.
         let transmission = egress
             .frame::<Sha256, _>(&Artifact::TransactionBlock(block), None)
-            .expect("a transaction block has an authorized publication frame");
+            .expect("a transaction block must have an authorized publication frame");
         assert_eq!(transmission.relay, Some(header_digest));
 
+        // Only the first attempt carries the Relay obligation until the refresh interval elapses.
         let now = SystemTime::UNIX_EPOCH;
         let id = EffectId::from_cursor(Cursor::zero());
         egress.install(
@@ -949,19 +997,32 @@ mod tests {
             now,
             View::zero(),
         );
-        let first = egress.due(now, 1).pop().expect("initial attempt is due");
+        let first = egress
+            .due(now, 1)
+            .pop()
+            .expect("the initial attempt must be due");
         egress.relay_accepted(id, now);
-        let first_retry = egress.next_attempt().expect("retry remains scheduled");
-        let second = egress.due(first_retry, 1).pop().expect("retry is due");
-        let second_retry = egress.next_attempt().expect("retry remains scheduled");
-        let third = egress.due(second_retry, 1).pop().expect("retry is due");
+        let first_retry = egress
+            .next_attempt()
+            .expect("a retry must remain scheduled");
+        let second = egress
+            .due(first_retry, 1)
+            .pop()
+            .expect("a retry must be due");
+        let second_retry = egress
+            .next_attempt()
+            .expect("a retry must remain scheduled");
+        let third = egress
+            .due(second_retry, 1)
+            .pop()
+            .expect("a retry must be due");
         let refresh_at = egress
             .next_attempt()
-            .expect("Relay refresh remains scheduled");
+            .expect("the Relay refresh must remain scheduled");
         let refresh = egress
             .due(refresh_at, 1)
             .pop()
-            .expect("Relay refresh is due");
+            .expect("the Relay refresh must be due");
 
         assert!(first.transmit_due);
         assert!(first.relay_due);
@@ -1032,7 +1093,7 @@ mod tests {
                 &messages,
                 &Sequential,
             )
-            .expect("a different quorum for the same view aggregates");
+            .expect("a different quorum for the same view must aggregate");
         assert_ne!(parent.id::<Sha256>(), first.id::<Sha256>());
         let block = committee.leader_block_with_parent(View::new(3), &parent);
         let publication = ProposalPublication::new(

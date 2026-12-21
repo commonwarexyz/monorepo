@@ -226,7 +226,8 @@ impl<R: certificate::Scheme> certificate::Scheme for Counted<R> {
             .map(|attestation| unwrap(&attestation))
             .collect::<Vec<_>>();
         self.inner.assemble(
-            NonEmpty::try_new(attestations.into_iter()).expect("non-empty input"),
+            NonEmpty::try_new(attestations.into_iter())
+                .expect("unwrapping must keep the input non-empty"),
             strategy,
         )
     }
@@ -254,8 +255,10 @@ impl Bundler for Counted<OrdinaryRole> {
         I: Iterator<Item = &'a certificate::Attestation<Self>>,
     {
         let attestations = attestations.into_iter().map(unwrap).collect::<Vec<_>>();
-        self.inner
-            .bundle(NonEmpty::try_new(attestations.iter()).expect("non-empty input"))
+        self.inner.bundle(
+            NonEmpty::try_new(attestations.iter())
+                .expect("unwrapping must keep the input non-empty"),
+        )
     }
 
     fn verify_bundle<G, D>(
@@ -415,14 +418,14 @@ fn other_epoch_artifacts() -> Vec<Artifact<Counting, Digest>> {
         .collect()
 }
 
-/// Structurally invalid artifacts of every kind within the fixture's epoch, each carrying
-/// signatures that would verify for some message.
+/// Structurally invalid artifacts within the fixture's epoch, each carrying signatures that would
+/// verify for some message.
 fn malformed_artifacts(fixture: &Fixture<Counting>) -> Vec<Artifact<Counting, Digest>> {
     let outsider = Participant::new(PARTICIPANTS);
     let unconfigured = fixture.header(PARTICIPANTS, 1);
     let mut artifacts = Vec::new();
 
-    // A transaction block on chain 0 signed by chain 1's producer.
+    // Chain 1's producer signature, moved to a block on chain 0 and to an unconfigured chain.
     let foreign = fixture.signers[1]
         .sign_transaction_block(fixture.header(1, 2))
         .unwrap();
@@ -451,7 +454,7 @@ fn malformed_artifacts(fixture: &Fixture<Counting>) -> Vec<Artifact<Counting, Di
         vote.attestation().clone(),
     )));
 
-    // A DA certificate for an unconfigured chain, and a leader block anchored on it.
+    // A DA certificate for an unconfigured chain.
     let certificate = fixture.da_certificate(&fixture.header(0, 4));
     let unconfigured_certificate =
         DaCertificate::new(unconfigured, certificate.certificate().clone());
@@ -538,6 +541,7 @@ fn structurally_invalid_artifacts_never_reach_the_schemes() {
     invalid.extend(malformed_artifacts(&fixture));
     assert!(invalid.len() > 30);
 
+    // Alone and together, the invalid artifacts fail without any role check.
     let before = checks(verifier);
     for artifact in &invalid {
         assert_eq!(
@@ -548,7 +552,7 @@ fn structurally_invalid_artifacts_never_reach_the_schemes() {
                 &Sequential
             ),
             [false],
-            "{:?} passed",
+            "a structurally invalid {:?} must fail",
             artifact.kind()
         );
     }
@@ -565,7 +569,7 @@ fn structurally_invalid_artifacts_never_reach_the_schemes() {
     assert_eq!(
         checks(verifier),
         before,
-        "a structurally invalid artifact reached a role scheme"
+        "structurally invalid artifacts must never reach a role scheme"
     );
 
     // Mixed with valid artifacts, the invalid ones add no checks to the batch.
@@ -596,6 +600,8 @@ fn structurally_invalid_artifacts_never_reach_the_schemes() {
 #[test]
 fn counting_suite_matches_fn_dsa_verdicts() {
     let fixture = Fixture::<Counting>::new();
+
+    // The counting wrappers leave every individual and batched verdict unchanged.
     let mut cohort = super::batch::signed_message_cohort(&fixture);
     let certificates = super::batch::certificate_cohort(&fixture);
     assert_eq!(cohort.individual, cohort.expected);

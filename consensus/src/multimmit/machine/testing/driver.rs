@@ -107,7 +107,7 @@ impl<D: Digest> SymbolicVerifier<D> {
         self.verdicts.insert(artifact, valid);
     }
 
-    /// Builds a completion without bypassing production tickets.
+    /// Builds a completion from the job's production tickets.
     pub fn complete<S: Scheme>(&self, job: &VerifyJob<S, D>) -> VerificationCompletion<S, D> {
         let verdicts = job
             .items()
@@ -186,7 +186,7 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
             let cursor = self.applied_cursor();
             let result = self
                 .poll_with(budget)
-                .unwrap_or_else(|error| panic!("machine poll failed: {error}"));
+                .unwrap_or_else(|error| panic!("machine poll must succeed: {error}"));
             let work_remaining = self.work_remaining();
             halts.merge(result.placement_halts);
             let (emitted, accepted) = result.into_parts();
@@ -203,7 +203,7 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
                 return merged;
             }
         }
-        panic!("the machine did not settle within {MAX_DRAIN_TURNS} polls ({until:?})");
+        panic!("the machine must settle within {MAX_DRAIN_TURNS} polls ({until:?})");
     }
 
     /// Makes `job` durable and folds the acknowledgement's follow-up work as far as `until` asks.
@@ -213,9 +213,9 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
     /// Panics if the job is not the next durable batch or the machine rejects it.
     #[cfg(test)]
     fn persist(&mut self, job: &PersistJob<S, D>, until: Until) -> Step<S, D> {
-        let step = self
-            .make_durable(job)
-            .unwrap_or_else(|error| panic!("persisting barrier {:?} failed: {error}", job.id()));
+        let step = self.make_durable(job).unwrap_or_else(|error| {
+            panic!("persisting barrier {:?} must succeed: {error}", job.id())
+        });
         self.settle(step, until)
     }
 
@@ -229,7 +229,7 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
     fn verify(&mut self, job: &VerifyJob<S, D>, valid: bool, until: Until) -> Step<S, D> {
         let step = self
             .submit(Input::Verified(SymbolicVerifier::new(valid).complete(job)))
-            .unwrap_or_else(|error| panic!("verification completion failed: {error}"));
+            .unwrap_or_else(|error| panic!("verification completion must succeed: {error}"));
         self.settle(step, until)
     }
 
@@ -289,7 +289,7 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
             while let Some(effect) = pending.pop_front() {
                 let Some(step) = self
                     .execute(executor, &effect)
-                    .unwrap_or_else(|error| panic!("executing {effect:?} failed: {error}"))
+                    .unwrap_or_else(|error| panic!("executing {effect:?} must succeed: {error}"))
                 else {
                     unhandled.push(effect);
                     continue;
@@ -308,7 +308,7 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
             }
             let result = self
                 .poll_with(NonZeroUsize::MIN)
-                .unwrap_or_else(|error| panic!("machine poll failed: {error}"));
+                .unwrap_or_else(|error| panic!("machine poll must succeed: {error}"));
             let work_remaining = self.work_remaining();
             let (effects, reported) = result.into_parts();
             pending.extend(effects);
@@ -317,7 +317,7 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
                 return unhandled;
             }
         }
-        panic!("draining did not quiesce within {MAX_DRAIN_TURNS} turns: {unhandled:?}");
+        panic!("draining must quiesce within {MAX_DRAIN_TURNS} turns: {unhandled:?}");
     }
 
     /// Persists every barrier `step` leads to, folding each acknowledgement until the cursor
@@ -370,7 +370,9 @@ pub(in crate::multimmit::machine) fn start<H: Hasher, S: Scheme>(
     until: Until,
 ) -> (Machine<H, S>, Step<S, H::Digest>) {
     let mut machine = Machine::new(profile);
-    let starting = machine.step(Input::Start).expect("a fresh machine starts");
+    let starting = machine
+        .step(Input::Start)
+        .expect("a fresh machine must start");
     let (effects, _) = starting.into_parts();
     let mut volatile = Capabilities::new();
     let mut barrier = None;
@@ -380,7 +382,7 @@ pub(in crate::multimmit::machine) fn start<H: Hasher, S: Scheme>(
             effect => volatile.push(effect),
         }
     }
-    let barrier = barrier.expect("starting stages the generation barrier");
+    let barrier = barrier.expect("starting must stage the generation barrier");
     let started = machine.persist(&barrier, until);
     let status = started.status().clone();
     let (effects, activities) = started.into_parts();
@@ -558,26 +560,37 @@ impl<H: Hasher, S: Scheme> Drive<S, H::Digest> for Driver<H, S> {
 pub(in crate::multimmit::machine) trait CapabilityExt {
     /// Returns whether this is a batch of artifacts to verify.
     fn is_verify(&self) -> bool;
+
     /// Returns whether this quarantines equivocating participants.
     fn is_quarantine(&self) -> bool;
+
     /// Returns whether this is a persistence barrier.
     fn is_journal(&self) -> bool;
+
     /// Returns whether this is an application build.
     fn is_build(&self) -> bool;
+
     /// Returns whether this is an application custody request.
     fn is_custody(&self) -> bool;
+
     /// Returns whether this is a view-proof fetch.
     fn is_resolve(&self) -> bool;
+
     /// Returns whether this cancels, rejects, or prunes resolver work.
     fn is_resolver_control(&self) -> bool;
+
     /// Returns whether this is a V-QC aggregation.
     fn is_aggregate_vqc(&self) -> bool;
+
     /// Returns whether this is an L-QC aggregation.
     fn is_aggregate_lqc(&self) -> bool;
+
     /// Returns whether this releases a signing choice of one request.
     fn is_sign(&self) -> bool;
+
     /// Returns whether this releases a signing choice of several requests.
     fn is_sign_batch(&self) -> bool;
+
     /// Returns whether this releases a publication.
     fn is_publish(&self) -> bool;
 }
@@ -676,6 +689,8 @@ mod tests {
         let [Capability::Verify(job)] = observed.capabilities() else {
             panic!("both observations must share one verification job");
         };
+
+        // The per-artifact verdicts reach the machine through the job's own tickets.
         let mut verifier = SymbolicVerifier::new(false);
         verifier.set(accepted_id, true);
 
@@ -700,7 +715,7 @@ mod tests {
         let artifact = Artifact::NoVote(no_vote(runner.machine(), View::new(1), 0));
 
         // A relayed third-party artifact is independently verifiable, so its broadcast releases
-        // with the staging step; only locally signed subjects wait for their barrier.
+        // with the staging step. Only locally signed subjects wait for their barrier.
         let unpersisted = runner
             .reserve(DurableEffect::broadcast(Arc::new(artifact.clone())))
             .unwrap();
@@ -714,19 +729,21 @@ mod tests {
             matches!(durable_effect(effect).and_then(EffectExt::broadcast_one), Some(actual)
                 if actual.as_ref() == &artifact)
         }));
+
+        // The reservation was never appended, so recovery forgets it. Voiding the replayable
+        // relay cannot make this node equivocate.
         let recovery = runner.crash_and_restore().unwrap();
-        // The reservation was never appended, so recovery forgets it; voiding the replayable
-        // relay cannot equivocate this node.
         assert!(runner.inspect().outbox().is_empty());
         runner.persist(&recovery.persist_job(), Until::Step);
 
+        // An appended reservation survives the crash, and recovery reissues its broadcast.
         let reserved = runner
             .reserve(DurableEffect::broadcast(Arc::new(artifact.clone())))
             .unwrap();
         let job = reserved.persist_job();
         let id = match job.events()[0].change() {
             Change::OutboxQueued { id, .. } => *id,
-            _ => panic!("expected durable outbox reservation"),
+            _ => panic!("the reservation must queue a durable outbox entry"),
         };
         runner.append(&job).unwrap();
 

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 /// A request from `commonware-resolver` to the actor that owns a [`Handler`].
 pub(crate) enum HandlerMessage<K, S, O> {
-    /// A fetched value to validate; `response` receives the outcome.
+    /// A fetched value to validate. `response` receives the outcome.
     Deliver {
         delivery: Delivery<K, S>,
         value: Bytes,
@@ -60,7 +60,8 @@ impl<K, S, O> Overflow<HandlerMessage<K, S, O>> for HandlerPending<K, S, O> {
     }
 }
 
-/// Serve requests are dropped under overflow: a peer retries, and serving is best effort.
+/// Overflow keeps open deliveries and drops serve requests, because serving is best effort and the
+/// requesting peer retries.
 impl<K, S, O> Policy for HandlerMessage<K, S, O> {
     type Overflow = HandlerPending<K, S, O>;
 
@@ -165,11 +166,14 @@ mod tests {
     #[test]
     fn overflow_retains_open_deliveries_and_skips_closed_ones() {
         let mut overflow = HandlerPending::default();
+
+        // A delivery whose caller has gone is never retained.
         let (closed, closed_receiver) = deliver(1);
         drop(closed_receiver);
         <Message as Policy>::handle(&mut overflow, closed);
         assert!(overflow.is_empty());
 
+        // A caller that leaves after retention is skipped at drain.
         let (first, first_receiver) = deliver(2);
         let (second, second_receiver) = deliver(3);
         <Message as Policy>::handle(&mut overflow, first);

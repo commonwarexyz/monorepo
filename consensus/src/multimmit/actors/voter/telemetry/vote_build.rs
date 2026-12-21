@@ -2,7 +2,7 @@
 //!
 //! A span's timestamps are taken when it opens and closes, so a span opened after the poll that
 //! began and finished a pass would cover none of its work. The voter therefore opens the span
-//! immediately before the poll the machine reports will begin the pass, and closes it after the
+//! immediately before a poll that the machine reports will begin a pass, and closes it after the
 //! poll that reports the body.
 
 use crate::{multimmit::machine::VoteBuild, types::Round};
@@ -42,7 +42,7 @@ fn vote_build_span(round: Round, extension_bound: usize) -> Span {
 impl VoteBuildTrace {
     /// Opens the span of the pass for `round` that the next poll begins.
     ///
-    /// The voter calls this immediately before that poll, so the span covers it.
+    /// Call it immediately before that poll so the span covers the poll.
     pub(crate) fn open(&mut self, round: Round, extension_bound: usize) {
         self.opened = Some(OpenedSpan {
             round,
@@ -52,10 +52,10 @@ impl VoteBuildTrace {
 
     /// Applies the vote-pass lifecycle events of one core poll.
     ///
-    /// A started pass takes the span opened before the poll, or opens one under the current span
-    /// when none was, a completed pass records its statistics and closes the span, and an abandoned
-    /// pass closes it with `complete = false`. A span opened before the poll always sees its pass
-    /// start in that poll.
+    /// A started pass takes the span opened before the poll, or opens one under the current span.
+    /// A completed pass records its statistics and closes the span. An abandoned pass closes it
+    /// with `complete = false`. A span opened before the poll always sees its pass start in that
+    /// poll.
     pub(crate) fn observe(&mut self, builds: impl IntoIterator<Item = VoteBuild>) {
         for build in builds {
             match build {
@@ -66,7 +66,7 @@ impl VoteBuildTrace {
                     let opened = self.opened.take();
                     debug_assert!(
                         opened.as_ref().is_none_or(|opened| opened.round == round),
-                        "a span opened before a poll belongs to the pass it begins"
+                        "a span opened before a poll must belong to the pass it begins"
                     );
                     self.span = Some(opened.map_or_else(
                         || vote_build_span(round, extension_bound),
@@ -88,7 +88,7 @@ impl VoteBuildTrace {
         }
         debug_assert!(
             self.opened.is_none(),
-            "a span opened before a poll sees its pass start in that poll"
+            "a span opened before a poll must see its pass start in that poll"
         );
         self.opened = None;
     }
@@ -102,11 +102,13 @@ mod tests {
         types::{Epoch, Round, View},
     };
 
+    /// Round and extension limit attached when the vote build opens its span.
     const STARTED: VoteBuild = VoteBuild::Started {
         round: Round::new(Epoch::new(7), View::new(3)),
         extension_bound: 2,
     };
 
+    /// Work counters recorded when the build finishes.
     const STATS: VoteBuildStats = VoteBuildStats {
         eligible_extensions: 1,
         short_chains: 2,
@@ -126,7 +128,7 @@ mod tests {
 
         let spans = recorder.spans();
         let [round, build] = &spans[..] else {
-            panic!("one round span and one vote-build span");
+            panic!("the trace must record one round span and one vote-build span");
         };
         assert_eq!(build.name, "multimmit.vote.build");
         assert_eq!(build.parent, Some(round.id));
@@ -175,7 +177,7 @@ mod tests {
 
         let spans = recorder.spans();
         let [abandoned, completed] = &spans[..] else {
-            panic!("two vote-build spans");
+            panic!("the trace must record two vote-build spans");
         };
         assert!(abandoned.closed() && completed.closed());
         abandoned
@@ -200,6 +202,7 @@ mod tests {
         recorder.capture(|| {
             let round = info_span!("test.round");
             let mut trace = VoteBuildTrace::default();
+
             // The voter opens the span before the poll, the poll begins and completes the pass,
             // and the voter observes both events after it.
             round.in_scope(|| trace.open(Round::new(Epoch::new(7), View::new(3)), 2));
@@ -210,7 +213,7 @@ mod tests {
         let events = recorder.events();
         let spans = recorder.spans();
         let ([poll], [round, build]) = (&events[..], &spans[..]) else {
-            panic!("one poll event, one round span, and one vote-build span");
+            panic!("the trace must record one poll event, one round span, and one vote-build span");
         };
         assert!(
             build.opened_at < poll.at && build.closed_at.is_some_and(|closed| poll.at < closed)

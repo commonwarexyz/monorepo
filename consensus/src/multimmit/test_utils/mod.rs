@@ -30,7 +30,7 @@ pub mod benchmarks {
     };
 }
 
-/// Exercises every private network-plane envelope without exporting its concrete message union.
+/// Checks framing on the data, consensus, and certificate channels.
 pub fn fuzz_wire(input: &[u8]) {
     super::wire::fuzz::exercise(input);
 }
@@ -55,7 +55,7 @@ pub fn fuzz_marshal(input: &[u8]) {
     super::order::fuzz::exercise(input);
 }
 
-/// Decodes every marshal request and response a peer may send, checking canonical re-encoding
+/// Decodes every Marshal request and response a peer may send, checking canonical re-encoding
 /// and the linkage of authenticated responses.
 pub fn fuzz_marshal_wire(input: &[u8]) {
     super::marshal::fuzz_wire(input);
@@ -72,13 +72,13 @@ pub fn fuzz_marshal_live(input: &[u8]) {
     super::marshal::live::exercise(input);
 }
 
-/// Follow competing signed payment cuts through successor selection and crash recovery.
+/// Follows competing signed payment cuts through successor selection and crash recovery.
 #[cfg(feature = "fuzz")]
 pub fn fuzz_epochs(input: &[u8]) {
     super::epoch::fuzz::payments::exercise(input);
 }
 
-/// Carry unplaced ordinary blocks through live committee and signature suite changes.
+/// Carries unplaced ordinary blocks through live committee and signature suite changes.
 #[cfg(feature = "fuzz")]
 pub fn fuzz_epochs_live(input: &[u8]) {
     super::epoch::fuzz::live::exercise(input);
@@ -90,14 +90,13 @@ pub fn fuzz_delivery(input: &[u8]) {
     super::marshal::delivery::exercise(input);
 }
 
-/// Returns the acknowledged journal cursor behind `inspection`, which never decreases for one
-/// node, including across restarts.
+/// Returns the cursor of the newest event applied at inspection time. The journal may still
+/// be syncing that event.
 pub const fn inspection_cursor<D: Digest>(inspection: &Inspection<D>) -> u64 {
     inspection.cursor().get()
 }
 
-/// Returns the completion-correlation generation behind `inspection`, which never decreases for
-/// one node, including across restarts.
+/// Returns the generation the machine uses to match completions to issued work.
 pub const fn inspection_generation<D: Digest>(inspection: &Inspection<D>) -> u64 {
     inspection.generation().get()
 }

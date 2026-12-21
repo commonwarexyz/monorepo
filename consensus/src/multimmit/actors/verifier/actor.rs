@@ -38,11 +38,13 @@ type VerifyResults<S, D> = Pool<'static, VerifyResult<S, D>>;
 /// Why the verifier stopped the loop that drives it.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Fatal {
+    /// The voter sent more jobs than the configured in-flight bound.
     #[error("verification job accounting exceeded its configured bound")]
     JobBound,
     /// Carries the span of the job whose worker panicked.
     #[error("verification worker panicked")]
     WorkerPanicked(Span),
+    /// The voter's completion path closed.
     #[error("voter completion path closed")]
     VoterClosed,
 }
@@ -57,8 +59,8 @@ pub(crate) enum Event<S: Scheme, D: Digest> {
 
 /// Runs machine-issued verification jobs on the configured strategy pools.
 ///
-/// The verifier has no task of its own: the ingress loop owns it and serves its inputs ahead of
-/// its own (see [`ingress::Actor::start`]).
+/// The ingress loop owns the verifier and serves its inputs ahead of ingress traffic, as
+/// [`ingress::Actor::start`] describes.
 ///
 /// [`ingress::Actor::start`]: crate::multimmit::actors::ingress::Actor::start
 pub(crate) struct Verifier<E, H, S, T, C>
@@ -151,8 +153,9 @@ where
             return Err(Fatal::JobBound);
         }
         self.metrics.batch_size.observe(job.items().len() as f64);
-        // The round waits on a view-critical verdict, so it executes on the pool reserved for view
-        // work instead of queueing behind bulk header and availability jobs.
+
+        // The round waits on a view-critical verdict, so it runs on the pool reserved for view work
+        // and never queues behind bulk header and availability jobs.
         if job.view_critical() {
             let strategy = self.critical_strategy.clone();
             let verification = self.verification(strategy, span, round, job, issued_at);
@@ -190,6 +193,9 @@ where
         let context = self.context.child("verify");
         let operation = move |mut context: E, strategy: St| {
             let timer = metrics.kinds[kind].latency.timer(&context);
+
+            // Attach recently verified votes so certificate transcripts can be discharged without
+            // verifying those votes again.
             let mut job = job;
             {
                 let cache = verified_votes.lock();
@@ -197,6 +203,8 @@ where
             }
             observe_transcripts(&metrics, &job);
             let completion = verify::<H, _, _>(&job, &mut context, &scheme, &strategy);
+
+            // Cache this job's verified votes for later certificate jobs.
             verified_votes
                 .lock()
                 .record_job(&job, &completion, round, &metrics.verified_vote_lag);
