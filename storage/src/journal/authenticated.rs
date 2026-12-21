@@ -3607,7 +3607,27 @@ mod tests {
     }
 
     #[test]
-    fn test_prefetch_and_encoded_replay_respect_authenticated_bound() {
+    fn test_prefetch_and_encoded_reads_respect_authenticated_bound() {
+        async fn check_bound(view: &impl Contiguous) {
+            // Reject the whole request before returning or visiting the pruned operation.
+            assert!(matches!(
+                view.read_many_encoded(&[19, 20]).await,
+                Err(JournalError::ItemPruned(19))
+            ));
+            assert!(matches!(
+                view.replay_encoded(19..21, NZUsize!(64), ReadOptions::default(), |_, _, _| {
+                    panic!("replay visited a pruned range")
+                })
+                .await,
+                Err(JournalError::ItemPruned(19))
+            ));
+
+            // The first retained operation is readable through both paths.
+            let expected = create_operation::<mmr::Family>(20).encode();
+            check_encoded_replay(view, 20..21, NZUsize!(64), |_| &expected).await;
+            assert_eq!(view.read_many_encoded(&[20]).await.unwrap(), [expected]);
+        }
+
         deterministic::Runner::default().start(|context| async move {
             let suffix = "prefetch-bound";
             let cfg = journal_config(suffix);
@@ -3658,16 +3678,10 @@ mod tests {
             journal.prefetch(&[21]).await.unwrap();
             assert!(journal.try_read_sync(21).is_some());
 
-            // The snapshot must enforce the authenticated boundary before the first visit.
+            // Both views enforce the authenticated boundary while the backing log starts at zero.
             let (journal, snapshot) = journal.snapshot().await.unwrap();
-            assert!(matches!(
-                snapshot
-                    .replay_encoded(19..21, NZUsize!(64), ReadOptions::default(), |_, _, _| {
-                        panic!("replay visited a pruned range")
-                    })
-                    .await,
-                Err(JournalError::ItemPruned(19))
-            ));
+            check_bound(&journal).await;
+            check_bound(&snapshot).await;
             journal.destroy().await.unwrap();
         });
     }
