@@ -2436,6 +2436,40 @@ mod tests {
         });
     }
 
+    /// The same EACCES can mean that the partition cannot be reached
+    /// or that its directory exists but cannot be written.
+    #[test]
+    fn test_open_reports_permission_errors_at_the_failing_level() {
+        let (storage, directory) = create_test_storage();
+        iouring::Runner::default().start(|_| async {
+            let partition = directory.join("partition");
+            fs::create_dir(&partition).unwrap();
+            let original = fs::metadata(&directory).unwrap().permissions();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o600)).unwrap();
+
+            // A privileged runner can bypass the missing search permission.
+            let denied = fs::metadata(&partition)
+                .is_err_and(|error| error.kind() == ErrorKind::PermissionDenied);
+            if denied {
+                assert!(matches!(
+                    storage.open("partition", b"blob").await,
+                    Err(Error::PartitionCreationFailed(_))
+                ));
+            }
+            fs::set_permissions(&directory, original).unwrap();
+
+            if denied {
+                fs::set_permissions(&partition, fs::Permissions::from_mode(0o500)).unwrap();
+                assert!(matches!(
+                    storage.open("partition", b"blob").await,
+                    Err(Error::BlobOpenFailed(_, _, _))
+                ));
+            }
+        });
+        storage.shutdown();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn test_write_range_overflow_before_registration() {
         for options in [WriteOptions::default(), WriteOptions::SYNC] {
