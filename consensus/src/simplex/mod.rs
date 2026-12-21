@@ -792,7 +792,7 @@ pub mod types;
 
 use crate::types::{TermLength, View, ViewDelta};
 #[cfg(test)]
-use commonware_utils::{Faults, N3f1};
+use commonware_utils::{Faults, N3f1, NZU32};
 
 /// Defines term boundaries and optimistic lookahead.
 ///
@@ -1017,7 +1017,7 @@ pub mod mocks;
 /// Convenience alias for [`N3f1::quorum`].
 #[cfg(test)]
 pub(crate) fn quorum(n: u32) -> u32 {
-    N3f1::quorum(n)
+    N3f1::quorum(NZU32!(n))
 }
 
 #[cfg(test)]

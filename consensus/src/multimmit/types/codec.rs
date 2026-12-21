@@ -2,7 +2,10 @@
 
 use crate::multimmit::{faults::MultimmitFaults as _, types::ChainId};
 use commonware_utils::{Faults as _, N5f1};
-use std::sync::Arc;
+use std::{
+    num::{NonZeroU32, NonZeroUsize},
+    sync::Arc,
+};
 
 /// One producer chain's path limits, fixed for the epoch.
 ///
@@ -193,7 +196,7 @@ impl ChainLimits {
 /// of them correct. That overlap is why neither can coexist with a conflicting L-QC.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CodecConfig {
-    participants: u32,
+    participants: NonZeroU32,
     chains: u32,
     limits: PathLimits,
     pub(crate) successor: bool,
@@ -207,15 +210,14 @@ impl CodecConfig {
         chains: usize,
         limits: PathLimits,
     ) -> Result<Self, CodecConfigError> {
-        if participants == 0 {
-            return Err(CodecConfigError::ZeroParticipants);
-        }
+        let participants =
+            NonZeroUsize::new(participants).ok_or(CodecConfigError::ZeroParticipants)?;
         if chains == 0 {
             return Err(CodecConfigError::ZeroChains);
         }
 
-        let participants = u32::try_from(participants)
-            .map_err(|_| CodecConfigError::TooManyParticipants(participants))?;
+        let participants = NonZeroU32::try_from(participants)
+            .map_err(|_| CodecConfigError::TooManyParticipants(participants.get()))?;
         let chains = u32::try_from(chains).map_err(|_| CodecConfigError::TooManyChains(chains))?;
 
         Ok(Self {
@@ -285,7 +287,7 @@ impl CodecConfig {
 
     /// Returns the number of participants.
     pub const fn participants(self) -> usize {
-        self.participants as usize
+        self.participants.get() as usize
     }
 
     /// Returns the number of producer chains.
@@ -320,24 +322,24 @@ impl CodecConfig {
 
     /// Returns the largest number of faulty participants tolerated, `f`.
     pub fn max_faults(self) -> usize {
-        N5f1::max_faults(self.participants) as usize
+        N5f1::max_faults(self.participants.get()) as usize
     }
 
     /// Returns the proposal rank a V-QC safe tip must reach, `f + 1`.
     ///
     /// Any `f + 1` votes include at least one correct participant.
     pub fn safe_rank(self) -> usize {
-        N5f1::safe_rank(self.participants) as usize
+        N5f1::safe_rank(self.participants.get()) as usize
     }
 
     /// Returns the proposal rank a final tip must reach, `3f + 1`.
     pub fn final_rank(self) -> usize {
-        N5f1::final_rank(self.participants) as usize
+        N5f1::final_rank(self.participants.get()) as usize
     }
 
     /// Returns the exact DA-certificate quorum, `n - 2f`.
     pub fn da_quorum(self) -> usize {
-        N5f1::da_quorum(self.participants) as usize
+        N5f1::da_quorum(self.participants.get()) as usize
     }
 
     /// Returns the exact nullification quorum, `2f + 1`.
@@ -368,7 +370,7 @@ impl CodecConfig {
     /// Returns `2f + 1`, the smallest set that holds `f + 1` correct participants and overlaps
     /// every `n - f` set in at least one correct participant.
     fn two_f_plus_one(self) -> usize {
-        N5f1::nullification_quorum(self.participants) as usize
+        N5f1::nullification_quorum(self.participants.get()) as usize
     }
 }
 
@@ -562,7 +564,10 @@ mod tests {
                 codec.nullification_quorum(),
                 N5f1::nullification_quorum(participants) as usize
             );
-            assert_eq!(codec.view_quorum(), N5f1::quorum(participants) as usize);
+            assert_eq!(
+                codec.view_quorum(),
+                N5f1::quorum(commonware_utils::NZU32!(participants)) as usize
+            );
             assert_eq!(
                 codec.designation_quorum(),
                 N5f1::nullification_quorum(participants) as usize

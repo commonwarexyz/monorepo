@@ -107,7 +107,13 @@ use commonware_utils::{
 };
 #[cfg(not(feature = "std"))]
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
-use core::{fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroUsize, ops::Range};
+use core::{
+    fmt::Debug,
+    hash::Hash,
+    marker::PhantomData,
+    num::{NonZeroU32, NonZeroUsize},
+    ops::Range,
+};
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
@@ -2486,7 +2492,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
 pub struct LightClientVerifier<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> {
     namespace: N,
     super_root: EpochSuperRoot,
-    participants: u32,
+    participants: NonZeroU32,
     _phantom: PhantomData<(P, V, E)>,
 }
 
@@ -2549,9 +2555,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     /// Uses `super_root` and the corresponding committee size as the trusted checkpoint. Returns
     /// `None` for an empty committee.
     pub fn new(namespace: &[u8], super_root: EpochSuperRoot, participants: u32) -> Option<Self> {
-        if participants == 0 {
-            return None;
-        }
+        let participants = NonZeroU32::new(participants)?;
         Some(Self {
             namespace: N::derive(namespace),
             super_root,
@@ -2567,17 +2571,17 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
 
     /// Returns the committed participant count.
     pub const fn participants(&self) -> u32 {
-        self.participants
+        self.participants.get()
     }
 
     /// Bounded codec config for decoding [Certificate]s under this epoch.
     pub const fn certificate_codec_config(&self) -> usize {
-        self.participants as usize
+        self.participants() as usize
     }
 
     /// Bounded codec config for decoding [CertificateProof]s under this epoch.
     pub const fn proof_codec_config(&self) -> usize {
-        self.participants as usize
+        self.participants() as usize
     }
 
     /// Upper bound on the encoded size of a [CertificateProof] for `participants` validators.
@@ -2655,9 +2659,9 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     }
 
     fn verify_leaves(&self, leaves: &[Option<(u32, [u8; 32])>], proof: &[[u8; 32]]) -> bool {
-        let depth = validator_tree_depth(self.participants);
+        let depth = validator_tree_depth(self.participants());
         verify_validator_multiproof::<V>(depth, leaves, proof).is_some_and(|root| {
-            hash_super_root::<V, E>(self.participants, &root) == self.super_root
+            hash_super_root::<V, E>(self.participants(), &root) == self.super_root
         })
     }
 
@@ -2670,7 +2674,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     ) -> bool {
         // The bitmap must cover the committee and identify at least a quorum. Each set bit needs
         // one vote and one proof.
-        if certificate.signers.len() != self.participants as usize {
+        if certificate.signers.len() != self.participants() as usize {
             return false;
         }
         let quorum = F::quorum(self.participants) as usize;
@@ -2699,7 +2703,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             let Ok(idx) = u32::try_from(usize::from(signer)) else {
                 return false;
             };
-            if idx >= self.participants {
+            if idx >= self.participants() {
                 return false;
             }
             let msg_digest = vote_message_digest::<P, V, E>(ns, &msg, &signer_proof.identity);
@@ -4058,10 +4062,11 @@ mod tests {
             let TestSetup {
                 schemes,
                 verifier: full_verifier,
+                participants,
                 ..
             } = setup::<WotsCBlake3W16, TreeLayout<1, 8>>(n);
             let super_tree = full_verifier.epoch_super_tree(&Sequential).unwrap();
-            let quorum = N3f1::quorum(n as u32) as usize;
+            let quorum = participants.quorum::<N3f1>() as usize;
             let lc = LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<1, 8>>::new(
                 ns,
                 super_tree.root(),

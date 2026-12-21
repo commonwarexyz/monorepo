@@ -1953,7 +1953,7 @@ mod tests {
     fn threshold_success<V: Variant>() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<V>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let attestations: Vec<_> = schemes
             .iter()
             .take(quorum)
@@ -2026,7 +2026,7 @@ mod tests {
     fn multisig_optimistic_assemble_uses_one_certificate_check<V: Variant>() {
         let mut rng = test_rng();
         let schemes = multisig_signers::<V>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let attestations: Vec<_> = schemes
             .iter()
             .take(quorum)
@@ -2155,7 +2155,7 @@ mod tests {
     fn test_optimistic_assemble_individual_quorum() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
         let attestations: Vec<_> = schemes
             .iter()
             .take(quorum)
@@ -2413,7 +2413,7 @@ mod tests {
                 inner: schemes[0].clone(),
                 calls: Arc::clone(&calls),
             };
-            let quorum = N3f1::quorum(n) as usize;
+            let quorum = verifier.participants().quorum::<N3f1>() as usize;
             let pending: Vec<_> = schemes
                 .iter()
                 .take(quorum)
@@ -2441,7 +2441,7 @@ mod tests {
     fn test_malformed_assembly_falls_back_to_pending_halves() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<MinPk>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         for count in [quorum, schemes.len()] {
             let calls = Arc::new(RecordingCalls::default());
             let verifier = Recording {
@@ -2540,7 +2540,7 @@ mod tests {
     fn test_optimistic_assemble_with_verified_votes() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<MinPk>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let attestations: Vec<_> = schemes[..quorum]
             .iter()
             .map(|scheme| scheme.sign::<Sha256Digest>(SUBJECT).unwrap())
@@ -2596,7 +2596,7 @@ mod tests {
     fn test_optimistic_assemble_retries_with_replacements() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<MinPk>(&mut rng, 10);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
 
         for failures in [1, 2] {
             let calls = Arc::new(RecordingCalls::default());
@@ -2752,7 +2752,7 @@ mod tests {
     fn test_optimistic_assemble_unknown_pending_signer() {
         let mut rng = test_rng();
         let schemes = threshold_signers::<MinPk>(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let mut pending: Vec<_> = schemes
             .iter()
             .take(quorum)

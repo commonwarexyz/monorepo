@@ -79,7 +79,7 @@ mod tests {
         super::{Configuration, N4F1C3, N4F3C1},
         *,
     };
-    use commonware_utils::{Faults, N3f1};
+    use commonware_utils::{Faults, N3f1, NZU32};
 
     #[test]
     fn test_hardcoded_values_match_upstream() {
@@ -87,7 +87,7 @@ mod tests {
             let expected_f = max_faults(n);
             let expected_q = quorum(n);
             let actual_f = N3f1::max_faults(n);
-            let actual_q = N3f1::quorum(n);
+            let actual_q = N3f1::quorum(NZU32!(n));
 
             assert_eq!(
                 actual_f, expected_f,

@@ -115,7 +115,7 @@ mod tests {
         schemes: &[TestScheme],
         messages: [&'static [u8]; M],
     ) -> [(TestSubject, Certificate); M] {
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         messages.map(|message| {
             let subject = TestSubject {
                 message: Bytes::from_static(message),
@@ -134,7 +134,7 @@ mod tests {
     fn test_optimistic_assemble_matches_pending_batch_rng() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
         let attestations = sign_all(&schemes[..quorum]);
 
         // Split each batch across as many tasks as there are fresh votes.
@@ -187,7 +187,7 @@ mod tests {
     fn test_verify_attestations_skips_batch_without_candidates_and_runs_parallel() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
         // Build attestations that fail pre-batch checks.
         let mut malformed = schemes[0].sign::<Sha256Digest>(subject()).unwrap();
@@ -243,7 +243,7 @@ mod tests {
     fn test_verify_certificate_rejects_malformed_before_rng() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers(&mut rng, 4);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
         let attestations = sign_all(&schemes[..quorum]);
         let valid = schemes[0]

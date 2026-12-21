@@ -259,7 +259,7 @@ pub trait Quorum {
     ///
     /// ## Panics
     ///
-    /// Panics if the number of participants exceeds `u32::MAX`.
+    /// Panics if the set is empty or its length exceeds `u32::MAX`.
     fn quorum<M: Faults>(&self) -> u32;
 
     /// Returns the maximum number of faults tolerated by this participant set.
@@ -284,7 +284,8 @@ impl<T: Ord> Quorum for Set<T> {
     type Item = T;
 
     fn quorum<M: Faults>(&self) -> u32 {
-        M::quorum(u32::try_from(self.len()).expect("too many participants"))
+        let n = u32::try_from(self.len()).expect("too many participants");
+        M::quorum(crate::NZU32!(n))
     }
 
     fn max_faults<M: Faults>(&self) -> u32 {

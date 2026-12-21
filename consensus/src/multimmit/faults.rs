@@ -71,6 +71,7 @@ impl MultimmitFaults for N5f1 {
 mod tests {
     use super::*;
     use commonware_invariants::minifuzz;
+    use commonware_utils::NZU32;
     use rstest::rstest;
     use std::panic::{UnwindSafe, catch_unwind};
 
@@ -145,7 +146,7 @@ mod tests {
         #[case] expected_da_quorum: u32,
     ) {
         assert_eq!(N5f1::max_faults(n), expected_f);
-        assert_eq!(N5f1::quorum(n), expected_quorum);
+        assert_eq!(N5f1::quorum(NZU32!(n)), expected_quorum);
         assert_eq!(N5f1::nullification_quorum(n), expected_nullification_quorum);
         assert_eq!(N5f1::safe_rank(n), expected_safe_rank);
         assert_eq!(N5f1::final_rank(n), expected_final_rank);
@@ -161,9 +162,7 @@ mod tests {
 
     #[test]
     fn test_generic_integer_types() {
-        // Every helper accepts any primitive integer type.
         assert_eq!(N5f1::max_faults(10u64), 1);
-        assert_eq!(N5f1::quorum(10usize), 9);
         assert_eq!(N5f1::nullification_quorum(10i32), 3);
         assert_eq!(N5f1::safe_rank(10u8), 2);
         assert_eq!(N5f1::final_rank(10u16), 4);
@@ -200,7 +199,7 @@ mod tests {
                 let nullification = N5f1::nullification_quorum(n);
                 let finalized = N5f1::final_rank(n);
                 let da = N5f1::da_quorum(n);
-                let quorum = N5f1::quorum(n);
+                let quorum = N5f1::quorum(NZU32!(n));
 
                 assert_eq!(safe, f + 1);
                 assert_eq!(nullification, 2 * f + 1);

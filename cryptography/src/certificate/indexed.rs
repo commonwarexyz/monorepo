@@ -683,7 +683,7 @@ mod tests {
     use commonware_codec::{Decode, Encode, Read};
     use commonware_parallel::{Sequential, Strategy};
     use commonware_utils::{
-        Faults as _, N3f1, non_empty,
+        Faults as _, N3f1, NZU32, non_empty,
         ordered::{BiMap, Set},
         test_rng,
     };
@@ -913,8 +913,8 @@ mod tests {
         assert_eq!(format!("{:?}", cfg.for_scope(0u64).unwrap()), "Ed25519");
         assert_eq!(format!("{:?}", cfg.for_scope(1u64).unwrap()), "Multisig");
         assert_eq!(
-            <counted::Verifier as Verifier>::Faults::quorum(4),
-            N3f1::quorum(4)
+            <counted::Verifier as Verifier>::Faults::quorum(NZU32!(4)),
+            N3f1::quorum(NZU32!(4))
         );
         assert_eq!(
             counted::Verifier::max_certificate_size(10),
