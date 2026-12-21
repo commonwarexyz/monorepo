@@ -31,8 +31,8 @@ const PEER_SHARE_GROUPS: usize = 2;
 pub(crate) struct IngressLimits {
     /// Target artifacts forwarded in one data-plane observation cohort.
     ///
-    /// Consensus and certificate plane cohorts are further capped at `view_cohort_items`. An
-    /// indivisible parent-and-proposal group may exceed either target by one artifact.
+    /// Consensus and certificate cohorts also observe `view_cohort_items`. A
+    /// parent and proposal may exceed that target by one, within this bound.
     pub(crate) cohort_items: NonZeroUsize,
     /// Target artifacts forwarded in one consensus or certificate plane cohort.
     ///
@@ -45,10 +45,7 @@ pub(crate) struct IngressLimits {
 }
 
 impl IngressLimits {
-    /// Artifacts selected into one consensus or certificate plane cohort.
-    ///
-    /// These cohorts stay small enough that a view-critical verdict never waits out a large
-    /// batch's cryptography.
+    /// Target for batching view-critical messages independently of bulk traffic.
     pub(crate) const VIEW_COHORT_ITEMS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
     /// Small bounds that tests start from and override field by field.
@@ -63,6 +60,8 @@ impl IngressLimits {
     /// Derives the bounds from the profile's committee, codec shape, and resource ceilings.
     pub(crate) fn from_profile<S: Scheme, D: Digest>(profile: &Profile<D>) -> Self {
         let resources = profile.resources();
+        let batch = NonZeroUsize::new(resources.max_verification_batch())
+            .expect("maximum verification batch must be non-zero");
         let codec = profile.codec();
         let fault_domains = (N5f1::max_faults(codec.participants()) + 1) as usize;
         let max_ingress_group_bytes = codec
@@ -70,9 +69,13 @@ impl IngressLimits {
             .expect("profile must have validated its encoded protocol bounds")
             .max_ingress_group_bytes();
         Self {
-            cohort_items: NonZeroUsize::new(resources.max_verification_batch())
-                .expect("maximum verification batch must be non-zero"),
-            view_cohort_items: Self::VIEW_COHORT_ITEMS,
+            cohort_items: batch,
+            // The last group can contain both a parent V-QC and its proposal.
+            // Leave room for the second artifact inside the machine's hard limit.
+            view_cohort_items: Self::VIEW_COHORT_ITEMS.min(
+                NonZeroUsize::new(batch.get() - 1)
+                    .expect("a verification batch must fit a parent and proposal"),
+            ),
             lane_items: NonZeroUsize::new(resources.max_cached_artifacts())
                 .expect("maximum cached artifacts must be non-zero"),
             // Each fault domain's share must hold `PEER_SHARE_GROUPS` maximum-size groups, as
@@ -135,11 +138,12 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
+            actors::ingress::lanes::{Group, LaneId, Lanes},
             config::{Protocol, Role, Tuning},
             mocks::{Committee, FnDsa},
-            types::{BlockRef, CertificateId, ChainId, EpochGenesis, PathLimits},
+            types::{Artifact, BlockRef, CertificateId, ChainId, EpochGenesis, PathLimits},
         },
-        types::{Height, Participant},
+        types::{Height, Participant, View},
     };
     use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 
@@ -187,6 +191,41 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_indivisible_proposal_fits_the_machine_batch_limit() {
+        let committee = Committee::<FnDsa>::builder(21, 2).build();
+        let profile = observer_profile(committee.config.clone());
+        let limits = IngressLimits::from_profile::<FnDsa, _>(&profile);
+        let batch = profile.resources().max_verification_batch();
+        let mut lanes = Lanes::new(2, 2, limits);
+        let peer = committee.identities[0].clone();
+        let arrival = std::time::SystemTime::UNIX_EPOCH;
+        let identify = |a: Artifact<FnDsa, Sha256Digest>| a.identify::<Sha256>(&mut Vec::new());
+
+        // Leave exactly one place for a two-artifact proposal.
+        for view in 1..batch {
+            let vote = committee.novote(Participant::new(0), View::new(view as u64));
+            let single = Group::one(identify(Artifact::NoVote(vote)), arrival);
+            lanes
+                .push_group(LaneId::Consensus, peer.clone(), single)
+                .unwrap();
+        }
+        let parent = committee.vqc(View::new(1));
+        let block = committee.leader_block_with_parent(View::new(2), &parent);
+        let pair = Group::pair(
+            [
+                identify(Artifact::Vqc(parent)),
+                identify(Artifact::LeaderBlock(block)),
+            ],
+            arrival,
+        );
+        lanes.push_group(LaneId::Consensus, peer, pair).unwrap();
+
+        assert_eq!(lanes.flush(batch).unwrap().selected.len(), batch - 1);
+        assert_eq!(lanes.flush(batch).unwrap().selected.len(), 2);
+        assert!(lanes.flush(batch).is_none());
     }
 
     #[test]
