@@ -19,6 +19,9 @@ commonware-utils = { workspace = true, features = ["arbitrary", "std"] }
 libfuzzer-sys.workspace = true
 rand_core.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [[bin]]
 name = "mailloc_chunk_ops"
 path = "fuzz_targets/mailloc_chunk_ops.rs"
@@ -43,6 +46,13 @@ bench = false
 [[bin]]
 name = "mailloc_region_ops"
 path = "fuzz_targets/mailloc_region_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mailloc_threads_ops"
+path = "fuzz_targets/mailloc_threads_ops.rs"
 test = false
 doc = false
 bench = false
