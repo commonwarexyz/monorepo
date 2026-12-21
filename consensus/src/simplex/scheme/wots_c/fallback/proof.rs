@@ -1,10 +1,10 @@
 //! The signed view selects one signature type for the entire quorum.
 
+use super::super::proof_size;
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, Codec, EncodeSize, Error, MaxEncodeSize, Read, ReadExt, Write, types::lazy::Lazy,
+    Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, ReadSize, Write,
 };
-use commonware_cryptography::certificate::AttestationSignature;
 use commonware_utils::max;
 
 /// The tag selects a decoder. The signed view determines whether the tag is valid.
@@ -56,13 +56,12 @@ impl<W: Read, F: Read<Cfg = W::Cfg>> Read for Proof<W, F> {
     }
 }
 
-impl<W, F> AttestationSignature for Proof<W, F>
+impl<W: FixedSize, F: FixedSize> ReadSize for Proof<W, F>
 where
-    W: Codec<Cfg = ()> + MaxEncodeSize,
-    F: Codec<Cfg = ()> + MaxEncodeSize,
+    Self: Read,
 {
-    fn read_lazy(buf: &mut impl Buf) -> Result<Lazy<Self>, Error> {
-        Self::read(buf).map(Lazy::new)
+    fn peek_size(buf: &impl Buf, _: &Self::Cfg) -> Result<usize, Error> {
+        proof_size(buf, &[W::SIZE, F::SIZE])
     }
 }
 

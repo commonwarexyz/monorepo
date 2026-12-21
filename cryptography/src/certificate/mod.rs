@@ -97,8 +97,8 @@ pub use crate::secp256r1::certificate as secp256r1;
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, MaxEncodeSize, RangeCfg, Read,
-    ReadExt, Write, types::lazy::Lazy, varint::UInt,
+    Buf, Codec, CodecShared, EncodeSize, Error as CodecError, MaxEncodeSize, RangeCfg, Read,
+    ReadExt, ReadSize, Write, types::lazy::Lazy, varint::UInt,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -138,21 +138,6 @@ impl Membership {
             Self::Signer(index) => Some(*index),
             Self::Member(_) => None,
         }
-    }
-}
-
-/// Decodes one bounded signature without consuming the next field.
-///
-/// Fixed-size signatures can defer decoding the entire field. Variable-size
-/// signatures must first determine their boundary from the encoding.
-pub trait AttestationSignature: Codec<Cfg = ()> + MaxEncodeSize {
-    /// Reads exactly one signature, optionally deferring its decoding.
-    fn read_lazy(buf: &mut impl Buf) -> Result<Lazy<Self>, CodecError>;
-}
-
-impl<T: CodecFixed<Cfg = ()>> AttestationSignature for T {
-    fn read_lazy(buf: &mut impl Buf) -> Result<Lazy<Self>, CodecError> {
-        Lazy::read(buf)
     }
 }
 
@@ -202,7 +187,7 @@ impl<S: Scheme> Read for Attestation<S> {
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let signer = Participant::read(reader)?;
-        let signature = S::Signature::read_lazy(reader)?;
+        let signature = Lazy::read(reader)?;
 
         Ok(Self { signer, signature })
     }
@@ -419,7 +404,7 @@ pub trait Roster: Verifier {
 /// provided defaults to take advantage of scheme-specific batching strategies.
 pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
-    type Signature: Clone + Debug + Eq + Hash + Send + Sync + AttestationSignature;
+    type Signature: Clone + Debug + Eq + Hash + CodecShared<Cfg = ()> + MaxEncodeSize + ReadSize;
 
     /// Signs a subject. Returns `None` if there is no signing key available.
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
