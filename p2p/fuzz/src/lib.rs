@@ -1,6 +1,6 @@
 use arbitrary::Arbitrary;
 use commonware_codec::codec::FixedSize;
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer, ed25519};
 use commonware_p2p::{
     Address, AddressableManager as _, Blocker, Channel, Manager as _, Receiver, Recipients, Sender,
     authenticated::{
@@ -15,7 +15,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Entry as _, SakeCupsSuite,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{
     NZU32, NZUsize, TryCollect,
@@ -130,22 +130,19 @@ impl<'a> Arbitrary<'a> for FuzzInput {
 
 /// Builds the handshake of a peer that holds only `signer`.
 fn handshake(signer: &ed25519::PrivateKey) -> Cups<Sake<ed25519::PublicKey>, ChaCha20Poly1305> {
-    Cups::new(
-        Sake::new(
-            signer.public_key(),
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
-        .with(signer.clone(), sake::X25519),
-    )
+    Cups::new(Sake::new(
+        Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ))
 }
 
 /// Returns the entry every fuzzed peer registers its sets under: Ed25519 names at SAKE V1 and
 /// CUPS V1.
-fn legacy(
+fn keyed_entry(
     signer: &ed25519::PrivateKey,
 ) -> cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>> {
-    handshake(signer).keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+    handshake(signer).keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1)
 }
 
 /// Information about a peer in the network.
@@ -252,7 +249,7 @@ impl NetworkScheme for Discovery {
             vec![(
                 peer.topo.peers[0].public_key.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer.topo.base_port).into(),
-                legacy(&peer.info.signer).suite(&()),
+                keyed_entry(&peer.info.signer).suite(&()),
             )]
         } else {
             Vec::new()
@@ -291,7 +288,7 @@ impl NetworkScheme for Discovery {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
+            oracle.track(index as u64, keyed_entry(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -320,7 +317,7 @@ impl NetworkScheme for Discovery {
             .map(|&id| topo.peers[id as usize].public_key.clone())
             .try_collect()
             .expect("public keys are unique");
-        let _ = oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_pks));
+        let _ = oracle.track(index, keyed_entry(&topo.peers[0].signer).peers(peer_pks));
     }
 }
 
@@ -370,7 +367,7 @@ impl NetworkScheme for Lookup {
         for index in 0..peer.topo.tracked_peer_sets.get() {
             oracle.track(
                 index as u64,
-                legacy(&peer.info.signer).peers(
+                keyed_entry(&peer.info.signer).peers(
                     Map::<_, Address>::try_from(peer_list.clone()).expect("public keys are unique"),
                 ),
             );
@@ -385,7 +382,7 @@ impl NetworkScheme for Lookup {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
+            oracle.track(index as u64, keyed_entry(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -417,7 +414,7 @@ impl NetworkScheme for Lookup {
             })
             .try_collect()
             .expect("public keys are unique");
-        oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_list));
+        oracle.track(index, keyed_entry(&topo.peers[0].signer).peers(peer_list));
     }
 }
 

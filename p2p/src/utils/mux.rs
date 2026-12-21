@@ -252,7 +252,7 @@ pub struct SubSender<S: Sender> {
 
 impl<S: Sender> LimitedSender for SubSender<S> {
     type Name = S::Name;
-    type Checked<'a> = CheckedGlobalSender<'a, S>;
+    type Checked<'a> = CheckedSubSender<'a, S>;
 
     fn check(
         &mut self,
@@ -306,7 +306,14 @@ impl<N: Array> Drop for SubReceiver<N> {
     }
 }
 
-/// Sender that can send messages over any sub [Channel].
+/// Sends on an explicit subchannel. Use [MuxHandle::register] for a generic [Sender].
+///
+/// ```compile_fail
+/// use commonware_p2p::{Sender, utils::mux::GlobalSender};
+/// fn unbound<S: Sender>(sender: GlobalSender<S>) -> impl Sender {
+///     sender
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct GlobalSender<S: Sender> {
     inner: S,
@@ -331,40 +338,45 @@ impl<S: Sender> GlobalSender<S> {
             |checked| checked.with_subchannel(subchannel).send(payload, priority),
         )
     }
-}
 
-impl<S: Sender> LimitedSender for GlobalSender<S> {
-    type Name = S::Name;
-    type Checked<'a> = CheckedGlobalSender<'a, S>;
-
-    fn check(
+    /// Spend the recipients' quota once. Select a subchannel before sending.
+    pub fn check(
         &mut self,
-        recipients: Recipients<Self::Name>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
+        recipients: Recipients<S::Name>,
+    ) -> Result<CheckedGlobalSender<'_, S>, SystemTime> {
         self.inner
             .check(recipients)
-            .map(|checked| CheckedGlobalSender {
-                subchannel: None,
-                inner: checked,
-            })
+            .map(|inner| CheckedGlobalSender { inner })
     }
 }
 
-/// A checked sender for a [GlobalSender].
+/// Recipients checked by a [GlobalSender] before choosing a subchannel.
 pub struct CheckedGlobalSender<'a, S: Sender> {
-    subchannel: Option<Channel>,
     inner: S::Checked<'a>,
 }
 
 impl<'a, S: Sender> CheckedGlobalSender<'a, S> {
-    /// Set the subchannel for this sender.
-    pub const fn with_subchannel(mut self, subchannel: Channel) -> Self {
-        self.subchannel = Some(subchannel);
-        self
+    /// Returns the recipients retained by the check.
+    pub fn recipients(&self) -> Vec<S::Name> {
+        self.inner.recipients()
+    }
+
+    /// Bind the subchannel without charging the recipients again.
+    pub fn with_subchannel(self, subchannel: Channel) -> CheckedSubSender<'a, S> {
+        CheckedSubSender {
+            subchannel,
+            inner: self.inner,
+        }
     }
 }
 
-impl<'a, S: Sender> CheckedSender for CheckedGlobalSender<'a, S> {
+/// A checked send bound to one subchannel.
+pub struct CheckedSubSender<'a, S: Sender> {
+    subchannel: Channel,
+    inner: S::Checked<'a>,
+}
+
+impl<S: Sender> CheckedSender for CheckedSubSender<'_, S> {
     type Name = S::Name;
 
     fn recipients(&self) -> Vec<Self::Name> {
@@ -372,7 +384,7 @@ impl<'a, S: Sender> CheckedSender for CheckedGlobalSender<'a, S> {
     }
 
     fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
-        let subchannel = UInt(self.subchannel.expect("subchannel not set"));
+        let subchannel = UInt(self.subchannel);
         let mut message = message.into();
         message.prepend(subchannel.encode().into());
         self.inner.send(message, priority)
@@ -537,6 +549,7 @@ mod tests {
     use commonware_macros::{select, test_traced};
     use commonware_runtime::{Clock as _, IoBuf, Quota, Runner, Supervisor as _, deterministic};
     use commonware_utils::{NZU32, NZUsize, Widen, ordered::Set, probability};
+    use rstest::rstest;
     use std::time::{Duration, SystemTime};
 
     const LINK: Link = Link {
@@ -794,9 +807,10 @@ mod tests {
         });
     }
 
+    /// A subchannel routes both direct sends and sends to a filtered set of peers.
     #[test]
     fn test_basic_routing() {
-        // Can register a subchannel and send messages to it.
+        // Connect two peers on the same subchannel.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let mut oracle = start_network(context.child("network"));
@@ -808,12 +822,21 @@ mod tests {
             let (_, mut sub_rx1) = handle1.register(7).await.unwrap();
             let (mut sub_tx2, _) = handle2.register(7).await.unwrap();
 
-            // Send and receive
+            // A direct send reaches the registered receiver.
             let payload = IoBuf::from(b"hello");
             let _ = sub_tx2.send(Recipients::One(pk1.clone()), payload.clone(), false);
             let (from, bytes) = sub_rx1.recv().await.unwrap();
             assert_eq!(from, pk2);
             assert_eq!(bytes, payload);
+
+            // The subchannel forwards the exclusion to the underlying sender.
+            let excluded = sub_tx2.check(Recipients::AllBut(pk1.clone())).unwrap();
+            assert!(excluded.recipients().is_empty());
+            assert!(excluded.send(b"excluded", false).accepted());
+            let checked = sub_tx2.check(Recipients::AllBut(pk(2))).unwrap();
+            assert_eq!(checked.recipients(), vec![pk1]);
+            assert!(checked.send(payload.clone(), false).accepted());
+            assert_eq!(sub_rx1.recv().await.unwrap(), (pk2, payload));
         });
     }
 
@@ -975,10 +998,13 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_backup_for_unregistered_subchannel_response() {
-        // Messages are forwarded to the backup channel if the subchannel they are for
-        // is not registered.
+    /// A reply to a backup message uses the request's subchannel in both send paths.
+    #[rstest]
+    // The caller supplies the subchannel with the message.
+    #[case::direct(false)]
+    // The caller checks quota before binding the subchannel.
+    #[case::checked(true)]
+    fn test_backup_for_unregistered_subchannel_response(#[case] check_first: bool) {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let mut oracle = start_network(context.child("network"));
@@ -999,9 +1025,15 @@ mod tests {
             let (subchannel, (from, _)) = backup2.recv().await.unwrap();
             assert_eq!(subchannel, 1);
             assert_eq!(from, pk1);
-            let checked = global_sender2.check(Recipients::One(pk1.clone())).unwrap();
-            assert_eq!(checked.recipients(), vec![pk1]);
-            checked.with_subchannel(subchannel).send(b"TEST", true);
+            let recipients = Recipients::One(from);
+            let sent = if check_first {
+                let checked = global_sender2.check(recipients).unwrap();
+                assert_eq!(checked.recipients(), vec![pk1]);
+                checked.with_subchannel(subchannel).send(b"TEST", true)
+            } else {
+                global_sender2.send(subchannel, recipients, b"TEST", true)
+            };
+            assert!(sent.accepted());
 
             // Receive the response with pk1's receiver.
             let (from, bytes) = rx1.recv().await.unwrap();

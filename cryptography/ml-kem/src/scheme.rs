@@ -220,7 +220,7 @@ variant!(
 );
 
 // The variants on the implementation of this crate, which `native` exports.
-commonware_macros::stability_scope!(WIP {
+commonware_macros::stability_scope!(ALPHA {
     pub(crate) mod native {
         use super::*;
 
@@ -613,7 +613,7 @@ mod tests {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     variant_tests!(aws_lc, MlKem512, MlKem768, MlKem1024);
-    commonware_macros::stability_scope!(WIP {
+    commonware_macros::stability_scope!(ALPHA {
         variant_tests!(
             native,
             crate::native::MlKem512,

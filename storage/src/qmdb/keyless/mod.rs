@@ -99,8 +99,8 @@ pub struct Config<J, S: Strategy> {
     /// Configuration for the operations log journal.
     pub log: J,
 
-    /// Tasks that initialization spawns to scan the log at once. With 1, initialization spawns
-    /// nothing, and the calling task scans the log while the strategy hashes it.
+    /// Tasks that hash stored operations during initialization. With 1, the caller hashes
+    /// each batch of leaves while the strategy hashes the previous batch's parents.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -112,9 +112,16 @@ pub(crate) mod tests {
         merkle::Location,
         qmdb::{
             Error, ProofExt as _,
-            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
+            sync::{
+                Request, Source as _,
+                source::tests::{
+                    assert_serves_after_prune, assert_snapshot_serves, serve_encoded,
+                    snapshot_requests,
+                },
+            },
         },
     };
+    use commonware_codec::Encode as _;
     use commonware_cryptography::Sha256;
     use commonware_macros::boxed;
     use commonware_parallel::Strategy;
@@ -607,12 +614,41 @@ pub(crate) mod tests {
         let expected = serve_encoded(&db, &requests).await;
         let (db, snapshot) = db.snapshot().await.unwrap();
 
+        // Advance the floor to the first operation after the old commit.
         let db = append(db, 20..40, latest).await;
         let db = db.commit().await.unwrap();
         let boundary = db.sync_boundary();
+        let size = db.bounds().end;
+
+        // The old commit is still readable both at its own size and at the new tip.
+        let start = latest - 1;
+        let pruned = [
+            Request::Boundary {
+                size: latest,
+                start,
+            },
+            Request::Operations {
+                size,
+                start,
+                max_ops: NZU64!(1),
+            },
+        ];
+        for request in pruned {
+            db.serve(request).await.unwrap();
+        }
+        let retained = Request::Boundary {
+            size,
+            start: boundary,
+        };
+        let proof = db.serve(retained).await.unwrap().0.encode();
+
+        // Only the earlier snapshot can still serve the old commit after pruning.
         let db = db.prune(boundary).await.unwrap();
-        assert!(db.bounds().start > Location::new(4));
+        assert_eq!(db.bounds().start, latest);
         assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+        let (db, fresh) = db.snapshot().await.unwrap();
+        assert_serves_after_prune(&db, &pruned, retained, &proof).await;
+        assert_serves_after_prune(&fresh, &pruned, retained, &proof).await;
 
         db.destroy().await.unwrap();
     }
@@ -3276,16 +3312,11 @@ pub(crate) mod tests {
         assert_eq!(db.inactivity_floor(), commit_loc);
         let root_after_commit = db.root();
 
-        // Prune at the floor, the maximum prune allowed under the invariant. Pruning is
-        // blob-aligned, so `bounds.start` may not physically advance all the way to `commit_loc`.
-        // What matters semantically is that the floor has authorized pruning of everything below
-        // the commit and that any further prune is rejected.
+        // Prune at the floor, the maximum prune allowed. The floor authorizes pruning everything
+        // below the commit, and any further prune is rejected.
         let db = db.prune(commit_loc).await.unwrap();
         let bounds = db.bounds();
-        assert!(
-            bounds.start <= commit_loc,
-            "prune must not advance bounds.start past the floor"
-        );
+        assert_eq!(bounds.start, commit_loc);
         assert_eq!(bounds.end, commit_loc + 1);
 
         // The commit op remains readable; its metadata is intact.

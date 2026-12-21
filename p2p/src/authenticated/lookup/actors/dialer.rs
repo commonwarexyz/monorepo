@@ -239,20 +239,16 @@ mod tests {
     use crate::authenticated::{
         dialing::Dialable,
         lookup::actors::tracker::{Metadata, ingress::Releaser},
+        stream::test_upgrader,
     };
     use commonware_actor::mailbox;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer as _,
+        Blake3, Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::select;
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
-    use commonware_stream::{
-        SakeCupsSuite,
-        cups::{self, Cups},
-        sake::{self, Sake},
-        utils::Timeout,
-    };
+    use commonware_stream::{SakeCupsSuite, cups, sake, utils::Timeout};
     use commonware_utils::{NZDuration, NZUsize};
     use std::{
         net::{Ipv4Addr, SocketAddr},
@@ -279,14 +275,7 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(
-                                Sake::new(
-                                    signer.public_key(),
-                                    Duration::from_secs(5),
-                                    Duration::from_secs(10),
-                                )
-                                .with(signer, sake::X25519),
-                            ),
+                            test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10)),
                             NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",
@@ -318,9 +307,9 @@ mod tests {
                 ingress,
                 Pair {
                     own: None,
-                    peer: SakeCupsSuite::keyed::<PublicKey, _>(
+                    peer: SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                 },
@@ -356,14 +345,7 @@ mod tests {
             let dialer_cfg = Config {
                 stream: Arc::new(StreamConfig::new(
                     Timeout::new(
-                        Cups::<_, ChaCha20Poly1305>::new(
-                            Sake::new(
-                                signer.public_key(),
-                                Duration::from_secs(5),
-                                Duration::from_secs(10),
-                            )
-                            .with(signer, sake::X25519),
-                        ),
+                        test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10)),
                         NZDuration!(Duration::from_secs(5)),
                     ),
                     b"test",
@@ -423,9 +405,9 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let metadata = Metadata::Dialer(name);
@@ -462,14 +444,7 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(
-                                Sake::new(
-                                    signer.public_key(),
-                                    Duration::from_secs(5),
-                                    Duration::from_secs(10),
-                                )
-                                .with(signer, sake::X25519),
-                            ),
+                            test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10)),
                             NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",
@@ -537,14 +512,7 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(
-                                Sake::new(
-                                    signer.public_key(),
-                                    Duration::from_secs(5),
-                                    Duration::from_secs(10),
-                                )
-                                .with(signer, sake::X25519),
-                            ),
+                            test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10)),
                             NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",
@@ -598,9 +566,9 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let metadata = Metadata::Dialer(name);
@@ -635,14 +603,7 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(
-                                Sake::new(
-                                    signer.public_key(),
-                                    Duration::from_secs(5),
-                                    Duration::from_secs(10),
-                                )
-                                .with(signer, sake::X25519),
-                            ),
+                            test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10)),
                             NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",
@@ -708,14 +669,7 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(
-                                Sake::new(
-                                    signer.public_key(),
-                                    Duration::from_secs(5),
-                                    Duration::from_secs(10),
-                                )
-                                .with(signer, sake::X25519),
-                            ),
+                            test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10)),
                             NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",

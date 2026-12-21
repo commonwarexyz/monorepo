@@ -2,7 +2,10 @@ use super::Config;
 use crate::{
     journal::{
         Error,
-        segmented::variable::{Config as JConfig, Journal},
+        segmented::{
+            PrunedPrefix,
+            variable::{Config as JConfig, Journal},
+        },
     },
     rmap::RMap,
 };
@@ -11,7 +14,10 @@ use commonware_runtime::{
     BufMut, Metrics, ReadOptions, Storage,
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 use tracing::debug;
 
 /// Record stored in the `Cache`.
@@ -44,6 +50,19 @@ impl<V: CodecShared> Read for Record<V> {
     }
 }
 
+/// The journal bounds the input to one record, so the value can be skipped in place.
+struct RecordIndex(u64);
+
+impl Read for RecordIndex {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
+        let index = UInt::read(buf)?.into();
+        buf.advance(buf.remaining());
+        Ok(Self(index))
+    }
+}
+
 impl<V: CodecShared> EncodeSize for Record<V> {
     fn encode_size(&self) -> usize {
         UInt(self.index).encode_size() + self.value.encode_size()
@@ -66,9 +85,11 @@ struct Inner<E: Storage + Metrics, V: CodecShared> {
     journal: Journal<E, Record<V>>,
     pending: BTreeSet<u64>,
 
-    // Oldest allowed section to read from. This is updated when `prune` is called.
-    oldest_allowed: Option<u64>,
-    indices: BTreeMap<u64, u64>,
+    /// First allowed index, independent of the oldest section still on disk.
+    oldest_allowed: u64,
+    /// Retired byte ranges in the section containing `oldest_allowed`.
+    pruned: PrunedPrefix,
+    indices: BTreeMap<u64, Range<u64>>,
     intervals: RMap,
 
     items_tracked: Gauge,
@@ -81,6 +102,11 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
     /// Calculate the section for a given index.
     const fn section(&self, index: u64) -> u64 {
         (index / self.items_per_blob) * self.items_per_blob
+    }
+
+    /// The journal reports the encoded payload length without its varint prefix.
+    fn frame(offset: u64, len: u32) -> Range<u64> {
+        offset..offset + UInt(len).encode_size() as u64 + u64::from(len)
     }
 
     /// See [Cache::init].
@@ -100,24 +126,26 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         )
         .await?;
 
-        // Initialize keys and run corruption check
+        // The first full record checks the codec and compression settings. Compressed
+        // bytes can start with a valid index when read as an uncompressed record.
+        debug!("initializing cache");
         let mut indices = BTreeMap::new();
         let mut intervals = RMap::new();
-        let journal = {
-            debug!("initializing cache");
-            while let Some(result) = replay.next().await {
-                // Extract key from record
-                let (_, offset, _, data) = result?;
-
-                // Store index
-                indices.insert(data.index, offset);
-
-                // Store index in intervals
-                intervals.insert(data.index);
-            }
-            debug!(items = indices.len(), "cache initialized");
-            replay.finish()?
+        let mut insert = |index, offset, len| {
+            indices.insert(index, Self::frame(offset, len));
+            intervals.insert(index);
         };
+        if let Some((_, offset, len, record)) = replay.next().await.transpose()? {
+            insert(record.index, offset, len);
+        }
+
+        // Subsequent frames only contribute their index and stored byte range.
+        while let Some(result) = replay.next_as::<RecordIndex>(|_| &()).await {
+            let (_, offset, len, RecordIndex(index)) = result?;
+            insert(index, offset, len);
+        }
+        debug!(items = indices.len(), "cache initialized");
+        let journal = replay.finish()?;
 
         // Initialize metrics
         let items_tracked = context.gauge("items_tracked", "Number of items tracked");
@@ -131,7 +159,8 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
             items_per_blob: cfg.items_per_blob.get(),
             journal,
             pending: BTreeSet::new(),
-            oldest_allowed: None,
+            oldest_allowed: 0,
+            pruned: PrunedPrefix::default(),
             indices,
             intervals,
             items_tracked,
@@ -148,7 +177,7 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
 
         // Get index location
         let offset = match self.indices.get(&index) {
-            Some(offset) => *offset,
+            Some(frame) => frame.start,
             None => return Ok(None),
         };
 
@@ -184,48 +213,38 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
 
     /// See [Cache::prune].
     async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
-        // Update `min` to reflect section mask
-        let min = self.section(min);
-
-        // Check if min is less than last pruned
-        if let Some(oldest_allowed) = self.oldest_allowed
-            && min <= oldest_allowed
-        {
-            // We don't return an error in this case because the caller
-            // shouldn't be burdened with converting `min` to some section.
+        // Compare indices before rounding so the boundary can advance within a section.
+        if min <= self.oldest_allowed {
             return Ok(self);
         }
+
+        // Deleted sections need no further sync. Keep pending writes in the boundary section.
+        let start = self.section(min);
         debug!(min, "pruning cache");
-
-        // Prune journal
-        (self.journal, _) = self.journal.prune(min).await?;
-
-        // Remove pending writes (no need to call `sync` as we are pruning)
-        loop {
-            let next = match self.pending.iter().next() {
-                Some(section) if *section < min => *section,
-                _ => break,
-            };
-            self.pending.remove(&next);
+        if start > self.section(self.oldest_allowed) {
+            (self.journal, _) = self.journal.prune(start).await?;
+            self.pending = self.pending.split_off(&start);
+            self.pruned = PrunedPrefix::default();
         }
 
-        // Remove all indices that are less than min
-        loop {
-            let next = match self.indices.first_key_value() {
-                Some((index, _)) if *index < min => *index,
-                _ => break,
-            };
-            self.indices.remove(&next).unwrap();
+        // Remove every hidden index. Track retired bytes only in the section we keep.
+        while let Some(entry) = self.indices.first_entry()
+            && *entry.key() < min
+        {
+            let (index, frame) = entry.remove_entry();
+            if index >= start {
+                self.pruned.retire(frame);
+            }
         }
 
-        // Remove all intervals that are less than min
-        if min > 0 {
-            self.intervals.remove(0, min - 1);
+        // Out-of-order puts can leave live frames between retired ones. Evict only the prefix.
+        if self.pruned.end() > 0 {
+            self.journal.prune_prefix(start, self.pruned.end())?;
         }
 
-        // Update last pruned (to prevent reads from
-        // pruned sections)
-        self.oldest_allowed = Some(min);
+        // Use the exact boundary for gap queries and late puts.
+        self.intervals.remove(0, min - 1);
+        self.oldest_allowed = min;
         let _ = self.items_tracked.try_set(self.indices.len());
         Ok(self)
     }
@@ -233,7 +252,7 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
     /// See [Cache::put].
     async fn put(mut self: Box<Self>, index: u64, value: V) -> Result<(Box<Self>, bool), Error> {
         // A put below the prune floor is satisfied without storing
-        let oldest_allowed = self.oldest_allowed.unwrap_or(0);
+        let oldest_allowed = self.oldest_allowed;
         if index < oldest_allowed {
             debug!(index, oldest_allowed, "ignoring put below prune floor");
             return Ok((self, false));
@@ -247,11 +266,11 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         // Store item in journal
         let record = Record::new(index, value);
         let section = self.section(index);
-        let offset;
-        (self.journal, offset, _) = self.journal.append(section, &record).await?;
+        let (offset, len);
+        (self.journal, offset, len) = self.journal.append(section, &record).await?;
 
         // Store index
-        self.indices.insert(index, offset);
+        self.indices.insert(index, Self::frame(offset, len));
 
         // Add index to intervals
         self.intervals.insert(index);
@@ -296,8 +315,8 @@ impl<E: Storage + Metrics, V: CodecShared> std::fmt::Debug for Cache<E, V> {
 impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
     /// Initialize a new `Cache` instance.
     ///
-    /// The in-memory index for `Cache` is populated during this call
-    /// by replaying the journal.
+    /// Rebuilds the index from the journal. Only the first value is decoded on open.
+    /// Other value decoding errors surface on [Self::get].
     pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
@@ -330,10 +349,9 @@ impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
         self.0.has(index)
     }
 
-    /// Prune [Cache] to the provided `min`.
-    ///
-    /// If this is called with a min lower than the last pruned, nothing
-    /// will happen.
+    /// Hide indices below `min` and ignore subsequent puts there until restart.
+    /// The boundary never decreases. Only whole sections are deleted, so reopening can
+    /// expose earlier indices in the first retained section.
     pub async fn prune(mut self, min: u64) -> Result<Self, Error> {
         self.0 = self.0.prune(min).await?;
         Ok(self)
@@ -341,9 +359,8 @@ impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
 
     /// Store an item in the [Cache].
     ///
-    /// If the index already exists, put does nothing and returns. A put below the prune
-    /// floor is satisfied without storing: pruning declared that range obsolete, so nothing
-    /// is mutated and nothing below the floor is ever readable.
+    /// Puts at an occupied index or below the live prune boundary do nothing.
+    /// Reopening can expose an earlier value in a retained section.
     pub async fn put(mut self, index: u64, value: V) -> Result<Self, Error> {
         (self.0, _) = self.0.put(index, value).await?;
         Ok(self)
@@ -387,7 +404,125 @@ mod conformance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_runtime::deterministic::Context;
+    use crate::utils::codec::ReplayValue;
+    use commonware_macros::test_traced;
+    use commonware_runtime::{
+        Runner, Supervisor as _,
+        buffer::paged::CacheRef,
+        deterministic::{self, Context},
+    };
+    use commonware_utils::{NZU16, NZU64, NZUsize};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[rstest::rstest]
+    #[test_traced]
+    fn restart_reads_indexes_across_sections(#[values(None, Some(1))] compression: Option<u8>) {
+        deterministic::Runner::default().start(|context| async move {
+            // Write out of order across sections using multi-byte indexes and small pages.
+            let decodes = Arc::new(AtomicUsize::new(0));
+            let config = || Config {
+                partition: "index-replay".into(),
+                items_per_blob: NZU64!(128),
+                compression,
+                codec_config: decodes.clone(),
+                write_buffer: NZUsize!(256),
+                replay_buffer: NZUsize!(64),
+                page_cache: CacheRef::new(NZU16!(64), NZUsize!(4)),
+            };
+            let mut cache = Cache::init(context.child("seed"), config()).await.unwrap();
+            for index in [3, 1, 130, 128, 129] {
+                cache = cache.put(index, ReplayValue(index as u8)).await.unwrap();
+            }
+            drop(cache.sync().await.unwrap());
+
+            // Only the first record goes through the value decoder during recovery.
+            decodes.store(0, Ordering::Relaxed);
+            let cache = Cache::<_, ReplayValue>::init(context.child("reopen"), config())
+                .await
+                .unwrap();
+            assert_eq!(cache.first(), Some(1));
+            assert_eq!(cache.missing_items(127, 2), [127]);
+            assert_eq!(decodes.load(Ordering::Relaxed), 1);
+
+            // Prune within a section and read through the recovered frame offsets.
+            let cache = cache.prune(129).await.unwrap();
+            assert!(!cache.has(128));
+            for index in [129, 130] {
+                assert_eq!(cache.get(index).await.unwrap().unwrap().0, index as u8);
+            }
+            assert_eq!(decodes.load(Ordering::Relaxed), 3);
+        });
+    }
+
+    #[test_traced]
+    fn test_prune_out_of_order_frame_pages() {
+        deterministic::Runner::default().start(|context| async move {
+            // Two ten-byte frames per page, in a different order from their indices.
+            let cfg = Config {
+                partition: "frames".into(),
+                codec_config: (),
+                compression: None,
+                write_buffer: NZUsize!(128),
+                replay_buffer: NZUsize!(128),
+                items_per_blob: NZU64!(8),
+                page_cache: CacheRef::new(NZU16!(20), NZUsize!(10)),
+            };
+            let mut cache = Cache::<_, u64>::init(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+
+            // Warm all three pages so a miss after pruning demonstrates eviction.
+            for index in [1, 3, 2, 4, 5, 6] {
+                cache = cache.put(index, index).await.unwrap();
+            }
+            cache = cache.sync().await.unwrap();
+            for index in 1..=6 {
+                assert_eq!(cache.get(index).await.unwrap(), Some(index));
+            }
+
+            // A shared page stays hot until its last live frame is hidden.
+            cache = cache.prune(3).await.unwrap();
+            assert_eq!(cache.first(), Some(3));
+            assert!(!cache.has(2));
+            assert!(cache.0.journal.try_get_sync(0, 0).is_some());
+
+            // Hiding index 3 closes the gap before index 2. Index 4 keeps its page.
+            cache = cache.prune(4).await.unwrap();
+            assert!(cache.0.journal.try_get_sync(0, 0).is_none());
+            assert!(cache.0.journal.try_get_sync(0, 30).is_some());
+            cache = cache.prune(5).await.unwrap();
+            assert!(cache.0.journal.try_get_sync(0, 20).is_none());
+            assert!(cache.0.journal.try_get_sync(0, 40).is_some());
+
+            // Empty the live range. A lower request cannot make a late put visible.
+            cache = cache.prune(7).await.unwrap();
+            cache = cache.prune(1).await.unwrap();
+            cache = cache.put(0, 90).await.unwrap();
+            assert_eq!(cache.first(), None);
+
+            // Append at the boundary, then delete the first section with a write pending in each.
+            cache = cache.put(7, 70).await.unwrap();
+            cache = cache.put(8, 80).await.unwrap();
+            cache = cache.prune(8).await.unwrap();
+            assert_eq!(cache.first(), Some(8));
+
+            // A partial prune keeps the second section's pending writes for sync and replay.
+            cache = cache.put(9, 90).await.unwrap();
+            cache = cache.prune(9).await.unwrap();
+            cache.sync().await.unwrap();
+
+            // Reopening restores index 8 from the retained section.
+            let cache = Cache::<_, u64>::init(context.child("reopen"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(cache.first(), Some(8));
+            assert_eq!(cache.get(8).await.unwrap(), Some(80));
+            assert_eq!(cache.get(9).await.unwrap(), Some(90));
+        });
+    }
 
     type TestCache = Cache<Context, u64>;
 

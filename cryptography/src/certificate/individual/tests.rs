@@ -1,0 +1,1220 @@
+//! Shared tests for schemes that retain individual signatures.
+
+/// Generates the tests every individual certificate scheme shares, in the invoking test module.
+///
+/// Prefix with `batch,` for a scheme that batch-verifies signatures. `$impl_certificate` is the
+/// path to the scheme's macro from the invoking crate's root. `$private_key` is the signing key
+/// type the tests use. The optional `$variant` is the extra type parameter of the scheme's
+/// `Certificate` and `Scheme`. The invoking module must be a child of the scheme's module.
+///
+/// A scheme in another crate reaches the tests through this crate's `mocks` feature.
+#[doc(hidden)]
+#[macro_export]
+#[allow(
+    clippy::crate_in_macro_def,
+    reason = "The scheme macro path starts at the invoking crate's root."
+)]
+macro_rules! certificate_tests {
+    (batch, $($impl_certificate:ident)::+, $private_key:ty $(, $variant:ty)?) => {
+        $crate::certificate::individual::certificate_tests!(
+            @impl batch,
+            ($($impl_certificate)::+),
+            $private_key
+            $(, $variant)?
+        );
+    };
+    ($($impl_certificate:ident)::+, $private_key:ty $(, $variant:ty)?) => {
+        $crate::certificate::individual::certificate_tests!(
+            @impl single,
+            ($($impl_certificate)::+),
+            $private_key
+            $(, $variant)?
+        );
+    };
+    (@batchable_test single) => {
+        #[test]
+        fn test_is_not_batchable() {
+            assert!(!TestScheme::is_batchable());
+        }
+    };
+    (@batchable_test batch) => {
+        #[test]
+        fn test_is_batchable() {
+            assert!(TestScheme::is_batchable());
+        }
+    };
+    (@verify_certificates_test single) => {
+        /// Each certificate is verified once and gets its own result.
+        #[test]
+        fn test_verify_certificates_verifies_each_once() {
+            let (verified, calls) = run_verify_certificates_with_one_invalid();
+            assert_eq!(verified, [true, false, true, true]);
+            assert_eq!(calls, 4);
+        }
+    };
+    (@verify_certificates_test batch) => {
+        /// A batch with one invalid certificate isolates it.
+        #[test]
+        fn test_verify_certificates_isolates_invalid() {
+            let (verified, calls) = run_verify_certificates_with_one_invalid();
+            assert_eq!(verified, [true, false, true, true]);
+
+            // A failed batch is checked again in parts.
+            assert!(calls > verified.len());
+        }
+    };
+    (@impl $mode:ident, ($($impl_certificate:ident)::+), $private_key:ty $(, $variant:ty)?) => {
+        use $crate::{
+            Signer as _,
+            certificate::{
+                AssemblyError, Attestation, Bundler as _, Membership, Roster as _, Scheme as _,
+                Signers, Subject, UnboundedCodec, Verifier as _, individual::Generic,
+            },
+            sha256::Digest as Sha256Digest,
+        };
+        use bytes::Bytes;
+        use commonware_codec::{
+            Decode, Encode, EncodeSize as _, types::lazy::Lazy, varint::MAX_U32_VARINT_SIZE,
+        };
+        use commonware_math::algebra::Random;
+        use commonware_parallel::Sequential;
+        use commonware_utils::{
+            Faults, N3f1, Participant, TryCollect, Widen, non_empty,
+            ordered::{BiMap, Quorum as _, Set},
+            test_rng,
+        };
+        use rand_core::CryptoRng;
+        use scheme::Scheme;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        const NAMESPACE: &[u8] = b"test-individual";
+        const MESSAGE: &[u8] = b"test message";
+
+        type PrivateKey = $private_key;
+        type PublicKey = <PrivateKey as $crate::Signer>::PublicKey;
+        type Certificate = super::Certificate$(<$variant>)?;
+        type TestScheme = Scheme<PublicKey $(, $variant)?>;
+
+        /// Test context type for generic scheme tests.
+        #[derive(Clone, Debug)]
+        pub struct TestSubject {
+            pub message: Bytes,
+        }
+
+        impl Subject for TestSubject {
+            type Namespace = Vec<u8>;
+
+            fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
+                derived.as_ref()
+            }
+
+            fn message(&self) -> Bytes {
+                self.message.clone()
+            }
+        }
+
+        // Use the macro to generate the test scheme. The tests build schemes from keys of their
+        // own, so its fixture goes unused.
+        #[allow(dead_code)]
+        mod scheme {
+            use super::TestSubject;
+            use commonware_utils::N3f1;
+
+            crate::$($impl_certificate)::+!(TestSubject, Vec<u8>, N3f1);
+        }
+
+        const fn subject() -> TestSubject {
+            TestSubject {
+                message: Bytes::from_static(MESSAGE),
+            }
+        }
+
+        fn sign_all(schemes: &[TestScheme]) -> Vec<Attestation<TestScheme>> {
+            schemes
+                .iter()
+                .map(|s| s.sign::<Sha256Digest>(subject()).unwrap())
+                .collect()
+        }
+
+        /// Returns `n` signing keys and the participants they form.
+        fn setup_keys(
+            rng: &mut impl CryptoRng,
+            n: u32,
+        ) -> (Vec<PrivateKey>, BiMap<PublicKey, PublicKey>) {
+            let private_keys: Vec<_> = (0..n).map(|_| PrivateKey::random(&mut *rng)).collect();
+
+            // The signing keys double as identity keys.
+            let participants = BiMap::from(
+                private_keys
+                    .iter()
+                    .map($crate::Signer::public_key)
+                    .try_collect::<Set<_>>()
+                    .unwrap(),
+            );
+
+            (private_keys, participants)
+        }
+
+        fn setup_signers(rng: &mut impl CryptoRng, n: u32) -> (Vec<TestScheme>, TestScheme) {
+            let (private_keys, participants) = setup_keys(rng, n);
+
+            let signers = private_keys
+                .into_iter()
+                .map(|sk| Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
+                .collect();
+
+            let verifier = Scheme::verifier(NAMESPACE, participants);
+
+            (signers, verifier)
+        }
+
+        /// A member reports its membership, cannot sign, and verifies a quorum certificate, while a
+        /// key outside the committee yields no member.
+        #[test]
+        fn test_member_reports_membership_without_signing() {
+            let mut rng = test_rng();
+            let (private_keys, participants) = setup_keys(&mut rng, 4);
+            let schemes: Vec<_> = private_keys
+                .into_iter()
+                .map(|sk| Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
+                .collect();
+            let verifier = Scheme::verifier(NAMESPACE, participants.clone());
+
+            // A key outside the committee yields no member.
+            let outsider = PrivateKey::random(&mut rng).public_key();
+            assert!(Scheme::member(NAMESPACE, participants.clone(), &outsider).is_none());
+
+            // A member reports its membership but cannot sign. Verifiers report no membership, and
+            // each signer reports the index it signs at.
+            let index = Participant::new(2);
+            let key = participants.keys().key(index).unwrap().clone();
+            let member = Scheme::member(NAMESPACE, participants, &key).unwrap();
+            assert_eq!(member.me(), Some(Membership::Member(index)));
+            assert_eq!(member.me().unwrap().signer(), None);
+            assert!(member.sign::<Sha256Digest>(subject()).is_none());
+            assert_eq!(verifier.me(), None);
+            for scheme in &schemes {
+                let Some(Membership::Signer(signer)) = scheme.me() else {
+                    panic!("signer must report signing membership");
+                };
+                let attestation = scheme.sign::<Sha256Digest>(subject()).unwrap();
+                assert_eq!(attestation.signer, signer);
+            }
+
+            // A member verifies a certificate assembled by a quorum of signers.
+            let quorum: usize = Widen::widen(N3f1::quorum(schemes.len()));
+            let attestations = sign_all(&schemes[..quorum]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+            assert!(member.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &certificate,
+                &Sequential,
+            ));
+        }
+
+        /// A member is looked up by its identity key, so each identity key yields a member at its
+        /// position and no signing key yields a member.
+        #[test]
+        fn test_member_uses_identity_keys() {
+            let mut rng = test_rng();
+
+            // Build a committee whose signing keys differ from its identity keys.
+            let (_, verifier) = setup_signers(&mut rng, 4);
+            let identities = verifier.participants().clone();
+            let signing_keys: Vec<_> = (0..identities.len())
+                .map(|_| PrivateKey::random(&mut rng).public_key())
+                .collect();
+            let participants: BiMap<PublicKey, PublicKey> = identities
+                .iter()
+                .cloned()
+                .zip(signing_keys.iter().cloned())
+                .try_collect()
+                .unwrap();
+
+            // Each identity key yields a member at its position.
+            for (position, identity) in identities.iter().enumerate() {
+                let member = Scheme::member(NAMESPACE, participants.clone(), identity).unwrap();
+                assert_eq!(
+                    member.me(),
+                    Some(Membership::Member(Participant::from_usize(position)))
+                );
+            }
+
+            // No signing key yields a member.
+            for signing_key in &signing_keys {
+                assert!(Scheme::member(NAMESPACE, participants.clone(), signing_key).is_none());
+            }
+        }
+
+        // The counting scheme built inside this test uses only its signer and verifier
+        // constructors.
+        #[allow(dead_code)]
+        #[test]
+        fn test_optimistic_assemble_verifies_pending_once() {
+            /// Counts message preparation without changing the signed subject.
+            #[derive(Clone, Debug)]
+            pub struct CountingSubject {
+                message: Bytes,
+                calls: Arc<AtomicUsize>,
+            }
+
+            impl Subject for CountingSubject {
+                type Namespace = Vec<u8>;
+
+                fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
+                    derived
+                }
+
+                fn message(&self) -> Bytes {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    self.message.clone()
+                }
+            }
+
+            crate::$($impl_certificate)::+!(CountingSubject, Vec<u8>, N3f1);
+
+            let mut rng = test_rng();
+            let (private_keys, participants) = setup_keys(&mut rng, 5);
+            let mut schemes: Vec<_> = private_keys
+                .into_iter()
+                .map(|sk| Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
+                .collect();
+            schemes.sort_by_key(|scheme| scheme.me().unwrap().index());
+            let quorum = N3f1::quorum(schemes.len()) as usize;
+            let verifier = Scheme::verifier(NAMESPACE, participants);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let subject = CountingSubject {
+                message: Bytes::from_static(MESSAGE),
+                calls: Arc::clone(&calls),
+            };
+            let sign = |scheme: &Scheme<PublicKey $(, $variant)?>, message| {
+                scheme
+                    .sign::<Sha256Digest>(CountingSubject {
+                        message,
+                        calls: Arc::clone(&calls),
+                    })
+                    .unwrap()
+            };
+
+            // Retained votes have already passed verification for this exact
+            // configuration and subject before the final candidate arrives.
+            let prior = verifier.verify_attestations::<_, Sha256Digest, _>(
+                &mut rng,
+                subject.clone(),
+                schemes[..quorum - 1]
+                    .iter()
+                    .map(|scheme| sign(scheme, Bytes::from_static(MESSAGE))),
+                &Sequential,
+            );
+            assert!(prior.invalid.is_empty());
+            assert_eq!(prior.verified.len(), quorum - 1);
+
+            // A rejected candidate must verify the new vote once and return its
+            // signer without repeating certificate verification over retained votes.
+            let rejected = sign(
+                schemes.last().unwrap(),
+                Bytes::from_static(b"other subject"),
+            );
+            let invalid = rejected.signer;
+            calls.store(0, Ordering::Relaxed);
+            let result = verifier
+                .optimistic_assemble::<_, Sha256Digest, _, _>(
+                    &mut rng,
+                    subject.clone(),
+                    [rejected],
+                    &prior.verified,
+                    &Sequential,
+                )
+                .expect_err("invalid vote must be reported");
+            assert!(result.verified.is_empty());
+            assert_eq!(result.invalid, vec![invalid]);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+            // A fresh valid replacement completes the same retained quorum.
+            let replacement = sign(&schemes[quorum - 1], Bytes::from_static(MESSAGE));
+            let certificate = verifier
+                .optimistic_assemble::<_, Sha256Digest, _, _>(
+                    &mut rng,
+                    subject.clone(),
+                    [replacement.clone()],
+                    &prior.verified,
+                    &Sequential,
+                )
+                .ok()
+                .expect("valid replacement must certify");
+            assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject.clone(),
+                &certificate,
+                &Sequential,
+            ));
+
+            // A verified quorum can assemble without preparing the subject again.
+            let mut prior = prior.verified;
+            prior.push(replacement);
+            calls.store(0, Ordering::Relaxed);
+            let certificate = verifier
+                .optimistic_assemble::<_, Sha256Digest, _, _>(
+                    &mut rng,
+                    subject.clone(),
+                    [],
+                    &prior,
+                    &Sequential,
+                )
+                .ok()
+                .expect("verified quorum must certify");
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject.clone(),
+                &certificate,
+                &Sequential,
+            ));
+            assert!(!verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                CountingSubject {
+                    message: Bytes::from_static(b"other subject"),
+                    ..subject
+                },
+                &certificate,
+                &Sequential,
+            ));
+        }
+
+        #[test]
+        fn test_is_attributable() {
+            assert!(Generic::<PublicKey, PrivateKey, Vec<u8>>::is_attributable());
+            assert!(TestScheme::is_attributable());
+        }
+
+        $crate::certificate::individual::certificate_tests!(@batchable_test $mode);
+
+        #[test]
+        fn test_sign_vote_roundtrip() {
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 4);
+            let scheme = &schemes[0];
+
+            let attestation = scheme.sign::<Sha256Digest>(subject()).unwrap();
+            assert!(scheme.verify_attestation::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &attestation,
+                &Sequential,
+            ));
+        }
+
+        #[test]
+        fn test_verifier_cannot_sign() {
+            let mut rng = test_rng();
+            let (_, verifier) = setup_signers(&mut rng, 4);
+            assert!(verifier.sign::<Sha256Digest>(subject()).is_none());
+        }
+
+        #[test]
+        fn test_verify_attestations_filters_invalid() {
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 5);
+            let quorum = N3f1::quorum(schemes.len()) as usize;
+
+            // All valid attestations pass verification.
+            let attestations = sign_all(&schemes[..quorum]);
+            let result = schemes[0].verify_attestations::<_, Sha256Digest, _>(
+                &mut rng,
+                subject(),
+                attestations.clone(),
+                &Sequential,
+            );
+            assert!(result.invalid.is_empty());
+            assert_eq!(result.verified, attestations);
+
+            // Corrupt one attestation's signer index.
+            let mut attestations_corrupted = attestations.clone();
+            attestations_corrupted[0].signer = Participant::new(999);
+            let result = schemes[0].verify_attestations::<_, Sha256Digest, _>(
+                &mut rng,
+                subject(),
+                attestations_corrupted,
+                &Sequential,
+            );
+            assert_eq!(result.invalid, vec![Participant::new(999)]);
+            assert_eq!(result.verified, attestations[1..]);
+
+            // Corrupt one attestation's signature and verify the exact invalid signer is reported.
+            let mut attestations_corrupted = attestations.clone();
+            let first_signer = attestations_corrupted[0].signer;
+            attestations_corrupted[0].signature = attestations_corrupted[1].signature.clone();
+            let result = schemes[0].verify_attestations::<_, Sha256Digest, _>(
+                &mut rng,
+                subject(),
+                attestations_corrupted,
+                &Sequential,
+            );
+            assert_eq!(result.invalid, vec![first_signer]);
+            assert_eq!(result.verified, attestations[1..]);
+
+            // A known signer whose signature does not decode is reported, and its neighbor
+            // verifies.
+            let mut attestations_malformed = attestations[..2].to_vec();
+            let malformed_signer = attestations_malformed[0].signer;
+            let mut truncated = Bytes::from_static(&[0u8]);
+            attestations_malformed[0].signature = Lazy::deferred(&mut truncated, ());
+            let result = schemes[0].verify_attestations::<_, Sha256Digest, _>(
+                &mut rng,
+                subject(),
+                attestations_malformed,
+                &Sequential,
+            );
+            assert_eq!(result.invalid, vec![malformed_signer]);
+            assert_eq!(result.verified, attestations[1..2]);
+
+            // One call with a valid vote, a vote signed with another signer's key, and a vote whose
+            // signature does not decode reports both invalid signers and keeps the valid vote.
+            let mut mixed = attestations[..3].to_vec();
+            let wrong_key = mixed[1].signer;
+            mixed[1].signature = attestations[3].signature.clone();
+            let malformed_signer = mixed[2].signer;
+            let mut truncated = Bytes::from_static(&[0u8]);
+            mixed[2].signature = Lazy::deferred(&mut truncated, ());
+            let result = schemes[0].verify_attestations::<_, Sha256Digest, _>(
+                &mut rng,
+                subject(),
+                mixed,
+                &Sequential,
+            );
+            let mut expected = vec![wrong_key, malformed_signer];
+            expected.sort();
+            assert_eq!(result.invalid, expected);
+            assert_eq!(result.verified, attestations[..1]);
+        }
+
+        #[test]
+        fn test_assemble_certificate() {
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 4);
+            let quorum = N3f1::quorum(schemes.len()) as usize;
+
+            // Assemble a certificate from a quorum of attestations.
+            let attestations = sign_all(&schemes[..quorum]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+
+            // Verify the certificate carries one signature per signer.
+            assert_eq!(certificate.signers().count(), quorum);
+            assert_eq!(certificate.signatures().len(), quorum);
+        }
+
+        #[test]
+        fn test_assemble_certificate_sorts_signers() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+
+            // Sort signer indices so attestations can be fed in reverse order.
+            let mut indexed: Vec<_> = (0..3)
+                .map(|i| (schemes[i].me().unwrap().index(), i))
+                .collect();
+            indexed.sort_by_key(|(idx, _)| *idx);
+
+            // Create attestations in reverse sorted order.
+            let attestations = vec![
+                schemes[indexed[2].1].sign::<Sha256Digest>(subject()).unwrap(),
+                schemes[indexed[1].1].sign::<Sha256Digest>(subject()).unwrap(),
+                schemes[indexed[0].1].sign::<Sha256Digest>(subject()).unwrap(),
+            ];
+
+            // The certificate encodes the bitmap followed by the bundle in signer order.
+            let bundle = schemes[0]
+                .bundle(non_empty![@attestations.iter().rev()])
+                .unwrap();
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+            assert_eq!(
+                certificate.encode(),
+                (certificate.signers().clone(), bundle).encode()
+            );
+
+            // Verify signers are sorted by signer index.
+            let expected: Vec<_> = indexed.iter().map(|(idx, _)| *idx).collect();
+            assert_eq!(certificate.signers().iter().collect::<Vec<_>>(), expected);
+            assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &certificate,
+                &Sequential,
+            ));
+        }
+
+        #[test]
+        fn test_verify_certificate() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+            let quorum = N3f1::quorum(schemes.len()) as usize;
+
+            let attestations = sign_all(&schemes[..quorum]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+
+            assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &certificate,
+                &Sequential,
+            ));
+        }
+
+        #[test]
+        fn test_verify_certificate_detects_corruption() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+            let quorum = N3f1::quorum(schemes.len()) as usize;
+
+            let attestations = sign_all(&schemes[..quorum]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+
+            // Valid certificate passes.
+            assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &certificate,
+                &Sequential,
+            ));
+
+            // Corrupted certificate fails.
+            let count = certificate.signatures().len();
+            for position in 0..count {
+                let mut signatures = certificate.signatures().to_vec();
+                signatures[position] = certificate.signatures()[(position + 1) % count].clone();
+                let corrupted = Certificate::new(certificate.signers().clone(), signatures);
+                assert!(
+                    !verifier.verify_certificate::<_, Sha256Digest>(
+                        &mut rng,
+                        subject(),
+                        &corrupted,
+                        &Sequential,
+                    ),
+                    "a certificate with signature {position} replaced must fail verification"
+                );
+            }
+
+            // The outside member's signature fails verification under any one signer.
+            let outsider = schemes[quorum]
+                .sign::<Sha256Digest>(subject())
+                .unwrap()
+                .signature;
+            for position in 0..count {
+                let mut signatures = certificate.signatures().to_vec();
+                signatures[position] = outsider.clone();
+                let corrupted = Certificate::new(certificate.signers().clone(), signatures);
+                assert!(
+                    !verifier.verify_certificate::<_, Sha256Digest>(
+                        &mut rng,
+                        subject(),
+                        &corrupted,
+                        &Sequential,
+                    ),
+                    "a certificate with the outsider's signature at {position} must fail \
+                     verification"
+                );
+            }
+        }
+
+        #[test]
+        fn test_certificate_codec_roundtrip() {
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 4);
+            let quorum = N3f1::quorum(schemes.len()) as usize;
+
+            // Assemble and encode a certificate within the size bound.
+            let attestations = sign_all(&schemes[..quorum]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+            let encoded = certificate.encode();
+            assert!(
+                encoded.len()
+                    <= TestScheme::max_certificate_size(u32::try_from(schemes.len()).unwrap())
+            );
+
+            // Decode and verify roundtrip equality.
+            let decoded = Certificate::decode_cfg(encoded.clone(), &schemes.len())
+                .expect("decode certificate");
+
+            // Clones share both assembled and lazily decoded payloads.
+            for original in [&certificate, &decoded] {
+                let clone = original.clone();
+                assert!(core::ptr::eq(original.signers(), clone.signers()));
+                assert!(core::ptr::eq(original.signatures(), clone.signatures()));
+            }
+            assert_eq!(decoded, certificate);
+
+            // The storage configuration, named on the type or through the trait, reads it too.
+            for cfg in [
+                TestScheme::certificate_codec_config_unbounded(),
+                <TestScheme as UnboundedCodec>::certificate_codec_config_unbounded(),
+            ] {
+                let decoded = Certificate::decode_cfg(encoded.clone(), &cfg)
+                    .expect("decode certificate");
+                assert_eq!(decoded, certificate);
+            }
+        }
+
+        #[test]
+        fn test_max_certificate_size() {
+            // The bound reserves the signature-list prefix at its type's maximum width.
+            // Every signature has the same encoded size, so one real signature replicated across
+            // 128 signers exercises the two-byte varint boundary without 128 keygens and signs.
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 1);
+            let signature = schemes[0]
+                .sign::<Sha256Digest>(subject())
+                .unwrap()
+                .signature;
+            let count = 128usize;
+            let signers = Signers::new(
+                u32::try_from(count).unwrap(),
+                (0..count).map(|i| Participant::new(u32::try_from(i).unwrap())),
+            )
+            .unwrap();
+            let certificate = Certificate::new(signers, vec![signature; count]);
+            let prefix_slack = MAX_U32_VARINT_SIZE - count.encode_size();
+            assert_eq!(
+                certificate.encode().len() + prefix_slack,
+                TestScheme::max_certificate_size(u32::try_from(count).unwrap())
+            );
+        }
+
+        #[test]
+        fn test_certificate_rejects_sub_quorum() {
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 4);
+            let expected = N3f1::quorum(schemes.len());
+            let found = expected - 1;
+            let found_count = usize::try_from(found).expect("quorum exceeds usize::MAX");
+
+            let attestations = sign_all(&schemes[..found_count]);
+            assert_eq!(
+                schemes[0].assemble(non_empty![@attestations], &Sequential),
+                Err(AssemblyError::InsufficientAttestations(expected, found))
+            );
+        }
+
+        #[test]
+        fn test_certificate_rejects_invalid_signer() {
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 4);
+            let quorum =
+                usize::try_from(N3f1::quorum(schemes.len())).expect("quorum exceeds usize::MAX");
+            let mut attestations = sign_all(&schemes[..quorum]);
+
+            // Corrupt signer index to be out of range.
+            let unknown = Participant::new(999);
+            attestations[0].signer = unknown;
+
+            assert_eq!(
+                schemes[0].assemble(non_empty![@attestations], &Sequential),
+                Err(AssemblyError::UnknownSigner(unknown))
+            );
+        }
+
+        #[test]
+        fn test_assemble_certificate_rejects_malformed_signature() {
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 4);
+            let quorum =
+                usize::try_from(N3f1::quorum(schemes.len())).expect("quorum exceeds usize::MAX");
+            let mut attestations = sign_all(&schemes[..quorum]);
+
+            // Replace the first signature with truncated bytes.
+            let malformed_signer = attestations[0].signer;
+            let mut truncated = Bytes::from_static(&[0u8]);
+            attestations[0].signature = Lazy::deferred(&mut truncated, ());
+
+            assert_eq!(
+                schemes[0].assemble(non_empty![@attestations], &Sequential),
+                Err(AssemblyError::MalformedSignature(malformed_signer))
+            );
+        }
+
+        #[test]
+        fn test_verify_certificate_rejects_sub_quorum() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+            let participants_len = schemes.len();
+
+            let attestations = sign_all(&schemes[..3]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+
+            // Artificially truncate to below quorum.
+            let mut signers: Vec<Participant> = certificate.signers().iter().collect();
+            signers.pop();
+            let signers = Signers::new(participants_len.try_into().unwrap(), signers).unwrap();
+            let mut signatures = certificate.signatures().to_vec();
+            signatures.pop();
+            let certificate = Certificate::new(signers, signatures);
+
+            assert!(!verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &certificate,
+                &Sequential,
+            ));
+        }
+
+        #[test]
+        fn test_verify_certificate_rejects_mismatched_signature_count() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+
+            let attestations = sign_all(&schemes[..3]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+
+            // Keep the signer bitmap and drop the last signature or append a copy of the first.
+            let mut fewer = certificate.signatures().to_vec();
+            fewer.pop();
+            let mut more = certificate.signatures().to_vec();
+            more.push(certificate.signatures()[0].clone());
+            for signatures in [fewer, more] {
+                let mismatched = Certificate::new(certificate.signers().clone(), signatures);
+                assert!(!verifier.verify_certificate::<_, Sha256Digest>(
+                    &mut rng,
+                    subject(),
+                    &mismatched,
+                    &Sequential,
+                ));
+            }
+        }
+
+        #[test]
+        fn test_verify_several_certificates() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+            let quorum = N3f1::quorum(schemes.len()) as usize;
+
+            // Assemble certificates for distinct messages.
+            let messages: Vec<Bytes> = [b"msg1".as_slice(), b"msg2".as_slice(), b"msg3".as_slice()]
+                .into_iter()
+                .map(Bytes::copy_from_slice)
+                .collect();
+            let mut certificates = Vec::new();
+            for msg in &messages {
+                let attestations: Vec<_> = schemes
+                    .iter()
+                    .take(quorum)
+                    .map(|s| {
+                        s.sign::<Sha256Digest>(TestSubject {
+                            message: msg.clone(),
+                        })
+                        .unwrap()
+                    })
+                    .collect();
+                certificates.push(
+                    schemes[0]
+                        .assemble(non_empty![@attestations], &Sequential)
+                        .unwrap(),
+                );
+            }
+
+            // Verify every certificate.
+            let mut certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
+                (
+                    TestSubject {
+                        message: msg.clone(),
+                    },
+                    cert,
+                )
+            });
+            assert!(certs_iter.all(|(subject, certificate)| {
+                verifier.verify_certificate::<_, Sha256Digest>(&mut rng, subject, certificate, &Sequential)
+            }));
+        }
+
+        #[test]
+        fn test_verify_several_certificates_detects_failure() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+            let quorum = N3f1::quorum(schemes.len()) as usize;
+
+            // Assemble valid certificates for two distinct messages.
+            let messages: Vec<Bytes> = [b"msg1".as_slice(), b"msg2".as_slice()]
+                .into_iter()
+                .map(Bytes::copy_from_slice)
+                .collect();
+            let mut certificates = Vec::new();
+            for msg in &messages {
+                let attestations: Vec<_> = schemes
+                    .iter()
+                    .take(quorum)
+                    .map(|s| {
+                        s.sign::<Sha256Digest>(TestSubject {
+                            message: msg.clone(),
+                        })
+                        .unwrap()
+                    })
+                    .collect();
+                certificates.push(
+                    schemes[0]
+                        .assemble(non_empty![@attestations], &Sequential)
+                        .unwrap(),
+                );
+            }
+
+            // Replace any one signature of either certificate with its next signature or with the
+            // outsider's signature over that message. Every such pair fails verification.
+            for corrupt in 0..certificates.len() {
+                let outsider = schemes[quorum]
+                    .sign::<Sha256Digest>(TestSubject {
+                        message: messages[corrupt].clone(),
+                    })
+                    .unwrap()
+                    .signature;
+                let count = certificates[corrupt].signatures().len();
+                let replacements = (0..count).flat_map(|position| {
+                    let next = certificates[corrupt].signatures()[(position + 1) % count].clone();
+                    [(position, next), (position, outsider.clone())]
+                });
+                for (position, replacement) in replacements {
+                    let mut corrupted = certificates.clone();
+                    let mut signatures = certificates[corrupt].signatures().to_vec();
+                    signatures[position] = replacement;
+                    corrupted[corrupt] =
+                        Certificate::new(certificates[corrupt].signers().clone(), signatures);
+                    let mut certs_iter = messages.iter().zip(&corrupted).map(|(msg, cert)| {
+                        (
+                            TestSubject {
+                                message: msg.clone(),
+                            },
+                            cert,
+                        )
+                    });
+                    assert!(
+                        !certs_iter.all(|(subject, certificate)| {
+                            verifier.verify_certificate::<_, Sha256Digest>(
+                                &mut rng,
+                                subject,
+                                certificate,
+                                &Sequential,
+                            )
+                        }),
+                        "a pair with signature {position} of certificate {corrupt} replaced must \
+                         fail verification"
+                    );
+                }
+            }
+        }
+
+        /// Verifies four certificates where the second is invalid and returns the verification
+        /// outcomes alongside the number of subject message preparations.
+        // The counting scheme built inside this helper uses only its signer and verifier
+        // constructors.
+        #[allow(dead_code)]
+        fn run_verify_certificates_with_one_invalid() -> (Vec<bool>, usize) {
+            /// Counts message preparation, which one certificate verification does once.
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+            #[derive(Clone, Copy, Debug)]
+            pub struct CountingSubject {
+                message: &'static [u8],
+            }
+
+            impl Subject for CountingSubject {
+                type Namespace = Vec<u8>;
+
+                fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
+                    derived
+                }
+
+                fn message(&self) -> Bytes {
+                    CALLS.fetch_add(1, Ordering::Relaxed);
+                    Bytes::from_static(self.message)
+                }
+            }
+
+            crate::$($impl_certificate)::+!(CountingSubject, Vec<u8>, N3f1);
+
+            let mut rng = test_rng();
+            let (private_keys, participants) = setup_keys(&mut rng, 4);
+            let schemes: Vec<_> = private_keys
+                .into_iter()
+                .map(|sk| Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
+                .collect();
+            let verifier = Scheme::verifier(NAMESPACE, participants);
+            let certify = |message: &'static [u8]| {
+                let attestations: Vec<_> = schemes
+                    .iter()
+                    .map(|scheme| {
+                        scheme
+                            .sign::<Sha256Digest>(CountingSubject { message })
+                            .unwrap()
+                    })
+                    .collect();
+                schemes[0]
+                    .assemble(non_empty![@attestations], &Sequential)
+                    .unwrap()
+            };
+
+            // Four certificates, the second one over another message than its subject.
+            let messages: [&'static [u8]; 4] = [b"one", b"two", b"three", b"four"];
+            let mut certificates: Vec<_> = messages.iter().map(|message| certify(message)).collect();
+            certificates[1] = certify(b"other");
+            let batch: Vec<_> = messages
+                .iter()
+                .zip(&certificates)
+                .map(|(message, certificate)| (CountingSubject { message }, certificate))
+                .collect();
+
+            // Verify the batch and record how many subject preparations ran.
+            CALLS.store(0, Ordering::Relaxed);
+            let verified =
+                verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential);
+            (verified, CALLS.load(Ordering::Relaxed))
+        }
+
+        $crate::certificate::individual::certificate_tests!(@verify_certificates_test $mode);
+
+        #[test]
+        fn test_assemble_certificate_rejects_duplicate_signers() {
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 4);
+            let mut attestations = sign_all(&schemes[..3]);
+
+            // Add a duplicate of the last vote.
+            let duplicate = attestations.last().unwrap().clone();
+            let duplicate_signer = duplicate.signer;
+            attestations.push(duplicate.clone());
+            assert_eq!(
+                schemes[0].assemble(non_empty![@attestations], &Sequential),
+                Err(AssemblyError::DuplicateSigner(duplicate_signer))
+            );
+
+            // Reject the repeated signer before processing a later unknown signer.
+            let mut unknown = duplicate.clone();
+            unknown.signer = Participant::from_usize(schemes.len());
+            assert_eq!(
+                schemes[0].assemble(non_empty![duplicate.clone(), duplicate, unknown], &Sequential),
+                Err(AssemblyError::DuplicateSigner(duplicate_signer))
+            );
+        }
+
+        #[test]
+        fn test_scheme_clone_and_verifier() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+
+            // A clone signs at the original's index with a signature that verifies there.
+            let attestation = schemes[0]
+                .clone()
+                .sign::<Sha256Digest>(subject())
+                .expect("signer should produce votes");
+            assert_eq!(Some(attestation.signer), schemes[0].me().map(|me| me.index()));
+            assert!(verifier.verify_attestation::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &attestation,
+                &Sequential,
+            ));
+
+            // A verifier cannot produce votes.
+            assert!(
+                verifier.sign::<Sha256Digest>(subject()).is_none(),
+                "verifier should not produce votes"
+            );
+        }
+
+        #[test]
+        fn test_certificate_decode_validation() {
+            let mut rng = test_rng();
+            let (schemes, _) = setup_signers(&mut rng, 4);
+            let participants_len = schemes.len();
+            let participant_count =
+                u32::try_from(participants_len).expect("participant count exceeds u32::MAX");
+
+            let attestations = sign_all(&schemes[..3]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+
+            // Well-formed certificate decodes successfully.
+            let encoded = certificate.encode();
+            let decoded = Certificate::decode_cfg(encoded, &participants_len)
+                .expect("decode certificate");
+            assert_eq!(decoded, certificate);
+
+            // Certificate with no signers is rejected.
+            let empty = Certificate::new(
+                Signers::new(participant_count, std::iter::empty::<Participant>())
+                    .unwrap(),
+                Vec::new(),
+            );
+            assert!(Certificate::decode_cfg(empty.encode(), &participants_len).is_err());
+
+            // Certificate with mismatched signature count is rejected.
+            let signers = Signers::new(
+                participant_count,
+                [Participant::new(0), Participant::new(1)],
+            )
+            .unwrap();
+            for count in [1, 3] {
+                let mismatched =
+                    Certificate::new(signers.clone(), certificate.signatures()[..count].to_vec());
+                assert!(
+                    Certificate::decode_cfg(mismatched.encode(), &participants_len).is_err(),
+                    "a certificate with two signers and {count} signatures must not decode"
+                );
+            }
+
+            // Certificate containing more signers than the participant set is rejected.
+            let mut signers = certificate.signers().iter().collect::<Vec<_>>();
+            signers.push(Participant::from_usize(participants_len));
+            let mut sigs = certificate.signatures().to_vec();
+            sigs.push(certificate.signatures()[0].clone());
+            let extended =
+                Certificate::new(Signers::new(participant_count + 1, signers).unwrap(), sigs);
+            assert!(Certificate::decode_cfg(extended.encode(), &participants_len).is_err());
+        }
+
+        #[test]
+        fn test_verify_certificate_rejects_unknown_signer() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+            let participants_len = schemes.len();
+
+            let attestations = sign_all(&schemes[..3]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+
+            // Add an unknown signer (out of range).
+            let mut signers: Vec<Participant> = certificate.signers().iter().collect();
+            signers.push(Participant::from_usize(participants_len));
+            let signers =
+                Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap();
+            let mut signatures = certificate.signatures().to_vec();
+            signatures.push(certificate.signatures()[0].clone());
+            let certificate = Certificate::new(signers, signatures);
+
+            assert!(!verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &certificate,
+                &Sequential,
+            ));
+        }
+
+        #[test]
+        fn test_verify_certificate_rejects_invalid_certificate_signers_size() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+            let participants_len = schemes.len();
+
+            let attestations = sign_all(&schemes[..3]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+
+            // Valid certificate passes.
+            assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &certificate,
+                &Sequential,
+            ));
+
+            // Make the signers bitmap size larger than the participant set.
+            let signers: Vec<Participant> = certificate.signers().iter().collect();
+            let signers =
+                Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap();
+            let certificate = Certificate::new(signers, certificate.signatures().to_vec());
+
+            // Certificate verification fails due to the size mismatch.
+            assert!(!verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &certificate,
+                &Sequential,
+            ));
+        }
+
+        #[test]
+        fn test_verify_certificate_rejects_signers_size_mismatch() {
+            let mut rng = test_rng();
+            let (schemes, verifier) = setup_signers(&mut rng, 4);
+            let participants_len = schemes.len();
+
+            let attestations = sign_all(&schemes[..3]);
+            let certificate = schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap();
+
+            // Make the signers bitmap size larger than the participant set.
+            let signers: Vec<Participant> = certificate.signers().iter().collect();
+            let signers =
+                Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap();
+            let mut signatures = certificate.signatures().to_vec();
+            signatures.push(certificate.signatures()[0].clone());
+            let certificate = Certificate::new(signers, signatures);
+
+            assert!(!verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject(),
+                &certificate,
+                &Sequential,
+            ));
+        }
+
+        #[test]
+        fn test_bundler_suite() {
+            let (schemes, verifier) = setup_signers(&mut test_rng(), 5);
+            $crate::certificate::mocks::Suite {
+                schemes: &schemes,
+                verifier: &verifier,
+                subject: |index| TestSubject {
+                    message: Bytes::from(format!("subject {index}")),
+                },
+            }
+            .run();
+        }
+    };
+}
+
+// Exercise the shared batch certificate tests over a second BatchVerifier key type.
+#[cfg(all(test, feature = "bls12381"))]
+mod bls12381_batch_tests {
+    type Certificate = crate::certificate::individual::Certificate<crate::bls12381::Signature>;
+
+    macro_rules! impl_certificate_bls12381_batch {
+        ($subject:ty, $namespace:ty, $faults:ty) => {
+            $crate::impl_certificate_individual!(
+                batch,
+                "BLS12-381",
+                $subject,
+                $namespace,
+                $faults,
+                $crate::bls12381::PrivateKey
+            );
+        };
+    }
+    pub(crate) use impl_certificate_bls12381_batch;
+
+    mod suite {
+        crate::certificate::individual::certificate_tests!(
+            batch,
+            certificate::individual::tests::bls12381_batch_tests::impl_certificate_bls12381_batch,
+            crate::bls12381::PrivateKey
+        );
+    }
+}

@@ -1,8 +1,7 @@
 //! BLAKE3 implementation of the [Hasher] trait.
 //!
-//! This implementation uses the [blake3] crate to generate BLAKE3 digests. [Hasher::hash_across]
-//! splits a message of at least 128 KiB along the BLAKE3 tree and hashes the subtrees across the
-//! given strategy.
+//! [Hasher::hash_across] lets the [Strategy] partition complete BLAKE3 chunks.
+//! The final batch also hashes any trailing bytes. This type uses the `blake3` crate.
 //!
 //! # Example
 //! ```rust
@@ -31,9 +30,11 @@
 //! ```
 
 use crate::Hasher;
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
 use blake3::{
-    CHUNK_LEN, Hash,
-    hazmat::{ChainingValue, HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root},
+    Hash,
+    hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root},
 };
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
@@ -49,117 +50,41 @@ use core::{
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
+mod transcript;
+mod tree;
+
+pub use transcript::XofReader;
+pub use tree::{Backend, hash_across};
+
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
 pub type CoreBlake3 = blake3::Hasher;
 
 const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 
-/// Minimum number of tasks a split message spreads across: [`Hasher::hash_across`] bounds the
-/// subtree that each task hashes by the message's length divided by this.
-const SUBTREES: usize = 8;
-
-/// Lower clamp, in bytes, on the subtree bound: 16 chunks, the widest batch the SIMD kernels
-/// compress at once.
-const MIN_SUBTREE_LEN: usize = 16 * CHUNK_LEN;
-
-/// Upper clamp, in bytes, on the subtree bound: 64 chunks, enough to amortize the cost of a fork.
-const MAX_SUBTREE_LEN: usize = 64 * CHUNK_LEN;
-
-/// Length, in bytes, of the shortest message [`Hasher::hash_across`] splits: [`SUBTREES`]
-/// subtrees of [`MIN_SUBTREE_LEN`] bytes.
-const MIN_SPLIT_LEN: usize = SUBTREES * MIN_SUBTREE_LEN;
-
-/// Hash the `len`-byte concatenation of `parts`, which spans more than one chunk, across `strategy`
-/// as subtrees of at most `len / SUBTREES` bytes, clamped to [`MIN_SUBTREE_LEN`] and
-/// [`MAX_SUBTREE_LEN`].
-fn hash_subtrees(parts: &[&[u8]], len: usize, strategy: &impl Strategy) -> Digest {
-    let root = Node {
-        parts,
-        skip: 0,
-        offset: 0,
-        len,
-        task_len: (len / SUBTREES).clamp(MIN_SUBTREE_LEN, MAX_SUBTREE_LEN),
-    };
-    let (left, right) = root.children(strategy);
-    merge_subtrees_root(&left, &right, Mode::Hash).into()
-}
-
-/// A node of a message's BLAKE3 tree: the `len` bytes at byte `offset` of the message, which
-/// start `skip` bytes into the first of `parts`. Subtrees of at most `task_len` bytes hash as one
-/// task.
-///
-/// `parts` holds every byte of the node, and `skip` is at most the length of its first part.
-#[derive(Clone, Copy)]
-struct Node<'a> {
-    parts: &'a [&'a [u8]],
-    skip: usize,
-    offset: usize,
-    len: usize,
-    task_len: usize,
-}
-
-impl Node<'_> {
-    /// Hash the chaining values of the children of a node that spans more than one chunk, in
-    /// parallel across `strategy`.
-    fn children(self, strategy: &impl Strategy) -> (ChainingValue, ChainingValue) {
-        // The left child is the largest power-of-two number of chunks that leaves the right
-        // child nonempty, which for a node of more than one chunk is the largest power of two
-        // below its length. The right child starts in the first part that extends past it.
-        let left_len = 1 << (self.len - 1).ilog2();
-        let mut skip = self.skip + left_len;
-        let mut index = 0;
-        while skip >= self.parts[index].len() {
-            skip -= self.parts[index].len();
-            index += 1;
-        }
-        let left = Node {
-            parts: &self.parts[..=index],
-            len: left_len,
-            ..self
-        };
-        let right = Node {
-            parts: &self.parts[index..],
-            skip,
-            offset: self.offset + left_len,
-            len: self.len - left_len,
-            task_len: self.task_len,
-        };
-        strategy.join(
-            || left.chaining_value(strategy),
-            || right.chaining_value(strategy),
-        )
-    }
-
-    /// Hash the node's chaining value, splitting it until every subtree fits in `task_len` bytes.
-    fn chaining_value(self, strategy: &impl Strategy) -> ChainingValue {
-        if self.len > self.task_len {
-            let (left, right) = self.children(strategy);
-            return merge_subtrees_non_root(&left, &right, Mode::Hash);
-        }
-
-        // Feed the node's bytes, which start `skip` bytes into the first part.
-        let mut hasher = CoreBlake3::new();
-        hasher.set_input_offset(self.offset as u64);
-        let mut skip = self.skip;
-        let mut remaining = self.len;
-        for part in self.parts {
-            let bytes = &part[skip..];
-            let take = bytes.len().min(remaining);
-            hasher.update(&bytes[..take]);
-            remaining -= take;
-            if remaining == 0 {
-                break;
-            }
-            skip = 0;
-        }
-        hasher.finalize_non_root()
-    }
-}
-
 /// BLAKE3 hasher.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Zeroize)]
 pub struct Blake3 {
     hasher: CoreBlake3,
+}
+
+impl Backend for Blake3 {
+    fn start(offset: u64) -> Self {
+        let mut state = Self::default();
+        state.hasher.set_input_offset(offset);
+        state
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.hasher.finalize_non_root()
+    }
+
+    fn merge(left: &[u8; 32], right: &[u8; 32], root: bool) -> [u8; 32] {
+        if root {
+            *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
+        } else {
+            merge_subtrees_non_root(left, right, Mode::Hash)
+        }
+    }
 }
 
 impl Hasher for Blake3 {
@@ -174,20 +99,7 @@ impl Hasher for Blake3 {
     }
 
     fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Self::Digest {
-        // A message shorter than `MIN_SPLIT_LEN` hashes on the calling thread. A total that
-        // overflows `usize` (possible only when parts alias) hashes serially, since the streaming
-        // hasher counts bytes in a `u64`.
-        match parts
-            .iter()
-            .try_fold(0usize, |len, part| len.checked_add(part.len()))
-        {
-            Some(len) if len >= MIN_SPLIT_LEN => strategy.run(
-                len,
-                || Self::hash(parts),
-                || hash_subtrees(parts, len, strategy),
-            ),
-            _ => Self::hash(parts),
-        }
+        hash_across::<Self>(parts, strategy)
     }
 
     fn hash_pair(
@@ -199,6 +111,20 @@ impl Hasher for Blake3 {
             Self::hash_across(left, strategy),
             Self::hash_across(right, strategy),
         )
+    }
+
+    fn hash_many<M: AsRef<[u8]> + Sync>(
+        messages: &[M],
+        strategy: &impl Strategy,
+    ) -> Vec<Self::Digest> {
+        if let [message] = messages {
+            return Vec::from([Self::hash_across(&[message.as_ref()], strategy)]);
+        }
+
+        // Each message belongs to one batch. Hash it locally on the selected worker.
+        crate::hash_batches(messages, 1, strategy, |batch| {
+            batch.iter().map(|m| Self::hash(&[m.as_ref()])).collect()
+        })
     }
 
     fn update(&mut self, message: &[u8]) -> &mut Self {
@@ -319,9 +245,10 @@ impl Zeroize for Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blake3::CHUNK_LEN;
     use commonware_codec::{Copying, DecodeExt, Encode};
     use commonware_parallel::{
-        Rayon, Sequential,
+        Rayon,
         mocks::{Explorer, explore},
         rayon::{ThreadPoolBuilder, Yield},
     };
@@ -405,12 +332,12 @@ mod tests {
         }
     }
 
-    /// Messages around multiples of [`MIN_SUBTREE_LEN`] and around [`MIN_SPLIT_LEN`], given whole,
-    /// cut inside chunks and subtrees, padded with empty parts, and paged, hash to the reference
-    /// digest on the calling thread and across workers. Splitting into subtrees on the calling
-    /// thread also matches, down to two chunks.
+    /// Part, chunk and subtree boundaries must not change the digest.
     #[test]
     fn test_hash_long_messages() {
+        /// Size in bytes of a complete 16-chunk subtree.
+        const GROUP: usize = 16 * CHUNK_LEN;
+
         let data = random((1 << 20) + 5000, 0);
         for len in [
             0,
@@ -418,30 +345,36 @@ mod tests {
             CHUNK_LEN,
             CHUNK_LEN + 1,
             3 * CHUNK_LEN + 7,
-            MIN_SUBTREE_LEN - 1,
-            MIN_SUBTREE_LEN,
-            MIN_SUBTREE_LEN + 1,
-            MIN_SUBTREE_LEN + CHUNK_LEN,
-            2 * MIN_SUBTREE_LEN - 1,
-            2 * MIN_SUBTREE_LEN,
-            2 * MIN_SUBTREE_LEN + 1,
-            2 * MIN_SUBTREE_LEN + 3 * CHUNK_LEN + 7,
-            3 * MIN_SUBTREE_LEN + 17,
-            MIN_SPLIT_LEN - 1,
-            MIN_SPLIT_LEN,
-            MIN_SPLIT_LEN + MIN_SUBTREE_LEN + 1,
-            3 * MIN_SPLIT_LEN + 17,
+            GROUP - 1,
+            GROUP,
+            GROUP + 1,
+            GROUP + CHUNK_LEN,
+            2 * GROUP - 1,
+            2 * GROUP,
+            2 * GROUP + 1,
+            2 * GROUP + 3 * CHUNK_LEN + 7,
+            3 * GROUP + 17,
+            128 * CHUNK_LEN - 1,
+            128 * CHUNK_LEN,
+            128 * CHUNK_LEN + GROUP + 1,
+            384 * CHUNK_LEN + 17,
+            (1 << 20) - 1,
+            (1 << 20) + 1,
             (1 << 20) + 5000,
         ] {
+            // Include empty parts on both sides of an aligned subtree boundary.
             let message = &data[..len];
             let expected: Digest = blake3::hash(message).into();
-            let (a, b) = (len / 3, len / 3 + MIN_SUBTREE_LEN.min(len - len / 3));
+            let (a, b) = (len / 3, len / 3 + GROUP.min(len - len / 3));
+            let (left, right) = message.split_at(GROUP.min(len));
             let splits: [Vec<&[u8]>; 4] = [
                 vec![message],
                 vec![&message[..a], &message[a..b], &message[b..]],
-                vec![&[], message, &[]],
+                vec![&[], left, &[], &[], right, &[]],
                 message.chunks(1000).collect(),
             ];
+
+            // Compare every partition with a single hash of the contiguous message.
             for parts in &splits {
                 assert_eq!(Blake3::hash(parts), expected, "len={len}");
                 assert_eq!(
@@ -449,31 +382,37 @@ mod tests {
                     expected,
                     "len={len}"
                 );
-                if len > CHUNK_LEN {
-                    assert_eq!(
-                        hash_subtrees(parts, len, &Sequential),
-                        expected,
-                        "len={len}"
-                    );
-                }
             }
         }
     }
 
-    /// A message of at least [`MIN_SPLIT_LEN`] bytes is hashed across the strategy's pool, and a
-    /// shorter one on the calling thread.
+    #[test]
+    fn hash_many_preserves_message_order() {
+        // Mix empty messages and multi-chunk inputs across uneven batch boundaries.
+        let data = random(33 * CHUNK_LEN + 17, 7);
+        let messages = [&data[..0], &data[..64], &data, &data[..32], &data[1..]];
+        for batch in [&messages[..0], &messages[2..3], &messages[..]] {
+            let expected: Vec<Digest> = batch.iter().map(|m| blake3::hash(m).into()).collect();
+            assert_eq!(explore(|s| Blake3::hash_many(batch, s)), expected);
+        }
+    }
+
+    /// A forced parallel plan submits one job once there are two complete
+    /// chunks. The final batch handles any partial chunk.
     #[test]
     fn test_hash_splits_long_messages() {
-        // One worker, planned as four, counts the jobs it runs while looping. Splitting a message
-        // from outside the pool hands it one job, whose nested forks stay on the worker.
+        // One worker counts jobs while the strategy plans for four.
         let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap());
         let strategy =
             Explorer::parallel(&Rayon::with_pool(pool.clone()).with_parallelism(NZUsize!(4)));
-        let data = random(2 * MIN_SPLIT_LEN, 0);
+        let data = random(257 * CHUNK_LEN, 0);
         for (len, jobs) in [
-            (MIN_SPLIT_LEN - 1, 0),
-            (MIN_SPLIT_LEN, 1),
-            (2 * MIN_SPLIT_LEN, 1),
+            (CHUNK_LEN, 0),
+            (CHUNK_LEN + 1, 0),
+            (2 * CHUNK_LEN, 1),
+            (2 * CHUNK_LEN + 1, 1),
+            (17 * CHUNK_LEN, 1),
+            (data.len(), 1),
         ] {
             let done = Arc::new(AtomicBool::new(false));
             let (started, ready) = mpsc::channel();

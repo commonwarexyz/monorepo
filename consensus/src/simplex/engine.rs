@@ -101,7 +101,7 @@ pub struct Engine<
     batcher_mailbox: batcher::Mailbox<S, D>,
 
     resolver: resolver::Actor<E, S, B, D, T>,
-    resolver_mailbox: resolver::Mailbox<S, D>,
+    resolver_mailbox: resolver::Inbox<E, S, D>,
 }
 
 impl<
@@ -173,6 +173,7 @@ impl<
                 timeout_retry: cfg.timeout_retry.get(),
                 skip_budget,
                 view_retention: cfg.view_retention,
+                views_per_section: cfg.views_per_section,
                 replay_buffer: cfg.replay_buffer,
                 write_buffer: cfg.write_buffer,
                 page_cache: cfg.page_cache,

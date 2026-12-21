@@ -6,6 +6,7 @@
 //! to be retrieved). The same key may be stored at multiple indices in either case, and a key lookup may
 //! return any of the associated values.
 
+use crate::Error as StorageError;
 use commonware_codec::CodecShared;
 use commonware_runtime::Handle;
 use commonware_utils::Array;
@@ -24,11 +25,21 @@ pub enum Identifier<'a, K: Array> {
     Key(&'a K),
 }
 
+/// What the archive can tell from its in-memory index without starting I/O.
+pub enum Lookup<R> {
+    /// No retained record can match.
+    Missing,
+    /// An owned read can finish the lookup without borrowing the archive.
+    Read(R),
+    /// Only a lookup on the archive itself can answer.
+    Fallback,
+}
+
 /// Errors that can occur when interacting with the archive.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("journal error: {0}")]
-    Journal(crate::journal::Error),
+    Journal(#[source] crate::journal::Error),
     #[error("ordinal error: {0}")]
     Ordinal(#[from] crate::ordinal::Error),
     #[error("metadata error: {0}")]
@@ -37,6 +48,18 @@ pub enum Error {
     Freezer(#[from] crate::freezer::Error),
     #[error("record corrupted")]
     RecordCorrupted,
+}
+
+impl StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Ordinal(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Freezer(err) => err.is_closed_or_aborted(),
+            Self::RecordCorrupted => false,
+        }
+    }
 }
 
 // Preserve the archive's error classification for journal-owned metadata operations.
@@ -138,6 +161,8 @@ pub trait Archive: Send + Sized {
     fn last_index(&self) -> Option<u64>;
 
     /// Sync all pending writes.
+    ///
+    /// Reports any earlier sync failure, including one from [Archive::start_sync].
     fn sync(self) -> impl Future<Output = Result<Self, Error>> + Send;
 
     /// Request that all pending writes are synced.
@@ -146,8 +171,9 @@ pub trait Archive: Send + Sized {
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
     ///
-    /// An error reported by the returned [Handle] is fatal to the archive: the caller must
-    /// stop using the returned archive.
+    /// Report an earlier sync failure before submitting new work or through the returned [Handle].
+    /// A put or prune can succeed despite that failure. Stop using the archive if the handle
+    /// returns an error.
     fn start_sync(self) -> impl Future<Output = Result<(Self, Handle<()>), Error>> + Send {
         async move {
             let archive = self.sync().await?;

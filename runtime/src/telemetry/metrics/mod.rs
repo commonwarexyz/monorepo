@@ -515,7 +515,10 @@ impl Drop for RegistryGuard {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        registry.lock().release_registration(self.id);
+
+        // A metric destructor may release another registration in this registry.
+        let retired = registry.lock().release_registration(self.id);
+        drop(retired);
     }
 }
 
@@ -617,7 +620,7 @@ type SampleEncoder = dyn Fn(&mut String) -> Result<(), std::fmt::Error> + Send +
 struct PendingMetricEntry {
     family_name: String,
     attributes: MetricAttributes,
-    encode_samples: Box<SampleEncoder>,
+    encode_samples: Arc<SampleEncoder>,
     metric_any: Arc<dyn Any + Send + Sync>,
 }
 
@@ -643,7 +646,7 @@ fn create_sample_encoder<M>(
     name: String,
     labels: MetricAttributes,
     metric: Arc<M>,
-) -> Box<SampleEncoder>
+) -> Arc<SampleEncoder>
 where
     M: Metric,
 {
@@ -653,7 +656,7 @@ where
     let mut registry = registry::Registry::with_labels(labels.into_iter());
     registry.register(name, "", SharedMetric(metric));
 
-    Box::new(move |samples| {
+    Arc::new(move |samples| {
         let mut encoded = String::new();
         encode(&mut encoded, &registry).expect("encoding temporary metric registry failed");
         for line in encoded.lines() {
@@ -685,7 +688,7 @@ fn normalize_help(help: String) -> String {
 struct MetricEntry {
     family_name: String,
     attributes: MetricAttributes,
-    encode_samples: Box<SampleEncoder>,
+    encode_samples: Arc<SampleEncoder>,
     metric_any: Arc<dyn Any + Send + Sync>,
     claims: usize,
     family_index: usize,
@@ -695,7 +698,7 @@ struct MetricEntry {
 struct MetricFamily {
     help: String,
     metric_type: MetricType,
-    descriptor: String,
+    descriptor: Arc<str>,
     metric_ids: Vec<usize>,
 }
 
@@ -741,46 +744,17 @@ impl Registry {
     where
         M: Metric,
     {
-        let mut inner = self.inner.lock();
-        inner.register(Arc::downgrade(&self.inner), name, help, attributes, metric)
-    }
-
-    pub fn encode(&self) -> String {
-        self.inner.lock().encode()
-    }
-}
-
-impl RegistryInner {
-    fn new() -> Self {
-        Self {
-            metrics: Vec::new(),
-            free_metric_ids: Vec::new(),
-            families: BTreeMap::new(),
-            keys: HashMap::new(),
-            next_metric_id: 0,
-        }
-    }
-
-    fn register<M>(
-        &mut self,
-        registry: Weak<Mutex<Self>>,
-        name: String,
-        help: String,
-        attributes: Vec<(String, String)>,
-        metric: Arc<M>,
-    ) -> Registered<M>
-    where
-        M: Metric,
-    {
         let attributes = owned_attributes(attributes);
         let help = normalize_help(help);
         let metric_type = metric.metric_type();
-        let encode_samples =
-            create_sample_encoder(name.clone(), attributes.clone(), metric.clone());
         let key = (name.clone(), attributes.clone());
-        if let Some(existing_id) = self.keys.get(&key).copied() {
-            let entry = self.metric_ref(existing_id);
-            if let Some(family) = self.families.get(&name) {
+        let registry = Arc::downgrade(&self.inner);
+
+        // Keep the incoming metric alive until after the lock is released, even on a duplicate.
+        let mut inner = self.inner.lock();
+        if let Some(existing_id) = inner.keys.get(&key).copied() {
+            let entry = inner.metric_ref(existing_id);
+            if let Some(family) = inner.families.get(&name) {
                 assert_eq!(
                     family.help, help,
                     "metric family `{}` registered with inconsistent help text",
@@ -795,7 +769,7 @@ impl RegistryInner {
                         key.0, key.1
                     )
                 });
-            self.claim_registration(existing_id);
+            inner.claim_registration(existing_id);
             return Registered {
                 metric: existing_metric,
                 registration: Registration::from(RegistryGuard {
@@ -804,12 +778,16 @@ impl RegistryInner {
                 }),
             };
         }
-        self.assert_family_matches(&name, &help, metric_type);
 
-        let id = self.allocate_metric_id();
+        // The first registration owns the encoder. Subsequent claims share it.
+        inner.assert_family_matches(&name, &help, metric_type);
+        let encode_samples =
+            create_sample_encoder(name.clone(), attributes.clone(), metric.clone());
+
+        let id = inner.allocate_metric_id();
         let registration = Registration::from(RegistryGuard { id, registry });
         let metric_any: Arc<dyn Any + Send + Sync> = metric.clone();
-        self.insert_metric_entry(
+        inner.insert_metric_entry(
             id,
             help,
             metric_type,
@@ -823,6 +801,53 @@ impl RegistryInner {
         Registered {
             metric,
             registration,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        // Take a snapshot of the registered families and their sample order. An encoder can release another metric
+        // while it runs, including by canceling the task that owns its handle.
+        let (families, encoders) = {
+            let inner = self.inner.lock();
+            let mut families = Vec::with_capacity(inner.families.len());
+            let mut encoders = Vec::with_capacity(inner.keys.len());
+            for family in inner.families.values() {
+                let start = encoders.len();
+                for &id in &family.metric_ids {
+                    encoders.push(inner.metric_ref(id).encode_samples.clone());
+                }
+                families.push((family.descriptor.clone(), start..encoders.len()));
+            }
+            (families, encoders)
+        };
+
+        // Suppress the descriptor for families with no samples, as prometheus-client does.
+        let mut output = String::new();
+        let mut samples = String::new();
+        for (descriptor, range) in families {
+            samples.clear();
+            for encode in &encoders[range] {
+                encode(&mut samples).expect("encoding live metric samples failed");
+            }
+            if !samples.is_empty() {
+                output.push_str(&descriptor);
+                output.push_str(&samples);
+            }
+        }
+
+        encode_eof(&mut output).expect("encoding EOF failed");
+        output
+    }
+}
+
+impl RegistryInner {
+    fn new() -> Self {
+        Self {
+            metrics: Vec::new(),
+            free_metric_ids: Vec::new(),
+            families: BTreeMap::new(),
+            keys: HashMap::new(),
+            next_metric_id: 0,
         }
     }
 
@@ -899,7 +924,7 @@ impl RegistryInner {
                 entry.insert(MetricFamily {
                     help,
                     metric_type,
-                    descriptor,
+                    descriptor: descriptor.into(),
                     metric_ids: Vec::new(),
                 })
             }
@@ -924,19 +949,17 @@ impl RegistryInner {
             .expect("registration claims overflow");
     }
 
-    fn release_registration(&mut self, id: usize) {
+    fn release_registration(&mut self, id: usize) -> Option<Arc<dyn Any + Send + Sync>> {
         let entry = self.metric_mut(id);
         entry.claims = entry
             .claims
             .checked_sub(1)
             .expect("registration claim count underflow");
         if entry.claims > 0 {
-            return;
+            return None;
         }
-        self.drop_metric_entry(id);
-    }
 
-    fn drop_metric_entry(&mut self, id: usize) {
+        // Detach the metric while preserving the family's dense index.
         let metric = self
             .metrics
             .get_mut(id)
@@ -946,6 +969,7 @@ impl RegistryInner {
             family_name,
             attributes,
             family_index,
+            metric_any,
             ..
         } = metric;
         let key = (family_name, attributes);
@@ -970,29 +994,7 @@ impl RegistryInner {
             self.families.remove(&family_name);
         }
         self.free_metric_ids.push(id);
-    }
-
-    pub fn encode(&self) -> String {
-        let mut output = String::new();
-        let mut samples = String::new();
-        for family in self.families.values() {
-            samples.clear();
-            for metric_id in &family.metric_ids {
-                let metric = self.metric_ref(*metric_id);
-                (metric.encode_samples)(&mut samples).expect("encoding live metric samples failed");
-            }
-            // Suppress the HELP/TYPE descriptor when the family produced no
-            // samples (e.g. a `Family<S, M>` with no child entries). Matches
-            // upstream prometheus-client's empty-metric filtering.
-            if samples.is_empty() {
-                continue;
-            }
-            output.push_str(&family.descriptor);
-            output.push_str(&samples);
-        }
-
-        encode_eof(&mut output).expect("encoding EOF failed");
-        output
+        Some(metric_any)
     }
 }
 
@@ -1378,6 +1380,65 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
     }
 
     #[test]
+    fn test_metric_callbacks_run_outside_the_registry_lock() {
+        #[derive(Debug)]
+        struct Probe {
+            registry: Weak<Mutex<RegistryInner>>,
+            unlocked: mpsc::Sender<bool>,
+        }
+
+        impl Probe {
+            fn check_registry(&self) {
+                let registry = self.registry.upgrade().unwrap();
+                let unlocked = registry.try_lock().is_some();
+                self.unlocked.send(unlocked).unwrap();
+            }
+        }
+
+        impl EncodeMetric for Probe {
+            fn encode(&self, encoder: MetricEncoder<'_>) -> std::fmt::Result {
+                self.check_registry();
+                raw::Counter::<u64>::default().encode(encoder)
+            }
+
+            fn metric_type(&self) -> MetricType {
+                assert!(self.registry.upgrade().unwrap().try_lock().is_some());
+                MetricType::Counter
+            }
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.check_registry();
+            }
+        }
+
+        // A callback can crash a host and release a task's registration in this registry.
+        let registry = Registry::new();
+        let (tx, rx) = mpsc::channel();
+        let register = || {
+            let metric = Probe {
+                registry: Arc::downgrade(&registry.inner),
+                unlocked: tx.clone(),
+            };
+            registry.register("probe".into(), "Probe".into(), Vec::new(), Arc::new(metric))
+        };
+
+        // Each callback must be able to take the lock, including the encoder.
+        let first = register();
+        let second = register();
+        assert_eq!(rx.try_recv(), Ok(true));
+        registry.encode();
+        assert_eq!(rx.try_recv(), Ok(true));
+
+        // Only the last claim releases the shared metric.
+        drop(first);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        drop(second);
+        assert_eq!(rx.try_recv(), Ok(true));
+    }
+
+    #[test]
     fn test_claims_track_register_calls_not_handle_clones() {
         let registry = Registry::new();
         let key: MetricKey = ("votes".to_string(), Vec::new());
@@ -1475,7 +1536,13 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
         );
         assert!(Arc::ptr_eq(&original_metric, &duplicate.metric));
 
-        registry.inner.lock().release_registration(original_id);
+        assert!(
+            registry
+                .inner
+                .lock()
+                .release_registration(original_id)
+                .is_none()
+        );
 
         duplicate.inc_by(7);
         let encoded = registry.encode();

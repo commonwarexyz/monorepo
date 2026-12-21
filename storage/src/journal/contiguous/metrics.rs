@@ -1,7 +1,7 @@
 //! Metrics for contiguous journals.
 
 use commonware_runtime::{
-    Clock, Metrics as RuntimeMetrics,
+    Clock, Error, Metrics as RuntimeMetrics,
     buffer::paged::WarmError,
     telemetry::metrics::{
         Counter, Gauge, GaugeExt as _, MetricsExt as _,
@@ -9,7 +9,6 @@ use commonware_runtime::{
     },
 };
 use std::sync::Arc;
-use tracing::warn;
 
 /// Pages read into the page cache by a journal's prefetches, and the prefetch reads that failed.
 #[derive(Clone)]
@@ -29,17 +28,17 @@ impl PrefetchMetrics {
         }
     }
 
-    /// Record pages read from storage, even on failure. Also count and log any failure.
-    pub(super) fn record(&self, result: Result<usize, WarmError>) {
-        let pages = match result {
-            Ok(pages) => pages,
+    /// Count pages read before a failure as well as those from successful reads.
+    pub(super) fn record(&self, result: Result<usize, WarmError>) -> Result<(), Error> {
+        let (pages, result) = match result {
+            Ok(pages) => (pages, Ok(())),
             Err(err) => {
                 self.failures.inc();
-                warn!(?err, "prefetch failed");
-                err.pages_read
+                (err.pages_read, Err(err.source))
             }
         };
         self.pages.inc_by(pages as u64);
+        result
     }
 }
 
@@ -52,7 +51,8 @@ pub(super) struct Metrics<E: Clock> {
     size: Gauge,
     /// Oldest readable item position.
     pruning_boundary: Gauge,
-    /// Readable items retained.
+    /// Items from the retained start to the end, including pruned items in the oldest retained
+    /// blob.
     retained: Gauge,
     /// Items in the blob containing the newest retained item.
     tail_items: Gauge,
@@ -105,7 +105,7 @@ impl<E: RuntimeMetrics + Clock> Metrics<E> {
         Self {
             size: context.gauge("size", "Logical end position of the journal"),
             pruning_boundary: context.gauge("pruning_boundary", "Oldest readable item position"),
-            retained: context.gauge("retained", "Number of readable items retained"),
+            retained: context.gauge("retained", "Number of items retained in storage"),
             tail_items: context.gauge(
                 "tail_items",
                 "Items in the blob containing the newest retained item",
@@ -198,16 +198,22 @@ impl<E: Clock> Metrics<E> {
         self.sync_duration.scoped(&self.clock)
     }
 
-    /// Update state gauges from current bounds.
-    pub(super) fn update(&self, size: u64, pruning_boundary: u64, items_per_blob: u64) {
+    /// Update state gauges from the journal's end, pruning boundary, and retained start.
+    pub(super) fn update(
+        &self,
+        size: u64,
+        pruning_boundary: u64,
+        retained_start: u64,
+        items_per_blob: u64,
+    ) {
         let _ = self.size.try_set(size);
         let _ = self.pruning_boundary.try_set(pruning_boundary);
-        let _ = self.retained.try_set(size.saturating_sub(pruning_boundary));
-        let tail_items = if size == pruning_boundary {
+        let _ = self.retained.try_set(size.saturating_sub(retained_start));
+        let tail_items = if size == retained_start {
             0
         } else {
             let tail_start = ((size - 1) / items_per_blob) * items_per_blob;
-            size - pruning_boundary.max(tail_start)
+            size - retained_start.max(tail_start)
         };
         let _ = self.tail_items.try_set(tail_items);
     }

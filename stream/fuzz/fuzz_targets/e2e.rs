@@ -2,7 +2,7 @@
 
 use commonware_codec::FixedSize;
 use commonware_cryptography::{
-    ChaCha20Poly1305, Cipher, Signer,
+    Blake3, ChaCha20Poly1305, Cipher, Signer,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_runtime::{
@@ -11,7 +11,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Entry as _, SakeCups, SakeCupsSuite, Upgrader as StreamUpgrader,
     cups::{self, Cups},
-    sake::{self, Sake, X25519},
+    sake::{self, Identity, Sake, X25519},
     utils::{
         Timeout,
         codec::{Error, recv_frame, send_frame},
@@ -116,14 +116,14 @@ fn suite_of(
 ) -> SakeCupsSuite {
     let keyed = |sake| {
         upgrader
-            .keyed::<PublicKey, _>(X25519, sake, cups)
+            .keyed::<PublicKey, _, Blake3>(X25519, sake, cups)
             .suite(&())
     };
     match sake {
-        sake::Version::V0 => keyed(sake::Legacy::V0),
-        sake::Version::V1 => keyed(sake::Legacy::V1),
+        sake::Version::V0 => keyed(sake::KeyedVersion::V0),
+        sake::Version::V1 => keyed(sake::KeyedVersion::V1),
         sake::Version::V2(scheme) => upgrader
-            .named::<PublicKey, _>(X25519, scheme, cups)
+            .named::<PublicKey, _, Blake3>(X25519, scheme, cups)
             .suite(&peer),
     }
 }
@@ -146,25 +146,20 @@ fn fuzz(input: FuzzInput) {
         let (listener_sink, mut adversary_l_stream) = mocks::Channel::init();
         let (mut adversary_l_sink, dialer_stream) = mocks::Channel::init();
 
-        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                dialer_signer.public_key(),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-            )
-            .with(dialer_signer.clone(), X25519),
-        );
+        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(dialer_signer.public_key()).with::<Blake3>(dialer_signer.clone(), X25519),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ));
         let suite = suite_of(&dialer_handshake, listener_signer.public_key(), sake, cups);
         let dialer_handshake = Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)));
 
-        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                listener_signer.public_key(),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-            )
-            .with(listener_signer.clone(), X25519),
-        );
+        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(listener_signer.public_key())
+                .with::<Blake3>(listener_signer.clone(), X25519),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ));
         let listener_suite = suite_of(&listener_handshake, dialer_signer.public_key(), sake, cups);
         let listener_handshake =
             Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)));

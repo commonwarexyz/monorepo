@@ -2,16 +2,15 @@
 
 use super::Error;
 use crate::{
-    Admission, Handshake, Upgrader as _,
+    Admission, Handshake, Secret, Upgrader as _,
     cups::{self, Cups},
     utils::codec::{recv_frame, send_frame},
 };
-use commonware_cryptography::{ChaCha20Poly1305, transcript::Transcript};
+use commonware_cryptography::ChaCha20Poly1305;
 use commonware_runtime::{
     Error as RuntimeError, IoBuf, IoBufs, Runner as _, Spawner as _, Stream, Supervisor as _,
     deterministic, mocks,
 };
-use commonware_utils::Array;
 use std::time::Duration;
 
 /// Namespace both peers bind.
@@ -22,15 +21,12 @@ const MAX_MESSAGE_SIZE: u32 = 1024;
 
 /// Results of the dialer and the listener of one handshake. `S` is the suite type of the
 /// listener and `N` names the peers.
-pub(super) type Outcome<S, N> = (Result<Transcript, Error>, Result<(N, S, Transcript), Error>);
+pub(super) type Outcome<S, N> = (Result<Secret, Error>, Result<(N, S, Secret), Error>);
 
 /// Results of the dialer and the listener of one handshake with the own suite each reports. The
 /// dialer returns its own suite. The listener returns the name and the suite of the dialer, then
 /// its own suite. `D` and `L` are the suite types of the dialer and the listener.
-pub(super) type Paired<D, L, N> = (
-    Result<(D, Transcript), Error>,
-    Result<(N, L, L, Transcript), Error>,
-);
+pub(super) type Paired<D, L, N> = (Result<(D, Secret), Error>, Result<(N, L, L, Secret), Error>);
 
 /// Drops the own suites from the results of [paired].
 fn unpaired<D, L, N>((dialed, listened): Paired<D, L, N>) -> Outcome<L, N> {
@@ -54,7 +50,7 @@ pub(super) fn paired<D, L>(
 ) -> Paired<D::Suite, L::Suite, D::Name>
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -85,7 +81,7 @@ pub(super) fn admitted<D, L>(
 ) -> (Paired<D::Suite, L::Suite, D::Name>, usize)
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -103,7 +99,7 @@ pub(super) fn handshake<D, L>(
 ) -> Outcome<L::Suite, D::Name>
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -139,7 +135,7 @@ pub(super) fn relayed<D, L>(
 ) -> Outcome<L::Suite, D::Name>
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -168,7 +164,7 @@ pub(super) fn counted<D, L>(
 ) -> (Outcome<L::Suite, D::Name>, usize)
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -217,7 +213,7 @@ fn run<D, L>(
 ) -> (Paired<D::Suite, L::Suite, D::Name>, usize)
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,

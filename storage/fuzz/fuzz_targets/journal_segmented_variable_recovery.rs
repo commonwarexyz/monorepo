@@ -262,7 +262,7 @@ fn fuzz(input: FuzzInput) {
     let runner = deterministic::Runner::new(cfg);
     let ((durable, effective, live, doomed), checkpoint) =
         runner.start_and_recover(move |context| async move {
-            let fault_config = context.storage_fault_config();
+            let oracle = context.storage();
             let remove_rate =
                 Probability::new(u64::from(phase_input.remove_failure) % 101, 100).unwrap();
             let pending = PendingSyncs::default();
@@ -325,19 +325,18 @@ fn fuzz(input: FuzzInput) {
                 let op = phase_input.ops[offset % phase_input.ops.len()];
                 if op & 0x07 == 7 {
                     let min = u64::from(op >> 3) % SECTIONS;
-                    *fault_config.write() = deterministic::FaultConfig {
+                    oracle.set_config(deterministic::FaultConfig {
                         remove_rate: Some(remove_rate),
                         ..Default::default()
-                    };
+                    });
                     let result = drive_pending_syncs(&pending, journal.prune(min)).await;
-                    *fault_config.write() = deterministic::FaultConfig::default();
+                    oracle.set_config(deterministic::FaultConfig::default());
                     match result {
                         Ok((next, did_prune)) => {
                             journal = next;
+                            floor = floor.max(min);
                             if did_prune {
-                                // The completed prune durably removed every blob below the
-                                // floor and gates later mutations below it.
-                                floor = floor.max(min);
+                                // Only removal changes the durable section set.
                                 live.retain(|&candidate| candidate >= min);
                                 durable.retain(|&candidate, _| candidate >= min);
                             }
@@ -363,7 +362,7 @@ fn fuzz(input: FuzzInput) {
             // durability barrier parks with its flush left volatile (every other section
             // syncs durably), so the crash tears that section's bytes per the retention
             // policy. Releasing the gate and polling again instead completes the sync.
-            *fault_config.write() = deterministic::FaultConfig {
+            oracle.set_config(deterministic::FaultConfig {
                 write_rate: Some(WriteConfig {
                     failure_rate: Probability::new(0, 1).unwrap(),
                     retention_rate: Probability::new(u64::from(phase_input.retention % 101), 100)
@@ -375,7 +374,7 @@ fn fuzz(input: FuzzInput) {
                     },
                 }),
                 ..Default::default()
-            };
+            });
             pending.arm();
             let polls = usize::from(phase_input.final_polls) % 2 + 1;
             if let Some(result) = poll_interrupted(&pending, journal.sync_all(), polls).await {
@@ -393,7 +392,9 @@ fn fuzz(input: FuzzInput) {
     let checkpoint = faulted_recovery(checkpoint, recover_once);
 
     deterministic::Runner::from(checkpoint).start(move |context| async move {
-        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        context
+            .storage()
+            .set_config(deterministic::FaultConfig::default());
         let (mut expected, empty) = recover_expected(&context, "segmented-variable-recovery").await;
 
         // Sections are created only by appends and removed only by prunes, and both effects

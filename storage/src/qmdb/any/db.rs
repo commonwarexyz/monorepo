@@ -11,13 +11,13 @@ use crate::{
         contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
-    qmdb::{Error, bitmap::Candidates as _, chain::Commitment, metrics::Metrics},
+    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics, operation::KeyConfig},
 };
 use commonware_codec::{Codec, CodecShared};
 use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, Spawner};
+use commonware_runtime::{Error as RuntimeError, Handle, Spawner};
 use commonware_utils::bitmap;
 use core::{
     borrow::Borrow,
@@ -408,7 +408,7 @@ where
     /// the inactivity floor.
     ///
     /// The future does not borrow the database, so it can run alongside any database operation,
-    /// and it can be dropped at any point. Prefetching is best effort. Failures are logged.
+    /// and it can be dropped at any point. The first read error ends the prefetch.
     /// A prefetch may hold backing blobs open before it is first polled. Finish or drop
     /// outstanding prefetches before reopening the same database.
     ///
@@ -424,7 +424,8 @@ where
     pub fn prefetch<Q: Borrow<U::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S, Q>
+    {
         let mut positions = Vec::with_capacity(keys.len());
         self.index
             .get_many(keys.iter().map(Borrow::borrow), |_, &loc| {
@@ -435,30 +436,34 @@ where
         self.log.prefetch(&positions)
     }
 
-    /// Return a future that reads the first `candidates` active operations at or above the
-    /// inactivity floor into the page cache, so a later batch can raise the floor without
-    /// storage I/O.
+    /// Return a future that reads the first `candidates` operations at or above `floor` that this
+    /// database counts as active, and possibly the inactive operations between them, into the page
+    /// cache, so a later batch can raise the floor without storage I/O. A `floor` below the
+    /// inactivity floor reads from the inactivity floor.
     ///
     /// A batch raises the floor by reading active operations in location order from the floor of
-    /// the state it builds on, up to the `entries` of its policy's
-    /// [Limits](crate::qmdb::floor::Limits). It passes the operations its own writes supersede
-    /// without counting them, so its walk spans at most its entries plus the keys it updates or
-    /// deletes. The next batch continues where that one stopped, so warming that span for a batch
-    /// and for the batch after it covers both. Otherwise behaves like [Self::prefetch].
+    /// the state it builds on, which `floor` should be, up to the `entries` of its policy's
+    /// [Limits](crate::qmdb::floor::Limits). It passes without counting the operations that it or
+    /// an ancestor this database has not applied supersedes, which this database still counts as
+    /// active, so its walk spans at most its entries plus those operations. The next batch
+    /// continues where that one stopped, so warming that span for a batch and for the batch after
+    /// it covers both. Otherwise behaves like [Self::prefetch].
     pub fn prefetch_floor(
         &self,
+        floor: Location<F>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S>
+    {
         let candidates = candidates.min(self.active_keys);
-        let mut locations = Vec::with_capacity(candidates);
-        (&self.bitmap).fill(
-            self.inactivity_floor_loc,
+        let mut positions = Vec::with_capacity(candidates);
+        fill_from(
+            &self.bitmap,
+            *floor.max(self.inactivity_floor_loc),
             *self.log.size(),
             candidates,
-            &mut locations,
+            &mut positions,
         );
-        let positions: Vec<u64> = locations.iter().map(|loc| **loc).collect();
-        self.log.prefetch(&positions)
+        self.log.prefetch_dense(&positions)
     }
 
     /// Like [`Self::get_many`] but maps each matched update through `map`, which takes the
@@ -480,18 +485,22 @@ where
         Ok(read_many_map(&self.index, &self.log, self.strategy(), keys, map).await?)
     }
 
-    /// Return the retained operation range `[start, end)`.
+    /// Return the readable operation range `[start, end)`.
     pub fn bounds(&self) -> std::ops::Range<Location<F>> {
         let bounds = self.log.bounds();
         Location::new(bounds.start)..Location::new(bounds.end)
     }
 
     /// Update state gauges from the current database state.
-    pub(crate) fn update_metrics(&self) {
+    pub(crate) fn update_metrics(&self)
+    where
+        C: Mutable<Item = Operation<F, U>>,
+    {
         let bounds = self.log.bounds();
         self.metrics.update(
             bounds.end,
             bounds.start,
+            *self.log.retained_start(),
             *self.inactivity_floor_loc,
             bounds.end - 1,
         );
@@ -546,7 +555,9 @@ where
     /// Prune historical operations prior to `prune_loc`. This does not affect the db's root or
     /// index.
     ///
-    /// The retained start in [`Self::bounds`] can remain below `prune_loc`.
+    /// Afterwards [`Self::bounds`] starts at `prune_loc`, unless it already started higher. The
+    /// log may retain operations below `prune_loc` for blob alignment, and a reopened database
+    /// may start at the oldest of them.
     ///
     /// `prune` requires no prior commit. After a crash, the database remains recoverable;
     /// uncommitted operations are not guaranteed to survive.
@@ -580,7 +591,7 @@ where
     /// # Errors
     ///
     /// - [`Error::NotCommitBoundary`] if `historical_size` is zero or its last operation is
-    ///   retained and is not a commit.
+    ///   readable and is not a commit.
     /// - [`crate::merkle::Error::RangeOutOfBounds`] if the size exceeds the tip or `start_loc`
     ///   is at or beyond the requested commit boundary.
     /// - [`crate::journal::Error::ItemPruned`] or [`crate::merkle::Error::ElementPruned`] if a
@@ -652,16 +663,16 @@ where
         bitmap: Option<bitmap::Prunable<N>>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
-        cache_size: Option<NonZeroUsize>,
         metrics: Metrics<E>,
     ) -> Result<Self, crate::qmdb::Error<F>>
     where
         E: Spawner,
         I: crate::qmdb::IndexBuild<F>,
         C: 'static,
+        Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
     {
-        // Share the log so the index build can hand each parallel worker its own reader. Sole
-        // ownership is recovered (`Arc::into_inner`) once the build has dropped every worker clone.
+        // Share the log so the index build can hand it to each of its tasks. Sole ownership
+        // is recovered (`Arc::into_inner`) once the build has dropped every task's clone.
         let log = Arc::new(log);
         let (inactivity_floor_loc, active_keys, activity) = {
             let bounds = log.bounds();
@@ -680,7 +691,6 @@ where
                     &log,
                     init_concurrency,
                     init_buffer,
-                    cache_size,
                 )
                 .await?;
             (inactivity_floor_loc, active_keys, activity)
@@ -836,7 +846,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, C, I, H, U, const N: usize, S> Db<F, E, C, I, H, U, S, N>
 where
     F: Family,

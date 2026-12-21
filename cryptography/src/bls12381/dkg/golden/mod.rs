@@ -127,7 +127,7 @@
 mod evrf;
 
 use crate::{
-    Signer as _, Verifier as _,
+    Blake3, Signer as _, Verifier as _,
     bls12381::primitives::{
         group::{G1, Private, Scalar, ScalarReadCfg, Share, SmallScalar},
         sharing::{Mode, ModeVersion, Sharing},
@@ -359,7 +359,7 @@ impl Info {
             .map(|previous| dealer_quorum.max(previous.quorum()))
             .unwrap_or(dealer_quorum);
         let summary = {
-            let mut transcript = Transcript::new(NAMESPACE, Version::V1);
+            let mut transcript = Transcript::<Blake3>::new(NAMESPACE, Version::V1);
             transcript
                 .commit(namespace)
                 .commit(round.encode())
@@ -771,7 +771,7 @@ impl SignedDealerLog {
     }
 
     fn signature_message(info: &Info, log: &DealerLog) -> Vec<u8> {
-        Transcript::resume(*info.summary(), Version::V1)
+        Transcript::<Blake3>::resume(*info.summary(), Version::V1)
             .fork(b"dealer log")
             .commit(log.encode())
             .summarize()

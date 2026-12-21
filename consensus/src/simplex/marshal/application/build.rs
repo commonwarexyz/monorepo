@@ -10,11 +10,15 @@
 use crate::{
     Application, Handoff,
     simplex::{
-        marshal::{ancestry::Ancestry, application::gates::Gates},
+        marshal::{
+            ancestry::Ancestry,
+            application::gates::Gates,
+            core::{CommitmentFallback, Mailbox, Variant},
+        },
         types::Context,
     },
 };
-use commonware_cryptography::{Digest, Digested};
+use commonware_cryptography::{Digest, Digested, certificate::Verifier};
 use commonware_macros::select;
 use commonware_runtime::{Clock, Spawner, telemetry::metrics::histogram::Timer};
 use commonware_utils::{
@@ -35,6 +39,31 @@ pub(crate) enum Resolved<D, S, A, M = ()> {
     /// configuration, or unit for standard blocks) is passed to the sealing callback with
     /// the built block.
     Build(A, Timer, M),
+}
+
+/// Returns the block `commitment` identifies, for a proposal to build on.
+///
+/// If `gates` still holds the matching block from this node's last lock-in, the proposal
+/// can build on it without waiting for marshal. Otherwise, request it from marshal under
+/// `fallback`. Returns `None` when marshal can no longer deliver the block.
+pub(crate) async fn parent<S, V, N>(
+    gates: &Gates<V::Commitment, V::Block>,
+    marshal: &Mailbox<S, V, N>,
+    commitment: V::Commitment,
+    fallback: CommitmentFallback,
+) -> Option<V::Block>
+where
+    S: Verifier,
+    V: Variant,
+    N: Array,
+{
+    if let Some(parent) = gates.latest(commitment) {
+        return Some(parent);
+    }
+    marshal
+        .subscribe_by_commitment(commitment, fallback)
+        .await
+        .ok()
 }
 
 /// Answers a prepare request for `consensus_context` from a task spawned from `context` and

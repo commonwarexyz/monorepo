@@ -16,14 +16,8 @@ workspace = true
 [dependencies]
 clap.workspace = true
 colored.workspace = true
-commonware-codec.workspace = true
-commonware-cryptography.workspace = true
-commonware-macros.workspace = true
-commonware-p2p.workspace = true
 commonware-runtime.workspace = true
-commonware-utils.workspace = true
-futures.workspace = true
-rand_core.workspace = true
+commonware-utils = { workspace = true, features = ["std"] }
 reqwest = { workspace = true, features = ["json", "rustls", "blocking"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
