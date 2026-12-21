@@ -1278,6 +1278,43 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_block_can_be_requested_again_after_a_retry() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let participants = &validators.fixture.participants;
+            let control = validators.oracle.control(participants[0].clone());
+            let (mut sender, _receiver) = control.register(CHANNEL, QUOTA).await.unwrap();
+            let (mut driver, mut requests) = validators.driver(&context, control);
+            let older = validators.certificate(0);
+            driver.latest = Some((older.item.clone(), Message::Proof(older).encode()));
+
+            for available in [false, true] {
+                driver.request(participants[1].clone(), NEWEST, &mut sender);
+                assert!(driver.lookups.next_completed().now_or_never().is_none());
+                let Some(Request::Block { height, response }) = requests.recv().await else {
+                    panic!("expected a block lookup");
+                };
+                assert_eq!(height, Height::new(TIP));
+                let block = Executed { height, fork: 0 };
+                let digest = block.digest();
+                response
+                    .send(available.then(|| Digested::precomputed(block, digest)))
+                    .unwrap();
+                let (peer, position, local) = driver.lookups.next_completed().await;
+                driver.answer(peer, position, local);
+                if !available {
+                    assert!(matches!(driver.peers[1].reply, Reply::Unavailable));
+                    driver.request(participants[1].clone(), NEWEST, &mut sender);
+                    assert!(driver.lookups.is_empty());
+                    driver.retry(&mut sender);
+                }
+            }
+            let expected = Message::Ack(validators.votes(NEWEST.get()).remove(0)).encode();
+            assert!(matches!(&driver.peers[1].reply, Reply::Ready(reply) if reply == &expected));
+        });
+    }
+
+    #[test]
     fn a_proof_received_during_a_lookup_prevents_a_conflicting_vote() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
             let validators = Validators::new(&mut context).await;
