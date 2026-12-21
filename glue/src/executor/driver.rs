@@ -1185,6 +1185,41 @@ mod tests {
     }
 
     #[test]
+    fn missing_digests_retry_the_window_and_release_the_ahead_slot() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let participants = &validators.fixture.participants;
+            let control = validators.oracle.control(participants[0].clone());
+            let (mut sender, _receiver) = control.register(CHANNEL, QUOTA).await.unwrap();
+            let (mut driver, mut requests) = validators.driver(&context, control);
+            driver.window = NZU64!(1);
+            driver.pin(&mut sender).await.unwrap();
+            driver
+                .proof(
+                    participants[1].clone(),
+                    validators.certificate(NEWEST.get()),
+                )
+                .unwrap();
+            assert_eq!(driver.ahead, Some(NEWEST));
+
+            while let Ok(Request::Subscribe { subscriber, .. }) = requests.try_recv() {
+                subscriber.response.send(None).unwrap();
+            }
+            let (position, digest) = driver.digests.next_completed().await.unwrap();
+            driver.executed(position, digest, &mut sender).unwrap();
+            assert_eq!(driver.ahead, None);
+            assert!(!driver.slots.contains_key(&NEWEST));
+
+            driver.retry(&mut sender);
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Request::Subscribe { height, .. }) if height == Height::new(1)
+            ));
+            assert!(requests.try_recv().is_err());
+        });
+    }
+
+    #[test]
     fn a_durable_proof_overtakes_a_lookup_and_part_of_a_digest_batch() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
             let validators = Validators::new(&mut context).await;
@@ -1220,6 +1255,8 @@ mod tests {
             driver.latest = Some((certificate.item, proof.clone()));
 
             // The proof now covers the pending lookup outside the window.
+            driver.request(participants[1].clone(), covered, &mut sender);
+            assert!(matches!(driver.peers[1].reply, Reply::Reading));
             let digest = validators.votes(0)[0].item.digest;
             driver.answer(Participant::from_usize(1), Height::zero(), Some(digest));
             assert!(matches!(&driver.peers[1].reply, Reply::Ready(reply) if reply == &proof));
@@ -1248,10 +1285,18 @@ mod tests {
             let control = validators.oracle.control(participants[0].clone());
             let (mut sender, _receiver) = control.register(CHANNEL, QUOTA).await.unwrap();
             let (mut driver, mut requests) = validators.driver(&context, control);
-            // Earlier sync targets can still exist below the retained range.
+            // Only validators can request a vote for a retained, scheduled block.
             driver.first = NEWEST;
+            driver.request(validators.outsider.clone(), NEWEST, &mut sender);
             driver.request(participants[1].clone(), Height::zero(), &mut sender);
+            driver.request(participants[1].clone(), Height::new(u64::MAX), &mut sender);
+            assert!(driver.lookups.is_empty());
             assert!(matches!(driver.peers[1].reply, Reply::Idle));
+            driver
+                .proof(participants[2].clone(), validators.certificate(0))
+                .unwrap();
+            assert!(driver.ahead.is_none());
+
             driver.request(participants[1].clone(), NEWEST, &mut sender);
             assert!(driver.lookups.next_completed().now_or_never().is_none());
             let Some(Request::Block { height, response }) = requests.recv().await else {
