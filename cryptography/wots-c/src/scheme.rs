@@ -1854,6 +1854,7 @@ mod tests {
         Some([44, 147, 7, 55, 105, 28, 39, 28, 31, 23, 4, 10, 15, 5, 27, 85]),
     )]
     #[case::blake3_w256(PhantomData::<WotsCBlake3W256>, None)]
+    #[case::blake3_w256_bal(PhantomData::<WotsCBlake3W256Balanced>, None)]
     #[case::blake3_w16(PhantomData::<WotsCBlake3W16>, None)]
     #[case::sha256_w256(PhantomData::<WotsCSha256W256>, None)]
     #[case::sha3_w16(PhantomData::<WotsCSha3W16>, None)]
