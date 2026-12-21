@@ -85,6 +85,43 @@ impl Source {
     }
 }
 
+/// A wakeup on the voter's single sleep. The ready scan rotates through
+/// machine timers, while the blocking wait uses a fixed order for ties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Deadline {
+    Timer(TimerKind),
+    Publication,
+    Heartbeat,
+}
+
+impl Deadline {
+    fn earliest(
+        timer: impl Fn(TimerKind) -> Option<SystemTime>,
+        publication: Option<SystemTime>,
+        heartbeat: SystemTime,
+    ) -> (SystemTime, Self) {
+        // min_by_key picks the first equal deadline. Give machine timers
+        // priority in their declared order, then publication, then heartbeat.
+        TimerKind::ALL
+            .into_iter()
+            .filter_map(|kind| timer(kind).map(|at| (at, Self::Timer(kind))))
+            .chain(publication.map(|at| (at, Self::Publication)))
+            .chain([(heartbeat, Self::Heartbeat)])
+            .min_by_key(|(at, _)| *at)
+            .expect("the heartbeat is always armed")
+    }
+
+    const fn fire<P: Array, S: Scheme, D: Digest>(self) -> (Source, RuntimeEvent<P, S, D>) {
+        match self {
+            Self::Timer(TimerKind::View) => (Source::Timer, RuntimeEvent::ViewTimer),
+            Self::Timer(TimerKind::Production) => (Source::Timer, RuntimeEvent::ProductionTimer),
+            Self::Timer(TimerKind::Pace) => (Source::Timer, RuntimeEvent::PaceTimer),
+            Self::Publication => (Source::Publication, RuntimeEvent::Publication),
+            Self::Heartbeat => (Source::Heartbeat, RuntimeEvent::Heartbeat),
+        }
+    }
+}
+
 /// Which sources may be admitted in one arbitration pass.
 #[derive(Clone, Copy)]
 pub(crate) struct Gates(pub(crate) [bool; Source::COUNT]);
@@ -502,11 +539,7 @@ where
                     .timers()
                     .find(|&kind| self.timers.due(kind, now))
                     .map_or(Poll::Pending, |kind| {
-                        Poll::Ready(match kind {
-                            TimerKind::View => RuntimeEvent::ViewTimer,
-                            TimerKind::Production => RuntimeEvent::ProductionTimer,
-                            TimerKind::Pace => RuntimeEvent::PaceTimer,
-                        })
+                        Poll::Ready(Deadline::Timer(kind).fire().1)
                     }),
                 Source::Resolution => self.poll_arm(Arm::Resolution, &mut Probe::Now),
                 Source::Observation => self.poll_arm(Arm::Observation, &mut Probe::Now),
@@ -558,38 +591,18 @@ where
             async move { mailbox.wait_for_capacity().await }
         }));
         let timers = gates.allows(Source::Timer, None);
-        // Register at most one sleep for the earliest active deadline, preserving exact priority
-        // order (View > Production > Pace > Publication > Heartbeat) on equal deadlines.
-        let candidates: [(Option<SystemTime>, Source, u8); 5] = [
-            (
-                timers
-                    .then(|| self.timers.deadline(TimerKind::View))
-                    .flatten(),
-                Source::Timer,
-                0,
-            ),
-            (
-                timers
-                    .then(|| self.timers.deadline(TimerKind::Production))
-                    .flatten(),
-                Source::Timer,
-                1,
-            ),
-            (
-                timers
-                    .then(|| self.timers.deadline(TimerKind::Pace))
-                    .flatten(),
-                Source::Timer,
-                2,
-            ),
-            (self.egress.next_attempt(), Source::Publication, 3),
-            (Some(self.timers.heartbeat_at()), Source::Heartbeat, 4),
-        ];
-        let earliest = candidates
-            .into_iter()
-            .filter_map(|(deadline, source, kind)| deadline.map(|at| (at, kind, source)))
-            .min_by_key(|&(at, kind, _)| (at, kind));
-        let mut next_timer = pin!(earliest.map(|(at, _, _)| self.context.sleep_until(at)));
+        let (at, deadline) = Deadline::earliest(
+            |kind| {
+                if timers {
+                    self.timers.deadline(kind)
+                } else {
+                    None
+                }
+            },
+            self.egress.next_attempt(),
+            self.timers.heartbeat_at(),
+        );
+        let mut next_timer = pin!(self.context.sleep_until(at));
         let (source, event) = poll_fn(|cx| {
             if gates.allows(Source::Persistence, None)
                 && let Poll::Ready(event) =
@@ -607,16 +620,8 @@ where
                     }
                 }
             }
-            if let Some((_, kind, source)) = earliest
-                && poll_optional(next_timer.as_mut(), cx).is_ready()
-            {
-                let event = match kind {
-                    0 => RuntimeEvent::ViewTimer,
-                    1 => RuntimeEvent::ProductionTimer,
-                    2 => RuntimeEvent::PaceTimer,
-                    3 => RuntimeEvent::Publication,
-                    _ => RuntimeEvent::Heartbeat,
-                };
+            if next_timer.as_mut().poll(cx).is_ready() {
+                let (source, event) = deadline.fire();
                 return Poll::Ready((Some(source), event));
             }
             for (source, arm) in [
@@ -799,6 +804,27 @@ mod tests {
         }
         assert!(closed.allows(Source::Publication, None));
         assert!(closed.allows(Source::Heartbeat, None));
+    }
+
+    #[test]
+    fn earliest_deadline_uses_timer_order_only_for_ties() {
+        let now = SystemTime::UNIX_EPOCH;
+        let later = now + std::time::Duration::from_secs(1);
+        for (index, expected) in TimerKind::ALL.into_iter().enumerate() {
+            let armed = |kind| TimerKind::ALL[index..].contains(&kind).then_some(now);
+            assert_eq!(
+                Deadline::earliest(armed, Some(now), now),
+                (now, Deadline::Timer(expected))
+            );
+        }
+        assert_eq!(
+            Deadline::earliest(|_| None, Some(now), now),
+            (now, Deadline::Publication)
+        );
+        assert_eq!(
+            Deadline::earliest(|_| Some(later), Some(later), now),
+            (now, Deadline::Heartbeat)
+        );
     }
 
     #[test]
