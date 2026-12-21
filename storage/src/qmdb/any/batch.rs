@@ -2039,10 +2039,10 @@ where
 
         // A batch built on the database merkleizes only against the database at that state, so the
         // database's floor and active keys are the ones the batch builds on.
-        let (base_inactivity_floor_loc, base_active_keys) = match parent {
-            Some(parent) => (parent.bounds.inactivity_floor, parent.total_active_keys),
-            None => (db.inactivity_floor_loc, db.active_keys),
-        };
+        let (base_inactivity_floor_loc, base_active_keys) = parent.map_or_else(
+            || (db.inactivity_floor_loc, db.active_keys),
+            |parent| (parent.bounds.inactivity_floor, parent.total_active_keys),
+        );
 
         // A parent with no unapplied batch in its chain is the database's own state. An empty diff
         // resolves no key, so the index answers alone.
