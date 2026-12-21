@@ -912,23 +912,28 @@ struct Blake3GearOp<'a> {
     n: usize,
 }
 
+impl Blake3GearOp<'_> {
+    /// Runs the wide gear for 16-byte nodes and returns the number of chains left.
+    #[inline(always)]
+    fn run_wide_16<S: Simd>(&mut self, simd: S) -> usize {
+        let min_live = match S::U32_LANES {
+            4 => BLAKE3_X8_MIN_LIVE,
+            16 => BLAKE3_X32_MIN_LIVE,
+            _ => return self.n_active,
+        };
+        let mut wide = Blake3Gear::<S, 5, 4, 2>::new(simd);
+        run_gear_lpt(&mut wide, self.jobs, self.active, self.n_active, min_live)
+    }
+}
+
 impl<S: Simd> Operation<S> for Blake3GearOp<'_> {
     type Output = ();
 
     #[inline(always)]
-    fn portable(self, simd: S) {
-        let mut n = self.n_active;
+    fn portable(mut self, simd: S) {
         match self.n {
             16 => {
-                let min_live = match S::U32_LANES {
-                    4 => Some(BLAKE3_X8_MIN_LIVE),
-                    16 => Some(BLAKE3_X32_MIN_LIVE),
-                    _ => None,
-                };
-                if let Some(min_live) = min_live {
-                    let mut wide = Blake3Gear::<S, 5, 4, 2>::new(simd);
-                    n = run_gear_lpt(&mut wide, self.jobs, self.active, n, min_live);
-                }
+                let n = self.run_wide_16(simd);
                 if n > 0 {
                     let mut narrow = Blake3Gear::<S, 5, 4, 1>::new(simd);
                     run_gear_lpt(&mut narrow, self.jobs, self.active, n, 1);
@@ -936,11 +941,11 @@ impl<S: Simd> Operation<S> for Blake3GearOp<'_> {
             }
             24 => {
                 let mut gear = Blake3Gear::<S, 7, 6, 1>::new(simd);
-                run_gear_lpt(&mut gear, self.jobs, self.active, n, 1);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             32 => {
                 let mut gear = Blake3Gear::<S, 9, 8, 1>::new(simd);
-                run_gear_lpt(&mut gear, self.jobs, self.active, n, 1);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             _ => unreachable!("unsupported WOTS+C node length"),
         }
@@ -3168,6 +3173,38 @@ mod tests {
                 check_gear_schedulers(&init, n);
             }
         }
+    }
+
+    #[test]
+    fn blake3_width_handoffs() {
+        // Chain 8 refills chain 7's lane after 100 steps. At step 122 five lanes
+        // finish together, leaving the refilled chain with the most work.
+        let steps = [180, 152, 122, 122, 122, 122, 122, 100, 90];
+        let mut init = make_jobs(steps.len(), 16, false);
+        for (i, job) in init.iter_mut().enumerate() {
+            job.steps = steps[i];
+            job.start_pos = ((i as u32) << 16) | (255 - job.steps);
+        }
+
+        let mut jobs = init.clone();
+        let mut active = [0; 9];
+        let n_active = init_lpt_order(&jobs, &mut active);
+        let remaining = Blake3GearOp {
+            jobs: &mut jobs,
+            active: &mut active,
+            n_active,
+            n: 16,
+        }
+        .run_wide_16(EmulatedNeon);
+
+        assert_eq!(&active[..remaining], &[8, 0, 1]);
+        for (i, left) in [(8, 68), (0, 58), (1, 30)] {
+            assert_eq!(jobs[i].steps, left);
+            assert_eq!(jobs[i].start_pos, init[i].start_pos + steps[i] - left);
+        }
+
+        // Run both widths and compare the completed chains with the scalar reference.
+        check_gear_schedulers(&init, 16);
     }
 
     #[test]
