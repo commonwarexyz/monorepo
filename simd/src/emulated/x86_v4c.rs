@@ -8,11 +8,12 @@ use crate::X86V4C;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmulatedX86V4C;
 
-super::common::impl_common!(EmulatedX86V4C, 64, 32, 16, 8, x86_v4c, inline(never));
+super::common::impl_common!(EmulatedX86V4C, 64, 32, 16, 8, x86_v4c);
 super::common::impl_clmul!(EmulatedX86V4C);
 
 impl X86V4C for EmulatedX86V4C {
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_load_be(self, input: &[u8]) -> Self::U32 {
         assert!(input.len() >= 64);
         core::array::from_fn(|i| {
@@ -26,7 +27,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_rounds2(self, a: Self::U32x4, b: Self::U32x4, k: Self::U32x4) -> Self::U32x4 {
         let [mut h, mut g, mut d, mut c] = a;
         let [mut f, mut e, mut b, mut a] = b;
@@ -49,7 +51,8 @@ impl X86V4C for EmulatedX86V4C {
         [f, e, b, a]
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_msg1(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
         let next = [a[1], a[2], a[3], b[0]];
         core::array::from_fn(|i| {
@@ -58,7 +61,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_msg2(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
         let mut r = [0u32; 4];
         for i in 0..4 {
@@ -68,7 +72,8 @@ impl X86V4C for EmulatedX86V4C {
         r
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_eq_mask(self, a: Self::U32, b: Self::U32) -> u16 {
         let mut mask = 0;
         for i in 0..16 {
@@ -77,7 +82,8 @@ impl X86V4C for EmulatedX86V4C {
         mask
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_eq_mask(self, a: Self::U64, b: Self::U64) -> u8 {
         let mut mask = 0;
         for i in 0..8 {
@@ -86,7 +92,8 @@ impl X86V4C for EmulatedX86V4C {
         mask
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_ternary<const MASK: i32>(self, a: Self::U32, b: Self::U32, c: Self::U32) -> Self::U32 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -100,7 +107,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_ternary<const MASK: i32>(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -114,7 +122,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_shuffle128(self, value: Self::U8, indices: Self::U8) -> Self::U8 {
         core::array::from_fn(|i| {
             if indices[i] & 0x80 != 0 {
@@ -125,7 +134,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_shuffle_groups<const MASK: i32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -138,7 +148,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_unpackhi64(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             let source = i / 4 * 4 + 2 + i % 2;
@@ -146,7 +157,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_shuffle128<const MASK: i32>(self, value: Self::U32) -> Self::U32 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -156,7 +168,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_shuffle2_128<const MASK: i32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -171,7 +184,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_blend128<const MASK: i32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!((0..16).contains(&MASK));
         core::array::from_fn(|i| {
@@ -183,7 +197,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_unpacklo32(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             let source = i / 4 * 4 + i % 4 / 2;
@@ -191,7 +206,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_unpackhi32(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             let source = i / 4 * 4 + 2 + i % 4 / 2;
@@ -199,7 +215,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_unpacklo64(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             let source = i / 4 * 4 + i % 2;
@@ -207,7 +224,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_compress(self, value: Self::U32, mask: Self::U32) -> Self::U32 {
         let mut result = [0; 16];
         let kept = value
@@ -220,12 +238,13 @@ impl X86V4C for EmulatedX86V4C {
         result
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32 {
         core::array::from_fn(|i| value[i % 4])
     }
 
-    #[inline(never)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_gf_mul(self, a: Self::U8, b: Self::U8) -> Self::U8 {
         core::array::from_fn(|i| {
             let mut a = a[i];
@@ -247,7 +266,7 @@ impl X86V4C for EmulatedX86V4C {
     }
 
     #[commonware_macros::stability(ALPHA)]
-    #[inline(never)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_gf_affine<const XOR: i32>(self, value: Self::U8, matrix: Self::U64) -> Self::U8 {
         assert!((0..256).contains(&XOR));
         core::array::from_fn(|i| {
@@ -259,7 +278,7 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_madd52lo(self, acc: Self::U64, a: Self::U64, b: Self::U64) -> Self::U64 {
         const MASK: u64 = (1 << 52) - 1;
         core::array::from_fn(|i| {
@@ -267,7 +286,7 @@ impl X86V4C for EmulatedX86V4C {
             acc[i].wrapping_add(product as u64 & MASK)
         })
     }
-    #[inline(never)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_madd52hi(self, acc: Self::U64, a: Self::U64, b: Self::U64) -> Self::U64 {
         const MASK: u64 = (1 << 52) - 1;
         core::array::from_fn(|i| {
@@ -276,7 +295,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_enc_round(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
         let mut out = [0u8; 64];
         for lane in 0..4 {
@@ -290,7 +310,8 @@ impl X86V4C for EmulatedX86V4C {
         out
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_enc_last(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
         let mut out = [0u8; 64];
         for lane in 0..4 {
@@ -304,7 +325,8 @@ impl X86V4C for EmulatedX86V4C {
         out
     }
 
-    #[inline(never)]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_leading_zeros(self, value: Self::U64) -> Self::U64 {
         value.map(|v| u64::from(v.leading_zeros()))
     }

@@ -7,7 +7,7 @@
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmulatedX86V3;
 
-super::common::impl_common!(EmulatedX86V3, 32, 16, 8, 4, portable, inline(never));
+super::common::impl_common!(EmulatedX86V3, 32, 16, 8, 4, portable);
 
 #[cfg(test)]
 mod tests {

@@ -35,7 +35,7 @@ pub(super) fn clmul(a: u64, b: u64) -> u128 {
 macro_rules! impl_clmul {
     ($backend:ty) => {
         impl $crate::ClMul for $backend {
-            #[inline(never)]
+            #[cfg_attr(not(fuzzing), inline(never))]
             fn u64_clmul<const A: usize, const B: usize>(
                 self,
                 a: Self::U64,
@@ -57,10 +57,35 @@ macro_rules! impl_clmul {
 
 pub(super) use impl_clmul;
 
-// Production fallback `EmulatedScalar` passes `inline` so bounds checks and lane arithmetic fold
-// into downstream loops. Test-only wide emulated backends pass `inline(never)` to keep LLVM from
-// expanding multi-lane array loops into consumer kernels during test builds.
+// Production fallback `EmulatedScalar` passes `inline` explicitly so bounds checks and lane
+// arithmetic fold into downstream loops. Wide emulated backends omit the inline argument so
+// they stay `#[inline]` under `cfg(fuzzing)` (for differential fuzzers) and use
+// `#[inline(never)]` otherwise to keep LLVM from expanding multi-lane array loops into
+// consumer kernels during test builds.
 macro_rules! impl_common {
+    (
+        $backend:ty,
+        $u8_lanes:literal,
+        $u16_lanes:literal,
+        $u32_lanes:literal,
+        $u64_lanes:literal,
+        $execute:ident
+    ) => {
+        #[cfg(fuzzing)]
+        super::common::impl_common!(
+            $backend, $u8_lanes, $u16_lanes, $u32_lanes, $u64_lanes, $execute, inline
+        );
+        #[cfg(not(fuzzing))]
+        super::common::impl_common!(
+            $backend,
+            $u8_lanes,
+            $u16_lanes,
+            $u32_lanes,
+            $u64_lanes,
+            $execute,
+            inline(never)
+        );
+    };
     (
         $backend:ty,
         $u8_lanes:literal,
