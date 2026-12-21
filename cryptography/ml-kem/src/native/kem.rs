@@ -613,8 +613,10 @@ pub mod fuzz {
         use super::*;
         use commonware_invariants::minifuzz;
         use commonware_simd::emulated::EmulatedScalar;
+        use rstest::rstest;
 
-        /// Checks that decapsulation rejects a ciphertext with any one of its bits flipped.
+        /// Checks that decapsulation rejects a ciphertext with any bit in the selected quarter
+        /// flipped.
         ///
         /// Most flips leave the message that the ciphertext decrypts to unchanged. Decapsulation
         /// then encrypts the message again, into the ciphertext of the sender, and only the
@@ -623,7 +625,7 @@ pub mod fuzz {
         /// exchanges, too few to meet every position.
         ///
         /// The comparison computes on no vectors, so the test runs on one backend.
-        fn rejects_every_flipped_bit<P: Parameters, const K: usize>() {
+        fn rejects_every_flipped_bit<P: Parameters, const K: usize>(quarter: usize) {
             let simd = EmulatedScalar;
             let key_seed = [1; KEY_SEED];
             let mut ek = vec![0; P::ENCAPSULATION_KEY];
@@ -632,7 +634,11 @@ pub mod fuzz {
             let sent = encapsulate::<_, P, K>(simd, &ek, &[2; SEED], &mut ct)
                 .expect("a generated key must pass the modulus check");
             assert_eq!(decapsulate::<_, P, K>(simd, &key, &ct), sent);
-            for flip in 0..8 * ct.len() {
+            let total = 8 * ct.len();
+            let chunk = total.div_ceil(4);
+            let start = quarter * chunk;
+            let end = (start + chunk).min(total);
+            for flip in start..end {
                 let flipped = flipped(&ct, flip);
                 assert_eq!(
                     *decapsulate::<_, P, K>(simd, &key, &flipped),
@@ -642,19 +648,19 @@ pub mod fuzz {
             }
         }
 
-        #[test]
-        fn rejects_every_flipped_bit_ml_kem_512() {
-            rejects_every_flipped_bit::<MlKem512, 2>();
+        #[rstest]
+        fn rejects_every_flipped_bit_ml_kem_512(#[values(0, 1, 2, 3)] quarter: usize) {
+            rejects_every_flipped_bit::<MlKem512, 2>(quarter);
         }
 
-        #[test]
-        fn rejects_every_flipped_bit_ml_kem_768() {
-            rejects_every_flipped_bit::<MlKem768, 3>();
+        #[rstest]
+        fn rejects_every_flipped_bit_ml_kem_768(#[values(0, 1, 2, 3)] quarter: usize) {
+            rejects_every_flipped_bit::<MlKem768, 3>(quarter);
         }
 
-        #[test]
-        fn rejects_every_flipped_bit_ml_kem_1024() {
-            rejects_every_flipped_bit::<MlKem1024, 4>();
+        #[rstest]
+        fn rejects_every_flipped_bit_ml_kem_1024(#[values(0, 1, 2, 3)] quarter: usize) {
+            rejects_every_flipped_bit::<MlKem1024, 4>(quarter);
         }
 
         #[test]

@@ -1003,6 +1003,11 @@ where
     type Op = O;
     type Error = qmdb::Error<F>;
 
+    #[commonware_macros::stability(ALPHA)]
+    fn snapshot_size(&self) -> Option<Location<F>> {
+        Some(self.tip.size())
+    }
+
     async fn serve(&self, request: Request<F>) -> source::Result<Self> {
         let response = serve_witness::<F, O, H, S, _>(
             &self.tip,

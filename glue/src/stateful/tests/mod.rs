@@ -50,7 +50,7 @@ use commonware_macros::{select, test_group, test_traced};
 use commonware_p2p::simulated::Link;
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Runner as _, Spawner as _, Supervisor as _,
+    Clock as _, Error as RuntimeError, Runner as _, Spawner as _, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
     mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs, release_pending_syncs},
@@ -60,6 +60,7 @@ use commonware_storage::{
     archive::prunable,
     mmr,
     qmdb::{
+        self,
         any::unordered::fixed,
         immutable::fixed as immutable_fixed,
         sync::{Request, Source as QmdbSource, source},
@@ -82,6 +83,7 @@ use rstest::rstest;
 use std::{
     collections::{BTreeMap, VecDeque},
     convert::Infallible,
+    error::Error as _,
     future::Future,
     marker::PhantomData,
     ops::Range,
@@ -3476,12 +3478,12 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
     });
 }
 
-/// QMDB staleness maps to [`ExecutionError::Stale`], refusals that depend only on the block to
-/// [`ExecutionError::Invalid`], and every other failure to [`ExecutionError::Fatal`].
+/// A block can be invalid independently of the database. An interruption cannot decide it.
 #[test]
 fn qmdb_errors_map_to_execution_errors() {
-    use commonware_storage::{mmr, qmdb};
     type Error = qmdb::Error<mmr::Family>;
+
+    // Stale state and block-dependent errors leave storage usable.
     let location = mmr::Location::new(1);
     assert!(matches!(
         ExecutionError::from(Error::StaleRead),
@@ -3511,8 +3513,16 @@ fn qmdb_errors_map_to_execution_errors() {
         ExecutionError::from(Error::LocationOutOfOrder(location, location)),
         ExecutionError::Invalid(_)
     ));
+
+    // Keep the database error until the owner handles it.
     assert!(matches!(
-        ExecutionError::from(Error::NotCommitBoundary(location)),
-        ExecutionError::Fatal(_)
+        ExecutionError::from(Error::Runtime(RuntimeError::Closed)),
+        ExecutionError::Closed
+    ));
+    let failure = ExecutionError::from(Error::NotCommitBoundary(location));
+    assert!(matches!(failure, ExecutionError::Fatal(_)));
+    assert!(matches!(
+        failure.source().and_then(|err| err.downcast_ref::<Error>()),
+        Some(Error::NotCommitBoundary(at)) if *at == location
     ));
 }
