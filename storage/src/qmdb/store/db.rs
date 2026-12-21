@@ -60,8 +60,10 @@ pub struct Config<T: Translator, C, S: Strategy> {
     /// The strategy used to parallelize batched reads.
     pub strategy: S,
 
-    /// Tasks that initialization builds the index on. With 1, initialization spawns nothing and
-    /// builds on the calling task.
+    /// Tasks used to rebuild the index. With one task, the caller builds it inline.
+    ///
+    /// The index decodes only the keys it needs. A value above the configured limit
+    /// can fail to decode on lookup even after a successful open.
     pub init_concurrency: NonZeroUsize,
 }
 

@@ -11,7 +11,7 @@ use crate::{
         contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
-    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics},
+    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics, operation::KeyConfig},
 };
 use commonware_codec::{Codec, CodecShared};
 use commonware_cryptography::Hasher;
@@ -669,6 +669,7 @@ where
         E: Spawner,
         I: crate::qmdb::IndexBuild<F>,
         C: 'static,
+        Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
     {
         // Share the log so the index build can hand it to each of its tasks. Sole ownership
         // is recovered (`Arc::into_inner`) once the build has dropped every task's clone.
