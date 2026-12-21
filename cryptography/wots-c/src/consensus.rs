@@ -1899,14 +1899,14 @@ fn hash_empty_validator_leaf<V: Variant>(leaf_idx: u32) -> [u8; 32] {
 
 #[inline]
 fn hash_super_root<V: Variant, E: EpochConfig>(
-    participants: u32,
+    participants: NonZeroU32,
     validator_tree_root: &[u8; 32],
 ) -> EpochSuperRoot {
     let suite = const { consensus_suite_id::<V, E>() };
     EpochSuperRoot(V::Suite::hash_32(&[
         DOMAIN_LC_SUPER_ROOT,
         &suite,
-        &participants.to_le_bytes(),
+        &participants.get().to_le_bytes(),
         validator_tree_root,
     ]))
 }
@@ -2343,7 +2343,7 @@ where
 /// [CertificateProof]s against the [EpochSuperRoot].
 #[derive(Clone, Debug)]
 pub struct EpochSuperTree<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
-    participants: u32,
+    participants: NonZeroU32,
     identities: Vec<P>,
     labels: Vec<Label>,
     root_trees: Vec<Vec<[u8; 32]>>,
@@ -2361,10 +2361,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
     ) -> Option<Self> {
         // The padded tree needs room for both the leaves and the internal nodes.
         let n = participants.len();
-        if n == 0 {
-            return None;
-        }
-        let n_u32 = u32::try_from(n).ok()?;
+        let count = NonZeroU32::new(n.try_into().ok()?)?;
         let padded = n.checked_next_power_of_two()?;
         padded.checked_mul(2)?;
 
@@ -2408,9 +2405,9 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
         }
 
         let validator_tree = build_binary_tree::<V>(DOMAIN_LC_SUPER_NODE, &val_leaves);
-        let super_root = hash_super_root::<V, E>(n_u32, &validator_tree[1]);
+        let super_root = hash_super_root::<V, E>(count, &validator_tree[1]);
         Some(Self {
-            participants: n_u32,
+            participants: count,
             identities,
             labels,
             root_trees,
@@ -2426,7 +2423,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
     }
 
     /// Returns the committed validator count for this epoch.
-    pub const fn participants(&self) -> u32 {
+    pub const fn participants(&self) -> NonZeroU32 {
         self.participants
     }
 
@@ -2436,7 +2433,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
     /// count or an out-of-range slot.
     pub fn prove(&self, certificate: &Certificate<V, E>) -> Option<CertificateProof<P, E>> {
         // Require one vote per set bit in a bitmap for this committee.
-        if certificate.signers.len() != self.participants as usize {
+        if certificate.signers.len() != self.participants.get() as usize {
             return None;
         }
         let count = certificate.signers.count();
@@ -2552,16 +2549,14 @@ fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConf
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     LightClientVerifier<P, V, E, N>
 {
-    /// Uses `super_root` and the corresponding committee size as the trusted checkpoint. Returns
-    /// `None` for an empty committee.
-    pub fn new(namespace: &[u8], super_root: EpochSuperRoot, participants: u32) -> Option<Self> {
-        let participants = NonZeroU32::new(participants)?;
-        Some(Self {
+    /// Uses `super_root` and its committee size as the trusted checkpoint.
+    pub fn new(namespace: &[u8], super_root: EpochSuperRoot, participants: NonZeroU32) -> Self {
+        Self {
             namespace: N::derive(namespace),
             super_root,
             participants,
             _phantom: PhantomData,
-        })
+        }
     }
 
     /// Returns the committed 32-byte [EpochSuperRoot].
@@ -2570,18 +2565,18 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     }
 
     /// Returns the committed participant count.
-    pub const fn participants(&self) -> u32 {
-        self.participants.get()
+    pub const fn participants(&self) -> NonZeroU32 {
+        self.participants
     }
 
     /// Bounded codec config for decoding [Certificate]s under this epoch.
     pub const fn certificate_codec_config(&self) -> usize {
-        self.participants() as usize
+        self.participants.get() as usize
     }
 
     /// Bounded codec config for decoding [CertificateProof]s under this epoch.
     pub const fn proof_codec_config(&self) -> usize {
-        self.participants() as usize
+        self.participants.get() as usize
     }
 
     /// Upper bound on the encoded size of a [CertificateProof] for `participants` validators.
@@ -2659,9 +2654,9 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     }
 
     fn verify_leaves(&self, leaves: &[Option<(u32, [u8; 32])>], proof: &[[u8; 32]]) -> bool {
-        let depth = validator_tree_depth(self.participants());
+        let depth = validator_tree_depth(self.participants.get());
         verify_validator_multiproof::<V>(depth, leaves, proof).is_some_and(|root| {
-            hash_super_root::<V, E>(self.participants(), &root) == self.super_root
+            hash_super_root::<V, E>(self.participants, &root) == self.super_root
         })
     }
 
@@ -2674,7 +2669,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     ) -> bool {
         // The bitmap must cover the committee and identify at least a quorum. Each set bit needs
         // one vote and one proof.
-        if certificate.signers.len() != self.participants() as usize {
+        if certificate.signers.len() != self.participants.get() as usize {
             return false;
         }
         let quorum = F::quorum(self.participants) as usize;
@@ -2703,7 +2698,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             let Ok(idx) = u32::try_from(usize::from(signer)) else {
                 return false;
             };
-            if idx >= self.participants() {
+            if idx >= self.participants.get() {
                 return false;
             }
             let msg_digest = vote_message_digest::<P, V, E>(ns, &msg, &signer_proof.identity);
@@ -2994,15 +2989,15 @@ macro_rules! impl_certificate_wots_c {
             pub fn new(
                 namespace: &[u8],
                 super_root: $crate::consensus::EpochSuperRoot,
-                participants: u32,
-            ) -> Option<Self> {
-                Some(Self {
+                participants: ::core::num::NonZeroU32,
+            ) -> Self {
+                Self {
                     generic: $crate::consensus::LightClientVerifier::new(
                         namespace,
                         super_root,
                         participants,
-                    )?,
-                })
+                    ),
+                }
             }
 
             /// Returns the committed 32-byte [EpochSuperRoot]($crate::consensus::EpochSuperRoot).
@@ -3011,7 +3006,7 @@ macro_rules! impl_certificate_wots_c {
             }
 
             /// Returns the committed participant count.
-            pub const fn participants(&self) -> u32 {
+            pub const fn participants(&self) -> ::core::num::NonZeroU32 {
                 self.generic.participants()
             }
 
@@ -3133,7 +3128,7 @@ mod tests {
     use commonware_macros::test_group;
     use commonware_math::algebra::Random as _;
     use commonware_parallel::{Sequential, mocks::explore};
-    use commonware_utils::{N3f1, TestRng, non_empty};
+    use commonware_utils::{N3f1, NZU32, TestRng, non_empty};
     use rand_core::Rng as _;
     use rstest::rstest;
 
@@ -3668,9 +3663,8 @@ mod tests {
         let light = LightVerifier::<ed25519::PublicKey, WotsCBlake3W512, TreeLayout<4, 4>>::new(
             b"test-wots-c-consensus",
             tree.root(),
-            4,
-        )
-        .unwrap();
+            tree.participants(),
+        );
         let mut proofs: Vec<_> = certs
             .iter()
             .map(|(_, cert)| tree.prove_certificate(cert.clone()).unwrap())
@@ -3854,7 +3848,8 @@ mod tests {
             .epoch_super_tree(&Sequential)
             .expect("a nonempty committee must have a commitment");
         let super_root = super_tree.root();
-        assert_eq!(super_tree.participants(), N_VALIDATORS as u32);
+        let participants = super_tree.participants();
+        assert_eq!(participants.get() as usize, N_VALIDATORS);
 
         // Collect two quorums with votes spread across all four subtrees.
         let payload_a = Sha256Digest::from([0x42u8; 32]);
@@ -3910,17 +3905,15 @@ mod tests {
 
         // Build the verifier from the encoded checkpoint and the protocol namespace.
         let decoded_root = EpochSuperRoot::decode(super_root.encode()).unwrap();
-        let lc =
-            LightVerifier::<ed25519::PublicKey, V, E>::new(ns, decoded_root, N_VALIDATORS as u32)
-                .unwrap();
+        let lc = LightVerifier::<ed25519::PublicKey, V, E>::new(ns, decoded_root, participants);
         assert_eq!(lc.super_root(), super_root);
-        assert_eq!(lc.participants(), N_VALIDATORS as u32);
+        assert_eq!(lc.participants(), participants);
 
         // The standalone proof must round-trip within the checkpoint-derived size bound.
         let encoded_proof = proof_a.encode();
         assert!(
             encoded_proof.len()
-                <= LightVerifier::<ed25519::PublicKey, V, E>::max_proof_size(N_VALIDATORS as u32)
+                <= LightVerifier::<ed25519::PublicKey, V, E>::max_proof_size(participants.get())
         );
         let decoded_proof = CertificateProof::<ed25519::PublicKey, E>::decode_cfg(
             encoded_proof,
@@ -3934,7 +3927,7 @@ mod tests {
         assert!(
             encoded_light.len()
                 <= LightVerifier::<ed25519::PublicKey, V, E>::max_certificate_size(
-                    N_VALIDATORS as u32
+                    participants.get()
                 )
         );
         let decoded_light = LightCertificate::<ed25519::PublicKey, V, E>::decode_cfg(
@@ -3970,18 +3963,16 @@ mod tests {
         let bad_lc = LightVerifier::<ed25519::PublicKey, V, E>::new(
             ns,
             EpochSuperRoot::from(bad_root_bytes),
-            N_VALIDATORS as u32,
-        )
-        .unwrap();
+            participants,
+        );
         assert!(!bad_lc.verify_certificate(&mut rng, subject_a, &decoded_light, &Sequential));
 
         // A matching root cannot compensate for the wrong committee size.
         let wrong_n_lc = LightVerifier::<ed25519::PublicKey, V, E>::new(
             ns,
             super_root,
-            (N_VALIDATORS - 1) as u32,
-        )
-        .unwrap();
+            NZU32!(participants.get() - 1),
+        );
         assert!(!wrong_n_lc.verify_certificate(&mut rng, subject_a, &decoded_light, &Sequential));
 
         // Keep the proof intact and corrupt one signature without changing its length.
@@ -4024,7 +4015,7 @@ mod tests {
 
         // A valid membership proof cannot make up for a missing quorum vote.
         let short_cert = Certificate::<V, E> {
-            signers: Signers::new(N_VALIDATORS as u32, cert_a.signers.iter().take(QUORUM - 1))
+            signers: Signers::new(participants.get(), cert_a.signers.iter().take(QUORUM - 1))
                 .unwrap(),
             signatures: cert_a.signatures[..QUORUM - 1].to_vec(),
         };
@@ -4047,14 +4038,6 @@ mod tests {
         let empty =
             BiMap::<ed25519::PublicKey, EpochRoots<WotsCBlake3W16, TreeLayout<1, 8>>>::default();
         assert!(EpochSuperTree::build(&empty, &Sequential).is_none());
-        assert!(
-            LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<1, 8>>::new(
-                ns,
-                EpochSuperRoot::default(),
-                0,
-            )
-            .is_none()
-        );
 
         // Exercise a single leaf and padded committees. With one registered root, the signer path
         // above it is empty.
@@ -4070,9 +4053,8 @@ mod tests {
             let lc = LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<1, 8>>::new(
                 ns,
                 super_tree.root(),
-                n as u32,
-            )
-            .unwrap();
+                super_tree.participants(),
+            );
 
             // Take a quorum in reverse fixture order. Assembly sorts votes by participant index.
             let atts: Vec<_> = schemes

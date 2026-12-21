@@ -24,7 +24,7 @@ use commonware_utils::{
     union_unique,
 };
 use rand_core::CryptoRng;
-use std::{fmt::Debug, marker::PhantomData};
+use std::{fmt::Debug, marker::PhantomData, num::NonZeroU32};
 
 /// Fallback votes and the ordered keys authenticated by the checkpoint.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -152,11 +152,12 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
     }
 
     /// Opens a trusted checkpoint produced by [Prover::roots].
+    /// Returns `None` if the tree has fewer than two slots.
     pub fn new(
         base: &[u8],
         epoch: Epoch,
         roots: (EpochSuperRoot, [u8; 32]),
-        participants: u32,
+        participants: NonZeroU32,
     ) -> Option<Self> {
         if E::SLOTS < 2 {
             return None;
@@ -165,7 +166,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
         let ns = namespace::<V, E>(base, epoch, &keys);
         Some(Self {
             epoch,
-            wots: super::super::LightVerifier::new(&ns, root, participants)?,
+            wots: super::super::LightVerifier::new(&ns, root, participants),
             keys,
             fallback_ns: Namespace::new(&union_unique(&ns, b"fallback")),
             _key: PhantomData,
