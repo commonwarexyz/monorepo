@@ -2,7 +2,7 @@
 
 mod rotation;
 use super::{mailbox::JoinProgress, *};
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use commonware_actor::{Feedback, mailbox::new as channel};
 use commonware_codec::{
     Buf, Decode as _, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
@@ -31,12 +31,13 @@ use commonware_runtime::{
     Handle, Quota, Runner as _, Storage as _, Supervisor as _, buffer::paged::CacheRef,
     deterministic,
 };
-use commonware_storage::translator::TwoCap;
+use commonware_storage::{metadata, translator::TwoCap};
 use commonware_utils::{
     Acknowledgement as _, NZDuration, NZU16, NZU64, NZUsize,
     acknowledgement::{Exact, ExactWaiter},
     channel::ring,
-    non_empty, probability,
+    fixed_bytes, non_empty, probability,
+    sequence::FixedBytes,
     sync::Mutex,
 };
 use futures::{FutureExt as _, StreamExt as _};
@@ -1341,6 +1342,39 @@ fn checkpoint_start_executes_after_the_synced_block() {
         // A checkpoint below the base can no longer be answered, and the base answers its own.
         assert_eq!(below.await.unwrap(), None);
         assert_eq!(at.await.unwrap(), Some(base.digest()));
+    });
+}
+
+#[test]
+#[should_panic(expected = "applied chain is missing its base height")]
+fn restart_rejects_an_applied_chain_without_a_base_height() {
+    deterministic::Runner::default().start(|context| async move {
+        let parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (executor, _inbox, mailbox) = parts.start(&context).await;
+        assert!(mailbox.sync_to(certified(6, 1, 100)).await);
+        until(&context, || *parts.adder.resumed.lock() == vec![6]).await;
+        executor.abort();
+        let _ = executor.await;
+
+        // Recreate an applied cursor that predates the base height.
+        let mut cursor = metadata::Metadata::<_, FixedBytes<1>, (Height, Option<Bytes>)>::init(
+            context.child("cursor"),
+            metadata::Config {
+                partition: "executor_applied".into(),
+                codec_config: ((), (..).into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cursor.remove(&fixed_bytes!("02")),
+            Some((Height::new(6), None))
+        );
+        drop(cursor.sync().await.unwrap());
+        let _ = parts.start(&context.child("restarted")).await;
     });
 }
 

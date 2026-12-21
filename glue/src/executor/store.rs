@@ -30,7 +30,7 @@ const APPLIED: FixedBytes<1> = fixed_bytes!("00");
 /// The newest checkpoint matched to a durable block.
 const MATCHED: FixedBytes<1> = fixed_bytes!("01");
 
-/// The block at which state sync started the executed chain.
+/// The first block of the executed chain, either genesis or the installed sync target.
 const BASE: FixedBytes<1> = fixed_bytes!("02");
 
 /// Only sync targets carry proofs in the archive. A target and its proof must survive together.
@@ -131,7 +131,8 @@ where
             cursor: Some(cursor),
             applied: applied.unwrap_or_default(),
         };
-        if applied.is_some() {
+        if let Some(applied) = applied {
+            assert!(store.base() <= applied, "base exceeds applied height");
             let tip = store
                 .get(store.applied)
                 .await
@@ -177,7 +178,7 @@ where
                         "executed chain holds a block other than genesis without an applied cursor"
                     ),
                 }
-                store.apply(Height::zero()).await;
+                store.install(Height::zero(), None).await;
                 (store, Opened::Applied(genesis))
             }
             (false, target) => (store, Opened::Syncing(target)),
@@ -200,8 +201,17 @@ where
         self.applied
     }
 
-    /// Returns the first retained block of the executed chain. Earlier sync targets
-    /// can be adjacent to the installed base in the archive.
+    /// Earlier sync targets can be adjacent to the base, so the archive alone
+    /// cannot tell us where execution started.
+    fn base(&self) -> Height {
+        let cursor = self.cursor.as_ref().expect("applied cursor is open");
+        let (height, _) = cursor
+            .get(&BASE)
+            .expect("applied chain is missing its base height");
+        *height
+    }
+
+    /// Returns the first retained block of the executed chain.
     pub(super) fn retained_from(&self) -> Height {
         let (start, _) = self
             .archive()
@@ -209,11 +219,7 @@ where
             .next()
             .expect("the applied block is retained");
         assert!(start <= self.applied.get(), "the applied block is retained");
-        let cursor = self.cursor.as_ref().expect("applied cursor is open");
-        let base = cursor
-            .get(&BASE)
-            .map_or(Height::zero(), |(height, _)| *height);
-        Height::new(start).max(base)
+        Height::new(start).max(self.base())
     }
 
     /// Returns the archived block at `height`, if retained.
