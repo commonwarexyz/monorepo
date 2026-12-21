@@ -512,17 +512,17 @@ cfg_if::cfg_if! {
                 })
             }
 
-            /// Returns masks for homed groups and the remaining CPUs for floating workers. A group
-            /// floats if it has no home. Returns no floating mask when fewer CPUs remain than there
-            /// are floating workers.
+            /// Returns each group's home mask, if any. Floating workers get a separate mask
+            /// only if a group has a home and enough CPUs remain outside all homes.
             fn reservations(
                 &self,
                 allowed: &CpuSet,
                 groups: impl IntoIterator<Item = (usize, Option<u16>)>,
             ) -> (Vec<Option<CpuSet>>, Option<CpuSet>) {
+                // Reserve each home and count the workers that still float.
                 let mut reserved = CpuSet::empty();
                 let mut floating = 0;
-                let homes = groups
+                let homes: Vec<_> = groups
                     .into_iter()
                     .map(|(width, home)| {
                         let mask =
@@ -537,6 +537,11 @@ cfg_if::cfg_if! {
                         mask
                     })
                     .collect();
+
+                // Without homes, workers use their pool's share or their own startup masks.
+                if homes.iter().all(Option::is_none) {
+                    return (homes, None);
+                }
                 let (remainder, count) = allowed.difference(&reserved);
                 (homes, (count >= floating).then_some(remainder))
             }
@@ -2557,6 +2562,32 @@ mod tests {
                 drop(second);
                 assert_masks(&first, cpus);
                 assert!(first.local().is_none());
+            });
+        }
+
+        /// An unhomed pool regains the CPUs its start handler chose when a split ends.
+        #[test]
+        fn pools_restore_start_handler_masks() {
+            with_pools(|pools, cpus| {
+                if topology().is_none() {
+                    return;
+                }
+
+                // The workers can use CPUs outside their creator's mask.
+                let (a, b) = cpus[..4].split_at(2);
+                restrict_to(a);
+                let all = cpus.to_vec();
+                let builder =
+                    ThreadPoolBuilder::new(NZUsize!(2)).start_handler(move |_| restrict_to(&all));
+                let first = pools.build(builder).unwrap();
+                assert_masks(&first.groups, cpus);
+
+                // Only the split confines the workers to the creator's CPUs.
+                restrict_to(b);
+                let second = pools.build(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+                assert_masks(&first.groups, a);
+                drop(second);
+                assert_masks(&first.groups, cpus);
             });
         }
 
