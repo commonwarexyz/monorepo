@@ -59,8 +59,7 @@
 //! readable even if the actor prunes them while the request waits in the queue.
 //!
 //! Peer rate limits govern arrivals. The reader runs requests concurrently without a separate
-//! limit, even during a floor update. A miss lets the peer retry. A storage failure is fatal
-//! for both local and peer reads.
+//! limit, even during a floor update. A miss lets the peer retry.
 //!
 //! # Cancellation
 //!

@@ -1,7 +1,8 @@
 //! Interfaces for stores of finalized certificates and blocks.
 //!
 //! The marshal actor owns both stores. [CertificateReader] and [BlockReader] serve heights while
-//! the actor writes.
+//! the actor writes. The reader task checks both height lookups and prepared reads for
+//! [interruptions](commonware_storage::is_closed_or_aborted).
 //!
 //! Here height 4 ends a section of a prunable store.
 //!
@@ -12,10 +13,6 @@
 //! ```
 //!
 //! A height the reader returns after `start_sync()` may not be durable yet.
-//!
-//! A failed read is fatal. To report interruption to the reader task, return
-//! [`commonware_runtime::Error::Closed`] or [`commonware_runtime::Error::Aborted`] directly or
-//! preserve it in the [`Error::source`] chain. This also applies to prepared reads.
 
 use crate::{
     Block,

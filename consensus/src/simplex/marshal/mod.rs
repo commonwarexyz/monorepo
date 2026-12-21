@@ -217,8 +217,8 @@
 //! ```
 //!
 //! Each store publishes writes by the time their sync completes. A hit can precede durability.
-//! A miss joins the actor's queue behind earlier messages. An interrupted read ends the request
-//! without a reply. A storage failure is fatal for both local and peer reads.
+//! A local miss joins the actor's queue behind earlier messages. An interrupted read ends the
+//! request without a reply.
 //!
 //! A prune request leaves the published views available. Each store removes heights from
 //! its view as it prunes. A read that already loaded a view may still return a removed

@@ -15,8 +15,7 @@
 //!
 //! A full queue can drop a request before the actor reads a snapshot. The actor also declines
 //! requests when no snapshot is published, the requested range is unavailable, or the request
-//! exceeds [`Config::max_serve_ops`]. Each request uses at most one snapshot. A storage failure
-//! is fatal.
+//! exceeds [`Config::max_serve_ops`]. Each request uses at most one snapshot.
 //!
 //! During an apply, the actor waits for the next publication before reading if the requested
 //! size exceeds [`Source::snapshot_size`](commonware_storage::qmdb::sync::Source::snapshot_size).
