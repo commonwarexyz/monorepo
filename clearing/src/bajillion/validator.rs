@@ -1159,10 +1159,10 @@ mod tests {
             let checked = check(close, &parent, &queued).unwrap();
             let proposal = store.settle(&checked).await.unwrap();
             let posted = proposal.summary().digest();
-            *context.storage_fault_config().write() = FaultConfig {
+            context.storage().set_config(FaultConfig {
                 sync_rate: Some(Probability::new(1, 1).unwrap()),
                 ..Default::default()
-            };
+            });
             assert!(matches!(
                 store.apply(proposal, &posted).await,
                 Err(ApplyError::Log(_))

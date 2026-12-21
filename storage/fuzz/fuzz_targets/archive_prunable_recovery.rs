@@ -14,7 +14,7 @@
 
 use arbitrary::Arbitrary;
 use commonware_codec::{Buf, Copying, DecodeExt as _, FixedSize, Read, ReadExt as _};
-use commonware_cryptography::Crc32;
+use commonware_cryptography_crc::Crc32;
 use commonware_runtime::{
     Blob as _, Handle, ReadOptions, Runner, Storage as _, Supervisor as _,
     buffer::paged::{CacheRef, page_len},
@@ -454,9 +454,9 @@ fn fuzz(input: FuzzInput) {
     let first_phase_input = input.clone();
     let cfg = deterministic::Config::default().with_rng(input.entropy);
     let runner = deterministic::Runner::new(cfg);
-    let ((durable, exempt_below, pruned), checkpoint) =
-        runner.start_and_recover(move |context| async move {
-            let fault_config = context.storage_fault_config();
+    let ((durable, exempt_below, pruned, recovery_intended), checkpoint) = runner
+        .start_and_recover(move |context| async move {
+            let oracle = context.storage();
             let remove_rate =
                 Probability::new(u64::from(first_phase_input.remove_failure) % 101, 100).unwrap();
             let pending = PendingSyncs::default();
@@ -471,7 +471,8 @@ fn fuzz(input: FuzzInput) {
                     .expect("initial archive init failed");
             let mut held: Vec<(usize, Handle<()>)> = Vec::new();
             let mut durable = 0usize;
-            let total = first_phase_entries.len();
+            let mut accepted = Vec::new();
+            let mut boundary = 0;
             let mut exempt_below = 0u64;
             let mut pruned = false;
             for (offset, entry) in first_phase_entries.into_iter().enumerate() {
@@ -486,7 +487,12 @@ fn fuzz(input: FuzzInput) {
                         .expect("baseline start_sync failed");
                     release_pending_syncs(&pending);
                     handle.await.expect("baseline sync failed");
-                    durable = durable.max(offset);
+                    durable = durable.max(accepted.len());
+                }
+
+                // Puts below the live boundary leave no record for recovery.
+                if entry.index >= boundary {
+                    accepted.push(entry.clone());
                 }
                 archive = if first_phase_input.multi {
                     archive
@@ -515,7 +521,7 @@ fn fuzz(input: FuzzInput) {
                             .start_sync()
                             .await
                             .expect("pipelined start_sync failed");
-                        held.push((offset + 1, handle));
+                        held.push((accepted.len(), handle));
                     }
                     2 => {
                         let mut parked = pending.lock();
@@ -541,19 +547,18 @@ fn fuzz(input: FuzzInput) {
                             durable = durable.max(covered);
                         }
 
-                        // The archive rounds prune requests down to a section boundary, so only
-                        // indices below that boundary can actually disappear. Input-driven
+                        // Only whole sections can disappear from the crash image. Input-driven
                         // remove faults can fail the prune partway, leaving an index section
                         // deleted while its value section survives, an orphan image the
                         // recovery assertions must observe being cleaned.
                         let min = u64::from(op >> 3);
                         let floor = (min / items_per_section) * items_per_section.get();
-                        *fault_config.write() = deterministic::FaultConfig {
+                        oracle.set_config(deterministic::FaultConfig {
                             remove_rate: Some(remove_rate),
                             ..Default::default()
-                        };
+                        });
                         let result = drive_pending_syncs(&pending, archive.prune(min)).await;
-                        *fault_config.write() = deterministic::FaultConfig::default();
+                        oracle.set_config(deterministic::FaultConfig::default());
                         match result {
                             Ok(next) => archive = next,
                             Err(_) => {
@@ -563,9 +568,10 @@ fn fuzz(input: FuzzInput) {
                                 // the prune flag disables the full-retention assertion, since
                                 // the run crashes here with nothing flushed by a final op.
                                 exempt_below = exempt_below.max(floor);
-                                return (durable, exempt_below, true);
+                                return (durable, exempt_below, true, accepted);
                             }
                         }
+                        boundary = boundary.max(min);
                         pruned |= floor > 0;
                         exempt_below = exempt_below.max(floor);
                     }
@@ -585,7 +591,7 @@ fn fuzz(input: FuzzInput) {
             // Hold both durability barriers open after their buffered writes have reached storage.
             // The crash image can then retain independent byte subsets from the index and value
             // journals, including a retained index entry whose value frame has a bad CRC.
-            *fault_config.write() = deterministic::FaultConfig {
+            oracle.set_config(deterministic::FaultConfig {
                 write_rate: Some(WriteConfig {
                     failure_rate: Probability::new(0, 1).unwrap(),
                     retention_rate: Probability::new(u64::from(retention_percent), 100).unwrap(),
@@ -599,7 +605,7 @@ fn fuzz(input: FuzzInput) {
                 // fail the prune between the two journals' section removals.
                 remove_rate: Some(remove_rate),
                 ..Default::default()
-            };
+            });
             match first_phase_input.final_op % 3 {
                 1 => {
                     // Interrupt a blocking sync mid-flight: each iteration releases the
@@ -611,7 +617,7 @@ fn fuzz(input: FuzzInput) {
                     let polls = usize::from(first_phase_input.final_op >> 2) % 8 + 1;
                     if let Some(result) = poll_interrupted(&pending, archive.sync(), polls).await {
                         drop(result.expect("interrupted sync failed"));
-                        durable = durable.max(total);
+                        durable = durable.max(accepted.len());
                     }
                 }
                 2 => {
@@ -638,7 +644,7 @@ fn fuzz(input: FuzzInput) {
                     drop(archive);
                 }
             }
-            (durable, exempt_below, pruned)
+            (durable, exempt_below, pruned, accepted)
         });
 
     // A failed recovery instance is abandoned. Its crash checkpoint must remain recoverable by
@@ -649,10 +655,11 @@ fn fuzz(input: FuzzInput) {
 
     // Clean recovery: derive the expected view from the raw crash image, then verify the
     // recovered archive against it with faults disabled.
-    let recovery_intended = intended.clone();
     let ((expected, expected_index_sizes, expected_value_sizes), checkpoint) =
         deterministic::Runner::from(checkpoint).start_and_recover(move |context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let cfg = config(items_per_section);
             let (expected, expected_index_sizes, expected_value_sizes) =
                 recover_expected(&context, &cfg, &recovery_intended).await;
@@ -700,7 +707,9 @@ fn fuzz(input: FuzzInput) {
     // Usability: recover once more, re-put every lost entry, and prove the repaired archive
     // serves the full intended view across a sync and reopen.
     deterministic::Runner::from(checkpoint).start(move |context| async move {
-        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        context
+            .storage()
+            .set_config(deterministic::FaultConfig::default());
         let cfg = config(items_per_section);
         let mut archive = TestArchive::init(context.child("archive"), cfg.clone())
             .await

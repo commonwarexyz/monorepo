@@ -12,7 +12,7 @@ use crate::{
 };
 use commonware_consensus::types::{Epoch, Height};
 use commonware_cryptography::{
-    ChaCha20Poly1305, Signer as _,
+    Blake3, ChaCha20Poly1305, Sha3_256, Signer as _,
     bls12381::primitives::{
         group::Private,
         ops::compute_public,
@@ -23,13 +23,16 @@ use commonware_cryptography::{
 };
 use commonware_cryptography_ml_kem::MlKem1024;
 use commonware_math::algebra::Random as _;
-use commonware_p2p::{Address, AddressedPeerSet};
+use commonware_p2p::{Address, AddressedPeerSet, TrackedPeers};
 use commonware_stream::{
     Entry as _, SakeCups, SakeCupsSuite,
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use commonware_utils::ordered::{BiMap, Map};
+use commonware_utils::{
+    TryFromIterator as _,
+    ordered::{BiMap, Map},
+};
 use rand::{SeedableRng as _, rngs::StdRng};
 use std::{hash::Hash, net::SocketAddr, sync::Arc};
 
@@ -107,29 +110,24 @@ impl Keys {
         }
     }
 
-    /// Returns the upgrader of the node. It holds every handshake key from the start, each
-    /// under the key exchange of every registry entry that uses it ([Entries]). The suites of
-    /// a connection select the keys and the entry it runs.
+    /// Registers each handshake key with the KEM and transcript hasher of every entry that
+    /// uses the key ([Entries]).
     ///
     /// ```text
-    ///   key           key exchange              entry (scheme byte)
-    ///   Ed25519       X25519                    SAKE V0
-    ///   ML-DSA-65     ML-KEM-768                SAKE V2 (0)
-    ///   FN-DSA-512    ML-KEM-768                SAKE V2 (1)
-    ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SAKE V2 (1), SAKE V2 (2)
+    ///   key           key exchange              transcript   entry (scheme byte)
+    ///   Ed25519       X25519                    BLAKE3       SAKE V0
+    ///   ML-DSA-65     ML-KEM-768                SHA3-256     SAKE V2 (0)
+    ///   FN-DSA-512    ML-KEM-768                SHA3-256     SAKE V2 (1)
+    ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SHA3-256     SAKE V2 (1), SAKE V2 (2)
     /// ```
     pub fn handshake(&self) -> Handshake {
-        let handshake = Sake::new(
-            self.identity.public_key(),
-            SYNCHRONY_BOUND,
-            MAX_HANDSHAKE_AGE,
-        )
-        .with(self.identity.clone(), sake::X25519)
-        .with(self.ml_dsa.clone(), KEM)
-        .with(self.fn_dsa.clone(), KEM)
-        .with(self.rekeyed.clone(), KEM)
-        .with(self.rekeyed.clone(), MlKem1024);
-        Cups::new(handshake)
+        let identity = sake::Identity::new(self.identity.public_key())
+            .with::<Blake3>(self.identity.clone(), sake::X25519)
+            .with::<Sha3_256>(self.ml_dsa.clone(), KEM)
+            .with::<Sha3_256>(self.fn_dsa.clone(), KEM)
+            .with::<Sha3_256>(self.rekeyed.clone(), KEM)
+            .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024);
+        Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
     }
 }
 
@@ -152,15 +150,15 @@ pub struct Identity {
     pub rekeyed: FnDsaPublicKey,
 }
 
-/// Protocol registry of the network. An entry is one combination of key type, key exchange,
-/// and record protocol, and a peer set registers its members under one entry.
+/// Each peer set registers its members under one entry. The entry fixes the public key type,
+/// key exchange, transcript hasher and record protocol for every connection in the set.
 ///
 /// ```text
-///   entry         handshake     key type     key exchange   records   eras
-///   classical     SAKE V0       Ed25519      X25519         CUPS V0   Classical
-///   ml_dsa        SAKE V2 (0)   ML-DSA-65    ML-KEM-768     CUPS V1   MlDsa
-///   fn_dsa        SAKE V2 (1)   FN-DSA-512   ML-KEM-768     CUPS V1   FnDsa, Rekeyed
-///   ml_kem_1024   SAKE V2 (2)   FN-DSA-512   ML-KEM-1024    CUPS V1   MlKem1024
+///   entry         SAKE    key type     KEM           transcript   CUPS   eras
+///   classical     V0      Ed25519      X25519        BLAKE3       V0     Classical
+///   ml_dsa        V2(0)   ML-DSA-65    ML-KEM-768    SHA3-256     V1     MlDsa
+///   fn_dsa        V2(1)   FN-DSA-512   ML-KEM-768    SHA3-256     V1     FnDsa, Rekeyed
+///   ml_kem_1024   V2(2)   FN-DSA-512   ML-KEM-1024   SHA3-256     V1     MlKem1024
 /// ```
 ///
 /// The scheme byte names an entry and never a key. [Era::Rekeyed] gives every node a new key
@@ -168,9 +166,9 @@ pub struct Identity {
 #[derive(Clone, Debug)]
 pub struct Entries {
     classical: cups::Entry<sake::Keyed<PublicKey, sake::X25519>>,
-    ml_dsa: cups::Entry<sake::Named<MlDsaPublicKey, Kem>>,
-    fn_dsa: cups::Entry<sake::Named<FnDsaPublicKey, Kem>>,
-    ml_kem_1024: cups::Entry<sake::Named<FnDsaPublicKey, MlKem1024>>,
+    ml_dsa: cups::Entry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
+    fn_dsa: cups::Entry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
+    ml_kem_1024: cups::Entry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
 }
 
 impl Entries {
@@ -181,7 +179,7 @@ impl Entries {
     /// Panics if `handshake` holds no key for one of the entries.
     pub fn new(handshake: &Handshake) -> Self {
         Self {
-            classical: handshake.keyed(sake::X25519, sake::Legacy::V0, cups::Version::V0),
+            classical: handshake.keyed(sake::X25519, sake::KeyedVersion::V0, cups::Version::V0),
             ml_dsa: handshake.named(KEM, ML_DSA_SCHEME, cups::Version::V1),
             fn_dsa: handshake.named(KEM, FN_DSA_SCHEME, cups::Version::V1),
             ml_kem_1024: handshake.named(MlKem1024, ML_KEM_1024_SCHEME, cups::Version::V1),
@@ -238,6 +236,10 @@ pub struct Network {
 
     /// Nodes that follow the chain without voting.
     pub observers: Vec<Peer>,
+
+    /// Accept connections from observers without dialing them.
+    #[cfg(test)]
+    pub(crate) secondary_observers: bool,
 }
 
 impl Network {
@@ -262,6 +264,8 @@ impl Network {
             plan,
             validators: (0..validators).map(peer).collect(),
             observers: (validators..validators + observers).map(peer).collect(),
+            #[cfg(test)]
+            secondary_observers: false,
         }
     }
 
@@ -280,8 +284,8 @@ impl Network {
     /// Returns the peer set of `era`: the address of every node and the suite to connect to
     /// it under.
     ///
-    /// Every node is a primary peer, so every node dials every other. A validator therefore
-    /// reaches an observer that is behind the network.
+    /// By default every node is a primary peer, so a validator can dial an observer that
+    /// is behind the network.
     pub fn peer_set(&self, era: Era, entries: &Entries) -> AddressedPeerSet<PublicKey, Suite> {
         let address = |peer: &Peer| Address::Symmetric(peer.address);
         match era {
@@ -306,12 +310,20 @@ impl Network {
     }
 
     /// Returns the name of every node with what `value` gives it.
-    fn map<V>(&self, value: impl Fn(&Peer) -> V) -> Map<PublicKey, V> {
-        let peers: Vec<_> = self
-            .peers()
-            .map(|peer| (peer.identity.name.clone(), value(peer)))
-            .collect();
-        Map::try_from(peers).expect("every node must have a distinct name")
+    fn map<V>(&self, value: impl Fn(&Peer) -> V) -> TrackedPeers<Map<PublicKey, V>> {
+        let member = |peer: &Peer| (peer.identity.name.clone(), value(peer));
+        #[cfg(test)]
+        if self.secondary_observers {
+            let group = |peers: &[Peer]| {
+                Map::try_from_iter(peers.iter().map(member))
+                    .expect("every node must have a distinct name")
+            };
+            return TrackedPeers::new(group(&self.validators), group(&self.observers));
+        }
+        TrackedPeers::primary(
+            Map::try_from_iter(self.peers().map(member))
+                .expect("every node must have a distinct name"),
+        )
     }
 
     /// Returns the schemes `keys` votes with. A node whose keys are not those of a validator
@@ -398,10 +410,17 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handshake::{Completed, Connections, Observed, Role};
     use commonware_cryptography::{Committable as _, Digest as _, certificate::Roster as _};
-    use commonware_runtime::{Runner as _, deterministic};
-    use commonware_utils::NZU64;
-    use std::net::{IpAddr, Ipv4Addr};
+    use commonware_p2p::{
+        AddressableManager as _, Receiver as _, Recipients, Sender as _, authenticated::lookup,
+    };
+    use commonware_runtime::{Clock as _, Quota, Runner as _, Supervisor as _, deterministic};
+    use commonware_utils::{NZU32, NZU64, NZUsize};
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        time::Duration,
+    };
 
     /// Returns a network of three validators and one observer, derived from seeds 0 to 3.
     fn network() -> Network {
@@ -446,11 +465,7 @@ mod tests {
         let network = network();
         let handshake = Keys::from_seed(0).handshake();
         let entries = Entries::new(&handshake);
-        let observed = crate::handshake::Observed::new(
-            handshake,
-            &network,
-            crate::handshake::Connections::default(),
-        );
+        let observed = Observed::new(handshake, &network, Connections::default());
         for peer in network.peers() {
             let suites = Era::ALL.map(|era| entries.suite(&peer.identity, era));
             for (index, suite) in suites.iter().enumerate() {
@@ -471,7 +486,7 @@ mod tests {
                     .primary
                     .get_value(&peer.identity.name)
                     .expect("peer set must name every node");
-                assert_eq!(*suite, entries.suite(&peer.identity, era));
+                assert_eq!(*suite, peer.identity.expected_suite(era));
             }
         }
     }
@@ -490,6 +505,99 @@ mod tests {
             let anchor = network.coding_anchor(parent, Height::new(19), 7).await;
             let reordered = reordered.coding_anchor(parent, Height::new(19), 7).await;
             assert_eq!(anchor.commitment(), reordered.commitment());
+        });
+    }
+
+    /// A pair with only the ML-DSA entry in common exchanges fresh application data
+    /// in both directions, including after the dialer restarts.
+    #[test]
+    fn ml_dsa_traffic_survives_restart() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
+            // Keep the full registry on both nodes. Only the secondary peer can dial.
+            let network = network();
+            let peers = &network.validators;
+            let member = |i: usize| {
+                let peer = &peers[i];
+                (
+                    peer.identity.name.clone(),
+                    (
+                        Address::Symmetric(peer.address),
+                        peer.identity.ml_dsa.clone(),
+                    ),
+                )
+            };
+            let set = TrackedPeers::new(
+                Map::try_from([member(0)]).unwrap(),
+                Map::try_from([member(1)]).unwrap(),
+            );
+            let connections = Connections::default();
+            let launch = |i: usize, run: u8| {
+                let handshake = Keys::from_seed(i as u64).handshake();
+                let entry = Entries::new(&handshake).ml_dsa;
+                let config = lookup::Config::local(
+                    Observed::new(handshake, &network, connections.clone()),
+                    NAMESPACE,
+                    peers[i].address,
+                    NZUsize!(2),
+                    64,
+                    NZUsize!(16),
+                );
+                let (mut node, mut oracle) = lookup::Network::new(
+                    context
+                        .child("node")
+                        .with_attribute("index", i)
+                        .with_attribute("run", run),
+                    config,
+                );
+                oracle.track(0, entry.peers(set.clone()));
+                let (sender, receiver) = node.register(0, Quota::per_second(NZU32!(100)));
+                (node.start(), sender, receiver)
+            };
+
+            // Each run must deliver distinct bytes before its handshake counts as evidence.
+            let (_listener, mut replies, mut requests) = launch(0, 0);
+            for run in 0..2 {
+                let (dialer, mut sender, mut receiver) = launch(1, run);
+                while sender.send(Recipients::All, vec![run, 1], false).is_empty() {
+                    context.sleep(Duration::from_millis(50)).await;
+                }
+                let (from, request) = requests.recv().await.unwrap();
+                assert_eq!(from, peers[1].identity.name);
+                assert_eq!(request.as_ref(), [run, 1]);
+                assert_eq!(
+                    replies
+                        .send(Recipients::One(from), vec![run, 0], false)
+                        .len(),
+                    1
+                );
+                let (from, reply) = receiver.recv().await.unwrap();
+                assert_eq!(from, peers[0].identity.name);
+                assert_eq!(reply.as_ref(), [run, 0]);
+
+                // Check both roles and the independently specified keys, KEM, hasher and byte.
+                for (local, remote, role) in [(0, 1, Role::Listener), (1, 0, Role::Dialer)] {
+                    let local = &peers[local].identity;
+                    let remote = &peers[remote].identity;
+                    let completed = Completed {
+                        local: local.name.clone(),
+                        peer: remote.name.clone(),
+                        role,
+                        own: Some(Era::MlDsa),
+                        era: Some(Era::MlDsa),
+                    };
+                    assert_eq!(connections.count(|h| h == &completed), u64::from(run) + 1);
+                    assert!(connections.latest().contains(&(
+                        local.name.clone(),
+                        remote.name.clone(),
+                        remote.expected_suite(Era::MlDsa),
+                    )));
+                }
+
+                // Close the dialer and let the listener release its reservation before rejoining.
+                dialer.abort();
+                let _ = dialer.await;
+                context.sleep(Duration::from_secs(1)).await;
+            }
         });
     }
 }

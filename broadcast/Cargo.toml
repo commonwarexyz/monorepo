@@ -26,6 +26,7 @@ commonware-utils.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-runtime = { workspace = true, features = ["test-utils"] }
 futures.workspace = true
 tracing-subscriber.workspace = true

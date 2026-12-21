@@ -1,19 +1,21 @@
 //! Simple Authenticated Key Exchange (SAKE).
 //!
-//! SAKE establishes a shared secret [Transcript](crate::transcript::Transcript) from a signed
-//! ephemeral key exchange. Any key encapsulation mechanism ([Kem](crate::Kem)) can perform the
-//! exchange, and [X25519] is the default. SAKE uses BLAKE3 and identity signatures from any
-//! [Signer](crate::Signer).
+//! SAKE establishes a shared secret [Transcript](crate::transcript::Transcript) through a signed
+//! ephemeral key exchange. Each peer authenticates with a [Signer](crate::Signer). The [Context]
+//! type selects the [Kem](crate::Kem) and [transcript hasher](crate::transcript::Hasher). They
+//! default to [X25519] and [BLAKE3](crate::Blake3).
 //!
 //! _This construction is unrelated to [EAP-SAKE] or the [symmetric-key SAKE] protocol._
 //!
 //! # Protocol
 //!
-//! Each peer supplies a [Context] with an application namespace, its signer, the expected peer
-//! identity, a local timestamp, an accepted peer timestamp range, a KEM, and a [Version].
-//! It starts the handshake with the [Names] of both peers, its own first.
-//! Timestamps are in milliseconds. Let `D` and `L` be the public identities, `t_D` and `t_L`
-//! their timestamps, `X` the dialer's fresh encapsulation key, and `Y` the listener's ciphertext.
+//! Each peer creates a [Context] with the application namespace, its signer, the expected peer key
+//! and the [Version]. It supplies its local time and the range of peer timestamps it accepts, both
+//! in milliseconds. When starting the handshake, each peer passes both [Names] with its own first.
+//!
+//! `D` and `L` are the public keys of the dialer and listener. Their timestamps are `t_D` and
+//! `t_L`. The dialer generates a fresh encapsulation key `X` and the listener replies with
+//! ciphertext `Y`.
 //!
 //! ```text
 //! Dialer                                       Listener
@@ -61,28 +63,26 @@
 //!
 //! # Versions
 //!
-//! Both peers must use the same [Version]. Versions have identical message encodings but
-//! different signatures and secret transcripts. A mismatch fails signature verification.
+//! Peers must agree on the [Version] and transcript hasher out of band. The version determines
+//! which packets each signature covers. All versions share the same message formats.
 //!
 //! - [Version::V0] uses `_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE` and
-//!   [transcript::Version::V0](crate::transcript::Version::V0). Its fixed packet schema makes
-//!   this framing unambiguous. It commits `D` after `sig_D`, so authentication requires a
-//!   signature scheme with conservative exclusive ownership: a signature must not also verify
-//!   under a substituted public key. Otherwise a dialer can complete the exchange under such
-//!   a key if the listener admits it.
+//!   [transcript::Version::V0](crate::transcript::Version::V0). The fixed packet schema makes this
+//!   framing unambiguous. V0 commits `D` after `sig_D`, so it requires a signature scheme with
+//!   conservative exclusive ownership. If a signature also verifies under a different public key, a
+//!   dialer can complete the exchange under that key when the listener admits it.
 //! - [Version::V1] uses `_COMMONWARE_CRYPTOGRAPHY_SAKE` and
-//!   [transcript::Version::V1](crate::transcript::Version::V1). Both identities precede every
-//!   signature, binding each signer to its declared identity.
-//! - [Version::V2] uses the namespace and framing of V1, commits mode `2`, then its scheme byte
-//!   and both names. V0 and V1 authenticate keys alone. That binds a connection to a name
-//!   only if each peer is named by the key it uses. If a name is a label that the caller maps to
-//!   a key, and two names map to one key, a third party can relay a V0 or V1 handshake so that an
-//!   honest peer files the connection under the wrong name. Under V2 the dialer signs its view
-//!   of both names, and a listener whose view differs rejects the [Syn] before it answers. The
-//!   caller chooses the bytes of a name and must give distinct names distinct bytes. A
-//!   disagreement on a name fails with the same error as a wrong key. The scheme byte names an
-//!   entry of the application's protocol registry (key type, KEM, and record protocol), so
-//!   distinct entries within one application cannot cross-authenticate (see [Version::V2]).
+//!   [transcript::Version::V1](crate::transcript::Version::V1). Each peer signs both keys.
+//! - [Version::V2] uses the namespace and framing of V1. It commits mode `2`, the scheme byte and
+//!   both names before either peer signs.
+//!
+//! V0 and V1 authenticate keys alone. If two names refer to the same key, a relay can make a peer
+//! accept a connection under the wrong name. These versions bind a name to the connection only when
+//! the key determines the name.
+//!
+//! In V2 the dialer signs both names. If the listener disagrees on either name, it rejects the
+//! [Syn] before replying, with the same error as for a wrong key. The application must encode
+//! distinct names as distinct bytes.
 //!
 //! # Security
 //!
@@ -96,12 +96,12 @@
 //! dialer rejects the listener's confirmation. Protecting application messages requires a record
 //! protocol using keys derived from the transcript.
 //!
-//! The construction does not hide identities or provide 0-RTT data or resumption. SAKE does not
-//! encode identifiers for the KEM, cipher, or record format itself, so peers must agree on them
-//! out of band. V0 and V1 do not bind them in the transcript. Under [Version::V2], giving each
-//! registry entry its own scheme byte binds those choices to both signatures and the derived
-//! keys.
-//! Callers must enforce a handshake deadline separately from the accepted timestamp range.
+//! Peers agree on the key type, KEM, transcript hasher, cipher and record format out of band. V0
+//! and V1 carry no identifier for these choices. In [Version::V2], assigning a distinct scheme byte
+//! to each registry entry binds its choices to both signatures and the derived keys.
+//!
+//! SAKE provides no identity hiding, 0-RTT data or resumption. Callers must enforce a handshake
+//! deadline separately from the accepted timestamp range.
 //!
 //! [EAP-SAKE]: https://www.rfc-editor.org/rfc/rfc4763
 //! [symmetric-key SAKE]: https://eprint.iacr.org/2019/444

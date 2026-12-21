@@ -124,7 +124,6 @@ pub(crate) mod test {
                 page_cache,
             },
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(2),
         }
@@ -266,14 +265,8 @@ pub(crate) mod test {
         });
     }
 
-    /// A staged read that resolved in a grandparent's diff must stay correct when that grandparent
-    /// is applied and dropped before `Staged::merkleize`. The recorded base is one transition older
-    /// than the resolved location (it is the database location the grandparent's own write
-    /// superseded), and the grandparent's apply performs that transition, making the resolved
-    /// location the key's database location. Merkleize must therefore supersede the resolved
-    /// location itself (see `StagedLoc`). Trusting the recorded base instead fails at apply: a
-    /// rewritten key's index location no longer matches the stale base (a panic), and a created
-    /// key's `None` base emits a second create that leaks the migrated location's active bit.
+    /// A staged write must replace the update it read even if the
+    /// grandparent that wrote it has since been applied and dropped.
     #[test_traced("WARN")]
     fn unordered_variable_staged_ancestor_applied_before_merkleize() {
         deterministic::Runner::default().start(|context| async move {
@@ -310,8 +303,7 @@ pub(crate) mod test {
             let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
             assert_eq!(values, vec![Some(to_bytes(1_000)), Some(to_bytes(1_001))]);
 
-            // Apply and drop the grandparent, so the staged resolutions' locations migrate
-            // into the database region, retiring their recorded bases.
+            // Publish the staged locations before merkleizing the child.
             let db = db.apply_batch(grandparent).await.unwrap();
 
             let slots = vec![Slot::Put(to_bytes(2_000)), Slot::Put(to_bytes(2_001))];
@@ -340,15 +332,8 @@ pub(crate) mod test {
         });
     }
 
-    /// A staged read that resolved in an unapplied ancestor's diff keeps its recorded base while
-    /// that ancestor is reachable at `Staged::merkleize` (see `StagedLoc`). The full lifecycle must
-    /// hold under both apply shapes: one `apply_batch` call applying the unapplied ancestors with
-    /// the staged batch (the recorded bases are used directly), and the ancestors applied first by
-    /// their own calls (the staged batch's apply re-resolves each base in the applied ancestors'
-    /// diffs).
-    ///
-    /// Covers grandparent-updated, grandparent-created, and parent-updated keys plus a staged
-    /// delete, so both `Some` and `None` recorded bases flow through each path.
+    /// The same staged updates and delete must apply separately or together
+    /// with the ancestors that created and updated the affected keys.
     #[test_traced("WARN")]
     fn unordered_variable_staged_ancestor_alive_through_apply() {
         deterministic::Runner::default().start(|context| async move {
@@ -364,7 +349,7 @@ pub(crate) mod test {
 
                 // Committed base state: the grandparent's write of key(0) and the parent's
                 // write of key(1) supersede committed locations. key(100) is created by
-                // the grandparent, so its recorded base is `None`.
+                // the grandparent, so it has no previous location.
                 let mut seed = db.new_batch();
                 for i in 0..8u64 {
                     seed = seed.write(key(i), Some(to_bytes(i)));
@@ -400,8 +385,7 @@ pub(crate) mod test {
                     ]
                 );
 
-                // Merkleize with every ancestor still held, so the ancestor-resolved slots
-                // trust their recorded bases. Slot 2 is a staged delete.
+                // Keep both ancestors alive while deleting the key in slot 2.
                 let slots = vec![
                     Slot::Put(to_bytes(2_000)),
                     Slot::Put(to_bytes(2_001)),
@@ -575,10 +559,13 @@ pub(crate) mod test {
 
             db.sync().await.unwrap();
 
-            // Confirm state is preserved after reopen.
+            // Confirm state is preserved after reopen. The log reopens at the start of the section
+            // holding the pruning boundary.
             let db = open_db(context.child("open").with_attribute("index", 5)).await;
             assert_eq!(root, db.root());
-            assert_eq!(db.bounds(), bounds);
+            let per_section = create_test_config(0).log.items_per_section.get();
+            let start = Location::new(*bounds.start - *bounds.start % per_section);
+            assert_eq!(db.bounds(), start..bounds.end);
             assert_eq!(db.inactivity_floor(), inactivity_floor);
             assert_eq!(db.index.items(), index_items);
 
@@ -866,9 +853,7 @@ pub(crate) mod test {
         });
     }
 
-    /// Applying C (grandchild of A) after only A is applied must apply B's data and C's data.
-    /// Unapplied ancestor B's diff entries are applied through `ancestor_diffs`, and A's applied
-    /// diff supplies the superseded location of any key A wrote.
+    /// After A is applied, applying C must publish B followed by C.
     #[test_traced]
     fn test_partial_ancestor_commit() {
         let executor = deterministic::Runner::default();

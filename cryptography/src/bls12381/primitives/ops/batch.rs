@@ -421,8 +421,12 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_same_message_finds_corrupted_entries_in_every_shape() {
+    fn test_verify_same_message_finds_corrupted_entries_in_every_shape_min_pk() {
         verify_same_message_finds_corrupted_entries_in_every_shape::<MinPk>();
+    }
+
+    #[test]
+    fn test_verify_same_message_finds_corrupted_entries_in_every_shape_min_sig() {
         verify_same_message_finds_corrupted_entries_in_every_shape::<MinSig>();
     }
 

@@ -1,4 +1,4 @@
-use crate::{Error, IoBufs, SinkOf, StreamOf, deterministic::Auditor};
+use crate::{Error, IoBufs, Listener as _, SinkOf, StreamOf, deterministic::Auditor};
 use std::{net::SocketAddr, sync::Arc};
 
 /// A sink that audits network operations.
@@ -142,14 +142,15 @@ impl<N: crate::Network> crate::Network for Network<N> {
             });
         })?;
 
+        let bound_addr = inner.local_addr().unwrap_or(local_addr);
         self.auditor.event(b"bind_success", |hasher| {
-            hasher.update(local_addr.to_string().as_bytes());
+            hasher.update(bound_addr.to_string().as_bytes());
         });
 
         Ok(Listener {
             auditor: self.auditor.clone(),
             inner,
-            local_addr,
+            local_addr: bound_addr,
         })
     }
 
@@ -191,7 +192,7 @@ mod tests {
         Stream as _,
         deterministic::Auditor,
         network::{
-            audited::Network as AuditedNetwork, deterministic::Network as DeterministicNetwork,
+            audited::Network as AuditedNetwork, simulated::socket::Network as SimulatedNetwork,
             tests,
         },
     };
@@ -236,10 +237,7 @@ mod tests {
     {
         runner.start(|context| async move {
             tests::test_network_trait(context, || {
-                AuditedNetwork::new(
-                    DeterministicNetwork::default(),
-                    Arc::new(Auditor::default()),
-                )
+                AuditedNetwork::new(SimulatedNetwork::default(), Arc::new(Auditor::default()))
             })
             .await;
         });
@@ -255,10 +253,7 @@ mod tests {
     {
         runner.start(|context| async move {
             tests::stress_test_network_trait(context, || {
-                AuditedNetwork::new(
-                    DeterministicNetwork::default(),
-                    Arc::new(Auditor::default()),
-                )
+                AuditedNetwork::new(SimulatedNetwork::default(), Arc::new(Auditor::default()))
             })
             .await;
         });
@@ -274,8 +269,8 @@ mod tests {
         // Create two identical deterministic networks with separate auditors
         let auditors = [Arc::new(Auditor::default()), Arc::new(Auditor::default())];
         let networks = [
-            AuditedNetwork::new(DeterministicNetwork::default(), auditors[0].clone()),
-            AuditedNetwork::new(DeterministicNetwork::default(), auditors[1].clone()),
+            AuditedNetwork::new(SimulatedNetwork::default(), auditors[0].clone()),
+            AuditedNetwork::new(SimulatedNetwork::default(), auditors[1].clone()),
         ];
 
         // Helper function to verify auditor states match
@@ -292,7 +287,7 @@ mod tests {
         // Note that we're using a deterministic network, so both networks can use
         // the same address because we're not actually binding to it.
         let listener_addr = SocketAddr::from(([127, 0, 0, 1], 1234));
-        let listeners = [
+        let mut listeners = [
             networks[0].bind(listener_addr).await.unwrap(),
             networks[1].bind(listener_addr).await.unwrap(),
         ];
@@ -300,7 +295,7 @@ mod tests {
 
         // Step 2: Run the same ordered exchange on each network so audit equality does
         // not depend on how the runtime schedules separate client and server tasks.
-        for (network, mut listener) in zip_eq(&networks, listeners) {
+        for (network, listener) in zip_eq(&networks, &mut listeners) {
             let (mut client_sink, mut client_stream) = network.dial(listener_addr).await.unwrap();
             let (_, mut server_sink, mut server_stream) = listener.accept().await.unwrap();
 
@@ -320,6 +315,7 @@ mod tests {
             let result = network.bind(listener_addr).await;
             assert!(result.is_err());
         }
+        drop(listeners);
         verify_auditors("after bind error");
 
         // Step 4: Test dialing to non-existent server

@@ -16,7 +16,8 @@
 //!    shards are available. Both participants and non-participants can
 //!    reconstruct blocks: participants receive their own indexed shard from
 //!    the leader, while non-participants reconstruct from shards gossiped
-//!    by participants. All participants gossip their validated shard to peers.
+//!    by participants. Each participant relays its validated shard to all connected
+//!    peers except the peer that supplied it.
 //!
 //! The engine treats a node as a participant in an epoch when its roster for
 //! that epoch reports the node's membership through [`Roster::me`].
@@ -427,8 +428,8 @@ where
     /// commitment's record are buffered per peer only while that peer is a
     /// primary of some tracked peer set
     /// ([`commonware_p2p::PeerSetUpdate::all`]), matching
-    /// [`commonware_broadcast::buffered::Engine`]. Broadcast delivery uses
-    /// the whole [`commonware_p2p::PeerSetUpdate::all`] union.
+    /// [`commonware_broadcast::buffered::Engine`]. The proposer uses the
+    /// whole union to find non-participants. Relays use the sender's connected peers.
     pub peer_provider: D,
 }
 
@@ -792,8 +793,15 @@ where
                     Message::Disperse { block, round } => {
                         self.disperse_shards(&mut sender, round, block);
                     }
-                    Message::Gather { commitment, round } => {
+                    Message::Gather {
+                        commitment,
+                        round,
+                        recovery,
+                    } => {
                         self.handle_gather(&mut sender, commitment, round);
+                        if let Some((target, recovery)) = recovery {
+                            self.defer_recovery(target, round, recovery);
+                        }
                     }
                     Message::GetByCommitment {
                         commitment,
@@ -944,7 +952,27 @@ where
         let job = self.strategy.spawn(len, move |strategy| {
             reconstruct(commitment, start, checked, pending, &cfg, &strategy)
         });
-        state.job = Some(self.jobs.push(job));
+        state.job = Some(ReconstructionJob {
+            _aborter: self.jobs.push(job),
+            recovery_waiters: Vec::new(),
+        });
+    }
+
+    /// Hold the recovery check only for the job that owns these shards.
+    /// An insufficient batch releases the check before the next job starts.
+    fn defer_recovery(
+        &mut self,
+        commitment: Commitment<B, C, H>,
+        round: Round,
+        recovery: oneshot::Sender<()>,
+    ) {
+        if let Some(record) = self.records.get_mut(&commitment)
+            && record.validate_epoch(round).is_ok()
+            && let Some(ReconstructionState::AwaitingQuorum(state)) = record.reconstruction_mut()
+            && let Some(job) = &mut state.job
+        {
+            job.recovery_waiters.push(recovery);
+        }
     }
 
     /// Applies a finished reconstruction job to the record that started it.
@@ -1303,21 +1331,6 @@ where
         debug!(?commitment, "dispersed shards");
     }
 
-    /// Gossips a validated [`Shard`] using [`commonware_p2p::Recipients::All`].
-    fn broadcast_shard<Sr: Sender<Name = N>>(
-        &mut self,
-        sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
-        shard: Shard<B, C, H>,
-    ) {
-        let commitment = shard.commitment();
-        let peers = sender.send(Recipients::All, shard, true);
-        debug!(
-            ?commitment,
-            peers = peers.len(),
-            "broadcasted shard to all peers"
-        );
-    }
-
     /// Broadcasts any pending validated shard and starts reconstruction when enough shards
     /// are available.
     fn try_advance<Sr: Sender<Name = N>>(
@@ -1325,13 +1338,19 @@ where
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         commitment: Commitment<B, C, H>,
     ) {
-        if let Some(shard) = self
+        if let Some((source, shard)) = self
             .records
             .get_mut(&commitment)
             .and_then(CommitmentRecord::reconstruction_mut)
             .and_then(ReconstructionState::take_pending_relay)
         {
-            self.broadcast_shard(sender, shard);
+            // Any participant may have supplied this shard, even when the leader
+            // proposed a different commitment in the same round.
+            if let Ok(checked) = sender.check(Recipients::AllBut(source))
+                && checked.send(shard, true).accepted()
+            {
+                debug!(?commitment, "relayed assigned shard");
+            }
             self.notify_assigned_shard_verified_subscribers(commitment);
         }
         self.try_reconstruct(commitment);
@@ -1445,7 +1464,7 @@ where
     /// that decoding needs.
     AwaitingQuorum(AwaitingQuorumState<N, B, C, H>),
     /// Stage 2: the block is cached. Only the assigned shard is still accepted.
-    Ready(ReadyState<B, C, H>),
+    Ready(ReadyState<N, B, C, H>),
 }
 
 /// A coding shard paired with its participant index.
@@ -1461,14 +1480,14 @@ struct SizedShard<C: CodingScheme> {
 }
 
 /// State shared across all reconstruction phases.
-struct CommonState<B, C, H>
+struct CommonState<N, B, C, H>
 where
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
 {
-    /// Our verified assigned shard, until it is relayed to peers.
-    pending_relay: Option<Shard<B, C, H>>,
+    /// The validated shard and its authenticated source, held until relay.
+    pending_relay: Option<(N, Shard<B, C, H>)>,
     /// Whether the shard for our assigned index has been verified.
     assigned_shard_verified: bool,
 }
@@ -1485,7 +1504,7 @@ where
     C: CodingScheme,
     H: Hasher,
 {
-    common: CommonState<B, C, H>,
+    common: CommonState<N, B, C, H>,
     /// Raw shard data received per index, retained for equivocation detection.
     received_shards: BTreeMap<u16, C::Shard>,
     /// Shards that have been verified and are ready to contribute to reconstruction.
@@ -1493,22 +1512,30 @@ where
     /// Shards pending batch validation, keyed by sender.
     pending_shards: BTreeMap<N, IndexedShard<C>>,
     /// The in-flight reconstruction job. Dropping it discards the job's result.
-    job: Option<Aborter>,
+    job: Option<ReconstructionJob>,
+}
+
+struct ReconstructionJob {
+    /// Evicting the record or caching a proposal discards the job's result.
+    _aborter: Aborter,
+    /// Certification and children can all wait on the same decode. Dropping the
+    /// job releases every caller to recheck local availability independently.
+    recovery_waiters: Vec<oneshot::Sender<()>>,
 }
 
 /// Phase data for `ReconstructionState::Ready`.
 ///
 /// The block is cached and no shards are retained. Only the assigned shard is still accepted.
-struct ReadyState<B, C, H>
+struct ReadyState<N, B, C, H>
 where
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
 {
-    common: CommonState<B, C, H>,
+    common: CommonState<N, B, C, H>,
 }
 
-impl<B, C, H> CommonState<B, C, H>
+impl<N, B, C, H> CommonState<N, B, C, H>
 where
     B: Digestible,
     C: CodingScheme,
@@ -1553,7 +1580,7 @@ where
     }
 
     /// Access common state shared across all phases.
-    const fn common(&self) -> &CommonState<B, C, H> {
+    const fn common(&self) -> &CommonState<N, B, C, H> {
         match self {
             Self::AwaitingQuorum(state) => &state.common,
             Self::Ready(state) => &state.common,
@@ -1561,7 +1588,7 @@ where
     }
 
     /// Mutably access common state shared across all phases.
-    const fn common_mut(&mut self) -> &mut CommonState<B, C, H> {
+    const fn common_mut(&mut self) -> &mut CommonState<N, B, C, H> {
         match self {
             Self::AwaitingQuorum(state) => &mut state.common,
             Self::Ready(state) => &mut state.common,
@@ -1577,7 +1604,7 @@ where
     ///
     /// Returns [`None`] if the assigned shard hasn't been verified yet or was
     /// already taken.
-    const fn take_pending_relay(&mut self) -> Option<Shard<B, C, H>> {
+    const fn take_pending_relay(&mut self) -> Option<(N, Shard<B, C, H>)> {
         self.common_mut().pending_relay.take()
     }
 
@@ -1607,7 +1634,10 @@ where
 
         let common = self.common_mut();
         common.assigned_shard_verified = true;
-        common.pending_relay = Some(Shard::new(commitment, shard.index, shard.data.clone()));
+        common.pending_relay = Some((
+            sender,
+            Shard::new(commitment, shard.index, shard.data.clone()),
+        ));
         if let Self::AwaitingQuorum(state) = self {
             state.checked_shards.push(SizedShard {
                 shard: checked,
@@ -2112,7 +2142,7 @@ mod tests {
             reduce_op: RD,
         ) -> R
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             R: Send,
@@ -2131,7 +2161,7 @@ mod tests {
             reduce_op: RD,
         ) -> Result<R, E>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             R: Send,
             E: Send,
             ID: Fn() -> R + Send + Sync,
@@ -3302,14 +3332,14 @@ mod tests {
             let (mut engine, mut sender) =
                 unstarted(&context, &oracle, &private_keys, 0, NZUsize!(16), STRATEGY).await;
 
-            // Peer 1 observes the engine's gossip.
+            // Peer 2 observes the engine's gossip.
             let (_, mut observer) = oracle
-                .control(peer_keys[1].clone())
+                .control(peer_keys[2].clone())
                 .register(0, TEST_QUOTA)
                 .await
                 .expect("registration should succeed");
             oracle
-                .add_link(peer_keys[0].clone(), peer_keys[1].clone(), DEFAULT_LINK)
+                .add_link(peer_keys[0].clone(), peer_keys[2].clone(), DEFAULT_LINK)
                 .await
                 .expect("link should be added");
             oracle.manager().track(0, participants.clone());
@@ -3404,8 +3434,9 @@ mod tests {
         record_verifies_assigned_shard(true, false);
     }
 
+    /// The relay excludes the sender of each verified shard, even across conflicting proposals.
     fn record_verifies_assigned_shard(member: bool, early: bool) {
-        let executor = deterministic::Runner::default();
+        let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|context| async move {
             let (network, oracle) = simulated::Network::<deterministic::Context, P>::new(
                 context.child("network"),
@@ -3446,16 +3477,23 @@ mod tests {
                 .expect("epoch zero scheme must exist");
             assert_eq!(scheme.me(), Some(role));
 
-            // Peer 1 observes the engine's gossip.
-            let (_, mut observer) = oracle
+            // Both senders can receive gossip, so a missing echo tests the relay filter.
+            let (_, mut source) = oracle
                 .control(peer_keys[1].clone())
                 .register(0, TEST_QUOTA)
                 .await
-                .expect("registration should succeed");
-            oracle
-                .add_link(peer_keys[0].clone(), peer_keys[1].clone(), DEFAULT_LINK)
+                .unwrap();
+            let (_, mut observer) = oracle
+                .control(peer_keys[2].clone())
+                .register(0, TEST_QUOTA)
                 .await
-                .expect("link should be added");
+                .unwrap();
+            for peer in &peer_keys[1..=2] {
+                oracle
+                    .add_link(peer_keys[0].clone(), peer.clone(), DEFAULT_LINK)
+                    .await
+                    .unwrap();
+            }
             oracle.manager().track(0, participants.clone());
             context.sleep(Duration::from_millis(10)).await;
 
@@ -3513,16 +3551,36 @@ mod tests {
                 assert!(matches!(verified.try_recv(), Ok(())));
             }
 
-            // The assigned shard is gossiped once. A repeated gather call and a duplicate delivery
-            // gossip nothing more.
+            // Only the observer gets the shard. Allow two link delays for any duplicate or echo.
             let (from, gossip) = observer.recv().await.expect("gossip must arrive");
             assert_eq!(from, peer_keys[0]);
             assert_eq!(gossip.as_ref(), assigned.encode().as_ref());
             engine.handle_gather(&mut sender, commitment, round);
             engine.handle_network_shard(&mut sender, proposer, assigned);
             select! {
+                _ = source.recv() => panic!("the shard was sent back to its source"),
                 _ = observer.recv() => panic!("the assigned shard must be gossiped once"),
-                _ = context.sleep(Duration::from_millis(100)) => {},
+                _ = context.sleep(DEFAULT_LINK.latency * 2) => {},
+            }
+
+            // A different peer supplies the assigned shard for another commitment
+            // in this round. The first peer must receive this one.
+            let other = encode_block::<B, C, H>(
+                B::new(Sha256Digest::EMPTY, Height::new(1), 101),
+                coding_config,
+            );
+            let second = other.shard(0).unwrap();
+            engine.handle_gather(&mut sender, other.commitment(), round);
+            engine.handle_network_shard(&mut sender, peer_keys[2].clone(), second.clone());
+            let (from, gossip) = source
+                .recv()
+                .await
+                .expect("the other commitment must arrive");
+            assert_eq!(from, peer_keys[0]);
+            assert_eq!(gossip.as_ref(), second.encode().as_ref());
+            select! {
+                _ = observer.recv() => panic!("the second shard was echoed to its source"),
+                _ = context.sleep(DEFAULT_LINK.latency * 2) => {},
             }
             assert!(oracle.blocked().await.unwrap().is_empty());
         });
@@ -3621,14 +3679,14 @@ mod tests {
             let (mut engine, mut sender) =
                 unstarted(&context, &oracle, &private_keys, 0, NZUsize!(16), STRATEGY).await;
 
-            // Peer 1 observes the engine's gossip.
+            // Peer 2 observes the engine's gossip.
             let (_, mut observer) = oracle
-                .control(peer_keys[1].clone())
+                .control(peer_keys[2].clone())
                 .register(0, TEST_QUOTA)
                 .await
                 .expect("the observer channel must register");
             oracle
-                .add_link(peer_keys[0].clone(), peer_keys[1].clone(), DEFAULT_LINK)
+                .add_link(peer_keys[0].clone(), peer_keys[2].clone(), DEFAULT_LINK)
                 .await
                 .expect("the observer link must be added");
             oracle.manager().track(0, participants.clone());
@@ -6220,17 +6278,37 @@ mod tests {
                 release: release_rx,
                 engine: thread::current().id(),
             });
+            let round = |view| Round::new(Epoch::zero(), View::new(view));
             let a = make_block(1);
-            mailbox.gather(a.commitment(), Round::new(Epoch::zero(), View::new(1)));
+            mailbox.gather(a.commitment(), round(1));
             send(&mut senders, &a, 0, 2);
             send(&mut senders, &a, 1, 1);
             while started.try_recv().is_err() {
                 reschedule().await;
             }
 
-            // The engine verifies the receiver's shard of B while A's decode holds.
+            // Only A has a decode in progress. B needs recovery without waiting for shards.
+            let mut decoding =
+                mailbox.gather_for_recovery(a.commitment(), round(1), a.commitment());
             let b = make_block(2);
-            mailbox.gather(b.commitment(), Round::new(Epoch::zero(), View::new(2)));
+            let mut parent = mailbox.gather_for_recovery(b.commitment(), round(2), a.commitment());
+            let missing = mailbox.gather_for_recovery(b.commitment(), round(2), b.commitment());
+            assert!(missing.await.is_err());
+
+            // A competing parent with the same digest has no job of its own.
+            let other = Commitment::from((
+                a.digest(),
+                b.commitment().root(),
+                a.commitment().context(),
+                coding_config,
+            ));
+            assert_ne!(other, a.commitment());
+            let conflict = mailbox.gather_for_recovery(b.commitment(), round(2), other);
+            assert!(conflict.await.is_err());
+            assert!(matches!(decoding.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(parent.try_recv(), Err(TryRecvError::Empty)));
+
+            // The engine verifies the receiver's shard of B while A's decode holds.
             let mut verified = mailbox.subscribe_assigned_shard_verified(b.commitment());
             send(&mut senders, &b, 0, 2);
             while verified.try_recv().is_err() {
@@ -6238,11 +6316,14 @@ mod tests {
             }
             assert!(mailbox.get(a.commitment()).await.is_none());
 
-            // Releasing the decode reconstructs A.
+            // Keep the deterministic runner moving while the Rayon worker finishes.
+            // The first lookup after the recovery check wakes must find A.
             release.send(()).unwrap();
-            while mailbox.get(a.commitment()).await.is_none() {
+            while matches!(decoding.try_recv(), Err(TryRecvError::Empty)) {
                 reschedule().await;
             }
+            assert!(mailbox.get(a.commitment()).await.is_some());
+            assert!(matches!(parent.try_recv(), Err(TryRecvError::Closed)));
             assert!(oracle.blocked().await.unwrap().is_empty());
         });
     }
@@ -6309,6 +6390,11 @@ mod tests {
                 engine.try_reconstruct(commitment);
                 assert_eq!(engine.jobs.len(), 1, "{action}");
 
+                // Certification waits only while the record owns this job.
+                let (recovery, mut check) = oneshot::channel();
+                engine.defer_recovery(commitment, round, recovery);
+                assert!(matches!(check.try_recv(), Err(TryRecvError::Empty)));
+
                 // The record is evicted or cached before the job's result is applied.
                 match action {
                     "evicted" => engine.evict(commitment),
@@ -6320,7 +6406,8 @@ mod tests {
                     _ => unreachable!(),
                 }
 
-                // The job yields nothing, and the record keeps the state the action left.
+                // The discarded job releases recovery without changing the record.
+                assert!(matches!(check.try_recv(), Err(TryRecvError::Closed)));
                 assert!(
                     matches!(engine.jobs.next_completed().now_or_never(), Some(Err(_))),
                     "{action}"
@@ -6407,12 +6494,19 @@ mod tests {
             assert!(state.pending_shards.is_empty());
             assert!(state.job.is_some());
 
+            // A second attempt must not inherit the first attempt's wait.
+            let (recovery, mut check) = oneshot::channel();
+            let round = Round::new(Epoch::zero(), View::new(1));
+            engine.defer_recovery(commitment, round, recovery);
+            assert!(matches!(check.try_recv(), Err(TryRecvError::Empty)));
+
             // The job finds peer 2's shard invalid and returns peer 3's checked shard, which joins
             // the assigned shard. The two reach the minimum and start a job that rebuilds the
             // block.
             let reconstructed = finished(&mut engine).await;
             assert!(matches!(reconstructed.outcome, Outcome::Insufficient(_)));
             engine.complete(reconstructed);
+            assert!(matches!(check.try_recv(), Err(TryRecvError::Closed)));
             assert_blocked(&oracle, &peer_keys[0], &peer_keys[2]).await;
             assert_eq!(engine.jobs.len(), 1);
             let reconstructed = finished(&mut engine).await;
@@ -6939,8 +7033,7 @@ mod tests {
     fn test_withholding_leader_victim_reconstructs_via_gossip() {
         // A Byzantine leader withholds the shard destined for one participant.
         // That participant should still reconstruct the block from shards
-        // gossiped by other participants (sent via Recipients::All) without
-        // any backfill mechanism.
+        // gossiped by other participants without fetching it from a peer.
         let fixture = Fixture {
             num_primary_peers: 10,
             ..Default::default()
@@ -6968,7 +7061,7 @@ mod tests {
                 peers[0].mailbox.disperse(round, coded_block.clone());
 
                 // Inform all non-leader peers of the commitment so they validate
-                // and re-broadcast their shards via Recipients::All.
+                // and relay their shards to the other followers.
                 for peer in peers[1..].iter_mut() {
                     peer.mailbox.gather(commitment, round);
                 }

@@ -10,18 +10,58 @@
 )]
 
 commonware_macros::stability_scope!(BETA {
-    use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Transcript};
-    use commonware_utils::Array;
+    use commonware_codec::CodecFixedShared;
+    use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Hasher};
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
     use rand_core::CryptoRng;
     use std::{error::Error, future::Future};
 
     pub mod cups;
     pub mod sake;
+    mod secret;
+    pub use secret::Secret;
     pub mod utils;
 
     /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake between peers
     /// named by `N`.
+    ///
+    /// Each [Entry] fixes the public key type, KEM, transcript hasher, SAKE version and CUPS
+    /// version. SAKE uses the selected hasher for the handshake and both V2 key hashes. CUPS
+    /// derives both traffic keys from the confirmed transcript.
+    ///
+    /// Assign each V2 entry its own scheme byte. Changing the hasher requires a new byte. The
+    /// registry leaves this check to the application.
+    ///
+    /// Create entries on the node that will use them. [sake::Sake::named] and
+    /// [sake::Sake::keyed] panic if the local identity lacks a key for the entry.
+    /// [cups::Cups::entry] adds the record version without checking the keys again.
+    /// [SakeCups::named] and [SakeCups::keyed] combine these steps. Passing an entry to
+    /// another node bypasses its local check, so a missing key surfaces at handshake time.
+    ///
+    /// # Examples
+    ///
+    /// A node can serve two entries with the same key and KEM during a hasher upgrade. The types
+    /// [sake::Named] and [sake::Keyed] default to BLAKE3. If the entry type is unknown, specify
+    /// the hasher on the method.
+    ///
+    /// ```
+    /// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Keccak256, Signer as _, ed25519};
+    /// use commonware_stream::{SakeCups, cups, sake};
+    /// use std::time::Duration;
+    ///
+    /// let signer = ed25519::PrivateKey::from_seed(0);
+    /// let identity = sake::Identity::new(signer.public_key())
+    ///     .with::<Blake3>(signer.clone(), sake::X25519)
+    ///     .with::<Keccak256>(signer, sake::X25519);
+    /// let transport: SakeCups<_, ChaCha20Poly1305> = SakeCups::new(
+    ///     sake::Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10)),
+    /// );
+    /// let first: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+    ///     transport.named(sake::X25519, 1, cups::Version::V1);
+    /// let next = transport.named::<ed25519::PublicKey, _, Keccak256>(
+    ///     sake::X25519, 2, cups::Version::V1,
+    /// );
+    /// ```
     pub type SakeCups<N, C> = cups::Cups<sake::Sake<N>, C>;
 
     /// [Suite](Upgrader::Suite) of [SakeCups]: how the peer is named, which configuration it runs,
@@ -30,114 +70,100 @@ commonware_macros::stability_scope!(BETA {
 
     #[cfg(any(test, feature = "test-utils"))]
     impl SakeCupsSuite {
-        /// Returns the suite of a peer named by its key of type `P` that runs the KEM `K` at
-        /// `sake` and `cups`, as the entry of [SakeCups::keyed] makes it. No handshake checks
-        /// that it holds a signer for the suite, so only tests build a suite this way.
-        pub fn keyed<P: PublicKey, K: Kem>(
+        /// Builds the suite of a [SakeCups::keyed] entry without a local signer.
+        pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
             kem: K,
-            sake: sake::Legacy,
+            sake: sake::KeyedVersion,
             cups: cups::Version,
         ) -> Self {
-            Self::new(sake::Suite::keyed::<P, K>(kem, sake), cups)
+            Self::new(sake::Suite::keyed::<P, K, H>(kem, sake), cups)
         }
 
-        /// Returns the suite of a peer whose name is a label for `key`, authenticated under `key`
-        /// with KEM `K` at SAKE V2 with `scheme` and `cups`, as the entry of [SakeCups::named]
-        /// makes it. No handshake checks that it holds a signer for the suite, so only tests
-        /// build a suite this way.
-        pub fn named<P: PublicKey, K: Kem>(
+        /// Builds the suite of a [SakeCups::named] entry without a local signer.
+        pub fn named<P: PublicKey, K: Kem, H: Hasher>(
             key: P,
             kem: K,
             scheme: u8,
             cups: cups::Version,
         ) -> Self {
-            Self::new(sake::Suite::named(key, kem, scheme), cups)
+            Self::new(sake::Suite::named::<P, K, H>(key, kem, scheme), cups)
         }
     }
 
-    impl<N: Array, C: Cipher> SakeCups<N, C> {
-        /// Returns the [Entry] of a protocol in which a peer's name is a label for its key of type
-        /// `P`, run with the KEM `K` at SAKE V2 with `scheme`, then with records of `cups`.
-        /// The KEM value only names its type.
+    impl<N: CodecFixedShared + Clone + 'static, C: Cipher> SakeCups<N, C> {
+        /// Creates a [named](sake::Named) SAKE V2 entry with transcript hasher `H` and
+        /// record version `cups`.
         ///
         /// # Panics
         ///
-        /// Panics if the handshake holds no signer of `P` with `K` ([sake::Sake::named]).
-        pub fn named<P: PublicKey, K: Kem>(
+        /// Panics if the identity has no signer registered under `(P, K, H)`.
+        pub fn named<P: PublicKey, K: Kem, H: Hasher>(
             &self,
             kem: K,
             scheme: u8,
             cups: cups::Version,
-        ) -> cups::Entry<sake::Named<P, K>> {
+        ) -> cups::Entry<sake::Named<P, K, H>> {
             self.entry(self.handshake.named(kem, scheme), cups)
         }
 
-        /// Returns the [Entry] of a protocol in which a peer is named by its key of type `P`, run
-        /// with the KEM `K` at the legacy SAKE version `sake`, then with records of `cups`. The
-        /// KEM value only names its type.
+        /// Creates a [keyed](sake::Keyed) SAKE entry with transcript hasher `H` and
+        /// record version `cups`.
         ///
         /// # Panics
         ///
-        /// Panics unless the handshake holds the signer of `P` with `K` whose public key the
-        /// local name encodes ([sake::Sake::keyed]).
-        pub fn keyed<P: PublicKey, K: Kem>(
+        /// Panics unless the identity holds a signer for `(P, K, H)` whose public key matches
+        /// the local name's encoding.
+        pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
             &self,
             kem: K,
-            sake: sake::Legacy,
+            sake: sake::KeyedVersion,
             cups: cups::Version,
-        ) -> cups::Entry<sake::Keyed<P, K>> {
+        ) -> cups::Entry<sake::Keyed<P, K, H>> {
             self.entry(self.handshake.keyed(kem, sake), cups)
         }
     }
 
-    /// One entry of the application's protocol registry: a key type, a KEM, and the version or
-    /// scheme byte of the handshake (and the record version under [cups]).
+    /// One entry in the application's protocol registry.
     ///
     /// A peer set registers all of its peers under one entry, and gives each peer one
     /// [Key](Self::Key). The entry turns that key into the [Suite](Self::Suite) the network
     /// connects to the peer under. [Entry::peers] binds the peers of a set to one entry, so a
     /// set cannot mix entries. A peer set index is an immutable record, so a key or entry change
-    /// takes a new index. A key the node holds serves every entry of its key type and KEM.
-    ///
-    /// An entry is the only way to make a suite. The handshake entries of this crate come from
-    /// a configured handshake ([sake::Sake::named], [sake::Sake::keyed]), which panics when it
-    /// holds no key that can run the entry, so a node that creates its entries when it starts
-    /// finds out then. [cups::Cups::entry] adds a record version to a handshake entry and checks nothing
-    /// more. [SakeCups::named] and [SakeCups::keyed] do both steps. An entry value belongs to
-    /// the node whose handshake created it. Nothing checks it where it is used, so an entry
-    /// given to a node that lacks it shows as failed handshakes there. Two entries that share a
-    /// scheme byte make the registry inconsistent, and nothing detects it.
+    /// takes a new index.
     ///
     /// # Examples
     ///
+    /// [SakeCups] supports both labels and public keys as peer names.
+    ///
     /// ```
-    /// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+    /// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
     /// use commonware_stream::{Entry as _, SakeCups, cups, sake};
     /// use std::time::Duration;
     ///
     /// let signer = ed25519::PrivateKey::from_seed(0);
     /// let key = signer.public_key();
     /// let handshake: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
-    ///     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
-    ///         .with(signer, sake::X25519),
+    ///     sake::Sake::new(
+    ///         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
+    ///         Duration::from_secs(5),
+    ///         Duration::from_secs(10),
+    ///     ),
     /// );
     ///
     /// // A label for a key, at SAKE V2 with scheme byte 1. Each key has its own suite.
-    /// let named = handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    /// let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+    ///     handshake.named(sake::X25519, 1, cups::Version::V1);
     /// let other = ed25519::PrivateKey::from_seed(1).public_key();
     /// assert_eq!(named.suite(&key), named.suite(&key));
     /// assert_ne!(named.suite(&key), named.suite(&other));
     ///
     /// // A name that is the key, at SAKE V1. Every peer has the same suite.
-    /// let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-    ///     sake::X25519,
-    ///     sake::Legacy::V1,
-    ///     cups::Version::V1,
-    /// );
-    /// assert_eq!(legacy.suite(&()), legacy.suite(&()));
-    /// assert_ne!(legacy.suite(&()), named.suite(&key));
+    /// let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///     handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+    /// assert_eq!(keyed.suite(&()), keyed.suite(&()));
+    /// assert_ne!(keyed.suite(&()), named.suite(&key));
     /// ```
-    pub trait Entry: Clone + Send + Sync + 'static {
+    pub trait Entry: Clone {
         /// Suite a peer set registers for a peer under this entry.
         type Suite;
 
@@ -402,7 +428,7 @@ commonware_macros::stability_scope!(BETA {
         fn recv(&mut self) -> impl Future<Output = Result<IoBufs, Self::Error>> + Send;
     }
 
-    /// Authenticates a raw connection and agrees on a secret [Transcript].
+    /// Authenticates a raw connection and agrees on a shared [Secret].
     ///
     /// Let `D` and `L` be what the dialer and the listener authenticate with, as their suites
     /// name it, and let `N_D` and `N_L` be their [names](Self::Name). A successful handshake
@@ -470,7 +496,7 @@ commonware_macros::stability_scope!(BETA {
             own: Option<Self::Suite>,
             stream: &mut I,
             sink: &mut O,
-        ) -> impl Future<Output = Result<(Self::Suite, Transcript), Self::Error>> + Send
+        ) -> impl Future<Output = Result<(Self::Suite, Secret), Self::Error>> + Send
         where
             E: Clock + CryptoRng,
             I: Stream,
@@ -508,7 +534,7 @@ commonware_macros::stability_scope!(BETA {
             stream: &mut I,
             sink: &mut O,
         ) -> impl Future<
-            Output = Result<(Self::Name, Self::Suite, T, Self::Suite, Transcript), Self::Error>,
+            Output = Result<(Self::Name, Self::Suite, T, Self::Suite, Secret), Self::Error>,
         > + Send
         where
             E: Clock + CryptoRng,

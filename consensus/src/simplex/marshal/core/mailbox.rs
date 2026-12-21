@@ -1,4 +1,4 @@
-use super::{Processed, Variant, durability::Durable as _};
+use super::{Floor, Processed, Variant, durability::Durable as _, reader};
 use crate::{
     Reporter,
     simplex::{
@@ -68,12 +68,14 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         /// A channel to send the retrieved finalization.
         response: oneshot::Sender<Option<Finalization<S, V::Commitment>>>,
     },
-    /// A request to retrieve the latest processed position.
-    GetProcessed {
+    /// A request for the durable floor.
+    GetFloor {
         /// The span carried with this request.
         span: Span,
-        /// A channel to send the latest processed position.
-        response: oneshot::Sender<Option<Processed>>,
+        /// Wait for a pending floor request and any replacements to settle.
+        wait: bool,
+        /// Receives the processed position and the round cutoff together.
+        response: oneshot::Sender<Floor>,
     },
     /// A request to retrieve the latest processed position and the stored block that backs it.
     GetAnchor {
@@ -223,10 +225,14 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         span: Span,
         /// The candidate floor finalization, verified by the actor before use.
         finalization: Finalization<S, V::Commitment>,
+        /// Number of floor requests this message represents, including the original.
+        /// Until all are accounted for, local height lookups go through the actor.
+        request_count: u64,
     },
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
-    /// The block at the given height is kept, and storage may keep some older blocks.
+    /// The block at the given height is kept. Older blocks may also be kept so
+    /// marshal can recognize a stale floor after a restart.
     /// Requests above the processed height are ignored, so the processed block is never
     /// pruned. The newest finalization at or below the processed height is also kept, so its
     /// height stays queryable after its block is gone. Unlike [Message::SetFloor], this does
@@ -234,7 +240,7 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
     Prune {
         /// The span carried with this request.
         span: Span,
-        /// The minimum height to keep (blocks below this are pruned).
+        /// The requested lower bound for retained blocks.
         height: Height,
     },
     /// A notarization from the consensus engine.
@@ -243,6 +249,8 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         span: Span,
         /// The notarization.
         notarization: Notarization<S, V::Commitment>,
+        /// The local verifier can store this exact candidate on delivery.
+        verifying: bool,
     },
     /// A finalization from the consensus engine.
     Finalization {
@@ -346,7 +354,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             | Self::Notarization { span, .. }
             | Self::Finalization { span, .. }
             | Self::Certification { span, .. }
-            | Self::GetProcessed { span, .. }
+            | Self::GetFloor { span, .. }
             | Self::GetAnchor { span, .. }
             | Self::HintFinalized { span, .. }
             | Self::HintNotarized { span, .. }
@@ -361,7 +369,8 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             Self::GetInfo { .. } => "get_info",
             Self::GetBlock { .. } => "get_block",
             Self::GetFinalization { .. } => "get_finalization",
-            Self::GetProcessed { .. } => "get_processed",
+            Self::GetFloor { wait: false, .. } => "get_processed",
+            Self::GetFloor { wait: true, .. } => "wait_for_floor",
             Self::GetAnchor { .. } => "get_anchor",
             Self::HintFinalized { .. } => "hint_finalized",
             Self::SubscribeByDigest { .. } => "subscribe_by_digest",
@@ -383,7 +392,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
 
     fn stale(&self, current: Option<Height>) -> bool {
         match self {
-            // Height-targeted reads below the floor can never be served
+            // A prune lets overflow drop queued lookups below the requested height.
             Self::GetInfo {
                 identifier: Identifier::Height(height),
                 ..
@@ -406,7 +415,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
                 identifier: Identifier::Digest(_) | Identifier::Latest,
                 ..
             }
-            | Self::GetProcessed { .. }
+            | Self::GetFloor { .. }
             | Self::GetAnchor { .. } => false,
             Self::HintNotarized { .. } => false,
             Self::SubscribeByDigest { .. }
@@ -429,7 +438,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
                 response.is_closed()
             }
             Self::GetFinalization { response, .. } => response.is_closed(),
-            Self::GetProcessed { response, .. } => response.is_closed(),
+            Self::GetFloor { response, .. } => response.is_closed(),
             Self::GetAnchor { response, .. } => response.is_closed(),
             Self::SubscribeByDigest { response, .. }
             | Self::SubscribeByCommitment { response, .. } => response.is_closed(),
@@ -450,7 +459,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
 }
 
 pub(crate) struct Pending<S: Verifier, V: Variant, N: Array> {
-    floor: Option<(Span, Finalization<S, V::Commitment>)>,
+    floor: Option<(Span, Finalization<S, V::Commitment>, u64)>,
     prune: Option<(Span, Height)>,
     hints: BTreeMap<Height, (Span, NonEmptyVec<N>)>,
     messages: VecDeque<PendingMessage<S, V, N>>,
@@ -492,17 +501,29 @@ impl<S: Verifier, V: Variant, N: Array> Pending<S, V, N> {
         });
     }
 
-    fn set_floor(&mut self, span: Span, finalization: Finalization<S, V::Commitment>) {
-        let round = finalization.round();
-        if self
-            .floor
-            .as_ref()
-            .is_some_and(|(_, floor)| floor.round() >= round)
+    // The newest floor carries the count of all requests it supersedes. The actor
+    // finishes them together so the reader can resume height lookups.
+    fn set_floor(
+        &mut self,
+        span: Span,
+        finalization: Finalization<S, V::Commitment>,
+        mut request_count: u64,
+    ) {
+        if let Some((_, floor, retained)) = &mut self.floor
+            && floor.round() >= finalization.round()
         {
+            *retained = retained
+                .checked_add(request_count)
+                .expect("floor requests must fit a u64");
             return;
         }
 
-        self.floor = Some((span, finalization));
+        if let Some((_, _, replaced)) = self.floor.take() {
+            request_count = request_count
+                .checked_add(replaced)
+                .expect("floor requests must fit a u64");
+        }
+        self.floor = Some((span, finalization, request_count));
     }
 
     fn prune(&mut self, span: Span, height: Height) {
@@ -566,7 +587,11 @@ impl<S: Verifier, V: Variant, N: Array> Pending<S, V, N> {
 
         // Receiver rejected; restore so the next drain retries from the same point
         match message {
-            Message::SetFloor { span, finalization } => self.set_floor(span, finalization),
+            Message::SetFloor {
+                span,
+                finalization,
+                request_count,
+            } => self.set_floor(span, finalization, request_count),
             Message::Prune { span, height } => self.prune(span, height),
             Message::HintFinalized {
                 span,
@@ -593,8 +618,15 @@ impl<S: Verifier, V: Variant, N: Array> Overflow<Message<S, V, N>> for Pending<S
     {
         // Drain floor and prune first so the actor advances its floor before
         // it sees the height-bounded reads that follow
-        if let Some((span, finalization)) = self.floor.take()
-            && !self.drain_one(Message::SetFloor { span, finalization }, &mut push)
+        if let Some((span, finalization, request_count)) = self.floor.take()
+            && !self.drain_one(
+                Message::SetFloor {
+                    span,
+                    finalization,
+                    request_count,
+                },
+                &mut push,
+            )
         {
             return;
         }
@@ -652,14 +684,16 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
             } => {
                 overflow.hint_finalized(span, height, targets);
             }
-            // Floors collapse to the highest round seen; prune collapses to
-            // the highest height seen.
-            Self::SetFloor { span, finalization } => {
-                overflow.set_floor(span, finalization);
+
+            // Keep the newest floor and the highest prune.
+            Self::SetFloor {
+                span,
+                finalization,
+                request_count,
+            } => {
+                overflow.set_floor(span, finalization, request_count);
             }
-            Self::Prune { span, height } => {
-                overflow.prune(span, height);
-            }
+            Self::Prune { span, height } => overflow.prune(span, height),
             message => {
                 if message.stale(overflow.height()) {
                     return;
@@ -726,9 +760,38 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 /// # use commonware_cryptography::bls12381::primitives::variant::MinSig;
 /// fn on_group_key<B: Block + Codec>(_: Mailbox<CertificateVerifier<MinSig>, Standard<B>>) {}
 /// ```
+///
+/// # Lookups by height
+///
+/// [get_block](Self::get_block), [get_info](Self::get_info) and
+/// [get_finalization](Self::get_finalization) by height first try the published stores. A hit can
+/// return before the actor handles earlier messages or the write becomes durable.
+/// [`Update::Block`](crate::simplex::marshal::Update::Block) signals durable delivery.
+///
+/// - A miss joins the actor's queue behind earlier messages. An interrupted read ends the lookup.
+/// - [Pruning](Self::prune) takes effect as each store publishes its new view. An earlier read can
+///   still return a removed height.
+/// - After [set_floor](Self::set_floor) returns, the actor handles height lookups until it applies
+///   or discards the floor, even while waiting for the anchor.
+///
+/// # Order
+///
+/// The actor handles queued requests in order while the mailbox has room. Overflow coalesces
+/// pending requests.
+///
+/// - Only the floor with the newest round and the highest prune are kept, and the actor
+///   handles them ahead of the other waiting requests.
+/// - Hints for the same finalized height are merged into one.
+/// - A lookup by height below the kept prune, a hint at or below it, and a lookup or
+///   subscription whose caller left are dropped. [proposed](Self::proposed),
+///   [verified](Self::verified) and [certified](Self::certified) run even if their caller
+///   left.
+///
+/// The remaining requests keep the order they were sent in.
 #[derive(Clone)]
 pub struct Mailbox<S: Verifier, V: Variant, N: Array = <S as Roster>::Name> {
     sender: Sender<Message<S, V, N>>,
+    reader: Sender<reader::Message<S, V>>,
     max_pending_acks: usize,
 }
 
@@ -736,12 +799,26 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// Creates a new mailbox.
     pub(crate) const fn new(
         sender: Sender<Message<S, V, N>>,
+        reader: Sender<reader::Message<S, V>>,
         max_pending_acks: NonZeroUsize,
     ) -> Self {
         Self {
             sender,
+            reader,
             max_pending_acks: max_pending_acks.get(),
         }
+    }
+
+    /// Once the reader accepts a lookup, only a `None` reply defers it to the actor.
+    async fn read<T>(
+        &self,
+        request: impl FnOnce(oneshot::Sender<Option<T>>) -> reader::Message<S, V>,
+    ) -> Result<Option<T>, oneshot::error::RecvError> {
+        let (response, receiver) = oneshot::channel();
+        if !self.reader.enqueue(request(response)).accepted() {
+            return Ok(None);
+        }
+        receiver.await
     }
 
     /// Returns the maximum number of application blocks marshal can dispatch before
@@ -756,9 +833,22 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
     ) -> Option<(Height, <V::Block as Digestible>::Digest)> {
         let identifier = identifier.into();
+        let span = info_span!("marshal.mailbox.get_info");
+        if let Identifier::Height(height) = identifier
+            && let Some(info) = self
+                .read(|response| reader::Message::GetInfo {
+                    span: span.clone(),
+                    height,
+                    response,
+                })
+                .await
+                .ok()?
+        {
+            return Some(info);
+        }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetInfo {
-            span: info_span!("marshal.mailbox.get_info"),
+            span,
             identifier,
             response,
         });
@@ -771,22 +861,62 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         &self,
         identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
     ) -> Option<V::Block> {
-        let identifier = identifier.into();
+        self.lookup_block(identifier.into()).await.ok().flatten()
+    }
+
+    /// Like [Self::get_block], distinguishing a confirmed miss from a dropped reply.
+    ///
+    /// The reply can be dropped on shutdown or when a queued prune supersedes the lookup.
+    pub async fn try_get_block(
+        &self,
+        identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
+    ) -> Result<Option<V::Block>, oneshot::error::RecvError> {
+        self.lookup_block(identifier.into()).await
+    }
+
+    async fn lookup_block(
+        &self,
+        identifier: Identifier<<V::Block as Digestible>::Digest>,
+    ) -> Result<Option<V::Block>, oneshot::error::RecvError> {
+        let span = info_span!("marshal.mailbox.get_block");
+        if let Identifier::Height(height) = identifier
+            && let Some(block) = self
+                .read(|response| reader::Message::GetBlock {
+                    span: span.clone(),
+                    height,
+                    response,
+                })
+                .await?
+        {
+            return Ok(Some(block));
+        }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetBlock {
-            span: info_span!("marshal.mailbox.get_block"),
+            span,
             identifier,
             response,
         });
-        receiver.await.ok().flatten()
+        receiver.await
     }
 
     /// A best-effort attempt to retrieve a given [Finalization] from local
     /// storage. It is not an indication to go fetch the [Finalization] from the network.
     pub async fn get_finalization(&self, height: Height) -> Option<Finalization<S, V::Commitment>> {
+        let span = info_span!("marshal.mailbox.get_finalization", height = height.traced());
+        if let Some(finalization) = self
+            .read(|response| reader::Message::GetFinalization {
+                span: span.clone(),
+                height,
+                response,
+            })
+            .await
+            .ok()?
+        {
+            return Some(finalization);
+        }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetFinalization {
-            span: info_span!("marshal.mailbox.get_finalization", height = height.traced()),
+            span,
             height,
             response,
         });
@@ -797,12 +927,32 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     ///
     /// Use [Self::get_anchor] to also read the stored block that backs it.
     pub async fn get_processed(&self) -> Option<Processed> {
+        self.get_floor(info_span!("marshal.mailbox.get_processed"), false)
+            .await?
+            .processed()
+    }
+
+    /// Returns the durable floor once marshal has applied or discarded the startup
+    /// floor and any earlier [`Self::set_floor`] requests, including their replacements.
+    ///
+    /// A missing anchor can keep this call pending until its block arrives or
+    /// marshal can prove it was already processed. Use [`Self::get_processed`] to
+    /// read the current position without waiting for the anchor. Returns `None`
+    /// if marshal stops before replying.
+    pub async fn wait_for_floor(&self) -> Option<Floor> {
+        self.get_floor(info_span!("marshal.mailbox.wait_for_floor"), true)
+            .await
+    }
+
+    /// If `wait` is set, marshal takes the snapshot once no floor request is pending.
+    async fn get_floor(&self, span: Span, wait: bool) -> Option<Floor> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::GetProcessed {
-            span: info_span!("marshal.mailbox.get_processed"),
+        let _ = self.sender.enqueue(Message::GetFloor {
+            span,
+            wait,
             response,
         });
-        receiver.await.ok().flatten()
+        receiver.await.ok()
     }
 
     /// Retrieve the latest processed position and the stored block that backs it, if any.
@@ -1105,19 +1255,26 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// [Self::prune] instead.
     /// Use [`crate::simplex::marshal::Config::start`] to provide the startup anchor.
     pub fn set_floor(&self, finalization: Finalization<S, V::Commitment>) {
+        // Announce the floor before the actor can finish it or a later lookup can bypass it.
+        let _ = self.reader.enqueue(reader::Message::FloorStarted);
         let _ = self.sender.enqueue(Message::SetFloor {
             span: info_span!("marshal.mailbox.set_floor", round = %finalization.round()),
             finalization,
+            request_count: 1,
         });
     }
 
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
-    /// The block at the given height is kept, and storage may keep some older blocks.
+    /// The block at the given height is kept. Older blocks may also be kept so
+    /// marshal can recognize a stale floor after a restart.
     /// Requests above the processed height are ignored, so the processed block is never
     /// pruned. The newest finalization at or below the processed height is also kept, so its
     /// height stays queryable after its block is gone. Unlike [Self::set_floor], this does not
     /// affect the sync starting point.
+    ///
+    /// This queues the request. Height lookups can still read the previous view until
+    /// each store publishes the result.
     pub fn prune(&self, height: Height) {
         let _ = self.sender.enqueue(Message::Prune {
             span: info_span!("marshal.mailbox.prune", height = height.traced()),
@@ -1140,6 +1297,18 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         })
     }
 
+    pub(crate) fn report_notarization(
+        &self,
+        notarization: Notarization<S, V::Commitment>,
+        verifying: bool,
+    ) -> Feedback {
+        self.sender.enqueue(Message::Notarization {
+            span: info_span!("marshal.mailbox.notarization", round = %notarization.round()),
+            notarization,
+            verifying,
+        })
+    }
+
     /// Reports a certificate of consensus.
     ///
     /// A marshal on the scheme of its engine is that engine's [Reporter] and receives the
@@ -1150,10 +1319,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         activity: CertificateActivity<S, V::Commitment>,
     ) -> Feedback {
         let message = match activity {
-            CertificateActivity::Notarization(notarization) => Message::Notarization {
-                span: info_span!("marshal.mailbox.notarization", round = %notarization.round()),
-                notarization,
-            },
+            CertificateActivity::Notarization(notarization) => {
+                return self.report_notarization(notarization, false);
+            }
             CertificateActivity::Finalization(finalization) => Message::Finalization {
                 span: info_span!("marshal.mailbox.finalization", round = %finalization.round()),
                 finalization,
@@ -1165,6 +1333,15 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
             CertificateActivity::Nullification(_) => return Feedback::Ok,
         };
         self.sender.enqueue(message)
+    }
+}
+
+#[cfg(test)]
+impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
+    /// Returns the sender of the reader task's mailbox, so a test can enqueue a message behind
+    /// the lookups it issued.
+    pub(super) const fn reader(&self) -> &Sender<reader::Message<S, V>> {
+        &self.reader
     }
 }
 
@@ -1194,7 +1371,7 @@ mod tests {
         Digest as _, Digested, Signer as _, certificate::mocks::Fixture, ed25519::PrivateKey,
     };
     use commonware_runtime::{Runner as _, deterministic};
-    use commonware_utils::{NZUsize, TestRng, channel::oneshot::error::TryRecvError};
+    use commonware_utils::{TestRng, channel::oneshot::error::TryRecvError};
 
     type TestMessage = Message<harness::S, Standard<harness::B>, harness::K>;
     type TestPending = Pending<harness::S, Standard<harness::B>, harness::K>;
@@ -1364,6 +1541,7 @@ mod tests {
         TestMessage::SetFloor {
             span: Span::none(),
             finalization: finalization(height),
+            request_count: 1,
         }
     }
 
@@ -1448,7 +1626,7 @@ mod tests {
     }
 
     fn has_prune(overflow: &TestPending, height: u64) -> bool {
-        overflow.prune.as_ref().map(|(_, height)| *height) == Some(Height::new(height))
+        overflow.height() == Some(Height::new(height))
     }
 
     fn has_subscription(overflow: &TestPending, height: u64) -> bool {
@@ -1471,12 +1649,29 @@ mod tests {
     }
 
     #[test]
+    fn lookup_by_height_reaches_the_actor_when_the_reader_task_is_gone() {
+        let runner = deterministic::Runner::default();
+        runner.start(|context| async move {
+            let (mailbox, mut receiver) = harness::held_marshal::<Standard<harness::B>>(context);
+
+            // The reader task cannot take the lookup, so its first poll sends it to the actor.
+            let mut lookup = std::pin::pin!(mailbox.get_block(Height::new(1)));
+            assert!(futures::poll!(&mut lookup).is_pending());
+            assert!(matches!(
+                receiver.recv().await,
+                Some(TestMessage::GetBlock {
+                    identifier: Identifier::Height(height),
+                    ..
+                }) if height == Height::new(1)
+            ));
+        });
+    }
+
+    #[test]
     fn durable_methods_report_failure_when_mailbox_closed() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
-            let (sender, receiver) =
-                commonware_actor::mailbox::new::<TestMessage>(context, NZUsize!(1));
-            let mailbox = Mailbox::<harness::S, Standard<harness::B>>::new(sender, NZUsize!(1));
+            let (mailbox, receiver) = harness::held_marshal::<Standard<harness::B>>(context);
             drop(receiver);
 
             let (ack, receiver) = oneshot::channel();
@@ -1655,8 +1850,9 @@ mod tests {
             response,
         };
         let (response, _processed_rx) = oneshot::channel();
-        let processed = TestMessage::GetProcessed {
+        let processed = TestMessage::GetFloor {
             span: Span::none(),
+            wait: false,
             response,
         };
 
@@ -1690,39 +1886,42 @@ mod tests {
             &drained[2],
             TestMessage::HintNotarized { round: hinted, .. } if *hinted == round(1)
         ));
-        assert!(matches!(&drained[3], TestMessage::GetProcessed { .. }));
+        assert!(matches!(&drained[3], TestMessage::GetFloor { .. }));
     }
 
     #[test]
     fn policy_keeps_highest_floor_and_prune() {
+        // Queue a lower request and then a higher one for both floors and prunes.
         let mut overflow = pending();
+        for height in [5, 3, 8] {
+            <TestMessage as Policy>::handle(&mut overflow, set_floor(height));
+        }
+        for height in [4, 2, 7] {
+            <TestMessage as Policy>::handle(&mut overflow, prune(height));
+        }
 
-        <TestMessage as Policy>::handle(&mut overflow, set_floor(5));
-        <TestMessage as Policy>::handle(&mut overflow, set_floor(3));
-        <TestMessage as Policy>::handle(&mut overflow, set_floor(8));
-        <TestMessage as Policy>::handle(&mut overflow, prune(4));
-        <TestMessage as Policy>::handle(&mut overflow, prune(2));
-        <TestMessage as Policy>::handle(&mut overflow, prune(7));
-
-        assert_eq!(
-            overflow.floor.as_ref().map(|(_, floor)| floor.round()),
-            Some(round(8))
-        );
-        assert_eq!(
-            overflow.prune.as_ref().map(|(_, height)| *height),
-            Some(Height::new(7))
-        );
-        assert!(overflow.messages.is_empty());
-
-        let drained = drain(&mut overflow);
-        assert_eq!(drained.len(), 2);
+        // A rejected drain preserves the newest floor and its full count.
+        overflow.drain(Some);
+        let mut accepted = Vec::new();
+        overflow.drain(|message| match message {
+            TestMessage::SetFloor { .. } => {
+                accepted.push(message);
+                None
+            }
+            message => Some(message),
+        });
         assert!(matches!(
-            &drained[0],
-            TestMessage::SetFloor { finalization, .. } if finalization.round() == round(8)
+            accepted.as_slice(),
+            [TestMessage::SetFloor { finalization, request_count: 3, .. }]
+                if finalization.round() == round(8)
         ));
+
+        // The rejected prune still takes precedence over a later, lower request.
+        <TestMessage as Policy>::handle(&mut overflow, prune(6));
+        let mut drained = drain(&mut overflow);
         assert!(matches!(
-            &drained[1],
-            TestMessage::Prune { height, .. } if *height == Height::new(7)
+            drained.make_contiguous(),
+            [TestMessage::Prune { height, .. }] if *height == Height::new(7)
         ));
     }
 
@@ -1730,7 +1929,7 @@ mod tests {
     fn policy_replaces_floor_and_prune_and_drops_stale_pending_on_drain() {
         let mut overflow = pending();
 
-        overflow.floor = Some((Span::none(), finalization(5)));
+        overflow.floor = Some((Span::none(), finalization(5), 1));
         let (get_info_4, _get_info_4_rx) = get_info(4);
         let (get_block_7, _get_block_7_rx) = get_block(7);
         let (get_block_8, _get_block_8_rx) = get_block(8);
@@ -1751,7 +1950,7 @@ mod tests {
         <TestMessage as Policy>::handle(&mut overflow, set_floor(8));
         <TestMessage as Policy>::handle(&mut overflow, prune(8));
         assert_eq!(
-            overflow.floor.as_ref().map(|(_, floor)| floor.round()),
+            overflow.floor.as_ref().map(|(_, floor, _)| floor.round()),
             Some(round(8))
         );
         assert_eq!(overflow.messages.len(), 1);
@@ -1797,10 +1996,7 @@ mod tests {
             .messages
             .push_back(PendingMessage::Message(get_block_7));
         <TestMessage as Policy>::handle(&mut overflow, prune(7));
-        assert_eq!(
-            overflow.prune.as_ref().map(|(_, height)| *height),
-            Some(Height::new(7))
-        );
+        assert_eq!(overflow.height(), Some(Height::new(7)));
         assert_eq!(overflow.messages.len(), 1);
         assert!(!has_get_finalization(&overflow, 4));
         assert!(!has_get_block(&overflow, 6));

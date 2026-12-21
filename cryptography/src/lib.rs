@@ -63,14 +63,18 @@ commonware_macros::stability_scope!(ALPHA {
     #[cfg(any(test, feature = "fuzz"))]
     pub mod fuzz;
 
-    pub mod keccak256;
-    pub use crate::keccak256::{CoreKeccak256, Keccak256};
+    pub mod hash;
 
     pub mod lthash;
     pub use crate::lthash::LtHash;
 
     pub mod sha512;
     pub use crate::sha512::{CoreSha512, Sha512};
+
+    pub mod strided;
+
+    #[cfg(any(test, feature = "mocks"))]
+    pub mod test;
 
     pub mod zk;
 });
@@ -96,10 +100,11 @@ commonware_macros::stability_scope!(BETA {
     pub use crate::sha256::{CoreSha256, Sha256};
     pub mod blake3;
     pub use crate::blake3::{Blake3, CoreBlake3};
-    #[cfg(feature = "std")]
-    pub mod crc32;
-    #[cfg(feature = "std")]
-    pub use crate::crc32::Crc32;
+    mod keccak;
+    pub mod keccak256;
+    pub use crate::keccak256::{CoreKeccak256, Keccak256};
+    pub mod sha3_256;
+    pub use crate::sha3_256::{CoreSha3_256, Sha3_256};
 
     #[cfg(feature = "std")]
     pub mod chacha20_poly1305;
@@ -521,12 +526,120 @@ commonware_macros::stability_scope!(BETA {
             })
         }
 
+        /// The grouping of `len`-byte messages that [`Hasher::hash_strided`] is efficient with, or
+        /// `None` when it gains nothing from hashing them together.
+        ///
+        /// A returned layout's stride is at least `len`, `min_width` is at most `width`, and
+        /// `width * stride` is at most `isize::MAX`, so callers may allocate a group's buffer from
+        /// it without checking. Callers with a faster way to hash single messages or pairs should
+        /// keep it when this is `None` or when fewer than `min_width` messages are available.
+        fn strided_layout(_len: usize) -> Option<StridedLayout> {
+            None
+        }
+
+        /// The grouping of `len`-byte messages that [`Hasher::hash_strided`] is efficient with
+        /// when the caller would otherwise hash them in pairs with [`Hasher::hash_pair`], or `None`
+        /// when pairs are at least as fast.
+        ///
+        /// Follows the rules of [`Hasher::strided_layout`], with `min_width` the smallest group
+        /// that hashes faster together than in pairs.
+        fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
+            Self::strided_layout(len)
+        }
+
+        /// Hash equal-length messages that the caller wrote in place, one per slot of `buffer`.
+        ///
+        /// ```text
+        ///   slot 0                slot 1                    slot n - 1
+        ///  +-----------+---------+-----------+---------+   +-----------+---------+
+        ///  | message 0 | scratch | message 1 | scratch |...| message   | scratch |
+        ///  +-----------+---------+-----------+---------+   +-----------+---------+
+        ///  |<-- len -->|
+        ///  |<----- stride ------>|
+        /// ```
+        ///
+        /// `buffer` holds `out.len()` slots of `stride` bytes. The digest of message `i` is
+        /// written to `out[i]` and equals `Self::hash(&[message])`. Messages are left unchanged.
+        /// The hasher may overwrite the scratch bytes, and their contents afterwards are
+        /// unspecified. Slots laid out as [`Hasher::strided_layout`] describes for `len` are the
+        /// efficient case. The default implementation hashes every slot with [`Hasher::hash`].
+        ///
+        /// # Panics
+        ///
+        /// Panics if `len > stride` or `buffer.len() != out.len() * stride`.
+        fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
+            check_strided(buffer.len(), stride, len, out.len());
+            for (i, digest) in out.iter_mut().enumerate() {
+                let start = i * stride;
+                *digest = Self::hash(&[&buffer[start..start + len]]);
+            }
+        }
+
         /// Append `bytes` to the hasher's running state.
         fn update(&mut self, bytes: &[u8]) -> &mut Self;
 
         /// Consume the hasher, returning a freshly-reset hasher alongside the
         /// digest of everything written so far.
         fn finalize(self) -> (Self, Self::Digest);
+    }
+
+    /// A grouping of equal-length messages that [`Hasher::hash_strided`] is efficient with, as
+    /// [`Hasher::strided_layout`] and [`Hasher::strided_pair_layout`] report it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct StridedLayout {
+        stride: usize,
+        width: NonZeroUsize,
+        min_width: NonZeroUsize,
+    }
+
+    impl StridedLayout {
+        /// Create a layout for `width`-message groups of `stride`-byte slots, recommending strided
+        /// hashing once at least `min_width` messages are available.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `min_width > width` or `width * stride > isize::MAX`.
+        #[inline]
+        pub const fn new(stride: usize, width: NonZeroUsize, min_width: NonZeroUsize) -> Self {
+            assert!(min_width.get() <= width.get(), "min_width exceeds width");
+            assert!(
+                match width.get().checked_mul(stride) {
+                    Some(size) => size <= isize::MAX as usize,
+                    None => false,
+                },
+                "width * stride exceeds isize::MAX"
+            );
+            Self {
+                stride,
+                width,
+                min_width,
+            }
+        }
+
+        /// Bytes per slot, including scratch space after the message.
+        pub const fn stride(self) -> usize {
+            self.stride
+        }
+
+        /// The number of messages in a full group.
+        pub const fn width(self) -> NonZeroUsize {
+            self.width
+        }
+
+        /// The smallest group worth hashing together. At most [Self::width].
+        pub const fn min_width(self) -> NonZeroUsize {
+            self.min_width
+        }
+    }
+
+    /// Panic unless `count` slots of `stride` bytes, each starting with a `len`-byte message,
+    /// exactly fill a buffer of `buffer_len` bytes.
+    pub(crate) fn check_strided(buffer_len: usize, stride: usize, len: usize, count: usize) {
+        assert!(len <= stride, "message length {len} exceeds stride {stride}");
+        assert!(
+            count.checked_mul(stride) == Some(buffer_len),
+            "buffer of {buffer_len} bytes does not hold {count} slots of {stride} bytes"
+        );
     }
 
     /// Hash `messages` in strategy-supplied batches of whole units of `lanes` (at least one)
@@ -659,7 +772,8 @@ mod tests {
     use commonware_codec::{DecodeExt, FixedSize};
     use commonware_parallel::mocks::{Explorer, pooled};
     use commonware_utils::{NZUsize, test_rng};
-    use std::collections::HashSet;
+    use rstest::rstest;
+    use std::{collections::HashSet, marker::PhantomData};
 
     fn test_validate<C: PrivateKey>() {
         let mut rng = test_rng();
@@ -962,47 +1076,60 @@ mod tests {
         assert_eq!(secp256r1::recoverable::Signature::SIZE, 65);
     }
 
-    fn test_hasher_multiple_runs<H: Hasher>() {
-        // Generate initial hash
+    /// Both Keccak padding variants start a fresh message after finalization or zeroization.
+    #[rstest]
+    // Ethereum's original padding.
+    #[case::keccak256(PhantomData::<Keccak256>)]
+    // FIPS 202 padding.
+    #[case::sha3_256(PhantomData::<Sha3_256>)]
+    fn test_keccak_hasher_multiple_runs<H: transcript::Hasher>(#[case] _hasher: PhantomData<H>) {
+        // Reuse the state returned by finalize.
+        test::hasher_multiple_runs::<H>();
+
+        // Take a snapshot after one full block and the longest possible partial block.
+        let message = [0x42; 2 * 136 - 1];
         let mut hasher = H::default();
-        hasher.update(b"hello world");
-        let (hasher, digest) = hasher.finalize();
-        assert!(H::Digest::decode(commonware_codec::Copying(digest.as_ref())).is_ok());
-        assert_eq!(digest.as_ref().len(), H::Digest::SIZE);
+        hasher.update(&message);
+        assert_eq!(hasher.snapshot().as_slice(), H::hash(&[&message]).as_ref());
 
-        // Reuse the reset hasher returned by finalize
-        let mut hasher = hasher;
-        hasher.update(b"hello world");
-        let (hasher, digest_again) = hasher.finalize();
-        assert!(H::Digest::decode(commonware_codec::Copying(digest_again.as_ref())).is_ok());
-        assert_eq!(digest, digest_again);
-
-        // Hash via the one-shot API
-        let digest_oneshot = H::hash(&[b"hello world"]);
-        assert!(H::Digest::decode(commonware_codec::Copying(digest_oneshot.as_ref())).is_ok());
-        assert_eq!(digest, digest_oneshot);
-
-        // Hash different data
-        let mut hasher = hasher;
-        hasher.update(b"hello mars");
-        let (_, digest_mars) = hasher.finalize();
-        assert!(H::Digest::decode(commonware_codec::Copying(digest_mars.as_ref())).is_ok());
-        assert_ne!(digest, digest_mars);
-    }
-
-    #[test]
-    fn test_keccak256_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Keccak256>();
+        // After zeroization, the next digest must depend only on the new message.
+        hasher.zeroize();
+        hasher.update(b"fresh");
+        assert_eq!(hasher.finalize().1, H::hash(&[b"fresh"]));
     }
 
     #[test]
     fn test_sha256_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Sha256>();
+        test::hasher_multiple_runs::<Sha256>();
     }
 
     #[test]
     fn test_sha512_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Sha512>();
+        test::hasher_multiple_runs::<Sha512>();
+    }
+
+    #[test]
+    fn test_hash_strided() {
+        // The external BLAKE3 and Keccak backends use the default single-message loop.
+        assert!(Blake3::strided_layout(72).is_none());
+        assert!(Keccak256::strided_layout(72).is_none());
+        assert!(Sha3_256::strided_layout(72).is_none());
+        test::hash_strided::<Blake3>();
+        test::hash_strided::<Keccak256>();
+        test::hash_strided::<Sha3_256>();
+        test::hash_strided::<Sha512>();
+    }
+
+    #[test]
+    #[should_panic(expected = "min_width exceeds width")]
+    fn test_strided_layout_rejects_min_width_past_width() {
+        let _ = StridedLayout::new(64, NZUsize!(4), NZUsize!(5));
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds isize::MAX")]
+    fn test_strided_layout_rejects_oversized_group() {
+        let _ = StridedLayout::new(isize::MAX as usize / 2 + 1, NZUsize!(2), NZUsize!(1));
     }
 
     /// Shares cut the messages only between whole units of `lanes`, cover every message once,

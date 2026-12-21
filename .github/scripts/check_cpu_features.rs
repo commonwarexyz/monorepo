@@ -20,6 +20,9 @@ const FEATURES: &[(&str, fn() -> bool)] = &[
     }),
     ("sha", || std::arch::is_x86_feature_detected!("sha")),
     ("avx512f", || std::arch::is_x86_feature_detected!("avx512f")),
+    ("avx512cd", || {
+        std::arch::is_x86_feature_detected!("avx512cd")
+    }),
     ("avx512bw", || {
         std::arch::is_x86_feature_detected!("avx512bw")
     }),

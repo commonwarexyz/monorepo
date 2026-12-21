@@ -1,4 +1,4 @@
-use super::{Config, Operation, batch};
+use super::{Config, Operation, batch, operation::read_key_prefix};
 use crate::{
     Context,
     index::immutable::Index,
@@ -10,13 +10,13 @@ use crate::{
     qmdb::{
         Error, chain,
         metrics::Metrics,
-        operation::{Committable as _, Key},
+        operation::{Committable as _, Key, KeyConfig},
         sync::source,
         value::ValueEncoding,
     },
     translator::Translator,
 };
-use commonware_codec::EncodeShared;
+use commonware_codec::{Copying, EncodeShared, Read};
 use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
@@ -25,7 +25,6 @@ use core::{
     borrow::Borrow,
     num::{NonZeroU64, NonZeroUsize},
 };
-use futures::{StreamExt, pin_mut};
 use std::{ops::Range, sync::Arc};
 use tracing::warn;
 
@@ -46,38 +45,36 @@ where
     K: Key,
     V: ValueEncoding,
     C: Contiguous<Item = Operation<F, K, V>>,
+    Operation<F, K, V>: Read<Cfg: KeyConfig<K>>,
     T: Translator,
 {
     // Size the table for every replayed operation, an upper bound on the sets among them, so the
     // replay neither counts them first nor grows the table as it goes. Commits are not indexed,
     // so a log of tiny batches can leave the table one doubling larger than its entries need.
     let end = log.bounds().end;
-    let mut index = Index::new(
+    let mut loader = Index::new(
         context,
         translator,
         *inactivity_floor_loc,
         usize::try_from(end - *inactivity_floor_loc)
             .expect("operations since the floor must fit in usize"),
-    );
+    )
+    .into_loader();
 
-    // Init reads every operation once, so the replayed pages are not kept in the OS page cache:
-    // the init cache, not the OS cache, decides which probes hit.
-    let stream = log
-        .replay(
-            *inactivity_floor_loc..end,
-            init_buffer,
-            ReadOptions::DONT_CACHE,
-        )
-        .await?;
-    pin_mut!(stream);
-    while let Some(batch) = stream.next().await {
-        for (loc, op) in batch? {
-            if let Operation::Set(key, _) = op {
-                index.insert(key.as_ref(), loc);
+    // Only the primary key enters the index. The Merkle replay covers the entire encoding.
+    log.replay_encoded(
+        *inactivity_floor_loc..end,
+        init_buffer,
+        ReadOptions::DONT_CACHE,
+        |loc, bytes, cfg| {
+            if let Some(key) = read_key_prefix::<K>(&mut Copying(bytes), cfg.key_config())? {
+                loader.insert(key.as_ref(), loc);
             }
-        }
-    }
-    Ok(index)
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(loader.finish())
 }
 
 /// An authenticated database that only supports adding new keyed values (no updates or
@@ -163,6 +160,7 @@ where
     where
         E: Spawner,
         C: authenticated::Backing<E> + 'static,
+        Operation<F, K, V>: Read<Cfg: KeyConfig<K>>,
     {
         // Index reconstruction replays from the selected commit's inactivity floor, so that
         // floor must remain in the retained operation prefix.
@@ -219,7 +217,7 @@ where
         self.inactivity_floor_loc
     }
 
-    /// Return the retained operation range `[start, end)`.
+    /// Return the readable operation range `[start, end)`.
     pub fn bounds(&self) -> Range<Location<F>> {
         let bounds = self.journal.bounds();
         Location::new(bounds.start)..Location::new(bounds.end)
@@ -231,6 +229,7 @@ where
         self.metrics.update(
             bounds.end,
             bounds.start,
+            *self.journal.retained_start(),
             *self.inactivity_floor_loc,
             bounds.end - 1,
         );
@@ -354,8 +353,8 @@ where
     }
 
     /// Get the value of the operation with location `loc` in the db if it matches `key`. Returns
-    /// [`crate::qmdb::Error::OperationPruned`] if loc precedes the oldest retained location. The
-    /// location is otherwise assumed valid.
+    /// [`crate::qmdb::Error::OperationPruned`] if `loc` precedes the pruning boundary. The location
+    /// is otherwise assumed valid.
     async fn get_from_loc(
         reader: &impl Contiguous<Item = Operation<F, K, V>>,
         key: &K,
@@ -402,7 +401,7 @@ where
     /// with [`crate::merkle::Error::ElementPruned`] if a required operation or Merkle node has
     /// been pruned.
     /// Returns [`Error::NotCommitBoundary`] if `historical_size` is zero or its last operation
-    /// is retained and is not a commit.
+    /// is readable and is not a commit.
     #[allow(clippy::type_complexity)]
     #[tracing::instrument(
         name = "qmdb.immutable.db.historical_proof",
@@ -460,10 +459,12 @@ where
     /// [`Self::get`] and [`Self::get_many`] results unchanged. Proofs by location still require
     /// the requested operations and Merkle nodes to be retained.
     ///
-    /// The retained start in [`Self::bounds`] can remain below `prune_loc`.
+    /// Afterwards [`Self::bounds`] starts at `prune_loc`, unless it already started higher. The
+    /// log may retain operations below `prune_loc` for blob alignment, and a reopened database
+    /// may start at the oldest of them.
     ///
-    /// Pruning is irreversible and requires no prior commit. After a crash, the database remains
-    /// recoverable; uncommitted operations are not guaranteed to survive.
+    /// Pruning requires no prior commit. After a crash, the database remains recoverable, but
+    /// uncommitted operations are not guaranteed to survive.
     ///
     /// # Errors
     ///
@@ -632,7 +633,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, K, V, C, H, T, S> Db<F, E, K, V, C, H, T, S>
 where
     F: Family,

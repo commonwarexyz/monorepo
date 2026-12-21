@@ -10,8 +10,12 @@
 //! `cargo bench -p commonware-storage --bench index_scale -- 500000000`. With no args it runs the
 //! default 20M/100M tier, but only with `COMMONWARE_BENCH_FULL=1` (`just bench-full`), so a bare
 //! `cargo bench` does nothing. Non-numeric args restrict which variants run by name, e.g.
-//! `-- 1000000000 partitioned_ordered_3` runs only the SoA index at 1B (the heavy flat baselines
-//! would need ~40+ GB at that size).
+//! `-- 1000000000 partitioned_ordered_3_fourcap` runs only the P=3 ordered index with FourCap
+//! at 1B keys (the flat baselines would need over 40 GB at that size).
+//!
+//! `-- 39062500 partitioned_ordered_2_fourcap` gives the same mean occupancy as
+//! 10 billion uniform keys at P=3. It exercises leaf growth with 256 times fewer
+//! partitions and the same key and value widths. The smaller directory fits in less cache.
 //!
 //! A `batch=<size>` arg sets the `get_many` batch size (default [DEFAULT_BATCH]). Each batch's keys
 //! are sorted before the call, as a caller iterating sorted keys passes them.
@@ -24,7 +28,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     index::{Unordered, ordered, partitioned, unordered},
-    translator::{Cap, EightCap},
+    translator::{Cap, EightCap, FourCap},
 };
 use commonware_utils::{TestRng, Widen};
 use rand::Rng;
@@ -81,8 +85,7 @@ impl Metrics for DummyMetrics {
     }
 }
 
-/// Time three phases over the same `items` keys, returning the insert, `get` and `get_many`
-/// durations:
+/// Time three phases over the same `items` keys and compare their lookup sums.
 ///
 /// - insert, which builds `index` one key at a time
 /// - `get`, which looks every key up one at a time
@@ -96,7 +99,8 @@ fn measure<I: Unordered<Value = u64>>(
     mut index: I,
     items: u64,
     batch: usize,
-) -> (Duration, Duration, Duration) {
+) -> (Duration, Duration, Duration, u64) {
+    // Generate the same sequence for every variant.
     let mut rng = TestRng::new(SEED);
     let start = Instant::now();
     for value in 0..items {
@@ -104,6 +108,7 @@ fn measure<I: Unordered<Value = u64>>(
     }
     let insert = start.elapsed();
 
+    // A translated-key collision can contribute several values to one probe.
     let mut rng = TestRng::new(SEED);
     let mut sum = 0u64;
     let start = Instant::now();
@@ -113,8 +118,10 @@ fn measure<I: Unordered<Value = u64>>(
         }
     }
     let lookup = start.elapsed();
-    black_box(sum);
+    let point_sum = black_box(sum);
 
+    // Sort the input and combine the batch sums outside the timed calls.
+    let mut batched_sum = 0u64;
     let mut rng = TestRng::new(SEED);
     let mut keys = Vec::with_capacity(batch);
     let mut many = Duration::ZERO;
@@ -128,11 +135,12 @@ fn measure<I: Unordered<Value = u64>>(
         let start = Instant::now();
         index.get_many(&keys, |_, value| sum = sum.wrapping_add(*value));
         many += start.elapsed();
-        black_box(sum);
+        batched_sum = batched_sum.wrapping_add(black_box(sum));
         remaining -= n;
     }
 
-    (insert, lookup, many)
+    assert_eq!(batched_sum, point_sum);
+    (insert, lookup, many, point_sum)
 }
 
 fn main() {
@@ -174,17 +182,13 @@ fn main() {
     for items in sizes {
         println!("index_scale: items={items}");
 
-        // Each variant is built once; insert is the timed build, lookup re-seeds and reuses the
-        // populated index. P=3 ordered SoA (the structure under test) runs first, with byte-array
-        // keys and then with the integer keys QMDB's P=3 ordered config uses. The flat BTree is
-        // last because it is by far the slowest/heaviest baseline. (Ordered P=1/P=2 and unordered
-        // P=3 are omitted: pathological build, or 16.8M hashmaps.)
+        // Build each variant once and replay the same keys for both lookup phases.
         macro_rules! run {
             ($name:literal, $index:expr) => {{
                 if only.is_empty() || only.iter().any(|v| v.as_str() == $name) {
-                    let (insert, lookup, many) = measure($index, items, batch);
+                    let (insert, lookup, many, checksum) = measure($index, items, batch);
                     println!(
-                        "  {:<32} insert={} ns/op  lookup={} ns/op  get_many(batch={batch})={} ns/op",
+                        "  {:<32} insert={} ns/op  lookup={} ns/op  get_many(batch={batch})={} ns/op  checksum={checksum}",
                         $name,
                         insert.as_nanos() / u128::from(items),
                         lookup.as_nanos() / u128::from(items),
@@ -201,6 +205,14 @@ fn main() {
         run!(
             "partitioned_ordered_3_eightcap",
             partitioned::ordered::Index::<_, _, 3>::new(DummyMetrics, EightCap)
+        );
+        run!(
+            "partitioned_ordered_3_fourcap",
+            partitioned::ordered::Index::<_, _, 3>::new(DummyMetrics, FourCap)
+        );
+        run!(
+            "partitioned_ordered_2_fourcap",
+            partitioned::ordered::Index::<_, _, 2>::new(DummyMetrics, FourCap)
         );
         run!("unordered", unordered::Index::new(DummyMetrics, EightCap));
         run!(

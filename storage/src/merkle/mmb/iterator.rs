@@ -100,6 +100,7 @@ impl Iterator for PeakIterator {
         (len, Some(len))
     }
 
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
@@ -159,6 +160,7 @@ pub(super) const fn child_leaves(parent_leaf: Location, height: u32) -> (Locatio
 /// `birth_leaf` where no parent was actually birthed, it blindly returns the position of the next
 /// appended leaf instead. It is the caller's responsibility to ensure a parent node functionally
 /// exists at the provided `birth_leaf`.
+#[inline]
 pub(super) fn birthed_node_pos(birth_leaf: Location, is_leaf: bool) -> Position {
     if is_leaf {
         Family::location_to_position(birth_leaf)

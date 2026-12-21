@@ -339,7 +339,7 @@ use crate::{
                 update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
             },
         },
-        operation::Key,
+        operation::{Key, KeyConfig},
         value::ValueEncoding,
     },
     translator::Translator,
@@ -369,6 +369,9 @@ pub mod unordered;
 use self::db::Metrics;
 
 /// Configuration for a `Current` authenticated db.
+///
+/// Initialization holds the key and location of every keyed operation above the inactivity floor
+/// in memory while it rebuilds the index.
 #[derive(Clone)]
 pub struct Config<T: Translator, J, S: Strategy> {
     /// Configuration for the Merkle structure backing the authenticated journal.
@@ -384,17 +387,14 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// [OrderedTranslator](crate::translator::OrderedTranslator).
     pub translator: T,
 
-    /// Maximum number of entries in the `(location -> key)` cache used during init to resolve
-    /// index collisions without re-reading the log; `None` disables it.
-    pub init_cache: Option<NonZeroUsize>,
-
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
-    /// Tasks that initialization spawns to scan the log at once. A partitioned index decodes on
-    /// them, beside fewer insert tasks, and any other index builds on the calling task. With 1,
-    /// initialization spawns nothing, and the calling task scans the log while the strategy hashes
-    /// it.
+    /// Tasks used to rebuild the index. With one task, the caller builds the index
+    /// first, then hashes the log. Multiple tasks do both in one pass.
+    ///
+    /// The index decodes only the keys it needs. A value above the configured limit
+    /// can fail to decode on lookup even after a successful open.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -404,7 +404,6 @@ impl<T: Translator, J, S: Strategy> From<Config<T, J, S>> for AnyConfig<T, J, S>
             merkle: cfg.merkle,
             log: cfg.log,
             translator: cfg.translator,
-            init_cache: cfg.init_cache,
             init_buffer: cfg.init_buffer,
             init_concurrency: cfg.init_concurrency,
         }
@@ -421,7 +420,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, UnorderedUpdate<K, V>>: Codec,
+    Operation<F, UnorderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an unordered `Current` authenticated db from the given config.
     ///
@@ -449,7 +448,7 @@ where
     I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, OrderedUpdate<K, V>>: Codec,
+    Operation<F, OrderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an ordered `Current` authenticated db from the given config.
     ///
@@ -482,7 +481,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     // TODO: Re-evaluate assertion placement after `generic_const_exprs` is stable.
     const {
@@ -862,20 +861,21 @@ pub mod tests {
     pub(crate) fn fixed_config<T: Translator + Default>(
         partition_prefix: &str,
     ) -> Config<T, FConfig, Sequential> {
-        fixed_config_full(partition_prefix, NZUsize!(2))
+        fixed_config_full(partition_prefix, Sequential, NZUsize!(2))
     }
 
     /// Shared config construction for every fixed-value flavor.
-    pub(crate) fn fixed_config_full<T: Translator + Default>(
+    pub(crate) fn fixed_config_full<T: Translator + Default, S: Strategy>(
         partition_prefix: &str,
+        strategy: S,
         init_concurrency: NonZeroUsize,
-    ) -> Config<T, FConfig, Sequential> {
+    ) -> Config<T, FConfig, S> {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         Config {
             merkle: MerkleConfig {
                 partition: format!("{partition_prefix}-metadata-partition"),
                 replay_buffer: NZUsize!(1024),
-                strategy: Sequential,
+                strategy,
                 resident_height: crate::journal::authenticated::low_resident_height(),
             },
             log: FConfig {
@@ -887,7 +887,6 @@ pub mod tests {
             },
             grafted_metadata_partition: format!("{partition_prefix}-grafted-metadata-partition"),
             translator: T::default(),
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
@@ -924,17 +923,17 @@ pub mod tests {
             },
             grafted_metadata_partition: format!("{partition_prefix}-grafted-metadata-partition"),
             translator: T::default(),
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
     }
 
-    /// Like [fixed_config], but initializes serially.
+    /// Like [fixed_config], but builds its index on three tasks. The variable configuration
+    /// builds on one, so the shared tests cover both.
     pub(crate) fn fixed_config_partitioned<T: Translator + Default>(
         partition_prefix: &str,
     ) -> Config<T, FConfig, Sequential> {
-        fixed_config_full(partition_prefix, NZUsize!(1))
+        fixed_config_full(partition_prefix, Sequential, NZUsize!(3))
     }
 
     /// Like [variable_config], but initializes serially.
@@ -2049,7 +2048,6 @@ pub mod tests {
                 },
                 grafted_metadata_partition: "forged-exclusion-grafted".to_string(),
                 translator: OneCap,
-                init_cache: Some(NZUsize!(1024)),
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(1),
             };
@@ -2278,7 +2276,7 @@ pub mod tests {
 
         // Warming the key is enough: the graft input is already in memory.
         cache.clear();
-        db.prefetch(&[key]).await;
+        db.prefetch(&[key]).await.unwrap();
         let before = reads();
         drop(hold_batch(&db, db.new_batch(), &change).await);
         assert_eq!(reads(), before, "merkleizing must not read storage");
@@ -4054,7 +4052,12 @@ pub mod tests {
             let db = db.prune(prune_loc).await.unwrap();
             let pruned_bits = db.pruned_bits();
             assert_eq!(pruned_bits, CHUNK_BITS);
-            let retained_start = db.bounds().start;
+            assert_eq!(db.bounds().start, prune_loc);
+            let per_section = variable_config::<OneCap>(partition)
+                .log
+                .items_per_section
+                .get();
+            let retained_start = Location::new(*prune_loc - *prune_loc % per_section);
             assert!(retained_start < prune_loc);
 
             // Pick a commit the log retains in full whose floor the bitmap has pruned.
@@ -4119,13 +4122,17 @@ pub mod tests {
 
             // Prune as the glue adapter does, to the oldest retained generation's sync boundary.
             // That boundary is a whole chunk above zero, so the prune moves both the log and the
-            // bitmap, and the bitmap lands on the requested boundary rather than the log's
-            // section boundary.
+            // bitmap to it.
             let prune_loc = history[1].sync_boundary;
             assert!(prune_loc >= Location::new(CHUNK_BITS));
             let db = db.prune(prune_loc).await.unwrap();
             assert_eq!(db.pruned_bits(), *prune_loc);
-            let retained_start = db.bounds().start;
+            assert_eq!(db.bounds().start, prune_loc);
+            let per_section = variable_config::<OneCap>(partition)
+                .log
+                .items_per_section
+                .get();
+            let retained_start = Location::new(*prune_loc - *prune_loc % per_section);
             assert!(retained_start > Location::new(0));
             assert!(history[0].size <= retained_start);
             let db = db.sync().await.unwrap();
@@ -5405,17 +5412,13 @@ pub mod tests {
         });
     }
 
-    /// Regression: C's diff entry has a stale `base_old_loc` (255) pointing into a chunk that
-    /// was pruned after parent P was committed. Applied-ancestor diff precedence in
-    /// `any::Db::apply_batch` must override the stale value with P's rewrite location, so the
-    /// `set_bit(false)` call targets P's post-walk loc, not the pruned chunk.
+    /// A child must clear the bit the parent's floor walk moved. The
+    /// original bit can be in a chunk that has since been pruned.
     ///
-    /// With N=32, CHUNK_SIZE_BITS=256. Seed places key(0) at loc 255 (end of chunk 0). P
-    /// overwrites keys 1..254. P's floor walk moves key(0) from 255 to a fresh loc above 255.
-    /// C is built from P and writes key(0) again. After committing P and pruning chunk 0, C's
-    /// pre-merkleize `base_old_loc=255` is no longer the right clear target. P's applied diff
-    /// supplies its rewrite loc instead. If that precedence path broke, apply would panic
-    /// (`set_bit` on a pruned bit).
+    /// ```text
+    /// seed        P moves key 0     prune       C rewrites key 0
+    /// bit 255 --> bit >= 256        chunk 0     clear the moved bit
+    /// ```
     #[test_traced("WARN")]
     fn test_current_stale_bitmap_clears_after_prune() {
         let executor = deterministic::Runner::default();
@@ -5446,7 +5449,7 @@ pub mod tests {
             }
             let p_m = p.merkleize(&db).await.unwrap();
 
-            // C: built from P. Writes key(0). base_old_loc = 255 (chunk 0).
+            // Build the child before the parent reaches the database.
             let c_m = p_m
                 .new_batch()
                 .write(key(0), Some(val(9999)))
@@ -5606,15 +5609,8 @@ pub mod tests {
         });
     }
 
-    /// Regression: the bitmap chunks produced by the speculative bitmap overlays during
-    /// merkleize must equal the bytes that `any::Db::apply_batch` writes via diff-driven
-    /// updates. `current::Db::apply_batch` relies on this equivalence to install the precomputed
-    /// `batch.grafted` against the now-current bitmap.
-    ///
-    /// The workload spans multiple bitmap chunks and exercises:
-    /// - parent/child same-key overwrite (applied-ancestor diff precedence in `apply_batch`),
-    /// - parent-create then child-delete (unapplied-ancestor precedence),
-    /// - mixed deletes and overwrites in different chunks (clear-bit + set-bit paths).
+    /// The speculative bitmap must match the applied bitmap across chunk
+    /// boundaries, including parent writes the child replaces or deletes.
     #[test_traced("INFO")]
     fn test_current_apply_chunks_match_speculative_chunks() {
         const N: usize = 32;
@@ -6524,15 +6520,16 @@ pub mod tests {
                     db.assert_exact().await;
                     db.assert_proves(&model, &evicted).await;
 
-                    // The pruned state survives reopen.
+                    // The pruned state survives reopen, and the log reopens at the start of the
+                    // blob holding the pruning boundary.
                     let bounds = db.bounds();
                     drop(db);
-                    let db: $db =
-                        <$db>::init(ctx.child("reopen"), fixed_config::<OneCap>(partition), None)
-                            .await
-                            .unwrap();
+                    let cfg = fixed_config::<OneCap>(partition);
+                    let per_blob = cfg.log.items_per_blob.get();
+                    let db: $db = <$db>::init(ctx.child("reopen"), cfg, None).await.unwrap();
                     assert_eq!(db.root(), root);
-                    assert_eq!(db.bounds(), bounds);
+                    let start = Location::new(*bounds.start - *bounds.start % per_blob);
+                    assert_eq!(db.bounds(), start..bounds.end);
                     assert_eq!(db.inactivity_floor(), stopped);
                     assert_eq!(db.pruned_bits(), *boundary);
                     assert_eq!(db.live().await, live);

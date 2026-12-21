@@ -163,7 +163,7 @@ commonware_macros::stability_scope!(BETA {
         /// range in the same order. `map_op` may run those items in any order.
         pub fn map_collect_vec<I, P, F, R>(self, prepare: P, map_op: F) -> Vec<R>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             P: FnOnce(Vec<Range<usize>>) -> I,
             F: Fn(I::Item) -> R + Send + Sync,
             R: Send,
@@ -185,7 +185,7 @@ commonware_macros::stability_scope!(BETA {
             map_op: F,
         ) -> Result<Vec<R>, E>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             P: FnOnce(Vec<Range<usize>>) -> I,
             F: Fn(I::Item) -> Result<R, E> + Send + Sync,
             R: Send,
@@ -653,6 +653,9 @@ commonware_macros::stability_scope!(BETA {
     /// This trait abstracts over sequential and parallel execution, allowing algorithms
     /// to be written generically and then executed with different strategies depending
     /// on the use case (e.g., sequential for testing/debugging, parallel for production).
+    ///
+    /// An input iterator need not be `Send`, so implementations must advance it on the calling
+    /// thread. The items it yields are `Send` and may be distributed to workers.
     pub trait Strategy: Clone + Send + Sync + fmt::Debug + 'static {
         /// Submit one CPU-bound job to this strategy, running it inline on the calling task when
         /// it is measured cheaper than the round trip of offloading it to the pool.
@@ -906,7 +909,7 @@ commonware_macros::stability_scope!(BETA {
             reduce_op: RD,
         ) -> R
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             R: Send,
@@ -948,7 +951,7 @@ commonware_macros::stability_scope!(BETA {
         #[track_caller]
         fn fold<I, R, ID, F, RD>(&self, iter: I, identity: ID, fold_op: F, reduce_op: RD) -> R
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             R: Send,
             ID: Fn() -> R + Send + Sync,
             F: Fn(R, I::Item) -> R + Send + Sync,
@@ -987,7 +990,7 @@ commonware_macros::stability_scope!(BETA {
             reduce_op: RD,
         ) -> Result<R, E>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             R: Send,
             E: Send,
             ID: Fn() -> R + Send + Sync,
@@ -1020,7 +1023,7 @@ commonware_macros::stability_scope!(BETA {
         #[track_caller]
         fn map_collect_vec<I, F, T>(&self, iter: I, map_op: F) -> Vec<T>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             F: Fn(I::Item) -> T + Send + Sync,
             T: Send,
         {
@@ -1068,7 +1071,7 @@ commonware_macros::stability_scope!(BETA {
         #[track_caller]
         fn try_map_collect_vec<I, F, T, E>(&self, iter: I, map_op: F) -> Result<Vec<T>, E>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             F: Fn(I::Item) -> Result<T, E> + Send + Sync,
             T: Send,
             E: Send,
@@ -1123,7 +1126,7 @@ commonware_macros::stability_scope!(BETA {
         #[track_caller]
         fn map_init_collect_vec<I, INIT, T, F, R>(&self, iter: I, init: INIT, map_op: F) -> Vec<R>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             F: Fn(&mut T, I::Item) -> R + Send + Sync,
@@ -1154,7 +1157,7 @@ commonware_macros::stability_scope!(BETA {
             map_op: F,
         ) -> Vec<R>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             F: Fn(&mut T, I::Item) -> R + Send + Sync,
@@ -1176,7 +1179,7 @@ commonware_macros::stability_scope!(BETA {
             map_op: F,
         ) -> Vec<R>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             F: Fn(I::Item) -> R + Send + Sync,
             R: Send,
         {
@@ -1222,7 +1225,7 @@ commonware_macros::stability_scope!(BETA {
         #[track_caller]
         fn map_partition_collect_vec<I, F, K, U>(&self, iter: I, map_op: F) -> (Vec<U>, Vec<K>)
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             F: Fn(I::Item) -> (K, Option<U>) + Send + Sync,
             K: Send,
             U: Send,
@@ -1387,7 +1390,7 @@ commonware_macros::stability_scope!(BETA {
             _reduce_op: RD,
         ) -> R
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             R: Send,
@@ -1408,7 +1411,7 @@ commonware_macros::stability_scope!(BETA {
             _reduce_op: RD,
         ) -> Result<R, E>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             R: Send,
             E: Send,
             ID: Fn() -> R + Send + Sync,
@@ -1425,7 +1428,7 @@ commonware_macros::stability_scope!(BETA {
 
         fn map_collect_vec<I, F, T>(&self, iter: I, map_op: F) -> Vec<T>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             F: Fn(I::Item) -> T + Send + Sync,
             T: Send,
         {
@@ -1434,7 +1437,7 @@ commonware_macros::stability_scope!(BETA {
 
         fn map_init_collect_vec<I, INIT, T, F, R>(&self, iter: I, init: INIT, map_op: F) -> Vec<R>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             F: Fn(&mut T, I::Item) -> R + Send + Sync,
@@ -1474,6 +1477,8 @@ commonware_macros::stability_scope!(BETA {
     }
 });
 commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
+    pub use topology::RayonPools;
+
     /// A shared [`rayon::ThreadPool`].
     pub type ThreadPool = Arc<rayon::ThreadPool>;
 
@@ -1493,9 +1498,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
     /// host's last-level cache domains. A strategy built with [`Rayon::with_pool`] is one group
     /// that is never homed.
     ///
-    /// A group's home is the domain it requests its workers to run in. An unhomed group can take a
-    /// permanent home in the domain of a caller that finds it idle, when that domain allows a CPU
-    /// for each of its workers.
+    /// A group's home is the domain it requests its workers to run in. An idle group without a
+    /// home can take one in the caller's domain if it has a CPU there for each worker. Homes are
+    /// permanent except for those taken while a pool waits for a CPU share from [`RayonPools`].
     ///
     /// Parallel work submitted from outside the pool runs on one group or across the whole pool, as
     /// the policy learns per call site. Work on one group prefers the group homed in the caller's
@@ -1506,9 +1511,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
     /// the call, within its own affinity mask. The caller's own code in that call, such as a
     /// [`Strategy::run_batches`] body, runs under that mask, and threads it creates inherit it.
     ///
-    /// A pool keeps the CPUs of the thread that creates it. To give several pools their own CPUs,
-    /// create each from a thread pinned to its share. A pool created from inside a job or a
-    /// strategy call gets only the CPUs that thread was kept to, so it can end up in one domain.
+    /// A pool inherits the CPUs of the thread that creates it. Use [`RayonPools`] to coordinate
+    /// placement across pools. A pool created inside a job or a strategy call can inherit a
+    /// single domain from that thread.
     ///
     /// A worker's nested calls, joins, and spawned jobs inherit its placement. A job that
     /// [`Strategy::spawn`] hands to the pool from outside it can start on any idle worker and
@@ -2028,7 +2033,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     let (tx, mut rx) = oneshot::channel();
                     let s = self.clone();
                     let pool = self.groups.pool().clone();
-                    let worker_pool = self.groups.pool().clone();
+
+                    // The job can drop its strategy before it returns. Keep the pool's CPU
+                    // share until the job finishes, even without a tracked lease.
+                    let worker_groups = self.groups.clone();
                     let clock = self.clock.clone();
                     let worker_recorder = if plan.measure {
                         policy.cloned().map(|policy| (policy, caller, len, threads))
@@ -2045,6 +2053,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     let outside_offload = outside_guard.is_some();
                     let job = move || {
                         let job_start = worker_recorder.is_some().then(Instant::now);
+                        let worker_pool = worker_groups.pool();
 
                         // Local descendants stay in the group of the worker that claimed the root.
                         // A root that starts on a group not preferred for Local work, such as a
@@ -2252,7 +2261,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             reduce_op: RD,
         ) -> R
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             R: Send,
@@ -2274,7 +2283,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
         #[track_caller]
         fn map_collect_vec<I, F, T>(&self, iter: I, map_op: F) -> Vec<T>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             F: Fn(I::Item) -> T + Send + Sync,
             T: Send,
         {
@@ -2290,7 +2299,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
         #[track_caller]
         fn try_map_collect_vec<I, F, T, E>(&self, iter: I, map_op: F) -> Result<Vec<T>, E>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             F: Fn(I::Item) -> Result<T, E> + Send + Sync,
             T: Send,
             E: Send,
@@ -2307,7 +2316,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
         #[track_caller]
         fn map_init_collect_vec<I, INIT, T, F, R>(&self, iter: I, init: INIT, map_op: F) -> Vec<R>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             F: Fn(&mut T, I::Item) -> R + Send + Sync,
@@ -2331,7 +2340,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             map_op: F,
         ) -> Vec<R>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             F: Fn(&mut T, I::Item) -> R + Send + Sync,
@@ -2355,7 +2364,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             reduce_op: RD,
         ) -> Result<R, E>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             R: Send,
             E: Send,
             ID: Fn() -> R + Send + Sync,

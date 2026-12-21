@@ -1,20 +1,25 @@
 //! P2P resolver for QMDB state sync.
 //!
 //! `p2p` implements [`commonware_storage::qmdb::sync::Source`] over
-//! [`commonware_resolver::p2p::Engine`]: it fetches state sync data from peers and serves peers
-//! from a local database.
+//! [`commonware_resolver::p2p::Engine`]. It fetches state from peers and serves the
+//! latest published snapshot of a local database.
 //!
-//! - [`Mailbox`]: the [`Source`](commonware_storage::qmdb::sync::Source) a QMDB sync engine
+//! - [`Mailbox`] is the [`Source`](commonware_storage::qmdb::sync::Source) a QMDB sync engine
 //!   fetches from. Concurrent requests for the same key share one network fetch.
-//! - [`Actor`]: serves peer requests from the attached database and checks that peer responses
-//!   decode and match their requests.
+//! - [`Actor`] serves peer requests from the latest published snapshot and checks that peer
+//!   responses decode and match their requests.
 //!
 //! A response that fails to decode, or that does not match its request, is reported invalid, and
 //! the resolver blocks the sender and retries. Callers judge the validity of every other
-//! response, and a rejection has the same effect. Serving is best effort: a peer request goes
-//! unanswered when no database is attached, when it asks for more than
-//! [`Config::max_serve_ops`] operations, when the database cannot serve it, or when the actor is
-//! overloaded.
+//! response, and a rejection has the same effect.
+//!
+//! A full queue can drop a request before the actor reads a snapshot. The actor also declines
+//! requests when no snapshot is published, the requested range is unavailable, or the request
+//! exceeds [`Config::max_serve_ops`]. Each request uses at most one snapshot.
+//!
+//! During an apply, the actor waits for the next publication before reading if the requested
+//! size exceeds [`Source::snapshot_size`](commonware_storage::qmdb::sync::Source::snapshot_size).
+//! If the source reports no size, the actor uses the current snapshot.
 //!
 //! # Message Sizes
 //!

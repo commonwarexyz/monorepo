@@ -1,7 +1,7 @@
 use super::service::Service;
 use crate::stateful::probe::{mailbox::Message, sample::Sample, wire};
 use commonware_actor::mailbox::Receiver as ActorReceiver;
-use commonware_codec::{Buf, Decode, Encode, Error as CodecError, ReadExt};
+use commonware_codec::{Buf, Decode, Encode, Error as CodecError, Read, ReadExt};
 use commonware_consensus::{
     Epochable,
     simplex::{
@@ -11,7 +11,7 @@ use commonware_consensus::{
     },
     types::Epoch,
 };
-use commonware_cryptography::certificate::{Provider, Roster, Verifier};
+use commonware_cryptography::certificate::{Provider, Roster, ScopeCfg, Verifier};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
@@ -52,7 +52,8 @@ where
 impl<E, S, D, V, T, N, B> Discovery<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: CertificateVerifier<V::Commitment> + Roster<Name = N>,
+    S: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>
+        + Roster<Name = N>,
     D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,
@@ -167,7 +168,7 @@ where
     /// its [`Proposal`].
     ///
     /// Returns `Ok(None)` for a request, for a finalization below the minimum epoch, and for an
-    /// epoch with no known verifier. Returns an error if the message is malformed.
+    /// epoch with no known verifier or decoder. Returns an error if the message is malformed.
     fn decode_finalization(
         &self,
         mut message: impl Buf,
@@ -183,8 +184,15 @@ where
         let Some(scoped) = self.provider.scoped(proposal.epoch()) else {
             return Ok(None);
         };
-        let certificate =
-            S::Certificate::decode_cfg(&mut message, &scoped.certificate_codec_config())?;
+
+        // A missing local decoder says nothing about the peer's certificate.
+        let Ok(cfg) = scoped
+            .certificate_codec_config()
+            .for_scope(proposal.epoch())
+        else {
+            return Ok(None);
+        };
+        let certificate = S::Certificate::decode_cfg(&mut message, &cfg)?;
         Ok(Some(Finalization {
             proposal,
             certificate,

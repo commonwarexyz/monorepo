@@ -38,6 +38,7 @@ use crate::{
         },
         current::{db, grafting},
         metrics::Metrics as AnyMetrics,
+        operation::KeyConfig,
         sync::{Database, DatabaseConfig as Config, Hooks, Request, source},
     },
     translator::Translator,
@@ -79,7 +80,6 @@ async fn build_db<F, E, U, I, H, J, const N: usize, S>(
     apply_batch_size: NonZeroU64,
     init_concurrency: NonZeroUsize,
     init_buffer: NonZeroUsize,
-    cache_size: Option<NonZeroUsize>,
     metadata_partition: String,
     strategy: S,
 ) -> Result<db::Db<F, E, J, I, H, U, N, S>, qmdb::Error<F>>
@@ -91,7 +91,7 @@ where
     H: Hasher,
     J: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     // Match the startup layout, which opens the Any layer under `any`.
     let any_context = context.child("any");
@@ -128,7 +128,6 @@ where
         Some(bitmap),
         init_concurrency,
         init_buffer,
-        cache_size,
         any_metrics,
     )
     .await?;
@@ -206,7 +205,7 @@ where
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     type Family = F;
     type Context = E;
@@ -255,7 +254,7 @@ where
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     async fn from_sync_result(
         context: E,
@@ -276,7 +275,6 @@ where
             apply_batch_size,
             config.init_concurrency,
             config.init_buffer,
-            config.init_cache,
             config.grafted_metadata_partition,
             strategy,
         )
@@ -288,13 +286,16 @@ where
         // graft root. A boundary that moves forward writes the metadata first, as Db::prune does.
         // One that moves back writes the frontier first, which restores access to the earlier roots
         // before the metadata needs them.
-        if self.any.log.merkle.bounds().start < self.any.log.frontier.boundary().0 {
+        if self.any.log.merkle.bounds().start < self.any.log.frontier.location() {
             self.any.log = self.any.log.persist_boundary().await?;
             self = self.sync_metadata().await?;
         } else {
             self = self.sync_metadata().await?;
             self.any.log = self.any.log.persist_boundary().await?;
         }
+
+        // Recording the boundary releases blobs, which the retained gauge counts.
+        self.any.update_metrics();
         Ok(self)
     }
 

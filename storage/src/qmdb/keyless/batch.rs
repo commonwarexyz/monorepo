@@ -138,10 +138,10 @@ where
 
 /// Return [`Error::BelowInactivityFloor`] for a read of `loc` below `floor`.
 ///
-/// Whether the journal still retains such a location depends on local pruning, so every database
-/// at the same commitment rejects it alike. The journal retains every location at or above the
-/// floor, unless the database was recovered or synced with its floor below its retained start
-/// (see [`Db::init`]).
+/// Whether the journal can still read such a location depends on local pruning, so every database
+/// at the same commitment rejects it alike. The journal can read every location at or above the
+/// floor, unless the database was recovered or synced with its floor below `bounds().start` (see
+/// [`Db::init`]).
 pub(super) fn check_floor<F: Family>(loc: Location<F>, floor: Location<F>) -> Result<(), Error<F>> {
     if loc < floor {
         return Err(Error::BelowInactivityFloor(loc));
@@ -235,9 +235,9 @@ where
     /// [`Error::BelowInactivityFloor`] if `loc` is below the inactivity floor this batch builds on.
     ///
     /// Returns [`crate::journal::Error::ItemPruned`] (as [`Error::Journal`]) for a location
-    /// between the floor and the database's retained start that neither this batch nor its chain
-    /// holds. Only a database recovered or synced with its floor below its retained start has such
-    /// locations (see [`Db::init`]).
+    /// between the floor and `db.bounds().start` that neither this batch nor its chain holds. Only
+    /// a database recovered or synced with its floor below `db.bounds().start` has such locations
+    /// (see [`Db::init`]).
     pub async fn get<E, C>(
         &self,
         loc: Location<F>,
@@ -446,7 +446,8 @@ where
     /// Nodes appended by unapplied ancestors come from the records this batch retained when it
     /// was merkleized. Nodes below the chain are read from `db`'s
     /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
-    /// changes are flushed (by a commit or sync after apply).
+    /// changes are flushed after apply, by a commit, a sync, a start_sync, or a prune that raises
+    /// the pruning boundary.
     ///
     /// # Errors
     ///
@@ -474,7 +475,8 @@ where
     /// Nodes appended by unapplied ancestors come from the records this batch retained when it
     /// was merkleized. Nodes below the chain are read from `db`'s
     /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
-    /// changes are flushed (by a commit or sync after apply).
+    /// changes are flushed after apply, by a commit, a sync, a start_sync, or a prune that raises
+    /// the pruning boundary.
     ///
     /// # Errors
     ///
@@ -500,9 +502,9 @@ where
     /// [`Error::BelowInactivityFloor`] if `loc` is below this batch's inactivity floor.
     ///
     /// Returns [`crate::journal::Error::ItemPruned`] (as [`Error::Journal`]) for a location
-    /// between the floor and the database's retained start that neither this batch nor its chain
-    /// holds. Only a database recovered or synced with its floor below its retained start has such
-    /// locations (see [`Db::init`]).
+    /// between the floor and `db.bounds().start` that neither this batch nor its chain holds. Only
+    /// a database recovered or synced with its floor below `db.bounds().start` has such locations
+    /// (see [`Db::init`]).
     pub async fn get<E, C>(
         &self,
         loc: Location<F>,

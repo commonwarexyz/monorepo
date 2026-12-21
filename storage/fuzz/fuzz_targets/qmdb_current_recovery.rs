@@ -122,7 +122,6 @@ fn make_config(suffix: &str, params: ConfigParams) -> Config<TwoCap, ((), ()), S
         },
         grafted_metadata_partition: format!("crash-grafted-merkle-metadata-{suffix}"),
         translator: TwoCap,
-        init_cache: Some(NZUsize!(3)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -254,12 +253,12 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, suffix_base: &str) {
             // Root recorded at the last successful commit boundary (initially empty).
             let mut committed_root = db.root();
 
-            let fault_cfg = ctx.storage_fault_config();
-            *fault_cfg.write() = deterministic::FaultConfig {
+            let oracle = ctx.storage();
+            oracle.set_config(deterministic::FaultConfig {
                 sync_rate: Some(sync_failure_rate),
                 write_rate: Some(write_config),
                 ..Default::default()
-            };
+            });
 
             // Active KV pairs after the last successful commit.
             let mut committed = State::new();
@@ -325,18 +324,18 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, suffix_base: &str) {
                         // prune inside can then fail after removing only some blobs, leaving
                         // pruning metadata ahead of a partially pruned log (the supported
                         // mid-prune crash shape) for recovery to reconcile.
-                        *fault_cfg.write() = deterministic::FaultConfig {
+                        oracle.set_config(deterministic::FaultConfig {
                             remove_rate: Some(remove_rate),
                             sync_rate: Some(sync_failure_rate),
                             write_rate: Some(write_config),
                             ..Default::default()
-                        };
+                        });
                         let result = db.prune(boundary).await;
-                        *fault_cfg.write() = deterministic::FaultConfig {
+                        oracle.set_config(deterministic::FaultConfig {
                             sync_rate: Some(sync_failure_rate),
                             write_rate: Some(write_config),
                             ..Default::default()
-                        };
+                        });
                         match result {
                             Ok(db) => db,
                             Err(_) => break,
@@ -371,7 +370,8 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, suffix_base: &str) {
     runner.start(|ctx| {
         let suffix = suffix.clone();
         async move {
-            *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+            ctx.storage()
+                .set_config(deterministic::FaultConfig::default());
 
             let db: Db<F> = Db::init(ctx.child("recovered"), make_config(&suffix, params), None)
                 .await
