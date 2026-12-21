@@ -77,6 +77,10 @@
 //!                          CCCCCCCC     CCCCCCCC
 //! ```
 //!
+//! When Linux reports sibling hardware threads, the first pass prefers unused
+//! physical cores within each cache. If pools must share cores, each pool still
+//! prefers a thread on a core it does not yet use.
+//!
 //! Homes taken while a pool cannot join a split are temporary. They keep work local
 //! during overload without preventing a later split. A new share keeps the homes it
 //! can accommodate and lets the other groups float. Earlier homes stay fixed.
@@ -166,7 +170,7 @@ cfg_if::cfg_if! {
     if #[cfg(all(target_os = "linux", not(miri)))] {
         use std::{
             cmp::Reverse,
-            collections::VecDeque,
+            collections::{BTreeMap, VecDeque},
             sync::{OnceLock, Weak},
         };
 
@@ -343,14 +347,26 @@ cfg_if::cfg_if! {
                     taken
                 });
 
-                // Spares return to the pools using their cache. The last pool in a
-                // split regains its independent placement even if others never fit.
-                let split = ordered.len() >= 2;
+                // The last pool in a split regains its independent placement.
+                if let [last] = ordered.as_mut_slice() {
+                    last.share = None;
+                    return;
+                }
+
+                // Offer every pool its spare siblings first. Otherwise the first
+                // pool in a cache could take the second thread of a peer's core.
+                for plan in &mut ordered {
+                    for core in plan.topology.domains.iter().flat_map(|domain| &domain.cores) {
+                        plan.include_spares(core, &mut taken);
+                    }
+                }
+
+                // Return any unclaimed CPUs to a pool that uses their cache.
                 for plan in ordered {
-                    plan.share = split.then(|| {
-                        plan.include_spares(&mut taken);
-                        plan.reserved
-                    });
+                    for domain in &plan.topology.domains {
+                        plan.include_spares(&domain.cpus, &mut taken);
+                    }
+                    plan.share = Some(plan.reserved);
                 }
             }
 
@@ -416,7 +432,8 @@ cfg_if::cfg_if! {
                         continue;
                     };
                     let domain = &self.topology.domains[usize::from(home)];
-                    self.reserved.reserve(domain.cpus_in(self.allowed), width, taken)?;
+                    let cpus = domain.candidates(self.allowed, taken, &self.reserved);
+                    self.reserved.reserve(cpus, width, taken)?;
                 }
                 Some(())
             }
@@ -450,7 +467,8 @@ cfg_if::cfg_if! {
                     if domain.cpus_in(&free).count() < width {
                         break;
                     }
-                    self.reserved.reserve(domain.cpus_in(&free), width, taken)?;
+                    let cpus = domain.candidates(&free, taken, &self.reserved);
+                    self.reserved.reserve(cpus, width, taken)?;
                 }
                 Some(())
             }
@@ -465,23 +483,22 @@ cfg_if::cfg_if! {
                 // CPUs missing from the cache snapshot are still eligible.
                 let (free, mut domains) = self.available(taken);
                 domains.sort_by_key(|domain| !domain.intersects(&self.reserved));
+                let (occupied, reserved) = (*taken, self.reserved);
                 let cpus = domains
                     .into_iter()
-                    .flat_map(|domain| domain.cpus_in(&free))
+                    .flat_map(|domain| domain.candidates(&free, &occupied, &reserved))
                     .chain(free.cpus().filter(|&cpu| self.topology.domain_of(cpu).is_none()));
                 self.reserved.reserve(cpus, remaining, taken)
             }
 
-            fn include_spares(&mut self, taken: &mut CpuSet) {
-                for domain in &self.topology.domains {
-                    if !domain.intersects(&self.reserved) {
-                        continue;
-                    }
-                    for cpu in domain.cpus_in(self.allowed) {
-                        if !taken.contains(cpu) {
-                            self.reserved.set(cpu);
-                            taken.set(cpu);
-                        }
+            fn include_spares(&mut self, cpus: &[usize], taken: &mut CpuSet) {
+                if !cpus.iter().any(|&cpu| self.reserved.contains(cpu)) {
+                    return;
+                }
+                for &cpu in cpus {
+                    if self.allowed.contains(cpu) && !taken.contains(cpu) {
+                        self.reserved.set(cpu);
+                        taken.set(cpu);
                     }
                 }
             }
@@ -491,6 +508,9 @@ cfg_if::cfg_if! {
         pub(crate) struct Domain {
             /// The domain's CPUs, in discovery order.
             cpus: Box<[usize]>,
+
+            /// CPUs grouped by physical core, empty when no siblings were found.
+            cores: Vec<Vec<usize>>,
         }
 
         impl Domain {
@@ -498,7 +518,67 @@ cfg_if::cfg_if! {
             fn new(cpus: Vec<usize>) -> Self {
                 Self {
                     cpus: cpus.into_boxed_slice(),
+                    cores: Vec::new(),
                 }
+            }
+
+            /// Keep discovery order when the core layout is incomplete or has no siblings.
+            fn group_cores(&mut self, siblings: impl Fn(usize) -> Option<String>) {
+                let mut indices = BTreeMap::new();
+                let mut cores = Vec::<Vec<usize>>::new();
+                for &cpu in &self.cpus {
+                    let Some(list) = siblings(cpu).filter(|list| !list.is_empty()) else {
+                        return;
+                    };
+                    let index = *indices.entry(list).or_insert_with(|| {
+                        cores.push(Vec::new());
+                        cores.len() - 1
+                    });
+                    cores[index].push(cpu);
+                }
+                if cores.len() < self.cpus.len() {
+                    self.cores = cores;
+                }
+            }
+
+            /// Try one eligible thread per core before reusing a core. Among idle cores,
+            /// prefer those that leave a sibling available to the next pool.
+            fn candidates<'a>(
+                &'a self,
+                allowed: &'a CpuSet,
+                taken: &CpuSet,
+                reserved: &CpuSet,
+            ) -> impl Iterator<Item = usize> + 'a {
+                // Keep discovery order among cores with the same priority.
+                let mut idle_with_spare = Vec::new();
+                let mut idle_single = Vec::new();
+                let mut shared = Vec::new();
+                for core in &self.cores {
+                    if core.iter().any(|&cpu| reserved.contains(cpu)) {
+                        continue;
+                    }
+                    let mut eligible = core
+                        .iter()
+                        .copied()
+                        .filter(|&cpu| allowed.contains(cpu) && !taken.contains(cpu));
+                    let Some(cpu) = eligible.next() else {
+                        continue;
+                    };
+                    if core.iter().any(|&cpu| taken.contains(cpu)) {
+                        shared.push(cpu);
+                    } else if eligible.next().is_some() {
+                        idle_with_spare.push(cpu);
+                    } else {
+                        idle_single.push(cpu);
+                    }
+                }
+
+                // Include every eligible CPU at the end. Reservation skips CPUs already taken.
+                idle_with_spare
+                    .into_iter()
+                    .chain(idle_single)
+                    .chain(shared)
+                    .chain(self.cpus_in(allowed))
             }
 
             fn cpus_in<'a>(&'a self, mask: &'a CpuSet) -> impl Iterator<Item = usize> + 'a {
@@ -706,7 +786,17 @@ cfg_if::cfg_if! {
                         lists.push((id, list));
                     }
                 }
-                Self::from_lists(&lists)
+
+                // Linux reports the same CPU list for every thread of a physical core.
+                let mut topology = Self::from_lists(&lists)?;
+                for domain in &mut topology.domains {
+                    domain.group_cores(|cpu| {
+                        let path =
+                            format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list");
+                        std::fs::read_to_string(path).ok().map(|list| list.trim().to_owned())
+                    });
+                }
+                Some(topology)
             }
 
             /// Builds the tables from `(cpu, shared_cpu_list)` pairs, with one domain per distinct
@@ -775,9 +865,9 @@ cfg_if::cfg_if! {
             }
         }
 
-        /// A start handler can leave too few eligible CPUs in the preferred mask.
-        /// Try the pool's full share before restoring the worker's original mask.
+        /// Try the preferred CPUs, then the pool's share, then the worker's startup mask.
         fn apply_mask(preferred: Option<CpuSet>, minimum: usize, share: Option<CpuSet>) {
+            // A broadcast can arrive before the start handler sets the worker's mask.
             let inherited = match MASK.get() {
                 WorkerMask::Starting | WorkerMask::Pending { .. } => {
                     MASK.set(WorkerMask::Pending { preferred, minimum, share });
@@ -787,15 +877,20 @@ cfg_if::cfg_if! {
                 WorkerMask::Ready(None) => return,
             };
 
-            // Both choices must respect the worker's original restrictions.
-            let eligible = |mask: Option<CpuSet>, minimum| {
-                let (effective, count) = mask?.intersection(&inherited);
-                (count >= minimum).then_some(effective)
-            };
-            let target = eligible(preferred, minimum).or_else(|| eligible(share, 1));
-            if !target.is_some_and(|mask| set_thread_affinity(&mask)) {
-                set_thread_affinity(&inherited);
+            // Linux can silently drop CPUs that went offline or left the worker's cpuset
+            // after startup. Check the same minimum before and after each write.
+            for candidate in preferred.into_iter().chain(share) {
+                let (mask, count) = candidate.intersection(&inherited);
+                if count < minimum || !set_thread_affinity(&mask) {
+                    continue;
+                }
+                if thread_affinity().is_some_and(|actual| actual.intersection(&mask).1 >= minimum) {
+                    return;
+                }
             }
+
+            // Linux still enforces the current cpuset when restoring the startup mask.
+            set_thread_affinity(&inherited);
         }
 
         /// Requests the calling thread's original mask, as read before the nudge, when dropped.
@@ -969,8 +1064,9 @@ impl Group {
 /// split, it keeps the homes that fit and releases the rest.
 ///
 /// Workers apply requests after their start handlers return and their local queues drain.
-/// If a start handler excludes every CPU in the pool's share, that worker keeps
-/// the handler's mask. The operating system can also refuse a request.
+/// A homed worker needs at least two CPUs and a floating worker needs one. Each worker
+/// checks how many CPUs Linux granted. If both its preferred mask and the pool's share
+/// fall short, it requests its startup mask and may overlap another pool.
 #[derive(Default)]
 pub struct RayonPools {
     #[cfg(all(target_os = "linux", not(miri)))]
@@ -2301,7 +2397,7 @@ mod tests {
             allowed: &'a CpuSet,
             workers: usize,
         ) -> Allocation<'a> {
-            let width = Groups::group_width(topology, allowed).unwrap();
+            let width = Groups::group_width(topology, allowed).unwrap_or(workers);
             Allocation {
                 topology,
                 allowed,
@@ -2319,6 +2415,101 @@ mod tests {
                 plan.share.unwrap().cpus().collect::<Vec<_>>(),
                 expected.into_iter().collect::<Vec<_>>()
             );
+        }
+
+        /// Four cores per cache, with both threads of each core discovered together.
+        fn smt_topology(caches: usize) -> Topology {
+            let lists: Vec<_> = (0..caches)
+                .flat_map(|cache| {
+                    [0, 4, 1, 5, 2, 6, 3, 7].map(|cpu| (cache * 8 + cpu, cache.to_string()))
+                })
+                .collect();
+            let mut topology = Topology::from_lists(&lists).unwrap();
+            for (cache, domain) in topology.domains.iter_mut().enumerate() {
+                domain.group_cores(|cpu| {
+                    let core = cache * 8 + cpu % 4;
+                    Some(format!("{core},{}", core + 4))
+                });
+            }
+            topology
+        }
+
+        #[test]
+        fn split_spreads_workers_across_cores() {
+            let topology = smt_topology(1);
+            let full = cpu_set(0..8);
+            let restricted = cpu_set([0, 1, 2, 3, 7]);
+
+            // With the restricted mask, only the last core has two eligible threads.
+            // Each pool needs one of them, whichever pool chooses first.
+            for (allowed, widths) in [
+                (full, [5, 3]),
+                (full, [3, 5]),
+                (full, [4, 4]),
+                (restricted, [3, 2]),
+                (restricted, [2, 3]),
+            ] {
+                let mut plans = widths.map(|n| allocation(&topology, &allowed, n));
+                Allocation::split(&mut plans);
+                let a = plans[0].share.unwrap();
+                let b = plans[1].share.unwrap();
+                assert_eq!(a.intersection(&b).1, 0);
+                for plan in plans {
+                    let cpus = plan.share.unwrap();
+                    assert_eq!(cpus.cpus().count(), plan.workers());
+                    assert!(
+                        cpus.cpus().all(|cpu| allowed.contains(cpu)),
+                        "the share must stay within the creator's mask"
+                    );
+                    let cores = cpu_set(cpus.cpus().map(|cpu| cpu % 4));
+                    assert_eq!(
+                        cores.cpus().count(),
+                        plan.workers().min(4),
+                        "widths {widths:?}, CPUs {:?}",
+                        cpus.cpus().collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn split_uses_the_allowed_thread_of_each_core() {
+            let topology = smt_topology(1);
+            let allowed = cpu_set([0, 4, 5, 6, 7]);
+            let mut plans = [3, 2].map(|n| allocation(&topology, &allowed, n));
+
+            // Only core 0 has both threads available. Each pool needs one of them.
+            Allocation::split(&mut plans);
+            assert_share(&plans[0], [0, 5, 6]);
+            assert_share(&plans[1], [4, 7]);
+        }
+
+        #[test]
+        fn split_keeps_spare_threads_with_their_cores() {
+            let topology = smt_topology(1);
+            let allowed = cpu_set(0..8);
+            let mut plans = [2, 2].map(|n| allocation(&topology, &allowed, n));
+            Allocation::split(&mut plans);
+            assert_share(&plans[0], [0, 1, 4, 5]);
+            assert_share(&plans[1], [2, 3, 6, 7]);
+        }
+
+        #[test]
+        fn split_spreads_homes_and_remainders_across_cores() {
+            let topology = smt_topology(2);
+            let allowed = cpu_set(0..16);
+            let mut plans = [11, 2].map(|n| allocation(&topology, &allowed, n));
+            plans[1].groups[0].1 = Some(1);
+
+            // B needs two cores in its home. A fills cache 0 and needs three more
+            // CPUs in cache 1, so the pools only need to share one core.
+            //
+            //               cache 0     cache 1
+            //   thread 0     AAAA        BBAA
+            //   thread 1     AAAA        ABAA
+            Allocation::split(&mut plans);
+            assert_share(&plans[0], (0..8).chain([10, 11, 12, 14, 15]));
+            assert_share(&plans[1], [8, 9, 13]);
         }
 
         #[test]
@@ -3482,6 +3673,48 @@ mod tests {
                 assert_eq!(masks[width], floating);
                 drop(lease);
             }
+        }
+
+        /// Regression test for https://github.com/commonwarexyz/monorepo/pull/6549.
+        /// Linux can accept a home but leave every worker on the same CPU.
+        #[test]
+        fn pr_6549_regression() {
+            // Model two CPUs that went offline after startup. IDs beyond the host's
+            // possible CPUs let Linux trim the real requests without changing the host.
+            let [x, y] = [CPU_SETSIZE - 2, CPU_SETSIZE - 1];
+            let last = std::fs::read_to_string("/sys/devices/system/cpu/possible")
+                .ok()
+                .and_then(|list| list.trim().rsplit([',', '-']).next()?.parse::<usize>().ok());
+            if last.is_none_or(|cpu| cpu >= x) {
+                return;
+            }
+
+            // Give both workers a startup mask that includes the two missing CPUs.
+            with_pools(|_, cpus| {
+                let pool = ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap();
+                let inherited = cpu_set(cpus.iter().copied().chain([x, y]));
+                let home = cpu_set([cpus[0], x]);
+                pool.broadcast(|_| {
+                    // The write succeeds even though the group loses its second CPU.
+                    MASK.set(WorkerMask::Ready(Some(inherited)));
+                    assert!(set_thread_affinity(&home), "the partial write must succeed");
+                    assert_eq!(allowed_cpus(), [cpus[0]]);
+
+                    // A second usable CPU in the share keeps both workers in the pool.
+                    let share = cpu_set([cpus[0], cpus[1], x, y]);
+                    apply_mask(Some(home), 2, Some(share));
+                    assert_eq!(allowed_cpus(), cpus[..2]);
+
+                    // If Linux trims the share too, restore the worker's startup mask.
+                    let narrow = cpu_set([cpus[0], x, y]);
+                    apply_mask(Some(home), 2, Some(narrow));
+                    assert_eq!(allowed_cpus(), cpus);
+
+                    // Linux rejects a home with no online CPUs. The share still works.
+                    apply_mask(Some(cpu_set([x, y])), 2, Some(share));
+                    assert_eq!(allowed_cpus(), cpus[..2]);
+                });
+            });
         }
 
         /// A worker applies a usable mask request within its inherited mask and falls back to the
