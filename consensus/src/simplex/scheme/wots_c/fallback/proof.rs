@@ -51,7 +51,7 @@ impl<W: Read, F: Read<Cfg = W::Cfg>> Read for Proof<W, F> {
         match u8::read(buf)? {
             0 => W::read_cfg(buf, cfg).map(Self::Wots),
             1 => F::read_cfg(buf, cfg).map(Self::Fallback),
-            _ => Err(Error::Invalid("wots_c::fallback::Proof", "unknown scheme")),
+            tag => Err(Error::InvalidEnum(tag)),
         }
     }
 }

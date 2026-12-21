@@ -3,7 +3,7 @@ use crate::{
     simplex::types::{Nullify, Proposal, Vote},
     types::{Round, View},
 };
-use commonware_codec::{Decode, DecodeExt, EncodeSize, MaxEncodeSize};
+use commonware_codec::{Decode, DecodeExt, EncodeSize, Error, MaxEncodeSize};
 use commonware_cryptography::{
     certificate::{
         AssemblyError, Attestation, Attester, Signer as _, Signers, StatefulSigner as _, Verifier,
@@ -384,11 +384,15 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
         assert!(vote.encode_size() <= Vote::<DefaultScheme, Hash>::MAX_ENCODE_SIZE);
     }
 
-    // An unknown tag must fail before decoding a payload.
-    assert!(Attestation::<DefaultScheme>::decode(bytes::Bytes::from_static(&[0, 2])).is_err());
-    assert!(
-        <DefaultScheme as Attester>::Signature::decode(bytes::Bytes::from_static(&[2])).is_err()
-    );
+    // Lazy and direct reads report the same unknown tag before reading a payload.
+    assert!(matches!(
+        Attestation::<DefaultScheme>::decode(bytes::Bytes::from_static(&[0, 2])),
+        Err(Error::InvalidEnum(2))
+    ));
+    assert!(matches!(
+        <DefaultScheme as Attester>::Signature::decode(bytes::Bytes::from_static(&[2])),
+        Err(Error::InvalidEnum(2))
+    ));
 }
 
 #[cfg(feature = "arbitrary")]
