@@ -375,8 +375,11 @@ pub async fn init_injectable<P: Simplex>(
 mod tests {
     use super::*;
     use crate::{
-        marshal::end_to_end::twins::stack::{
-            DEFAULT_MAX_PENDING_ACKS, genesis_block, setup_network, setup_validator,
+        marshal::end_to_end::{
+            finalized_log::FinalizedLog,
+            twins::stack::{
+                DEFAULT_MAX_PENDING_ACKS, genesis_block, setup_network, setup_validator,
+            },
         },
         scenarios::harness::{build_block, build_notarization},
     };
@@ -469,6 +472,7 @@ mod tests {
                 None,
                 DEFAULT_MAX_PENDING_ACKS,
                 None,
+                &FinalizedLog::default(),
             )
             .await;
             // Discard the real P2P resolver pair; this node's backfill is

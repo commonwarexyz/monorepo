@@ -32,6 +32,7 @@ use super::{
         AlwaysAcceptBlockBuilderApp, ApplicationChoice, BlockContextRegistry, DeliveryReporter,
         FaultyConfig,
     },
+    finalized_log::FinalizedLog,
     input::NotarizationBlockSplitScenarioInput,
     invariants,
     runner::{highest_delivered, wait_for_targets},
@@ -499,6 +500,9 @@ pub fn run_scenario<P: Simplex>(
         let router = Router::new([participants[Role::Byzantine.index()].clone()]);
 
         let mut apps: Vec<(usize, &'static str, Application<B<P>>)> = Vec::new();
+        let finalized = invariants::HonestFinalizations::default();
+        // Every marshal records its finalized-store writes here.
+        let log = FinalizedLog::default();
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
             let role = Role::from_index(idx);
@@ -570,6 +574,7 @@ pub fn run_scenario<P: Simplex>(
                 None,
                 DEFAULT_MAX_PENDING_ACKS,
                 Some(node),
+                &log,
             )
             .await;
             apps.push((idx, role.label(), marshal_node.application.clone()));
@@ -596,6 +601,15 @@ pub fn run_scenario<P: Simplex>(
             );
             marshal_node.start(application);
 
+            // Only a correct node's engine reports honest finalizations.
+            let reporter = invariants::FinalizationTap::new(
+                builder.clone(),
+                if Role::from_index(idx).is_correct() {
+                    finalized.clone()
+                } else {
+                    invariants::HonestFinalizations::default()
+                },
+            );
             start_engine::<P, _, _, _>(
                 validator_ctx,
                 &oracle,
@@ -606,8 +620,8 @@ pub fn run_scenario<P: Simplex>(
                     commonware_consensus_fuzz_core::PINNED_OPTIMISTIC_VIEWS,
                 ),
                 builder.clone(),
-                builder.clone(),
                 builder,
+                reporter,
                 genesis_commitment,
                 format!("marshal-scenario-{idx}"),
                 forwarding,
@@ -684,6 +698,7 @@ pub fn run_scenario<P: Simplex>(
             &|_| false,
             Some("marshal-scenario"),
         );
+        invariants::check_finalized_delivery(&correct, &finalized, &log, "marshal-scenario");
 
         ScenarioOutcome {
             template,

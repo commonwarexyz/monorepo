@@ -34,6 +34,8 @@
 //! - `twins` runs the standard and coding marshal stacks under sampled Simplex
 //!   Twins scenarios and checks post-prefix recovery.
 //! - `invariants` holds the safety invariants and automaton assertions.
+//! - `finalized_log` keeps what every marshal wrote to its finalized stores,
+//!   for the delivery tie.
 
 use commonware_consensus::simplex::marshal::mocks::harness::BLOCKS_PER_EPOCH;
 
@@ -44,6 +46,7 @@ mod coding_disrupter;
 pub mod coding_stack;
 mod compound;
 mod crash;
+pub(crate) mod finalized_log;
 #[cfg(test)]
 mod golden;
 pub mod gray;

@@ -9,6 +9,7 @@
 
 use super::{
     app::{BlockContextRegistry, BuildableBlock, DeliveryReporter, is_term_end},
+    finalized_log::FinalizedLog,
     twins::{PublicKeyOf, SchemeOf, stack::spawn_acknowledger},
 };
 use arbitrary::Arbitrary;
@@ -380,7 +381,8 @@ where
 /// `tap`, the backfill and shard receivers sit behind its marshal gate and the
 /// resolver's and shard engine's blockers are recorded by it; without one the
 /// wrappers only forward. The marshal actor reports to what `reporter` makes
-/// of the validator's delivery reporter.
+/// of the validator's delivery reporter, and its finalized stores record their
+/// writes into `log`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_coding<P: Simplex, R>(
     context: deterministic::Context,
@@ -395,6 +397,7 @@ pub(crate) async fn setup_validator_coding<P: Simplex, R>(
     shards_mailbox_size: NonZeroUsize,
     tap: Option<&Arc<ReplicaTap<P>>>,
     reporter: impl FnOnce(DeliveryReporter<CodingB<P>>) -> R,
+    log: &FinalizedLog,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -416,6 +419,7 @@ where
         None,
         Duration::ZERO,
         reporter,
+        log,
     )
     .await
 }
@@ -441,6 +445,7 @@ pub(crate) async fn setup_validator_coding_recorded<P: Simplex>(
     participants: Option<Vec<PublicKeyOf<P>>>,
     application: Option<Application<CodingB<P>>>,
     ack_delay: Duration,
+    log: &FinalizedLog,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -461,6 +466,7 @@ where
         application,
         ack_delay,
         |reporter| reporter,
+        log,
     )
     .await
 }
@@ -484,6 +490,7 @@ pub(crate) async fn setup_validator_coding_reporting<P: Simplex, R>(
     application: Option<Application<CodingB<P>>>,
     ack_delay: Duration,
     reporter: impl FnOnce(DeliveryReporter<CodingB<P>>) -> R,
+    log: &FinalizedLog,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -548,7 +555,7 @@ where
 
     // Coding disseminates shards on the block channel instead of whole blocks.
     let shard_config: shards::Config<_, _, _, _, _, _> = shards::Config {
-        verifier_provider: provider,
+        verifier_provider: provider.clone(),
         blocker: tap_blocker(tap, oracle.control(validator.clone())),
         block_codec_config: (),
         strategy: Sequential,
@@ -643,8 +650,8 @@ where
 
     let (actor, mailbox, floor) = Actor::init(
         YieldingSyncContext::new(context.child("actor"), yielding_sync::turns()),
-        finalizations_by_height,
-        finalized_blocks,
+        log.certificates(finalizations_by_height, provider),
+        log.blocks(finalized_blocks),
         config,
     )
     .await;

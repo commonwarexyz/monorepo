@@ -12,13 +12,18 @@
 
 use super::{
     app::{ApplicationChoice, BlockContextRegistry},
+    finalized_log::{FinalizedLog, Link},
     scenario::{SETTLE, ScenarioOutcome},
     twins::stack::MarshalChoice,
 };
+use commonware_actor::Feedback;
 use commonware_coding::Scheme as CodingScheme;
 use commonware_consensus::{
-    Block, CertifiableBlock, Handoff,
-    simplex::{marshal::mocks::application::Application, types::Context as SimplexContext},
+    Block, CertifiableBlock, Handoff, Reporter,
+    simplex::{
+        marshal::mocks::application::Application,
+        types::{Activity, Context as SimplexContext},
+    },
     types::{Height, Round, TermLength, ViewDelta, coding::Commitment},
 };
 use commonware_consensus_fuzz_core::{network::CertificatePoison, reach, simplex::Simplex};
@@ -920,6 +925,451 @@ pub(crate) fn agreement<B: Block<Digest = Sha256Digest>>(
     }
 }
 
+/// The finalizations the Simplex engines of the honest nodes reported, each as
+/// its round and the digest of the block it finalized. One record serves every
+/// honest engine of a run and outlives their restarts.
+#[derive(Clone, Default)]
+pub(crate) struct HonestFinalizations(Arc<Mutex<BTreeSet<(Round, Sha256Digest)>>>);
+
+impl HonestFinalizations {
+    fn record(&self, round: Round, block: Sha256Digest) {
+        #[cfg(test)]
+        let block = plant::finalized(round, block);
+        self.0.lock().insert((round, block));
+    }
+
+    /// The recorded finalizations, by round. Two blocks finalized at one round
+    /// are a safety violation of Simplex itself.
+    fn by_round(&self, stack: &str) -> BTreeMap<Round, Sha256Digest> {
+        let mut by_round = BTreeMap::new();
+        for (round, block) in self.0.lock().iter() {
+            if let Some(other) = by_round.insert(*round, *block) {
+                panic!(
+                    "Invariant violation: delivered_blocks_are_finalized: honest engines \
+                     reported finalizations of {other:?} and {block:?} at round {round}; \
+                     stack={stack}"
+                );
+            }
+        }
+        by_round
+    }
+}
+
+/// The finalized chain below the finalizations of a run, by height, as
+/// [`ancestry`] walked it: each block with the round of the finalization whose
+/// walk reached it.
+#[derive(Debug, Default)]
+pub(crate) struct FinalizedAncestry {
+    blocks: BTreeMap<Height, (Sha256Digest, Round)>,
+}
+
+/// Walks the parents of the blocks `finalizations` finalized, each given as its
+/// round and block, from the highest round down, to `lowest` or genesis.
+/// `link` returns the height and parent of the block with a digest, or none
+/// when no marshal stored it. A walk stops at a block `link` does not know or
+/// at one an earlier walk reached; the next finalization whose block no walk
+/// reached starts another, so a missing block leaves out only the heights no
+/// lower finalization reaches.
+///
+/// Simplex finalizes a single chain, so a walk that reaches a height another
+/// walk reached with another block fails.
+fn ancestry(
+    finalizations: &BTreeSet<(Round, Sha256Digest)>,
+    lowest: Height,
+    link: impl Fn(&Sha256Digest) -> Option<Link>,
+    stack: &str,
+) -> FinalizedAncestry {
+    let mut blocks = BTreeMap::new();
+    let mut reached = HashSet::new();
+    for &(round, start) in finalizations.iter().rev() {
+        let mut digest = start;
+        while reached.insert(digest) {
+            let Some((height, parent)) = link(&digest) else {
+                break;
+            };
+            #[cfg(test)]
+            let recorded = plant::ancestor(digest != start, digest);
+            #[cfg(not(test))]
+            let recorded = digest;
+            // An earlier walk reached this height with a block other than this
+            // one, which no walk has reached.
+            if let Some((other, other_round)) = blocks.insert(height, (recorded, round)) {
+                panic!(
+                    "Invariant violation: delivered_blocks_are_finalized: the finalizations \
+                     of rounds {other_round} and {round} hold {other:?} and {recorded:?} at \
+                     height {}; stack={stack}",
+                    height.get(),
+                );
+            }
+            if height <= lowest || height.is_zero() {
+                break;
+            }
+            digest = parent;
+        }
+    }
+    FinalizedAncestry { blocks }
+}
+
+/// The lowest height above genesis any of `honest_apps` was delivered, the
+/// lowest an ancestry walk needs to reach.
+fn lowest_delivered<B: Block>(honest_apps: &[(usize, Application<B>)]) -> Option<Height> {
+    honest_apps
+        .iter()
+        .flat_map(|(_, app)| app.delivered())
+        .map(|(height, _)| height)
+        .filter(|height| !height.is_zero())
+        .min()
+}
+
+/// A reporter that records every finalization its engine reports into a
+/// [`HonestFinalizations`], then forwards the activity unchanged.
+#[derive(Clone)]
+pub(crate) struct FinalizationTap<R> {
+    inner: R,
+    finalized: HonestFinalizations,
+}
+
+impl<R> FinalizationTap<R> {
+    /// Wraps `inner`, the reporter of an honest engine.
+    pub(crate) const fn new(inner: R, finalized: HonestFinalizations) -> Self {
+        Self { inner, finalized }
+    }
+}
+
+impl<R, S, D> Reporter for FinalizationTap<R>
+where
+    R: Reporter<Activity = Activity<S, D>>,
+    S: commonware_cryptography::certificate::Scheme,
+    D: ConsensusParentDigest,
+{
+    type Activity = R::Activity;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if let Activity::Finalization(finalization) = &activity {
+            self.finalized.record(
+                finalization.proposal.round,
+                finalization.proposal.payload.block_digest(),
+            );
+        }
+        self.inner.report(activity)
+    }
+}
+
+/// Invariant: delivered_blocks_are_finalized
+///
+/// Ties every block an honest node delivered above genesis to a finalization.
+/// The finalizations are those the honest Simplex engines reported (also
+/// judged by round, see [`check_delivered_finalized`]) and every one a marshal
+/// of the run stored whose certificate verifies under the run's scheme, as
+/// `log` kept them. The chain below them is walked through the links `log`
+/// kept of every block a marshal stored (see [`ancestry`]), and a delivery
+/// must be the block the walks reached at its height. A delivery at a height
+/// no walk reaches fails: marshal delivers a block only once it is stored at
+/// or below a stored finalization, and a block stored without its own
+/// finalization is the parent of a stored block or the block of a stored
+/// finalization, so every block an honest marshal delivers is on the chain
+/// below a finalization it stored.
+pub(crate) fn check_finalized_delivery<B, D, K>(
+    honest_apps: &[(usize, Application<B>)],
+    finalized: &HonestFinalizations,
+    log: &FinalizedLog,
+    stack: &str,
+) where
+    B: CertifiableBlock<Digest = Sha256Digest, Context = SimplexContext<D, K>>,
+    D: Digest,
+    K: Array,
+{
+    let ancestry = match lowest_delivered(honest_apps) {
+        Some(lowest) => {
+            let mut finalizations = log.certified();
+            finalizations.extend(finalized.0.lock().iter().copied());
+            #[cfg(test)]
+            plant::finalizations(&mut finalizations);
+            ancestry(
+                &finalizations,
+                lowest,
+                |digest| {
+                    let link = log.link_of(digest);
+                    #[cfg(test)]
+                    let link = plant::link(link);
+                    link
+                },
+                stack,
+            )
+        }
+        None => FinalizedAncestry::default(),
+    };
+    let finalized = finalized.by_round(stack);
+    for (idx, app) in honest_apps {
+        let chain: Vec<(Round, Sha256Digest)> = app
+            .blocks()
+            .iter()
+            .filter(|(height, _)| !height.is_zero())
+            .map(|(_, block)| (block.context().round, block.digest()))
+            .collect();
+        let delivered: BTreeSet<Sha256Digest> = app
+            .delivered()
+            .into_iter()
+            .map(|(_, digest)| digest)
+            .collect();
+        check_delivered_finalized(*idx, &chain, &delivered, &finalized, stack);
+        check_delivered_ancestry(*idx, &app.delivered(), &ancestry, stack);
+    }
+}
+
+/// The ancestry part of [`check_finalized_delivery`] for node `idx`, which
+/// was handed `delivered`: each delivery above genesis is at a height the
+/// walks reached, and is the block there.
+fn check_delivered_ancestry(
+    idx: usize,
+    delivered: &[(Height, Sha256Digest)],
+    ancestry: &FinalizedAncestry,
+    stack: &str,
+) {
+    let top = ancestry.blocks.last_key_value().map(|(height, _)| *height);
+    for (height, digest) in delivered.iter().filter(|(height, _)| !height.is_zero()) {
+        let Some((block, round)) = ancestry.blocks.get(height) else {
+            assert!(
+                top.is_some_and(|top| *height < top),
+                "Invariant violation: delivered_blocks_are_finalized: above every finalized \
+                 chain, node{idx} delivered {digest:?} at height {}, where the highest height \
+                 a finalized chain reaches is {:?}; stack={stack}",
+                height.get(),
+                top.map(Height::get),
+            );
+            panic!(
+                "Invariant violation: delivered_blocks_are_finalized: no finalized chain reaches \
+                 height {}, where node{idx} delivered {digest:?}; stack={stack}",
+                height.get(),
+            );
+        };
+        assert!(
+            block == digest,
+            "Invariant violation: delivered_blocks_are_finalized: below the finalization \
+             of round {:?}, node{idx} delivered {digest:?} at height {}, where the \
+             finalized chain holds {block:?}; stack={stack}",
+            round,
+            height.get(),
+        );
+    }
+}
+
+/// Invariant: finalization_matches_delivery
+///
+/// A finalization a runner read from a node's marshal finalizes the block
+/// every honest node delivered at that height. `reads` holds each read as the
+/// reading node, the height and the finalized block's digest; the check runs
+/// at the end of the run, so a read that came before the deliveries at its
+/// height is still compared.
+pub(crate) fn check_finalization_reads<B: Block<Digest = Sha256Digest>>(
+    honest_apps: &[(usize, Application<B>)],
+    reads: &[(usize, Height, Sha256Digest)],
+    stack: &str,
+) {
+    let nodes: Vec<_> = honest_apps
+        .iter()
+        .map(|(idx, app)| (*idx, app.delivered()))
+        .collect();
+    check_reads(reads, &nodes, stack);
+}
+
+/// [`check_finalization_reads`] over each honest node's deliveries.
+fn check_reads(
+    reads: &[(usize, Height, Sha256Digest)],
+    nodes: &[(usize, Vec<(Height, Sha256Digest)>)],
+    stack: &str,
+) {
+    for (reader, height, finalized) in reads {
+        #[cfg(test)]
+        let finalized = &plant::read(*finalized);
+        for (idx, delivered) in nodes {
+            for (_, digest) in delivered.iter().filter(|(at, _)| at == height) {
+                assert!(
+                    digest == finalized,
+                    "Invariant violation: finalization_matches_delivery: node{reader} returned \
+                     a finalization of {finalized:?} at height {}, where node{idx} delivered \
+                     {digest:?}; stack={stack}",
+                    height.get(),
+                );
+            }
+        }
+    }
+}
+
+/// [`check_finalized_delivery`] for node `idx`, whose `chain` lists the round
+/// and digest of every block it delivered above genesis, in height order, and
+/// whose `delivered` holds every digest it was handed.
+///
+/// A delivered block of a round an honest engine finalized must be the block
+/// it finalized. A block an honest engine finalized at a round from that of the
+/// node's first delivery above genesis up to, not including, that of its last
+/// must be among its deliveries: every block finalized or notarized at a later
+/// round descends from it, so the node's last block does, and the node
+/// delivers a contiguous chain up to it. A block finalized again at a later
+/// round (the boundary block of an epoch) keeps the round it was built at,
+/// which is at most that finalization's round, so the rule holds for it too.
+fn check_delivered_finalized(
+    idx: usize,
+    chain: &[(Round, Sha256Digest)],
+    delivered: &BTreeSet<Sha256Digest>,
+    finalized: &BTreeMap<Round, Sha256Digest>,
+    stack: &str,
+) {
+    for (round, digest) in chain {
+        if let Some(block) = finalized.get(round) {
+            assert!(
+                block == digest,
+                "Invariant violation: delivered_blocks_are_finalized: node{idx} delivered \
+                 {digest:?} of round {round}, where honest engines finalized {block:?}; \
+                 stack={stack}"
+            );
+        }
+    }
+    let (Some((first, _)), Some((last, _))) = (chain.first(), chain.last()) else {
+        return;
+    };
+    // Rounds rise along a chain; parent linkage reports a chain where they do
+    // not.
+    if first >= last {
+        return;
+    }
+    for (round, block) in finalized.range(*first..*last) {
+        assert!(
+            delivered.contains(block),
+            "Invariant violation: delivered_blocks_are_finalized: node{idx} delivered blocks \
+             from round {first} to round {last} but not {block:?}, which honest engines \
+             finalized at round {round}; stack={stack}"
+        );
+    }
+}
+
+/// A fault planted in what the honest engines' finalizations are recorded as,
+/// for the live controls of [`check_finalized_delivery`]. Reachable from tests
+/// only, so no fuzz input changes.
+#[cfg(test)]
+pub(crate) mod plant {
+    use super::{BTreeSet, Link, Round, Sha256Digest};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// `None` when unarmed; armed, the round whose finalizations are
+        /// recorded as another block, once the first record names it.
+        static OTHER: Cell<Option<Option<Round>>> = const { Cell::new(None) };
+    }
+
+    /// Records every finalization of the first finalized round on this thread
+    /// as another block, until the returned guard drops, also on unwind.
+    pub(crate) fn other_finalization() -> Armed {
+        Armed(OTHER.replace(Some(None)))
+    }
+
+    /// Guard of [`other_finalization`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(crate) struct Armed(Option<Option<Round>>);
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            OTHER.set(self.0);
+        }
+    }
+
+    thread_local! {
+        /// Whether every block an ancestry walk reaches below the block it
+        /// started from is recorded as another block.
+        static ANCESTOR: Cell<bool> = const { Cell::new(false) };
+        /// Whether every finalization a runner read is recorded as another
+        /// block.
+        static READ: Cell<bool> = const { Cell::new(false) };
+        /// Whether the delivery tie leaves out every finalization.
+        static NO_FINALIZATIONS: Cell<bool> = const { Cell::new(false) };
+        /// Whether the ancestry walks leave out the link of every block at
+        /// height 1.
+        static UNLINKED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Records every block an ancestry walk on this thread reaches below the
+    /// block it started from as another block, until the returned guard drops.
+    pub(crate) fn other_ancestor() -> Flag {
+        Flag(&ANCESTOR, ANCESTOR.replace(true))
+    }
+
+    /// Leaves every finalization out of the delivery tie on this thread, so
+    /// every delivery above genesis is above all of them, until the returned
+    /// guard drops.
+    pub(crate) fn no_finalizations() -> Flag {
+        Flag(&NO_FINALIZATIONS, NO_FINALIZATIONS.replace(true))
+    }
+
+    /// Leaves the link of every block at height 1 out of the ancestry walks on
+    /// this thread, so no walk reaches that height, until the returned guard
+    /// drops.
+    pub(crate) fn unlinked_first_height() -> Flag {
+        Flag(&UNLINKED, UNLINKED.replace(true))
+    }
+
+    /// Records every finalization a runner reads on this thread as another
+    /// block, until the returned guard drops.
+    pub(crate) fn other_read() -> Flag {
+        Flag(&READ, READ.replace(true))
+    }
+
+    /// Guard of a boolean plant: restores its previous value on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(crate) struct Flag(&'static std::thread::LocalKey<Cell<bool>>, bool);
+
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    fn other(block: Sha256Digest) -> Sha256Digest {
+        let mut bytes = block.0;
+        bytes[0] ^= 1;
+        Sha256Digest(bytes)
+    }
+
+    /// The digest an ancestry walk records for `block`, which is `below`
+    /// the finalized block the walk started from or that block itself.
+    pub(super) fn ancestor(below: bool, block: Sha256Digest) -> Sha256Digest {
+        if below && ANCESTOR.get() {
+            other(block)
+        } else {
+            block
+        }
+    }
+
+    /// The finalizations the delivery tie walks from, out of `finalizations`.
+    pub(super) fn finalizations(finalizations: &mut BTreeSet<(Round, Sha256Digest)>) {
+        if NO_FINALIZATIONS.get() {
+            finalizations.clear();
+        }
+    }
+
+    /// The link an ancestry walk sees, out of `link`.
+    pub(super) fn link(link: Option<Link>) -> Option<Link> {
+        link.filter(|(height, _)| !UNLINKED.get() || height.get() != 1)
+    }
+
+    /// The digest a read finalization of `block` is recorded as.
+    pub(super) fn read(block: Sha256Digest) -> Sha256Digest {
+        if READ.get() { other(block) } else { block }
+    }
+
+    /// The block a finalization of `block` at `round` is recorded as.
+    pub(super) fn finalized(round: Round, block: Sha256Digest) -> Sha256Digest {
+        let Some(planted) = OTHER.get() else {
+            return block;
+        };
+        let target = planted.unwrap_or(round);
+        OTHER.set(Some(Some(target)));
+        if target != round {
+            return block;
+        }
+        other(block)
+    }
+}
+
 /// The phase discipline a scenario must keep for its liveness verdict to mean
 /// anything.
 ///
@@ -1003,7 +1453,6 @@ mod tests {
         *,
     };
     use commonware_consensus::{
-        Reporter as _,
         simplex::marshal::{
             Update,
             mocks::block::{Block as MockBlock, EmptyBlock, ready},
@@ -1069,6 +1518,218 @@ mod tests {
             Height::new(height),
             height,
         )
+    }
+
+    fn round(view: u64) -> Round {
+        Round::new(Epoch::zero(), View::new(view))
+    }
+
+    /// A chain of rounds 2, 3 and 5 whose blocks are 0x2, 0x3 and 0x5.
+    fn finalized_chain() -> (Vec<(Round, Sha256Digest)>, BTreeSet<Sha256Digest>) {
+        let chain = vec![
+            (round(2), digest(2)),
+            (round(3), digest(3)),
+            (round(5), digest(5)),
+        ];
+        let delivered = chain.iter().map(|(_, digest)| *digest).collect();
+        (chain, delivered)
+    }
+
+    #[test]
+    fn deliveries_tied_to_their_finalizations_pass() {
+        let (chain, delivered) = finalized_chain();
+        // Round 3 delivered through its descendant, round 5 above the last
+        // delivery's round is not required, and round 1 below the first is not
+        // either.
+        let finalized = BTreeMap::from([
+            (round(1), digest(1)),
+            (round(2), digest(2)),
+            (round(5), digest(5)),
+            (round(7), digest(7)),
+        ]);
+        check_delivered_finalized(0, &chain, &delivered, &finalized, "test");
+        check_delivered_finalized(0, &[], &BTreeSet::new(), &finalized, "test");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: node0 delivered"
+    )]
+    fn a_delivery_other_than_its_rounds_finalization_fails() {
+        let (chain, delivered) = finalized_chain();
+        let finalized = BTreeMap::from([(round(3), digest(0x33))]);
+        check_delivered_finalized(0, &chain, &delivered, &finalized, "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "but not")]
+    fn a_finalized_block_missing_from_the_delivered_range_fails() {
+        let (chain, delivered) = finalized_chain();
+        // A block finalized at round 4, between the deliveries of rounds 3 and
+        // 5, that the node did not deliver.
+        let finalized = BTreeMap::from([(round(4), digest(4))]);
+        check_delivered_finalized(0, &chain, &delivered, &finalized, "test");
+    }
+
+    /// The prefix a node delivered ends below the only finalization, which
+    /// came through a descendant no node delivered: the round checks see
+    /// nothing, and the ancestry catches the wrong block.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: below the finalization"
+    )]
+    fn a_wrong_prefix_below_an_undelivered_finalization_fails() {
+        let chain = vec![(round(2), digest(0x22))];
+        let delivered: BTreeSet<_> = [digest(0x22)].into();
+        let finalized = BTreeMap::from([(round(5), digest(5))]);
+        check_delivered_finalized(0, &chain, &delivered, &finalized, "test");
+        let ancestry = FinalizedAncestry {
+            blocks: BTreeMap::from([
+                (Height::new(1), (digest(2), round(5))),
+                (Height::new(2), (digest(5), round(5))),
+            ]),
+        };
+        check_delivered_ancestry(0, &[(Height::new(1), digest(0x22))], &ancestry, "test");
+    }
+
+    /// The walks start at the highest finalization and follow parents down
+    /// to the lowest delivered height; a lower finalization starts another
+    /// walk where a missing block ended one, and one already reached starts
+    /// none.
+    #[test]
+    fn the_ancestry_walks_follow_parents_from_each_finalization() {
+        let finalizations = BTreeSet::from([(round(3), digest(3)), (round(7), digest(7))]);
+        let chain = [
+            (digest(7), (Height::new(4), digest(6))),
+            (digest(6), (Height::new(3), digest(3))),
+            (digest(3), (Height::new(2), digest(1))),
+            (digest(1), (Height::new(1), digest(0))),
+        ];
+        let walk = |lowest: u64, missing: &[u8]| {
+            let store: BTreeMap<_, _> = chain
+                .iter()
+                .filter(|(block, _)| !missing.iter().any(|byte| *block == digest(*byte)))
+                .copied()
+                .collect();
+            let fetches = std::cell::Cell::new(0);
+            let ancestry = ancestry(
+                &finalizations,
+                Height::new(lowest),
+                |block| {
+                    fetches.set(fetches.get() + 1);
+                    store.get(block).copied()
+                },
+                "test",
+            );
+            (ancestry.blocks, fetches.get())
+        };
+        let at =
+            |height: u64, byte: u8, view: u64| (Height::new(height), (digest(byte), round(view)));
+        // One walk from round 7 reaches round 3's block, so that starts none.
+        let (blocks, fetches) = walk(2, &[]);
+        assert_eq!(
+            blocks,
+            BTreeMap::from([at(2, 3, 7), at(3, 6, 7), at(4, 7, 7)])
+        );
+        assert_eq!(fetches, 3);
+        // Below height 1 the store holds nothing, so the walk stops there.
+        assert_eq!(walk(0, &[]).0.len(), 4);
+        // The highest block is missing: round 3's walk still covers its chain.
+        assert_eq!(walk(0, &[7]).0, BTreeMap::from([at(1, 1, 3), at(2, 3, 3)]));
+        // A block missing in the middle: round 3 resumes below the gap.
+        assert_eq!(
+            walk(0, &[6]).0,
+            BTreeMap::from([at(1, 1, 3), at(2, 3, 3), at(4, 7, 7)])
+        );
+        let none = ancestry(&BTreeSet::new(), Height::zero(), |_| None, "test");
+        assert!(none.blocks.is_empty());
+    }
+
+    /// Two finalizations whose chains hold different blocks at one height
+    /// fail where their walks meet; a lower finalization on the walked chain
+    /// does not.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: the finalizations of rounds"
+    )]
+    fn walks_holding_different_blocks_at_one_height_fail() {
+        // Round 7 finalizes 0x7 at height 3, on 0x5 at height 2 and 0x1 at
+        // height 1; 0x4 is another block at height 2.
+        let links = BTreeMap::from([
+            (digest(7), (Height::new(3), digest(5))),
+            (digest(5), (Height::new(2), digest(1))),
+            (digest(4), (Height::new(2), digest(1))),
+            (digest(1), (Height::new(1), digest(0))),
+        ]);
+        let link = |block: &Sha256Digest| links.get(block).copied();
+        let on_chain = BTreeSet::from([(round(4), digest(5)), (round(7), digest(7))]);
+        assert_eq!(
+            ancestry(&on_chain, Height::new(1), link, "test")
+                .blocks
+                .len(),
+            3
+        );
+        let conflicting = BTreeSet::from([(round(4), digest(4)), (round(7), digest(7))]);
+        ancestry(&conflicting, Height::new(1), link, "test");
+    }
+
+    /// A delivery above the highest height a finalized chain reaches fails;
+    /// genesis needs no finalization.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: above every finalized chain"
+    )]
+    fn a_delivery_above_every_finalized_chain_fails() {
+        let ancestry = FinalizedAncestry {
+            blocks: BTreeMap::from([
+                (Height::new(1), (digest(1), round(3))),
+                (Height::new(2), (digest(2), round(3))),
+            ]),
+        };
+        let delivered = [
+            (Height::zero(), digest(0)),
+            (Height::new(1), digest(1)),
+            (Height::new(2), digest(2)),
+        ];
+        check_delivered_ancestry(0, &delivered, &ancestry, "test");
+        check_delivered_ancestry(0, &[(Height::new(3), digest(3))], &ancestry, "test");
+    }
+
+    /// A delivery at a height every walk skipped fails, even below the
+    /// highest height a finalized chain reaches.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: no finalized chain reaches height"
+    )]
+    fn a_height_no_finalized_chain_reaches_fails() {
+        let ancestry = FinalizedAncestry {
+            blocks: BTreeMap::from([
+                (Height::new(1), (digest(1), round(2))),
+                (Height::new(3), (digest(3), round(5))),
+            ]),
+        };
+        check_delivered_ancestry(0, &[(Height::new(2), digest(2))], &ancestry, "test");
+    }
+
+    /// A finalization read before any node delivered its height is still
+    /// compared with the delivery that comes later.
+    #[test]
+    #[should_panic(expected = "Invariant violation: finalization_matches_delivery: node1 returned")]
+    fn a_finalization_read_before_its_delivery_is_compared_later() {
+        let reads = [(1, Height::new(3), digest(3))];
+        let matching = [(2, vec![(Height::new(3), digest(3))]), (3, vec![])];
+        check_reads(&reads, &matching, "test");
+        let differing = [(2, vec![(Height::new(3), digest(0x33))])];
+        check_reads(&reads, &differing, "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "reported finalizations of")]
+    fn two_finalizations_of_one_round_fail() {
+        let finalized = HonestFinalizations::default();
+        finalized.record(round(2), digest(2));
+        finalized.record(round(2), digest(3));
+        finalized.by_round("test");
     }
 
     #[test]
