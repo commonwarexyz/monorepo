@@ -2,14 +2,12 @@
 //!
 //! # Timing
 //!
-//! No check depends on which node of a pair dials first, or on the seed of a run:
-//!
-//! - A step waits for chain progress (a node processed a height) or for a fact that stays true
-//!   once it holds (a handshake completed). It never waits for a state that later progress can
-//!   undo, such as the suite of the latest handshake of a pair in an era that ends.
+//! - Handshake counts show which keys a peer accepted, even if lookup declined the connection.
+//!   To check that a link works, wait for both ends to receive traffic under the expected keys.
 //! - A node is stopped in an era by its own tip. Blocks are at least 250 ms apart and backfill is
 //!   rate limited, so the poll that first sees the tip in the era sees it a few blocks in.
-//! - [Reach] fixes which end of a pair can dial where a check is about one direction.
+//! - [Reach] controls which end of a pair can open a connection. A dial to a closed port
+//!   still starts the cooldown and can delay a connection in the other direction.
 //!
 //! One bound on time remains. A node that is behind must complete a first handshake before the
 //! others evict the peer sets it shares with them. Each plan leaves that window at least five
@@ -18,7 +16,7 @@
 
 use crate::{
     config::{Dissemination, Era, Plan},
-    handshake::{Completed, Connections, Role},
+    handshake::{Completed, Connections, Observed, Role},
     keys::{Identity, Keys, Network, Suite},
     types::{Certificate, CodingMarshal, Committee, Provider, PublicKey, Verifier},
     validator::{self, Started},
@@ -35,13 +33,14 @@ use commonware_cryptography::{
 use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
 use commonware_p2p::Provider as _;
 use commonware_parallel::Sequential;
-use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
-use commonware_stream::{cups, sake};
+use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic, mocks};
+use commonware_stream::{Admission, Receiver as _, Upgrader as _, cups, sake};
 use commonware_utils::{NZU64, channel::oneshot, test_rng};
 use rstest::rstest;
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    pin::pin,
     time::Duration,
 };
 
@@ -78,8 +77,7 @@ const BEHIND_JOIN_EPOCH: u64 = 3;
 
 /// How a node and its peers can reach each other during one run of the node.
 ///
-/// Each run chooses its listening port and the addresses it registers to control which
-/// side can dial.
+/// Each run chooses its listening port and peer addresses to control which dials can succeed.
 ///
 /// ```text
 ///   reach            the node listens on         the peer sets of the node name
@@ -93,11 +91,11 @@ const BEHIND_JOIN_EPOCH: u64 = 3;
 enum Reach {
     /// The node dials its peers and they dial it.
     Both,
-    /// The node dials its peers. They cannot dial it.
+    /// Only dials from this node can succeed.
     Dials,
     /// The node dials only validators and accepts connections from the observer.
     DialsValidators,
-    /// The peers of the node dial it. It cannot dial them.
+    /// Only dials to this node can succeed.
     Listens,
     /// The node dials one peer. No other connection of the node can form.
     DialsOne(u64),
@@ -345,28 +343,6 @@ impl World {
         self.identities[index as usize].name.clone()
     }
 
-    /// Returns the number of handshakes `local` completed with `peer` in `role` under the pair
-    /// of `era`: its own suite and the suite of the peer of that era.
-    fn handshakes(&self, local: u64, peer: u64, role: Role, era: Era) -> u64 {
-        let completed = Completed {
-            local: self.name(local),
-            peer: self.name(peer),
-            role,
-            own: Some(era),
-            era: Some(era),
-        };
-        self.connections.count(|handshake| *handshake == completed)
-    }
-
-    /// Returns the number of handshakes any of `locals` completed with `peer` in `role` under
-    /// the pair of `era`.
-    fn handshakes_of(&self, locals: &[u64], peer: u64, role: Role, era: Era) -> u64 {
-        locals
-            .iter()
-            .map(|&local| self.handshakes(local, peer, role, era))
-            .sum()
-    }
-
     /// Returns the number of handshakes the nodes at `a` and `b` completed with each other.
     fn between(&self, a: u64, b: u64) -> u64 {
         let (a, b) = (self.name(a), self.name(b));
@@ -382,20 +358,15 @@ impl World {
             .count(|handshake| handshake.era == Some(era) || handshake.own == Some(era))
     }
 
-    /// Returns whether the last handshake each of `nodes` completed with every other was under
-    /// its suite of `era`.
-    fn all_latest_in(&self, nodes: &[u64], era: Era) -> bool {
-        let latest = self.connections.latest();
-        nodes.iter().all(|&local| {
-            nodes.iter().filter(|&&peer| peer != local).all(|&peer| {
-                let (from, to) = (self.name(local), self.name(peer));
-                let identity = &self.identities[peer as usize];
-                latest
-                    .iter()
-                    .find(|(local, peer, _)| *local == from && *peer == to)
-                    .is_some_and(|(_, _, suite)| *suite == identity.expected_suite(era))
-            })
-        })
+    /// Waits for both nodes to receive traffic under the keys and entry of `era`.
+    async fn wait_for_link(&self, a: u64, b: u64, era: Era) {
+        let endpoint = |index: u64| {
+            let identity = &self.identities[index as usize];
+            (identity.name.clone(), identity.expected_suite(era))
+        };
+        self.connections
+            .wait_for_link(endpoint(a), endpoint(b))
+            .await;
     }
 
     /// Returns the first epoch in which a node that ran from genesis tracks no set of `era`, so
@@ -559,6 +530,64 @@ fn runner(seed: u64) -> deterministic::Runner {
     deterministic::Runner::new(config)
 }
 
+#[test]
+fn link_requires_traffic_in_both_directions() {
+    runner(0).start(|context| async move {
+        // Authenticate the pair without starting lookup or sending any records.
+        let world = World::new(context, UPGRADE_PLAN);
+        let network = world.network(named);
+        let node = |index| {
+            Observed::new(
+                Keys::from_seed(index).handshake(),
+                &network,
+                world.connections.clone(),
+            )
+        };
+        let era = Era::Rekeyed;
+        let a = world.identities[0].expected_suite(era);
+        let b = world.identities[1].expected_suite(era);
+        let (a_sink, b_stream) = mocks::Channel::init();
+        let (b_sink, a_stream) = mocks::Channel::init();
+        let dial = node(0).dial(
+            world.context.child("dial"),
+            b"link",
+            64,
+            world.name(1),
+            b.clone(),
+            Some(a.clone()),
+            a_stream,
+            a_sink,
+        );
+        let listen = node(1).listen(
+            world.context.child("listen"),
+            b"link",
+            64,
+            |_| async move { Admission::new(vec![(a, Some(b))]) },
+            b_stream,
+            b_sink,
+        );
+        let (dialed, accepted) = futures::join!(dial, listen);
+        let (_, mut a_tx, mut a_rx) = dialed.unwrap();
+        let (_, _, _, mut b_tx, mut b_rx) = accepted.unwrap();
+
+        // The handshake and a one-way delivery both leave the waiter pending.
+        let mut link = pin!(world.wait_for_link(0, 1, era));
+        assert!(futures::poll!(link.as_mut()).is_pending());
+        a_tx.send(vec![1]).await.unwrap();
+        b_rx.recv().await.unwrap();
+        assert!(futures::poll!(link.as_mut()).is_pending());
+
+        // Only received records count, and closing the link retires the evidence.
+        b_tx.send(vec![2]).await.unwrap();
+        assert!(futures::poll!(link.as_mut()).is_pending());
+        a_rx.recv().await.unwrap();
+        link.await;
+        assert!(futures::poll!(pin!(world.wait_for_link(0, 1, Era::FnDsa))).is_pending());
+        drop(a_rx);
+        assert!(futures::poll!(pin!(world.wait_for_link(0, 1, era))).is_pending());
+    });
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cut {
     BeforeAck,
@@ -687,9 +716,11 @@ fn upgrade(seed: u64) -> String {
             "the observer must be delivered every block from genesis"
         );
 
-        // Only sets of the last era are tracked now, so every pair ends on its suite.
-        while !world.all_latest_in(&NODES, Era::MlKem1024) {
-            world.context.sleep(Duration::from_millis(10)).await;
+        // Every pair exchanges traffic under the final suite.
+        for (i, &node) in NODES.iter().enumerate() {
+            for &peer in &NODES[..i] {
+                world.wait_for_link(node, peer, Era::MlKem1024).await;
+            }
         }
         for (era, sample) in samples {
             assert_eq!(
@@ -747,7 +778,7 @@ fn two_eras_behind(seed: u64) -> String {
             world.connections.count(|link| {
                 link.local == observer && matches!(link.era, Some(Era::Classical | Era::MlDsa))
             }) > 0,
-            "the node that is behind must connect under a suite older than FN-DSA"
+            "the observer must complete a handshake under a suite older than FN-DSA"
         );
         assert_eq!(
             world.node(OBSERVER).application.first(),
@@ -757,13 +788,7 @@ fn two_eras_behind(seed: u64) -> String {
 
         // Every link of the node moves to the FN-DSA suite.
         for &index in &validators {
-            let roles = [Role::Dialer, Role::Listener];
-            while roles
-                .iter()
-                .all(|&role| world.handshakes(index, OBSERVER, role, Era::FnDsa) == 0)
-            {
-                world.context.sleep(Duration::from_millis(10)).await;
-            }
+            world.wait_for_link(OBSERVER, index, Era::FnDsa).await;
         }
 
         // The observer stores certificates of all three committees in the right marshal, and
@@ -811,9 +836,8 @@ struct Rejoin {
 ///                    fall back to an older pair that a set of the node also names
 /// ```
 ///
-/// Only one end can dial, so every connection of the node is made in that direction. With a
-/// retired era, the node returns after the others evicted the last set of that era, and the run
-/// also checks that no handshake completes under its pair.
+/// Only one direction can succeed. If an era has retired, its last peer set has been evicted
+/// and no handshake may complete under its keys.
 fn rejoin(seed: u64, run: Rejoin) {
     let Rejoin {
         plan,
@@ -839,52 +863,50 @@ fn rejoin(seed: u64, run: Rejoin) {
         };
         world.launch(RESTARTED, first).await;
 
-        // Stop it in its era and let the others enter theirs. Count the handshakes the others
-        // completed with it so far: under the shared pair in their role, and in the other role
-        // under any pair.
+        // Stop the validator in its era and let the others enter theirs.
         world.stop_in(RESTARTED, behind).await;
         world.enter(&others, plan.start(ahead).get()).await;
         if let Some(era) = retired {
             world.enter(&others, world.evicted(era)).await;
         }
+
+        // The shared keys may be replaced before catch-up ends, so count handshakes across it.
         let name = world.name(RESTARTED);
-        let under = |world: &World, era: Era| {
-            world.connections.count(|handshake| {
-                (handshake.local == name || handshake.peer == name)
-                    && (handshake.own == Some(era) || handshake.era == Some(era))
+        let shared_pair = |h: &Completed| {
+            h.peer == name && h.role == role && h.own == Some(shared) && h.era == Some(shared)
+        };
+        let reverse = |h: &Completed| h.peer == name && h.role != role;
+        let retired_pair = |h: &Completed| {
+            retired.is_some_and(|era| {
+                (h.local == name || h.peer == name) && (h.own == Some(era) || h.era == Some(era))
             })
         };
-        let refused = retired.map(|era| under(&world, era));
-        let reverse = |world: &World| {
-            world.connections.count(|handshake| {
-                handshake.local != name && handshake.peer == name && handshake.role != role
-            })
-        };
-        let under_shared = world.handshakes_of(&others, RESTARTED, role, shared);
-        let reversed = reverse(&world);
+        let accepted = world.connections.count(shared_pair);
+        let reversed = world.connections.count(reverse);
+        let refused = world.connections.count(retired_pair);
 
         // Start it again. It connects under the shared pair and catches up.
         world.launch(RESTARTED, reach).await;
         world.catch_up(&[RESTARTED], &others).await;
         assert!(
-            world.handshakes_of(&others, RESTARTED, role, shared) > under_shared,
-            "the node must connect under the {shared:?} pair"
+            world.connections.count(shared_pair) > accepted,
+            "the validator must complete a handshake under the {shared:?} pair"
         );
 
         // Each of its links moves to the pair of the era the network is in.
         for &index in &others {
-            while world.handshakes(index, RESTARTED, role, ahead) == 0 {
-                world.context.sleep(Duration::from_millis(10)).await;
-            }
+            world.wait_for_link(RESTARTED, index, ahead).await;
         }
-        assert_eq!(reverse(&world), reversed, "only one end can dial");
-        if let Some(era) = retired {
-            assert_eq!(
-                Some(under(&world, era)),
-                refused,
-                "no handshake may complete under the {era:?} pair after its sets are evicted"
-            );
-        }
+        assert_eq!(
+            world.connections.count(reverse),
+            reversed,
+            "a reverse dial succeeded"
+        );
+        assert_eq!(
+            world.connections.count(retired_pair),
+            refused,
+            "a handshake used keys from an evicted peer set"
+        );
 
         // It stores valid certificates of the eras it missed and agrees with the others.
         let target = world.catch_up(&[RESTARTED], &others).await;
@@ -911,7 +933,6 @@ fn restart(seed: u64, plan: Plan, era: Era, behind: Era) {
         // Only the observer may initiate this connection. Even a dial to its old port
         // reserves the observer and can cause lookup to refuse the incoming handshake.
         world.stop(RESTARTED).await;
-        let answered = world.handshakes(RESTARTED, OBSERVER, Role::Listener, behind);
         world.launch(RESTARTED, Reach::DialsValidators).await;
         world.wait_for_peer_sets(RESTARTED, plan.start(era)).await;
 
@@ -925,23 +946,16 @@ fn restart(seed: u64, plan: Plan, era: Era, behind: Era) {
         // Start the observer where it can dial only the restarted validator. The validator
         // answers under the pair of the era the observer is in, which only an earlier set
         // names, and serves it every block it missed.
-        let others: Vec<u64> = [0, 1, 2]
-            .iter()
-            .map(|&index| world.between(OBSERVER, index))
-            .collect();
+        let others = [0, 1, 2];
+        let before = others.map(|index| world.between(OBSERVER, index));
         world.launch(OBSERVER, Reach::DialsOne(RESTARTED)).await;
+        world.wait_for_link(OBSERVER, RESTARTED, behind).await;
         let target = world.catch_up(&[OBSERVER, RESTARTED], &validators).await;
-        assert!(
-            world.handshakes(RESTARTED, OBSERVER, Role::Listener, behind) > answered,
-            "the restarted validator must answer under the {behind:?} pair"
+        assert_eq!(
+            others.map(|index| world.between(OBSERVER, index)),
+            before,
+            "the observer can reach only the restarted validator"
         );
-        for (index, before) in [0, 1, 2].into_iter().zip(others) {
-            assert_eq!(
-                world.between(OBSERVER, index),
-                before,
-                "the observer can reach only the restarted validator"
-            );
-        }
         let (committees, _) = world.check_finalizations(OBSERVER, target).await;
         assert!(committees.contains(&era.committee()));
         world.agree(&NODES, target).await;
@@ -1029,8 +1043,8 @@ fn node_behind_dials_across_the_entry_change() {
     rejoin(0, run);
 }
 
-/// Checks that validators on new keys reach a validator that cannot dial and has not registered
-/// those keys: they fall back to the old keys of the same scheme byte.
+/// Validators fall back to the old keys of the same scheme when the returning validator
+/// can only accept incoming connections and has yet to register the new keys.
 #[test]
 fn nodes_ahead_fall_back_across_the_key_change() {
     let run = Rejoin {
@@ -1044,8 +1058,8 @@ fn nodes_ahead_fall_back_across_the_key_change() {
     rejoin(0, run);
 }
 
-/// Checks that validators on a new entry reach a validator that cannot dial and has not
-/// registered that entry: they fall back to the entry before.
+/// Validators fall back to the previous entry when the returning validator can only
+/// accept incoming connections and has yet to register the new entry.
 #[test]
 fn nodes_ahead_fall_back_across_the_entry_change() {
     let run = Rejoin {

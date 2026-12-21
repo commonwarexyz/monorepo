@@ -15,6 +15,14 @@ use std::{
 };
 use tracing::info;
 
+#[cfg(test)]
+mod traffic;
+
+#[cfg(test)]
+use traffic::ObservedReceiver;
+#[cfg(not(test))]
+type ObservedReceiver<R> = R;
+
 /// The latest handshake between two nodes: the node that completed it, its peer, and the suite
 /// of the peer it ran under.
 pub type Connection = (PublicKey, PublicKey, Suite);
@@ -69,6 +77,9 @@ struct Handshakes {
 
     /// Number of handshakes completed, by what [Completed] tells of each.
     counts: HashMap<Completed, u64>,
+
+    #[cfg(test)]
+    traffic: traffic::Traffic,
 }
 
 impl Connections {
@@ -164,7 +175,14 @@ impl Observed {
 
     /// Records a handshake the local node completed with `peer` in `role`, under its `own`
     /// suite and the suite `suite` of the peer.
-    fn record(&self, peer: PublicKey, role: Role, own: &Suite, suite: Suite) {
+    fn record<R>(
+        &self,
+        peer: PublicKey,
+        role: Role,
+        own: &Suite,
+        suite: Suite,
+        receiver: R,
+    ) -> ObservedReceiver<R> {
         let local = self.inner.name();
         let completed = Completed {
             own: Self::lookup_era(&self.suites, &local, own),
@@ -173,7 +191,10 @@ impl Observed {
             peer,
             role,
         };
+        #[cfg(test)]
+        let receiver = self.connections.observe(receiver, &completed, own, &suite);
         self.connections.record(completed, suite);
+        receiver
     }
 }
 
@@ -184,7 +205,7 @@ impl Upgrader for Observed {
     type Suite = Suite;
     type Error = <Handshake as Upgrader>::Error;
     type Sender<I: Stream, O: Sink> = <Handshake as Upgrader>::Sender<I, O>;
-    type Receiver<I: Stream, O: Sink> = <Handshake as Upgrader>::Receiver<I, O>;
+    type Receiver<I: Stream, O: Sink> = ObservedReceiver<<Handshake as Upgrader>::Receiver<I, O>>;
 
     fn name(&self) -> PublicKey {
         self.inner.name()
@@ -224,7 +245,7 @@ impl Upgrader for Observed {
                 sink,
             )
             .await?;
-        self.record(peer, Role::Dialer, &own, suite);
+        let receiver = self.record(peer, Role::Dialer, &own, suite, receiver);
         Ok((own, sender, receiver))
     }
 
@@ -258,7 +279,7 @@ impl Upgrader for Observed {
             .clone()
             .listen(context, namespace, max_message_size, bouncer, stream, sink)
             .await?;
-        self.record(peer.clone(), Role::Listener, &own, suite.clone());
+        let receiver = self.record(peer.clone(), Role::Listener, &own, suite.clone(), receiver);
         Ok((peer, suite, own, sender, receiver))
     }
 }
