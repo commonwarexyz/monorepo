@@ -503,21 +503,30 @@ fn fuzz(input: FuzzInput) {
                 assert_eq!(decoded.encode(), bytes, "a decoded certificate re-encodes");
                 let native_agrees = match &decoded {
                     indexed::Certificate::Ed25519(cert) => {
-                        CertOf::<Ed25519>::decode_cfg(bytes, &(n as usize))
-                            .ok()
-                            .as_ref()
+                        CertOf::<Ed25519>::decode_cfg(
+                            bytes,
+                            &EdScheme::certificate_codec_config_unbounded(),
+                        )
+                        .ok()
+                        .as_ref()
                             == Some(cert)
                     }
                     indexed::Certificate::Secp256r1(cert) => {
-                        CertOf::<Secp256r1>::decode_cfg(bytes, &(n as usize))
-                            .ok()
-                            .as_ref()
+                        CertOf::<Secp256r1>::decode_cfg(
+                            bytes,
+                            &SecpScheme::certificate_codec_config_unbounded(),
+                        )
+                        .ok()
+                        .as_ref()
                             == Some(cert)
                     }
                     indexed::Certificate::Multisig(cert) => {
-                        CertOf::<Multisig<MinPk>>::decode_cfg(bytes, &(n as usize))
-                            .ok()
-                            .as_ref()
+                        CertOf::<Multisig<MinPk>>::decode_cfg(
+                            bytes,
+                            &BlsScheme::certificate_codec_config_unbounded(),
+                        )
+                        .ok()
+                        .as_ref()
                             == Some(cert)
                     }
                 };
