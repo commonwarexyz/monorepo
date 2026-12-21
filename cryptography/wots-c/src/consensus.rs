@@ -3197,7 +3197,7 @@ mod tests {
     }
 
     /// Exercises 64-slot sliding, subtree boundary transitions, quorum certificates, and exhaustion.
-    fn run_full_lifecycle<V: Variant>() {
+    fn run_full_lifecycle<V: Variant>(check_all_views: bool) {
         // Give each validator 64 slots and keep a second payload for negative checks.
         let mut rng = TestRng::new(7);
         let TestSetup {
@@ -3207,15 +3207,17 @@ mod tests {
         let wrong_payload = Sha256Digest::from([0xBBu8; 32]);
         let per_root = slots_per_root::<Epoch2p6Roots4>() as u64;
 
-        // Signer 0 spends and verifies all 63 slots across 21 widely spaced views so skipped views
-        // cannot exhaust the epoch early and every leaf Merkle path is checked. At the start, end,
-        // and every subtree boundary, signers 1 and 2 advance to the same slot via recover_slot so
-        // full three-signer quorum certificates cover all four subtrees and cross-subtree transitions.
+        // Signer 0 spends and verifies slots 0..63 across 21 widely spaced views so skipped views
+        // cannot exhaust the epoch early. When `check_all_views` is true, signers 1 and 2 advance
+        // alongside signer 0 and assemble quorum certificates on every view. Otherwise, signers 1
+        // and 2 advance via recover_slot at the start, end, and subtree boundaries so quorum
+        // certificates cover all four subtrees and cross-subtree transitions.
         for step in 0..21u64 {
             let view = step * 1_000_000 + 7;
             let first_slot = step * 3;
             let last_slot = first_slot + 2;
-            let check_quorum = step == 0
+            let check_quorum = check_all_views
+                || step == 0
                 || step == 20
                 || (first_slot / per_root) != (last_slot / per_root)
                 || first_slot.is_multiple_of(per_root)
@@ -3243,7 +3245,7 @@ mod tests {
                 continue;
             }
 
-            if first_slot > 0 {
+            if !check_all_views && first_slot > 0 {
                 for s in &schemes[1..3] {
                     s.recover_slot(first_slot - 1);
                 }
@@ -3328,12 +3330,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
-    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
-    #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
-    #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
-    fn full_lifecycle_sliding_and_certificates<V: Variant>(#[case] _v: PhantomData<V>) {
-        run_full_lifecycle::<V>();
+    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>, false)]
+    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>, true)]
+    #[case::sha256_w256(PhantomData::<WotsCSha256W256>, false)]
+    #[case::sha3_w16(PhantomData::<WotsCSha3W16>, false)]
+    fn full_lifecycle_sliding_and_certificates<V: Variant>(
+        #[case] _v: PhantomData<V>,
+        #[case] check_all_views: bool,
+    ) {
+        run_full_lifecycle::<V>(check_all_views);
     }
 
     #[test_group("slow")]
@@ -3341,7 +3346,7 @@ mod tests {
     #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
     #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
     fn full_lifecycle_sliding_and_certificates_w512<V: Variant>(#[case] _v: PhantomData<V>) {
-        run_full_lifecycle::<V>();
+        run_full_lifecycle::<V>(true);
     }
 
     #[test]
