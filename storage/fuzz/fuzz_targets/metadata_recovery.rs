@@ -9,10 +9,7 @@
 //! the acked state exactly, and that the first sync after a repair survives reopen on the
 //! repaired copy.
 //!
-//! Out of scope, by the store's maintainers: a crash that leaves a copy torn yet passing its
-//! CRC-32C, however its bytes came about. Such a run skips the recovery oracle. Accepted residual
-//! (decision, 2026-12-19): a complete wrong copy whose bytes all match correct copies at their
-//! offsets is skipped too, as no byte rule tells it from a torn one.
+//! CRC-32C circumstantial matches are out of scope of this fuzz target.
 
 use arbitrary::Arbitrary;
 use commonware_codec::{Read, Write};
