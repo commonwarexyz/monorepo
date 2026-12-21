@@ -2,7 +2,8 @@
 //! storage fuzz targets.
 
 use arbitrary::Unstructured;
-use commonware_codec::{Decode, Encode};
+use commonware_codec::{Decode, Encode, FixedSize};
+use commonware_cryptography_crc::{Crc32, Digest};
 use commonware_runtime::{
     deterministic::{self, PartialWriteMode},
     mocks::PendingSyncs,
@@ -242,6 +243,34 @@ where
     checkpoint
 }
 
+/// Return whether one of two alternating metadata copies is torn yet passes its CRC-32C while
+/// the other copy is intact.
+///
+/// A copy passes when it holds at least a `u64` version and a checksum and its last four bytes
+/// are the big-endian CRC-32C of the bytes before them. A copy is intact when it equals one of
+/// the `complete` images the run wrote. It is torn when it is not intact and partial writes and
+/// resizes of those images explain every byte: each equals the byte at its offset in one of
+/// them, or is the zero a partial write leaves in a gap. A complete but wrong image stays in
+/// scope unless every byte of it, its checksum included, matches one of them at its offset: no
+/// byte rule tells such an image from a torn copy. If `complete` stops matching the store's
+/// layout, no copy is intact and nothing is classified.
+pub fn torn_copy_passes_crc(copies: [&[u8]; 2], complete: &[Vec<u8>]) -> bool {
+    let intact = |copy: &[u8]| complete.iter().any(|image| image.as_slice() == copy);
+    let explained = |copy: &[u8]| {
+        copy.iter().enumerate().all(|(offset, byte)| {
+            *byte == 0 || complete.iter().any(|image| image.get(offset) == Some(byte))
+        })
+    };
+    let torn_passing = |copy: &[u8]| {
+        copy.len() >= u64::SIZE + Digest::SIZE && !intact(copy) && explained(copy) && {
+            let (body, checksum) = copy.split_at(copy.len() - Digest::SIZE);
+            Crc32::checksum(body).to_be_bytes() == checksum
+        }
+    };
+    let [left, right] = copies;
+    (torn_passing(left) && intact(right)) || (torn_passing(right) && intact(left))
+}
+
 /// Generate a logical page size in `1..=256`.
 pub fn bounded_page_size(u: &mut Unstructured<'_>) -> arbitrary::Result<u16> {
     u.int_in_range(1..=256)
@@ -271,4 +300,41 @@ pub fn bounded_buffer(u: &mut Unstructured<'_>) -> arbitrary::Result<usize> {
 pub fn bounded_nonzero_rate(u: &mut Unstructured<'_>) -> arbitrary::Result<Probability> {
     let percent: u8 = u.int_in_range(1..=100)?;
     Ok(probability!(u64::from(percent), 100))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seal(mut bytes: Vec<u8>) -> Vec<u8> {
+        bytes.extend_from_slice(&Crc32::checksum(&bytes).to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn torn_copy_passing_crc_is_classified() {
+        // A torn copy of `intact` bytes, gap zeros, and `complete` bytes, cut where its last four
+        // bytes (written as part of `complete`) are the checksum of the bytes before them, and a
+        // cut of `complete` too short to hold a version and a checksum.
+        let cut = seal([vec![0x11; 10], vec![0; 2], vec![0x10; 18]].concat());
+        let short = seal(vec![0x10; 7]);
+        let complete = seal([&short[..], &[0x10; 19], &cut[30..], &[0x20; 42]].concat());
+        let intact = seal(vec![0x11; 92]);
+        let images = [intact.clone(), complete.clone()];
+        assert!(torn_copy_passes_crc([&intact, &cut], &images));
+        assert!(torn_copy_passes_crc([&cut, &intact], &images));
+
+        // A torn copy that fails its checksum, the short cut, an empty copy, the complete images,
+        // and a complete but wrong image sealed with its own checksum.
+        let mut failing = cut.clone();
+        failing[0] ^= 1;
+        let mut wrong = intact[..92].to_vec();
+        wrong[40] ^= 1;
+        let wrong = seal(wrong);
+        for copy in [failing.as_slice(), &short, &[], &complete, &intact, &wrong] {
+            assert!(!torn_copy_passes_crc([&intact, copy], &images));
+        }
+        assert!(!torn_copy_passes_crc([&cut, &cut], &images));
+        assert!(!torn_copy_passes_crc([&cut, &[]], &images));
+    }
 }

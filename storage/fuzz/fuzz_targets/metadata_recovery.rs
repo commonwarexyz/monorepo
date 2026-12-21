@@ -8,22 +8,26 @@
 //! complete candidate, never a mixture, that a crash after an acknowledged sync preserves
 //! the acked state exactly, and that the first sync after a repair survives reopen on the
 //! repaired copy.
+//!
+//! CRC-32C circumstantial matches are out of scope of this fuzz target.
 
 use arbitrary::Arbitrary;
-use commonware_codec::Read;
+use commonware_codec::{Read, Write};
+use commonware_cryptography_crc::Crc32;
 use commonware_runtime::{
-    Runner, Supervisor as _,
+    Blob as _, ReadOptions, Runner, Storage as _, Supervisor as _,
     deterministic::{self, PartialWriteMode, WriteConfig},
     mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs},
 };
 use commonware_storage::metadata::{Config, Metadata};
-use commonware_storage_fuzz::faulted_recovery;
+use commonware_storage_fuzz::{faulted_recovery, torn_copy_passes_crc};
 use commonware_utils::{Entropy, Probability, sequence::U64};
 use libfuzzer_sys::fuzz_target;
 use std::collections::BTreeMap;
 
 const PARTITION: &str = "metadata-recovery";
 const SENTINEL_KEY: u64 = 99;
+const BLOB_NAMES: [&[u8]; 2] = [b"left", b"right"];
 
 #[derive(Arbitrary, Clone, Copy, Debug)]
 enum WritePath {
@@ -68,6 +72,18 @@ fn value(input: &FuzzInput, tag: u8) -> Vec<u8> {
     let mut value = vec![tag];
     value.extend_from_slice(&input.payload);
     value
+}
+
+/// Encode a complete copy as the store writes it: version, entries in key order, and the
+/// CRC-32C of both.
+fn image(version: u64, entries: &BTreeMap<u64, Vec<u8>>) -> Vec<u8> {
+    let mut image = version.to_be_bytes().to_vec();
+    for (key, value) in entries {
+        U64::new(*key).write(&mut image);
+        value.write(&mut image);
+    }
+    image.extend_from_slice(&Crc32::checksum(&image).to_be_bytes());
+    image
 }
 
 /// Snapshot the store's complete key set, so a load that fabricates or misparses
@@ -199,6 +215,24 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
         context
             .storage()
             .set_config(deterministic::FaultConfig::default());
+
+        // Skip the out-of-scope case. The baseline syncs wrote versions 1 and 2, the mutating
+        // sync version 3.
+        let mut copies = Vec::new();
+        for name in BLOB_NAMES {
+            let (blob, len) = context.open(PARTITION, name).await.expect("open failed");
+            let len = usize::try_from(len).expect("length overflow");
+            let copy = blob.read_at(0, len, ReadOptions::default()).await;
+            copies.push(copy.expect("read failed").coalesce());
+        }
+        let complete = [
+            image(1, &baseline),
+            image(2, &baseline),
+            image(3, &candidate),
+        ];
+        if torn_copy_passes_crc([copies[0].as_ref(), copies[1].as_ref()], &complete) {
+            return;
+        }
 
         // The checksum makes each alternating copy authoritative as a whole. Recovery may select
         // the last durable copy or a complete attempted copy, but never a mixture of the two.
