@@ -274,8 +274,9 @@ mod tests {
 
     #[test]
     fn test_merged_yields_key_order_and_older_diff_first() {
-        // Three diffs, oldest first. Key 2 is in all of them and key 5 in the last two.
-        let oldest = vec![(2u64, active(10)), (7, active(11))];
+        // Three diffs, oldest first. Key 2 is in all of them. The oldest ends there, and key 5 is
+        // in the two that remain.
+        let oldest = vec![(2u64, active(10))];
         let middle = vec![(1u64, active(20)), (2, active(21)), (5, active(22))];
         let newest = vec![(2u64, active(30)), (5, active(31)), (9, active(32))];
         let merged = Merged {
@@ -293,7 +294,6 @@ mod tests {
                 (2, 30),
                 (5, 22),
                 (5, 31),
-                (7, 11),
                 (9, 32)
             ]
         );
@@ -302,6 +302,6 @@ mod tests {
         let merged = Merged {
             diffs: vec![&[][..], oldest.as_slice(), &[][..]],
         };
-        assert_eq!(merged.count(), 2);
+        assert_eq!(merged.count(), 1);
     }
 }

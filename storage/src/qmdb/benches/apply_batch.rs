@@ -218,6 +218,32 @@ async fn bench_apply_multi_uncommitted(ctx: &Context, updates: u64) -> Duration 
     elapsed
 }
 
+#[boxed]
+async fn bench_ord_apply_multi_uncommitted(ctx: &Context, updates: u64) -> Duration {
+    let db = open_ord_db(ctx).await;
+    let db = seed_db(db, NUM_KEYS).await;
+
+    let mut rng = TestRng::new(7);
+    let a = write_updates::<ODb>(db.new_batch(), updates, &mut rng);
+    let a = a.merkleize(&db).await.unwrap();
+
+    let b = write_updates::<ODb>(a.new_batch(), updates, &mut rng);
+    let b = b.merkleize(&db).await.unwrap();
+
+    let c = write_updates::<ODb>(b.new_batch(), updates, &mut rng);
+    let c = c.merkleize(&db).await.unwrap();
+
+    drop(a);
+    drop(b);
+
+    let start = Instant::now();
+    let db = db.apply_batch(c).await.unwrap();
+    let elapsed = start.elapsed();
+
+    db.destroy().await.unwrap();
+    elapsed
+}
+
 // Immutable databases are insert-only, so every batch writes fresh keys drawn from `counter`.
 #[boxed]
 async fn seed_imm_db(db: ImmDb, keys: u64, counter: &mut u64, rng: &mut TestRng) -> ImmDb {
@@ -349,6 +375,10 @@ fn bench_apply_batch(c: &mut Criterion) {
         apply_case!(
             "case=multi_uncomm variant=any::unordered::fixed::mmb",
             bench_apply_multi_uncommitted
+        );
+        apply_case!(
+            "case=multi_uncomm variant=any::ordered::p256::fixed::mmb",
+            bench_ord_apply_multi_uncommitted
         );
         apply_case!(
             "case=direct variant=immutable::fixed::mmb",
