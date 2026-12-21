@@ -537,7 +537,10 @@ fn main() {
                         n_writes + n_deletes,
                     );
                     let warm = db.prefetch_floor(db.inactivity_floor(), limits.entries + n_writes);
-                    floor_warm = Some(ctx.child("floor_warm").spawn(move |_| warm));
+                    floor_warm = Some(
+                        ctx.child("floor_warm")
+                            .spawn(move |_| async move { warm.await.unwrap() }),
+                    );
                 }
 
                 let ct = Instant::now();
