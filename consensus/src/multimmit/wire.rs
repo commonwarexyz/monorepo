@@ -17,7 +17,9 @@ use crate::{
     types::Epoch,
 };
 use bytes::{BufMut, Bytes};
-use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt, Write};
+use commonware_codec::{
+    Buf, Decode as _, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt, Write,
+};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_runtime::telemetry::metrics::EncodeLabelValue;
 use std::iter::once;
@@ -118,7 +120,6 @@ pub struct Envelope<M> {
 
 impl<M> Envelope<M> {
     /// Frames `payload` for one epoch.
-    #[cfg(any(test, feature = "mocks"))]
     pub const fn new(epoch: Epoch, payload: M) -> Self {
         Self { epoch, payload }
     }
@@ -170,6 +171,134 @@ impl<M: Read> Read for Envelope<M> {
     }
 }
 
+/// The encoding shared by owned messages and the artifacts held by the voter.
+/// Borrowing the fields lets egress frame a proposal without cloning either proof.
+enum MessageRef<'a, S: Scheme, D: Digest> {
+    Proposal {
+        parent: Option<&'a Vqc<S, D>>,
+        block: &'a SignedLeaderBlock<S, D>,
+    },
+    Block(&'a SignedTransactionBlock<S, D>),
+    DaVote(&'a DaVote<S, D>),
+    DaCertificate(&'a DaCertificate<S, D>),
+    Vote(&'a Vote<S, D>),
+    NoVote(&'a NoVote<S>),
+    Nullify(&'a Nullify<S>),
+    Nullification(&'a Nullification<S>),
+    Vqc(&'a Vqc<S, D>),
+    Lqc(&'a Lqc<S, D>),
+}
+
+impl<S: Scheme, D: Digest> Write for MessageRef<'_, S, D> {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Proposal { parent, block } => {
+                CONSENSUS_PROPOSAL.write(buf);
+                match parent {
+                    None => PARENT_OMITTED.write(buf),
+                    Some(parent) => {
+                        PARENT_ATTACHED.write(buf);
+                        parent.write(buf);
+                    }
+                }
+                block.write(buf);
+            }
+            Self::Block(value) => {
+                DATA_BLOCK.write(buf);
+                value.write(buf);
+            }
+            Self::DaVote(value) => {
+                DATA_DA_VOTE.write(buf);
+                value.write(buf);
+            }
+            Self::DaCertificate(value) => {
+                DATA_DA_CERTIFICATE.write(buf);
+                value.write(buf);
+            }
+            Self::Vote(value) => {
+                CONSENSUS_VOTE.write(buf);
+                value.write(buf);
+            }
+            Self::NoVote(value) => {
+                CONSENSUS_NOVOTE.write(buf);
+                value.write(buf);
+            }
+            Self::Nullify(value) => {
+                CONSENSUS_NULLIFY.write(buf);
+                value.write(buf);
+            }
+            Self::Nullification(value) => {
+                CERTIFICATE_NULLIFICATION.write(buf);
+                value.write(buf);
+            }
+            Self::Vqc(value) => {
+                CERTIFICATE_VQC.write(buf);
+                value.write(buf);
+            }
+            Self::Lqc(value) => {
+                CERTIFICATE_LQC.write(buf);
+                value.write(buf);
+            }
+        }
+    }
+}
+
+impl<S: Scheme, D: Digest> EncodeSize for MessageRef<'_, S, D> {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Proposal { parent, block } => {
+                1 + parent.map_or(0, EncodeSize::encode_size) + block.encode_size()
+            }
+            Self::Block(value) => value.encode_size(),
+            Self::DaVote(value) => value.encode_size(),
+            Self::DaCertificate(value) => value.encode_size(),
+            Self::Vote(value) => value.encode_size(),
+            Self::NoVote(value) => value.encode_size(),
+            Self::Nullify(value) => value.encode_size(),
+            Self::Nullification(value) => value.encode_size(),
+            Self::Vqc(value) => value.encode_size(),
+            Self::Lqc(value) => value.encode_size(),
+        }
+    }
+}
+
+/// A message together with the exact bytes consumed by its artifact readers.
+/// Positions count back from the end of the frame, independent of its prefix.
+pub(crate) struct Decoded<M> {
+    message: M,
+    parent_start: usize,
+    start: usize,
+    end: usize,
+}
+
+impl<M> Decoded<M> {
+    const fn single(message: M, start: usize, end: usize) -> Self {
+        Self {
+            message,
+            parent_start: start,
+            start,
+            end,
+        }
+    }
+
+    /// Decode the whole frame before exposing the bytes covered by each ID.
+    /// The parent slice is empty unless this is a proposal with an attached V-QC.
+    pub(crate) fn decode_frame<'a>(
+        frame: &'a (impl Buf + Clone + AsRef<[u8]>),
+        config: &EnvelopeConfig<CodecConfig>,
+    ) -> Result<(M, &'a [u8], &'a [u8]), CodecError>
+    where
+        Self: Read<Cfg = CodecConfig>,
+    {
+        let decoded = Envelope::<Self>::decode_cfg(frame.clone(), config)?.into_payload();
+        let bytes = frame.as_ref();
+        let start = bytes.len() - decoded.start;
+        let parent = &bytes[bytes.len() - decoded.parent_start..start];
+        let artifact = &bytes[start..bytes.len() - decoded.end];
+        Ok((decoded.message, artifact, parent))
+    }
+}
+
 /// A data-plane message: producer chains and data availability.
 ///
 /// Decoding rejects a message addressed to a producer chain outside the epoch codec profile.
@@ -201,6 +330,14 @@ where
 }
 
 impl<S: Scheme, D: Digest> DataMessage<S, D> {
+    const fn borrowed(&self) -> MessageRef<'_, S, D> {
+        match self {
+            Self::Block(value) => MessageRef::Block(value),
+            Self::DaVote(value) => MessageRef::DaVote(value),
+            Self::DaCertificate(value) => MessageRef::DaCertificate(value),
+        }
+    }
+
     /// Returns the producer chain addressed by this message.
     pub const fn chain(&self) -> ChainId {
         match self {
@@ -222,30 +359,13 @@ impl<S: Scheme, D: Digest> DataMessage<S, D> {
 
 impl<S: Scheme, D: Digest> Write for DataMessage<S, D> {
     fn write(&self, buf: &mut impl BufMut) {
-        match self {
-            Self::Block(block) => {
-                DATA_BLOCK.write(buf);
-                block.write(buf);
-            }
-            Self::DaVote(vote) => {
-                DATA_DA_VOTE.write(buf);
-                vote.write(buf);
-            }
-            Self::DaCertificate(certificate) => {
-                DATA_DA_CERTIFICATE.write(buf);
-                certificate.write(buf);
-            }
-        }
+        self.borrowed().write(buf);
     }
 }
 
 impl<S: Scheme, D: Digest> EncodeSize for DataMessage<S, D> {
     fn encode_size(&self) -> usize {
-        1 + match self {
-            Self::Block(block) => block.encode_size(),
-            Self::DaVote(vote) => vote.encode_size(),
-            Self::DaCertificate(certificate) => certificate.encode_size(),
-        }
+        self.borrowed().encode_size()
     }
 }
 
@@ -253,10 +373,20 @@ impl<S: Scheme, D: Digest> Read for DataMessage<S, D> {
     type Cfg = CodecConfig;
 
     fn read_cfg(buf: &mut impl Buf, codec: &Self::Cfg) -> Result<Self, CodecError> {
-        let message = match u8::read(buf)? {
-            DATA_BLOCK => Self::Block(SignedTransactionBlock::read(buf)?),
-            DATA_DA_VOTE => Self::DaVote(DaVote::read(buf)?),
-            DATA_DA_CERTIFICATE => Self::DaCertificate(DaCertificate::read_cfg(buf, codec)?),
+        Ok(Decoded::<Self>::read_cfg(buf, codec)?.message)
+    }
+}
+
+impl<S: Scheme, D: Digest> Read for Decoded<DataMessage<S, D>> {
+    type Cfg = CodecConfig;
+
+    fn read_cfg(buf: &mut impl Buf, codec: &Self::Cfg) -> Result<Self, CodecError> {
+        let tag = u8::read(buf)?;
+        let start = buf.remaining();
+        let message = match tag {
+            DATA_BLOCK => DataMessage::Block(SignedTransactionBlock::read(buf)?),
+            DATA_DA_VOTE => DataMessage::DaVote(DaVote::read(buf)?),
+            DATA_DA_CERTIFICATE => DataMessage::DaCertificate(DaCertificate::read_cfg(buf, codec)?),
             tag => return Err(CodecError::InvalidEnum(tag)),
         };
         if message.chain().get() as usize >= codec.chains() {
@@ -265,7 +395,7 @@ impl<S: Scheme, D: Digest> Read for DataMessage<S, D> {
                 "chain outside the epoch",
             ));
         }
-        Ok(message)
+        Ok(Self::single(message, start, buf.remaining()))
     }
 }
 
@@ -315,6 +445,18 @@ where
 }
 
 impl<S: Scheme, D: Digest> ConsensusMessage<S, D> {
+    fn borrowed(&self) -> MessageRef<'_, S, D> {
+        match self {
+            Self::Proposal { parent, block } => MessageRef::Proposal {
+                parent: parent.as_deref(),
+                block,
+            },
+            Self::Vote(value) => MessageRef::Vote(value),
+            Self::NoVote(value) => MessageRef::NoVote(value),
+            Self::Nullify(value) => MessageRef::Nullify(value),
+        }
+    }
+
     /// Returns this message's untrusted artifacts in observation order.
     ///
     /// An attached proposal parent precedes its leader block so the dependency is observed first.
@@ -334,45 +476,13 @@ impl<S: Scheme, D: Digest> ConsensusMessage<S, D> {
 
 impl<S: Scheme, D: Digest> Write for ConsensusMessage<S, D> {
     fn write(&self, buf: &mut impl BufMut) {
-        match self {
-            Self::Proposal { parent, block } => {
-                CONSENSUS_PROPOSAL.write(buf);
-                match parent {
-                    None => PARENT_OMITTED.write(buf),
-                    Some(parent) => {
-                        PARENT_ATTACHED.write(buf);
-                        parent.write(buf);
-                    }
-                }
-                block.write(buf);
-            }
-            Self::Vote(vote) => {
-                CONSENSUS_VOTE.write(buf);
-                vote.write(buf);
-            }
-            Self::NoVote(vote) => {
-                CONSENSUS_NOVOTE.write(buf);
-                vote.write(buf);
-            }
-            Self::Nullify(nullify) => {
-                CONSENSUS_NULLIFY.write(buf);
-                nullify.write(buf);
-            }
-        }
+        self.borrowed().write(buf);
     }
 }
 
 impl<S: Scheme, D: Digest> EncodeSize for ConsensusMessage<S, D> {
     fn encode_size(&self) -> usize {
-        1 + match self {
-            Self::Proposal { parent, block } => {
-                let parent_size = parent.as_ref().map_or(0, |parent| parent.encode_size());
-                1 + parent_size + block.encode_size()
-            }
-            Self::Vote(vote) => vote.encode_size(),
-            Self::NoVote(vote) => vote.encode_size(),
-            Self::Nullify(nullify) => nullify.encode_size(),
-        }
+        self.borrowed().encode_size()
     }
 }
 
@@ -380,23 +490,40 @@ impl<S: Scheme, D: Digest> Read for ConsensusMessage<S, D> {
     type Cfg = CodecConfig;
 
     fn read_cfg(buf: &mut impl Buf, codec: &Self::Cfg) -> Result<Self, CodecError> {
-        match u8::read(buf)? {
-            CONSENSUS_PROPOSAL => {
-                let parent = match u8::read(buf)? {
-                    PARENT_OMITTED => None,
-                    PARENT_ATTACHED => Some(Box::new(Vqc::read_cfg(buf, codec)?)),
-                    tag => return Err(CodecError::InvalidEnum(tag)),
-                };
-                Ok(Self::Proposal {
-                    parent,
-                    block: Box::new(SignedLeaderBlock::read_cfg(buf, codec)?),
-                })
-            }
-            CONSENSUS_VOTE => Ok(Self::Vote(Vote::read_cfg(buf, codec)?)),
-            CONSENSUS_NOVOTE => Ok(Self::NoVote(NoVote::read(buf)?)),
-            CONSENSUS_NULLIFY => Ok(Self::Nullify(Nullify::read(buf)?)),
-            tag => Err(CodecError::InvalidEnum(tag)),
+        Ok(Decoded::<Self>::read_cfg(buf, codec)?.message)
+    }
+}
+
+impl<S: Scheme, D: Digest> Read for Decoded<ConsensusMessage<S, D>> {
+    type Cfg = CodecConfig;
+
+    fn read_cfg(buf: &mut impl Buf, codec: &Self::Cfg) -> Result<Self, CodecError> {
+        let tag = u8::read(buf)?;
+        if tag == CONSENSUS_PROPOSAL {
+            let parent_tag = u8::read(buf)?;
+            let parent_start = buf.remaining();
+            let parent = match parent_tag {
+                PARENT_OMITTED => None,
+                PARENT_ATTACHED => Some(Box::new(Vqc::read_cfg(buf, codec)?)),
+                tag => return Err(CodecError::InvalidEnum(tag)),
+            };
+            let start = buf.remaining();
+            let block = Box::new(SignedLeaderBlock::read_cfg(buf, codec)?);
+            return Ok(Self {
+                message: ConsensusMessage::Proposal { parent, block },
+                parent_start,
+                start,
+                end: buf.remaining(),
+            });
         }
+        let start = buf.remaining();
+        let message = match tag {
+            CONSENSUS_VOTE => ConsensusMessage::Vote(Vote::read_cfg(buf, codec)?),
+            CONSENSUS_NOVOTE => ConsensusMessage::NoVote(NoVote::read(buf)?),
+            CONSENSUS_NULLIFY => ConsensusMessage::Nullify(Nullify::read(buf)?),
+            tag => return Err(CodecError::InvalidEnum(tag)),
+        };
+        Ok(Self::single(message, start, buf.remaining()))
     }
 }
 
@@ -429,6 +556,14 @@ where
 }
 
 impl<S: Scheme, D: Digest> CertificateMessage<S, D> {
+    const fn borrowed(&self) -> MessageRef<'_, S, D> {
+        match self {
+            Self::Nullification(value) => MessageRef::Nullification(value),
+            Self::Vqc(value) => MessageRef::Vqc(value),
+            Self::Lqc(value) => MessageRef::Lqc(value),
+        }
+    }
+
     /// Returns this message's untrusted artifact.
     pub fn into_artifact(self) -> Artifact<S, D> {
         match self {
@@ -441,30 +576,13 @@ impl<S: Scheme, D: Digest> CertificateMessage<S, D> {
 
 impl<S: Scheme, D: Digest> Write for CertificateMessage<S, D> {
     fn write(&self, buf: &mut impl BufMut) {
-        match self {
-            Self::Nullification(nullification) => {
-                CERTIFICATE_NULLIFICATION.write(buf);
-                nullification.write(buf);
-            }
-            Self::Vqc(certificate) => {
-                CERTIFICATE_VQC.write(buf);
-                certificate.write(buf);
-            }
-            Self::Lqc(certificate) => {
-                CERTIFICATE_LQC.write(buf);
-                certificate.write(buf);
-            }
-        }
+        self.borrowed().write(buf);
     }
 }
 
 impl<S: Scheme, D: Digest> EncodeSize for CertificateMessage<S, D> {
     fn encode_size(&self) -> usize {
-        1 + match self {
-            Self::Nullification(nullification) => nullification.encode_size(),
-            Self::Vqc(certificate) => certificate.encode_size(),
-            Self::Lqc(certificate) => certificate.encode_size(),
-        }
+        self.borrowed().encode_size()
     }
 }
 
@@ -472,14 +590,25 @@ impl<S: Scheme, D: Digest> Read for CertificateMessage<S, D> {
     type Cfg = CodecConfig;
 
     fn read_cfg(buf: &mut impl Buf, codec: &Self::Cfg) -> Result<Self, CodecError> {
-        match u8::read(buf)? {
+        Ok(Decoded::<Self>::read_cfg(buf, codec)?.message)
+    }
+}
+
+impl<S: Scheme, D: Digest> Read for Decoded<CertificateMessage<S, D>> {
+    type Cfg = CodecConfig;
+
+    fn read_cfg(buf: &mut impl Buf, codec: &Self::Cfg) -> Result<Self, CodecError> {
+        let tag = u8::read(buf)?;
+        let start = buf.remaining();
+        let message = match tag {
             CERTIFICATE_NULLIFICATION => {
-                Ok(Self::Nullification(Nullification::read_cfg(buf, codec)?))
+                CertificateMessage::Nullification(Nullification::read_cfg(buf, codec)?)
             }
-            CERTIFICATE_VQC => Ok(Self::Vqc(Vqc::read_cfg(buf, codec)?)),
-            CERTIFICATE_LQC => Ok(Self::Lqc(Lqc::read_cfg(buf, codec)?)),
-            tag => Err(CodecError::InvalidEnum(tag)),
-        }
+            CERTIFICATE_VQC => CertificateMessage::Vqc(Vqc::read_cfg(buf, codec)?),
+            CERTIFICATE_LQC => CertificateMessage::Lqc(Lqc::read_cfg(buf, codec)?),
+            tag => return Err(CodecError::InvalidEnum(tag)),
+        };
+        Ok(Self::single(message, start, buf.remaining()))
     }
 }
 
@@ -494,77 +623,34 @@ pub(crate) struct Frame<D: Digest> {
 }
 
 impl<D: Digest> Frame<D> {
-    /// Encodes `[WIRE_VERSION][epoch][tag][payload]` directly from a borrowed payload without cloning.
-    fn encode_tagged<T: Write + EncodeSize>(epoch: Epoch, tag: u8, payload: &T) -> Bytes {
-        let size = WIRE_VERSION.encode_size() + epoch.encode_size() + 1 + payload.encode_size();
-        let mut buf = bytes::BytesMut::with_capacity(size);
-        WIRE_VERSION.write(&mut buf);
-        epoch.write(&mut buf);
-        tag.write(&mut buf);
-        payload.write(&mut buf);
-        debug_assert_eq!(buf.len(), size);
-        buf.freeze()
-    }
-
     /// Frames one non-proposal artifact for its ordinary plane.
     ///
-    /// Leader blocks return `None` because they travel only as a [`ConsensusMessage::Proposal`]
-    /// with their parent.
+    /// Leader blocks travel only as a proposal with their optional parent.
     pub(crate) fn artifact<H: Hasher<Digest = D>, S: Scheme>(
         epoch: Epoch,
         artifact: &Artifact<S, D>,
     ) -> Option<Self> {
-        let (plane, bytes, relay) = match artifact {
-            Artifact::TransactionBlock(block) => (
-                Plane::Data,
-                Self::encode_tagged(epoch, DATA_BLOCK, block),
-                Some(block.header().digest::<H>()),
-            ),
-            Artifact::DaVote(vote) => (
-                Plane::Data,
-                Self::encode_tagged(epoch, DATA_DA_VOTE, vote),
-                None,
-            ),
-            Artifact::DaCertificate(certificate) => (
-                Plane::Data,
-                Self::encode_tagged(epoch, DATA_DA_CERTIFICATE, certificate),
-                None,
-            ),
+        let (plane, message, relay) = match artifact {
             Artifact::LeaderBlock(_) => return None,
-            Artifact::Vote(vote) => (
-                Plane::Consensus,
-                Self::encode_tagged(epoch, CONSENSUS_VOTE, vote),
-                None,
+            Artifact::TransactionBlock(value) => (
+                Plane::Data,
+                MessageRef::Block(value),
+                Some(value.header().digest::<H>()),
             ),
-            Artifact::NoVote(vote) => (
-                Plane::Consensus,
-                Self::encode_tagged(epoch, CONSENSUS_NOVOTE, vote),
-                None,
-            ),
-            Artifact::Nullify(nullify) => (
-                Plane::Consensus,
-                Self::encode_tagged(epoch, CONSENSUS_NULLIFY, nullify),
-                None,
-            ),
-            Artifact::Nullification(nullification) => (
-                Plane::Certificate,
-                Self::encode_tagged(epoch, CERTIFICATE_NULLIFICATION, nullification),
-                None,
-            ),
-            Artifact::Vqc(certificate) => (
-                Plane::Certificate,
-                Self::encode_tagged(epoch, CERTIFICATE_VQC, certificate),
-                None,
-            ),
-            Artifact::Lqc(certificate) => (
-                Plane::Certificate,
-                Self::encode_tagged(epoch, CERTIFICATE_LQC, certificate),
-                None,
-            ),
+            Artifact::DaVote(value) => (Plane::Data, MessageRef::DaVote(value), None),
+            Artifact::DaCertificate(value) => (Plane::Data, MessageRef::DaCertificate(value), None),
+            Artifact::Vote(value) => (Plane::Consensus, MessageRef::Vote(value), None),
+            Artifact::NoVote(value) => (Plane::Consensus, MessageRef::NoVote(value), None),
+            Artifact::Nullify(value) => (Plane::Consensus, MessageRef::Nullify(value), None),
+            Artifact::Nullification(value) => {
+                (Plane::Certificate, MessageRef::Nullification(value), None)
+            }
+            Artifact::Vqc(value) => (Plane::Certificate, MessageRef::Vqc(value), None),
+            Artifact::Lqc(value) => (Plane::Certificate, MessageRef::Lqc(value), None),
         };
         Some(Self {
             plane,
-            bytes,
+            bytes: Envelope::new(epoch, message).encode(),
             relay,
         })
     }
@@ -575,28 +661,9 @@ impl<D: Digest> Frame<D> {
         block: &SignedLeaderBlock<S, D>,
         parent: Option<&Vqc<S, D>>,
     ) -> Self {
-        let parent_size = parent.map_or(0, EncodeSize::encode_size);
-        let size = WIRE_VERSION.encode_size()
-            + epoch.encode_size()
-            + 2
-            + parent_size
-            + block.encode_size();
-        let mut buf = bytes::BytesMut::with_capacity(size);
-        WIRE_VERSION.write(&mut buf);
-        epoch.write(&mut buf);
-        CONSENSUS_PROPOSAL.write(&mut buf);
-        match parent {
-            None => PARENT_OMITTED.write(&mut buf),
-            Some(parent) => {
-                PARENT_ATTACHED.write(&mut buf);
-                parent.write(&mut buf);
-            }
-        }
-        block.write(&mut buf);
-        debug_assert_eq!(buf.len(), size);
         Self {
             plane: Plane::Consensus,
-            bytes: buf.freeze(),
+            bytes: Envelope::new(epoch, MessageRef::Proposal { parent, block }).encode(),
             relay: None,
         }
     }
@@ -758,7 +825,6 @@ mod tests {
         types::{Height, Participant, Round, View},
     };
     use bytes::{BufMut, BytesMut};
-    use commonware_codec::{Decode as _, Encode as _};
     use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_cryptography_fn_dsa::FnDsa1024;
     use commonware_cryptography_ml_dsa::MlDsa87;
