@@ -95,7 +95,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array,
                         self.context.child("peer").spawn(move |context| async move {
                             // Create peer
                             debug!(?peer, "peer started");
-                            let (mut peer_actor, peer_mailbox, messenger) = peer::Actor::new(
+                            let (peer_actor, peer_mailbox, messenger) = peer::Actor::new(
                                 context,
                                 peer::Config {
                                     ping_frequency: self.ping_frequency,
@@ -120,14 +120,13 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array,
                             let connection_id = reservation.id();
                             let _registration =
                                 router.register(peer.clone(), connection_id, reservation);
-                            let Some((channels, kill)) = router
-                                .ready(peer.clone(), connection_id, messenger, peer_actor.kill)
+                            let Some(channels) = router
+                                .ready(peer.clone(), connection_id, messenger)
                                 .await
                             else {
-                                debug!(?peer, "connection was not installed");
+                                debug!(?peer, "router shut down during peer setup");
                                 return;
                             };
-                            peer_actor.kill = kill;
 
                             // Let the tracker close the connection this one replaces, now that
                             // the router has installed this one
@@ -151,12 +150,11 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array,
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager as _, Recipients,
+        Address, AddressableManager as _,
         authenticated::{
             channels::Channels, data::EncodedData, lookup::actors::listener, relay::Relay,
             router::Messenger,
         },
-        utils::limited::Connected as _,
     };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_cryptography::{
@@ -164,9 +162,8 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::select;
-    use commonware_runtime::{IoBuf, IoBufs, Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{NZUsize, ordered::Map};
-    use futures::poll;
+    use commonware_runtime::{IoBufs, Runner as _, Supervisor as _, deterministic};
+    use commonware_utils::{NZUsize, channel::oneshot, ordered::Map};
     use rstest::rstest;
     use std::{
         convert::Infallible,
@@ -288,19 +285,19 @@ mod tests {
             );
         }
 
-        /// Holds the router's reply until the test accepts or drops the connection.
-        async fn ready(&mut self) -> (u64, impl FnOnce() -> bool + use<>) {
+        /// Returns the id of the next connection the router is told is ready, and the channel
+        /// that answers it.
+        async fn ready(&mut self) -> (u64, oneshot::Sender<Channels<PublicKey>>) {
             match self.router.recv().await {
                 Some(router::Message::Ready {
                     peer,
                     id,
                     relay,
-                    kill,
                     channels,
                 }) => {
                     assert_eq!(peer, self.peer);
                     self.relays.push(relay);
-                    (id, move || channels.send((answer(), kill)).is_ok())
+                    (id, channels)
                 }
                 _ => panic!("expected the router to be told a connection is ready"),
             }
@@ -330,7 +327,7 @@ mod tests {
             self.register(0, 1);
             self.spawn(1).await;
             let (id, channels) = self.ready().await;
-            assert!(channels());
+            assert!(channels.send(answer()).is_ok());
             self.register(1, 2);
             self.context.sleep(COOLDOWN).await;
             id
@@ -396,7 +393,7 @@ mod tests {
             );
 
             // Once the router answers, the old connection closes and the new one stays.
-            assert!(channels());
+            assert!(channels.send(answer()).is_ok());
             harness.released(old).await;
             context.sleep(Duration::from_secs(1)).await;
             assert!(
@@ -418,7 +415,10 @@ mod tests {
             harness.spawn(1).await;
             let (id, channels) = harness.ready().await;
             let _pending = if installed {
-                assert!(channels(), "the task must receive the router's answer");
+                assert!(
+                    channels.send(answer()).is_ok(),
+                    "the task must receive the router's answer"
+                );
                 context.sleep(Duration::from_secs(1)).await;
                 None
             } else {
@@ -447,7 +447,10 @@ mod tests {
             // The router installs a first connection, which then closes and is released.
             harness.spawn(1).await;
             let (first, channels) = harness.ready().await;
-            assert!(channels(), "the task must receive the router's answer");
+            assert!(
+                channels.send(answer()).is_ok(),
+                "the task must receive the router's answer"
+            );
             harness.relays.clear();
             harness.released(first).await;
 
@@ -459,8 +462,7 @@ mod tests {
         });
     }
 
-    /// Checks that a replacement the tracker revokes while the router has not answered for it
-    /// does not close the old connection, which stays routed.
+    /// Revoking a replacement while the router's reply is pending leaves the old link open.
     #[test]
     fn test_revoked_replacement_keeps_old_connection() {
         deterministic::Runner::default().start(|context| async move {
@@ -479,7 +481,7 @@ mod tests {
             let _ = harness.tracker.dialable().await;
 
             // Once the router answers, the replacement closes and the old connection stays.
-            assert!(channels());
+            assert!(channels.send(answer()).is_ok());
             harness.released(new).await;
             context.sleep(Duration::from_secs(1)).await;
             assert!(
@@ -539,79 +541,6 @@ mod tests {
                 "the old connection must stay open"
             );
             assert!(harness.listen(2).await.is_some());
-        });
-    }
-
-    /// Regression test for https://github.com/commonwarexyz/monorepo/pull/6177.
-    /// A replacement withdrawn before installation must leave fresh traffic on the old link.
-    #[rstest]
-    // A live replacement takes over immediately.
-    #[case::live(false)]
-    // Withdrawing it leaves the old relay selected.
-    #[case::withdrawn(true)]
-    fn pr_6177_regression(#[case] withdraw: bool) {
-        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
-            // Queue both connections for the same peer while the router is stopped.
-            let mut harness = Harness::new(&context);
-            let peer = harness.peer.clone();
-            let (router, mailbox) = router::Actor::new(
-                context.child("routing"),
-                router::Config {
-                    mailbox_size: NZUsize!(8),
-                },
-            );
-            let messenger = Messenger::unbound();
-            messenger.bind(mailbox.clone());
-            let mut links = Vec::new();
-            for suite in [1, 2] {
-                harness.register(u64::from(suite), suite);
-                let reservation = harness.listen(suite).await.unwrap();
-                let (control, kill) = peer::Mailbox::new();
-                assert!(harness.tracker.connect(peer.clone(), suite, control).await);
-                let (relay, receiver) = Relay::new(
-                    context.child("link").with_attribute("suite", suite),
-                    NZUsize!(1),
-                );
-                let mut ready =
-                    Box::pin(mailbox.ready(peer.clone(), reservation.id(), relay, kill));
-                assert!(poll!(&mut ready).is_pending());
-                links.push((reservation, ready, receiver));
-                context.sleep(COOLDOWN).await;
-            }
-
-            // Evict only suite 2 and wait for the tracker to finish teardown.
-            if withdraw {
-                harness.register(3, 1);
-                harness.register(4, 1);
-                let _ = harness.tracker.dialable().await;
-            }
-
-            // Keep both reservations alive until the router has handled the fresh send.
-            let payload = IoBuf::from(b"after-update");
-            assert!(
-                messenger
-                    .content(
-                        Recipients::One(peer.clone()),
-                        0,
-                        payload.clone().into(),
-                        false
-                    )
-                    .accepted()
-            );
-            let mut peers = messenger.subscribe();
-            let _router = router.start(Channels::new(messenger, 1_024, NZUsize!(2)));
-            assert_eq!(peers.recv().await.unwrap(), [peer]);
-            let expected = EncodedData::new(0, payload.into()).payload.coalesce();
-            let selected = if withdraw { 0 } else { 1 };
-            for (i, (_, ready, mut receiver)) in links.into_iter().enumerate() {
-                let received = receiver
-                    .low
-                    .try_recv()
-                    .ok()
-                    .map(|m| m.into_inner().payload.coalesce());
-                assert_eq!(received.as_ref(), (i == selected).then_some(&expected));
-                assert_eq!(ready.await.is_some(), i == 0 || !withdraw);
-            }
         });
     }
 }

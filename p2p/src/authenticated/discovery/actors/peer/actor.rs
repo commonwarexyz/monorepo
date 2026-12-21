@@ -71,7 +71,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, U: Upgrader> {
     max_bit_vec: u64,
     max_peers: usize,
 
-    pub(in crate::authenticated::discovery::actors) control: super::Receiver<U::Name>,
+    control: super::Receiver<U::Name>,
     receivers: Receivers<EncodedData>,
 
     sent_messages: CounterFamily<metrics::Message<U::Name>>,

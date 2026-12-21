@@ -215,8 +215,6 @@
 //! After the handshake the listener can install the replacement without hearing from the
 //! dialer again. If the dialer drops it just because a new set ranks it lower, both ends
 //! could lose their link. Instead each end dials any pairs now ahead of the one it has.
-//! If the tracker withdraws only the replacement before the router handles it, the
-//! router skips it and keeps sending on the old link.
 //!
 //! A replacement connects while the old connection carries traffic:
 //!
@@ -246,8 +244,8 @@
 //!   close a connection at once, whatever the state of a replacement.
 //!
 //! Through a replacement, an end's router keeps a connection to P as long as the replacement stays
-//! registered until the old connection is released. Messages queued on a connection when it
-//! closes may be dropped.
+//! registered until the old connection is released. Messages queued on a closing link can
+//! be lost, including sends routed to a withdrawn replacement before the router removes it.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -560,7 +558,7 @@ mod tests {
     use commonware_stream_wots_c::{Config as WotsConfig, WotsC};
     use commonware_utils::{
         Hostname, NZDuration, NZU32, NZUsize, NonZeroDuration, TryCollect,
-        channel::{mpsc, oneshot},
+        channel::mpsc,
         hostname,
         ordered::{Map, Set},
         sync::Mutex,
@@ -2575,24 +2573,16 @@ mod tests {
             let slow_peer = ed25519::PrivateKey::from_seed(0).public_key();
             let (slow_relay, _slow_receivers) =
                 Relay::new(context.child("slow_relay"), NZUsize!(10));
-            let (_slow_active, kill) = oneshot::channel();
             assert!(
-                mailbox
-                    .ready(slow_peer, 0, slow_relay, kill)
-                    .await
-                    .is_some(),
+                mailbox.ready(slow_peer, 0, slow_relay).await.is_some(),
                 "Failed to register slow peer"
             );
 
             let fast_peer = ed25519::PrivateKey::from_seed(1).public_key();
             let (fast_relay, mut fast_receivers) =
                 Relay::new(context.child("fast_relay"), NZUsize!(100));
-            let (_fast_active, kill) = oneshot::channel();
             assert!(
-                mailbox
-                    .ready(fast_peer, 0, fast_relay, kill)
-                    .await
-                    .is_some(),
+                mailbox.ready(fast_peer, 0, fast_relay).await.is_some(),
                 "Failed to register fast peer"
             );
 

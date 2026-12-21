@@ -9,10 +9,7 @@ use crate::{
 use commonware_actor::mailbox;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
-use commonware_utils::{
-    Array,
-    channel::{oneshot, ring},
-};
+use commonware_utils::{Array, channel::ring};
 use std::collections::BTreeMap;
 use tracing::debug;
 
@@ -112,22 +109,14 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                     peer,
                     id,
                     relay,
-                    mut kill,
                     channels,
                 } => {
-                    // The tracker can withdraw a replacement while Ready waits in the queue.
-                    // Leave the old relay in use until a live replacement takes over.
-                    if !matches!(kill.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-                        continue;
-                    }
-
-                    // Install the relay before the tracker can retire the old connection.
                     debug!(?peer, id, "peer ready");
                     let relays = self.connections.entry(peer).or_default();
                     let first = relays.is_empty();
                     let position = relays.partition_point(|(ready, _)| *ready < id);
                     relays.insert(position, (id, relay));
-                    let _ = channels.send((routing.clone(), kill));
+                    let _ = channels.send(routing.clone());
                     if first {
                         self.notify_subscribers();
                     }
@@ -255,8 +244,7 @@ mod tests {
             for id in ready {
                 let (relay, receiver) =
                     Relay::new(context.child("relay").with_attribute("id", id), NZUsize!(8));
-                let (_active, kill) = oneshot::channel();
-                assert!(mailbox.ready(peer.clone(), id, relay, kill).await.is_some());
+                assert!(mailbox.ready(peer.clone(), id, relay).await.is_some());
                 if receivers.is_empty() {
                     assert_eq!(peers.recv().await.unwrap(), std::slice::from_ref(&peer));
                 }
