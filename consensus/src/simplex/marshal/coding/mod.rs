@@ -2058,8 +2058,8 @@ mod tests {
 
     #[rstest]
     #[test_traced("WARN")]
-    fn test_coding_shutdown_observes_archive_failure(#[values(false, true)] failed: bool) {
-        harness::shutdown_observes_archive_failure::<CodingHarness>(failed);
+    fn test_coding_shutdown_cancels_archive_wait(#[values(false, true)] failed: bool) {
+        harness::shutdown_cancels_archive_wait::<CodingHarness>(failed);
     }
 
     #[test_traced("WARN")]

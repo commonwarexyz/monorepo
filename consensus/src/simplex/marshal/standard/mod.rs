@@ -6737,11 +6737,11 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_shutdown_observes_archive_failure<H: TestHarness>(
+    fn test_standard_shutdown_cancels_archive_wait<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
         #[values(false, true)] failed: bool,
     ) {
-        harness::shutdown_observes_archive_failure::<H>(failed);
+        harness::shutdown_cancels_archive_wait::<H>(failed);
     }
 
     #[rstest]
@@ -12171,8 +12171,7 @@ mod tests {
         (schemes, pending, mailbox, actor)
     }
 
-    /// Two reports can share the same interrupted certificate write.
-    /// Only the second has a block, whose failure must reach the actor.
+    /// Two reports share a certificate. Only the second also writes a block.
     #[rstest]
     fn test_overlapping_notarization_shutdown(#[values(true, false)] failed: bool) {
         let runner = deterministic::Runner::new(
@@ -12209,22 +12208,21 @@ mod tests {
             assert!(mailbox.get_processed().await.is_some());
             assert_eq!(pending.starts(), starts + 4);
 
-            // Wake the first observer before making the block result available.
-            let certificate = next_pending_sync(&pending);
-            let value = next_pending_sync(&pending);
-            let block = next_pending_sync(&pending);
-            let data = next_pending_sync(&pending);
-            drop(certificate.release);
-            value.release.send(Ok(())).unwrap();
-            let result = if failed {
-                Err(commonware_runtime::Error::WriteFailed)
+            // Interrupt the shared certificate or fail the block while the other write waits.
+            //
+            //                 certificate   block
+            // index and value     0  1       2  3
+            if failed {
+                let block = pending.lock().remove(2);
+                block
+                    .release
+                    .send(Err(commonware_runtime::Error::WriteFailed))
+                    .unwrap();
             } else {
-                Ok(())
-            };
-            block.release.send(result).unwrap();
-            data.release.send(Ok(())).unwrap();
+                drop(next_pending_sync(&pending).release);
+            }
 
-            // Both reports must respect shutdown. Only a real error is fatal.
+            // Neither outcome depends on the stalled archive.
             let result = actor.await;
             if failed {
                 assert!(
@@ -12239,7 +12237,7 @@ mod tests {
 
     /// A stalled certificate must not delay a ready failure on a later report.
     #[test]
-    fn test_notarization_failure_while_first_companion_is_held() {
+    fn test_notarization_failure_while_earlier_report_is_pending() {
         let runner = deterministic::Runner::new(
             deterministic::Config::new()
                 .with_catch_panics(true)
@@ -12260,20 +12258,18 @@ mod tests {
                 assert!(mailbox.get_processed().await.is_some());
             }
 
-            // Wake the interrupted pair first. Leave its certificate pending.
+            // Fail only the second report. Both writes in the first stay pending.
             //
             //                   certificate 1    block 1    certificate 2
             // index and value       0  1          2  3          4  5
             assert_eq!(pending.lock().len(), 6);
             let failed = pending.lock().remove(4);
-            let stopped = pending.lock().remove(2);
-            drop(stopped.release);
             failed
                 .release
                 .send(Err(commonware_runtime::Error::WriteFailed))
                 .unwrap();
 
-            // Both results are ready before the actor polls either report.
+            // The actor drives all reports concurrently.
             select! {
                 result = actor => assert!(matches!(result, Err(commonware_runtime::Error::Exited))),
                 _ = context.sleep(Duration::from_secs(1)) => {
@@ -12283,16 +12279,10 @@ mod tests {
         });
     }
 
-    /// A notarization can supply a pending floor's block. The floor's worker
-    /// can stop after the notarization write failed but before the handler returns.
+    /// A floor interruption ends the actor even when a notarization supplied its block.
     #[rstest]
-    fn test_notarization_failure_during_floor_shutdown(#[values(true, false)] failed: bool) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
-        runner.start(|mut context| async move {
+    fn test_interrupted_floor_abandons_notarization(#[values(true, false)] failed: bool) {
+        deterministic::Runner::timed(Duration::from_secs(15)).start(|mut context| async move {
             // Request a floor whose block is missing.
             let buffer = RecordingBuffer::default();
             let finalized = PendingSyncs::default();
@@ -12321,39 +12311,18 @@ mod tests {
             }
             assert_eq!(cache.starts(), before + 2);
 
-            // Lose the floor receipt and check the result of the accepted write.
+            // Interrupt the floor proof while the block write is still pending.
             drop(next_pending_sync(&finalized).release);
             release_next_pending_syncs(&finalized, 1);
-            let result = actor.await;
-            if failed {
-                assert!(
-                    matches!(result, Err(commonware_runtime::Error::Exited)),
-                    "floor interruption must preserve the notarization error"
-                );
-                assert!(
-                    context.current() < earliest_block_sync,
-                    "a stalled floor block must not delay a ready notarization failure"
-                );
-            } else {
-                result.expect("interrupted floor must stop cleanly");
-                assert!(context.current() >= earliest_block_sync);
-            }
+            actor.await.expect("interrupted floor must stop cleanly");
+            assert!(context.current() < earliest_block_sync);
         });
     }
 
-    /// An interrupted cache stops the actor. A block write from the same
-    /// report can still fail, even if the notarization was already stored.
+    /// An interrupted marker stops the actor even if the report also started a block write.
     #[rstest]
-    #[case::certificate_only(false, false)]
-    #[case::block_synced(true, false)]
-    #[case::block_failed(true, true)]
-    fn test_cache_marker_shutdown(#[case] with_block: bool, #[case] failed: bool) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
-        runner.start(|mut context| async move {
+    fn test_cache_marker_shutdown(#[values(false, true)] with_block: bool) {
+        deterministic::Runner::timed(Duration::from_secs(15)).start(|mut context| async move {
             // Settle view 1 so the next sync starts its recovery marker.
             let buffer = RecordingBuffer::default();
             let (schemes, pending, mut mailbox, actor) =
@@ -12370,17 +12339,12 @@ mod tests {
             }
 
             if with_block {
-                // A duplicate submits only the earlier marker, then writes the
-                // newly available block. Set both results before either poll.
+                // Close the earlier marker and leave the newly available block pending.
                 buffer.insert(block.inner().clone());
                 let starts = pending.starts();
                 pending.arm();
                 let marker = next_pending_sync(&pending);
                 drop(marker.release);
-                if failed {
-                    pending.arm_fail();
-                }
-                pending.unblock();
                 StandardHarness::report_notarization(&mut mailbox, first).await;
                 marker.blocked.await.unwrap();
                 assert_eq!(pending.starts(), starts + 3);
@@ -12398,13 +12362,7 @@ mod tests {
                 assert!(mailbox.get_processed().await.is_none());
             }
 
-            // Shutdown alone is clean. Losing the other write is fatal.
-            let result = actor.await;
-            if failed {
-                assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
-            } else {
-                result.expect("interrupted cache must stop cleanly");
-            }
+            actor.await.expect("interrupted cache must stop cleanly");
         });
     }
 

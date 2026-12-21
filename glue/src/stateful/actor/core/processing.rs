@@ -412,9 +412,7 @@ where
             },
         }
 
-        // Shutdown and mailbox closure can race the last flush or proposal.
-        // Observe ready failures without waiting or releasing any receipts.
-        let _ = durability.completion().now_or_never();
+        // A proposal can fail while the actor is handling its last message.
         verifications.check_builds();
     }
 }
@@ -5639,12 +5637,12 @@ mod tests {
         });
     }
 
-    /// A ready failure must win even if the actor could take another block or exit.
+    /// A live actor sees the failed flush before reading its mailbox. A stop cancels the wait.
     #[rstest::rstest]
     #[case::mailbox_closed(false, false)]
     #[case::next_block(true, false)]
     #[case::shutdown(false, true)]
-    fn flush_failure_precedes_ingress_or_exit(#[case] report: bool, #[case] stop: bool) {
+    fn flush_failure_races_ingress_or_shutdown(#[case] report: bool, #[case] stop: bool) {
         let config = deterministic::Config::new()
             .with_timeout(Some(Duration::from_secs(10)))
             .with_catch_panics(true);
@@ -5669,8 +5667,12 @@ mod tests {
             }
             flush.send(Err(RuntimeError::WriteFailed)).unwrap();
 
-            // No further mutation or acknowledgement may pass the failure.
-            assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+            // Neither exit may apply another block or release the receipt.
+            if stop {
+                actor.await.expect("shutdown cancels the flush wait");
+            } else {
+                assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+            }
             assert_eq!(control.applied.load(Ordering::Relaxed), 1);
             assert!(receipt.await.is_err());
         });
