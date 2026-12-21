@@ -1,6 +1,6 @@
 //! Sign and verify Simplex votes under the schedule for one epoch.
 
-use super::{Certificate, Fallback, Proof, Route, key_commitment, namespaces};
+use super::{Certificate, Fallback, Proof, Route, namespaces, roster_commitment};
 use crate::{
     simplex::{
         scheme::{Namespace, wots_c::Scheme as Wots},
@@ -48,11 +48,11 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
         base: &[u8],
         epoch: Epoch,
         roots: BiMap<P, EpochRoots<V, E>>,
-        keys: BiMap<P, K::PublicKey>,
+        roster: BiMap<P, K::PublicKey>,
         tree: EpochTree<V, E>,
         key: K,
     ) -> Option<Self> {
-        Self::new(base, epoch, roots, keys, Some((tree, key)))
+        Self::new(base, epoch, roots, roster, Some((tree, key)))
     }
 
     /// Builds a verifier from two authenticated registrations for the same committee.
@@ -60,35 +60,35 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
         base: &[u8],
         epoch: Epoch,
         roots: BiMap<P, EpochRoots<V, E>>,
-        keys: BiMap<P, K::PublicKey>,
+        roster: BiMap<P, K::PublicKey>,
     ) -> Option<Self> {
-        Self::new(base, epoch, roots, keys, None)
+        Self::new(base, epoch, roots, roster, None)
     }
 
     fn new(
         base: &[u8],
         epoch: Epoch,
         roots: BiMap<P, EpochRoots<V, E>>,
-        keys: BiMap<P, K::PublicKey>,
+        roster: BiMap<P, K::PublicKey>,
         local: Option<(EpochTree<V, E>, K)>,
     ) -> Option<Self> {
         // Both schemes must give every signer index the same meaning.
-        if E::SLOTS < 2 || roots.is_empty() || roots.keys() != keys.keys() {
+        if E::SLOTS < 2 || roots.is_empty() || roots.keys() != roster.keys() {
             return None;
         }
-        let (wots_ns, fallback_ns) =
-            namespaces::<V, E>(base, epoch, &key_commitment::<V, _, _>(&keys));
+        let digest = roster_commitment::<V::Hasher>(&roster);
+        let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, &digest);
 
         // Both local keys must identify the same validator.
         let (assigned, fallback) = if let Some((tree, key)) = local {
             let signer = SlotSigner::new(&wots_ns, &roots, tree)?;
-            let fallback = Fallback::signer(&fallback_ns, keys, key)?;
+            let fallback = Fallback::signer(&fallback_ns, roster, key)?;
             if signer.index() != fallback.me()?.signer()? {
                 return None;
             }
             (Some(Arc::new(Mutex::new(signer))), fallback)
         } else {
-            (None, Fallback::verifier(&fallback_ns, keys))
+            (None, Fallback::verifier(&fallback_ns, roster))
         };
         Some(Self {
             epoch,

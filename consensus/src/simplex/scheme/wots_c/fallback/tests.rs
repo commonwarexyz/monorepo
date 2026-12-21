@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    simplex::types::{Nullify, Proposal, Vote},
+    simplex::{
+        scheme::wots_c,
+        types::{Nullify, Proposal, Vote},
+    },
     types::{Round, View},
 };
 use commonware_codec::{Decode, DecodeExt, EncodeSize, Error, MaxEncodeSize};
@@ -51,33 +54,48 @@ fn proposal(view: u64) -> Proposal<Hash> {
 #[case::blake3(PhantomData::<(WotsCBlake3W16, Blake3)>)]
 #[case::sha256(PhantomData::<(WotsCSha256W16, Sha256)>)]
 #[case::sha3(PhantomData::<(WotsCSha3W16, Sha3_256)>)]
-fn fallback_uses_the_selected_hash<V: Variant, H: Hasher>(#[case] _suite: PhantomData<(V, H)>) {
-    // Check the public checkpoint against the independently hashed roster.
+fn fallback_uses_the_selected_hash<V: Variant, H: Hasher<Digest = V::Digest>>(
+    #[case] _suite: PhantomData<(V, H)>,
+) {
+    // Reconstruct the checkpoint and both signing namespaces with an independent hasher.
     type Tree = TreeLayout<2, 0>;
+    let mut rng = test_rng();
     let Fixture {
         schemes, verifier, ..
-    } = fixture::<V, Tree, ed25519::PrivateKey, _>(&mut test_rng(), NS, EPOCH, 1);
-    let keys = verifier.fallback.keys();
-    let (_, commitment) = verifier.prover(&Sequential).unwrap().checkpoint();
-    let expected = H::hash(&[KEYS_DOMAIN, &keys.encode()]);
-    assert_eq!(commitment.as_slice(), expected.as_ref());
+    } = fixture::<V, Tree, ed25519::PrivateKey, _>(&mut rng, NS, EPOCH, 1);
+    let roster = verifier.fallback.roster();
+    let prover = verifier.prover(&Sequential).unwrap();
+    let (tree, digest) = prover.checkpoint();
+    assert_eq!(digest, H::hash(&[ROSTER_DOMAIN, &roster.encode()]));
+    let namespace = |domain: &[u8]| {
+        H::hash(&[
+            domain,
+            &EPOCH.get().to_be_bytes(),
+            &[ASSIGNED],
+            &consensus::parameters::<V, Tree>(),
+            &digest,
+            NS,
+        ])
+    };
+    let primary = namespace(PRIMARY_DOMAIN);
+    let secondary = namespace(SECONDARY_DOMAIN);
 
-    // Verify the first fallback vote without using the scheme's namespace helper.
-    let wots = H::hash(&[
-        DOMAIN,
-        &EPOCH.get().to_be_bytes(),
-        &[ASSIGNED],
-        &consensus::parameters::<V, Tree>(),
-        &commitment,
-        NS,
-    ]);
-    let ns = Namespace::new(&union_unique(wots.as_ref(), FALLBACK_SUFFIX));
+    // Verify the last WOTS+C vote directly against its tree.
+    let vote = schemes[0].sign_after(timeout(1), 0).unwrap();
+    let cert = verifier.assemble(non_empty![vote], &Sequential).unwrap();
+    let proof = prover.prove(cert).unwrap().wots.unwrap();
+    let wots = wots_c::LightVerifier::<ed25519::PublicKey, V, Tree>::new(&primary, tree);
+    assert!(wots.verify_certificate(&mut rng, timeout(1), &proof, &Sequential));
+
+    // The first fallback signature covers the raw round under the secondary namespace only.
     let vote = schemes[0].sign_after(timeout(2), 0).unwrap();
     let Proof::Fallback(signature) = vote.signature.get().unwrap() else {
         panic!("view 2 requires fallback");
     };
-    let round = Round::new(EPOCH, View::new(2));
-    assert!(keys.values()[0].verify(&ns.nullify, &round.encode(), signature));
+    let round = Round::new(EPOCH, View::new(2)).encode();
+    let key = &roster.values()[0];
+    assert!(key.verify(&Namespace::new(&secondary).nullify, &round, signature));
+    assert!(!key.verify(&Namespace::new(&primary).nullify, &round, signature));
 }
 
 /// The fixed schedule accepts out-of-order votes but never signs twice in the same slot.
@@ -215,9 +233,8 @@ fn certificates_follow_the_signed_view_in_mixed_batches_and_light_proofs() {
     }
 
     // Substituting the fallback registration changes the authenticated signing context.
-    let (commitment, mut keys) = prover.checkpoint();
-    keys[0] ^= 1;
-    let wrong = Light::new(NS, EPOCH, (commitment, keys)).unwrap();
+    let (commitment, _) = prover.checkpoint();
+    let wrong = Light::new(NS, EPOCH, (commitment, Digest::EMPTY)).unwrap();
     let proof = prover.prove(fallback).unwrap();
     assert!(!wrong.verify_certificate(&mut rng, timeout(9), &proof, &Sequential));
 }

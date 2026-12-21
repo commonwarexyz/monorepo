@@ -20,13 +20,20 @@
 //! Each certificate needs a full quorum of the type its view requires.
 //!
 //! Register both keys for each identity before the epoch. Use a fresh tree and
-//! voter partition per epoch. The application namespace identifies the network
-//! and fallback suite. Both suites must be secure from the start because a node
-//! catching up can accept a certificate from a future view.
+//! voter partition per epoch. The application namespace identifies the network,
+//! WOTS+C hash family and fallback suite. Both suites must be secure from the
+//! start because a node catching up can accept a certificate from a future view.
 //!
-//! The WOTS+C hash family commits to the fallback keys and derives the signing
-//! namespaces. Each scheme receives the encoded proposal or round and handles
-//! its own message hashing.
+//! The WOTS+C hasher commits to one fallback public key per validator. Both
+//! schemes sign the encoded proposal or round under separate namespaces.
+//!
+//! ```text
+//! ROSTER     + ordered (identity, fallback key) pairs -> roster digest
+//! PRIMARY    + epoch context -> WOTS+C namespace
+//! SECONDARY  + epoch context -> fallback namespace
+//!
+//! epoch context = epoch | policy | WOTS+C parameters | roster digest | app namespace
+//! ```
 //!
 //! With `TreeLayout<4096, 5>`, each signer registers 4,096 roots and has
 //! 131,072 slots. A W512 attestation carries 324 signature bytes plus a tag
@@ -50,12 +57,12 @@ use crate::{
     types::Epoch,
 };
 use commonware_codec::Encode;
-use commonware_cryptography::{Digest, Hasher as _, PublicKey, Signer};
+use commonware_cryptography::{Digest, Hasher, PublicKey, Signer};
 use commonware_cryptography_wots_c::{
     Variant,
     consensus::{self, EpochConfig},
 };
-use commonware_utils::{ordered::BiMap, union_unique};
+use commonware_utils::ordered::BiMap;
 pub use light::{FallbackProof, LightVerifier, Prover};
 pub use proof::{Certificate, Proof};
 pub use scheme::Scheme;
@@ -74,42 +81,40 @@ mod stateless {
     );
 
     impl<P: commonware_utils::Array, K: Key> Scheme<P, K> {
-        pub(super) const fn keys(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
+        pub(super) const fn roster(&self) -> &commonware_utils::ordered::BiMap<P, K::PublicKey> {
             &self.generic.participants
         }
     }
 }
 
-const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK";
-const KEYS_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_FALLBACK_KEYS";
-const FALLBACK_SUFFIX: &[u8] = b"fallback";
+const ROSTER_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK_ROSTER";
+const PRIMARY_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK_PRIMARY";
+const SECONDARY_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK_SECONDARY";
 
-/// The fallback key commitment follows the same identity order as the WOTS+C roots.
-fn key_commitment<V: Variant, P: PublicKey, F: PublicKey>(keys: &BiMap<P, F>) -> [u8; 32] {
-    V::Hasher::hash(&[KEYS_DOMAIN, &keys.encode()]).into()
+fn roster_commitment<H: Hasher>(roster: &BiMap<impl PublicKey, impl PublicKey>) -> H::Digest {
+    H::hash(&[ROSTER_DOMAIN, &roster.encode()])
 }
 
 // Bind the signing namespace to the two-slot schedule.
 const ASSIGNED: u8 = 0;
 
-// Hash the epoch context once to keep the prefix short on every vote.
-// The suffix separates fallback signatures from WOTS+C votes for the same epoch.
+// Only the application namespace has variable length, so it comes last.
 fn namespaces<V: Variant, E: EpochConfig>(
     base: &[u8],
     epoch: Epoch,
-    keys: &[u8; 32],
-) -> ([u8; 32], Vec<u8>) {
-    let wots: [u8; 32] = V::Hasher::hash(&[
-        DOMAIN,
-        &epoch.get().to_be_bytes(),
-        &[ASSIGNED],
-        &consensus::parameters::<V, E>(),
-        keys,
-        base,
-    ])
-    .into();
-    let fallback = union_unique(&wots, FALLBACK_SUFFIX);
-    (wots, fallback)
+    roster: &V::Digest,
+) -> (V::Digest, V::Digest) {
+    let derive = |domain: &[u8]| {
+        V::Hasher::hash(&[
+            domain,
+            &epoch.get().to_be_bytes(),
+            &[ASSIGNED],
+            &consensus::parameters::<V, E>(),
+            roster,
+            base,
+        ])
+    };
+    (derive(PRIMARY_DOMAIN), derive(SECONDARY_DOMAIN))
 }
 
 #[derive(Clone, Copy)]

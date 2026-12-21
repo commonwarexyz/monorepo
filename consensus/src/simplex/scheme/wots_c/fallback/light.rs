@@ -1,7 +1,7 @@
 //! A checkpoint authenticates the WOTS+C tree and the fallback keys in the same order.
 //! Only a fallback certificate carries the fallback roster.
 
-use super::{Certificate, Proof, Route, Scheme, key_commitment, namespaces};
+use super::{Certificate, Proof, Route, Scheme, namespaces, roster_commitment};
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
     types::Epoch,
@@ -27,7 +27,7 @@ use std::{fmt::Debug, marker::PhantomData};
 /// Fallback votes and the ordered keys authenticated by the checkpoint.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct FallbackProof<P: PublicKey, F: PublicKey> {
-    keys: BiMap<P, F>,
+    roster: BiMap<P, F>,
     certificate: individual::Certificate<F::Signature>,
 }
 
@@ -40,14 +40,14 @@ impl<P: PublicKey, F: PublicKey> FallbackProof<P, F> {
 
 impl<P: PublicKey, F: PublicKey> Write for FallbackProof<P, F> {
     fn write(&self, buf: &mut impl BufMut) {
-        self.keys.write(buf);
+        self.roster.write(buf);
         self.certificate.write(buf);
     }
 }
 
 impl<P: PublicKey, F: PublicKey> EncodeSize for FallbackProof<P, F> {
     fn encode_size(&self) -> usize {
-        self.keys.encode_size() + self.certificate.encode_size()
+        self.roster.encode_size() + self.certificate.encode_size()
     }
 }
 
@@ -55,9 +55,12 @@ impl<P: PublicKey, F: PublicKey> Read for FallbackProof<P, F> {
     type Cfg = usize;
 
     fn read_cfg(buf: &mut impl Buf, max: &usize) -> Result<Self, Error> {
-        let keys = BiMap::read_cfg(buf, &((..=*max).into(), (), ()))?;
+        let roster = BiMap::read_cfg(buf, &((..=*max).into(), (), ()))?;
         let certificate = individual::Certificate::read_cfg(buf, max)?;
-        Ok(Self { keys, certificate })
+        Ok(Self {
+            roster,
+            certificate,
+        })
     }
 }
 
@@ -70,7 +73,7 @@ where
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
-            keys: u.arbitrary()?,
+            roster: u.arbitrary()?,
             certificate: u.arbitrary()?,
         })
     }
@@ -82,7 +85,7 @@ type LightCertificate<P, V, E, F> =
 /// Produces light proofs for any signed view in the epoch.
 pub struct Prover<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> {
     wots: EpochSuperTree<P, V, E>,
-    keys: BiMap<P, F>,
+    roster: BiMap<P, F>,
 }
 
 impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E, K> {
@@ -90,17 +93,17 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
     pub fn prover(&self, strategy: &impl Strategy) -> Option<Prover<P, V, E, K::PublicKey>> {
         Some(Prover {
             wots: self.wots.epoch_super_tree(strategy)?,
-            keys: self.fallback.keys().clone(),
+            roster: self.fallback.roster().clone(),
         })
     }
 }
 
 impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> {
     /// Authenticate both commitments with the epoch and suites.
-    pub fn checkpoint(&self) -> (EpochCommitment, [u8; 32]) {
+    pub fn checkpoint(&self) -> (EpochCommitment, V::Digest) {
         (
             self.wots.commitment(),
-            key_commitment::<V, _, _>(&self.keys),
+            roster_commitment::<V::Hasher>(&self.roster),
         )
     }
 
@@ -117,7 +120,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> 
             None => None,
         };
         let fallback = certificate.fallback.map(|certificate| FallbackProof {
-            keys: self.keys.clone(),
+            roster: self.roster.clone(),
             certificate,
         });
         Some(Certificate { wots, fallback })
@@ -129,7 +132,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> 
 pub struct LightVerifier<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> {
     epoch: Epoch,
     wots: super::super::LightVerifier<P, V, E>,
-    keys: [u8; 32],
+    roster_digest: V::Digest,
     fallback_ns: Namespace,
     _key: PhantomData<F>,
 }
@@ -140,25 +143,29 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
         subject: Subject<'_, D>,
         proof: &FallbackProof<P, F>,
     ) -> bool {
-        proof.keys.len() == self.certificate_codec_config()
-            && key_commitment::<V, _, _>(&proof.keys) == self.keys
+        proof.roster.len() == self.certificate_codec_config()
+            && roster_commitment::<V::Hasher>(&proof.roster) == self.roster_digest
             && proof
                 .certificate
-                .verify::<N3f1, _>(&proof.keys, &self.fallback_ns, subject)
+                .verify::<N3f1, _>(&proof.roster, &self.fallback_ns, subject)
     }
 
     /// Opens a trusted checkpoint produced by [Prover::checkpoint].
     /// Returns `None` if the tree has fewer than two slots.
-    pub fn new(base: &[u8], epoch: Epoch, checkpoint: (EpochCommitment, [u8; 32])) -> Option<Self> {
+    pub fn new(
+        base: &[u8],
+        epoch: Epoch,
+        checkpoint: (EpochCommitment, V::Digest),
+    ) -> Option<Self> {
         if E::SLOTS < 2 {
             return None;
         }
-        let (commitment, keys) = checkpoint;
-        let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, &keys);
+        let (commitment, roster_digest) = checkpoint;
+        let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, &roster_digest);
         Some(Self {
             epoch,
             wots: super::super::LightVerifier::new(&wots_ns, commitment),
-            keys,
+            roster_digest,
             fallback_ns: Namespace::new(&fallback_ns),
             _key: PhantomData,
         })
