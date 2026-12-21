@@ -34,6 +34,7 @@ use tracing::Span;
 /// The suite these tests run on.
 type Suite = FnDsa;
 
+mod scheduler;
 mod unit;
 
 /// A network plane that never delivers a frame.

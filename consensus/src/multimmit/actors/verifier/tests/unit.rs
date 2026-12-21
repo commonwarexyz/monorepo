@@ -5,7 +5,7 @@ use crate::{
     multimmit::{
         actors::{
             util::WorkerPanicked,
-            verifier::{Config, Fatal, Verifier, actor::deliver, votes::VerifiedVotes},
+            verifier::{Config, Fatal, Message, Verifier, actor::deliver, votes::VerifiedVotes},
             voter::{self, Endpoints},
         },
         machine::{
@@ -85,10 +85,12 @@ fn verification_dispatch_wait_is_observed_when_first_polled() {
         );
         let verification = verifier.verification(
             Sequential,
-            Span::none(),
-            Round::new(committee.config.epoch(), View::new(1)),
-            job,
-            context.current(),
+            Message {
+                issued_at: context.current(),
+                span: Span::none(),
+                round: Round::new(committee.config.epoch(), View::new(1)),
+                job,
+            },
         );
 
         // Submission waits for the first poll, so the wait before it counts as dispatch time.
@@ -171,10 +173,12 @@ fn verification_trace_levels_preserve_round_prerequisites() {
                     let (completion_parent, result) = verifier
                         .verification(
                             Sequential,
-                            root.clone(),
-                            Round::new(committee.config.epoch(), View::new(1)),
-                            job,
-                            context.current(),
+                            Message {
+                                issued_at: context.current(),
+                                span: root.clone(),
+                                round: Round::new(committee.config.epoch(), View::new(1)),
+                                job,
+                            },
                         )
                         .await;
                     assert!(

@@ -4,7 +4,8 @@ use super::{
     Config, Mailbox,
     mailbox::Message,
     metrics::{Metrics as ActorMetrics, VerificationKind},
-    verify::{verify, verify_many},
+    scheduler::{Dispatch, Lane, Scheduler},
+    verify::{precheck_da_votes, verify, verify_many},
     votes::VerifiedVotes,
 };
 use crate::{
@@ -13,11 +14,11 @@ use crate::{
             util::{WorkerPanicked, offload},
             voter::{Completed, Completions},
         },
-        machine::{Verdict, VerificationCompletion, VerifyJob},
+        machine::{VerificationCompletion, VerifyJob},
         scheme::{Generic, Scheme},
         types::Artifact,
     },
-    types::{Attributable as _, Round},
+    types::Round,
 };
 use commonware_actor::mailbox;
 use commonware_cryptography::{Digest, Hasher};
@@ -30,41 +31,14 @@ use commonware_runtime::{
 use commonware_utils::{futures::Pool, sync::Mutex};
 use rand::{SeedableRng as _, rngs::StdRng};
 use rand_core::CryptoRng;
-use std::{
-    collections::VecDeque, future::Future, marker::PhantomData, sync::Arc, time::SystemTime,
-};
+use std::{future::Future, marker::PhantomData, sync::Arc};
 use tracing::{Span, debug_span, info_span};
-
-/// Maximum concurrent bulk verification batches before newly arriving bulk jobs coalesce.
-const MAX_BULK_INFLIGHT: usize = 2;
-
-/// Maximum concurrent pure view-message verification batches before newly arriving votes coalesce.
-const MAX_VOTE_INFLIGHT: usize = 1;
-
-/// Maximum artifacts combined into one coalesced verification batch.
-const MAX_COALESCE_ITEMS: usize = 64;
-
-/// Scheduling class of a submitted verification batch.
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum BatchClass {
-    Immediate,
-    Bulk,
-    Vote,
-}
-
-/// One queued verification job waiting to join the next coalesced batch.
-struct PendingJob<S: Scheme, D: Digest> {
-    issued_at: SystemTime,
-    span: Span,
-    round: Round,
-    job: VerifyJob<S, D>,
-}
 
 /// One finished job with the span of the caller that issued it.
 type VerifyResult<S, D> = (Span, Result<VerificationCompletion<S, D>, WorkerPanicked>);
 
-/// One finished batch with its scheduling class and individual job results.
-type VerifyBatchResult<S, D> = (BatchClass, Vec<VerifyResult<S, D>>);
+/// Immediate jobs have no coalescing lane.
+type VerifyBatchResult<S, D> = (Option<Lane>, Vec<VerifyResult<S, D>>);
 
 /// Batches in flight, completed in any order.
 type VerifyResults<S, D> = Pool<'static, VerifyBatchResult<S, D>>;
@@ -111,14 +85,7 @@ where
     verified_votes: Arc<Mutex<VerifiedVotes<S, H::Digest>>>,
     pub(super) strategy: T,
     pub(super) critical_strategy: C,
-    inflight_jobs: usize,
-    active_jobs: usize,
-    bulk_inflight: usize,
-    vote_inflight: usize,
-    pending_bulk: VecDeque<PendingJob<S, H::Digest>>,
-    pending_bulk_items: usize,
-    pending_votes: VecDeque<PendingJob<S, H::Digest>>,
-    pending_vote_items: usize,
+    scheduler: Scheduler<S, H::Digest>,
     mailbox: mailbox::Receiver<Message<S, H::Digest>>,
     jobs: VerifyResults<S, H::Digest>,
     metrics: Arc<ActorMetrics>,
@@ -147,14 +114,7 @@ where
                 scheme: Arc::new(config.scheme),
                 strategy: config.strategy,
                 critical_strategy: config.critical_strategy,
-                inflight_jobs: config.inflight_jobs.get(),
-                active_jobs: 0,
-                bulk_inflight: 0,
-                vote_inflight: 0,
-                pending_bulk: VecDeque::new(),
-                pending_bulk_items: 0,
-                pending_votes: VecDeque::new(),
-                pending_vote_items: 0,
+                scheduler: Scheduler::new(config.inflight_jobs),
                 mailbox: receiver,
                 jobs: VerifyResults::default(),
                 metrics,
@@ -183,231 +143,80 @@ where
         voter: &Completions<S, H::Digest>,
     ) -> Result<(), Fatal> {
         match event {
-            Event::Message(Message::Verify {
-                issued_at,
-                span,
-                round,
-                job,
-            }) => {
-                self.dispatch(voter, span, round, job, issued_at)?;
-                self.drain_ready_messages(voter)?;
-                self.flush_coalesced();
-                Ok(())
-            }
-            Event::Completed((class, completions)) => {
-                self.active_jobs = self.active_jobs.saturating_sub(completions.len());
-                match class {
-                    BatchClass::Immediate => {}
-                    BatchClass::Bulk => {
-                        self.bulk_inflight = self.bulk_inflight.saturating_sub(1);
-                    }
-                    BatchClass::Vote => {
-                        self.vote_inflight = self.vote_inflight.saturating_sub(1);
-                    }
-                }
+            Event::Message(message) => self.dispatch(voter, message)?,
+            Event::Completed((lane, completions)) => {
+                self.scheduler.complete(lane, completions.len());
                 for completion in completions {
                     deliver(voter, completion)?;
                 }
-                self.drain_ready_messages(voter)?;
-                self.flush_coalesced();
-                Ok(())
             }
         }
-    }
 
-    /// Drains already-queued verification messages without blocking so they can join the next
-    /// coalesced batch immediately.
-    fn drain_ready_messages(&mut self, voter: &Completions<S, H::Digest>) -> Result<(), Fatal> {
-        while self.active_jobs < self.inflight_jobs {
-            let Ok(Message::Verify {
-                issued_at,
-                span,
-                round,
-                job,
-            }) = self.mailbox.try_recv()
-            else {
+        // Coalesce only work already available in this turn. Never wait for
+        // a fuller batch when a worker can start.
+        while self.scheduler.has_capacity() {
+            let Ok(message) = self.mailbox.try_recv() else {
                 break;
             };
-            self.dispatch(voter, span, round, job, issued_at)?;
+            self.dispatch(voter, message)?;
         }
-        Ok(())
-    }
-
-    /// Returns whether `job` consists solely of non-conflicting DA votes whose verification is a
-    /// pure structural precheck with zero cryptography.
-    fn is_structural_da_votes(job: &VerifyJob<S, H::Digest>) -> bool {
-        let items = job.items();
-        if items.is_empty() {
-            return false;
-        }
-        for (idx, item) in items.iter().enumerate() {
-            let Artifact::DaVote(vote) = item.artifact() else {
-                return false;
-            };
-            if !item.known().is_empty() {
-                return false;
-            }
-            // Check against earlier items in the same batch for a conflicting header from the same
-            // signer at the same (chain, height).
-            for earlier in &items[..idx] {
-                if let Artifact::DaVote(prev) = earlier.artifact()
-                    && prev.signer() == vote.signer()
-                    && prev.header().chain() == vote.header().chain()
-                    && prev.header().height() == vote.header().height()
-                    && prev.header() != vote.header()
-                {
-                    return false;
+        while let Some((lane, batch)) = self.scheduler.next_batch() {
+            match lane {
+                Lane::Vote => {
+                    let work = self.verification_batch(self.critical_strategy.clone(), lane, batch);
+                    self.jobs.push(work);
+                }
+                Lane::Bulk => {
+                    let work = self.verification_batch(self.strategy.clone(), lane, batch);
+                    self.jobs.push(work);
                 }
             }
         }
-        true
-    }
-
-    /// Returns whether every item in `job` is a pure view message (`Vote`, `NoVote`, or
-    /// `Nullify`) that can safely coalesce with other arriving votes while a vote batch runs.
-    fn is_view_messages_only(job: &VerifyJob<S, H::Digest>) -> bool {
-        !job.items().is_empty()
-            && job.items().iter().all(|item| {
-                matches!(
-                    item.artifact(),
-                    Artifact::Vote(_) | Artifact::NoVote(_) | Artifact::Nullify(_)
-                )
-            })
-    }
-
-    /// Submits one job to the pool its items belong to, queues it for self-clocking batch
-    /// coalescing while an earlier batch is running, or completes structural-only DA-vote jobs
-    /// directly without touching the worker pool or shared vote cache.
-    fn dispatch(
-        &mut self,
-        voter: &Completions<S, H::Digest>,
-        span: Span,
-        round: Round,
-        job: VerifyJob<S, H::Digest>,
-        issued_at: SystemTime,
-    ) -> Result<(), Fatal> {
-        if self.active_jobs >= self.inflight_jobs {
-            return Err(Fatal::JobBound);
-        }
-        if Self::is_structural_da_votes(&job) {
-            self.metrics.batch_size.observe(job.items().len() as f64);
-            let now = self.context.current();
-            self.metrics
-                .verification_dispatch_wait
-                .observe_between(issued_at, now);
-            let verdicts = job
-                .items()
-                .iter()
-                .map(|item| {
-                    let Artifact::DaVote(vote) = item.artifact() else {
-                        unreachable!();
-                    };
-                    Verdict::new(item.ticket(), self.scheme.precheck_da_vote(vote))
-                })
-                .collect();
-            let completion = VerificationCompletion::with_validated(
-                job.issued(),
-                verdicts,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            );
-            return deliver(voter, (span, Ok(completion)));
-        }
-        self.active_jobs += 1;
-        // View-critical proposals and certificates always run immediately on the critical pool.
-        // Pure view-message jobs and bulk data jobs coalesce whenever an earlier batch of the
-        // same class is already running, amortizing batch-verification cryptography without adding
-        // any idle delay or timers.
-        if !job.view_critical() {
-            self.pending_bulk_items += job.items().len();
-            self.pending_bulk.push_back(PendingJob {
-                issued_at,
-                span,
-                round,
-                job,
-            });
-        } else if Self::is_view_messages_only(&job) {
-            self.pending_vote_items += job.items().len();
-            self.pending_votes.push_back(PendingJob {
-                issued_at,
-                span,
-                round,
-                job,
-            });
-        } else {
-            self.metrics.batch_size.observe(job.items().len() as f64);
-            let strategy = self.critical_strategy.clone();
-            let verification = self.verification(strategy, span, round, job, issued_at);
-            self.jobs
-                .push(async move { (BatchClass::Immediate, vec![verification.await]) });
-        }
         Ok(())
     }
 
-    /// Launches coalesced vote and bulk batches whenever a concurrency slot is free or enough
-    /// items have accumulated to fill a full batch.
-    fn flush_coalesced(&mut self) {
-        while !self.pending_votes.is_empty()
-            && (self.vote_inflight < MAX_VOTE_INFLIGHT
-                || (self.pending_vote_items >= 32 && self.vote_inflight < 2))
-        {
-            let batch = Self::take_coalesced(&mut self.pending_votes, &mut self.pending_vote_items);
-            self.vote_inflight += 1;
-            let strategy = self.critical_strategy.clone();
-            let fut = self.verification_batch(strategy, BatchClass::Vote, batch);
-            self.jobs.push(fut);
-        }
-        while !self.pending_bulk.is_empty()
-            && (self.bulk_inflight < MAX_BULK_INFLIGHT
-                || (self.pending_bulk_items >= MAX_COALESCE_ITEMS
-                    && self.bulk_inflight < MAX_BULK_INFLIGHT * 2))
-        {
-            let batch = Self::take_coalesced(&mut self.pending_bulk, &mut self.pending_bulk_items);
-            self.bulk_inflight += 1;
-            let strategy = self.strategy.clone();
-            let fut = self.verification_batch(strategy, BatchClass::Bulk, batch);
-            self.jobs.push(fut);
-        }
-    }
-
-    fn take_coalesced(
-        queue: &mut VecDeque<PendingJob<S, H::Digest>>,
-        pending_items: &mut usize,
-    ) -> Vec<PendingJob<S, H::Digest>> {
-        let mut batch = Vec::new();
-        let mut items = 0usize;
-        while let Some(front) = queue.front() {
-            let next_items = front.job.items().len();
-            if !batch.is_empty() && items + next_items > MAX_COALESCE_ITEMS {
-                break;
+    fn dispatch(
+        &mut self,
+        voter: &Completions<S, H::Digest>,
+        message: Message<S, H::Digest>,
+    ) -> Result<(), Fatal> {
+        match self.scheduler.admit(message).ok_or(Fatal::JobBound)? {
+            Dispatch::Inline(entry) => {
+                self.metrics
+                    .batch_size
+                    .observe(entry.job.items().len() as f64);
+                self.metrics
+                    .verification_dispatch_wait
+                    .observe_between(entry.issued_at, self.context.current());
+                let completion = precheck_da_votes(&self.scheme, &entry.job);
+                deliver(voter, (entry.span, Ok(completion)))?;
             }
-            let job = queue.pop_front().expect("front exists");
-            *pending_items = pending_items.saturating_sub(next_items);
-            items += next_items;
-            batch.push(job);
+            Dispatch::Immediate(entry) => {
+                self.metrics
+                    .batch_size
+                    .observe(entry.job.items().len() as f64);
+                let work = self.verification(self.critical_strategy.clone(), entry);
+                self.jobs.push(async move { (None, vec![work.await]) });
+            }
+            Dispatch::Queued => {}
         }
-        batch
+        Ok(())
     }
 
     fn verification_batch<St: Strategy>(
         &mut self,
         strategy: St,
-        class: BatchClass,
-        mut pending: Vec<PendingJob<S, H::Digest>>,
+        lane: Lane,
+        mut pending: Vec<Message<S, H::Digest>>,
     ) -> impl Future<Output = VerifyBatchResult<S, H::Digest>> + Send + 'static {
         let total_items: usize = pending.iter().map(|entry| entry.job.items().len()).sum();
         self.metrics.batch_size.observe(total_items as f64);
         if pending.len() == 1 {
             let entry = pending.pop().expect("single job");
-            let verification = self.verification(
-                strategy,
-                entry.span,
-                entry.round,
-                entry.job,
-                entry.issued_at,
+            let verification = self.verification(strategy, entry);
+            return futures::future::Either::Left(
+                async move { (Some(lane), vec![verification.await]) },
             );
-            return futures::future::Either::Left(async move { (class, vec![verification.await]) });
         }
         let kind = VerificationKind::of(&pending[0].job);
         let worker = worker_span(&pending[0].span, kind, pending[0].round, &pending[0].job);
@@ -470,7 +279,7 @@ where
                     .map(|span| (span, Err(WorkerPanicked)))
                     .collect(),
             };
-            (class, results)
+            (Some(lane), results)
         })
     }
 
@@ -498,11 +307,14 @@ where
     pub(super) fn verification<St: Strategy>(
         &mut self,
         strategy: St,
-        span: Span,
-        round: Round,
-        job: VerifyJob<S, H::Digest>,
-        issued_at: SystemTime,
+        message: Message<S, H::Digest>,
     ) -> impl Future<Output = VerifyResult<S, H::Digest>> + Send + 'static {
+        let Message {
+            issued_at,
+            span,
+            round,
+            job,
+        } = message;
         let kind = VerificationKind::of(&job);
         let worker = worker_span(&span, kind, round, &job);
         let dispatch = self.metrics.verification_dispatch_wait.clone();

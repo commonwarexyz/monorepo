@@ -187,6 +187,52 @@ where
     valid
 }
 
+/// DA votes can complete inline when there is no evidence to authenticate.
+pub(super) fn structural_da_votes<S: Scheme, D: Digest>(job: &VerifyJob<S, D>) -> bool {
+    let items = job.items();
+    for (index, item) in items.iter().enumerate() {
+        let Artifact::DaVote(vote) = item.artifact() else {
+            return false;
+        };
+        if !item.known().is_empty() {
+            return false;
+        }
+        for previous in &items[..index] {
+            if let Artifact::DaVote(other) = previous.artifact()
+                && conflicting(vote, other)
+            {
+                return false;
+            }
+        }
+    }
+    !items.is_empty()
+}
+
+/// Complete a job classified by [structural_da_votes] on the ingress task.
+pub(super) fn precheck_da_votes<S: Scheme, D: Digest>(
+    scheme: &Generic<S>,
+    job: &VerifyJob<S, D>,
+) -> VerificationCompletion<S, D> {
+    let verdicts = job
+        .items()
+        .iter()
+        .map(|item| {
+            let Artifact::DaVote(vote) = item.artifact() else {
+                unreachable!("only structural DA votes can complete inline")
+            };
+            Verdict::new(item.ticket(), scheme.precheck_da_vote(vote))
+        })
+        .collect();
+    VerificationCompletion::new(job.issued(), verdicts)
+}
+
+fn conflicting<S: Scheme, D: Digest>(vote: &DaVote<S, D>, other: &DaVote<S, D>) -> bool {
+    other.signer() == vote.signer()
+        && other.header().chain() == vote.header().chain()
+        && other.header().height() == vote.header().height()
+        && other.header() != vote.header()
+}
+
 /// Returns the signer of `vote` if a conflicting share proves it equivocated.
 ///
 /// A conflicting share has the same signer, chain, and height but another header. Candidates are
@@ -208,14 +254,7 @@ where
         .iter()
         .chain(earlier.iter().map(VerificationItem::shared_artifact))
         .filter_map(|candidate| match candidate.as_ref() {
-            Artifact::DaVote(candidate)
-                if candidate.signer() == vote.signer()
-                    && candidate.header().chain() == vote.header().chain()
-                    && candidate.header().height() == vote.header().height()
-                    && candidate.header() != vote.header() =>
-            {
-                Some(candidate)
-            }
+            Artifact::DaVote(candidate) if conflicting(vote, candidate) => Some(candidate),
             _ => None,
         });
     proves_da_equivocation(vote, prior, |vote| {

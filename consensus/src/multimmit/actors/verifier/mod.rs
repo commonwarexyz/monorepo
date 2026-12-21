@@ -24,6 +24,7 @@ mod actor;
 mod config;
 mod mailbox;
 mod metrics;
+mod scheduler;
 #[cfg(test)]
 mod tests;
 mod verify;

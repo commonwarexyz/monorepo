@@ -885,7 +885,7 @@ fn critical_verification_resumes_in_order_and_stale_completions_keep_live_permit
         assert!(driver.finish_task(held).unwrap());
         driver.schedule_pending_verifications().unwrap();
         for id in [1, 2] {
-            let verifier::Message::Verify { job, .. } = verifier_rx.try_recv().unwrap();
+            let verifier::Message { job, .. } = verifier_rx.try_recv().unwrap();
             assert_eq!(job.issued().id(), JobId::new(id));
         }
         assert!(verifier_rx.try_recv().is_err());
@@ -966,7 +966,7 @@ fn critical_verification_dispatches_under_bulk_permit_saturation() {
         let message = verifier_rx.try_recv().expect(
             "critical verification must reach the verifier while producer permits remain held",
         );
-        let verifier::Message::Verify { span, job, .. } = message;
+        let verifier::Message { span, job, .. } = message;
         span.in_scope(|| info!("verification dispatched"));
         assert!(job.view_critical());
         assert_eq!(job.items().len(), 1);
