@@ -53,7 +53,12 @@
 //! finalization budget); and the reference's unexpected-death check (the
 //! deterministic runtime already propagates any engine task panic into the
 //! run).
+//!
+//! The same episode also runs with every validator on a simulated machine of
+//! its own ([`hosts`]): there Kill and Reload crash the validator's host, and
+//! the runtime tears the writes the crash finds unsynced.
 
+pub(crate) mod hosts;
 pub(crate) mod log;
 pub(crate) mod runner;
 pub(crate) mod schedule;
@@ -67,7 +72,7 @@ pub(crate) mod watch;
 static EPISODE: commonware_utils::sync::Mutex<()> = commonware_utils::sync::Mutex::new(());
 
 /// Holds [`EPISODE`] until the guard drops. Not reentrant: a holder must not
-/// start an episode through `fuzz`.
+/// start an episode through `fuzz` or `fuzz_chaos_hosts`.
 #[cfg(test)]
 pub(crate) fn episode_held() -> commonware_utils::sync::MutexGuard<'static, ()> {
     EPISODE.lock()

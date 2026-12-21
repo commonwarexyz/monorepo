@@ -4531,6 +4531,31 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     }
 }
 
+/// Fuzz the [`Chaos`] episode with every validator on a simulated machine of
+/// its own: Kill and Reload crash the validator's host behind a crash barrier
+/// that cuts its traffic in the simulated network, the runtime keeps all, part
+/// or none of each write the crash finds unsynced under a torn plan drawn per
+/// crash, and Start and Reload restart the host on that storage. The schedule
+/// and every check are those of [`Chaos`]. See `chaos::hosts`.
+pub fn fuzz_chaos_hosts<P: simplex::Simplex>(input: FuzzInput) {
+    install_chaos_panic_hook();
+    let raw_bytes = input.raw_bytes.clone();
+    // Test binaries run chaos episodes on parallel threads, and each writes
+    // the process-global chaos log until the drain below.
+    #[cfg(test)]
+    let _episode = chaos::episode_held();
+    let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| chaos::hosts::run::<P>(input)));
+    match run_result {
+        Ok(()) => {
+            let _ = chaos::log::take();
+        }
+        Err(payload) => {
+            println!("Panicked with raw_bytes: {:?}", raw_bytes);
+            panic::resume_unwind(payload);
+        }
+    }
+}
+
 /// Fuzz the Standard Simplex harness with the append-only recording reporter
 /// and recording automaton.
 ///

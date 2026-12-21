@@ -5,7 +5,8 @@ This note covers the single-node tear primitive
 engine's context stack (`consensus/fuzz/experimental/core/src/lib.rs`,
 `start_validator_engine_with_settings`), and its first driver, the Simplex
 Chaos crash driver of `exp_simplex_cert_mock_chaos`
-(`consensus/fuzz/experimental/simplex/src/chaos/runner.rs`, `Tears`, `enact`).
+(`consensus/fuzz/experimental/simplex/src/chaos/runner.rs`, `Tears` and its
+`Crashes` impl).
 
 ## Decision
 
@@ -371,8 +372,10 @@ Tests in `chaos/runner.rs`:
 - The tear line is logged for every crash, also when nothing was rewritten, and
   printed on standard error with `CONSENSUS_FUZZ_LOG`, so calibration counts
   crashes from a real build. Rejected: logging only tears that rewrote a blob.
-- The tear sits in Chaos's `enact` (Kill and Reload), not in `restart_durable`,
-  which Rollback and Blackout also call; those drivers stay unchanged.
+- The tear sits in Chaos's Kill and Reload (the `kill` and `reload` of
+  `impl Crashes for Tears`; `enact` only dispatches), not in
+  `restart_durable`, which Rollback and Blackout also call; those drivers stay
+  unchanged.
 - Chaos runs its full safety suite at episode end
   (`chaos-audit-at-episode-end.md`) and only the overwritable-state checks at
   each step; the durability check of a restart runs in place, so it reads the
