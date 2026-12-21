@@ -17,10 +17,7 @@
 
 use super::{Config, metrics::Metrics};
 use crate::{
-    journal::{
-        Error as JournalError,
-        contiguous::{Batch, Contiguous},
-    },
+    journal::{Error as JournalError, contiguous::Contiguous},
     merkle::{self, Family, Location, Position, Readable, batch, hasher::Hasher, mem::Mem},
 };
 use commonware_codec::{Encode, EncodeShared};
@@ -30,16 +27,13 @@ use commonware_runtime::{
     AbortOnDrop, Metrics as RuntimeMetrics, ReadOptions, Spawner, telemetry::metrics::GaugeExt as _,
 };
 use commonware_utils::{channel::mpsc, radix::Map};
-use futures::{Stream, StreamExt as _, TryStreamExt as _, pin_mut, stream};
+use futures::{StreamExt as _, TryFutureExt as _, TryStreamExt as _, stream};
 use std::{
     collections::{BTreeMap, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
     sync::Arc,
 };
-
-/// Encoded bytes after which a replay batch ends.
-const REPLAY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Regions filled concurrently by one request.
 const CONCURRENT_FILLS: usize = 8;
@@ -399,6 +393,24 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
             .await
     }
 
+    /// Hash the next prefix of `range`, keeping at most [super::APPLY_BATCH_SIZE] digests.
+    /// Small apply batches share a read so they do not reread the same disk page.
+    pub(crate) async fn read_window(
+        journal: &impl Contiguous,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        hasher: &H,
+    ) -> Result<Vec<H::Digest>, super::Error<F>> {
+        let stop = range
+            .start
+            .saturating_add(super::APPLY_BATCH_SIZE.get())
+            .min(range.end);
+        let mut chunk = Self::new(range.start..stop, hasher.clone(), None);
+        chunk.read(journal, buffer).await?;
+        let (_, digests) = chunk.finish_leaves()?;
+        Ok(digests)
+    }
+
     /// Hash the next operation's encoding into its leaf. The position enters the hash,
     /// and the index selects the output slot.
     #[inline(always)]
@@ -612,6 +624,9 @@ pub(crate) struct Tree<F: Family, D: Digest, S: Strategy> {
     strategy: S,
     /// Read buffer for a replay.
     replay_buffer: NonZeroUsize,
+    /// Leaves added by each replay batch on this tree.
+    #[cfg(test)]
+    pub(super) replay_batch_sizes: Vec<u64>,
 }
 
 impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
@@ -634,6 +649,8 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
             regions: Regions { height },
             strategy: config.strategy.clone(),
             replay_buffer: config.replay_buffer,
+            #[cfg(test)]
+            replay_batch_sizes: Vec::new(),
         };
         tree.update_metrics();
         Ok(tree)
@@ -671,102 +688,73 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         batch_size: NonZeroU64,
     ) -> Result<Self, super::Error<F>>
     where
-        C: Contiguous<Item: EncodeShared>,
+        C: Contiguous,
         H: Hasher<F, Digest = D> + 'static,
     {
         self.check_replay_end(journal, end)?;
 
-        // Each operation is read once, so its pages are not kept in the OS page cache.
-        let stream = journal
-            .replay(
-                *self.leaves()..*end,
-                self.replay_buffer,
-                ReadOptions::DONT_CACHE,
-            )
-            .await?
-            .fuse();
-        pin_mut!(stream);
-        let max_items = usize::try_from(batch_size.get()).unwrap_or(usize::MAX);
-        let mut loc = self.leaves();
-        let mut pending = Vec::new().into_iter();
-        let mut next = Self::read_encoded(&mut stream, &mut pending, loc, max_items).await?;
+        let buffer = self.replay_buffer;
+        let max_items = batch_size.min(super::APPLY_BATCH_SIZE).get() as usize;
 
-        // Read each batch while the previous one hashes.
-        while !next.leaves.is_empty() {
-            loc += next.leaves.len() as u64;
+        // Each read hashes its borrowed operations before releasing the journal buffer.
+        let mut start = *self.leaves();
+        let mut read = async || {
+            if start == *end {
+                return Ok::<_, super::Error<F>>(None);
+            }
+            let digests =
+                ChunkHasher::<F, _>::read_window(journal, start..*end, buffer, hasher).await?;
+            start += digests.len() as u64;
+            Ok(Some(digests))
+        };
+
+        // Hash the next window's leaves while the strategy hashes this one's parents.
+        let mut next = read().await?;
+        while let Some(digests) = next {
             (self, next) = futures::try_join!(
-                self.apply_encoded(hasher, next),
-                Self::read_encoded(&mut stream, &mut pending, loc, max_items),
+                self.apply_digests(hasher, digests, max_items)
+                    .map_err(super::Error::from),
+                read(),
             )?;
-        }
-        if self.leaves() != end {
-            return Err(merkle::Error::DataCorrupted("replay ended before its range").into());
         }
         Ok(self)
     }
 
-    /// Read and encode up to `max_items` leaves from `loc`, ending early once the batch holds
-    /// [REPLAY_BATCH_BYTES] bytes or `stream` ends. `pending` holds items read but not encoded.
-    async fn read_encoded<I: Encode>(
-        stream: &mut (impl Stream<Item = Result<Batch<I>, JournalError>> + Unpin),
-        pending: &mut std::vec::IntoIter<I>,
-        mut loc: Location<F>,
-        max_items: usize,
-    ) -> Result<Encoded<F>, super::Error<F>> {
-        let mut encoded = Encoded::new();
-        while encoded.leaves.len() < max_items && encoded.bytes.len() < REPLAY_BATCH_BYTES {
-            if let Some(item) = pending.next() {
-                encoded.push(F::location_to_position(loc), &item);
-                loc += 1;
-            } else if let Some(batch) = stream.next().await {
-                *pending = batch?.items.into_iter();
-            } else {
-                break;
-            }
-        }
-        Ok(encoded)
-    }
-
-    async fn apply_encoded<H>(
-        self,
-        hasher: &H,
-        encoded: Encoded<F>,
-    ) -> Result<Self, super::Error<F>>
-    where
-        H: Hasher<F, Digest = D> + 'static,
-    {
-        let digests = {
-            let hasher = hasher.clone();
-            self.strategy
-                .spawn(encoded.leaves.len(), move |strategy| {
-                    encoded.hash(&strategy, &hasher)
-                })
-                .await
-        };
-        Ok(self.apply_digests(hasher, digests).await?)
-    }
-
-    /// Append leaves with `digests`, hashing their parents on the strategy.
+    /// Append the leaves in bounded batches without copying their digests.
     async fn apply_digests<H>(
         mut self,
         hasher: &H,
         digests: Vec<D>,
+        max_items: usize,
     ) -> Result<Self, merkle::Error<F>>
     where
         H: Hasher<F, Digest = D> + 'static,
     {
         self.metrics.replayed_leaves.inc_by(digests.len() as u64);
-        let mem = self.view();
-        let hasher = hasher.clone();
-        let batch = self.new_batch();
-        let batch = self
-            .strategy
-            .spawn(digests.len(), move |_| {
-                batch.add_leaf_digests(digests).merkleize(&mem, &hasher)
-            })
-            .await;
-        self = self.apply_batch(&batch)?;
-        self.flush();
+        let mut remaining = digests.into_iter();
+
+        // Each job consumes a prefix and returns the iterator over the remaining leaves.
+        while !remaining.as_slice().is_empty() {
+            let count = remaining.len().min(max_items);
+            let mem = self.view();
+            let hasher = hasher.clone();
+            let batch = self.new_batch();
+            let (batch, rest) = self
+                .strategy
+                .spawn(count, move |_| {
+                    let batch = batch
+                        .add_leaf_digests(remaining.by_ref().take(count))
+                        .merkleize(&mem, &hasher);
+                    (batch, remaining)
+                })
+                .await;
+            #[cfg(test)]
+            self.replay_batch_sizes
+                .push(*batch.leaves() - *self.leaves());
+            self = self.apply_batch(&batch)?;
+            self.flush();
+            remaining = rest;
+        }
         Ok(self)
     }
 
@@ -794,7 +782,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
             Chunk::Leaves { start, .. } if start != *self.leaves() => Err(
                 merkle::Error::DataCorrupted("chunk does not start at the end"),
             ),
-            Chunk::Leaves { digests, .. } => self.apply_digests(hasher, digests).await,
+            Chunk::Leaves { digests, .. } => self.apply_digests(hasher, digests, usize::MAX).await,
         }
     }
 
@@ -1749,28 +1737,28 @@ mod tests {
         holds_populated_levels::<mmb::Family>();
     }
 
-    /// A replay batch holds at most `max_items` items, carrying the rest of a journal batch over.
     #[test]
-    fn read_encoded_splits_journal_batches() {
+    fn replay_window_stops_at_the_digest_limit() {
         deterministic::Runner::default().start(|_| async move {
-            let items = (0..100u64).collect();
-            let mut stream = stream::iter([Ok(Batch { start: 0, items })]);
-            let mut pending = Vec::new().into_iter();
-            let mut read = async |loc, max_items| {
-                Tree::<mmr::Family, D, Sequential>::read_encoded(
-                    &mut stream,
-                    &mut pending,
-                    Location::new(loc),
-                    max_items,
-                )
-                .await
-                .unwrap()
-                .leaves
-                .len()
-            };
-            assert_eq!(read(0, 1).await, 1);
-            assert_eq!(read(1, 1000).await, 99);
-            assert_eq!(read(100, 1000).await, 0);
+            // Leave one item for the next window, even with a tiny I/O buffer.
+            let limit = super::super::APPLY_BATCH_SIZE.get();
+            let ops = Operations::new(limit + 1);
+            let hasher = Standard::<Sha256>::new(Bagging::ForwardFold);
+            let buffer = NonZeroUsize::MIN;
+            let digests =
+                ChunkHasher::<mmr::Family, _>::read_window(&ops, ops.bounds(), buffer, &hasher)
+                    .await
+                    .unwrap();
+            assert_eq!(digests.len() as u64, limit);
+            assert_eq!(ops.reads() as u64, limit);
+
+            // The next read starts at the first untouched position.
+            let tail =
+                ChunkHasher::<mmr::Family, _>::read_window(&ops, limit..limit + 1, buffer, &hasher)
+                    .await
+                    .unwrap();
+            assert_eq!(tail.len(), 1);
+            assert!(ops.reads.iter().all(|n| n.load(Ordering::Relaxed) == 1));
         });
     }
 
