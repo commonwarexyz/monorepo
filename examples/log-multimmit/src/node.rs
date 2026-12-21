@@ -14,7 +14,7 @@ use commonware_consensus::{
     multimmit::{self, Engine, Planes, types::CodecConfig},
     types::Participant,
 };
-use commonware_cryptography::{ChaCha20Poly1305, Sha256, ed25519, sha256::Digest};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Sha256, ed25519, sha256::Digest};
 use commonware_macros::select;
 use commonware_p2p::{
     Manager as _,
@@ -154,13 +154,14 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     let validators = Set::try_from(committee.identities.clone()).expect("participants are unique");
     let max_peers_per_set = authenticated::peer_set_limit(&validators, &identity);
     let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-        Identity::new(identity.clone()).with(committee.network_keys[index].clone(), sake::X25519),
+        Identity::new(identity.clone())
+            .with::<Blake3>(committee.network_keys[index].clone(), sake::X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
     ));
-    let legacy =
-        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
-    let suite = legacy.suite(&());
+    let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+    let suite = keyed.suite(&());
     let bootstrappers = config
         .network
         .bootstrappers
@@ -191,7 +192,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         MAILBOX_SIZE,
     );
     let (mut network, mut oracle) = discovery::Network::new(context.child("network"), p2p);
-    oracle.track(0, legacy.peers(validators));
+    oracle.track(0, keyed.peers(validators));
     let quota = Quota::per_second(CHANNEL_RATE);
     let data = network.register(DATA_CHANNEL, quota);
     let consensus = network.register(CONSENSUS_CHANNEL, quota);
