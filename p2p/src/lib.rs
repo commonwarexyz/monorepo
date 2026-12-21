@@ -154,8 +154,7 @@ stability_scope!(BETA {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum SendError {
         /// The submission has at least one recipient and all are over quota. The time is the
-        /// latest retry time among them. If the sender reroutes the message, the limit applies
-        /// to the recipients it selects.
+        /// latest retry time among them.
         #[error("all recipients are rate-limited (latest retry time {0:?})")]
         Limited(SystemTime),
         /// The sender declined the submission.

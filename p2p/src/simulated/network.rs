@@ -77,8 +77,8 @@ pub enum SplitOrigin {
 }
 
 /// Selects which of the requested peers receive a message from a [SplitOrigin].
-/// Peers that were not requested or are over quota cannot receive it. Returning `None` drops the
-/// message.
+/// The sender ignores peers outside the request and peers over quota. Returning `None` rejects the
+/// send before the quota check.
 pub trait SplitForwarder<N: Array>:
     Fn(SplitOrigin, &Recipients<N>, &IoBuf) -> Option<Recipients<N>> + Send + Sync + Clone + 'static
 {
@@ -1017,9 +1017,9 @@ impl<N: Array, E: Clock> Sender<N, E> {
 
     /// Split this [Sender] into a [SplitOrigin::Primary] and [SplitOrigin::Secondary] sender.
     ///
-    /// The two halves share quota. A send charges and returns the requested peers with quota. The
-    /// forwarder can drop any of those deliveries. If it drops all of them, the send is rejected
-    /// and charges no one.
+    /// Both halves share quota. An accepted send charges and returns every requested peer
+    /// with quota, even if the forwarder drops some deliveries. If the forwarder drops them
+    /// all, the sender rejects the message without charging anyone.
     pub fn split_with<F: SplitForwarder<N>>(
         self,
         forwarder: F,
@@ -1101,8 +1101,8 @@ impl<N: Array, E: Clock, F: SplitForwarder<N>> crate::Sender for SplitSender<N, 
             return Err(SendError::Rejected);
         };
 
-        // The forwarder only drops deliveries. Sending to its selection directly could reach
-        // peers that were not requested or are over quota.
+        // The forwarder only drops deliveries. Sending to `selected` directly could add
+        // unrequested peers and would check and charge `selected` instead of `recipients`.
         self.inner
             .limited_sender
             .submit(recipients, Some(&selected), message, priority)
@@ -1975,7 +1975,7 @@ mod tests {
         });
     }
 
-    /// A split sender charges the requested recipients unless its forwarder drops every delivery.
+    /// A split sender charges both requested peers even when the forwarder keeps only one.
     #[test]
     fn test_split_sender_charges_requested_recipients() {
         let executor = deterministic::Runner::default();
@@ -2041,7 +2041,7 @@ mod tests {
                 Err(SendError::Rejected)
             );
 
-            // The forwarder selects peer_a, which this send did not request, so nothing is sent
+            // The forwarder cannot add peer_a to a send addressed only to peer_b
             assert_eq!(
                 twin_primary_sender.try_send(Recipients::One(peer_b.clone()), b"added", false),
                 Err(SendError::Rejected)
@@ -2056,7 +2056,7 @@ mod tests {
             assert_eq!(sender, twin);
             assert_eq!(payload, b"forwarded");
 
-            // Both peers were charged
+            // The secondary sees both charges
             for peer in [peer_a, peer_b] {
                 assert!(
                     twin_secondary_sender

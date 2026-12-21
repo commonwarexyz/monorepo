@@ -189,9 +189,9 @@ where
         Self { sender, state }
     }
 
-    /// Sends like [`Sender::try_send`]. If `selected` is given, the wrapped sender gets only the
-    /// recipients with quota that `selected` contains. An accepted send still charges and returns
-    /// every recipient with quota. Returns [`SendError::Rejected`] if `selected` contains none.
+    /// Checks quota for the requested peers. If `selected` filters out all remaining peers,
+    /// returns [`SendError::Rejected`]. Otherwise, the wrapped sender gets only the peers
+    /// that remain. An accepted send charges and returns every requested peer with quota.
     pub(crate) fn submit(
         &mut self,
         recipients: Recipients<S::Name>,
