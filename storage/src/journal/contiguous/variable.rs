@@ -4348,6 +4348,40 @@ mod tests {
     }
 
     #[test]
+    fn recovery_propagates_a_failed_offset_read() {
+        deterministic::Runner::default().start(|context| async move {
+            // Both frames fit in the in-memory tail. Their two offsets fill a 16-byte page.
+            let cfg = initialization_cfg("offset-read", 8);
+            let journal = Journal::init(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+            let (journal, _) = journal.append_many(Many::Flat(&[7u8, 9])).await.unwrap();
+            drop(journal.sync().await.unwrap());
+
+            // Open the blobs before injecting the fault. With the cache cold, inspecting
+            // them again needs just one read for the last acknowledged offset.
+            let recovery = Recovery::<_, u8>::open(context.child("open"), cfg.clone(), None)
+                .await
+                .unwrap();
+            cfg.page_cache.clear();
+            context.storage().set_read_rate(Some(probability!(1.0)));
+            assert!(matches!(
+                recovery.inspect(u64::MAX).await,
+                Err(Error::Runtime(commonware_runtime::Error::Io(_)))
+            ));
+
+            // A fresh open must recover both acknowledged frames.
+            context.storage().set_read_rate(None);
+            let journal = Journal::<_, u8>::init(context.child("retry"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(journal.bounds(), 0..2);
+            assert_eq!(journal.read(0).await.unwrap(), 7);
+            assert_eq!(journal.read(1).await.unwrap(), 9);
+        });
+    }
+
+    #[test]
     fn test_initialization_decodes_each_recovery_frame_once() {
         for (cap, watermark, expected) in [
             (None, 13, 1),
