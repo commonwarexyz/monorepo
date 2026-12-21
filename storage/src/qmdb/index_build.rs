@@ -143,7 +143,7 @@ struct Layout {
     partition_of: fn(&[u8]) -> usize,
     /// Partitions per bucket: bucket = `partition_of(key) / per_bucket`.
     per_bucket: usize,
-    /// The first replayed location.
+    /// The first location eligible for indexing. Hashing can start earlier.
     floor: u64,
     /// Bytes of a record's tagged location.
     loc_bytes: usize,
@@ -930,12 +930,10 @@ impl<T: Send + 'static> Drop for Tasks<T> {
 ///
 /// Every task has ended when this returns, whatever it returns. A failure, or a scan that stops
 /// the build, aborts the tasks still replaying.
-#[allow(clippy::too_many_arguments)]
 async fn route_chunks<F, E, C, R, S>(
     context: &E,
     log: &Arc<C>,
     scan: &S,
-    floor: u64,
     end: u64,
     tasks: usize,
     init_buffer: NonZeroUsize,
@@ -944,12 +942,12 @@ async fn route_chunks<F, E, C, R, S>(
 where
     F: Family,
     E: Spawner + crate::Context,
-    C: Contiguous<Item: Operation<F>> + 'static,
+    C: Contiguous + 'static,
     R: Send + 'static,
     S: Scan<F, C>,
 {
     // A decoder beyond the number of chunks would have nothing to replay.
-    let chunks: Vec<_> = scan.chunks(floor, end, tasks).collect();
+    let chunks: Vec<_> = scan.chunks(buckets.layout.floor, end, tasks).collect();
     let decoders = tasks.min(chunks.len());
     if decoders <= 1 {
         for chunk in chunks {
@@ -1152,17 +1150,7 @@ where
 
     // Fill the buckets. The scan has seen every chunk once this returns, so it is released before
     // the buckets are sorted.
-    let routed = route_chunks(
-        &context,
-        log,
-        &scan,
-        floor,
-        end,
-        tasks,
-        init_buffer,
-        &shared,
-    )
-    .await?;
+    let routed = route_chunks(&context, log, &scan, end, tasks, init_buffer, &shared).await?;
     drop(scan);
     if !routed {
         // The scan reports why it stopped the build, and its caller discards the result.
