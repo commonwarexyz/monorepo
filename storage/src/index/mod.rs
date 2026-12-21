@@ -44,7 +44,7 @@ pub(crate) const PROBE_CHUNK: usize = 64;
 /// # Usage
 ///
 /// - Must call `next()` before `update()`, `insert()`, or `delete()` to establish a valid position.
-/// - Once `next()` returns `None`, only `insert()` can be called.
+/// - After `next()` returns `None`, `insert()` can append values but cannot restart iteration.
 /// - The cursor mutates the chain of values in place. If the sole element is deleted, dropping the
 ///   cursor removes the map entry.
 ///
@@ -65,7 +65,8 @@ pub trait Cursor: Send + Sync {
     /// exhausted. It is safe to call `next()` even after it returns `None`.
     fn next(&mut self) -> Option<&Self::Value>;
 
-    /// Inserts a new value at the current position.
+    /// Inserts a value immediately after the current one. After `next()` returns `None`,
+    /// appends the value to the end of the chain.
     fn insert(&mut self, value: Self::Value);
 
     /// Deletes the current value, adjusting the chain structure.

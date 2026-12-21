@@ -26,7 +26,7 @@ pub use reservation::Reservation;
 #[derive(Clone, Debug)]
 pub struct Config<N: Array, S> {
     pub myself: Myself<N, S>,
-    /// The suite each tracked peer set registers for each of its names, by set index, legacy
+    /// The suite each tracked peer set registers for each of its names, by set index, keyed
     /// sets included. Shared with the peer actors, which read it to verify the records of a
     /// named gossip message under the suites of its set.
     pub known: KnownSuites<N, S>,

@@ -12,6 +12,7 @@ members = [
     "codec",
     "codec/macros",
     "coding",
+    "coding/reed-solomon",
     "collector",
     "conformance",
     "conformance/macros",
@@ -50,6 +51,7 @@ members = [
     "examples/chat",
     "examples/estimator",
     "examples/log",
+    "examples/multilog",
     "examples/upgrade",
 
     # Fuzz builds
@@ -151,6 +153,7 @@ commonware-clearing = { version = "2026.11.0", path = "clearing" }
 commonware-codec = { version = "2026.11.0", path = "codec", default-features = false }
 commonware-codec-macros = { version = "2026.11.0", path = "codec/macros" }
 commonware-coding = { version = "2026.11.0", path = "coding" }
+commonware-coding-reed-solomon = { version = "2026.11.0", path = "coding/reed-solomon", default-features = false }
 commonware-collector = { version = "2026.11.0", path = "collector" }
 commonware-conformance = { version = "2026.11.0", path = "conformance" }
 commonware-conformance-macros = { version = "2026.11.0", path = "conformance/macros" }
@@ -335,6 +338,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.chacha20poly1305]
+opt-level = 3
+
+[profile.test.package.commonware-coding-reed-solomon]
 opt-level = 3
 
 [profile.test.package.commonware-cryptography]

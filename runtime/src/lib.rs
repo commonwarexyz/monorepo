@@ -244,6 +244,13 @@ stability_scope!(BETA {
         Io(Arc<IoError>),
     }
 
+    impl Error {
+        /// A closed resource or an aborted wait can leave the operation's outcome unknown.
+        pub const fn is_closed_or_aborted(&self) -> bool {
+            matches!(self, Self::Closed | Self::Aborted)
+        }
+    }
+
     impl From<IoError> for Error {
         fn from(err: IoError) -> Self {
             Self::Io(Arc::new(err))
@@ -711,21 +718,19 @@ stability_scope!(BETA {
     ///
     /// # Names
     ///
-    /// Partition names must be non-empty and contain only ASCII alphanumeric
-    /// characters, dashes (`-`), or underscores (`_`). An empty partition name or one
-    /// containing other characters (e.g., `/`, `.`, spaces) returns
-    /// [Error::PartitionNameInvalid], which takes precedence over the length and
-    /// empty-blob-name checks below when a request violates both. On case-insensitive
-    /// filesystems, partition names that differ only by letter case must not both
-    /// be used.
+    /// Partition names must be non-empty and contain only ASCII alphanumeric characters,
+    /// dashes (`-`), or underscores (`_`). An empty name or one containing other characters
+    /// returns [Error::PartitionNameInvalid]. On case-insensitive filesystems, partition names
+    /// that differ only by letter case must not both be used.
     ///
     /// Blob names are non-empty byte strings. Passing `None` to [Storage::remove] removes the
     /// entire partition.
     ///
-    /// A partition name can have at most 255 bytes and a blob name at most 127 bytes. Partition
-    /// syntax is checked first, returning [Error::PartitionNameInvalid]. An open, remove, or scan
-    /// given an empty blob name or a name beyond these limits returns [Error::Io] with
-    /// [std::io::ErrorKind::InvalidInput] before changing the namespace.
+    /// A partition name can have at most 255 bytes and a blob name at most 127 bytes. An open,
+    /// remove, or scan given an empty blob name or an overlong name returns [Error::Io] with
+    /// [std::io::ErrorKind::InvalidInput] before changing the namespace. For each partition,
+    /// [Error::PartitionNameInvalid] takes precedence over length errors in its name or the
+    /// blob name.
     ///
     /// An open that fails while creating a blob can leave an empty partition or a blob file
     /// visible to [Storage::scan] behind.
@@ -886,9 +891,10 @@ stability_scope!(BETA {
         /// partition and removes nothing. It completes with `after`'s result, so it acts as a
         /// barrier for that lineage.
         ///
-        /// A batch naming an invalid partition (see Partition Names) fails at submission. Its
-        /// [Removal] reports [Error::PartitionNameInvalid] without waiting for `after`, and no
-        /// blob of the batch is removed.
+        /// Submission checks each `(partition, name)` pair in order. For the first invalid pair,
+        /// [Removal] reports [Error::PartitionNameInvalid] for invalid partition syntax or
+        /// `Error::Io` with `InvalidInput` for an empty blob name or an overlong name. The batch
+        /// fails without waiting for `after` or removing any blobs.
         ///
         /// # Ordering
         ///
@@ -917,14 +923,15 @@ stability_scope!(BETA {
         ///
         /// # Lineage
         ///
-        /// When `after` is given, the batch waits for it before removing anything, removes nothing
-        /// unless it completed successfully, and otherwise fails with its error. `after` may come
-        /// from batches submitted through this or another storage instance, but the batches it
-        /// covers must not depend on this one. While `after` is pending, this batch waits, and
-        /// later directory operations through this instance may wait behind it.
+        /// After validating the names, the batch waits for `after` if supplied. If `after` fails,
+        /// the batch returns its error without removing anything. Later directory operations
+        /// through this instance may wait behind the batch.
         ///
-        /// The default implementation checks every partition name, waits for `after`, then
-        /// removes each blob with [Self::remove] before returning a finished [Removal].
+        /// `after` may come from this or another storage instance. The batches it covers must
+        /// not depend on this one.
+        ///
+        /// The default implementation validates the names, waits for `after`, then removes each
+        /// blob with [Self::remove] before returning a finished [Removal].
         // Submission returns a separately awaitable completion.
         #[allow(clippy::async_yields_async)]
         fn start_remove_many(
@@ -1421,6 +1428,15 @@ mod tests {
         task::{Context as TContext, Poll, Waker},
     };
     use utils::reschedule;
+
+    #[test]
+    fn test_closed_or_aborted() {
+        assert!(Error::Closed.is_closed_or_aborted());
+        assert!(Error::Aborted.is_closed_or_aborted());
+        assert!(!Error::Exited.is_closed_or_aborted());
+        assert!(!Error::Timeout.is_closed_or_aborted());
+        assert!(!Error::WriteFailed.is_closed_or_aborted());
+    }
 
     #[test]
     fn test_blob_version() {

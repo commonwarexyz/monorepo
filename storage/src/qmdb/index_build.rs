@@ -1,10 +1,9 @@
 //! Rebuild key indexes and activity bitmaps from the operations log.
 //!
 //! A build has two phases. It first replays the log, writing a small record for every keyed
-//! operation into the bucket that owns the key's partition. It then sorts each bucket by key and
-//! location, which puts the operations of one key side by side with the newest last, and loads
-//! the keys whose newest operation is not a delete. A build holds the record of every keyed
-//! operation above the floor in memory until its bucket is sorted.
+//! operation into the bucket that owns the key's partition. It then sorts each bucket by key
+//! and loads the newest operation for each key unless it is a delete. A build holds the record
+//! of every keyed operation above the floor in memory until its bucket is sorted.
 //!
 //! The tasks that replay the log can also hash its operations for the journal's Merkle structure,
 //! so that initialization reads the log once.
@@ -20,9 +19,12 @@ use crate::{
         contiguous::Contiguous,
     },
     merkle::{self, Family, Location, hasher::Hasher as MerkleHasher},
-    qmdb::operation::Operation,
+    qmdb::{
+        any::operation::{Operation as AnyOperation, Update, read_key_prefix},
+        operation::KeyConfig,
+    },
 };
-use commonware_codec::Encode;
+use commonware_codec::{Copying, Read};
 use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner, reschedule};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
@@ -33,7 +35,7 @@ use core::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use futures::{StreamExt as _, pin_mut, stream::FuturesUnordered};
+use futures::{StreamExt as _, stream::FuturesUnordered};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Operations per chunk of the log that a build task replays at a time, unless the journal
@@ -97,6 +99,10 @@ const CHUNK_BYTES: usize = 4 << 10;
 #[cfg(test)]
 const CHUNK_BYTES: usize = 64;
 
+/// Live keys between prefetching a bitmap word and setting its bit. Adjacent keys can be
+/// far apart in the log, so the sorter works on other keys while the word reaches the cache.
+const BITMAP_PREFETCH_DISTANCE: usize = 16;
+
 /// Where an operation sits in the replayed log and whether it deletes its key: the operation's
 /// offset from the floor shifted left by one, with the low bit set for a delete. The tagged
 /// locations of one key order as its operations do, oldest first.
@@ -137,7 +143,7 @@ struct Layout {
     partition_of: fn(&[u8]) -> usize,
     /// Partitions per bucket: bucket = `partition_of(key) / per_bucket`.
     per_bucket: usize,
-    /// The first replayed location.
+    /// The first location eligible for indexing. Hashing can start earlier.
     floor: u64,
     /// Bytes of a record's tagged location.
     loc_bytes: usize,
@@ -182,11 +188,20 @@ impl Layout {
 
     /// Read the record at `at` in `data`. Returns its tagged location, where its key starts and
     /// the key's length. The next record follows the key.
+    #[inline(always)]
     fn decode(&self, data: &[u8], at: usize) -> (Tagged, usize, usize) {
         let (len, at) = Self::key_len(data, at);
-        let mut tagged = [0u8; 8];
-        tagged[..self.loc_bytes].copy_from_slice(&data[at..at + self.loc_bytes]);
-        (Tagged(u64::from_le_bytes(tagged)), at + self.loc_bytes, len)
+
+        // Load one word when it fits. Bytes past the tag can belong to the next record.
+        let tagged = data[at..].first_chunk().map_or_else(
+            || {
+                let mut tagged = [0u8; 8];
+                tagged[..self.loc_bytes].copy_from_slice(&data[at..at + self.loc_bytes]);
+                u64::from_le_bytes(tagged)
+            },
+            |bytes| u64::from_le_bytes(*bytes) & (u64::MAX >> (8 * (8 - self.loc_bytes))),
+        );
+        (Tagged(tagged), at + self.loc_bytes, len)
     }
 
     /// Where the key of the record at `at` in `data` starts and ends. The next record follows
@@ -219,6 +234,7 @@ impl Layout {
 }
 
 /// The first eight bytes of `key` as an integer that orders as they do, padded with zeros.
+#[inline(always)]
 fn key_prefix(key: &[u8]) -> u64 {
     if let Some(first) = key.first_chunk() {
         return u64::from_be_bytes(*first);
@@ -235,37 +251,37 @@ struct Record {
     prefix: u64,
     /// The operation's tagged location, which orders a key's operations oldest first.
     tagged: Tagged,
-    /// Where the record starts among the bucket's blocks (see [Record::at]). The key and its
-    /// length are read from there.
-    at: u64,
+    /// Where the record starts in the bucket.
+    at: Address,
 }
 
-impl Record {
-    /// Bits of a record's address that hold its offset in its block. The rest hold the block.
-    const OFFSET_BITS: u32 = 40;
+/// A piece holds at most [CHUNK_BYTES] bytes or a single larger record at offset zero.
+/// Only the offset within the piece needs to fit alongside its index.
+///
+/// ```text
+/// | piece index (52 bits) | byte offset in piece (12 bits) |
+/// ```
+#[derive(Clone, Copy)]
+struct Address(u64);
 
-    /// The address of the record at `offset` in the bucket's `block`th block.
-    fn at(block: usize, offset: usize) -> u64 {
-        let (block, offset) = (block as u64, offset as u64);
+impl Address {
+    const OFFSET_BITS: u32 = 12;
+
+    fn new(piece: usize, offset: usize) -> Self {
+        const { assert!(CHUNK_BYTES <= 1 << Self::OFFSET_BITS) };
+        let (piece, offset) = (piece as u64, offset as u64);
         assert!(
-            block >> (u64::BITS - Self::OFFSET_BITS) == 0 && offset >> Self::OFFSET_BITS == 0,
+            piece >> (u64::BITS - Self::OFFSET_BITS) == 0 && offset >> Self::OFFSET_BITS == 0,
             "bucket too large to sort"
         );
-        (block << Self::OFFSET_BITS) | offset
+        Self((piece << Self::OFFSET_BITS) | offset)
     }
 
-    /// The block and the offset in it of the record at `at`.
-    const fn place(at: u64) -> (usize, usize) {
-        (
-            (at >> Self::OFFSET_BITS) as usize,
-            (at & ((1 << Self::OFFSET_BITS) - 1)) as usize,
-        )
-    }
-
-    /// The record's key in `blocks`, the blocks of its bucket.
-    fn key<'a>(&self, blocks: &'a [Vec<u8>], layout: Layout) -> &'a [u8] {
-        let (block, offset) = Self::place(self.at);
-        layout.key(&blocks[block], offset)
+    /// Recover the block and its full-width byte offset.
+    const fn resolve(self, pieces: &[Piece]) -> (usize, usize) {
+        let piece = &pieces[(self.0 >> Self::OFFSET_BITS) as usize];
+        let offset = (self.0 & ((1 << Self::OFFSET_BITS) - 1)) as usize;
+        (piece.block, piece.start + offset)
     }
 }
 
@@ -279,47 +295,60 @@ struct Piece {
     count: usize,
 }
 
-/// Fill `records` with the newest record of each key among those that `pieces`, the pieces of one
-/// group, hold in `blocks`, in ascending key order.
-fn sort_group(blocks: &[Vec<u8>], pieces: &[Piece], layout: Layout, records: &mut Vec<Record>) {
+/// Visit each key's newest operation in ascending key order.
+fn sort_group(
+    blocks: &[Vec<u8>],
+    pieces: &[Piece],
+    group: Range<usize>,
+    layout: Layout,
+    records: &mut Vec<Record>,
+    mut visit: impl FnMut(Record),
+) {
+    // A partition can span groups, so pending addresses use bucket-wide piece indices.
     records.clear();
-    let count: usize = pieces.iter().map(|piece| piece.count).sum();
+    let count: usize = pieces[group.clone()].iter().map(|piece| piece.count).sum();
     records.reserve(count);
-    for piece in pieces {
-        let block = &blocks[piece.block];
-        let mut at = piece.start;
-        while at < piece.end {
-            let (tagged, key_at, key_len) = layout.decode(block, at);
+    for i in group {
+        let piece = &pieces[i];
+        let data = &blocks[piece.block][piece.start..piece.end];
+        let mut at = 0;
+        while at < data.len() {
+            let (tagged, key_at, key_len) = layout.decode(data, at);
             records.push(Record {
-                prefix: key_prefix(&block[key_at..key_at + key_len]),
+                prefix: key_prefix(&data[key_at..key_at + key_len]),
                 tagged,
-                at: Record::at(piece.block, at),
+                at: Address::new(i, at),
             });
             at = key_at + key_len;
         }
     }
 
-    // Operations of one key end up adjacent, oldest first. Keys are compared in full, so keys
-    // that share a translated key stay apart.
-    let key = |record: &Record| record.key(blocks, layout);
-    records.sort_unstable_by(|a, b| {
-        a.prefix
-            .cmp(&b.prefix)
-            .then_with(|| key(a).cmp(key(b)))
-            .then_with(|| a.tagged.cmp(&b.tagged))
-    });
-    let mut kept = 0;
-    for i in 0..records.len() {
-        let record = records[i];
-        let newest = records
-            .get(i + 1)
-            .is_none_or(|next| next.prefix != record.prefix || key(next) != key(&record));
-        if newest {
-            records[kept] = record;
-            kept += 1;
+    // Sort by the cached prefix. Only ties need the full keys.
+    records.sort_unstable_by_key(|record| record.prefix);
+    let key = |record: &Record| {
+        let (block, offset) = record.at.resolve(pieces);
+        layout.key(&blocks[block], offset)
+    };
+    let newest = |writes: &[Record]| *writes.iter().max_by_key(|record| record.tagged).unwrap();
+    for tied in records.chunk_by_mut(|a, b| a.prefix == b.prefix) {
+        if tied.len() == 1 {
+            visit(tied[0]);
+            continue;
+        }
+
+        // Repeated writes to one key need no further sorting.
+        let first = key(&tied[0]);
+        if tied[1..].iter().all(|record| key(record) == first) {
+            visit(newest(tied));
+            continue;
+        }
+
+        // Full keys distinguish shared prefixes and short keys padded with zeros.
+        tied.sort_unstable_by_key(key);
+        for writes in tied.chunk_by(|a, b| key(a) == key(b)) {
+            visit(newest(writes));
         }
     }
-    records.truncate(kept);
 }
 
 /// How a bucket's records are split into groups by key. A key belongs to the group at its prefix
@@ -381,11 +410,10 @@ struct Sorter {
     counts: Vec<usize>,
     /// The pieces of the bucket being sorted.
     pieces: Vec<Piece>,
-    /// The kept records of the group being sorted (see [sort_group]).
+    /// Scratch space for the records of one group.
     records: Vec<Record>,
-    /// The addresses (see [Record::at]) of the survivors of one partition that wait to be loaded
-    /// into it.
-    pending: Vec<u64>,
+    /// Addresses of the surviving records waiting to be loaded into one partition.
+    pending: Vec<Address>,
 }
 
 impl Sorter {
@@ -489,39 +517,50 @@ impl Sorter {
         } = self;
         let mut partition = None;
         let mut survivors = 0;
+        let mut start = 0;
         for group in pieces.chunk_by(|a, b| a.group == b.group) {
-            sort_group(&blocks, group, layout, records);
-            for record in records.iter().filter(|record| !record.tagged.is_delete()) {
+            let end = start + group.len();
+            sort_group(&blocks, pieces, start..end, layout, records, |record| {
+                if record.tagged.is_delete() {
+                    return;
+                }
+
                 // Survivors are distinct keys in ascending order, and a partition's keys are
                 // contiguous in that order but can span groups, so a partition is loaded once a
                 // key of the next one arrives. A key's partition depends only on its first eight
                 // bytes, which the prefix holds, followed by zeros when the key is shorter.
                 let of = (layout.partition_of)(&record.prefix.to_be_bytes());
                 if partition != Some(of) {
-                    load_pending::<F, _>(index, &blocks, pending, layout);
+                    load_pending::<F, _>(index, &blocks, pieces, pending, layout);
                     partition = Some(of);
                 }
                 activate(record.tagged.offset());
                 pending.push(record.at);
                 survivors += 1;
-            }
+            });
+            start = end;
         }
-        load_pending::<F, _>(index, &blocks, pending, layout);
+        load_pending::<F, _>(index, &blocks, pieces, pending, layout);
 
         // A bucket larger than planned can leave these larger than the next bucket needs.
         records.clear();
         records.shrink_to(4 * GROUP_BYTES / layout.record_bytes);
         pieces.clear();
         pieces.shrink_to(4 * BUCKET_BYTES as usize / CHUNK_BYTES);
-        pending.shrink_to(GROUP_BYTES / size_of::<u64>());
+        pending.shrink_to(GROUP_BYTES / size_of::<Address>());
         survivors
     }
 }
 
 /// Load the survivors that `pending` addresses in `blocks`, which share a partition, into
 /// `index`, and clear them.
-fn load_pending<F, R>(index: &mut R, blocks: &[Vec<u8>], pending: &mut Vec<u64>, layout: Layout)
-where
+fn load_pending<F, R>(
+    index: &mut R,
+    blocks: &[Vec<u8>],
+    pieces: &[Piece],
+    pending: &mut Vec<Address>,
+    layout: Layout,
+) where
     F: Family,
     R: PartitionRange<Value = Location<F>>,
 {
@@ -529,7 +568,7 @@ where
         return;
     }
     index.load(pending.iter().map(|&at| {
-        let (block, offset) = Record::place(at);
+        let (block, offset) = at.resolve(pieces);
         let block = &blocks[block];
         let (tagged, key_at, key_len) = layout.decode(block, offset);
         (
@@ -647,49 +686,15 @@ impl<R> Buckets<R> {
     }
 }
 
-/// What a build's decoder does with each operation of its chunk besides routing it.
-trait ChunkVisitor<F: Family, Item>: Send + 'static {
-    /// The chunk's result, passed on in position order once the chunk is routed.
+/// A build routes keyed operations at or above the floor. A hashing build also
+/// replays earlier operations from the journal's boundary to rebuild the root.
+trait Scan<F: Family>: Send + Sync {
+    /// Work owned by one decoder.
+    type Work: Send + 'static;
+    /// The result passed on in position order after routing.
     type Output: Send + 'static;
 
-    /// See the chunk's next operation, in position order.
-    fn visit(&mut self, item: &Item);
-
-    /// The chunk's result, once every operation in it has been visited.
-    fn finish(self) -> Result<Self::Output, merkle::Error<F>>;
-}
-
-impl<F: Family, Item> ChunkVisitor<F, Item> for () {
-    type Output = ();
-
-    fn visit(&mut self, _: &Item) {}
-
-    fn finish(self) -> Result<(), merkle::Error<F>> {
-        Ok(())
-    }
-}
-
-impl<F: Family, H: MerkleHasher<F> + 'static, Item: Encode> ChunkVisitor<F, Item>
-    for ChunkHasher<F, H>
-{
-    type Output = Chunk<F, H::Digest>;
-
-    fn visit(&mut self, item: &Item) {
-        Self::push(self, item);
-    }
-
-    fn finish(self) -> Result<Self::Output, merkle::Error<F>> {
-        Self::finish(self)
-    }
-}
-
-/// The operations a build decodes, and what its decoders do with them besides routing those at
-/// or after the floor. They do nothing more, or hash them for the journal's Merkle structure.
-trait Scan<F: Family, Item>: Send + Sync {
-    type Visitor: ChunkVisitor<F, Item>;
-
-    /// The chunks to decode, in position order, for a build from `floor` to `end` on `tasks`
-    /// tasks.
+    /// The chunks to replay in position order for a build from `floor` to `end` on `tasks` tasks.
     fn chunks(
         &self,
         floor: u64,
@@ -697,22 +702,26 @@ trait Scan<F: Family, Item>: Send + Sync {
         tasks: usize,
     ) -> impl Iterator<Item = Range<u64>> + Send + 'static;
 
-    /// The visitor of `chunk`, one of [Self::chunks], that its decoder calls.
-    fn visitor(&self, chunk: Range<u64>) -> Self::Visitor;
+    /// Allocate per-chunk state only when a decoder is ready for it.
+    fn prepare(&self, chunk: Range<u64>) -> Self::Work;
+
+    /// Visit every encoding in order, including those below the index floor.
+    fn visit(work: &mut Self::Work, encoded: &[u8]);
+
+    /// Complete the chunk on the decoder that replayed it.
+    fn finish(work: Self::Work) -> Result<Self::Output, merkle::Error<F>>;
 
     /// Pass a routed chunk's result on. Chunks are passed on in position order. Returns false to
     /// stop the build.
-    fn send(
-        &self,
-        output: <Self::Visitor as ChunkVisitor<F, Item>>::Output,
-    ) -> impl Future<Output = bool> + Send;
+    fn send(&self, output: Self::Output) -> impl Future<Output = bool> + Send;
 }
 
-/// A build that only routes, decoding from the floor.
+/// An index build starts at the floor and reads only the keys it routes.
 struct IndexOnly;
 
-impl<F: Family, Item> Scan<F, Item> for IndexOnly {
-    type Visitor = ();
+impl<F: Family> Scan<F> for IndexOnly {
+    type Work = ();
+    type Output = ();
 
     // Chunks exist to spread the replay over tasks. A replay reads ahead of the operations it
     // yields, so a build on one task replays the range as one chunk and reads none of it twice.
@@ -733,7 +742,13 @@ impl<F: Family, Item> Scan<F, Item> for IndexOnly {
         })
     }
 
-    fn visitor(&self, _: Range<u64>) {}
+    fn prepare(&self, _: Range<u64>) {}
+
+    fn visit(_: &mut (), _: &[u8]) {}
+
+    fn finish(_: ()) -> Result<(), merkle::Error<F>> {
+        Ok(())
+    }
 
     async fn send(&self, _: ()) -> bool {
         true
@@ -741,8 +756,13 @@ impl<F: Family, Item> Scan<F, Item> for IndexOnly {
 }
 
 /// A build that also hashes every operation from the journal's boundary, in the journal's chunks.
-impl<F: Family, H: MerkleHasher<F> + 'static, Item: Encode> Scan<F, Item> for LeafSink<F, H> {
-    type Visitor = ChunkHasher<F, H>;
+impl<F, H> Scan<F> for LeafSink<F, H>
+where
+    F: Family,
+    H: MerkleHasher<F> + 'static,
+{
+    type Work = ChunkHasher<F, H>;
+    type Output = Chunk<F, H::Digest>;
 
     // Starts at the journal's pruning boundary, which initialization keeps at or before the floor.
     fn chunks(
@@ -754,68 +774,77 @@ impl<F: Family, H: MerkleHasher<F> + 'static, Item: Encode> Scan<F, Item> for Le
         Self::chunks(self)
     }
 
-    fn visitor(&self, chunk: Range<u64>) -> ChunkHasher<F, H> {
+    fn prepare(&self, chunk: Range<u64>) -> Self::Work {
         self.chunk_hasher(chunk)
     }
 
-    async fn send(&self, chunk: Chunk<F, H::Digest>) -> bool {
+    fn visit(hasher: &mut Self::Work, encoded: &[u8]) {
+        hasher.push_encoded(encoded);
+    }
+
+    fn finish(hasher: Self::Work) -> Result<Self::Output, merkle::Error<F>> {
+        hasher.finish()
+    }
+
+    async fn send(&self, chunk: Self::Output) -> bool {
         Self::send(self, chunk).await
     }
 }
 
-/// Replay `chunk` of the log, appending the record of every keyed operation at or after the floor
-/// to the bucket that owns its key. `visitor` sees every replayed operation, including those
-/// before the floor.
-async fn route<F, C, R, V>(
+/// Route the records of one chunk to the buckets that own their keys.
+async fn route<F, C, R, S, U>(
     log: &C,
     chunk: Range<u64>,
+    mut work: S::Work,
     init_buffer: NonZeroUsize,
     buckets: &Buckets<R>,
-    visitor: &mut V,
-) -> Result<(), Error<F>>
+) -> Result<S::Output, Error<F>>
 where
     F: Family,
-    C: Contiguous<Item: Operation<F>>,
+    C: Contiguous<Item = AnyOperation<F, U>>,
     R: Send,
-    V: ChunkVisitor<F, C::Item>,
+    S: Scan<F>,
+    U: Update,
+    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
     let layout = buckets.layout;
     let mut staged = buckets.stage();
 
-    // Init reads every operation once, so the replayed pages are not kept in the OS page cache.
-    let stream = log
-        .replay(chunk, init_buffer, ReadOptions::DONT_CACHE)
-        .await?;
-    pin_mut!(stream);
-    while let Some(batch) = stream.next().await {
-        let batch = batch?;
-
-        // Borrow each operation where the decoder wrote it, rather than moving it out of the batch.
-        for (loc, op) in (batch.start..).zip(&batch.items) {
-            visitor.visit(op);
-            if loc < layout.floor {
-                continue;
+    // Each pass reads the log in order, so its pages need no cache space.
+    log.replay_encoded(
+        chunk,
+        init_buffer,
+        ReadOptions::DONT_CACHE,
+        |loc, bytes, cfg| {
+            S::visit(&mut work, bytes);
+            if loc >= layout.floor
+                && let Some((delete, key)) =
+                    read_key_prefix::<U::Key>(&mut Copying(bytes), cfg.key_config())?
+            {
+                // Route the bytes a lookup probes the index with. A key's index bytes can
+                // differ from its journal encoding.
+                let key = key.as_ref();
+                let bucket = (layout.partition_of)(key) / layout.per_bucket;
+                let stage = &mut staged[bucket];
+                stage.push(layout, key, layout.tag(loc, delete));
+                if stage.records.len() >= STAGE_BYTES {
+                    buckets.append(bucket, stage);
+                }
             }
-            let Some(key) = op.key() else { continue };
-            debug_assert_eq!(op.is_update(), !op.is_delete());
+            Ok(())
+        },
+    )
+    .await?;
+    let output = S::finish(work)?;
 
-            // The bytes a lookup probes the index with.
-            let key: &[u8] = key.as_ref();
-            let bucket = (layout.partition_of)(key) / layout.per_bucket;
-            let stage = &mut staged[bucket];
-            stage.push(layout, key, layout.tag(loc, op.is_delete()));
-            if stage.records.len() >= STAGE_BYTES {
-                buckets.append(bucket, stage);
-            }
-        }
-    }
+    // Flush the last partial stage of each bucket.
     for (bucket, stage) in staged.iter_mut().enumerate() {
         if !stage.records.is_empty() {
             buckets.append(bucket, stage);
         }
     }
     buckets.unstage(staged);
-    Ok(())
+    Ok(output)
 }
 
 /// The tasks of a build that are still running. Dropping them aborts each one.
@@ -862,12 +891,10 @@ impl<T: Send + 'static> Drop for Tasks<T> {
 ///
 /// Every task has ended when this returns, whatever it returns. A failure, or a scan that stops
 /// the build, aborts the tasks still replaying.
-#[allow(clippy::too_many_arguments)]
-async fn route_chunks<F, E, C, R, S>(
+async fn route_chunks<F, E, C, R, S, U>(
     context: &E,
     log: &Arc<C>,
     scan: &S,
-    floor: u64,
     end: u64,
     tasks: usize,
     init_buffer: NonZeroUsize,
@@ -876,18 +903,20 @@ async fn route_chunks<F, E, C, R, S>(
 where
     F: Family,
     E: Spawner + crate::Context,
-    C: Contiguous<Item: Operation<F>> + 'static,
+    C: Contiguous<Item = AnyOperation<F, U>> + 'static,
     R: Send + 'static,
-    S: Scan<F, C::Item>,
+    S: Scan<F>,
+    U: Update,
+    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
     // A decoder beyond the number of chunks would have nothing to replay.
-    let chunks: Vec<_> = scan.chunks(floor, end, tasks).collect();
+    let chunks: Vec<_> = scan.chunks(buckets.layout.floor, end, tasks).collect();
     let decoders = tasks.min(chunks.len());
     if decoders <= 1 {
         for chunk in chunks {
-            let mut visitor = scan.visitor(chunk.clone());
-            route(&**log, chunk, init_buffer, buckets, &mut visitor).await?;
-            if !scan.send(visitor.finish()?).await {
+            let work = scan.prepare(chunk.clone());
+            let output = route::<F, C, R, S, U>(log, chunk, work, init_buffer, buckets).await?;
+            if !scan.send(output).await {
                 return Ok(false);
             }
         }
@@ -909,15 +938,17 @@ where
                 let Some((index, chunk)) = chunks.next() else {
                     break;
                 };
-                let mut visitor = scan.visitor(chunk.clone());
+                let work = scan.prepare(chunk.clone());
                 let (log, buckets) = (log.clone(), buckets.clone());
                 let decoder =
                     context
                         .child("index_decoder")
                         .dedicated()
                         .spawn(move |_| async move {
-                            route(&*log, chunk, init_buffer, &buckets, &mut visitor).await?;
-                            Ok::<_, Error<F>>((index, visitor.finish()?))
+                            let output =
+                                route::<F, C, R, S, U>(&log, chunk, work, init_buffer, &buckets)
+                                    .await?;
+                            Ok::<_, Error<F>>((index, output))
                         });
                 running.0.push(decoder);
                 started += 1;
@@ -943,11 +974,9 @@ where
     routed
 }
 
-/// Capacity (in bytes) of a bucket's first block: its share of `bytes` across `count` of
-/// `partitions` partitions plus a sixteenth for uneven shares, capped at [BUCKET_BYTES] plus the
-/// same sixteenth. Larger buckets grow in [BLOCK_BYTES] blocks, which bounds speculative
-/// reservations on commit-heavy or single-bucket builds and keeps block offsets within
-/// [Record::OFFSET_BITS].
+/// The first block's capacity is the bucket's share of `bytes`, capped at [BUCKET_BYTES],
+/// plus a sixteenth for uneven shares. This bounds speculative reservations on commit-heavy
+/// or single-bucket builds. Later blocks can exceed [BLOCK_BYTES] to fit whole records.
 fn first_block_bytes(bytes: u64, count: usize, partitions: usize) -> usize {
     let share = u128::from(bytes) * count as u128 / partitions as u128;
     let cap = u128::from(BUCKET_BYTES) + u128::from(BUCKET_BYTES) / 16;
@@ -976,9 +1005,23 @@ where
         if bucket >= buckets.buckets.len() {
             return (filled, active_keys);
         }
+
+        // Prefetch each live key's word as the oldest pending bit is set.
         let (mut range, records) = buckets.take(bucket);
-        active_keys +=
-            sorter.sort_bucket::<F, _>(&mut range, records, layout, |offset| active.set(offset));
+        let mut pending = [None; BITMAP_PREFETCH_DISTANCE];
+        let mut slot = 0;
+        active_keys += sorter.sort_bucket::<F, _>(&mut range, records, layout, |offset| {
+            active.prefetch(offset);
+            if let Some(bit) = pending[slot].replace(offset) {
+                active.set(bit);
+            }
+            slot = (slot + 1) % pending.len();
+        });
+
+        // Set the last bits before yielding, even for a short bucket.
+        for bit in pending.into_iter().flatten() {
+            active.set(bit);
+        }
         filled.push(range);
         if bucket + 1 >= buckets.buckets.len() {
             return (filled, active_keys);
@@ -1004,7 +1047,7 @@ where
 /// `scan` chooses the chunks of the first phase and sees each one's operations (see [Scan]). If
 /// it stops the build, nothing is sorted and the result is unspecified.
 #[allow(clippy::too_many_arguments)]
-async fn build<F, E, C, I, S>(
+async fn build<F, E, C, I, S, U>(
     index: &mut I,
     context: E,
     inactivity_floor_loc: Location<F>,
@@ -1016,9 +1059,11 @@ async fn build<F, E, C, I, S>(
 where
     F: Family,
     E: Spawner + crate::Context,
-    C: Contiguous<Item: Operation<F>> + 'static,
+    C: Contiguous<Item = AnyOperation<F, U>> + 'static,
     I: Partitioned + Index<Value = Location<F>>,
-    S: Scan<F, C::Item>,
+    S: Scan<F>,
+    U: Update,
+    AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
 {
     let floor = *inactivity_floor_loc;
     let end = log.bounds().end;
@@ -1030,7 +1075,7 @@ where
     let loc_bytes = (u64::BITS - ops.leading_zeros() + 1).div_ceil(8) as usize;
 
     // Size buckets from the key type. The index bytes may be longer or shorter.
-    let record_bytes = 1 + loc_bytes + core::mem::size_of::<<C::Item as Operation<F>>::Key>();
+    let record_bytes = 1 + loc_bytes + core::mem::size_of::<U::Key>();
     let bytes = ops.saturating_mul(record_bytes as u64);
 
     // Split the partitions into buckets of whole partitions, enough of them to bound each
@@ -1071,17 +1116,7 @@ where
 
     // Fill the buckets. The scan has seen every chunk once this returns, so it is released before
     // the buckets are sorted.
-    let routed = route_chunks(
-        &context,
-        log,
-        &scan,
-        floor,
-        end,
-        tasks,
-        init_buffer,
-        &shared,
-    )
-    .await?;
+    let routed = route_chunks(&context, log, &scan, end, tasks, init_buffer, &shared).await?;
     drop(scan);
     if !routed {
         // The scan reports why it stopped the build, and its caller discards the result.
@@ -1167,7 +1202,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     ///
     /// `init_buffer` sizes the replay read buffer (in bytes).
     #[allow(clippy::too_many_arguments)]
-    fn build_index<E, C>(
+    fn build_index<E, C, U>(
         &mut self,
         context: E,
         inactivity_floor_loc: Location<F>,
@@ -1177,7 +1212,9 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     ) -> impl Future<Output = Result<(usize, BitMap), Error<F>>> + Send
     where
         E: Spawner + crate::Context,
-        C: Contiguous<Item: Operation<F>> + 'static,
+        U: Update,
+        AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
+        C: Contiguous<Item = AnyOperation<F, U>> + 'static,
     {
         build(
             self,
@@ -1194,7 +1231,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     /// `leaves` and send them to it in order. If `leaves` stops accepting chunks, the journal
     /// reports why and the result is unspecified.
     #[allow(clippy::too_many_arguments)]
-    fn build_index_hashing<E, C, H>(
+    fn build_index_hashing<E, C, H, U>(
         &mut self,
         context: E,
         inactivity_floor_loc: Location<F>,
@@ -1205,7 +1242,9 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     ) -> impl Future<Output = Result<(usize, BitMap), Error<F>>> + Send
     where
         E: Spawner + crate::Context,
-        C: Contiguous<Item: Operation<F> + Encode> + 'static,
+        U: Update,
+        AnyOperation<F, U>: Read<Cfg: KeyConfig<U::Key>>,
+        C: Contiguous<Item = AnyOperation<F, U>> + 'static,
         H: MerkleHasher<F> + 'static,
     {
         build(
@@ -1231,64 +1270,22 @@ mod tests {
         index::{Factory, ordered, partitioned, unordered},
         journal::{Error as JournalError, contiguous::Batch},
         merkle::mmr,
-        qmdb::operation::{Committable, Key},
+        qmdb::{
+            any::unordered::{Update as Unordered, variable},
+            operation::{Committable, Key},
+        },
         translator::{EightCap, OneCap},
     };
-    use commonware_codec::{Buf, FixedSize, Read, Write, util::ensure_zeros};
+    use bytes::Bytes;
+    use commonware_codec::{Buf, Encode as _, FixedSize, Read, Write, util::ensure_zeros};
     use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
     use core::{borrow::Borrow, ops::Range, time::Duration};
-    use futures::{
-        Stream,
-        future::{pending, ready},
-        stream,
-    };
+    use futures::{Stream, future::pending, pin_mut, stream};
     use rand::RngExt as _;
     use std::collections::HashMap;
 
-    /// An operation of a log held in memory.
-    #[derive(Clone)]
-    enum TestOp<K = Vec<u8>> {
-        Update(K),
-        Delete(K),
-        Commit,
-    }
-
-    impl<K> Committable<mmr::Family> for TestOp<K> {
-        fn inactivity_floor(&self) -> Option<Location<mmr::Family>> {
-            matches!(self, Self::Commit).then(|| Location::new(0))
-        }
-
-        fn initial_commit() -> Self {
-            Self::Commit
-        }
-    }
-
-    impl<K: Key> Operation<mmr::Family> for TestOp<K> {
-        type Key = K;
-
-        fn key(&self) -> Option<&K> {
-            match self {
-                Self::Update(key) | Self::Delete(key) => Some(key),
-                Self::Commit => None,
-            }
-        }
-
-        fn into_key(self) -> Option<K> {
-            match self {
-                Self::Update(key) | Self::Delete(key) => Some(key),
-                Self::Commit => None,
-            }
-        }
-
-        fn is_update(&self) -> bool {
-            matches!(self, Self::Update(_))
-        }
-
-        fn is_delete(&self) -> bool {
-            matches!(self, Self::Delete(_))
-        }
-    }
+    type TestOp<K = Vec<u8>> = variable::Operation<mmr::Family, K, u8>;
 
     /// How the replays of a [MemoryLog] end.
     #[derive(Clone, Copy)]
@@ -1301,18 +1298,25 @@ mod tests {
         FailedAtStart,
     }
 
-    /// A log held in memory, replayed a few operations at a time, that records the range of each
-    /// replay.
-    struct MemoryLog<K = Vec<u8>> {
+    /// The index builder needs only bounds and encoded replay. Other reads fail the test.
+    struct MemoryLog<K: Key = Vec<u8>> {
         ops: Vec<TestOp<K>>,
+        cfg: (K::Cfg, ()),
         ending: Ending,
         replayed: Mutex<Vec<Range<u64>>>,
     }
 
-    impl<K> MemoryLog<K> {
-        fn new(ops: Vec<TestOp<K>>, ending: Ending) -> Self {
+    impl MemoryLog {
+        fn new(ops: Vec<TestOp>, ending: Ending) -> Self {
+            Self::with_config(ops, ((..).into(), ()), ending)
+        }
+    }
+
+    impl<K: Key> MemoryLog<K> {
+        fn with_config(ops: Vec<TestOp<K>>, key_cfg: K::Cfg, ending: Ending) -> Self {
             Self {
                 ops,
+                cfg: (key_cfg, ()),
                 ending,
                 replayed: Mutex::new(Vec::new()),
             }
@@ -1326,44 +1330,50 @@ mod tests {
             0..self.ops.len() as u64
         }
 
-        fn read(
-            &self,
-            position: u64,
-        ) -> impl Future<Output = Result<Self::Item, JournalError>> + Send {
-            ready(Ok(self.ops[position as usize].clone()))
+        async fn read(&self, _: u64) -> Result<Self::Item, JournalError> {
+            unreachable!()
         }
 
-        fn read_many(
+        async fn read_many(
             &self,
-            positions: &[impl Borrow<u64> + Sync],
-        ) -> impl Future<Output = Result<Vec<Self::Item>, JournalError>> + Send {
-            ready(Ok(positions
-                .iter()
-                .map(|position| self.ops[*position.borrow() as usize].clone())
-                .collect()))
+            _: &[impl Borrow<u64> + Sync],
+        ) -> Result<Vec<Self::Item>, JournalError> {
+            unreachable!()
         }
 
-        fn try_read_sync(&self, position: u64) -> Option<Self::Item> {
-            self.ops.get(position as usize).cloned()
+        async fn read_many_encoded(
+            &self,
+            _: &[impl Borrow<u64> + Sync],
+        ) -> Result<Vec<Bytes>, JournalError> {
+            unreachable!()
         }
 
-        fn try_read_many_sync(
-            &self,
-            positions: &[impl Borrow<u64> + Sync],
-        ) -> Vec<Option<Self::Item>> {
-            positions
-                .iter()
-                .map(|position| self.try_read_sync(*position.borrow()))
-                .collect()
+        fn try_read_sync(&self, _: u64) -> Option<Self::Item> {
+            unreachable!()
+        }
+
+        fn try_read_many_sync(&self, _: &[impl Borrow<u64> + Sync]) -> Vec<Option<Self::Item>> {
+            unreachable!()
         }
 
         async fn replay(
             &self,
-            range: Range<u64>,
-            _buffer: NonZeroUsize,
-            _read_options: ReadOptions,
+            _: Range<u64>,
+            _: NonZeroUsize,
+            _: ReadOptions,
         ) -> Result<impl Stream<Item = Result<Batch<Self::Item>, JournalError>> + Send, JournalError>
         {
+            Ok(stream::poll_fn(|_| unreachable!()))
+        }
+
+        async fn replay_encoded(
+            &self,
+            range: Range<u64>,
+            _: NonZeroUsize,
+            options: ReadOptions,
+            mut visit: impl FnMut(u64, &[u8], &(K::Cfg, ())) -> Result<(), JournalError> + Send,
+        ) -> Result<(), JournalError> {
+            assert_eq!(options, ReadOptions::DONT_CACHE);
             self.replayed.lock().push(range.clone());
             if !matches!(self.ending, Ending::Complete) {
                 if range.start > 0 {
@@ -1377,18 +1387,12 @@ mod tests {
                     return Err(JournalError::Runtime(RuntimeError::ReadFailed));
                 }
             }
-            let batches: Vec<_> = range
-                .clone()
-                .step_by(5)
-                .map(|start| {
-                    let stop = (start + 5).min(range.end);
-                    Ok(Batch {
-                        start,
-                        items: self.ops[start as usize..stop as usize].to_vec(),
-                    })
-                })
-                .collect();
-            Ok(stream::iter(batches))
+
+            // Lend the same operation encoding and settings as a variable journal.
+            for loc in range {
+                visit(loc, &self.ops[loc as usize].encode(), &self.cfg)?;
+            }
+            Ok(())
         }
     }
 
@@ -1402,33 +1406,18 @@ mod tests {
             log.push(if rng.random_range(0..5) == 0 {
                 TestOp::Delete(key)
             } else {
-                TestOp::Update(key)
+                TestOp::Update(Unordered(key, 0))
             });
             if i % 100 == 99 {
-                log.push(TestOp::Commit);
+                log.push(TestOp::initial_commit());
             }
         }
-        log.push(TestOp::Commit);
+        log.push(TestOp::initial_commit());
         log
     }
 
-    /// The chunks a scan passed on, each with the number of operations its visitor saw.
+    /// The chunks a scan passed on, each with the number of operations it visited.
     type Passed = Arc<Mutex<Vec<(Range<u64>, u64)>>>;
-
-    /// Counts the operations of a chunk.
-    struct Counter(Range<u64>, u64);
-
-    impl<K> ChunkVisitor<mmr::Family, TestOp<K>> for Counter {
-        type Output = (Range<u64>, u64);
-
-        fn visit(&mut self, _: &TestOp<K>) {
-            self.1 += 1;
-        }
-
-        fn finish(self) -> Result<Self::Output, merkle::Error<mmr::Family>> {
-            Ok((self.0, self.1))
-        }
-    }
 
     /// A scan of the whole log in chunks of uneven sizes, as a journal that hashes them chooses
     /// its own. Records each chunk passed on and stops the build at the `limit`th.
@@ -1438,8 +1427,9 @@ mod tests {
         limit: usize,
     }
 
-    impl<K: Key> Scan<mmr::Family, TestOp<K>> for Recorder {
-        type Visitor = Counter;
+    impl Scan<mmr::Family> for Recorder {
+        type Work = (Range<u64>, u64);
+        type Output = (Range<u64>, u64);
 
         fn chunks(
             &self,
@@ -1460,8 +1450,16 @@ mod tests {
                 })
         }
 
-        fn visitor(&self, chunk: Range<u64>) -> Counter {
-            Counter(chunk, 0)
+        fn prepare(&self, chunk: Range<u64>) -> Self::Work {
+            (chunk, 0)
+        }
+
+        fn visit((_, count): &mut Self::Work, _: &[u8]) {
+            *count += 1;
+        }
+
+        fn finish(work: Self::Work) -> Result<Self::Output, merkle::Error<mmr::Family>> {
+            Ok(work)
         }
 
         async fn send(&self, output: (Range<u64>, u64)) -> bool {
@@ -1498,13 +1496,13 @@ mod tests {
         let mut expected = HashMap::new();
         for (loc, op) in log.ops.iter().enumerate().skip(floor as usize) {
             match op {
-                TestOp::Update(key) => {
+                TestOp::Update(Unordered(key, _)) => {
                     expected.insert(key.clone(), loc as u64);
                 }
                 TestOp::Delete(key) => {
                     expected.remove(key);
                 }
-                TestOp::Commit => {}
+                TestOp::Commit(..) => {}
             }
         }
         let end = log.ops.len() as u64;
@@ -1561,14 +1559,18 @@ mod tests {
         );
     }
 
+    fn check_builds(log: Vec<TestOp>) {
+        check_builds_with_config(log, ((..).into(), ()));
+    }
+
     /// Run [check_build] on `log` for every index type, with translators that do and do
     /// not make keys collide, from the start of the log and from part way in, inline and on
     /// several tasks, replaying from the floor and from the start of the log.
-    fn check_builds<K: Key>(log: Vec<TestOp<K>>) {
+    fn check_builds_with_config<K: Key>(log: Vec<TestOp<K>>, key_cfg: K::Cfg) {
         deterministic::Runner::default().start(|context| async move {
             let mut case = 0;
             let floors = [0, log.len() as u64 / 3];
-            let log = Arc::new(MemoryLog::new(log, Ending::Complete));
+            let log = Arc::new(MemoryLog::with_config(log, key_cfg, Ending::Complete));
             let replays = [Replay::Floor, Replay::Log];
             for (floor, replay) in floors.into_iter().flat_map(|f| replays.map(|r| (f, r))) {
                 for tasks in [1, 3] {
@@ -1663,7 +1665,7 @@ mod tests {
         check_builds(crowded_log());
     }
 
-    /// The journal pads each key to four bytes. Only three identify the key in the index.
+    /// Leading padding changes the partition if the router uses the wire bytes as the key.
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     struct PaddedKey([u8; 3]);
 
@@ -1679,8 +1681,8 @@ mod tests {
 
     impl Write for PaddedKey {
         fn write(&self, buf: &mut impl bytes::BufMut) {
-            self.0.write(buf);
             buf.put_u8(0);
+            self.0.write(buf);
         }
     }
 
@@ -1688,20 +1690,22 @@ mod tests {
         type Cfg = ();
 
         fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
-            let key = <[u8; 3]>::read_cfg(buf, &())?;
             ensure_zeros(buf, 1)?;
-            Ok(Self(key))
+            <[u8; 3]>::read_cfg(buf, &()).map(Self)
         }
     }
 
     #[test]
     fn test_build_padded_keys() {
-        check_builds(vec![
-            TestOp::Update(PaddedKey([1, 2, 3])),
-            TestOp::Update(PaddedKey([1, 2, 4])),
-            TestOp::Delete(PaddedKey([1, 2, 3])),
-            TestOp::Commit,
-        ]);
+        check_builds_with_config(
+            vec![
+                TestOp::Update(Unordered(PaddedKey([1, 2, 3]), 0)),
+                TestOp::Update(Unordered(PaddedKey([1, 2, 4]), 0)),
+                TestOp::Delete(PaddedKey([1, 2, 3])),
+                TestOp::initial_commit(),
+            ],
+            (),
+        );
     }
 
     #[test]
@@ -1710,12 +1714,14 @@ mod tests {
             let log: Vec<TestOp<FixedBytes<32>>> = log
                 .into_iter()
                 .map(|op| match op {
-                    TestOp::Update(key) => TestOp::Update(FixedBytes::new(key.try_into().unwrap())),
+                    TestOp::Update(Unordered(key, value)) => {
+                        TestOp::Update(Unordered(FixedBytes::new(key.try_into().unwrap()), value))
+                    }
                     TestOp::Delete(key) => TestOp::Delete(FixedBytes::new(key.try_into().unwrap())),
-                    TestOp::Commit => TestOp::Commit,
+                    TestOp::Commit(metadata, floor) => TestOp::Commit(metadata, floor),
                 })
                 .collect();
-            check_builds(log);
+            check_builds_with_config(log, ());
         }
     }
 
@@ -2001,15 +2007,15 @@ mod tests {
 
     #[test]
     fn test_build_without_keys() {
-        check_builds::<Vec<u8>>(vec![]);
-        check_builds::<Vec<u8>>(vec![TestOp::Commit]);
-        check_builds::<Vec<u8>>(vec![TestOp::Commit; 300]);
+        check_builds(vec![]);
+        check_builds(vec![TestOp::initial_commit()]);
+        check_builds(vec![TestOp::initial_commit(); 300]);
 
         // Task budgets at the top of their range must not overflow.
         deterministic::Runner::default().start(|context| async move {
             for ops in [0, 1] {
-                let log = Arc::new(MemoryLog::<Vec<u8>>::new(
-                    vec![TestOp::Commit; ops],
+                let log = Arc::new(MemoryLog::new(
+                    vec![TestOp::initial_commit(); ops],
                     Ending::Complete,
                 ));
                 for tasks in [usize::MAX / 2, usize::MAX] {
@@ -2038,10 +2044,10 @@ mod tests {
         for i in 0u16..600 {
             let mut key = vec![0u8; 24];
             key[..2].copy_from_slice(&i.to_be_bytes());
-            log.push(TestOp::Update(key.clone()));
+            log.push(TestOp::Update(Unordered(key.clone(), 0)));
             log.push(TestOp::Delete(key));
         }
-        log.push(TestOp::Commit);
+        log.push(TestOp::initial_commit());
         check_builds(log);
     }
 
@@ -2054,6 +2060,26 @@ mod tests {
         loc_bytes: 3,
         record_bytes: 12,
     };
+
+    #[test]
+    fn tag_ignores_bytes_past_its_width() {
+        for loc_bytes in 1..=8 {
+            let layout = Layout {
+                loc_bytes,
+                ..SORTER_LAYOUT
+            };
+            let tag = Tagged(0x1234_5678_9abc_def0 >> (8 * (8 - loc_bytes)));
+            let mut data = Vec::new();
+            layout.encode(&mut data, &[], tag);
+            let end = data.len();
+            assert!(layout.decode(&data, 0).0 == tag);
+
+            // The same empty key now has another record after it.
+            layout.encode(&mut data, &[0xff; 8], tag);
+            let (decoded, key, len) = layout.decode(&data, 0);
+            assert_eq!((decoded.0, key, len), (tag.0, end, 0));
+        }
+    }
 
     /// The blocks of a bucket holding the records of `ops`, each a key and a tagged location,
     /// `per_block` records to a block.
@@ -2114,6 +2140,24 @@ mod tests {
             let prefix = key_prefix(key);
             (min.min(prefix), max.max(prefix))
         })
+    }
+
+    /// A record after an oversized piece can start near the end of an addressable block.
+    #[test]
+    fn test_record_after_oversized_piece() {
+        // Model the final chunk without allocating the preceding key.
+        let start = isize::MAX as usize - CHUNK_BYTES;
+        let piece = Piece {
+            group: 0,
+            block: 3,
+            start,
+            end: start + CHUNK_BYTES,
+            count: 2,
+        };
+
+        // The packed offset only counts bytes from the start of this piece.
+        let at = Address::new(0, 17);
+        assert_eq!(at.resolve(&[piece]), (3, start + 17));
     }
 
     #[test]
@@ -2243,6 +2287,20 @@ mod tests {
     }
 
     #[test]
+    fn test_sorter_breaks_padded_ties() {
+        // The padded prefix is zero for every key. The full lengths distinguish them.
+        let ops = [
+            (vec![0; 17], 10),
+            (vec![0; 8], 9),
+            (vec![], 2),
+            (vec![0; 16], 4),
+            (vec![0; 8], 6),
+            (vec![0; 17], 1),
+        ];
+        check_sorter(&mut Sorter::default(), &ops, prefixes_of(&ops), 3);
+    }
+
+    #[test]
     fn test_sorter_orders_keys_outside_its_span() {
         let mut rng = test_rng();
         let mut ops = Vec::new();
@@ -2281,6 +2339,10 @@ mod tests {
 
     #[test]
     fn test_sorter_memory_is_bounded() {
+        // A pending address and a sort record each have a fixed memory budget.
+        assert_eq!(size_of::<Address>(), 8);
+        assert_eq!(size_of::<Record>(), 24);
+
         // A bucket far larger than planned, every key crowded into one group, leaves the sorter
         // no larger than its bounds once it is sorted.
         let mut rng = test_rng();
@@ -2296,7 +2358,7 @@ mod tests {
         assert!(sorter.chunks.len() <= MAX_GROUPS * CHUNK_BYTES);
         assert!(sorter.records.capacity() <= 4 * GROUP_BYTES / SORTER_LAYOUT.record_bytes);
         assert!(sorter.pieces.capacity() <= 4 * BUCKET_BYTES as usize / CHUNK_BYTES);
-        assert!(sorter.pending.capacity() <= GROUP_BYTES / size_of::<u64>());
+        assert!(sorter.pending.capacity() <= GROUP_BYTES / size_of::<Address>());
     }
 
     /// The loads a test makes into a range of partitions, each with its entries.
@@ -2420,8 +2482,21 @@ mod tests {
         sorter.distribute(&mut blocks, groups, SORTER_LAYOUT);
         sorter.pieces.sort_unstable_by_key(|piece| piece.group);
 
+        // The last byte orders the keys. Each must reach the visitor exactly once.
+        let mut visited = 0;
         let mut records = Vec::new();
-        sort_group(&blocks, &sorter.pieces, SORTER_LAYOUT, &mut records);
+        sort_group(
+            &blocks,
+            &sorter.pieces,
+            0..sorter.pieces.len(),
+            SORTER_LAYOUT,
+            &mut records,
+            |record| {
+                assert_eq!(record.tagged.0, ops[visited].1);
+                visited += 1;
+            },
+        );
+        assert_eq!(visited, ops.len());
         assert_eq!(records.len(), ops.len());
         assert!(
             records.capacity() <= ops.len() * 2,
