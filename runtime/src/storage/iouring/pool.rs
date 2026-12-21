@@ -127,7 +127,10 @@ impl Pool {
         self.submit(move || {
             let _ = send.send(catch_unwind(AssertUnwindSafe(f)));
         })?;
-        result(receive).await
+        match receive.await.map_err(|_| Error::Closed)? {
+            Ok(result) => result,
+            Err(panic) => resume_unwind(panic),
+        }
     }
 
     /// Submit work that has no directory ordering dependency.
@@ -193,16 +196,6 @@ impl Drop for Pool {
         let mut state = self.0.state.lock();
         state.closed = true;
         state.wake_all();
-    }
-}
-
-/// Deliver a filesystem error or propagate a job's panic to its caller.
-pub(super) async fn result<T>(
-    receive: oneshot::Receiver<thread::Result<Result<T, Error>>>,
-) -> Result<T, Error> {
-    match receive.await.map_err(|_| Error::Closed)? {
-        Ok(result) => result,
-        Err(panic) => resume_unwind(panic),
     }
 }
 
@@ -315,6 +308,11 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(10);
 
     impl Pool {
+        /// Whether a directory job currently owns the turn.
+        pub(crate) fn has_turn(&self) -> bool {
+            self.0.state.lock().waiting.is_some()
+        }
+
         /// Occupy a worker until the test releases it.
         pub(crate) async fn pause(&self) -> mpsc::Sender<()> {
             let (send, receive) = oneshot::channel();

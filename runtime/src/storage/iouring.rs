@@ -15,6 +15,8 @@
 //! operations run in submission order. A job owns its arguments and its directory turn, so
 //! dropping the caller or leaving it unpolled never holds up later operations. A reopened
 //! blob waits for its predecessor outside the turn, then submits any necessary flush.
+//! Workers release the turn before waking the caller. Wakers must return promptly,
+//! since blocking a storage thread can delay its next job.
 //!
 //! The pool starts with one ringless worker, grows to at most 32 and retires surplus
 //! workers after 10 seconds idle. Shutdown closes admission and drains accepted work.
@@ -99,7 +101,7 @@ use crate::{
     },
 };
 use commonware_formatting::hex;
-use commonware_utils::{Widen, channel::oneshot};
+use commonware_utils::{Widen, sync::Mutex};
 use futures::{
     FutureExt as _, Stream, StreamExt as _,
     stream::{self, FuturesUnordered},
@@ -108,14 +110,14 @@ use open::Shared;
 use pool::Pool;
 use std::{
     fs::{self, File},
-    future::Future,
+    future::{Future, poll_fn},
     io::{Error as IoError, ErrorKind},
     ops::RangeInclusive,
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 pub(crate) mod open;
@@ -160,6 +162,13 @@ pub struct Storage {
     pending: Arc<Pending>,
 }
 
+/// The job publishes its result or discards an abandoned open within
+/// the directory turn. It wakes the observer only after releasing the turn.
+struct Reply<T> {
+    result: Option<T>,
+    waker: Option<Waker>,
+}
+
 impl Storage {
     /// Create storage and acquire its directory hold.
     pub(crate) fn new(cfg: Config) -> Self {
@@ -198,12 +207,15 @@ impl Storage {
         work: impl FnOnce(&Self, &mut Option<File>) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let storage = self.clone();
-        let (send, receive) = oneshot::channel();
-
+        let reply = Arc::new(Mutex::new(Reply {
+            result: None,
+            waker: None,
+        }));
+        let sender = Arc::downgrade(&reply);
         self.pool.directory(move |turn| {
             let mut unlinked = None;
             let result = catch_unwind(AssertUnwindSafe(|| work(&storage, &mut unlinked)));
-            if let Some(file) = unlinked {
+            let turn = if let Some(file) = unlinked {
                 // Reclamation may take a long time. Release the directory
                 // before closing, but finish the close before returning.
                 turn.release();
@@ -212,12 +224,48 @@ impl Storage {
                 storage.pending.before_close();
 
                 drop(file);
-            }
+                None
+            } else {
+                Some(turn)
+            };
 
-            let _ = send.send(result);
+            let Some(sender) = sender.upgrade() else {
+                drop(result);
+                return;
+            };
+
+            let waker = {
+                let mut slot = sender.lock();
+                slot.result = Some(result);
+                slot.waker.take()
+            };
+
+            // Drop an undeliverable blob before the next job claims its
+            // name. A wake can run arbitrary code, including a new scan.
+            drop(sender);
+            drop(turn);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
         })?;
 
-        pool::result(receive).await
+        let result = poll_fn(|cx| {
+            let waker = cx.waker().clone();
+            let mut slot = reply.lock();
+            if let Some(result) = slot.result.take() {
+                return Poll::Ready(result);
+            }
+
+            let old = slot.waker.replace(waker);
+            drop(slot);
+            drop(old);
+            Poll::Pending
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(panic) => resume_unwind(panic),
+        }
     }
 
     /// Remove a blob or a partition and make the removal durable. The caller holds the
@@ -878,7 +926,7 @@ mod tests {
         },
         storage::{Header, Layout, shared, tests::run_storage_tests},
     };
-    use commonware_utils::{NZU16, NZU32, NZUsize, sync::Mutex};
+    use commonware_utils::{NZU16, NZU32, NZUsize, channel::oneshot};
     use futures::TryStreamExt as _;
     use std::{
         collections::VecDeque,
@@ -894,13 +942,49 @@ mod tests {
             },
         },
         pin::pin,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        task::Wake,
         thread,
         time::Duration,
     };
 
     /// Distinguish temporary directories created within one test process.
     static NEXT_STORAGE_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    /// Waking a directory caller may immediately submit another operation.
+    /// Check the turn inside the waker, before the worker can return.
+    #[test]
+    fn test_directory_notifies_after_releasing_turn() {
+        struct Observer(Arc<Pool>, mpsc::Sender<bool>);
+
+        impl Wake for Observer {
+            fn wake(self: Arc<Self>) {
+                self.1.send(self.0.has_turn()).unwrap();
+            }
+        }
+
+        let (storage, directory) = single_threaded_storage();
+        iouring::Runner::default().start(|_| async {
+            let release = storage.pool.pause().await;
+            let (send, receive) = mpsc::channel();
+            let waker = Waker::from(Arc::new(Observer(storage.pool.clone(), send)));
+            let mut open = pin!(storage.open("p", b"x"));
+            assert!(
+                open.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+
+            release.send(()).unwrap();
+            assert!(!receive.recv_timeout(Duration::from_secs(10)).unwrap());
+            open.await.unwrap();
+        });
+        storage.shutdown();
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     /// A cancelled creation must finish the header and release the logical
     /// open before another operation can claim the name. A second operation
