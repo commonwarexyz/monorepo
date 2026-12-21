@@ -1503,6 +1503,58 @@ mod tests {
         });
     }
 
+    #[test_async]
+    async fn pruned_certificates_miss_without_stopping_the_resolver() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Publish a notarization and a covering nullification in separate sections.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let holder = &participants[0];
+            let ((sender, receiver), mut peers) = serving_network(
+                &context,
+                &participants,
+                holder,
+                Quota::per_second(NZU32!(10)),
+            )
+            .await;
+            let exact = View::new(1);
+            let notarization =
+                Certificate::Notarization(build_notarization(&schemes, &verifier, EPOCH, exact));
+            let nullification = |view| {
+                Certificate::Nullification(build_nullification(&schemes, &verifier, EPOCH, view))
+            };
+            let skipped = nullification(View::new(2));
+            let retained = nullification(View::new(6));
+            let (actor, mut mailbox, journal) =
+                serving_actor(&context, schemes[0].clone(), notarization.clone()).await;
+            let journal = publish(journal, &mut mailbox, skipped.clone()).await;
+            let journal = publish(journal, &mut mailbox, retained.clone()).await;
+            let (voter, _delivered) = mailbox::new(context.child("voter"), NZUsize!(1));
+            let _holder = actor.start(voter::Mailbox::new(voter), sender, receiver);
+
+            // Prove the resolver knows both locations before the voter prunes them.
+            let (tx, rx) = &mut peers[0];
+            let mut check = async |id, view, payload| {
+                tx.send(Recipients::One(holder.clone()), request(id, view), true);
+                assert_eq!(receive(rx).await, Wire { id, payload });
+            };
+            let covered = View::new(3);
+            check(1, exact, Payload::Response(notarization.encode())).await;
+            check(2, covered, Payload::Response(skipped.encode())).await;
+
+            // The journal's view advances before the resolver receives the finalization.
+            let (_journal, pruned) = journal.prune(retained.view().get()).await.unwrap();
+            assert!(pruned);
+            check(3, exact, Payload::Error).await;
+            check(4, covered, Payload::Error).await;
+            check(5, retained.view(), Payload::Response(retained.encode())).await;
+        });
+    }
+
     #[rstest::rstest]
     #[case::closed(false)]
     #[should_panic(expected = "failed to read certificate")]
