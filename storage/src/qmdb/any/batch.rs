@@ -1083,10 +1083,12 @@ where
     ///
     /// For each mutation key, checks the ancestor diffs first (returning the entry's location
     /// for Active entries, skipping Deleted entries). Keys not in the ancestor diffs are looked
-    /// up in the DB index.
+    /// up in the DB index. A parent the database has applied stands in for the ancestors: its
+    /// diff names the locations the index holds for the keys it changed.
     ///
-    /// An ordered delete also needs collision siblings that may link to the deleted key.
-    /// An update already has its successor in the ancestor.
+    /// An ordered delete also needs collision siblings that may link to the deleted key. An ordered
+    /// create of a key the applied parent deleted needs those that may precede it. An update
+    /// already has its successor in the ancestor.
     fn gather_existing_locations<E, C, I, const N: usize>(
         &self,
         mutations: &BTreeMap<U::Key, Option<U::Value>>,
@@ -1101,19 +1103,39 @@ where
         // Extra slack (*3/2) avoids re-allocations when index collisions cause more than one
         // location per key.
         let mut locations = Vec::with_capacity(mutations.len() * 3 / 2);
-        if self.ancestor_diffs.is_empty() {
+
+        // A parent with no unapplied batch in its chain is the database's own state, so the key
+        // index holds exactly its diff's locations for the keys it changed. An empty diff resolves
+        // no key, so the index answers alone.
+        let applied_parent = self
+            .parent
+            .as_ref()
+            .filter(|parent| self.ancestor_diffs.is_empty() && !parent.diff.is_empty())
+            .map(|parent| parent.diff.as_slice());
+        if self.ancestor_diffs.is_empty() && applied_parent.is_none() {
             db.index
                 .get_many(mutations.keys(), |_, loc| locations.push(*loc));
         } else {
             // Keys whose committed locations still matter, each with the one location (if any) to
             // leave out of its own, probed together below.
             let mut probes = Vec::with_capacity(mutations.len());
-            let mut ancestors =
-                DiffCursors::new(self.ancestor_diffs.iter().map(|diff| diff.as_slice()));
+            let mut ancestors = DiffCursors::new(
+                self.ancestor_diffs
+                    .iter()
+                    .map(|diff| diff.as_slice())
+                    .chain(applied_parent),
+            );
             for (key, value) in mutations {
                 match ancestors.resolve(key) {
                     // A later put recreates the key, even if the index still holds an older write.
-                    Some(DiffEntry::Deleted { .. }) => {}
+                    // Pending ancestors hold the neighbors their deletes rewrote. An applied
+                    // parent's are in the index, where an ordered create finds the collision
+                    // siblings that may precede the key.
+                    Some(DiffEntry::Deleted { .. }) => {
+                        if U::SIBLINGS && value.is_some() && applied_parent.is_some() {
+                            probes.push((key, None));
+                        }
+                    }
                     Some(DiffEntry::Active { loc, .. }) => {
                         locations.push(*loc);
                         if U::SIBLINGS && value.is_none() {
@@ -8281,6 +8303,71 @@ pub(crate) mod tests {
             // committed DB.
             let db = db.apply_batch(pending_child).await.unwrap();
             assert_eq!(db.root(), committed_child.root());
+
+            db.destroy().await.unwrap();
+        });
+    }
+
+    /// Re-creating a key its applied parent deleted must find a predecessor that shares the key's
+    /// translated key, whether the child is built on the held parent or on the database.
+    #[test]
+    fn ordered_recreate_key_deleted_by_applied_parent_finds_collision_predecessor() {
+        let runner = deterministic::Runner::default();
+        runner.start(|context| async move {
+            type TestDb = OrderedFixedDb<
+                mmr::Family,
+                deterministic::Context,
+                sha256::Digest,
+                sha256::Digest,
+                Sha256,
+                OneCap,
+                Sequential,
+            >;
+
+            let config = fixed_db_config::<OneCap>("ordered-recreate-applied-parent-collision");
+            let db = TestDb::init(context, config, None).await.unwrap();
+
+            // `prev` and `key` share a translated key. `low` sits in the bucket before theirs.
+            let low = colliding_digest(0x10, 0);
+            let prev = colliding_digest(0xAA, 0);
+            let key = colliding_digest(0xAA, 6);
+
+            let initial = db
+                .new_batch()
+                .write(low, Some(colliding_digest(0xBB, 0)))
+                .write(prev, Some(colliding_digest(0xBB, 1)))
+                .write(key, Some(colliding_digest(0xBB, 2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(initial).await.unwrap();
+            let db = db.commit().await.unwrap();
+
+            // Parent: delete `key`. Apply it and keep holding it.
+            let parent = db
+                .new_batch()
+                .write(key, None)
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(parent.clone()).await.unwrap();
+
+            let held_child = parent
+                .new_batch()
+                .write(key, Some(colliding_digest(0xCC, 2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let database_child = db
+                .new_batch()
+                .write(key, Some(colliding_digest(0xCC, 2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            assert_eq!(held_child.root(), database_child.root());
+
+            let db = db.apply_batch(held_child).await.unwrap();
+            assert_eq!(db.root(), database_child.root());
 
             db.destroy().await.unwrap();
         });
