@@ -19,7 +19,7 @@ use crate::{
         types::{Artifact, Lqc, SignedTransactionBlock},
     },
     types::Epoch,
-    wots_c::{Error, Mailbox, Manifest, Preflight, References},
+    wots_c::{Error, Mailbox, Manifest, Preflight, References, RepairCheck},
 };
 use bytes::Bytes;
 use commonware_codec::{Decode, DecodeExt, ReadExt};
@@ -114,9 +114,15 @@ impl<H: Hasher, S: Suite, N: Suite> Request<'_, H, S, N> {
             if *key != epoch {
                 return None;
             }
-            let pair = <(Bytes, Bytes)>::decode_cfg(value.clone(), &bounds).ok()?;
-            let proof = Lqc::decode_cfg(select(pair), &verifier.codec_config()).ok()?;
-            let refs = verifier.references::<H>(&Artifact::Lqc(proof)).ok()?;
+            let Ok(pair) = <(Bytes, Bytes)>::decode_cfg(value.clone(), &bounds) else {
+                return Some(RepairCheck::Invalid);
+            };
+            let Ok(proof) = Lqc::decode_cfg(select(pair), &verifier.codec_config()) else {
+                return Some(RepairCheck::Invalid);
+            };
+            let Ok(refs) = verifier.references::<H>(&Artifact::Lqc(proof)) else {
+                return Some(RepairCheck::Invalid);
+            };
             mailbox.preflight(source, refs)
         }))
     }

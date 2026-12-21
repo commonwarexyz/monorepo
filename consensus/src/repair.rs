@@ -5,17 +5,42 @@ use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_resolver::{Consumer, Delivery, Outcome, p2p};
 use commonware_runtime::{Clock, Handle, Metrics, Spawner};
 use commonware_utils::{Array, channel::oneshot};
-use futures::future::BoxFuture;
 use rand_core::Rng;
+
+// Simplex shares the resolver setup across stability levels. Only the
+// ALPHA refresh service can produce a dependency check.
+#[cfg(commonware_stability_BETA)]
+type RepairCheck = std::convert::Infallible;
+
+commonware_macros::stability_scope!(ALPHA {
+    use futures::future::BoxFuture;
+
+    /// The result of checking dependencies of a matched response.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum RepairStatus {
+        /// The consumer can verify the response with local material.
+        Ready,
+        /// A dependency is provably invalid. Forward for the consumer's verdict.
+        Invalid,
+        /// Verification still needs material. Retry without penalizing the supplier.
+        Unavailable,
+    }
+
+    /// Work required before a matched response can be delivered.
+    pub enum RepairCheck {
+        /// The response is already provably malformed. Let the consumer attribute it.
+        Invalid,
+        /// A bounded, cancellation-safe check for missing verification material.
+        Pending(BoxFuture<'static, RepairStatus>),
+    }
+});
 
 /// Inspects a matched resolver response for missing verification material.
 ///
 /// Receives the authenticated supplier, requested key and untrusted response.
-/// Return `None` for a warm response or a malformed one that the consumer can
-/// reject immediately. A pending repair must be bounded and cancellation-safe.
-/// Returning `false` retries the fetch without penalizing the supplier.
-pub type Preflight<N, K> =
-    Box<dyn Fn(&N, &K, &Bytes) -> Option<BoxFuture<'static, bool>> + Send + Sync>;
+/// Return `None` for a warm response or an unrelated key. A proven mismatch
+/// takes precedence over missing material in a composite response.
+pub type Preflight<N, K> = Box<dyn Fn(&N, &K, &Bytes) -> Option<RepairCheck> + Send + Sync>;
 
 /// A byte consumer that accepts the resolver's original verdict sender.
 ///
@@ -56,7 +81,7 @@ commonware_macros::stability_scope!(ALPHA {
     }
 
     impl<E, N, C: Repairable> Repair<E, N, C> {
-        /// Wraps a consumer. Only responses with missing dependencies spawn a task.
+        /// Wraps a consumer. Warm responses go directly to the consumer.
         pub fn new(context: E, inner: C, check: Preflight<N, C::Key>) -> Self {
             Self {
                 inner,
@@ -82,7 +107,7 @@ commonware_macros::stability_scope!(ALPHA {
             (peer, bytes): Self::Value,
         ) -> oneshot::Receiver<Outcome> {
             let (context, check) = self.shared.as_ref();
-            let Some(ready) = check(&peer, &delivery.key, &bytes) else {
+            let Some(RepairCheck::Pending(ready)) = check(&peer, &delivery.key, &bytes) else {
                 return self.inner.deliver(delivery, bytes);
             };
             let mut inner = self.inner.clone();
@@ -91,7 +116,7 @@ commonware_macros::stability_scope!(ALPHA {
                 select! {
                     _ = reply.closed() => return,
                     repaired = ready => {
-                        if !repaired {
+                        if repaired == RepairStatus::Unavailable {
                             reply.send_lossy(Outcome::Unresolved);
                             return;
                         }

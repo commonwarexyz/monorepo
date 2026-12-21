@@ -669,10 +669,12 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 if catalog.manifest(id).is_some() {
                     return Ok(self);
                 }
+                // GET names the forest, not the issuer claimed by the artifact.
+                // Authenticate the matching response under its actual owner.
+                // complete() reports a proven mismatch to each waiter.
                 let expected = self.pending.iter().position(|p| {
                     p.peer == peer
                         && p.id == id
-                        && p.issuer == issuer
                         && p.attempts > 0
                         && p.replies.iter().any(|tx| !tx.is_closed())
                 });

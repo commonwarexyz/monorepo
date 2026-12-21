@@ -671,7 +671,10 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
         };
         let exact = multimmit::marshal::Key::Lqc { id };
         assert!(inspect(&peers[0], &wrong, &bytes).is_none());
-        assert!(inspect(&peers[0], &exact, &bytes).unwrap().await);
+        let Some(RepairCheck::Pending(repair)) = inspect(&peers[0], &exact, &bytes) else {
+            panic!("a cold exact proof must fetch its manifests");
+        };
+        assert_eq!(repair.await, RepairStatus::Ready);
         assert!(inspect(&peers[0], &exact, &bytes).is_none());
         assert!(inspect(&peers[0], &wrong, &bytes).is_none());
         for engine in engines {
@@ -1174,6 +1177,131 @@ fn queued_archive_precedes_a_fresh_retry_from_an_earlier_peer() {
 }
 
 #[test]
+fn invalid_sibling_cannot_bypass_a_cold_parents_repair() {
+    runner().start(|mut ctx| async move {
+        let owner = id(1);
+        let other = id(2);
+        let peers = vec![owner.clone(), other.clone()];
+        let network = start_network(&ctx, peers.clone(), 32768).await;
+        let authority = Authority::from_seed(1);
+        let roster = vec![
+            (
+                owner.clone(),
+                Initial::<E>::generate(&mut ctx, &Sequential).registration(&authority),
+            ),
+            (
+                other.clone(),
+                Initial::<E>::generate(&mut ctx, &Sequential)
+                    .registration(&Authority::from_seed(2)),
+            ),
+        ];
+        let catalog = || Catalog::new(Protocol::Multimmit, NS, EPOCH, roster.clone()).unwrap();
+        let remote = catalog();
+        let issuer = Participant::from_usize(remote.members.position(&owner).unwrap());
+        let wrong = Participant::new(1 - issuer.get());
+        let initial = remote.initial[usize::from(issuer)];
+        let manifest = Manifest::sign(
+            &authority,
+            remote.commitment(),
+            issuer,
+            1,
+            Initial::<E>::generate(&mut ctx, &Sequential)
+                .registration(&authority)
+                .roots,
+        );
+        let parent = manifest.id();
+        let (server, copies) =
+            Actor::open(ctx.child("server"), config("server"), catalog(), Sequential)
+                .await
+                .unwrap();
+        let (client, inbox) = Actor::open(
+            ctx.child("client"),
+            config("client"),
+            remote.clone(),
+            Sequential,
+        )
+        .await
+        .unwrap();
+        let a = network.control(owner.clone());
+        let b = network.control(other.clone());
+        let _server = server.start(a.register(0, BOUNDED_QUOTA).await.unwrap(), a.clone());
+        let _client = client.start(b.register(0, BOUNDED_QUOTA).await.unwrap(), b.clone());
+        let (mut send, _rx) = a.register(1, BOUNDED_QUOTA).await.unwrap();
+        let (_tx, receive) = b.register(1, BOUNDED_QUOTA).await.unwrap();
+        link_all(&network, &peers).await;
+        copies.install(manifest).await.unwrap();
+        // Ingress will judge the parent V-QC and proposal independently.
+        let mut gate = inbox.gate_grouped(receive, move |_, _| {
+            let mut certificate = References::default();
+            certificate.insert(issuer, parent);
+            let mut proposal = References::default();
+            proposal.insert(wrong, initial);
+            Ok([certificate, proposal])
+        });
+        assert!(!remote.contains(issuer, parent));
+        send.send(Recipients::One(other), parent.encode(), true);
+        gate.recv().await.unwrap();
+        assert!(remote.contains(issuer, parent));
+
+        // A solicited response authenticates its actual owner even when the
+        // first reference to this cold ID names another member.
+        let next = Manifest::sign(
+            &authority,
+            remote.commitment(),
+            issuer,
+            2,
+            Initial::<E>::generate(&mut ctx, &Sequential)
+                .registration(&authority)
+                .roots,
+        );
+        let id = next.id();
+        copies.install(next).await.unwrap();
+        assert!(matches!(
+            inbox.ensure(owner, wrong, id).await,
+            Err(Error::Invalid)
+        ));
+        assert!(remote.contains(issuer, id));
+    });
+}
+
+#[test]
+fn paired_repairs_require_both_halves_and_preserve_proven_faults() {
+    runner().start(|_| async move {
+        let check = |status| -> Preflight<P, ()> {
+            Box::new(move |_, _, _| {
+                Some(RepairCheck::Pending(Box::pin(std::future::ready(status))))
+            })
+        };
+        for (first, second, expected) in [
+            (
+                RepairStatus::Ready,
+                RepairStatus::Ready,
+                RepairStatus::Ready,
+            ),
+            (
+                RepairStatus::Ready,
+                RepairStatus::Unavailable,
+                RepairStatus::Unavailable,
+            ),
+            (
+                RepairStatus::Invalid,
+                RepairStatus::Unavailable,
+                RepairStatus::Invalid,
+            ),
+        ] {
+            for (left, right) in [(first, second), (second, first)] {
+                let combined = both(check(left), check(right));
+                let Some(RepairCheck::Pending(repair)) = combined(&id(3), &(), &Default::default())
+                else {
+                    panic!("both halves require repair");
+                };
+                assert_eq!(repair.await, expected);
+            }
+        }
+    });
+}
+
+#[test]
 fn known_wrong_owner_never_triggers_discovery() {
     runner().start(|mut ctx| async move {
         let key = Authority::from_seed(12);
@@ -1211,7 +1339,10 @@ fn known_wrong_owner_never_triggers_discovery() {
         for forest in [initial, renewed] {
             let mut refs = References::default();
             refs.insert(other, forest);
-            assert!(inbox.preflight(&id(3), refs).is_none());
+            assert!(matches!(
+                inbox.preflight(&id(3), refs),
+                Some(RepairCheck::Invalid)
+            ));
             assert!(matches!(
                 inbox.ensure(id(3), other, forest).await,
                 Err(Error::Invalid)
@@ -1220,7 +1351,35 @@ fn known_wrong_owner_never_triggers_discovery() {
         }
         let mut unknown = References::default();
         unknown.insert(owner, Digest([7; 32]));
-        assert!(inbox.preflight(&id(3), unknown).is_some());
+        // A single certificate has a single verdict. Its invalid signer
+        // cannot hide behind a second signer withholding a manifest.
+        let mut mixed = unknown.clone();
+        mixed.insert(other, initial);
+        assert!(matches!(
+            inbox.preflight(&id(3), mixed),
+            Some(RepairCheck::Invalid)
+        ));
+        assert!(matches!(
+            inbox.preflight(&id(3), unknown.clone()),
+            Some(RepairCheck::Pending(_))
+        ));
+        let mut wrong = References::default();
+        wrong.insert(other, renewed);
+        let check = |refs: References| -> Preflight<P, ()> {
+            let inbox = inbox.clone();
+            Box::new(move |peer, _, _| inbox.preflight(peer, refs.clone()))
+        };
+        for (left, right) in [
+            (check(wrong.clone()), check(unknown.clone())),
+            (check(unknown), check(wrong)),
+        ] {
+            let combined = both(left, right);
+            // No future is polled and no discovery credit can be spent.
+            assert!(matches!(
+                combined(&id(3), &(), &Default::default()),
+                Some(RepairCheck::Invalid)
+            ));
+        }
     });
 }
 

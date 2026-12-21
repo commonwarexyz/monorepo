@@ -98,6 +98,7 @@ pub struct Catalog<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVari
     pub(crate) members: Set<P>,
     pub(super) keys: Vec<Registration<E, V>>,
     pub(super) initial: Vec<ForestId>,
+    initial_ids: BTreeSet<ForestId>,
     pub(super) protocol: Protocol,
     pub(crate) epoch: Epoch,
     pub(crate) namespace: Vec<u8>,
@@ -140,7 +141,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         let context = hasher.finalize().1;
         let (identities, keys): (Vec<_>, Vec<_>) = roster.into_iter().unzip();
         let members = Set::try_from(identities).map_err(|_| Error::Config)?;
-        let initial = keys
+        let initial: Vec<_> = keys
             .iter()
             .enumerate()
             .map(|(i, entry)| forest_id(context, Participant::from_usize(i), 0, &entry.roots))
@@ -149,6 +150,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             context,
             members,
             keys,
+            initial_ids: initial.iter().copied().collect(),
             initial,
             protocol,
             epoch,
@@ -221,7 +223,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             return Ok(Some(proof));
         }
         // Only cold misses need to search the other generation-zero IDs.
-        if self.initial.contains(&id) {
+        if self.initial_ids.contains(&id) {
             return Err(Error::Invalid);
         }
         Err(Error::Missing(id))
@@ -232,10 +234,11 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         signer: Participant,
         id: ForestId,
     ) -> Option<(u32, Arc<Roots<E, V>>)> {
-        Some(match self.replacement(signer, id).ok()? {
-            None => (0, Arc::clone(&self.keys[usize::from(signer)].roots)),
-            Some(proof) => (proof.serial, Arc::clone(&proof.roots)),
-        })
+        let replacement = self.replacement(signer, id).ok()?;
+        Some(replacement.map_or_else(
+            || (0, Arc::clone(&self.keys[usize::from(signer)].roots)),
+            |proof| (proof.serial, Arc::clone(&proof.roots)),
+        ))
     }
 
     pub(super) fn check(&self, id: ForestId, manifest: &Manifest<E, V>) -> Result<(), Error> {

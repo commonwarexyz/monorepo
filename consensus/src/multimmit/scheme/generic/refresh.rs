@@ -177,16 +177,22 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             ),
             consensus: (
                 planes.consensus.0,
-                mailbox.gate(planes.consensus.1, move |_, bytes| {
+                mailbox.gate_grouped(planes.consensus.1, move |_, bytes| {
                     let m = Envelope::<ConsensusMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
                         bytes,
                         &envelope(sizes.max_consensus_frame_bytes()),
                     )
                     .map_err(|_| Error::Invalid)?;
-                    let mut refs = References::default();
-                    for artifact in m.into_payload().into_artifacts() {
-                        consensus.collect_references::<H>(&artifact, &mut refs)?;
-                    }
+                    // A malformed artifact goes to normal attribution. Its
+                    // sibling still needs all its verification material.
+                    let mut artifacts = m.into_payload().into_artifacts();
+                    let refs = std::array::from_fn(|_| {
+                        artifacts
+                            .next()
+                            .and_then(|artifact| consensus.references::<H>(&artifact).ok())
+                            .unwrap_or_default()
+                    });
+                    debug_assert!(artifacts.next().is_none());
                     Ok(refs)
                 }),
             ),

@@ -6,7 +6,9 @@
 //! while requesting their missing manifests from the authenticated sender.
 //! [`Preflight`] provides the same repair boundary for matched resolver replies.
 
-use super::{Certificate, Error, ForestId, Mailbox, Preflight, Signature};
+use super::{
+    Certificate, Error, ForestId, Mailbox, Preflight, RepairCheck, RepairStatus, Signature,
+};
 use commonware_cryptography::{
     PublicKey,
     certificate::{Attestation, Scheme},
@@ -16,7 +18,7 @@ use commonware_macros::select;
 use commonware_p2p::{Message, Receiver};
 use commonware_runtime::IoBuf;
 use commonware_utils::{Participant, futures::Pool};
-use futures::{StreamExt as _, TryStreamExt as _, future::BoxFuture, stream};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -70,21 +72,40 @@ impl References {
 
 /// Combines two [`Preflight`] callbacks so both halves of a cross-epoch proof repair.
 ///
-/// When both sides require repair, the combined future resolves `true` only if
-/// both repairs succeed.
+/// The consumer judges the pair as one proof. A proven mismatch on either
+/// side takes precedence over missing material on the other.
 pub fn both<P: PublicKey, K: 'static>(
     left: Preflight<P, K>,
     right: Preflight<P, K>,
 ) -> Preflight<P, K> {
     Box::new(
         move |peer, key, bytes| match (left(peer, key, bytes), right(peer, key, bytes)) {
-            (Some(a), Some(b)) => Some(Box::pin(async move { a.await && b.await })),
+            (Some(RepairCheck::Invalid), _) | (_, Some(RepairCheck::Invalid)) => {
+                Some(RepairCheck::Invalid)
+            }
+            (Some(RepairCheck::Pending(mut a)), Some(RepairCheck::Pending(mut b))) => {
+                Some(RepairCheck::Pending(Box::pin(async move {
+                    let (first, remaining) = select! {
+                        status = &mut a => (status, b),
+                        status = &mut b => (status, a),
+                    };
+                    match first {
+                        RepairStatus::Invalid => RepairStatus::Invalid,
+                        RepairStatus::Ready => remaining.await,
+                        RepairStatus::Unavailable => match remaining.await {
+                            RepairStatus::Invalid => RepairStatus::Invalid,
+                            _ => RepairStatus::Unavailable,
+                        },
+                    }
+                })))
+            }
             (a, b) => a.or(b),
         },
     )
 }
 
-type Inspect<P> = Box<dyn Fn(&P, IoBuf) -> Result<References, Error> + Send + Sync>;
+// Each entry is verified independently. A proposal may include its parent.
+type Inspect<P> = Box<dyn Fn(&P, IoBuf) -> Result<[References; 2], Error> + Send + Sync>;
 
 /// Bounded [`Receiver`] wrapper that repairs missing manifests before delivery.
 ///
@@ -163,6 +184,18 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
         inner: R,
         inspect: impl Fn(&P, IoBuf) -> Result<References, Error> + Send + Sync + 'static,
     ) -> Gate<R, E, V> {
+        self.gate_grouped(inner, move |sender, bytes| {
+            Ok([inspect(sender, bytes)?, References::default()])
+        })
+    }
+
+    /// Gate a frame with up to two independently judged artifacts. A bad
+    /// reference in one must never bypass repair of its sibling.
+    pub(crate) fn gate_grouped<R: Receiver<Name = P>>(
+        &self,
+        inner: R,
+        inspect: impl Fn(&P, IoBuf) -> Result<[References; 2], Error> + Send + Sync + 'static,
+    ) -> Gate<R, E, V> {
         Gate {
             inner,
             mailbox: self.clone(),
@@ -174,43 +207,50 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
 
     /// Builds a resolver preflight future for a matched response from `source`.
     ///
-    /// Returns `None` for warm frames and provably invalid references. The
-    /// protocol consumer handles attribution in both cases.
-    pub(crate) fn preflight(
-        &self,
-        source: &P,
-        mut refs: References,
-    ) -> Option<BoxFuture<'static, bool>> {
-        if !self.needs_repair(&mut refs) {
-            return None;
+    /// A resolver response has a single verdict. A known owner mismatch
+    /// suffices to reject the whole proof, even if other roots are missing.
+    pub(crate) fn preflight(&self, source: &P, mut refs: References) -> Option<RepairCheck> {
+        match self.classify(&mut refs) {
+            RepairStatus::Ready => None,
+            RepairStatus::Invalid => Some(RepairCheck::Invalid),
+            RepairStatus::Unavailable => {
+                let mailbox = self.clone();
+                let peer = source.clone();
+                Some(RepairCheck::Pending(Box::pin(async move {
+                    mailbox.repair(&peer, refs).await
+                })))
+            }
         }
-        let mailbox = self.clone();
-        let peer = source.clone();
-        Some(Box::pin(async move { mailbox.repair(&peer, &refs).await }))
     }
 
-    // A single invalid dependency is enough to reject the frame locally.
-    fn needs_repair(&self, refs: &mut References) -> bool {
+    async fn repair(&self, source: &P, mut refs: References) -> RepairStatus {
+        if self.resolve(source, &refs).await.is_ok() {
+            return RepairStatus::Ready;
+        }
+        // Another fetch may have established ownership while we waited.
+        self.classify(&mut refs)
+    }
+
+    /// Classify one independently verified object and retain only cold references.
+    fn classify(&self, refs: &mut References) -> RepairStatus {
         let mut invalid = false;
         refs.0.retain(
             |&(issuer, id)| match self.catalog.check_reference(issuer, id) {
                 Ok(()) => false,
-                Err(Error::Missing(_)) => true,
-                Err(_) => {
+                Err(Error::Invalid) => {
                     invalid = true;
                     false
                 }
+                Err(_) => true,
             },
         );
-        !invalid && !refs.0.is_empty()
-    }
-
-    // An owner mismatch can also become known while another fetch is pending.
-    async fn repair(&self, source: &P, refs: &References) -> bool {
-        matches!(
-            self.resolve(source, refs).await,
-            Ok(()) | Err(Error::Invalid)
-        )
+        if invalid {
+            RepairStatus::Invalid
+        } else if refs.0.is_empty() {
+            RepairStatus::Ready
+        } else {
+            RepairStatus::Unavailable
+        }
     }
 
     /// Resolves every missing manifest in `refs` from `source` with bounded parallelism.
@@ -250,11 +290,14 @@ where
                     received = self.inner.recv() => received?,
                 }
             };
-            let Ok(mut refs) = (self.inspect)(&input.0, input.1.clone()) else {
+            let Ok(groups) = (self.inspect)(&input.0, input.1.clone()) else {
                 // The protocol decoder owns attribution for malformed objects.
                 return Ok(input);
             };
-            if !self.mailbox.needs_repair(&mut refs) {
+            let repairs = groups.map(|mut refs| {
+                (self.mailbox.classify(&mut refs) == RepairStatus::Unavailable).then_some(refs)
+            });
+            if repairs.iter().all(Option::is_none) {
                 return Ok(input);
             }
             if !self.try_admit(&input.0) {
@@ -262,8 +305,12 @@ where
             }
             let mailbox = self.mailbox.clone();
             self.pending.push(async move {
-                let ready = mailbox.repair(&input.0, &refs).await;
-                (input, ready)
+                for refs in repairs.into_iter().flatten() {
+                    if mailbox.repair(&input.0, refs).await == RepairStatus::Unavailable {
+                        return (input, false);
+                    }
+                }
+                (input, true)
             });
         }
     }
