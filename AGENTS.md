@@ -26,6 +26,16 @@ Apply these rules at every storage boundary. Raise any proposed exception with a
 - **Recovery may truncate only an unacknowledged torn tail.** Propagate read errors and damage to durable data.
 - **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect. Dropping a sync handle does not establish durability. A retained store must still honor its durability guarantees.
 
+## QMDB batch invariants
+
+Apply these rules when writing or reviewing QMDB batch code. The `qmdb` module docs under "Batch validity" state the contract. Raise any proposed exception with a maintainer.
+
+- **A batch is used only with the database it was created from.** Do not add checks or tests for a batch passed to another database.
+- **Only recovery rewinds a database.** A database is never reopened at an earlier commit while batches are alive. Pruning still moves forward. Do not add guards for a rewind under live batches.
+- **A batch is stale once the database leaves its chain.** After a sibling or a descendant is applied, reads, merkleize and apply must reject the batch as stale.
+- **Hold every unapplied ancestor until its descendant is merkleized.** Merkleize rejects a batch as stale once an unapplied ancestor has been dropped.
+- **Applying a tip with unapplied ancestors is a common shape.** Keep one-call apply with one or two pending ancestors correct and fast.
+
 ## Public API and compatibility
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).
