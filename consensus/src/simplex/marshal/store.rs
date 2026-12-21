@@ -63,6 +63,7 @@ pub trait CertificateReader: Send + Sync {
     > + Send;
 }
 
+/// Height lookups and prepared digest reads return `Ok(None)` when their view has no match.
 type BlockReadResult<R> = Result<Option<<R as BlockReader>::Block>, <R as BlockReader>::Error>;
 
 /// Reads finalized [blocks](Block) by height while the [Blocks] store accepts writes.

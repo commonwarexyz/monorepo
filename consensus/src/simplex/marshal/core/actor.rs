@@ -505,7 +505,7 @@ where
         self.start(application, NoBuffer::<N>::new(), resolver)
     }
 
-    /// Process events until shutdown, a sync interruption or a dropped acknowledgement.
+    /// Stop on shutdown, reader exit, an interrupted sync or a dropped acknowledgement.
     async fn run<R, Buf>(
         mut self: Box<Self>,
         mut application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -517,7 +517,8 @@ where
         Buf: Buffer<V, Name = N>,
     {
         // Start the reader before recovery can block on storage.
-        self.reader_task
+        let mut reader_task = self
+            .reader_task
             .take()
             .expect("reader task must start exactly once")
             .start();
@@ -608,7 +609,14 @@ where
                     self = self.release_finalized(seq, &mut application).await;
                 }
             },
-            // Handle waiter completions first
+
+            // Finalized peer requests need the reader, which can stop before the runtime does.
+            _ = &mut reader_task => {
+                debug!("reader stopped, stopping marshal");
+                break;
+            },
+
+            // Handle waiter completions before acknowledgements and incoming messages.
             Ok(completion) = waiters.next_completed() else continue => match completion {
                 Ok(block) => {
                     (self, _) = self

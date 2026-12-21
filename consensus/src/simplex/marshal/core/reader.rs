@@ -482,7 +482,7 @@ mod tests {
     };
     use commonware_macros::select;
     use commonware_runtime::{
-        Runner as _, Supervisor as _, deterministic,
+        Clock as _, Runner as _, Supervisor as _, deterministic,
         mocks::{DelayedReadContext, Gates},
         utils::reschedule,
     };
@@ -1390,6 +1390,13 @@ mod tests {
             failed.read.open();
             assert!(response.await.is_err());
             assert_eq!(failed.readers.load(Ordering::Acquire), 0);
+
+            // The runtime is still live, but Marshal can no longer serve finalized heights.
+            context
+                .timeout(Duration::from_secs(1), run.marshal.handle)
+                .await
+                .expect("Marshal kept running after its reader stopped")
+                .unwrap();
         });
     }
 
