@@ -14997,13 +14997,171 @@ mod tests {
         commonware_cryptography::ed25519::PrivateKey,
     >;
 
+    /// A timeout in view 3 must leave the last key for a delayed vote in view 1.
+    #[test_traced("WARN")]
+    fn wots_c_counter_preserves_late_finalize() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // The first leader can sign exactly two WOTS+C votes.
+            let epoch = Epoch::new(333);
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = wots_c::fallback::fixture::<
+                WotsCBlake3W16,
+                TreeLayout<1, 1>,
+                commonware_cryptography::ed25519::PrivateKey,
+                _,
+            >(
+                &mut context,
+                b"late_finalize",
+                epoch,
+                wots_c::fallback::Policy::Counter,
+                4,
+            );
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let requests = CertificationRequests::default();
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    local_index: 2,
+                    certifier: hold(View::new(1), requests.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            // Two peers vote to finalize while the leader's certification is pending.
+            let Vote::Notarize(first) = next_wots_vote(&mut batcher).await else {
+                panic!("the leader must notarize its proposal");
+            };
+            assert_eq!(first.view(), View::new(1));
+            assert_eq!(schemes[2].next_slot(), Some(1));
+            let others = peers(&schemes, 2);
+            let (_, notarization) = build_notarization(&others, &first.proposal);
+            mailbox.recovered(Certificate::Notarization(notarization));
+            let certify = take_certification_request(&context, &requests, first.view()).await;
+            let mut votes: Vec<_> = others[..2]
+                .iter()
+                .map(|s| Finalize::sign(s, first.proposal.clone()).unwrap())
+                .collect();
+
+            // Nullifying view 2 skips ahead without settling view 1.
+            let (_, skip) = build_nullification(&others, Round::new(epoch, View::new(2)));
+            assert!(skip.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
+            mailbox.recovered(Certificate::Nullification(skip));
+            mailbox.timeout(
+                Round::new(epoch, View::new(3)),
+                TimeoutReason::LeaderNullify,
+            );
+            let Vote::Nullify(timeout) = next_wots_vote(&mut batcher).await else {
+                panic!("the voter must time out in view 3");
+            };
+            assert_eq!(timeout.view(), View::new(3));
+            assert!(timeout.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
+            assert!(matches!(
+                timeout.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Fallback(_))
+            ));
+
+            // The fourth validator withholds its vote, so the delayed vote decides the quorum.
+            certify.send(true).unwrap();
+            let Vote::Finalize(last) = next_wots_vote(&mut batcher).await else {
+                panic!("certification must release the delayed finalize vote");
+            };
+            assert_eq!(last.proposal, first.proposal);
+            assert!(matches!(
+                last.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 1
+            ));
+            votes.push(last);
+            let proof =
+                Finalization::from_finalizes(&verifier, non_empty![@&votes], &Sequential).unwrap();
+            assert!(proof.verify(&mut context, &verifier, &Sequential));
+        });
+    }
+
+    /// A covering finalization releases saved counter keys for both votes on a proposal.
+    #[test_traced("WARN")]
+    fn wots_c_counter_spends_saved_keys_after_finalization() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Validator 0 leads view 11 after its peers finalize beyond the eight-view window.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            }: Fixture<WithFallback> = wots_c::fallback::fixture(
+                &mut context,
+                b"saved_keys",
+                Epoch::new(333),
+                wots_c::fallback::Policy::Counter,
+                4,
+            );
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions::default(),
+            )
+            .await;
+            let others = peers(&schemes, 0);
+            let view = View::new(11);
+            advance_to_view(&mut mailbox, &mut batcher, &others, view).await;
+
+            // The voter can spend a saved key where a direct caller uses fallback.
+            let Vote::Notarize(first) = next_wots_vote(&mut batcher).await else {
+                panic!("the leader must notarize its proposal");
+            };
+            assert_eq!(first.view(), view);
+            assert!(first.verify(&mut context, &verifier, &Sequential));
+            assert!(matches!(
+                first.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 0
+            ));
+            let (_, notarization) = build_notarization(&others, &first.proposal);
+            assert!(notarization.certificate.wots.is_none());
+            assert!(notarization.verify(&mut context, &verifier, &Sequential));
+
+            // Certification of the same proposal spends the next saved key.
+            mailbox.recovered(Certificate::Notarization(notarization));
+            let Vote::Finalize(last) = next_wots_vote(&mut batcher).await else {
+                panic!("the voter must vote to finalize the certified proposal");
+            };
+            assert_eq!(last.proposal, first.proposal);
+            assert!(last.verify(&mut context, &verifier, &Sequential));
+            assert!(matches!(
+                last.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 1
+            ));
+        });
+    }
+
     /// A restarted voter retries the last WOTS+C timeout and finalizes the next view with fallback.
     #[test_traced("WARN")]
     fn wots_c_assigned_restart_at_the_last_timeout() {
         let epoch = Epoch::new(333);
         let last = Round::new(epoch, View::new(8));
         let fixture = || -> Fixture<WithFallback> {
-            wots_c::fallback::fixture(&mut TestRng::new(41), b"assigned_restart", epoch, 4)
+            wots_c::fallback::fixture(
+                &mut TestRng::new(41),
+                b"assigned_restart",
+                epoch,
+                wots_c::fallback::Policy::Assigned,
+                4,
+            )
         };
         let Fixture {
             participants,
@@ -15252,6 +15410,46 @@ mod tests {
         #[case] pinned: &[u64],
         #[case] released: &[u64],
     ) {
+        // A counter pins the same sections with and without a fallback key.
+        check_slot_recovery(
+            views_per_section,
+            pinned,
+            released,
+            wots_fixture,
+            Wots::next_slot,
+            |s| s.slot,
+        );
+        check_slot_recovery(
+            views_per_section,
+            pinned,
+            released,
+            || {
+                wots_c::fallback::fixture(
+                    &mut TestRng::new(42),
+                    b"wots_c_prune_recovery",
+                    Epoch::new(333),
+                    wots_c::fallback::Policy::Counter,
+                    4,
+                )
+            },
+            WithFallback::next_slot,
+            |s| match s {
+                wots_c::fallback::Proof::Wots(vote) => vote.slot,
+                wots_c::fallback::Proof::Fallback(_) => {
+                    panic!("the signer must spend a saved counter key")
+                }
+            },
+        );
+    }
+
+    fn check_slot_recovery<S: Scheme<Sha256Digest, Name = PublicKey>>(
+        views_per_section: NonZeroU64,
+        pinned: &[u64],
+        released: &[u64],
+        fixture: fn() -> Fixture<S>,
+        next_slot: fn(&S) -> Option<u64>,
+        slot: fn(&S::Signature) -> u32,
+    ) {
         // All restarts must open the same voter journal.
         const PARTITION: &str = "wots_c_prune_recovery";
 
@@ -15266,8 +15464,8 @@ mod tests {
                     participants,
                     schemes,
                     ..
-                } = wots_fixture();
-                assert_eq!(schemes[0].next_slot(), Some(0));
+                } = fixture();
+                assert_eq!(next_slot(&schemes[0]), Some(0));
                 let oracle =
                     start_test_network_with_peers(ctx.child("network"), participants.clone(), true)
                         .await;
@@ -15308,7 +15506,7 @@ mod tests {
                 panic!("the view 2 timeout must produce a nullify vote");
             };
             assert_eq!(nullify.view(), View::new(2));
-            assert_eq!(nullify.attestation.signature.get().unwrap().slot, 0);
+            assert_eq!(slot(nullify.attestation.signature.get().unwrap()), 0);
 
             // Certification still completes for view 1 after the voter signs in view 2.
             mailbox.recovered(Certificate::Notarization(notarization));
@@ -15316,7 +15514,7 @@ mod tests {
                 panic!("late certification must produce a finalize vote for view 1");
             };
             assert_eq!(finalize.view(), View::new(1));
-            assert_eq!(finalize.attestation.signature.get().unwrap().slot, 1);
+            assert_eq!(slot(finalize.attestation.signature.get().unwrap()), 1);
             handle.abort();
             let _ = handle.await;
 
@@ -15329,7 +15527,7 @@ mod tests {
             for target in [floor_view, vote_view] {
                 advance_to_view(&mut mailbox, &mut batcher, &others, target).await;
             }
-            assert_eq!(schemes[0].next_slot(), Some(2));
+            assert_eq!(next_slot(&schemes[0]), Some(2));
             let floor = reporter.finalizations.lock()[&floor_view].0.clone();
             handle.abort();
             let _ = handle.await;
@@ -15341,13 +15539,13 @@ mod tests {
             expect_restarted_voter_at_floor(&mut context, &mut batcher, &mut resolver, floor_view)
                 .await;
             assert!(reporter.finalizes.lock().is_empty());
-            assert_eq!(schemes[0].next_slot(), Some(2));
+            assert_eq!(next_slot(&schemes[0]), Some(2));
             mailbox.timeout(Round::new(epoch, vote_view), TimeoutReason::LeaderNullify);
             let Vote::Nullify(nullify) = next_wots_vote(&mut batcher).await else {
                 panic!("the restarted voter must sign the next nullify vote");
             };
             assert_eq!(nullify.view(), vote_view);
-            assert_eq!(nullify.attestation.signature.get().unwrap().slot, 2);
+            assert_eq!(slot(nullify.attestation.signature.get().unwrap()), 2);
 
             // Once slot 2 is durable, pruning can advance without another finalization.
             let (_, certificate) = build_nullification(&others, nullify.round());
@@ -15359,7 +15557,7 @@ mod tests {
             ));
             handle.abort();
             let _ = handle.await;
-            assert_eq!(schemes[0].next_slot(), Some(3));
+            assert_eq!(next_slot(&schemes[0]), Some(3));
             assert_eq!(journal_sections(&context, PARTITION).await, released);
         });
     }

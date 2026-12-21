@@ -1,6 +1,8 @@
 //! Sign and verify Simplex votes under the schedule for one epoch.
 
-use super::{Certificate, Fallback, Proof, Route, namespaces, roster_commitment};
+use super::{
+    Certificate, Fallback, Part, Policy, Proof, Route, namespaces, proof::quorum, roster_commitment,
+};
 use crate::{
     simplex::{
         scheme::{Namespace, wots_c::Scheme as Wots},
@@ -28,7 +30,7 @@ use commonware_utils::{
     sync::Mutex,
 };
 use rand_core::CryptoRng;
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, num::NonZeroU32, sync::Arc};
 
 type SharedSigner<P, V, E> = Arc<Mutex<SlotSigner<P, V, E, Namespace>>>;
 
@@ -37,6 +39,8 @@ type SharedSigner<P, V, E> = Arc<Mutex<SlotSigner<P, V, E, Namespace>>>;
 #[derive(Clone)]
 pub struct Scheme<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> {
     epoch: Epoch,
+    policy: Policy,
+    committee_size: NonZeroU32,
     pub(super) wots: Wots<P, V, E>,
     pub(super) fallback: Arc<Fallback<P, K>>,
     pub(super) assigned: Option<SharedSigner<P, V, E>>,
@@ -46,7 +50,8 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> fmt::Debug for Scheme<
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scheme")
             .field("epoch", &self.epoch)
-            .field("committee_size", &self.participants().len())
+            .field("policy", &self.policy)
+            .field("committee_size", &self.committee_size)
             .field("me", &self.me())
             .finish_non_exhaustive()
     }
@@ -57,52 +62,87 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
     pub fn signer(
         base: &[u8],
         epoch: Epoch,
+        policy: Policy,
         roots: BiMap<P, EpochRoots<V, E>>,
         roster: BiMap<P, K::PublicKey>,
         tree: EpochTree<V, E>,
         key: K,
     ) -> Option<Self> {
-        Self::new(base, epoch, roots, roster, Some((tree, key)))
+        Self::new(base, epoch, policy, roots, roster, Some((tree, key)))
     }
 
     /// Builds a verifier from two authenticated registrations for the same committee.
     pub fn verifier(
         base: &[u8],
         epoch: Epoch,
+        policy: Policy,
         roots: BiMap<P, EpochRoots<V, E>>,
         roster: BiMap<P, K::PublicKey>,
     ) -> Option<Self> {
-        Self::new(base, epoch, roots, roster, None)
+        Self::new(base, epoch, policy, roots, roster, None)
+    }
+
+    /// The next counter slot, including after exhaustion. Fixed schedules and
+    /// verification-only instances have no signing counter.
+    pub fn next_slot(&self) -> Option<u64> {
+        self.wots.next_slot()
     }
 
     fn new(
         base: &[u8],
         epoch: Epoch,
+        policy: Policy,
         roots: BiMap<P, EpochRoots<V, E>>,
         roster: BiMap<P, K::PublicKey>,
         local: Option<(EpochTree<V, E>, K)>,
     ) -> Option<Self> {
         // Both schemes must give every signer index the same meaning.
-        if E::SLOTS < 2 || roots.is_empty() || roots.keys() != roster.keys() {
+        let committee_size = NonZeroU32::new(roots.len().try_into().ok()?)?;
+        if E::SLOTS < 2 || roots.keys() != roster.keys() {
             return None;
         }
         let digest = roster_commitment::<V::Hasher>(&roster);
-        let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, &digest);
+        let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, policy, &digest);
 
-        // Both local keys must identify the same validator.
-        let (assigned, fallback) = if let Some((tree, key)) = local {
-            let signer = SlotSigner::new(&wots_ns, &roots, tree)?;
-            let fallback = Fallback::signer(&fallback_ns, roster, key)?;
-            if signer.index() != fallback.me()?.signer()? {
+        // The policy gives exactly one signer ownership of the tree.
+        let (wots, assigned, fallback) = if let Some((tree, key)) = local {
+            if tree.max_slots() != E::SLOTS {
                 return None;
             }
-            (Some(Arc::new(Mutex::new(signer))), fallback)
+            let fallback = Fallback::signer(&fallback_ns, roster, key)?;
+            let index = fallback.me()?.signer()?;
+            match policy {
+                Policy::Assigned => {
+                    let signer = SlotSigner::new(&wots_ns, &roots, tree)?;
+                    if signer.index() != index {
+                        return None;
+                    }
+                    (
+                        Wots::verifier(&wots_ns, roots),
+                        Some(Arc::new(Mutex::new(signer))),
+                        fallback,
+                    )
+                }
+                Policy::Counter => {
+                    let wots = Wots::signer(&wots_ns, roots, tree)?;
+                    if wots.me()?.signer()? != index {
+                        return None;
+                    }
+                    (wots, None, fallback)
+                }
+            }
         } else {
-            (None, Fallback::verifier(&fallback_ns, roster))
+            (
+                Wots::verifier(&wots_ns, roots),
+                None,
+                Fallback::verifier(&fallback_ns, roster),
+            )
         };
         Some(Self {
             epoch,
-            wots: Wots::verifier(&wots_ns, roots),
+            policy,
+            committee_size,
+            wots,
             fallback: Arc::new(fallback),
             assigned,
         })
@@ -149,28 +189,40 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Verifier for Scheme<P,
         certificates: &[(Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
     ) -> Vec<bool> {
-        // The signed view fixes the scheme and the exact slot for every signer.
+        // Check the schedule and count distinct signers before verifying signatures.
         let mut valid = vec![false; certificates.len()];
         let mut indices = Vec::new();
         let mut batch = Vec::new();
         for (i, (subject, certificate)) in certificates.iter().enumerate() {
-            let route = Route::new::<E, _>(self.epoch, *subject);
-            match (route, certificate.proof()) {
-                (Some(Route::Wots(slot)), Some(Proof::Wots(c)))
-                    if c.signatures.iter().all(|s| s.slot == slot) =>
-                {
-                    indices.push(i);
-                    batch.push((*subject, c));
-                }
-                (Some(Route::Fallback), Some(Proof::Fallback(c))) => {
-                    valid[i] = self.fallback.verify_certificate(rng, *subject, c, strategy);
-                }
-                _ => {}
+            let Some(route) = Route::new::<E, _>(self.policy, self.epoch, *subject) else {
+                continue;
+            };
+            let fallback = certificate.fallback.as_ref();
+            if !route.accepts_certificate(
+                self.committee_size,
+                certificate.wots.as_ref(),
+                fallback.map(individual::Certificate::signers),
+            ) {
+                continue;
+            }
+            if let Some(c) = fallback
+                && !self.fallback.verify_certificate(rng, *subject, c, strategy)
+            {
+                continue;
+            }
+            if let Some(c) = &certificate.wots {
+                indices.push(i);
+                batch.push((*subject, c));
+            } else {
+                valid[i] = true;
             }
         }
 
         // Pool all remaining WOTS+C chains and restore the original input order.
-        let results = self.wots.verify_certificates(rng, &batch, strategy);
+        let results = self
+            .wots
+            .generic
+            .verify_certificates::<Part, _, _>(batch, strategy);
         for (index, ok) in indices.into_iter().zip(results) {
             valid[index] = ok;
         }
@@ -191,36 +243,67 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> StatefulSigner for Sch
     fn sign_after<D: Digest>(
         &self,
         subject: Subject<'_, D>,
-        _finalized: u64,
+        finalized: u64,
     ) -> Option<Attestation<Self>> {
-        match Route::new::<E, _>(self.epoch, subject)? {
-            Route::Wots(slot) => {
-                let mut signer = self.assigned.as_ref()?.lock();
-                Some(Attestation {
-                    signer: signer.index(),
-                    signature: Proof::Wots(signer.sign(slot, subject)?).into(),
-                })
-            }
-            Route::Fallback => {
-                let att = self.fallback.sign(subject)?;
-                Some(Attestation {
-                    signer: att.signer,
-                    signature: Proof::Fallback(att.signature.get()?.clone()).into(),
-                })
-            }
+        let route = Route::new::<E, _>(self.policy, self.epoch, subject)?;
+
+        // Finalize and Nullify share one slot, so signing either excludes the other.
+        if self.policy == Policy::Assigned
+            && let Some(slot) = route.assigned
+        {
+            let mut signer = self.assigned.as_ref()?.lock();
+            return Some(Attestation {
+                signer: signer.index(),
+                signature: Proof::Wots(signer.sign(slot, subject)?).into(),
+            });
         }
+
+        // A jump can leave earlier certifications pending. Only finalization
+        // retires every vote that still requires a one-time key.
+        //
+        //   16 slots, last finalized    vote           signing key
+        //              7                Nullify(10)    fallback
+        //              7                Finalize(8)    WOTS+C
+        //              8                Nullify(10)    WOTS+C if available, else fallback
+        if self.policy == Policy::Counter
+            && (!route.accepts_fallback() || finalized >= (E::SLOTS / 2) as u64)
+            && let Some(att) = self.wots.sign_after(subject, finalized)
+        {
+            return Some(Attestation {
+                signer: att.signer,
+                signature: Proof::Wots(att.signature.get()?.clone()).into(),
+            });
+        }
+
+        // Exhaustion alone never authorizes fallback for an earlier subject.
+        if !route.accepts_fallback() {
+            return None;
+        }
+        let att = self.fallback.sign(subject)?;
+        Some(Attestation {
+            signer: att.signer,
+            signature: Proof::Fallback(att.signature.get()?.clone()).into(),
+        })
     }
 
     fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
-        // Retired views cannot request their slots again, so no journal section needs pinning.
-        let signer = self.assigned.as_ref()?;
-        if let Proof::Wots(vote) = signature
+        // Verifiers have no local slots. A fallback vote leaves the counter unchanged.
+        self.me()?.signer()?;
+        let proof = signature
             .get()
-            .expect("the journaled signature must decode")
-        {
+            .expect("the journaled signature must decode");
+        let Proof::Wots(vote) = proof else {
+            return None;
+        };
+
+        // Only a counter needs to pin a journal section after its view retires.
+        if let Some(signer) = &self.assigned {
             signer.lock().mark_spent(vote.slot);
+            return None;
         }
-        None
+        let slot = u64::from(vote.slot);
+        self.wots.recover_slot(slot);
+        Some(slot)
     }
 }
 
@@ -236,10 +319,10 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
     ) -> bool {
         let signer = attestation.signer;
         match (
-            Route::new::<E, _>(self.epoch, subject),
+            Route::new::<E, _>(self.policy, self.epoch, subject),
             attestation.signature.get(),
         ) {
-            (Some(Route::Wots(slot)), Some(Proof::Wots(s))) if s.slot == slot => {
+            (Some(route), Some(Proof::Wots(s))) if route.accepts_wots(s.slot) => {
                 self.wots.verify_attestation(
                     rng,
                     subject,
@@ -250,15 +333,17 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
                     strategy,
                 )
             }
-            (Some(Route::Fallback), Some(Proof::Fallback(s))) => self.fallback.verify_attestation(
-                rng,
-                subject,
-                &Attestation {
-                    signer,
-                    signature: s.clone().into(),
-                },
-                strategy,
-            ),
+            (Some(route), Some(Proof::Fallback(s))) if route.accepts_fallback() => {
+                self.fallback.verify_attestation(
+                    rng,
+                    subject,
+                    &Attestation {
+                        signer,
+                        signature: s.clone().into(),
+                    },
+                    strategy,
+                )
+            }
             _ => false,
         }
     }
@@ -278,17 +363,18 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
         let mut invalid = BTreeSet::new();
         let mut batch = Vec::new();
         let mut verified = Vec::new();
-        let route = Route::new::<E, _>(self.epoch, subject);
+        let route = Route::new::<E, _>(self.policy, self.epoch, subject);
         for att in attestations {
             match (route, att.signature.get()) {
-                (Some(Route::Wots(slot)), Some(Proof::Wots(s))) if s.slot == slot => {
+                (Some(route), Some(Proof::Wots(s))) if route.accepts_wots(s.slot) => {
                     batch.push(Attestation {
                         signer: att.signer,
                         signature: s.clone().into(),
                     });
                 }
-                (Some(Route::Fallback), Some(Proof::Fallback(_)))
-                    if self.verify_attestation(rng, subject, &att, strategy) =>
+                (Some(route), Some(Proof::Fallback(_)))
+                    if route.accepts_fallback()
+                        && self.verify_attestation(rng, subject, &att, strategy) =>
                 {
                     verified.push(att);
                 }
@@ -360,16 +446,18 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
             }
         }
 
-        // A mixture cannot certify one subject. Without the subject we cannot blame a signer.
-        if !wots.is_empty() && !fallback.is_empty() {
-            return Err(AssemblyError::RecoveryFailed);
-        }
+        // The parts sort their own signatures and reject unknown or repeated indices.
         let wots = NonEmpty::try_new(wots.into_iter())
-            .map(|items| self.wots.assemble(items, strategy))
+            .map(|items| self.wots.generic.assemble::<_, Part, _>(items))
             .transpose()?;
         let fallback = NonEmpty::try_new(fallback.into_iter())
             .map(|items| self.fallback.assemble(items, strategy))
             .transpose()?;
+        quorum(
+            self.committee_size,
+            wots.as_ref().map(|c| &c.signers),
+            fallback.as_ref().map(individual::Certificate::signers),
+        )?;
         Ok(Certificate { wots, fallback })
     }
 

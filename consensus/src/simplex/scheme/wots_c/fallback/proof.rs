@@ -1,17 +1,24 @@
-//! The signed view selects one signature type for the entire quorum.
+//! A vote carries one signature. A quorum may include both kinds of vote.
 
+use super::Route;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, ReadSize, Write,
 };
-use commonware_utils::max;
+use commonware_cryptography::certificate::{AssemblyError, Signers};
+use commonware_cryptography_wots_c::{
+    Variant,
+    consensus::{self, EpochConfig},
+};
+use commonware_utils::{Faults, N3f1, max};
+use core::num::NonZeroU32;
 
 /// The tag selects a decoder. The signed view determines whether the tag is valid.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Proof<W, F> {
-    /// Evidence under the registered WOTS+C roots.
+    /// A vote signed under the registered WOTS+C roots.
     Wots(W),
-    /// Evidence under the registered fallback keys.
+    /// A vote signed with the registered fallback key.
     Fallback(F),
 }
 
@@ -82,7 +89,8 @@ impl<'a, W: arbitrary::Arbitrary<'a>, F: arbitrary::Arbitrary<'a>> arbitrary::Ar
     }
 }
 
-/// Exactly one field must carry a quorum for the signed view.
+/// One quorum grouped by signature type. Each part lists signatures in ascending
+/// signer order. The two signer bitmaps must be disjoint.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Certificate<W, F> {
@@ -90,17 +98,6 @@ pub struct Certificate<W, F> {
     pub wots: Option<W>,
     /// Signatures and optional membership evidence under the fallback keys.
     pub fallback: Option<F>,
-}
-
-impl<W, F> Certificate<W, F> {
-    // A view selects one scheme for the whole committee.
-    pub(super) const fn proof(&self) -> Option<Proof<&W, &F>> {
-        match (&self.wots, &self.fallback) {
-            (Some(w), None) => Some(Proof::Wots(w)),
-            (None, Some(f)) => Some(Proof::Fallback(f)),
-            _ => None,
-        }
-    }
 }
 
 impl<W: Write, F: Write> Write for Certificate<W, F> {
@@ -124,5 +121,49 @@ impl<W: Read<Cfg = usize>, F: Read<Cfg = usize>> Read for Certificate<W, F> {
             wots: Option::<W>::read_cfg(buf, max)?,
             fallback: Option::<F>::read_cfg(buf, max)?,
         })
+    }
+}
+
+// The same membership check applies to full and light proofs. A duplicate
+// across bitmaps must fail even if the remaining signers still form a quorum.
+pub(super) fn quorum(
+    participants: NonZeroU32,
+    wots: Option<&Signers>,
+    fallback: Option<&Signers>,
+) -> Result<(), AssemblyError> {
+    let required = N3f1::quorum(participants);
+    let found = match (wots, fallback) {
+        (Some(a), Some(b)) => Signers::new(participants.get(), a.iter().chain(b.iter()))?.count(),
+        (Some(s), None) | (None, Some(s)) => s.count(),
+        (None, None) => 0,
+    };
+    if found < required as usize {
+        return Err(AssemblyError::InsufficientAttestations(
+            required,
+            found as u32,
+        ));
+    }
+    Ok(())
+}
+
+impl Route {
+    pub(super) fn accepts_certificate<V: Variant, E: EpochConfig>(
+        self,
+        participants: NonZeroU32,
+        wots: Option<&consensus::Certificate<V, E>>,
+        fallback: Option<&Signers>,
+    ) -> bool {
+        let n = participants.get() as usize;
+        if let Some(c) = wots
+            && (c.signers.len() != n || !c.signatures.iter().all(|s| self.accepts_wots(s.slot)))
+        {
+            return false;
+        }
+        if let Some(s) = fallback
+            && (s.len() != n || !self.accepts_fallback())
+        {
+            return false;
+        }
+        quorum(participants, wots.map(|c| &c.signers), fallback).is_ok()
     }
 }

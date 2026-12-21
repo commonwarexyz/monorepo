@@ -1,23 +1,17 @@
-//! Assign two WOTS+C slots to each view, then switch to a stateless key.
+//! Use WOTS+C for the first `SLOTS / 2` views and allow a stateless fallback after that.
+//! Peers check the view in the signed vote. They can verify it before reaching that view.
 //!
 //! ```text
-//! TreeLayout<2, 3>     view 1      ...    view 8       view 9 and later
-//! Notarize             slot 0             slot 14      fallback
-//! Finalize or Nullify  slot 1             slot 15      fallback
+//! TreeLayout<2, 3>             view 1     ...    view 8      view 9 and later
+//! Assigned   Notarize          slot 0            slot 14     fallback
+//! Assigned   Finalize/Nullify  slot 1            slot 15     fallback
+//! Counter    any vote          next slot         next slot   WOTS+C or fallback
 //! ```
 //!
-//! Finalize and Nullify share a slot because a validator can cast only one.
-//! Every verifier checks the signed view, even when its own view differs.
-//! A leader change can skip views and leave their keys unused.
-//!
-//! ```text
-//! leader term      views 1 through 8       views 9 through 16
-//! Nullification(1) ---------------------> Notarize(9)
-//!                  skip views 2 through 8    fallback
-//! ```
-//!
-//! The vote in view 9 uses fallback even if the signer has 15 keys left.
-//! Each certificate needs a full quorum of the type its view requires.
+//! [Policy::Assigned] fixes each vote's slot. [Policy::Counter] saves keys across skipped
+//! views. Beyond the cutoff, a counter signer uses fallback until a finalization covers
+//! the last WOTS+C-only view. This leaves keys for earlier timeouts and delayed
+//! certifications. A quorum can include both kinds of signature.
 //!
 //! Register the WOTS+C roots and one fallback public key per identity before the epoch.
 //! Use a fresh tree and voter partition each epoch. The application namespace identifies
@@ -42,6 +36,32 @@
 //! Simplex syncs each signed vote before publication. On restart, open a fresh signer
 //! with the same tree and replay the journal. Direct callers must recover retained
 //! signatures before signing.
+//!
+//! The voter passes its last finalized view to [`sign_after`] so it can spend saved counter
+//! keys beyond the cutoff. Direct calls to `Notarize::sign`, `Nullify::sign` and `Finalize::sign`
+//! assume no finalization and use fallback beyond the cutoff.
+//!
+//! [`sign_after`]: commonware_cryptography::certificate::StatefulSigner::sign_after
+//!
+//! # Counter votes across a stable leader change
+//!
+//! With eight views per leader, a nullification in view 1 skips views 2 through 8. A signer
+//! with 16 keys (`TreeLayout<2, 3>`) can cross the cutoff after just one vote.
+//!
+//! ```text
+//!              Nullification(1)               Finalization(9)
+//!  Nullify(1)  --------------->  Notarize(9)  --------------->  Notarize(10)
+//!    slot 0                       fallback                         slot 1
+//! 15 keys left                  15 keys left                    14 keys left
+//! ```
+//!
+//! The signer uses fallback in view 9 and resumes spending one-time keys after seeing
+//! `Finalization(9)`. Peers cannot tell how many keys it has left or which finalizations
+//! it has seen. A Byzantine signer can keep choosing fallback from view 9 onward.
+//!
+//! With this tree, each W512 vote signature occupies 292 bytes (4 for the slot, 240 for the
+//! signature and 48 for the path). An SLH-DSA-SHA2-128s fallback signature occupies 7,856 bytes.
+//! A single fallback vote also adds the entire fallback roster to a light proof.
 
 mod light;
 mod proof;
@@ -65,14 +85,25 @@ use commonware_utils::ordered::BiMap;
 pub use light::{FallbackProof, LightVerifier, Prover};
 pub use proof::{Certificate, Proof};
 pub use scheme::Scheme;
-use stateless::Scheme as Fallback;
+use stateless::{Part, Scheme as Fallback};
 
 mod stateless {
     use super::{Namespace, Signer, Subject};
-    use commonware_utils::N3f1;
+    use commonware_utils::Faults;
+    use core::num::NonZeroU32;
+
+    // Each part needs at least one signature. The enclosing scheme requires
+    // a single N3f1 quorum across both disjoint signer sets.
+    pub struct Part;
+
+    impl Faults for Part {
+        fn max_faults(n: NonZeroU32) -> u32 {
+            n.get() - 1
+        }
+    }
 
     commonware_cryptography::impl_certificate_individual!(
-        "Fallback", Subject<'a, D>, Namespace, N3f1, K, K: Signer
+        "Fallback", Subject<'a, D>, Namespace, Part, K, K: Signer
     );
 
     impl<P: commonware_utils::Array, K: Signer> Scheme<P, K> {
@@ -95,20 +126,18 @@ fn roster_commitment<H: Hasher>(roster: &BiMap<impl PublicKey, impl PublicKey>) 
     H::hash(&[ROSTER_DOMAIN, &roster.encode()])
 }
 
-// Bind the signing namespace to the two-slot schedule.
-const ASSIGNED: u8 = 0;
-
 // Only the application namespace has variable length, so it comes last.
 fn namespaces<V: Variant, E: EpochConfig>(
     base: &[u8],
     epoch: Epoch,
+    policy: Policy,
     roster: &V::Digest,
 ) -> (V::Digest, V::Digest) {
     let derive = |domain: &[u8]| {
         V::Hasher::hash(&[
             domain,
             &epoch.get().to_be_bytes(),
-            &[ASSIGNED],
+            &[policy as u8],
             &consensus::parameters::<V, E>(),
             roster,
             base,
@@ -117,14 +146,29 @@ fn namespaces<V: Variant, E: EpochConfig>(
     (derive(PRIMARY_DOMAIN), derive(SECONDARY_DOMAIN))
 }
 
+/// The epoch's authenticated rule for allocating one-time keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Policy {
+    /// The protocol assigns two slots per view. Skipped views leave their keys unused.
+    Assigned = 0,
+    /// Spend one-time keys in signing order. Beyond the cutoff, peers accept either key type.
+    Counter = 1,
+}
+
+/// The signed view fixes fallback eligibility and the slot for an assigned vote.
 #[derive(Clone, Copy)]
-enum Route {
-    Wots(u32),
-    Fallback,
+struct Route {
+    policy: Policy,
+    assigned: Option<u32>,
 }
 
 impl Route {
-    fn new<E: EpochConfig, D: Digest>(epoch: Epoch, subject: Subject<'_, D>) -> Option<Self> {
+    fn new<E: EpochConfig, D: Digest>(
+        policy: Policy,
+        epoch: Epoch,
+        subject: Subject<'_, D>,
+    ) -> Option<Self> {
         let round = match subject {
             Subject::Notarize { proposal } | Subject::Finalize { proposal } => proposal.round,
             Subject::Nullify { round } => round,
@@ -135,10 +179,18 @@ impl Route {
 
         // Compare before doubling so even the last u64 view is safe.
         let index = round.view().get().checked_sub(1)?;
-        if index >= (E::SLOTS / 2) as u64 {
-            return Some(Self::Fallback);
-        }
-        let second = !matches!(subject, Subject::Notarize { .. });
-        Some(Self::Wots(2 * index as u32 + u32::from(second)))
+        let assigned = (index < (E::SLOTS / 2) as u64).then(|| {
+            let second = !matches!(subject, Subject::Notarize { .. });
+            2 * index as u32 + u32::from(second)
+        });
+        Some(Self { policy, assigned })
+    }
+
+    fn accepts_wots(self, slot: u32) -> bool {
+        self.policy == Policy::Counter || self.assigned == Some(slot)
+    }
+
+    const fn accepts_fallback(self) -> bool {
+        self.assigned.is_none()
     }
 }
