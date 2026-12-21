@@ -617,7 +617,8 @@ impl<D: Digest> Profile<D> {
             view_retention: tuning.view_retention.get(),
             actual,
         };
-        let retained = Self::retained_views(tuning.view_retention).ok_or_else(|| retention.clone())?;
+        let retained =
+            Self::retained_views(tuning.view_retention).ok_or_else(|| retention.clone())?;
         let required = required.checked_add(retained - 1).ok_or(retention)?;
         if actual < required {
             return Err(Error::ArtifactCacheTooSmall { required, actual });

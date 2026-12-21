@@ -383,11 +383,10 @@ fn block_soak(profile: CompletionProfile) -> (LogicalRun, Vec<u64>, u64) {
     for height in 1..=MACHINE_SCALE_BLOCKS_PER_CHAIN {
         let mut cohort = Vec::with_capacity(MACHINE_SCALE_PARTICIPANTS);
         for chain in 0..MACHINE_SCALE_PARTICIPANTS {
-            let parent = headers[chain]
-                .last()
-                .map_or_else(|| genesis[chain].digest(), |header| {
-                    header.block_ref::<Sha256>().digest()
-                });
+            let parent = headers[chain].last().map_or_else(
+                || genesis[chain].digest(),
+                |header| header.block_ref::<Sha256>().digest(),
+            );
             let marker = (chain as u64) << 32 | height;
             let header = TransactionBlockHeader::new(
                 protocol.epoch(),
