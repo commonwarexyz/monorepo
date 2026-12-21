@@ -1,4 +1,4 @@
-use super::{Config, Operation, ReadKey, batch};
+use super::{Config, Operation, batch, operation::read_key_prefix};
 use crate::{
     Context,
     index::immutable::Index,
@@ -10,13 +10,13 @@ use crate::{
     qmdb::{
         Error, chain,
         metrics::Metrics,
-        operation::{Committable as _, Key},
+        operation::{Committable as _, Key, KeyConfig},
         sync::source,
         value::ValueEncoding,
     },
     translator::Translator,
 };
-use commonware_codec::{Copying, EncodeShared};
+use commonware_codec::{Copying, EncodeShared, Read};
 use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
@@ -45,7 +45,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: Contiguous<Item = Operation<F, K, V>>,
-    Operation<F, K, V>: ReadKey<K>,
+    Operation<F, K, V>: Read<Cfg: KeyConfig<K>>,
     T: Translator,
 {
     // Size the table for every replayed operation, an upper bound on the sets among them, so the
@@ -67,7 +67,7 @@ where
         init_buffer,
         ReadOptions::DONT_CACHE,
         |loc, bytes, cfg| {
-            if let Some(key) = Operation::<F, K, V>::read_key(&mut Copying(bytes), cfg)? {
+            if let Some(key) = read_key_prefix::<K>(&mut Copying(bytes), cfg.key_config())? {
                 loader.insert(key.as_ref(), loc);
             }
             Ok(())
@@ -160,7 +160,7 @@ where
     where
         E: Spawner,
         C: authenticated::Backing<E> + 'static,
-        Operation<F, K, V>: ReadKey<K>,
+        Operation<F, K, V>: Read<Cfg: KeyConfig<K>>,
     {
         // Index reconstruction replays from the selected commit's inactivity floor, so that
         // floor must remain in the retained operation prefix.

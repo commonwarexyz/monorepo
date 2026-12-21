@@ -1,4 +1,4 @@
-use super::{COMMIT_CONTEXT, Operation, ReadKey, SET_CONTEXT};
+use super::{COMMIT_CONTEXT, Operation, SET_CONTEXT};
 use crate::{
     merkle::Family,
     qmdb::{
@@ -36,17 +36,11 @@ impl<F: Family, K: Key, V: VariableValue> Write for Operation<F, K, VariableEnco
     }
 }
 
-impl<F: Family, K: Key, V: VariableValue> ReadKey<K> for Operation<F, K, VariableEncoding<V>> {
-    fn read_key(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Option<K>, CodecError> {
-        super::read_key_prefix(buf, &cfg.0)
-    }
-}
-
 impl<F: Family, K: Key, V: VariableValue> Read for Operation<F, K, VariableEncoding<V>> {
     type Cfg = (<K as Read>::Cfg, <V as Read>::Cfg);
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
-        match Self::read_key(buf, cfg)? {
+        match super::read_key_prefix(buf, &cfg.0)? {
             Some(key) => {
                 let value = V::read_cfg(buf, &cfg.1)?;
                 Ok(Self::Set(key, value))

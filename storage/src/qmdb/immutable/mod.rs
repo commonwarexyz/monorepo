@@ -102,7 +102,7 @@ pub use compact::{
     UnmerkleizedBatch as CompactUnmerkleizedBatch,
 };
 pub use db::Db;
-pub use operation::{COMMIT_CONTEXT, Operation, ReadKey, SET_CONTEXT};
+pub use operation::{COMMIT_CONTEXT, Operation, SET_CONTEXT};
 
 /// Compute the authenticated root of a newly initialized database without opening storage.
 ///
