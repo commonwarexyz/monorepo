@@ -105,15 +105,19 @@ impl<'a, K: Ord, F: Family> Iterator for Merged<'a, K, F> {
 }
 
 impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H, U, S> {
-    /// Each diff replaces the locations left by the previous one, so a key's entries apply
-    /// oldest diff first. The retained ancestors run newest first, so the pending prefix is taken
-    /// in reverse, ahead of the tip.
+    /// Applies the diffs the database does not hold yet: those of the `pending` nearest ancestors,
+    /// then this batch's own.
+    ///
+    /// An entry records the location its key held before that diff, so the diffs that change a
+    /// key apply oldest first. `ancestor_diffs` lists ancestors newest first, so its first
+    /// `pending` diffs are taken in reverse.
     ///
     /// ```text
-    /// chain       A -> B -> C -> D
-    /// database         ^
-    /// ancestors       [C, B, A]
-    /// apply            C, D
+    /// chain            A -> B -> C -> D (this batch)
+    /// database holds   A, B
+    /// ancestor_diffs   [C, B, A]
+    /// pending          1
+    /// applied here     C, then D
     /// ```
     fn apply_to_index<I: UnorderedIndex<Value = Location<F>>, const N: usize>(
         &self,
