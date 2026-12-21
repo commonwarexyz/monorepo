@@ -2,14 +2,14 @@
 
 use crate::{
     Epochable, Viewable,
-    simplex::scheme::{self, CertificateVerifier},
+    simplex::scheme::CertificateVerifier,
     types::{Attributable, Epoch, Participant, Round, View},
 };
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write};
 use commonware_cryptography::{
     Digest,
-    certificate::{AssemblyError, Attestation, Scheme, ScopeCfg, Verifier},
+    certificate::{AssemblyError, Attestation, Attester, ScopeCfg, StatefulSigner, Verifier},
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, iter::NonEmpty, max, non_empty};
@@ -208,7 +208,7 @@ impl<D: Digest> Viewable for Subject<'_, D> {
 
 /// Vote represents individual votes ([Notarize], [Nullify], [Finalize]).
 #[derive(Clone, Debug)]
-pub enum Vote<S: Scheme, D: Digest> {
+pub enum Vote<S: Attester, D: Digest> {
     /// A validator's notarize vote over a proposal.
     Notarize(Notarize<S, D>),
     /// A validator's nullify vote used to skip the current view.
@@ -217,7 +217,7 @@ pub enum Vote<S: Scheme, D: Digest> {
     Finalize(Finalize<S, D>),
 }
 
-impl<S: Scheme, D: Digest> PartialEq for Vote<S, D> {
+impl<S: Attester, D: Digest> PartialEq for Vote<S, D> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Notarize(a), Self::Notarize(b)) => a == b,
@@ -228,9 +228,9 @@ impl<S: Scheme, D: Digest> PartialEq for Vote<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for Vote<S, D> {}
+impl<S: Attester, D: Digest> Eq for Vote<S, D> {}
 
-impl<S: Scheme, D: Digest> Write for Vote<S, D> {
+impl<S: Attester, D: Digest> Write for Vote<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Notarize(v) => {
@@ -249,7 +249,7 @@ impl<S: Scheme, D: Digest> Write for Vote<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Vote<S, D> {
+impl<S: Attester, D: Digest> EncodeSize for Vote<S, D> {
     fn encode_size(&self) -> usize {
         1 + match self {
             Self::Notarize(v) => v.encode_size(),
@@ -259,7 +259,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Vote<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> MaxEncodeSize for Vote<S, D> {
+impl<S: Attester, D: Digest> MaxEncodeSize for Vote<S, D> {
     // A tag and the widest variant.
     const MAX_ENCODE_SIZE: usize = u8::SIZE
         + max(
@@ -271,7 +271,7 @@ impl<S: Scheme, D: Digest> MaxEncodeSize for Vote<S, D> {
         );
 }
 
-impl<S: Scheme, D: Digest> Read for Vote<S, D> {
+impl<S: Attester, D: Digest> Read for Vote<S, D> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -294,7 +294,7 @@ impl<S: Scheme, D: Digest> Read for Vote<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for Vote<S, D> {
+impl<S: Attester, D: Digest> Epochable for Vote<S, D> {
     fn epoch(&self) -> Epoch {
         match self {
             Self::Notarize(v) => v.epoch(),
@@ -304,7 +304,7 @@ impl<S: Scheme, D: Digest> Epochable for Vote<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for Vote<S, D> {
+impl<S: Attester, D: Digest> Viewable for Vote<S, D> {
     fn view(&self) -> View {
         match self {
             Self::Notarize(v) => v.view(),
@@ -315,7 +315,7 @@ impl<S: Scheme, D: Digest> Viewable for Vote<S, D> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Vote<S, D>
+impl<S: Attester, D: Digest> arbitrary::Arbitrary<'_> for Vote<S, D>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -528,7 +528,7 @@ where
 
 /// Artifact represents all consensus artifacts (votes and certificates) for storage.
 #[derive(Clone, Debug)]
-pub enum Artifact<S: Scheme, D: Digest> {
+pub enum Artifact<S: Attester, D: Digest> {
     /// A validator's notarize vote over a proposal.
     Notarize(Notarize<S, D>),
     /// A recovered certificate for a notarization.
@@ -545,7 +545,7 @@ pub enum Artifact<S: Scheme, D: Digest> {
     Finalization(Finalization<S, D>),
 }
 
-impl<S: Scheme, D: Digest> PartialEq for Artifact<S, D> {
+impl<S: Attester, D: Digest> PartialEq for Artifact<S, D> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Notarize(a), Self::Notarize(b)) => a == b,
@@ -560,9 +560,9 @@ impl<S: Scheme, D: Digest> PartialEq for Artifact<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for Artifact<S, D> {}
+impl<S: Attester, D: Digest> Eq for Artifact<S, D> {}
 
-impl<S: Scheme, D: Digest> Write for Artifact<S, D> {
+impl<S: Attester, D: Digest> Write for Artifact<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Notarize(v) => {
@@ -598,7 +598,7 @@ impl<S: Scheme, D: Digest> Write for Artifact<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Artifact<S, D> {
+impl<S: Attester, D: Digest> EncodeSize for Artifact<S, D> {
     fn encode_size(&self) -> usize {
         1 + match self {
             Self::Notarize(v) => v.encode_size(),
@@ -612,7 +612,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Artifact<S, D> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Artifact<S, D> {
+impl<S: Attester<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Artifact<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -655,7 +655,7 @@ impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Art
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for Artifact<S, D> {
+impl<S: Attester, D: Digest> Epochable for Artifact<S, D> {
     fn epoch(&self) -> Epoch {
         match self {
             Self::Notarize(v) => v.epoch(),
@@ -669,7 +669,7 @@ impl<S: Scheme, D: Digest> Epochable for Artifact<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for Artifact<S, D> {
+impl<S: Attester, D: Digest> Viewable for Artifact<S, D> {
     fn view(&self) -> View {
         match self {
             Self::Notarize(v) => v.view(),
@@ -683,7 +683,7 @@ impl<S: Scheme, D: Digest> Viewable for Artifact<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> From<Vote<S, D>> for Artifact<S, D> {
+impl<S: Attester, D: Digest> From<Vote<S, D>> for Artifact<S, D> {
     fn from(vote: Vote<S, D>) -> Self {
         match vote {
             Vote::Notarize(v) => Self::Notarize(v),
@@ -693,7 +693,7 @@ impl<S: Scheme, D: Digest> From<Vote<S, D>> for Artifact<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> From<Certificate<S, D>> for Artifact<S, D> {
+impl<S: Attester, D: Digest> From<Certificate<S, D>> for Artifact<S, D> {
     fn from(cert: Certificate<S, D>) -> Self {
         match cert {
             Certificate::Notarization(v) => Self::Notarization(v),
@@ -704,7 +704,7 @@ impl<S: Scheme, D: Digest> From<Certificate<S, D>> for Artifact<S, D> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Artifact<S, D>
+impl<S: Attester, D: Digest> arbitrary::Arbitrary<'_> for Artifact<S, D>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
@@ -834,22 +834,25 @@ where
 
 /// Validator vote that endorses a proposal for notarization.
 #[derive(Clone, Debug)]
-pub struct Notarize<S: Scheme, D: Digest> {
+pub struct Notarize<S: Attester, D: Digest> {
     /// Proposal being notarized.
     pub proposal: Proposal<D>,
     /// Scheme-specific attestation material.
     pub attestation: Attestation<S>,
 }
 
-impl<S: Scheme, D: Digest> Notarize<S, D> {
+impl<S: Attester, D: Digest> Notarize<S, D> {
     /// Signs a notarize vote for the provided proposal.
     pub fn sign(scheme: &S, proposal: Proposal<D>) -> Option<Self>
     where
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D> + StatefulSigner,
     {
-        let attestation = scheme.sign::<D>(Subject::Notarize {
-            proposal: &proposal,
-        })?;
+        let attestation = scheme.sign_after::<D>(
+            Subject::Notarize {
+                proposal: &proposal,
+            },
+            0,
+        )?;
 
         Some(Self {
             proposal,
@@ -863,7 +866,7 @@ impl<S: Scheme, D: Digest> Notarize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D>,
     {
         scheme.verify_attestation::<_, D>(
             rng,
@@ -881,40 +884,40 @@ impl<S: Scheme, D: Digest> Notarize<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> PartialEq for Notarize<S, D> {
+impl<S: Attester, D: Digest> PartialEq for Notarize<S, D> {
     fn eq(&self, other: &Self) -> bool {
         self.proposal == other.proposal && self.attestation == other.attestation
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for Notarize<S, D> {}
+impl<S: Attester, D: Digest> Eq for Notarize<S, D> {}
 
-impl<S: Scheme, D: Digest> Hash for Notarize<S, D> {
+impl<S: Attester, D: Digest> Hash for Notarize<S, D> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.proposal.hash(state);
         self.attestation.hash(state);
     }
 }
 
-impl<S: Scheme, D: Digest> Write for Notarize<S, D> {
+impl<S: Attester, D: Digest> Write for Notarize<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.proposal.write(writer);
         self.attestation.write(writer);
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Notarize<S, D> {
+impl<S: Attester, D: Digest> EncodeSize for Notarize<S, D> {
     fn encode_size(&self) -> usize {
         self.proposal.encode_size() + self.attestation.encode_size()
     }
 }
 
-impl<S: Scheme, D: Digest> MaxEncodeSize for Notarize<S, D> {
+impl<S: Attester, D: Digest> MaxEncodeSize for Notarize<S, D> {
     const MAX_ENCODE_SIZE: usize =
         Proposal::<D>::MAX_ENCODE_SIZE + Attestation::<S>::MAX_ENCODE_SIZE;
 }
 
-impl<S: Scheme, D: Digest> Read for Notarize<S, D> {
+impl<S: Attester, D: Digest> Read for Notarize<S, D> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -928,26 +931,26 @@ impl<S: Scheme, D: Digest> Read for Notarize<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Attributable for Notarize<S, D> {
+impl<S: Attester, D: Digest> Attributable for Notarize<S, D> {
     fn signer(&self) -> Participant {
         self.attestation.signer
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for Notarize<S, D> {
+impl<S: Attester, D: Digest> Epochable for Notarize<S, D> {
     fn epoch(&self) -> Epoch {
         self.proposal.epoch()
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for Notarize<S, D> {
+impl<S: Attester, D: Digest> Viewable for Notarize<S, D> {
     fn view(&self) -> View {
         self.proposal.view()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Notarize<S, D>
+impl<S: Attester, D: Digest> arbitrary::Arbitrary<'_> for Notarize<S, D>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -1009,7 +1012,7 @@ impl<S: Verifier, D: Digest> Notarization<S, D> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
-        S: Scheme,
+        S: Attester,
         I: Iterator<Item = Notarize<S, D>>,
     {
         let (first, notarizes) = notarizes.into_parts();
@@ -1034,7 +1037,7 @@ impl<S: Verifier, D: Digest> Notarization<S, D> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
-        S: Scheme,
+        S: Attester,
         I: Iterator<Item = &'a Notarize<S, D>>,
     {
         Self::from_owned_notarizes(
@@ -1144,35 +1147,35 @@ where
 /// Validator vote for nullifying the current round, i.e. skip the current round.
 /// This is typically used when the leader is unresponsive or fails to propose a valid block.
 #[derive(Clone, Debug)]
-pub struct Nullify<S: Scheme> {
+pub struct Nullify<S: Attester> {
     /// The round to be nullified (skipped).
     pub round: Round,
     /// Scheme-specific attestation material.
     pub attestation: Attestation<S>,
 }
 
-impl<S: Scheme> PartialEq for Nullify<S> {
+impl<S: Attester> PartialEq for Nullify<S> {
     fn eq(&self, other: &Self) -> bool {
         self.round == other.round && self.attestation == other.attestation
     }
 }
 
-impl<S: Scheme> Eq for Nullify<S> {}
+impl<S: Attester> Eq for Nullify<S> {}
 
-impl<S: Scheme> Hash for Nullify<S> {
+impl<S: Attester> Hash for Nullify<S> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.round.hash(state);
         self.attestation.hash(state);
     }
 }
 
-impl<S: Scheme> Nullify<S> {
+impl<S: Attester> Nullify<S> {
     /// Signs a nullify vote for the given round.
     pub fn sign<D: Digest>(scheme: &S, round: Round) -> Option<Self>
     where
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D> + StatefulSigner,
     {
-        let attestation = scheme.sign::<D>(Subject::Nullify { round })?;
+        let attestation = scheme.sign_after::<D>(Subject::Nullify { round }, 0)?;
 
         Some(Self { round, attestation })
     }
@@ -1183,7 +1186,7 @@ impl<S: Scheme> Nullify<S> {
     pub fn verify<R, D: Digest>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D>,
     {
         scheme.verify_attestation::<_, D>(
             rng,
@@ -1199,24 +1202,24 @@ impl<S: Scheme> Nullify<S> {
     }
 }
 
-impl<S: Scheme> Write for Nullify<S> {
+impl<S: Attester> Write for Nullify<S> {
     fn write(&self, writer: &mut impl BufMut) {
         self.round.write(writer);
         self.attestation.write(writer);
     }
 }
 
-impl<S: Scheme> EncodeSize for Nullify<S> {
+impl<S: Attester> EncodeSize for Nullify<S> {
     fn encode_size(&self) -> usize {
         self.round.encode_size() + self.attestation.encode_size()
     }
 }
 
-impl<S: Scheme> MaxEncodeSize for Nullify<S> {
+impl<S: Attester> MaxEncodeSize for Nullify<S> {
     const MAX_ENCODE_SIZE: usize = Round::MAX_ENCODE_SIZE + Attestation::<S>::MAX_ENCODE_SIZE;
 }
 
-impl<S: Scheme> Read for Nullify<S> {
+impl<S: Attester> Read for Nullify<S> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -1227,26 +1230,26 @@ impl<S: Scheme> Read for Nullify<S> {
     }
 }
 
-impl<S: Scheme> Attributable for Nullify<S> {
+impl<S: Attester> Attributable for Nullify<S> {
     fn signer(&self) -> Participant {
         self.attestation.signer
     }
 }
 
-impl<S: Scheme> Epochable for Nullify<S> {
+impl<S: Attester> Epochable for Nullify<S> {
     fn epoch(&self) -> Epoch {
         self.round.epoch()
     }
 }
 
-impl<S: Scheme> Viewable for Nullify<S> {
+impl<S: Attester> Viewable for Nullify<S> {
     fn view(&self) -> View {
         self.round.view()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme> arbitrary::Arbitrary<'_> for Nullify<S>
+impl<S: Attester> arbitrary::Arbitrary<'_> for Nullify<S>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
 {
@@ -1284,7 +1287,7 @@ impl<S: Verifier> Nullification<S> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
-        S: Scheme,
+        S: Attester,
         I: Iterator<Item = Nullify<S>>,
     {
         let (first, nullifies) = nullifies.into_parts();
@@ -1305,7 +1308,7 @@ impl<S: Verifier> Nullification<S> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
-        S: Scheme,
+        S: Attester,
         I: Iterator<Item = &'a Nullify<S>>,
     {
         Self::from_owned_nullifies(
@@ -1407,22 +1410,25 @@ where
 /// This happens after a proposal has been notarized, confirming it as the canonical block
 /// for this round.
 #[derive(Clone, Debug)]
-pub struct Finalize<S: Scheme, D: Digest> {
+pub struct Finalize<S: Attester, D: Digest> {
     /// Proposal being finalized.
     pub proposal: Proposal<D>,
     /// Scheme-specific attestation material.
     pub attestation: Attestation<S>,
 }
 
-impl<S: Scheme, D: Digest> Finalize<S, D> {
+impl<S: Attester, D: Digest> Finalize<S, D> {
     /// Signs a finalize vote for the provided proposal.
     pub fn sign(scheme: &S, proposal: Proposal<D>) -> Option<Self>
     where
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D> + StatefulSigner,
     {
-        let attestation = scheme.sign::<D>(Subject::Finalize {
-            proposal: &proposal,
-        })?;
+        let attestation = scheme.sign_after::<D>(
+            Subject::Finalize {
+                proposal: &proposal,
+            },
+            0,
+        )?;
 
         Some(Self {
             proposal,
@@ -1436,7 +1442,7 @@ impl<S: Scheme, D: Digest> Finalize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D>,
     {
         scheme.verify_attestation::<_, D>(
             rng,
@@ -1454,40 +1460,40 @@ impl<S: Scheme, D: Digest> Finalize<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> PartialEq for Finalize<S, D> {
+impl<S: Attester, D: Digest> PartialEq for Finalize<S, D> {
     fn eq(&self, other: &Self) -> bool {
         self.proposal == other.proposal && self.attestation == other.attestation
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for Finalize<S, D> {}
+impl<S: Attester, D: Digest> Eq for Finalize<S, D> {}
 
-impl<S: Scheme, D: Digest> Hash for Finalize<S, D> {
+impl<S: Attester, D: Digest> Hash for Finalize<S, D> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.proposal.hash(state);
         self.attestation.hash(state);
     }
 }
 
-impl<S: Scheme, D: Digest> Write for Finalize<S, D> {
+impl<S: Attester, D: Digest> Write for Finalize<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.proposal.write(writer);
         self.attestation.write(writer);
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Finalize<S, D> {
+impl<S: Attester, D: Digest> EncodeSize for Finalize<S, D> {
     fn encode_size(&self) -> usize {
         self.proposal.encode_size() + self.attestation.encode_size()
     }
 }
 
-impl<S: Scheme, D: Digest> MaxEncodeSize for Finalize<S, D> {
+impl<S: Attester, D: Digest> MaxEncodeSize for Finalize<S, D> {
     const MAX_ENCODE_SIZE: usize =
         Proposal::<D>::MAX_ENCODE_SIZE + Attestation::<S>::MAX_ENCODE_SIZE;
 }
 
-impl<S: Scheme, D: Digest> Read for Finalize<S, D> {
+impl<S: Attester, D: Digest> Read for Finalize<S, D> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -1501,26 +1507,26 @@ impl<S: Scheme, D: Digest> Read for Finalize<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Attributable for Finalize<S, D> {
+impl<S: Attester, D: Digest> Attributable for Finalize<S, D> {
     fn signer(&self) -> Participant {
         self.attestation.signer
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for Finalize<S, D> {
+impl<S: Attester, D: Digest> Epochable for Finalize<S, D> {
     fn epoch(&self) -> Epoch {
         self.proposal.epoch()
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for Finalize<S, D> {
+impl<S: Attester, D: Digest> Viewable for Finalize<S, D> {
     fn view(&self) -> View {
         self.proposal.view()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Finalize<S, D>
+impl<S: Attester, D: Digest> arbitrary::Arbitrary<'_> for Finalize<S, D>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -1564,7 +1570,7 @@ impl<S: Verifier, D: Digest> Finalization<S, D> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
-        S: Scheme,
+        S: Attester,
         I: Iterator<Item = Finalize<S, D>>,
     {
         let (first, finalizes) = finalizes.into_parts();
@@ -1589,7 +1595,7 @@ impl<S: Verifier, D: Digest> Finalization<S, D> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
-        S: Scheme,
+        S: Attester,
         I: Iterator<Item = &'a Finalize<S, D>>,
     {
         Self::from_owned_finalizes(
@@ -1700,7 +1706,7 @@ where
 /// verifies.
 ///
 /// ```text
-///   Activity<S: Scheme, D>          CertificateActivity<S: Verifier, D>
+///   Activity<S: Attester, D>        CertificateActivity<S: Verifier, D>
 ///   Notarization                    Notarization
 ///   Certification                   Certification
 ///   Nullification                   Nullification
@@ -1758,9 +1764,9 @@ impl<S: Verifier, D: Digest> Viewable for CertificateActivity<S, D> {
 /// be used to forge a partial signature for any player.
 ///
 /// Use [`crate::simplex::scheme::reporter::AttributableReporter`] to automatically filter and
-/// verify activities based on [`Scheme::is_attributable`].
+/// verify activities based on [`Attester::is_attributable`].
 #[derive(Clone, Debug)]
-pub enum Activity<S: Scheme, D: Digest> {
+pub enum Activity<S: Attester, D: Digest> {
     /// A validator's notarize vote over a proposal.
     Notarize(Notarize<S, D>),
     /// A recovered certificate for a notarization (scheme-specific).
@@ -1783,7 +1789,7 @@ pub enum Activity<S: Scheme, D: Digest> {
     NullifyFinalize(NullifyFinalize<S, D>),
 }
 
-impl<S: Scheme, D: Digest> PartialEq for Activity<S, D> {
+impl<S: Attester, D: Digest> PartialEq for Activity<S, D> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Notarize(a), Self::Notarize(b)) => a == b,
@@ -1801,9 +1807,9 @@ impl<S: Scheme, D: Digest> PartialEq for Activity<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for Activity<S, D> {}
+impl<S: Attester, D: Digest> Eq for Activity<S, D> {}
 
-impl<S: Scheme, D: Digest> Hash for Activity<S, D> {
+impl<S: Attester, D: Digest> Hash for Activity<S, D> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             Self::Notarize(v) => {
@@ -1850,7 +1856,7 @@ impl<S: Scheme, D: Digest> Hash for Activity<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Activity<S, D> {
+impl<S: Attester, D: Digest> Activity<S, D> {
     /// Returns the certificate this activity carries, or None for a vote or a fault.
     pub fn certificate(self) -> Option<CertificateActivity<S, D>> {
         match self {
@@ -1885,7 +1891,7 @@ impl<S: Scheme, D: Digest> Activity<S, D> {
     /// necessary before calling this method.
     pub fn verify<R: CryptoRng>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D>,
     {
         match self {
             Self::Notarize(n) => n.verify(rng, scheme, strategy),
@@ -1902,7 +1908,7 @@ impl<S: Scheme, D: Digest> Activity<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Write for Activity<S, D> {
+impl<S: Attester, D: Digest> Write for Activity<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Notarize(v) => {
@@ -1949,7 +1955,7 @@ impl<S: Scheme, D: Digest> Write for Activity<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Activity<S, D> {
+impl<S: Attester, D: Digest> EncodeSize for Activity<S, D> {
     fn encode_size(&self) -> usize {
         1 + match self {
             Self::Notarize(v) => v.encode_size(),
@@ -1966,7 +1972,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Activity<S, D> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Activity<S, D> {
+impl<S: Attester<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Activity<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -2020,7 +2026,7 @@ impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Act
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for Activity<S, D> {
+impl<S: Attester, D: Digest> Epochable for Activity<S, D> {
     fn epoch(&self) -> Epoch {
         match self {
             Self::Notarize(v) => v.epoch(),
@@ -2037,7 +2043,7 @@ impl<S: Scheme, D: Digest> Epochable for Activity<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for Activity<S, D> {
+impl<S: Attester, D: Digest> Viewable for Activity<S, D> {
     fn view(&self) -> View {
         match self {
             Self::Notarize(v) => v.view(),
@@ -2055,7 +2061,7 @@ impl<S: Scheme, D: Digest> Viewable for Activity<S, D> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Activity<S, D>
+impl<S: Attester, D: Digest> arbitrary::Arbitrary<'_> for Activity<S, D>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
@@ -2112,29 +2118,29 @@ where
 /// ConflictingNotarize represents evidence of a Byzantine validator sending conflicting notarizes.
 /// This is used to prove that a validator has equivocated (voted for different proposals in the same view).
 #[derive(Clone, Debug)]
-pub struct ConflictingNotarize<S: Scheme, D: Digest> {
+pub struct ConflictingNotarize<S: Attester, D: Digest> {
     /// The first conflicting notarize
     notarize_1: Notarize<S, D>,
     /// The second conflicting notarize
     notarize_2: Notarize<S, D>,
 }
 
-impl<S: Scheme, D: Digest> PartialEq for ConflictingNotarize<S, D> {
+impl<S: Attester, D: Digest> PartialEq for ConflictingNotarize<S, D> {
     fn eq(&self, other: &Self) -> bool {
         self.notarize_1 == other.notarize_1 && self.notarize_2 == other.notarize_2
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for ConflictingNotarize<S, D> {}
+impl<S: Attester, D: Digest> Eq for ConflictingNotarize<S, D> {}
 
-impl<S: Scheme, D: Digest> Hash for ConflictingNotarize<S, D> {
+impl<S: Attester, D: Digest> Hash for ConflictingNotarize<S, D> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.notarize_1.hash(state);
         self.notarize_2.hash(state);
     }
 }
 
-impl<S: Scheme, D: Digest> ConflictingNotarize<S, D> {
+impl<S: Attester, D: Digest> ConflictingNotarize<S, D> {
     /// Creates a new conflicting notarize evidence from two conflicting notarizes.
     ///
     /// # Panics
@@ -2159,39 +2165,39 @@ impl<S: Scheme, D: Digest> ConflictingNotarize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D>,
     {
         self.notarize_1.verify(rng, scheme, strategy)
             && self.notarize_2.verify(rng, scheme, strategy)
     }
 }
 
-impl<S: Scheme, D: Digest> Attributable for ConflictingNotarize<S, D> {
+impl<S: Attester, D: Digest> Attributable for ConflictingNotarize<S, D> {
     fn signer(&self) -> Participant {
         self.notarize_1.signer()
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for ConflictingNotarize<S, D> {
+impl<S: Attester, D: Digest> Epochable for ConflictingNotarize<S, D> {
     fn epoch(&self) -> Epoch {
         self.notarize_1.epoch()
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for ConflictingNotarize<S, D> {
+impl<S: Attester, D: Digest> Viewable for ConflictingNotarize<S, D> {
     fn view(&self) -> View {
         self.notarize_1.view()
     }
 }
 
-impl<S: Scheme, D: Digest> Write for ConflictingNotarize<S, D> {
+impl<S: Attester, D: Digest> Write for ConflictingNotarize<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.notarize_1.write(writer);
         self.notarize_2.write(writer);
     }
 }
 
-impl<S: Scheme, D: Digest> Read for ConflictingNotarize<S, D> {
+impl<S: Attester, D: Digest> Read for ConflictingNotarize<S, D> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -2215,14 +2221,14 @@ impl<S: Scheme, D: Digest> Read for ConflictingNotarize<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for ConflictingNotarize<S, D> {
+impl<S: Attester, D: Digest> EncodeSize for ConflictingNotarize<S, D> {
     fn encode_size(&self) -> usize {
         self.notarize_1.encode_size() + self.notarize_2.encode_size()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for ConflictingNotarize<S, D>
+impl<S: Attester, D: Digest> arbitrary::Arbitrary<'_> for ConflictingNotarize<S, D>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -2240,29 +2246,29 @@ where
 /// ConflictingFinalize represents evidence of a Byzantine validator sending conflicting finalizes.
 /// Similar to ConflictingNotarize, but for finalizes.
 #[derive(Clone, Debug)]
-pub struct ConflictingFinalize<S: Scheme, D: Digest> {
+pub struct ConflictingFinalize<S: Attester, D: Digest> {
     /// The second conflicting finalize
     finalize_1: Finalize<S, D>,
     /// The second conflicting finalize
     finalize_2: Finalize<S, D>,
 }
 
-impl<S: Scheme, D: Digest> PartialEq for ConflictingFinalize<S, D> {
+impl<S: Attester, D: Digest> PartialEq for ConflictingFinalize<S, D> {
     fn eq(&self, other: &Self) -> bool {
         self.finalize_1 == other.finalize_1 && self.finalize_2 == other.finalize_2
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for ConflictingFinalize<S, D> {}
+impl<S: Attester, D: Digest> Eq for ConflictingFinalize<S, D> {}
 
-impl<S: Scheme, D: Digest> Hash for ConflictingFinalize<S, D> {
+impl<S: Attester, D: Digest> Hash for ConflictingFinalize<S, D> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.finalize_1.hash(state);
         self.finalize_2.hash(state);
     }
 }
 
-impl<S: Scheme, D: Digest> ConflictingFinalize<S, D> {
+impl<S: Attester, D: Digest> ConflictingFinalize<S, D> {
     /// Creates a new conflicting finalize evidence from two conflicting finalizes.
     ///
     /// # Panics
@@ -2287,39 +2293,39 @@ impl<S: Scheme, D: Digest> ConflictingFinalize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D>,
     {
         self.finalize_1.verify(rng, scheme, strategy)
             && self.finalize_2.verify(rng, scheme, strategy)
     }
 }
 
-impl<S: Scheme, D: Digest> Attributable for ConflictingFinalize<S, D> {
+impl<S: Attester, D: Digest> Attributable for ConflictingFinalize<S, D> {
     fn signer(&self) -> Participant {
         self.finalize_1.signer()
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for ConflictingFinalize<S, D> {
+impl<S: Attester, D: Digest> Epochable for ConflictingFinalize<S, D> {
     fn epoch(&self) -> Epoch {
         self.finalize_1.epoch()
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for ConflictingFinalize<S, D> {
+impl<S: Attester, D: Digest> Viewable for ConflictingFinalize<S, D> {
     fn view(&self) -> View {
         self.finalize_1.view()
     }
 }
 
-impl<S: Scheme, D: Digest> Write for ConflictingFinalize<S, D> {
+impl<S: Attester, D: Digest> Write for ConflictingFinalize<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.finalize_1.write(writer);
         self.finalize_2.write(writer);
     }
 }
 
-impl<S: Scheme, D: Digest> Read for ConflictingFinalize<S, D> {
+impl<S: Attester, D: Digest> Read for ConflictingFinalize<S, D> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -2343,14 +2349,14 @@ impl<S: Scheme, D: Digest> Read for ConflictingFinalize<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for ConflictingFinalize<S, D> {
+impl<S: Attester, D: Digest> EncodeSize for ConflictingFinalize<S, D> {
     fn encode_size(&self) -> usize {
         self.finalize_1.encode_size() + self.finalize_2.encode_size()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for ConflictingFinalize<S, D>
+impl<S: Attester, D: Digest> arbitrary::Arbitrary<'_> for ConflictingFinalize<S, D>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -2369,29 +2375,29 @@ where
 /// for the same view, which is contradictory behavior (a validator should either try to skip a view OR
 /// finalize a proposal, not both).
 #[derive(Clone, Debug)]
-pub struct NullifyFinalize<S: Scheme, D: Digest> {
+pub struct NullifyFinalize<S: Attester, D: Digest> {
     /// The conflicting nullify
     nullify: Nullify<S>,
     /// The conflicting finalize
     finalize: Finalize<S, D>,
 }
 
-impl<S: Scheme, D: Digest> PartialEq for NullifyFinalize<S, D> {
+impl<S: Attester, D: Digest> PartialEq for NullifyFinalize<S, D> {
     fn eq(&self, other: &Self) -> bool {
         self.nullify == other.nullify && self.finalize == other.finalize
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for NullifyFinalize<S, D> {}
+impl<S: Attester, D: Digest> Eq for NullifyFinalize<S, D> {}
 
-impl<S: Scheme, D: Digest> Hash for NullifyFinalize<S, D> {
+impl<S: Attester, D: Digest> Hash for NullifyFinalize<S, D> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.nullify.hash(state);
         self.finalize.hash(state);
     }
 }
 
-impl<S: Scheme, D: Digest> NullifyFinalize<S, D> {
+impl<S: Attester, D: Digest> NullifyFinalize<S, D> {
     /// Creates a new nullify-finalize evidence from a nullify and a finalize.
     pub fn new(nullify: Nullify<S>, finalize: Finalize<S, D>) -> Self {
         assert_eq!(nullify.round, finalize.round());
@@ -2404,38 +2410,38 @@ impl<S: Scheme, D: Digest> NullifyFinalize<S, D> {
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
-        S: scheme::Scheme<D>,
+        S: CertificateVerifier<D>,
     {
         self.nullify.verify(rng, scheme, strategy) && self.finalize.verify(rng, scheme, strategy)
     }
 }
 
-impl<S: Scheme, D: Digest> Attributable for NullifyFinalize<S, D> {
+impl<S: Attester, D: Digest> Attributable for NullifyFinalize<S, D> {
     fn signer(&self) -> Participant {
         self.nullify.signer()
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for NullifyFinalize<S, D> {
+impl<S: Attester, D: Digest> Epochable for NullifyFinalize<S, D> {
     fn epoch(&self) -> Epoch {
         self.nullify.epoch()
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for NullifyFinalize<S, D> {
+impl<S: Attester, D: Digest> Viewable for NullifyFinalize<S, D> {
     fn view(&self) -> View {
         self.nullify.view()
     }
 }
 
-impl<S: Scheme, D: Digest> Write for NullifyFinalize<S, D> {
+impl<S: Attester, D: Digest> Write for NullifyFinalize<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.nullify.write(writer);
         self.finalize.write(writer);
     }
 }
 
-impl<S: Scheme, D: Digest> Read for NullifyFinalize<S, D> {
+impl<S: Attester, D: Digest> Read for NullifyFinalize<S, D> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -2453,14 +2459,14 @@ impl<S: Scheme, D: Digest> Read for NullifyFinalize<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for NullifyFinalize<S, D> {
+impl<S: Attester, D: Digest> EncodeSize for NullifyFinalize<S, D> {
     fn encode_size(&self) -> usize {
         self.nullify.encode_size() + self.finalize.encode_size()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for NullifyFinalize<S, D>
+impl<S: Attester, D: Digest> arbitrary::Arbitrary<'_> for NullifyFinalize<S, D>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -2475,15 +2481,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simplex::{
-        quorum,
-        scheme::{
-            Scheme, bls12381_multisig,
-            bls12381_threshold::{
-                standard as bls12381_threshold_std, vrf as bls12381_threshold_vrf,
-            },
-            ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
-        },
+    use crate::simplex::scheme::{
+        Scheme, bls12381_multisig,
+        bls12381_threshold::{standard as bls12381_threshold_std, vrf as bls12381_threshold_vrf},
+        ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
     };
     use commonware_codec::{Decode, DecodeExt, Encode};
     use commonware_cryptography::{
@@ -2496,9 +2497,9 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_parallel::Sequential;
-    use commonware_utils::{Faults, N3f1, TestRng, test_rng};
+    use commonware_utils::{N3f1, TestRng, ordered::Quorum as _, test_rng};
 
     const NAMESPACE: &[u8] = b"test";
 
@@ -2623,7 +2624,7 @@ mod tests {
         notarize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         notarize_encode_decode(faest::fixture::<FaestEm128f, _>);
         notarize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         notarize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         notarize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2667,7 +2668,7 @@ mod tests {
         notarization_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         notarization_encode_decode(faest::fixture::<FaestEm128f, _>);
         notarization_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarization_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarization_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarization_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         notarization_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         notarization_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2699,7 +2700,7 @@ mod tests {
         nullify_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         nullify_encode_decode(faest::fixture::<FaestEm128f, _>);
         nullify_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        nullify_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        nullify_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         nullify_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         nullify_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         nullify_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2742,7 +2743,7 @@ mod tests {
         nullification_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         nullification_encode_decode(faest::fixture::<FaestEm128f, _>);
         nullification_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        nullification_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        nullification_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         nullification_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         nullification_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         nullification_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2775,7 +2776,7 @@ mod tests {
         finalize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         finalize_encode_decode(faest::fixture::<FaestEm128f, _>);
         finalize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         finalize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         finalize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         finalize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2816,7 +2817,7 @@ mod tests {
         finalization_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         finalization_encode_decode(faest::fixture::<FaestEm128f, _>);
         finalization_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        finalization_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        finalization_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         finalization_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         finalization_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         finalization_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2861,7 +2862,7 @@ mod tests {
         conflicting_notarize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         conflicting_notarize_encode_decode(faest::fixture::<FaestEm128f, _>);
         conflicting_notarize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        conflicting_notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        conflicting_notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         conflicting_notarize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         conflicting_notarize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         conflicting_notarize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2906,7 +2907,7 @@ mod tests {
         conflicting_finalize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         conflicting_finalize_encode_decode(faest::fixture::<FaestEm128f, _>);
         conflicting_finalize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        conflicting_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        conflicting_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         conflicting_finalize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         conflicting_finalize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         conflicting_finalize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2943,7 +2944,7 @@ mod tests {
         nullify_finalize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         nullify_finalize_encode_decode(faest::fixture::<FaestEm128f, _>);
         nullify_finalize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        nullify_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        nullify_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         nullify_finalize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         nullify_finalize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         nullify_finalize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2977,7 +2978,7 @@ mod tests {
         notarize_verify_wrong_namespace(fn_dsa::fixture::<FnDsa512, _>);
         notarize_verify_wrong_namespace(faest::fixture::<FaestEm128f, _>);
         notarize_verify_wrong_namespace(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarize_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarize_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarize_verify_wrong_namespace(bls12381_multisig::fixture::<MinPk, _>);
         notarize_verify_wrong_namespace(bls12381_multisig::fixture::<MinSig, _>);
         notarize_verify_wrong_namespace(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3010,7 +3011,7 @@ mod tests {
         notarize_verify_wrong_scheme(fn_dsa::fixture::<FnDsa512, _>);
         notarize_verify_wrong_scheme(faest::fixture::<FaestEm128f, _>);
         notarize_verify_wrong_scheme(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarize_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarize_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarize_verify_wrong_scheme(bls12381_multisig::fixture::<MinPk, _>);
         notarize_verify_wrong_scheme(bls12381_multisig::fixture::<MinSig, _>);
         notarize_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3029,7 +3030,7 @@ mod tests {
         let wrong_fixture = setup_seeded(5, 1, &f);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(3));
-        let quorum = N3f1::quorum(fixture.schemes.len()) as usize;
+        let quorum = fixture.verifier.participants().quorum::<N3f1>() as usize;
         let notarizes: Vec<_> = fixture
             .schemes
             .iter()
@@ -3052,7 +3053,7 @@ mod tests {
         notarization_verify_wrong_scheme(fn_dsa::fixture::<FnDsa512, _>);
         notarization_verify_wrong_scheme(faest::fixture::<FaestEm128f, _>);
         notarization_verify_wrong_scheme(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarization_verify_wrong_scheme(bls12381_multisig::fixture::<MinPk, _>);
         notarization_verify_wrong_scheme(bls12381_multisig::fixture::<MinSig, _>);
         notarization_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3072,7 +3073,7 @@ mod tests {
         let mut rng = test_rng();
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(4));
-        let quorum = N3f1::quorum(fixture.schemes.len()) as usize;
+        let quorum = fixture.verifier.participants().quorum::<N3f1>() as usize;
         let notarizes: Vec<_> = fixture
             .schemes
             .iter()
@@ -3096,7 +3097,7 @@ mod tests {
         notarization_verify_wrong_namespace(fn_dsa::fixture::<FnDsa512, _>);
         notarization_verify_wrong_namespace(faest::fixture::<FaestEm128f, _>);
         notarization_verify_wrong_namespace(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarization_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarization_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarization_verify_wrong_namespace(bls12381_multisig::fixture::<MinPk, _>);
         notarization_verify_wrong_namespace(bls12381_multisig::fixture::<MinSig, _>);
         notarization_verify_wrong_namespace(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3112,17 +3113,17 @@ mod tests {
     {
         let mut rng = test_rng();
         let fixture = fixture(&mut rng, NAMESPACE, 5);
-        let participant_count =
-            u32::try_from(fixture.schemes.len()).expect("participant count exceeds u32::MAX");
-        let quorum_size = quorum(participant_count);
-        let subquorum = usize::try_from(quorum_size - 1).expect("quorum exceeds usize::MAX");
-        assert!(quorum_size > 1, "test requires quorum larger than one");
+        let quorum_size = fixture.verifier.participants().quorum::<N3f1>();
+        assert!(
+            quorum_size > 1,
+            "the quorum must contain at least two signers"
+        );
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(5));
         let notarizes: Vec<_> = fixture
             .schemes
             .iter()
-            .take(subquorum)
+            .take((quorum_size - 1) as usize)
             .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
             .collect();
 
@@ -3145,7 +3146,7 @@ mod tests {
         notarization_recover_insufficient_signatures(faest::fixture::<FaestEm128f, _>);
         notarization_recover_insufficient_signatures(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
         notarization_recover_insufficient_signatures(
-            wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>,
+            wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>,
         );
         notarization_recover_insufficient_signatures(bls12381_multisig::fixture::<MinPk, _>);
         notarization_recover_insufficient_signatures(bls12381_multisig::fixture::<MinSig, _>);
@@ -3186,7 +3187,7 @@ mod tests {
         conflicting_notarize_detection(fn_dsa::fixture::<FnDsa512, _>);
         conflicting_notarize_detection(faest::fixture::<FaestEm128f, _>);
         conflicting_notarize_detection(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        conflicting_notarize_detection(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        conflicting_notarize_detection(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         conflicting_notarize_detection(bls12381_multisig::fixture::<MinPk, _>);
         conflicting_notarize_detection(bls12381_multisig::fixture::<MinSig, _>);
         conflicting_notarize_detection(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3225,7 +3226,7 @@ mod tests {
         nullify_finalize_detection(fn_dsa::fixture::<FnDsa512, _>);
         nullify_finalize_detection(faest::fixture::<FaestEm128f, _>);
         nullify_finalize_detection(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        nullify_finalize_detection(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        nullify_finalize_detection(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         nullify_finalize_detection(bls12381_multisig::fixture::<MinPk, _>);
         nullify_finalize_detection(bls12381_multisig::fixture::<MinSig, _>);
         nullify_finalize_detection(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3244,7 +3245,7 @@ mod tests {
         let wrong_fixture = setup_seeded(5, 1, &f);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(9));
-        let quorum = N3f1::quorum(fixture.schemes.len()) as usize;
+        let quorum = fixture.verifier.participants().quorum::<N3f1>() as usize;
         let finalizes: Vec<_> = fixture
             .schemes
             .iter()
@@ -3267,7 +3268,7 @@ mod tests {
         finalization_verify_wrong_scheme(fn_dsa::fixture::<FnDsa512, _>);
         finalization_verify_wrong_scheme(faest::fixture::<FaestEm128f, _>);
         finalization_verify_wrong_scheme(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        finalization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        finalization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         finalization_verify_wrong_scheme(bls12381_multisig::fixture::<MinPk, _>);
         finalization_verify_wrong_scheme(bls12381_multisig::fixture::<MinSig, _>);
         finalization_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinPk, _>);

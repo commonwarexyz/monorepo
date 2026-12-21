@@ -597,6 +597,9 @@ const _: () = assert!(KEYGEN_BATCH_CHAINS <= STACK_SCHEDULE_JOBS);
 /// Minimum steps on the `min_live`-th longest job to use a wide gear with a short queue.
 const MIN_WIDE_BURST: u32 = 8;
 
+/// Marginal-cost crossover for 8-lane vs 4-lane NEON BLAKE3 (`ceil(4 * t8 / t4)`).
+const BLAKE3_X8_MIN_LIVE: usize = 6;
+
 /// Marginal-cost crossover for 32-lane vs 16-lane AVX-512 BLAKE3 (`ceil(16 * t32 / t16)`).
 const BLAKE3_X32_MIN_LIVE: usize = 22;
 
@@ -901,7 +904,7 @@ impl<S: Simd, const WORDS: usize, const OUT: usize, const GROUPS: usize> GearKer
     }
 }
 
-/// For 16-byte nodes on AVX-512, BLAKE3 can switch from 32 lanes to 16.
+/// Interleave two independent groups of 16-byte nodes, then finish the tail with one.
 struct Blake3GearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
@@ -909,18 +912,28 @@ struct Blake3GearOp<'a> {
     n: usize,
 }
 
+impl Blake3GearOp<'_> {
+    /// Runs the wide gear for 16-byte nodes and returns the number of chains left.
+    #[inline(always)]
+    fn run_wide_16<S: Simd>(&mut self, simd: S) -> usize {
+        let min_live = match S::U32_LANES {
+            4 => BLAKE3_X8_MIN_LIVE,
+            16 => BLAKE3_X32_MIN_LIVE,
+            _ => return self.n_active,
+        };
+        let mut wide = Blake3Gear::<S, 5, 4, 2>::new(simd);
+        run_gear_lpt(&mut wide, self.jobs, self.active, self.n_active, min_live)
+    }
+}
+
 impl<S: Simd> Operation<S> for Blake3GearOp<'_> {
     type Output = ();
 
     #[inline(always)]
-    fn portable(self, simd: S) {
-        let mut n = self.n_active;
+    fn portable(mut self, simd: S) {
         match self.n {
             16 => {
-                if S::U32_LANES == 16 {
-                    let mut wide = Blake3Gear::<S, 5, 4, 2>::new(simd);
-                    n = run_gear_lpt(&mut wide, self.jobs, self.active, n, BLAKE3_X32_MIN_LIVE);
-                }
+                let n = self.run_wide_16(simd);
                 if n > 0 {
                     let mut narrow = Blake3Gear::<S, 5, 4, 1>::new(simd);
                     run_gear_lpt(&mut narrow, self.jobs, self.active, n, 1);
@@ -928,11 +941,11 @@ impl<S: Simd> Operation<S> for Blake3GearOp<'_> {
             }
             24 => {
                 let mut gear = Blake3Gear::<S, 7, 6, 1>::new(simd);
-                run_gear_lpt(&mut gear, self.jobs, self.active, n, 1);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             32 => {
                 let mut gear = Blake3Gear::<S, 9, 8, 1>::new(simd);
-                run_gear_lpt(&mut gear, self.jobs, self.active, n, 1);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             _ => unreachable!("unsupported WOTS+C node length"),
         }
@@ -2611,14 +2624,10 @@ mod tests {
     }
 
     impl RunGrind<'_> {
-        fn check_first_match(&self) {
+        fn check_first_match(&self) -> u32 {
             // Pair the selected counter with the scalar hash for this suite.
             let (counter, digest) = check_dispatch(self);
-            let hash = match self.kind {
-                0 => Blake3::salt_hash,
-                1 => Sha256::salt_hash,
-                _ => Sha3::salt_hash,
-            };
+            let key = *self.base_key;
 
             // Check every earlier counter independently of the batch and slot layout.
             let mut salt = [0; MAX_N];
@@ -2626,7 +2635,11 @@ mod tests {
             let mut expected = [0; MAX_N];
             for i in 0..=counter {
                 salt[self.n - 4..self.n].copy_from_slice(&i.to_le_bytes());
-                expected = hash(self.base_key, &salt, self.n);
+                expected = match self.kind {
+                    0 => Blake3::salt_hash(&key.into(), &salt, self.n),
+                    1 => Sha256::salt_hash(&key.into(), &salt, self.n),
+                    _ => Sha3::salt_hash(&key.into(), &salt, self.n),
+                };
                 assert_eq!(
                     extract_digits(&expected, self.n, self.w, &mut [0; MAX_L])
                         == Some(self.target_sum),
@@ -2645,6 +2658,7 @@ mod tests {
                     "changing bit {bit} left the digest admissible"
                 );
             }
+            counter
         }
     }
 
@@ -2934,15 +2948,24 @@ mod tests {
             });
 
             // The first matching salt counter must be independent of the batch width.
-            RunGrind {
+            // For W512, prefix 4476 hits counter 37 (lane 5 on 16- and 8-lane profiles, lane 1 on
+            // 4-lane), exercising multiple batches and non-zero lanes without long grinds.
+            let mut grind_prefix = salt_prefix;
+            if w == 512 {
+                grind_prefix[..4].copy_from_slice(&4476u32.to_le_bytes());
+            }
+            let counter = RunGrind {
                 base_key: &base_key,
-                salt_prefix: &salt_prefix,
+                salt_prefix: &grind_prefix,
                 n,
                 w,
                 target_sum: s,
                 kind: 1,
             }
             .check_first_match();
+            if w == 512 {
+                assert_eq!(counter, 37);
+            }
         }
     }
 
@@ -2991,15 +3014,24 @@ mod tests {
             });
 
             // The first matching salt counter must be independent of the batch width.
-            RunGrind {
+            // For W512, prefix 8741 hits counter 71 (lane 7 of 8, lane 3 of 4, lane 2 of 3, lane 1
+            // of 2), exercising multiple batches and non-zero lanes across every profile.
+            let mut grind_prefix = salt_prefix;
+            if w == 512 {
+                grind_prefix[..4].copy_from_slice(&8741u32.to_le_bytes());
+            }
+            let counter = RunGrind {
                 base_key: &base_key,
-                salt_prefix: &salt_prefix,
+                salt_prefix: &grind_prefix,
                 n,
                 w,
                 target_sum: s,
                 kind: 2,
             }
             .check_first_match();
+            if w == 512 {
+                assert_eq!(counter, 71);
+            }
         }
     }
 
@@ -3099,6 +3131,23 @@ mod tests {
 
     #[test]
     fn gear_schedulers_match_scalar_across_all_backends() {
+        // Straddle the eight-lane BLAKE3 crossover, then refill a lane before
+        // handing unfinished chains back to the four-lane kernel.
+        for count in [5, 6, 8, 11] {
+            let mut jobs = make_jobs(count, 16, false);
+            for (i, job) in jobs.iter_mut().enumerate() {
+                job.steps = 511 - i as u32 * 41;
+            }
+            check_gear_schedulers(&jobs, 16);
+        }
+
+        // Full-length W256 chains finish both groups together.
+        let mut jobs = make_jobs(16, 16, true);
+        for job in &mut jobs {
+            job.steps = 255;
+        }
+        check_gear_schedulers(&jobs, 16);
+
         // Vary lane occupancy, key reuse and the size of the schedule.
         for &(count, max_steps, same_key) in &[
             (16usize, 32u32, true),
@@ -3124,6 +3173,38 @@ mod tests {
                 check_gear_schedulers(&init, n);
             }
         }
+    }
+
+    #[test]
+    fn blake3_width_handoffs() {
+        // Chain 8 refills chain 7's lane after 100 steps. At step 122 five lanes
+        // finish together, leaving the refilled chain with the most work.
+        let steps = [180, 152, 122, 122, 122, 122, 122, 100, 90];
+        let mut init = make_jobs(steps.len(), 16, false);
+        for (i, job) in init.iter_mut().enumerate() {
+            job.steps = steps[i];
+            job.start_pos = ((i as u32) << 16) | (255 - job.steps);
+        }
+
+        let mut jobs = init.clone();
+        let mut active = [0; 9];
+        let n_active = init_lpt_order(&jobs, &mut active);
+        let remaining = Blake3GearOp {
+            jobs: &mut jobs,
+            active: &mut active,
+            n_active,
+            n: 16,
+        }
+        .run_wide_16(EmulatedNeon);
+
+        assert_eq!(&active[..remaining], &[8, 0, 1]);
+        for (i, left) in [(8, 68), (0, 58), (1, 30)] {
+            assert_eq!(jobs[i].steps, left);
+            assert_eq!(jobs[i].start_pos, init[i].start_pos + steps[i] - left);
+        }
+
+        // Run both widths and compare the completed chains with the scalar reference.
+        check_gear_schedulers(&init, 16);
     }
 
     #[test]

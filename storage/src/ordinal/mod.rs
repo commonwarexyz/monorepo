@@ -105,6 +105,7 @@
 mod conformance;
 mod storage;
 
+use crate::Error as StorageError;
 use std::num::{NonZeroU64, NonZeroUsize};
 pub use storage::Ordinal;
 pub(crate) use storage::Reader;
@@ -121,6 +122,12 @@ pub enum Error {
     InvalidRecord(u64),
     #[error("missing record at {0}")]
     MissingRecord(u64),
+}
+
+impl StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Runtime(err) if err.is_closed_or_aborted())
+    }
 }
 
 /// Configuration for [Ordinal] storage.

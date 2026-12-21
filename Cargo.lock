@@ -2055,7 +2055,6 @@ dependencies = [
  "commonware-utils",
  "criterion",
  "futures",
- "num-traits",
  "paste",
  "pin-project",
  "rand 0.10.2",
@@ -2233,6 +2232,7 @@ dependencies = [
  "commonware-simd",
  "commonware-utils",
  "rand_core 0.10.1",
+ "rstest",
  "zeroize",
 ]
 
@@ -2950,6 +2950,7 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-blake3",
  "commonware-cryptography-slh-dsa",
  "commonware-cryptography-wots-c",
  "commonware-macros",

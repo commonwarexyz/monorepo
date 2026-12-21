@@ -96,6 +96,33 @@ commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 
 commonware_macros::stability_scope!(ALPHA {
+    /// A forest of `ROOTS` complete binary Merkle trees, each `HEIGHT` edges tall.
+    ///
+    /// Each path carries one hash per level. The root count must be a power of two
+    /// and the total number of keys must fit in a 32-bit slot count.
+    ///
+    /// ```
+    /// use commonware_cryptography_wots_c::TreeLayout;
+    ///
+    /// type Keys = TreeLayout<4096, 5>;
+    /// assert_eq!(Keys::SLOTS, 131_072);
+    /// ```
+    #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    pub struct TreeLayout<const ROOTS: usize, const HEIGHT: usize>;
+
+    impl<const ROOTS: usize, const HEIGHT: usize> TreeLayout<ROOTS, HEIGHT> {
+        /// Number of one-time keys across all roots.
+        pub const SLOTS: usize = {
+            assert!(ROOTS.is_power_of_two());
+            assert!(HEIGHT < u32::BITS as usize && ROOTS <= (u32::MAX as usize >> HEIGHT));
+
+            // Each packed subtree and the tree above the roots must fit in a single allocation.
+            assert!((1usize << HEIGHT) <= isize::MAX as usize / (2 * simd::MAX_N));
+            assert!(ROOTS <= isize::MAX as usize / (2 * 32));
+            ROOTS << HEIGHT
+        };
+    }
+
     pub use scheme::{
         BatchItem, Blake3, ChainSigner, ChainVerifier, ChainedSignature, Error, HashFamily, LABEL_LEN, Label,
         Parameters, PreparedKey, PublicKey, SEED_LEN, Sha3, Sha256, Signature, Variant, W16, W256,

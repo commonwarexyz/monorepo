@@ -584,8 +584,7 @@ mod tests {
         let bytes: [u8; 4098] = array::from_fn(|i| (i % 251) as u8);
         for len in (0..=193).chain([255, 256, 511, 1024, 4096, 4097]) {
             let input = &bytes[1..=len];
-            let expected = reference(input);
-            check_consistent(|| Bytes(input));
+            let expected = check_consistent(|| Bytes(input));
             assert_eq!(hash(input), expected);
 
             // Digest snapshots leave an unfinished block available for further updates.

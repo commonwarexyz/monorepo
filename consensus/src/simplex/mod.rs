@@ -419,19 +419,19 @@
 //!
 //! ### Batched Verification
 //!
-//! [`Scheme::is_batchable()`](commonware_cryptography::certificate::Scheme::is_batchable) controls
-//! when the batcher checks pending votes. For [scheme::ed25519], [scheme::bls12381_multisig],
-//! [scheme::bls12381_threshold] and [scheme::wots_c], verification can wait until pending and
-//! verified votes together reach quorum.
+//! The batcher can [defer verification] until pending and verified votes together reach
+//! quorum. [scheme::ed25519], [scheme::bls12381_multisig], [scheme::bls12381_threshold] and
+//! [scheme::wots_c] support this optimization.
 //!
 //! For [scheme::secp256r1], [scheme::ml_dsa], [scheme::fn_dsa], [scheme::faest] and
 //! [scheme::slh_dsa], the batcher checks each signature as it arrives.
 //!
-//! When buffered votes of one kind reach quorum, the `Batcher` asks the scheme to construct an
-//! authenticated certificate using
-//! [`Scheme::optimistic_assemble`](commonware_cryptography::certificate::Scheme::optimistic_assemble).
-//! Successful construction does not guarantee individual vote validity. Failed attempts retain valid
-//! votes and block identified invalid senders via [commonware_p2p::Blocker].
+//! At quorum, [optimistic assembly] can authenticate a certificate without checking every
+//! vote individually. If assembly fails, the batcher keeps valid votes and blocks the senders
+//! of invalid votes through [commonware_p2p::Blocker].
+//!
+//! [defer verification]: commonware_cryptography::certificate::Attester::is_batchable
+//! [optimistic assembly]: commonware_cryptography::certificate::Attester::optimistic_assemble
 //!
 //! _If using a p2p implementation that is not authenticated, it is not safe to employ this optimization
 //! as any attacking peer could simply reconnect from a different address. We recommend [commonware_p2p::authenticated]._
@@ -464,7 +464,8 @@
 //!
 //! Simplex sends votes on its vote channel, certificates on its certificate channel, and
 //! certificate requests, responses, and errors on its resolver channel. `S` and `D` are the scheme
-//! and payload digest given to [`max_payload_size`]:
+//! and payload digest given to [`max_payload_size`]. In each vote, `sig` is the attestation's
+//! signature. For fixed-size signatures, `sig.encode_size()` equals `S::Signature::SIZE`.
 //!
 //! ```text
 //! Notarize (tag 0) or Finalize (tag 2) vote:
@@ -472,7 +473,7 @@
 //! +---------+----------------------+---------------------+-----------------------+
 //! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10) | parent (varint, 1-10) |
 //! +---------+---------+------------+---------+-----------+-----------------------+
-//! | payload (D::SIZE) | signer (varint, 1-5) | signature (S::Signature::SIZE)    |
+//! | payload (D::SIZE) | signer (varint, 1-5) | signature (sig.encode_size())     |
 //! +-------------------+----------------------+-----------------------------------+
 //!
 //! Nullify (tag 1) vote:
@@ -480,7 +481,7 @@
 //! +---------+----------------------+----------------------+
 //! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10)  |
 //! +---------+------------+---------+----------------------+
-//! | signer (varint, 1-5) | signature (S::Signature::SIZE) |
+//! | signer (varint, 1-5) | signature (sig.encode_size())  |
 //! +----------------------+--------------------------------+
 //!
 //! Notarization (tag 0) or Finalization (tag 2) certificate:
@@ -518,18 +519,19 @@
 //! +--------+---------+
 //! ```
 //!
-//! [`max_payload_size`] sizes every varint at its widest and every certificate at
-//! `S::max_certificate_size` for the given committee size. It returns the largest of those bounds.
+//! [`max_payload_size`] uses the widest encoding of each varint, `S::Signature::MAX_ENCODE_SIZE`
+//! for signatures, and `S::max_certificate_size` for certificates at the given committee size.
+//! It returns the largest message bound across all three channels.
 //!
 //! Compute it for the largest committee that runs on the network. Certificates received from
 //! peers decode under the engine's committee, so forwarding them stays within the same bound.
 //!
 //! ## Pluggable Hashing and Cryptography
 //!
-//! Hashing is abstracted via the [commonware_cryptography::Hasher] trait and cryptography is abstracted via
-//! the [commonware_cryptography::certificate::Scheme] trait, allowing deployments to employ approaches that best match their
-//! requirements (or to provide their own without modifying any consensus logic). The following schemes
-//! are supported out-of-the-box:
+//! Choose a [commonware_cryptography::Hasher] and a [scheme::Scheme] for the voting engine.
+//! Simplex journals votes before broadcast and replays local signatures on restart, so it
+//! supports [stateful](commonware_cryptography::certificate::StatefulSigner) and
+//! [stateless](commonware_cryptography::certificate::Signer) signing.
 //!
 //! ### [scheme::ed25519]
 //!
@@ -584,8 +586,19 @@
 //! epoch tree. Verification can batch work across signatures. Certificates carry a signature and a
 //! Merkle path for each signer.
 //!
-//! Every new vote spends a slot. Timeouts can advance views indefinitely at one height.
-//! [scheme::wots_c] describes how to budget slots and when exhaustion can halt finalization.
+//! [scheme::wots_c::Scheme] spends one key per signing attempt. Skipped views cost no keys.
+//! An exhausted signer cannot vote. With [scheme::wots_c::fallback], peers accept a stateless
+//! signature once the signed view exceeds `SLOTS / 2`. Peers may be in different views.
+//!
+//! ```text
+//! Accepted signatures       view 1   view 2   ...   view SLOTS / 2   later
+//! Assigned Notarize         slot 0   slot 2         slot SLOTS - 2   fallback
+//! Assigned Finalize/Nullify slot 1   slot 3         slot SLOTS - 1   fallback
+//! Counter                   any WOTS+C slot in the tree              either key
+//! ```
+//!
+//! Counter signers save keys across skipped views. They can use those keys beyond the
+//! cutoff once a finalization covers the last view that requires WOTS+C.
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -647,8 +660,14 @@
 //! resolver      ask for view 42 -> read(0, offset) <- index[42]
 //! ```
 //!
-//! The voter keeps the current view's signed timeout vote and entry proof for retries. Replay
+//! The voter caches the current view's signed timeout vote and entry proof for retries. Replay
 //! restores both without signing again. Past views keep the voting decision for safety.
+//!
+//! ```text
+//! sign -> append vote -> sync -> publish
+//!                         |
+//!                         +--> restart -> retry the same signed vote
+//! ```
 //!
 //! Ancestry checks use only round metadata. The voter keeps one recent notarization and reads
 //! an older one on successful certification to report it to the application. The resolver keeps
@@ -662,9 +681,10 @@
 //! can retain up to `views_per_section - 1` extra views in the oldest file. The journal grows
 //! while finalization stalls.
 //!
-//! Listeners and stateless signers keep sections from the activity floor onward. A stateful signer
-//! stops pruning at the earlier of that floor and the view that spent its highest slot. If peers
-//! keep finalizing without that signer, its journal can grow without bound.
+//! Listeners and signers without a counter keep sections from the activity floor onward. A
+//! counter signer also needs the vote that spent its highest slot. Pruning stops at that
+//! section until a higher slot is durable. If the signer stops voting or runs out of keys,
+//! the journal can grow until the epoch ends.
 //!
 //! On restart, the voter recovers signing slots even from local votes at or below the replay floor.
 //!
@@ -774,8 +794,6 @@ pub mod scheme;
 pub mod types;
 
 use crate::types::{TermLength, View, ViewDelta};
-#[cfg(test)]
-use commonware_utils::{Faults, N3f1};
 
 /// Defines term boundaries and optimistic lookahead.
 ///
@@ -997,12 +1015,6 @@ cfg_if::cfg_if! {
 #[cfg(any(test, feature = "mocks"))]
 pub mod mocks;
 
-/// Convenience alias for [`N3f1::quorum`].
-#[cfg(test)]
-pub(crate) fn quorum(n: u32) -> u32 {
-    N3f1::quorum(n)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,7 +1058,7 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W512, consensus::Epoch2p10Roots4};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W512};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1060,10 +1072,10 @@ mod tests {
         telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{
-        NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng, Widen,
+        Faults, N3f1, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng, Widen,
         channel::{fallible::OneshotExt as _, oneshot},
         non_empty,
-        ordered::Set,
+        ordered::{Quorum as _, Set},
         probability,
         sync::Mutex,
         test_rng,
@@ -1440,7 +1452,6 @@ mod tests {
     {
         // Create context
         let n = 5;
-        let quorum = quorum(n) as usize;
         let required_containers = View::new(100);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
@@ -1453,6 +1464,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
             let strategy = strategy(&mut context);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
@@ -1726,7 +1738,7 @@ mod tests {
     #[test_traced]
     fn test_all_online_wots_c() {
         all_online::<_, _, RoundRobin, _>(
-            wots_c::fixture::<WotsCBlake3W512, Epoch2p10Roots4, _>,
+            wots_c::fixture::<WotsCBlake3W512, TreeLayout<4, 8>, _>,
             RoundRobin::default(),
             |_| Sequential,
         );
@@ -1760,7 +1772,6 @@ mod tests {
         // First let a quorum finalize beyond genesis so the joiner has a real
         // floor certificate and existing tip to catch.
         let n = 5;
-        let active_count = quorum(n) as usize;
         let initial_tip_target = View::new(15);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(5);
@@ -1773,6 +1784,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let active_count = schemes[0].participants().quorum::<N3f1>() as usize;
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -3429,7 +3441,6 @@ mod tests {
     {
         // Create context
         let n = 5;
-        let quorum = quorum(n) as usize;
         let required_containers = View::new(100);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(11);
@@ -3443,6 +3454,7 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -5305,7 +5317,7 @@ mod tests {
             );
             context.sleep(Duration::from_millis(1)).await;
 
-            let quorum = quorum(n) as usize;
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
             let notarization = |view: View, parent: View, payload: &[u8]| {
                 let proposal =
                     Proposal::new(Round::new(epoch, view), parent, Sha256::hash(&[payload]));
@@ -6848,8 +6860,6 @@ mod tests {
 
         // Create context
         let n = 10;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 7);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -6861,6 +6871,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 7);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -7313,8 +7325,6 @@ mod tests {
         L::Elector: Elector<S, Mode = Scheduled>,
     {
         let n = 4;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 3);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -7325,6 +7335,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 3);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -7524,8 +7536,6 @@ mod tests {
         L::Elector: Elector<S, Mode = Scheduled>,
     {
         let n = 4;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 3);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -7536,6 +7546,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 3);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -7740,8 +7752,6 @@ mod tests {
         L::Elector: Elector<S, Mode = Scheduled>,
     {
         let n = 4;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 3);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -7752,6 +7762,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 3);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -7980,8 +7992,6 @@ mod tests {
         L::Elector: Elector<S, Mode = Scheduled>,
     {
         let n = 4;
-        let quorum = quorum(n) as usize;
-        assert_eq!(quorum, 3);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
         let namespace = b"consensus".to_vec();
@@ -7992,6 +8002,8 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
+            assert_eq!(quorum, 3);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
@@ -8822,7 +8834,7 @@ mod tests {
     /// # Fields
     ///
     /// - `n`: Total participants. The number of faults is derived as
-    ///   `N3f1::max_faults(n)`. Larger `n` increases the per-scenario
+    ///   `(n - 1) / 3`. Larger `n` increases the per-scenario
     ///   compromised-set space but also makes each case slower to execute.
     ///
     /// - `rounds`: Number of adversarial rounds that form the attack prefix.
@@ -8924,7 +8936,7 @@ mod tests {
         let twin_handoffs = Arc::new(AtomicUsize::new(0));
         let early_vote_series = Arc::new(Mutex::new(0u64));
         let n = campaign.n;
-        let faults = N3f1::max_faults(n) as usize;
+        let faults = N3f1::max_faults(NZU32!(n)) as usize;
         let cases = twins::cases(
             rng,
             twins::Framework {
