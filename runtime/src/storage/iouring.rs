@@ -1065,10 +1065,10 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// A failed flush still settles a cancelled reopen. The successor
-    /// must see the failure even if it has already claimed the name.
-    #[test]
-    fn test_cancelled_reopen_publishes_flush_failure() {
+    /// A cancelled reopen credits a successful flush or passes on its
+    /// failure, even if the successor has already claimed the name.
+    #[rstest::rstest]
+    fn test_cancelled_reopen_settles_flush(#[values(false, true)] fail: bool) {
         let (storage, directory) = create_test_storage();
         iouring::Runner::default().start(|_| async {
             let (blob, _) = storage.open("p", b"x").await.unwrap();
@@ -1094,14 +1094,32 @@ mod tests {
             storage.scan("p").await.unwrap();
             assert!(futures::poll!(&mut next).is_pending());
 
-            *storage.pending.test.fail_flush.lock() = Some(Error::WriteFailed);
+            if fail {
+                *storage.pending.test.fail_flush.lock() = Some(Error::WriteFailed);
+            }
             release.send(()).unwrap();
-            assert!(matches!(next.await, Err(Error::WriteFailed)));
-            assert!(matches!(
-                storage.open("p", b"x").await,
-                Err(Error::WriteFailed)
-            ));
-            assert_eq!(storage.pending.completions(), 0);
+
+            if fail {
+                assert!(matches!(next.await, Err(Error::WriteFailed)));
+                assert!(matches!(
+                    storage.open("p", b"x").await,
+                    Err(Error::WriteFailed)
+                ));
+                assert_eq!(storage.pending.completions(), 0);
+            } else {
+                let (blob, len) = next.await.unwrap();
+                assert_eq!(len, 5);
+                assert_eq!(storage.pending.completions(), 1);
+
+                // The inherited flush covers none of the successor's writes.
+                blob.write_at(5, b"new", WriteOptions::default())
+                    .await
+                    .unwrap();
+                drop(blob);
+                let (_, len) = storage.open("p", b"x").await.unwrap();
+                assert_eq!(len, 8);
+                assert_eq!(storage.pending.completions(), 2);
+            }
         });
         storage.shutdown();
         fs::remove_dir_all(directory).unwrap();
