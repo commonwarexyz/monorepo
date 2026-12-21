@@ -79,6 +79,9 @@ pub struct Started {
 
     /// Application of the node, to read the finalized tip across both marshals.
     pub application: Application,
+
+    #[cfg(test)]
+    pub(crate) tracker: lookup::Oracle<crate::types::PublicKey, crate::keys::Suite>,
 }
 
 /// Starts a node and returns its task and a receiver that resolves once the standard marshal runs.
@@ -312,6 +315,8 @@ where
         standard_marshal.clone(),
         epocher.clone(),
     );
+    #[cfg(test)]
+    let tracker = oracle.clone();
     let (orchestrator_actor, standard_orchestrator, coding_orchestrator) = orchestrator::Actor::new(
         context.child("orchestrator"),
         orchestrator::Config {
@@ -407,6 +412,8 @@ where
         standard: standard_marshal,
         coding: coding.shared(),
         application,
+        #[cfg(test)]
+        tracker,
     });
 
     // Stop the node when any of its actors stops.

@@ -33,6 +33,7 @@ use commonware_cryptography::{
     certificate::{Provider as _, indexed},
 };
 use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
+use commonware_p2p::Provider as _;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
 use commonware_stream::{cups, sake};
@@ -84,6 +85,7 @@ const BEHIND_JOIN_EPOCH: u64 = 3;
 ///   reach        the node listens on         the peer sets of the node name
 ///   Both         the port its peers dial     the port every peer listens on
 ///   Dials        a port no peer set names    the port every peer listens on
+///   DialsVoters  a port no peer set names    validators as primary, observers as secondary
 ///   Listens      the port its peers dial     ports nobody listens on
 ///   DialsOne(p)  a port no peer set names    the port p listens on now, no other
 /// ```
@@ -93,6 +95,8 @@ enum Reach {
     Both,
     /// The node dials its peers. They cannot dial it.
     Dials,
+    /// The node dials only validators. An observer can dial its unlisted port.
+    DialsVoters,
     /// The peers of the node dial it. It cannot dial them.
     Listens,
     /// The node dials one peer. No other connection of the node can form.
@@ -214,10 +218,15 @@ impl World {
         self.runs[index as usize] += 1;
         let listen = match reach {
             Reach::Both | Reach::Listens => named(index),
-            Reach::Dials | Reach::DialsOne(_) => unnamed(index, run),
+            Reach::Dials | Reach::DialsVoters | Reach::DialsOne(_) => unnamed(index, run),
         };
         let network = match reach {
             Reach::Both | Reach::Dials => self.network(named),
+            Reach::DialsVoters => {
+                let mut network = self.network(named);
+                network.secondary_observers = true;
+                network
+            }
             Reach::Listens => self.network(dead),
             Reach::DialsOne(peer) => {
                 let address = self.listening[peer as usize].expect("peer must have run");
@@ -257,6 +266,18 @@ impl World {
             .as_ref()
             .expect("node must be running");
         started
+    }
+
+    /// A subscription starts at the latest set, even if registration has already finished.
+    async fn wait_for_peer_sets(&self, index: u64, epoch: Epoch) {
+        let last = self.plan.peer_sets(epoch).last().unwrap().0;
+        let mut updates = self.node(index).tracker.clone().subscribe().await;
+        loop {
+            let update = updates.recv().await.expect("peer tracker stopped");
+            if update.index >= last {
+                return;
+            }
+        }
     }
 
     async fn coding(&self, index: u64) -> CodingMarshal {
@@ -887,10 +908,12 @@ fn restart(seed: u64, plan: Plan, era: Era, behind: Era) {
         world.stop_in(OBSERVER, behind).await;
         world.enter(&validators, plan.start(era).get()).await;
 
-        // Restart a validator. The network kept none of its peer sets.
+        // Only the observer may initiate this connection. Even a dial to its old port
+        // reserves the observer and can cause lookup to refuse the incoming handshake.
         world.stop(RESTARTED).await;
         let answered = world.handshakes(RESTARTED, OBSERVER, Role::Listener, behind);
-        world.launch(RESTARTED, Reach::Dials).await;
+        world.launch(RESTARTED, Reach::DialsVoters).await;
+        world.wait_for_peer_sets(RESTARTED, plan.start(era)).await;
 
         // The certificates it stored before the restart still decode as the committee of
         // their epoch and verify under the keys of that committee.
@@ -1041,7 +1064,7 @@ fn nodes_ahead_fall_back_across_the_entry_change() {
 /// it under the old keys.
 #[test]
 fn restart_after_the_key_change_registers_the_tracked_window() {
-    restart(0, KEY_CHANGE_PLAN, Era::Rekeyed, Era::FnDsa);
+    restart(27, KEY_CHANGE_PLAN, Era::Rekeyed, Era::FnDsa);
 }
 
 /// Checks that a validator restarted after the entry change registers its tracked window again:
