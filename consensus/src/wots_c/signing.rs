@@ -26,7 +26,6 @@ use commonware_storage::{
     metadata::{self, Metadata},
 };
 use commonware_utils::{Participant, channel::watch, sequence::Unit, sync::Mutex};
-use futures::FutureExt as _;
 use rand_core::CryptoRng;
 use record::{Cursor, Private};
 use std::{collections::BTreeMap, pin::pin, sync::Arc};
@@ -309,7 +308,31 @@ pub struct Session<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVari
     pub(super) issuer: Arc<Issuer<E, V>>,
 }
 
-type PreparedForest<E, V> = (Initial<E, V>, Manifest<E, V>);
+struct PreparedForest<E: EpochConfig, V: Variant> {
+    initial: Initial<E, V>,
+    manifest: Manifest<E, V>,
+}
+
+/// The actor has synced this forest's manifest to its public journal.
+/// Only this state can be committed to the private cursor.
+struct PublishedForest<E: EpochConfig, V: Variant> {
+    initial: Initial<E, V>,
+    id: ForestId,
+    serial: u32,
+}
+
+impl<E: EpochConfig, V: Variant> PreparedForest<E, V> {
+    async fn publish(self, publisher: &Publisher<E, V>) -> Result<PublishedForest<E, V>, Error> {
+        let id = self.manifest.id();
+        let serial = self.manifest.serial;
+        publisher.publish(self.manifest).await?;
+        Ok(PublishedForest {
+            initial: self.initial,
+            id,
+            serial,
+        })
+    }
+}
 
 pub(super) struct Writer<C: Context, E: EpochConfig, V: Variant> {
     state: Metadata<C, Unit, Private<E, V>>,
@@ -366,7 +389,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 serial,
                 Arc::clone(initial.tree.roots()),
             );
-            Ok((initial, manifest))
+            Ok(PreparedForest { initial, manifest })
         })
     }
 
@@ -504,12 +527,12 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         Ok(self)
     }
 
-    async fn activate_standby(
-        mut self,
-        id: ForestId,
-        serial: u32,
-        initial: Initial<E, V>,
-    ) -> Result<Self, Error> {
+    async fn activate_standby(mut self, standby: PublishedForest<E, V>) -> Result<Self, Error> {
+        let PublishedForest {
+            initial,
+            id,
+            serial,
+        } = standby;
         // `cursor.end` already bounds every slot that can be issued from the
         // outgoing forest while `put_sync` runs, including any control vote
         // taken concurrently before the swap completes.
@@ -544,69 +567,67 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         Ok(self)
     }
 
-    /// Extend leases while the builder prepares and publishes the next forest.
+    /// A crash can abandon a standby but cannot fork its serial.
+    async fn reserve_serial(mut self) -> Result<Self, Error> {
+        self.cursor.last_prepared = self
+            .cursor
+            .last_prepared
+            .checked_add(1)
+            .ok_or(Error::Fenced)?;
+        self.sync_cursor().await
+    }
+
+    /// Continue granting control keys through the reserve if publication is slow.
+    async fn refill_if_needed(self) -> Result<Self, Error> {
+        let needs_lease = {
+            let active = self.issuer.active.lock();
+            active.check_running(&self.issuer.refill)?;
+            active.end < E::SLOTS && active.tree.next() + active.low >= active.end
+        };
+        if needs_lease {
+            return self.extend_lease().await;
+        }
+        Ok(self)
+    }
+
+    fn at_reserve(&self) -> Result<bool, Error> {
+        let active = self.issuer.active.lock();
+        active.check_running(&self.issuer.refill)?;
+        Ok(active.tree.next() >= E::SLOTS - active.reserve)
+    }
+
+    /// Keep one successor in preparation or on standby. Lease extensions
+    /// continue during both the build and the public journal sync.
     pub(super) async fn run(
         mut self,
         context: C,
-        mailbox: Publisher<E, V>,
+        publisher: Publisher<E, V>,
         strategy: impl Strategy,
     ) -> Result<(), Error> {
         loop {
-            let serial = self
-                .cursor
-                .last_prepared
-                .checked_add(1)
-                .ok_or(Error::Fenced)?;
-            // Reserve the serial durably before delegating work to the builder.
-            // A crash can abandon a standby but cannot fork its serial.
-            self.cursor.last_prepared = serial;
-            self = self.sync_cursor().await?;
-
+            self = self.reserve_serial().await?;
             let build = self.prepare(context.child("prepare"), strategy.clone());
-            // The active forest can keep extending its lease while the public
-            // journal syncs and announces the standby manifest.
-            let mut standby = None;
-            let mut preparing = pin!(
-                async {
-                    let (initial, manifest) = build.await.map_err(|_| Error::Closed)??;
-                    let id = manifest.id();
-                    mailbox.publish(manifest).await?;
-                    Ok::<_, Error>((id, initial))
-                }
-                .fuse()
-            );
-
-            loop {
+            let mut publishing = pin!(async {
+                let prepared = build.await.map_err(|_| Error::Closed)??;
+                prepared.publish(&publisher).await
+            });
+            let standby = loop {
                 select! {
-                    result = &mut preparing => standby = Some(result?),
-                    result = self.refill.changed() => {
-                        result.map_err(|_| Error::Closed)?;
+                    published = &mut publishing => break published?,
+                    changed = self.refill.changed() => {
+                        changed.map_err(|_| Error::Closed)?;
+                        self = self.refill_if_needed().await?;
                     },
                 }
+            };
 
-                let (fenced, next, low, reserve) = {
-                    let active = self.issuer.active.lock();
-                    (
-                        active.fenced,
-                        active.tree.next(),
-                        active.low,
-                        active.reserve,
-                    )
-                };
-                if fenced {
-                    return Err(Error::Fenced);
-                }
-                if next >= E::SLOTS - reserve
-                    && let Some((id, initial)) = standby.take()
-                {
-                    self = self.activate_standby(id, serial, initial).await?;
-                    break;
-                }
-                let old = self.cursor.end as usize;
-                if old < E::SLOTS && next + low >= old {
-                    self = self.extend_lease().await?;
-                }
+            // Publication can finish after the data region is already spent.
+            // Check before waiting so activation needs no further signing attempt.
+            while !self.at_reserve()? {
+                self = self.refill_if_needed().await?;
+                self.refill.changed().await.map_err(|_| Error::Closed)?;
             }
+            self = self.activate_standby(standby).await?;
         }
     }
 }
