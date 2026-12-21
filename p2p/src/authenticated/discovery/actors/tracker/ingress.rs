@@ -116,7 +116,7 @@ pub enum Message<N: Array, S> {
         bit_vec: types::BitVec,
     },
 
-    /// Notify the tracker that legacy keyed peer records have been received from a peer.
+    /// Pass verified keyed records to the tracker.
     Keyed {
         /// The list of peers received, each verified under the key its name is.
         peers: Vec<types::Info<N>>,

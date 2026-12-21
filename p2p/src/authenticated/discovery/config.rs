@@ -1,4 +1,4 @@
-use super::{Records as _, types};
+use super::types;
 use crate::Ingress;
 #[cfg(test)]
 use crate::authenticated::stream::test_upgrader;
@@ -62,9 +62,9 @@ where
     /// The largest supported value is [`crate::authenticated::max_size::<U>()`]. Peer discovery
     /// messages share each connection with application payloads, so the network sizes its frames
     /// for the larger of this value and the peer discovery message bound. That bound depends on
-    /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the maximum signature
-    /// size of the identity ([`super::Records::max_signature_size`]). This value alone bounds
-    /// application payloads.
+    /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the signature sizes
+    /// reported by [`super::Records::signatures`]. Only `max_message_size` limits application
+    /// payloads.
     ///
     /// [`crate::max_message_size`] computes this value from the largest payload of each component
     /// that sends on the network. Output from wrappers such as codecs and multiplexers is part of
@@ -183,12 +183,12 @@ impl<U: super::Upgrader> Config<U> {
     /// Returns an upper bound on the encoded size of a peer discovery message under this
     /// configuration's [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the
     /// maximum signature size of the identity.
-    pub(crate) fn max_gossip_size(&self) -> usize {
+    pub(crate) fn max_gossip_size(&self, max_signature_size: usize) -> usize {
         let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
         types::max_gossip_size::<U::Name>(
             max_peers_per_set,
             self.peer_gossip_max_count.get(),
-            self.handshake.identity().max_signature_size(),
+            max_signature_size,
         )
     }
 }

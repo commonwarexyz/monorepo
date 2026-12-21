@@ -64,7 +64,7 @@ use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_macros::test_traced;
 use commonware_p2p::{
     Manager as _, Receiver as _, Recipients, Sender as _,
-    authenticated::discovery::{self, Config, Network, Oracle, Records as _},
+    authenticated::discovery::{self, Config, Network, Oracle},
 };
 use commonware_runtime::{
     Clock, Handle, IoBuf, Metrics as _, Quota, Runner as _, Sink, Spawner as _, Stream,
@@ -83,7 +83,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -111,6 +111,8 @@ type Keyed<U> = Arc<Mutex<Vec<(<U as Upgrader>::Name, <U as Upgrader>::Name)>>>;
 #[derive(Clone)]
 struct Observed<U: Upgrader> {
     recorded: Recorded<U>,
+    /// Shared by every connection of one network instance.
+    signatures_read: Arc<AtomicBool>,
     /// Dials that failed, as (local name, peer name, suite).
     failed: Used<U>,
     /// Address records verified under a suite, as (local name, name of the record, suite).
@@ -223,8 +225,25 @@ impl<U: discovery::Upgrader> discovery::Records<U::Name, U::Suite> for Observed<
 where
     U::Suite: Clone + Send + Sync + 'static,
 {
-    fn max_signature_size(&self) -> usize {
-        self.recorded.inner.identity().max_signature_size()
+    fn signatures(&self) -> discovery::Signatures<U::Name> {
+        assert!(
+            !self.signatures_read.swap(true, Ordering::Relaxed),
+            "discovery must reuse the signature formats it read at startup"
+        );
+        let mut signatures = self.recorded.inner.identity().signatures();
+        if let Some((_, verify)) = &mut signatures.keyed {
+            let inner = verify.clone();
+            let local = self.recorded.name();
+            let keyed = self.keyed.clone();
+            *verify = Arc::new(move |name, namespace, message, signature| {
+                let valid = inner(name, namespace, message, signature);
+                if valid {
+                    keyed.lock().push((local.clone(), name.clone()));
+                }
+                valid
+            });
+        }
+        signatures
     }
 
     fn sign(
@@ -261,37 +280,6 @@ where
 
     fn scheme(&self, suite: &U::Suite) -> Option<u8> {
         self.recorded.inner.identity().scheme(suite)
-    }
-
-    fn keyed(&self) -> Option<(usize, &dyn discovery::VerifyKeyed<U::Name>)> {
-        let (size, _) = self.recorded.inner.identity().keyed()?;
-        Some((size, self))
-    }
-}
-
-impl<U: discovery::Upgrader> discovery::VerifyKeyed<U::Name> for Observed<U>
-where
-    U::Suite: Clone + Send + Sync + 'static,
-{
-    fn verify_keyed(
-        &self,
-        name: &U::Name,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        let verified = self
-            .recorded
-            .inner
-            .identity()
-            .keyed()
-            .is_some_and(|(_, verifier)| {
-                verifier.verify_keyed(name, namespace, message, signature)
-            });
-        if verified {
-            self.keyed.lock().push((self.recorded.name(), name.clone()));
-        }
-        verified
     }
 }
 
@@ -452,7 +440,9 @@ fn start(
         ),
         Level::Multi => rollout(peer.name.clone(), peer.ed25519.clone(), peer.key.clone()),
     };
+    let signatures_read = Arc::new(AtomicBool::new(false));
     let upgrader = Observed {
+        signatures_read: signatures_read.clone(),
         recorded: Recorded {
             inner: inner.clone(),
             dialed: world.dialed.clone(),
@@ -464,6 +454,10 @@ fn start(
         keyed: world.keyed.clone(),
     };
     let (oracle, tasks) = launch(context, world, upgrader, peer.port, bootstrapper);
+    assert!(
+        signatures_read.load(Ordering::Relaxed),
+        "discovery must know the signature formats before the first peer set"
+    );
     peer.node = Some(Node {
         oracle,
         upgrader: inner,

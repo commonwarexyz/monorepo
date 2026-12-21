@@ -214,12 +214,13 @@ where
             .context
             .child("receiver")
             .spawn(move |context| async move {
+                let signatures = &self.info_verifier.signatures;
                 let cfg = types::PayloadConfig {
                     max_bit_vec: self.max_bit_vec,
                     max_peers: self.max_peers,
                     max_data_length: self.max_message_size,
-                    max_signature_size: self.info_verifier.max_signature_size(),
-                    keyed: self.info_verifier.keyed_signature_size(),
+                    max_signature_size: signatures.max_named_size,
+                    keyed: signatures.keyed_size(),
                 };
 
                 // Taking this handle on the first greeting keeps the per-frame
@@ -1360,7 +1361,7 @@ mod tests {
         ((mailbox, relay), known, tracker_receiver, handle)
     }
 
-    /// Returns a legacy keyed record of the holder of `signer` under `name`, signed now.
+    /// Returns a keyed record of the holder of `signer` under `name`, signed now.
     fn record(
         context: &deterministic::Context,
         name: PublicKey,
@@ -1587,7 +1588,7 @@ mod tests {
     }
 
     /// Checks that a named connection accepts a `NamedGreeting` signed by the connection suite's
-    /// key with matching scheme, and rejects a wrong key, wrong scheme, or legacy `Greeting`.
+    /// key with matching scheme, and rejects a wrong key, wrong scheme, or keyed `Greeting`.
     #[rstest]
     #[case::suite_key(true, 0, false)]
     #[case::name_key(false, 0, false)]

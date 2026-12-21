@@ -390,8 +390,24 @@ where
     U: discovery::Upgrader,
     U::Suite: Clone + Send + Sync + 'static,
 {
-    fn max_signature_size(&self) -> usize {
-        self.inner.identity().max_signature_size()
+    fn signatures(&self) -> discovery::Signatures<U::Name> {
+        let mut signatures = self.inner.identity().signatures();
+        if let Some((_, verify)) = &mut signatures.keyed {
+            let inner = verify.clone();
+            let local = self.inner.name();
+            let journal = self.journal.clone();
+            *verify = Arc::new(move |name, namespace, message, signature| {
+                let valid = inner(name, namespace, message, signature);
+                journal.lock().push(Event::Verified {
+                    local: local.clone(),
+                    name: name.clone(),
+                    suite: None,
+                    valid,
+                });
+                valid
+            });
+        }
+        signatures
     }
 
     fn sign(&self, own: &U::Suite, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
@@ -427,34 +443,5 @@ where
 
     fn scheme(&self, suite: &U::Suite) -> Option<u8> {
         self.inner.identity().scheme(suite)
-    }
-
-    fn keyed(&self) -> Option<(usize, &dyn discovery::VerifyKeyed<U::Name>)> {
-        let (size, _) = self.inner.identity().keyed()?;
-        Some((size, self))
-    }
-}
-
-impl<U: discovery::Upgrader> discovery::VerifyKeyed<U::Name> for Logged<U>
-where
-    U::Suite: Clone + Send + Sync + 'static,
-{
-    fn verify_keyed(
-        &self,
-        name: &U::Name,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        let valid = self.inner.identity().keyed().is_some_and(|(_, verifier)| {
-            verifier.verify_keyed(name, namespace, message, signature)
-        });
-        self.journal.lock().push(Event::Verified {
-            local: self.inner.name(),
-            name: name.clone(),
-            suite: None,
-            valid,
-        });
-        valid
     }
 }

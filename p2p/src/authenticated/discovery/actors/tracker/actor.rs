@@ -258,10 +258,8 @@ where
                     infos.drain(..infos.len() - max);
                 }
 
-                // Send the info. A peer set has one protocol, so its records are all of one
-                // format. Legacy records go out as legacy Peers, which peers that know no suites
-                // can read. Named records go out as NamedPeers for the set the bit vector names,
-                // so the requester verifies each record under the suite that set registers.
+                // A peer set has one record format. Only NamedPeers carries the set index
+                // the receiver needs to look up each peer's verification key.
                 let Some(first) = infos.first() else {
                     return;
                 };
@@ -611,8 +609,8 @@ mod tests {
             };
             assert_eq!(tracker_info.name, tracker_pk);
             assert_eq!(tracker_info.ingress, cfg.myself.ingress);
-            let (_, verifier) = cfg.myself.keys.keyed().unwrap();
-            assert!(verifier.verify_keyed(
+            let (_, verify) = cfg.myself.keys.signatures().keyed.unwrap();
+            assert!(verify(
                 &tracker_info.name,
                 NonEmptyBytes::new(&ip_namespace).unwrap(),
                 &(tracker_info.ingress.clone(), tracker_info.timestamp).encode(),
@@ -2343,7 +2341,7 @@ mod tests {
 
     /// Checks the form of the reply to a bit vector, which follows the protocol of the set it
     /// asks about (here an even suite is keyed and an odd one named). A set of a keyed suite
-    /// answers with legacy `Peers`. A set of a named suite answers with `NamedPeers` for that set,
+    /// answers with `Peers`. A set of a named suite answers with `NamedPeers` for that set,
     /// holding only records of its suite.
     #[test]
     fn test_reply_format_follows_the_set() {
@@ -2392,14 +2390,14 @@ mod tests {
             mailbox.peers(vec![(types::Signed::Named(named.clone()), 1)]);
             context.sleep(Duration::from_millis(10)).await;
 
-            // Set 0 answers with legacy Peers holding the local record and the peer's.
+            // Set 0 answers with Peers holding the local record and the peer's.
             let ask = |index| types::BitVec {
                 index,
                 bits: BitMap::zeroes(2),
             };
             mailbox.bit_vec(pk.clone(), reservation.id(), ask(0));
             let Some(peer::Message::Peers(peers)) = receiver.replies.recv().await else {
-                panic!("expected legacy Peers for a set of a keyed suite");
+                panic!("expected Peers for a keyed set");
             };
             assert_eq!(peers.len(), 2);
 
