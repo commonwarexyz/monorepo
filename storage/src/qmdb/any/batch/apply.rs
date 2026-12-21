@@ -1,6 +1,6 @@
 //! Apply merkleized batches to the journal, key index, and activity bitmap.
 
-use super::{DiffEntry, MerkleizedBatch};
+use super::{DiffEntry, DiffSlice, MerkleizedBatch};
 use crate::{
     Context,
     index::Unordered as UnorderedIndex,
@@ -75,9 +75,49 @@ fn apply_diff<F: Family, I: UnorderedIndex<Value = Location<F>>, const N: usize>
     }
 }
 
+/// Probe the keys of `chunk` (see [`probe_index`]), then apply its entries in order.
+fn apply_chunk<'a, F, K, I, const N: usize>(
+    index: &mut I,
+    bitmap: &mut bitmap::Prunable<N>,
+    chunk: impl Iterator<Item = &'a (K, DiffEntry<F>)> + Clone,
+) where
+    F: Family,
+    K: Key + 'a,
+    I: UnorderedIndex<Value = Location<F>>,
+{
+    probe_index(index, chunk.clone().map(|(key, _)| key));
+    for (key, entry) in chunk {
+        apply_diff(index, bitmap, key.as_ref(), entry);
+    }
+}
+
+/// The entries of several diffs, each sorted by key, in key order. A key that more than one diff
+/// holds is yielded once per diff, in the order the diffs were given.
+struct Merged<'a, K, F: Family> {
+    /// The entries each diff has left to yield.
+    diffs: Vec<&'a DiffSlice<K, F>>,
+}
+
+impl<'a, K: Ord, F: Family> Iterator for Merged<'a, K, F> {
+    type Item = &'a (K, DiffEntry<F>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Among the diffs whose next key is smallest, take the one given first.
+        let (_, next) = self
+            .diffs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, diff)| Some((&diff.first()?.0, i)))
+            .min()?;
+        let (entry, rest) = self.diffs[next].split_first()?;
+        self.diffs[next] = rest;
+        Some(entry)
+    }
+}
+
 impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H, U, S> {
-    /// Each diff replaces the locations left by the previous one. The
-    /// retained ancestors run newest first, so replay the pending prefix
+    /// Each diff replaces the locations left by the previous one, so a key's entries apply
+    /// oldest diff first. The retained ancestors run newest first, so replay the pending prefix
     /// in reverse before the tip.
     ///
     /// ```text
@@ -86,6 +126,9 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
     /// ancestors       [C, B, A]
     /// replay           C -> D
     /// ```
+    ///
+    /// Entries of different keys touch disjoint index entries and bits, so the pending diffs are
+    /// merged by key and the index is walked once in key order, however many diffs are pending.
     fn apply_to_index<I: UnorderedIndex<Value = Location<F>>, const N: usize>(
         &self,
         index: &mut I,
@@ -97,16 +140,27 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
         bitmap.extend_to(tip);
 
         // The database already contains the remaining ancestors.
-        let diffs = self.ancestor_diffs[..pending]
-            .iter()
-            .rev()
-            .chain(iter::once(&self.diff));
-        for diff in diffs {
-            for chunk in diff.chunks(PROBE_CHUNK) {
-                probe_index(index, chunk.iter().map(|(key, _)| key));
-                for (key, entry) in chunk {
-                    apply_diff(index, bitmap, key.as_ref(), entry);
+        if pending == 0 {
+            for chunk in self.diff.chunks(PROBE_CHUNK) {
+                apply_chunk(index, bitmap, chunk.iter());
+            }
+        } else {
+            let mut merged = Merged {
+                diffs: self.ancestor_diffs[..pending]
+                    .iter()
+                    .rev()
+                    .chain(iter::once(&self.diff))
+                    .map(|diff| diff.as_slice())
+                    .collect(),
+            };
+            let mut chunk = Vec::with_capacity(PROBE_CHUNK);
+            loop {
+                chunk.clear();
+                chunk.extend(merged.by_ref().take(PROBE_CHUNK));
+                if chunk.is_empty() {
+                    break;
                 }
+                apply_chunk(index, bitmap, chunk.iter().copied());
             }
         }
 
@@ -215,5 +269,51 @@ where
             .operations_applied
             .inc_by(*batch.bounds.tip.size - db_size);
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::mmr;
+
+    fn active(loc: u64) -> DiffEntry<mmr::Family> {
+        DiffEntry::Active {
+            loc: Location::new(loc),
+            parent_loc: None,
+        }
+    }
+
+    #[test]
+    fn test_merged_yields_key_order_and_older_diff_first() {
+        // Three diffs, oldest first. Key 2 is in all of them and key 5 in the last two.
+        let oldest = vec![(2u64, active(10)), (7, active(11))];
+        let middle = vec![(1u64, active(20)), (2, active(21)), (5, active(22))];
+        let newest = vec![(2u64, active(30)), (5, active(31)), (9, active(32))];
+        let merged = Merged {
+            diffs: vec![oldest.as_slice(), middle.as_slice(), newest.as_slice()],
+        };
+        let order: Vec<_> = merged
+            .map(|(key, entry)| (*key, *entry.loc().unwrap()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (1, 20),
+                (2, 10),
+                (2, 21),
+                (2, 30),
+                (5, 22),
+                (5, 31),
+                (7, 11),
+                (9, 32)
+            ]
+        );
+
+        // Empty diffs yield nothing and do not end the merge early.
+        let merged = Merged {
+            diffs: vec![&[][..], oldest.as_slice(), &[][..]],
+        };
+        assert_eq!(merged.count(), 2);
     }
 }
