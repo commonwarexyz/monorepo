@@ -33,6 +33,7 @@ use std::{
 };
 
 pub mod hosts;
+pub mod mux;
 pub mod simulated;
 
 /// Stable identifier for a peer (index in the topology).

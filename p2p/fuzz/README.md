@@ -10,6 +10,7 @@ Fuzz targets for the `commonware-p2p` crate, built with `cargo-fuzz`.
 | `discovery` | The authenticated `discovery` network, every peer in one runtime on `127.0.0.1`. |
 | `lookup_hosts` | `lookup` with one simulated machine per peer and a fault plan. |
 | `discovery_hosts` | `discovery` with one simulated machine per peer and a fault plan. |
+| `mux` | The subchannel multiplexer (`utils::mux`) of two peers over an in-memory wire. |
 
 ## Simulated target
 
@@ -114,6 +115,31 @@ Two checks judge each run:
   registered, so the peers close the links under rotated keys and connect again under the keys
   of the rounds. That round sends its first probe after one probe interval, when those links
   are closed.
+
+## Mux target
+
+The harness is `src/mux.rs`. Each of two peers wraps its end of an in-memory wire in a `Muxer`,
+built through one of the five builder paths and driven by `start` or `run`, with a capacity of one
+to four messages. The operations register subchannels, cancel a registration before the muxer
+answers, clone a handle, drop receivers, send through subchannel senders and the global sender
+(checked or not, with the priority flag set or not, and an inner sender that accepts, backs off,
+is closed, rejects or fails the check), inject raw frames (valid, unknown subchannel,
+non-canonical, truncated, arbitrary prefix, longer than any sender writes), read subchannels and
+the backup channel, drop the backup channel, close a peer's inner receiver and drop a peer's
+handles and receivers. Most sends and reads use a subchannel the receiving peer has registered;
+half of the valid injected frames do. The runtime stops after the last operation.
+
+The scenario is read from a 2048-byte stream: the input's own bytes, then bytes the input seeds,
+so a short input still runs a whole scenario and bytes past 2048 are ignored. The wire loses and
+reorders nothing, and after each operation the harness waits until every running muxer has read
+every frame, so a model predicts every result exactly. Before the harness drops a receiver or the
+backup channel it reads it until the model expects nothing more. The checks panic with `FRAME` (a
+sender's frame is not the canonical prefix and the payload, or is longer than `prefixed`),
+`PARSE` (`parse` disagrees with the harness's own varint decoder), `ROUTE missing`, `ROUTE
+unexpected` and `ROUTE mismatch` (a receiver or the backup channel misses a message the model
+holds, yields one it does not hold, or yields another sender or payload), `ROUTE stalled` (a muxer
+leaves frames unread), `REGISTER`, `SEND` (the priority flag, recipients, feedback or retry time
+differs from the inner sender's) and `EXIT`. The module documentation states each rule.
 
 ## Running
 
