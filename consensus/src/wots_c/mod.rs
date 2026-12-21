@@ -45,8 +45,8 @@
 //!    one-byte tag per frame. Supervise the returned handle alongside the
 //!    engine. Stop the engine on service failure.
 //! 4. Give the voter the [`Session`] and independent readers a [`Scheme::verifier`].
-//!    Start [Simplex](crate::simplex::Engine::start_with_refresh) or
-//!    [Multimmit](crate::multimmit::Engine::start_with_refresh) with the
+//!    Construct [Simplex](crate::simplex::Engine::new_with_refresh) or
+//!    [Multimmit](crate::multimmit::Engine::open_with_refresh) with the
 //!    mailbox to resolve missing forests from each frame's supplier. For
 //!    Marshal, wrap the resolver consumer in [`Repair`] with a separate
 //!    [`Preflight`]. Combine both sides of a cross-epoch proof with
@@ -116,6 +116,13 @@ pub use gate::{Gate, References, both};
 pub use scheme::{Role, Scheme};
 pub use signing::{Initial, Session};
 pub use wire::{Certificate, Manifest, Signature};
+
+/// A live engine bound to the refresh service that supplies its verification
+/// material. Its `start` method gates broadcast and resolver inputs together.
+pub struct WithRefresh<T, M> {
+    pub(crate) engine: T,
+    pub(crate) mailbox: M,
+}
 
 /// Private SLH-DSA-SHA2-128s authority key used once per forest refresh.
 pub type Authority = slh::PrivateKey<SlhDsaSha2_128s>;

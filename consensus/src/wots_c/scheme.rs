@@ -197,6 +197,22 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         &self.catalog
     }
 
+    /// All roles must read the same live inventory and spend from the same
+    /// allocator or the exact same job reservation.
+    pub(crate) fn shares_context<T: Role>(&self, other: &Scheme<P, E, T, V>) -> bool {
+        Arc::ptr_eq(&self.catalog, &other.catalog)
+            && match (&self.signing, &other.signing) {
+                (Signing::Verifier, Signing::Verifier) => true,
+                (Signing::Direct(a), Signing::Direct(b)) => Arc::ptr_eq(a, b),
+                (Signing::Reserved(a), Signing::Reserved(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
+    pub(crate) const fn is_reserved(&self) -> bool {
+        matches!(self.signing, Signing::Reserved(_))
+    }
+
     /// Rejects signatures attributed to this validator that were never issued
     /// by its local durable signing history.
     fn is_recognized_self_signature(&self, signer: Participant, sig: &Signature<E, V>) -> bool {
@@ -483,6 +499,10 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
     }
 
     fn is_attributable() -> bool {
+        true
+    }
+
+    fn requires_external_evidence() -> bool {
         true
     }
 

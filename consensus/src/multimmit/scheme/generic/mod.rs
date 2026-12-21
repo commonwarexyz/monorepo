@@ -239,13 +239,15 @@ impl<S: Scheme> Generic<S> {
         if signer(da.me()) != me || signer(nullify.me()) != me {
             return Err(Error::Membership);
         }
-        Ok(Self {
+        let scheme = Self {
             parameters: Arc::clone(parameters),
             ordinary,
             da,
             nullify,
             suite_keys,
-        })
+        };
+        S::validate_roles(&scheme)?;
+        Ok(scheme)
     }
 
     /// Returns the canonical commitment to this suite identifier and its committee public keys.

@@ -380,6 +380,13 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
             Subject<'a, RoleDigest> = &'a NullifySubject,
         >;
 
+    /// Check any additional relationships required between the three role
+    /// handles, their epoch parameters and their key commitment. Called by
+    /// [Generic::new] after validating committee size and local membership.
+    fn validate_roles(_scheme: &Generic<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Returns the decoding configuration of a DA certificate in a committee of `participants`.
     fn da_certificate_config(participants: usize) -> <DaCertificateOf<Self> as Read>::Cfg;
 

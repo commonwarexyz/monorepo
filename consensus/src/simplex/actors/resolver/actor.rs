@@ -58,7 +58,7 @@ pub struct Actor<
     T: Strategy,
 > {
     context: ContextCell<E>,
-    pub(crate) scheme: S,
+    scheme: S,
     pub(crate) preflight: Option<crate::repair::Preflight<S::Name, U64>>,
     blocker: Option<B>,
     strategy: T,

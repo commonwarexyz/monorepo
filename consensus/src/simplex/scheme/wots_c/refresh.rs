@@ -7,7 +7,7 @@
 //!
 //! Use [Protocol::Simplex] when [provisioning the committee](crate::wots_c).
 //! Start the refresh actor on a dedicated channel and pass its mailbox to
-//! [Engine::start_with_refresh](crate::simplex::Engine::start_with_refresh).
+//! [Engine::new_with_refresh](crate::simplex::Engine::new_with_refresh).
 //! Configure [Scheme::marshal] separately for historical backfill.
 
 use crate::{
@@ -108,15 +108,11 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
 
     /// Checks dependencies only after matching the supplier, request and view.
     pub(crate) fn resolver<D: Digest>(
-        &self,
         mailbox: &Mailbox<P, E, V>,
         terms: crate::types::TermLength,
-    ) -> Result<Preflight<P, U64>, Error> {
-        if !std::sync::Arc::ptr_eq(self.catalog(), mailbox.catalog()) {
-            return Err(Error::Config);
-        }
+    ) -> Preflight<P, U64> {
         let mailbox = mailbox.clone();
-        Ok(Box::new(move |peer, key, value| {
+        Box::new(move |peer, key, value| {
             let catalog = mailbox.catalog();
             let certificate =
                 Certificate::<Self, D>::decode_cfg(value.clone(), &catalog.members.len()).ok()?;
@@ -125,7 +121,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
                 return None;
             }
             mailbox.preflight(peer, Self::references(&certificate, catalog.epoch).ok()?)
-        }))
+        })
     }
 
     /// Builds a check for certified Marshal responses from this epoch.

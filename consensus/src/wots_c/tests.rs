@@ -338,10 +338,37 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
         );
         let scheme = M::signer(&parameters, session).unwrap();
         let verifier = M::verifier(&parameters, cold.clone()).unwrap();
+        // Equal registration commitments do not imply shared manifest custody.
+        let live = M::verifier(&parameters, scheme.ordinary().catalog().clone()).unwrap();
+        assert_eq!(
+            live.suite_keys_commitment(),
+            verifier.suite_keys_commitment()
+        );
+        assert!(
+            multimmit::scheme::Generic::<M>::new(
+                &parameters,
+                live.ordinary().clone(),
+                verifier.da().clone(),
+                live.nullify().clone(),
+                live.suite_keys_commitment(),
+            )
+            .is_err()
+        );
         let _run = actor.start(channel, oracle.control(id(17)));
         let cancelled = M::reserve(&scheme, 2, false).await.unwrap().unwrap();
         drop(cancelled);
         let handle = M::reserve(&scheme, 2, false).await.unwrap().unwrap();
+        // A batch cannot use a direct signer for even one role.
+        assert!(
+            multimmit::scheme::Generic::<M>::new(
+                &parameters,
+                handle.ordinary().clone(),
+                scheme.da().clone(),
+                handle.nullify().clone(),
+                scheme.suite_keys_commitment(),
+            )
+            .is_err()
+        );
         let header = TransactionBlockHeader::new(
             EPOCH,
             ChainId::new(0),
@@ -602,29 +629,36 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
             let app = MockApplication::new();
             let reporter = RecordingReporter::<M, Digest>::default();
             reports.push((reporter.clone(), catalog));
-            let engine = multimmit::Engine::open(
-                node.child("engine"),
-                multimmit::Config::<Sha256, _, _, _, _, _, _, _> {
-                    scheme,
-                    protocol: protocol.clone(),
-                    tuning: multimmit::config::Tuning {
-                        production_interval: Duration::from_millis(100),
-                        ..multimmit::config::Tuning::new(Duration::from_millis(500))
-                    },
-                    automaton: app.clone(),
-                    relay: app,
-                    reporter,
-                    strategy: Sequential,
-                    critical_strategy: Sequential,
-                    blocker: control,
-                    partition_prefix: format!("engine_{i}"),
-                    page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(16)),
-                    mailbox_size: NZUsize!(128),
+            let engine_config = || multimmit::Config::<Sha256, _, _, _, _, _, _, _> {
+                scheme: scheme.clone(),
+                protocol: protocol.clone(),
+                tuning: multimmit::config::Tuning {
+                    production_interval: Duration::from_millis(100),
+                    ..multimmit::config::Tuning::new(Duration::from_millis(500))
                 },
-            )
-            .await
-            .unwrap();
-            engines.push(engine.start_with_refresh(&mail, planes).unwrap());
+                automaton: app.clone(),
+                relay: app.clone(),
+                reporter: reporter.clone(),
+                strategy: Sequential,
+                critical_strategy: Sequential,
+                blocker: control.clone(),
+                partition_prefix: format!("engine_{i}"),
+                page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(16)),
+                mailbox_size: NZUsize!(128),
+            };
+            if i == 0 {
+                assert!(matches!(
+                    multimmit::Engine::open(node.child("ungated"), engine_config()).await,
+                    Err(multimmit::OpenError::Config(
+                        multimmit::config::Error::Refresh
+                    ))
+                ));
+            }
+            let engine =
+                multimmit::Engine::open_with_refresh(node.child("engine"), engine_config(), mail)
+                    .await
+                    .unwrap();
+            engines.push(engine.start(planes).unwrap());
         }
         for engine in &mut engines {
             engine.ready().await.unwrap();
@@ -744,7 +778,7 @@ fn live_simplex_finalizes_across_refresh() {
                 },
             );
             application.start();
-            let engine = consensus_simplex::Engine::new(
+            let engine = consensus_simplex::Engine::new_with_refresh(
                 node.child("engine"),
                 consensus_simplex::Config {
                     scheme,
@@ -774,10 +808,10 @@ fn live_simplex_finalizes_across_refresh() {
                     forward: consensus_simplex::ForwardPolicy::Disabled,
                     track_historical_votes: false,
                 },
-            );
-            engine
-                .start_with_refresh(&mailbox, (vs, vr), (cs, cr), (rs, rr))
-                .unwrap();
+                mailbox,
+            )
+            .unwrap();
+            engine.start((vs, vr), (cs, cr), (rs, rr));
         }
         link_all(&oracle, &peers).await;
         for reporter in reporters {
@@ -1130,7 +1164,7 @@ fn local_backpressure_does_not_spend_get_attempts() {
     assert!(requests.deadline().is_none());
 
     let (tx, mut rx) = oneshot::channel();
-    requests.queue(peer.clone(), Participant::new(0), forest, tx, now);
+    requests.queue(peer, Participant::new(0), forest, tx, now);
     for _ in 0..3 {
         requests.retry(now, &config, &members, |_, _| false);
         now += config.retry;

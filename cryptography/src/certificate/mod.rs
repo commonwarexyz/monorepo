@@ -504,6 +504,15 @@ pub trait Scheme: Roster {
         false
     }
 
+    /// Whether verification can require additional authenticated public material
+    /// after the committee is configured. Live consumers must resolve it before
+    /// attributing a failed verification to a peer. Wrappers must forward this
+    /// property even when the local instance only verifies.
+    #[commonware_macros::stability(ALPHA)]
+    fn requires_external_evidence() -> bool {
+        false
+    }
+
     /// Waits until the signer can attempt another signature.
     ///
     /// A signer that replenishes keys can wait for its next allocation. A

@@ -329,6 +329,11 @@ where
     }
 
     #[commonware_macros::stability(ALPHA)]
+    fn requires_external_evidence() -> bool {
+        S::requires_external_evidence()
+    }
+
+    #[commonware_macros::stability(ALPHA)]
     async fn signing_ready(&self) -> bool {
         self.inner.signing_ready().await
     }

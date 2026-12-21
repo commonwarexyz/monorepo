@@ -9,9 +9,9 @@
 //!
 //! Follow the [refresh service lifecycle](crate::wots_c) with
 //! [Protocol::Multimmit]. Give [Scheme::signer] the session returned by
-//! [Actor::signer](crate::wots_c::Actor::signer). Wrap the engine's receivers
-//! with [Engine::start_with_refresh](crate::multimmit::Engine::start_with_refresh) and keep the actor running until the voter
-//! stops. Backfill and epoch transitions also need the
+//! [Actor::signer](crate::wots_c::Actor::signer). Open the engine with
+//! [Engine::open_with_refresh](crate::multimmit::Engine::open_with_refresh)
+//! and keep the actor running until the voter stops. Backfill and epoch transitions also need the
 //! [Marshal dependency checks](crate::multimmit::marshal::refresh).
 //!
 //! A durable signing choice can span several forests. While the next forest
@@ -111,6 +111,20 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
     type Da = wots_c::Scheme<P, E, Availability, V>;
     type Nullify = wots_c::Scheme<P, E, Timeout, V>;
 
+    fn validate_roles(scheme: &Generic<Self>) -> Result<(), Error> {
+        let ordinary = scheme.ordinary();
+        let catalog = ordinary.catalog();
+        if !ordinary.shares_context(scheme.da())
+            || !ordinary.shares_context(scheme.nullify())
+            || scheme.suite_keys_commitment() != catalog.commitment()
+            || scheme.parameters().epoch() != catalog.epoch
+            || scheme.parameters().namespace() != catalog.namespace
+        {
+            return Err(Error::Context);
+        }
+        Ok(())
+    }
+
     fn da_certificate_config(participants: usize) -> usize {
         participants
     }
@@ -162,13 +176,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
 }
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
-    fn check(parameters: &Parameters, catalog: &Catalog<P, E, V>) -> Result<(), Error> {
-        if parameters.epoch() != catalog.epoch || parameters.namespace() != catalog.namespace {
-            return Err(Error::Context);
-        }
-        Ok(())
-    }
-
     /// Binds all three signing roles to the same local session.
     ///
     /// The session's catalog must match the epoch, namespace, protocol and
@@ -179,7 +186,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
         parameters: &Arc<Parameters>,
         session: Session<P, E, V>,
     ) -> Result<Generic<Self>, Error> {
-        Self::check(parameters, &session.catalog)?;
         Generic::new(
             parameters,
             wots_c::Scheme::with_session(&session).map_err(|_| Error::Context)?,
@@ -198,7 +204,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
         parameters: &Arc<Parameters>,
         catalog: Arc<Catalog<P, E, V>>,
     ) -> Result<Generic<Self>, Error> {
-        Self::check(parameters, &catalog)?;
         Generic::new(
             parameters,
             wots_c::Scheme::verifier(catalog.clone()).map_err(|_| Error::Context)?,

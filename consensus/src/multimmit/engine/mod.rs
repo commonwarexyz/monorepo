@@ -30,7 +30,7 @@ use crate::{
     },
     wots_c,
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher, PublicKey, certificate::Scheme as _};
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_macros::select;
 use commonware_p2p::{Blocker, Receiver, Sender};
@@ -453,7 +453,7 @@ where
     /// Validates `config`, recovers the engine's durable state, and builds its actors.
     ///
     /// Stores open and recover before any actor exists, so nothing accepts ingress until
-    /// [`Self::start`].
+    /// [`Self::start`]. Refreshable WOTS+C requires [`Self::open_with_refresh`].
     ///
     /// # Errors
     ///
@@ -463,6 +463,12 @@ where
         context: E,
         config: Config<H, S, A, R, F, T, C, B>,
     ) -> Result<Self, OpenError> {
+        if S::Ordinary::requires_external_evidence()
+            || S::Da::requires_external_evidence()
+            || S::Nullify::requires_external_evidence()
+        {
+            return Err(ConfigError::Refresh.into());
+        }
         // Boxed so callers can await `open` without boxing a large future themselves.
         Box::pin(Self::open_with(context, config, Overrides::default())).await
     }
@@ -684,6 +690,8 @@ where
     Ok(profile)
 }
 
+type RefreshConfig<H, P, G, V, A, R, F, T, C, B> = Config<H, Refresh<P, G, V>, A, R, F, T, C, B>;
+
 impl<E, H, P, G, V, A, R, F, T, C, B> Engine<E, H, P, Refresh<P, G, V>, A, R, F, T, C, B>
 where
     E: CryptoRng + Spawner + StorageContext,
@@ -698,22 +706,56 @@ where
     C: Strategy,
     B: Blocker<Name = P>,
 {
-    /// Starts with manifest repair on the broadcast planes and on matched
-    /// resolver responses. Start the refresh actor first and keep it running
-    /// until the engine stops. Configure Marshal backfill separately with
-    /// [Generic::marshal_preflight].
+    /// Bind the engine to the refresh actor's catalog before opening storage.
+    /// Start the actor first and supervise it alongside the engine. Configure
+    /// Marshal backfill separately with [Generic::marshal_preflight].
     ///
-    /// Returns [wots_c::Error::Config] if the mailbox uses a different catalog
-    /// or the committee's wire bounds overflow.
-    pub fn start_with_refresh<Sn: Sender<Name = P>, Rx: Receiver<Name = P>>(
+    /// Returns [OpenError::Config] for an unrelated mailbox or a job reservation.
+    /// Recovery errors are the same as for [Self::open].
+    pub async fn open_with_refresh(
+        context: E,
+        config: RefreshConfig<H, P, G, V, A, R, F, T, C, B>,
+        mailbox: wots_c::Mailbox<P, G, V>,
+    ) -> Result<wots_c::WithRefresh<Self, wots_c::Mailbox<P, G, V>>, OpenError> {
+        let role = config.scheme.ordinary();
+        if role.is_reserved() || !Arc::ptr_eq(role.catalog(), mailbox.catalog()) {
+            return Err(ConfigError::Refresh.into());
+        }
+        let engine = Box::pin(Self::open_with(context, config, Overrides::default())).await?;
+        Ok(wots_c::WithRefresh { engine, mailbox })
+    }
+}
+
+impl<E, H, P, G, V, A, R, F, T, C, B>
+    wots_c::WithRefresh<
+        Engine<E, H, P, Refresh<P, G, V>, A, R, F, T, C, B>,
+        wots_c::Mailbox<P, G, V>,
+    >
+where
+    E: CryptoRng + Spawner + StorageContext,
+    H: Hasher,
+    P: PublicKey,
+    G: EpochConfig,
+    V: Variant,
+    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
+    F: Reporter<Activity = Activity<Refresh<P, G, V>, H::Digest>>,
+    T: Strategy,
+    C: Strategy,
+    B: Blocker<Name = P>,
+{
+    /// Start Multimmit with manifest repair on all broadcasts and matched
+    /// resolver replies. Returns [wots_c::Error::Config] on wire bound overflow.
+    pub fn start<Sn: Sender<Name = P>, Rx: Receiver<Name = P>>(
         mut self,
-        mailbox: &wots_c::Mailbox<P, G, V>,
         planes: Planes<Sn, Rx>,
     ) -> Result<Running<H::Digest>, wots_c::Error> {
-        let resolver = &mut self.actors.resolver;
-        let (planes, check) = resolver.scheme.with_refresh::<H, _, _>(mailbox, planes)?;
+        let resolver = &mut self.engine.actors.resolver;
+        let (planes, check) = resolver
+            .scheme
+            .with_refresh::<H, _, _>(&self.mailbox, planes)?;
         resolver.preflight = Some(check);
-        Ok(self.start(planes))
+        Ok(self.engine.start(planes))
     }
 }
 
