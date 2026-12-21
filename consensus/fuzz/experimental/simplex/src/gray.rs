@@ -23,13 +23,13 @@ use crate::{
 };
 use arbitrary::{Arbitrary as _, Unstructured};
 use commonware_consensus::{
-    Handoff, Monitor,
+    Monitor,
     simplex::ForwardPolicy,
-    types::{TermLength, View, ViewDelta},
+    types::{TermLength, View},
 };
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, FUZZ_LOG_ENV, FuzzInput, MAX_TERM_LENGTH, Mode, N4F0C4,
-    ReporterWiring, fault_log, fuzz_mailbox_size,
+    ReporterWiring, draw_lookahead_and_handoff, fault_log, fuzz_mailbox_size,
     gray_failure::{self, GrayController, GrayFailureInput, GrayFailurePlan, StartTrigger},
     print_fuzz_input,
     progress::{HealMode, Phase, TargetPolicy},
@@ -50,10 +50,11 @@ pub const TARGETS: RangeInclusive<u64> = 2..=12;
 /// The Standard input and the plan of a gray-failure input.
 ///
 /// The base stream gives the target ([`TARGETS`]), the term length, the
-/// forwarding policy, the mailbox size, the reporter wiring and the seed of the
-/// runtime's tape. The rest is fixed: four honest validators ([`N4F0C4`]) on a
-/// connected network without degraded links, every validator certifies,
-/// no block is withheld, no lookahead, handoff `Wait`, and the 1 s and 2 s
+/// forwarding policy, the mailbox size, the reporter wiring, the seed of the
+/// runtime's tape and last the lookahead and handoff
+/// ([`draw_lookahead_and_handoff`]). The rest is fixed: four honest validators
+/// ([`N4F0C4`]) on a connected network without degraded links, every validator
+/// certifies, no block is withheld, and the 1 s and 2 s
 /// timeouts of the runner. The gray stream gives the plan.
 pub fn decode(input: &GrayFailureInput) -> (FuzzInput, GrayFailurePlan) {
     let mut base = input.base();
@@ -65,8 +66,6 @@ pub fn decode(input: &GrayFailureInput) -> (FuzzInput, GrayFailurePlan) {
     run.certify = CertifyChoice::Always;
     run.block_filter = BlockFilterChoice::None;
     run.slow_certifiers = false;
-    run.optimistic_views = ViewDelta::zero();
-    run.handoff = Handoff::Wait;
     run.required_containers = base.random_range(TARGETS);
     run.term_length = TermLength::new(
         NonZeroU32::new(base.random_range(1..=MAX_TERM_LENGTH)).expect("at least one view"),
@@ -82,6 +81,7 @@ pub fn decode(input: &GrayFailureInput) -> (FuzzInput, GrayFailurePlan) {
     run.reporting = ReporterWiring::arbitrary(&mut Unstructured::new(&knobs[4..]))
         .expect("a short input decodes");
     run.raw_bytes = base.random_range(0..=u64::MAX).to_le_bytes().to_vec();
+    (run.optimistic_views, run.handoff) = draw_lookahead_and_handoff(&mut base, run.term_length);
     let plan = GrayFailurePlan::draw(&mut input.gray(), run.required_containers);
     (run, plan)
 }
@@ -91,6 +91,7 @@ pub fn decode(input: &GrayFailureInput) -> (FuzzInput, GrayFailurePlan) {
 /// armed (printed on a panic). With `CONSENSUS_FUZZ_LOG` set it prints the
 /// input and the plan first.
 pub fn fuzz<P: simplex::Simplex>(input: GrayFailureInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let (run, plan) = decode(&input);
     print_fuzz_input::<P>(Mode::Standard, &run);
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
@@ -375,7 +376,7 @@ pub(crate) mod tests {
             assert!(!run.degraded_network);
             assert!(TARGETS.contains(&run.required_containers));
             assert!((1..=u64::from(MAX_TERM_LENGTH)).contains(&run.term_length.get()));
-            assert_eq!(run.optimistic_views, ViewDelta::zero());
+            assert!(run.optimistic_views.get() <= run.term_length.get() + 2);
             assert_eq!(run.raw_bytes.len(), 8);
             if let StartTrigger::AfterProgress(k) = plan.start {
                 assert!(k < run.required_containers);

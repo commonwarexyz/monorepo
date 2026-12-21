@@ -286,6 +286,7 @@ type Recorder<P> = commonware_consensus_fuzz_core::simplex_audit::RecordingRepor
 /// Fuzz the audited Standard harness with honest engines that start from a
 /// finalized floor (see [`FloorMode`]).
 pub fn fuzz_floor_audit<P: simplex::Simplex>(input: FloorFuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     print_floor_input::<P>(&input);
     let raw_bytes = input.base.raw_bytes.clone();
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {

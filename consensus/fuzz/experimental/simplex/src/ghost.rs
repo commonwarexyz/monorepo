@@ -933,6 +933,7 @@ pub fn run_observed<P: simplex::Simplex>(input: GhostInput) -> GhostEvidence {
 /// `CONSENSUS_FUZZ_LOG` is set), then, when `CONSENSUS_FUZZ_LOG` is set, one
 /// line `ghost evidence: <evidence>` on standard error.
 pub fn fuzz<P: simplex::Simplex>(input: GhostInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let evidence = with_fault_summary(|| run_observed::<P>(input));
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!("ghost evidence: {evidence:?}");

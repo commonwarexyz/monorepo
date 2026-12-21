@@ -58,16 +58,16 @@ use crate::{
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
-    Handoff, IndexSubscription, Monitor as _,
+    IndexSubscription, Monitor as _,
     simplex::{
         ForwardPolicy, elector,
         mocks::{relay, reporter},
     },
-    types::{TermLength, View, ViewDelta},
+    types::{TermLength, View},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, N4F0C4, NAMESPACE, PublicKeyOf, ReporterWiring,
-    build_validator_with_reporter, clog,
+    BlockFilterChoice, CertifyChoice, MAX_TERM_LENGTH, N4F0C4, NAMESPACE, PublicKeyOf,
+    ReporterWiring, build_validator_with_reporter, clog, draw_lookahead_and_handoff,
     durability::JournalFrontier,
     gray_failure, progress, setup_network, setup_network_with_keys,
     simplex::{Simplex, SimplexCertificateMock, SimplexWotsC},
@@ -490,12 +490,14 @@ pub fn all_nullified(cut: &[CutValue]) -> bool {
 
 /// The fuzz entry.
 pub fn fuzz(input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     run(input);
 }
 
 /// The fuzz entry of the WOTS+C variant.
 pub fn fuzz_wots_c(input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     run_inner::<SimplexWotsC>(input, Plant::None, false);
 }
@@ -515,17 +517,28 @@ pub fn run_wots_c_observed(input: FuzzInput, plant: Plant) -> (Report, Vec<Obser
     run_inner::<SimplexWotsC>(input, plant, true)
 }
 
+/// Mixed into every raw byte for the shape stream of [`base_input`].
+pub(crate) const SHAPE_TAG: u8 = 0xe1;
+
 /// The shared constructors' input for this scenario: four participants, connected,
-/// every engine certifying, single-view terms, no lookahead.
+/// every engine certifying. The shape stream (each raw byte XOR [`SHAPE_TAG`]) gives
+/// the term length, uniform over `[1, MAX_TERM_LENGTH]`, then the lookahead and the
+/// handoff ([`draw_lookahead_and_handoff`]); it reads no byte the script decodes.
 fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
+    let mut shape = FuzzRng::new(raw_bytes.iter().map(|byte| byte ^ SHAPE_TAG).collect());
+    let term_length = TermLength::new(
+        std::num::NonZeroU32::new(shape.random_range(1..=MAX_TERM_LENGTH))
+            .expect("at least one view"),
+    );
+    let (optimistic_views, handoff) = draw_lookahead_and_handoff(&mut shape, term_length);
     commonware_consensus_fuzz_core::FuzzInput {
         tape: Vec::new(),
         raw_bytes,
         required_containers: REQUIRED_CONTAINERS,
-        term_length: TermLength::ONE,
-        optimistic_views: ViewDelta::zero(),
+        term_length,
+        optimistic_views,
         slow_certifiers: false,
-        handoff: Handoff::Wait,
+        handoff,
         degraded_network: false,
         configuration: N4F0C4,
         partition: Partition::Connected,
@@ -1387,7 +1400,7 @@ mod tests {
             scheme::wots_c,
             types::{Activity, Finalization, Finalize, Proposal},
         },
-        types::{Epoch, Participant, Round},
+        types::{Epoch, Participant, Round, ViewDelta},
     };
     use commonware_consensus_fuzz_core::{
         EPOCH,

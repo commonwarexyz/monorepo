@@ -16,7 +16,7 @@ use commonware_macros::select_loop;
 use commonware_p2p::Recipients;
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner, spawn_cell};
 use commonware_utils::{
-    Array,
+    Array, FuzzRng,
     channel::{
         fallible::{FallibleExt, OneshotExt},
         mpsc, oneshot,
@@ -44,6 +44,155 @@ pub const RELAY_TAG_TWIN_SECONDARY: u64 = 2;
 pub const HANDOFF_VOTE: &str = "handoff_vote";
 /// Label an honest node's `Stage` answer to a handoff request counts under.
 pub const HANDOFF_STAGE: &str = "handoff_stage";
+/// Label an honest node's second handoff request for one view counts under:
+/// the engine asks again after the candidate's parent was replaced.
+pub const SECOND_PREPARE: &str = "second_prepare";
+
+/// Mixed into every byte of a run's tape for its per-request handoff stream
+/// ([`arm_per_request`]).
+pub const PER_REQUEST_TAG: u8 = 0x8b;
+
+/// The handoff answers of a run armed by [`arm_per_request`].
+struct PerRequest {
+    /// The stream every application of the run draws its answers from, in
+    /// request order.
+    stream: FuzzRng,
+    /// The requests answered with `Vote`: the answering application's
+    /// identity, the view of the request and the candidate it built.
+    votes: HashSet<(Vec<u8>, u64, Sha256Digest)>,
+}
+
+thread_local! {
+    // Thread-local as the other run-scoped plans: the deterministic runtime
+    // runs every task of a run on the thread that started it.
+    static PER_REQUEST: std::cell::RefCell<Option<PerRequest>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Disarms the per-request handoff answers of a run when dropped.
+pub struct PerRequestGuard(());
+
+impl Drop for PerRequestGuard {
+    fn drop(&mut self) {
+        PER_REQUEST.with(|armed| armed.borrow_mut().take());
+    }
+}
+
+/// Arms per-request handoff answers for one run over the runtime tape `tape`,
+/// for one tape in four: while the returned guard lives, every application
+/// answers each handoff request with a decision drawn uniformly from `Wait`,
+/// `Stage` and `Vote`, so nodes differ and one node changes its answer between
+/// views and between the two requests of one view. The draws come from one
+/// stream of the tape (each byte XOR [`PER_REQUEST_TAG`]) that every
+/// application shares, in request order, after the arming draw. Returns `None`,
+/// and leaves each application's run-wide decision in force, for an empty tape
+/// and for the other three tapes in four.
+pub fn arm_per_request(tape: &[u8]) -> Option<PerRequestGuard> {
+    if tape.is_empty() {
+        return None;
+    }
+    let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ PER_REQUEST_TAG).collect());
+    if !stream.random_ratio(1, 4) {
+        return None;
+    }
+    if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
+        eprintln!("handoff: answered per request");
+    }
+    PER_REQUEST.with(|armed| {
+        *armed.borrow_mut() = Some(PerRequest {
+            stream,
+            votes: HashSet::new(),
+        });
+    });
+    Some(PerRequestGuard(()))
+}
+
+/// Arms per-request handoff answers that record `votes` (each the answering
+/// application's identity, the view of the request and its candidate) as
+/// answered with `Vote`, until the returned guard drops, for tests and triage.
+/// Requests answered meanwhile draw from an empty stream.
+pub fn force_per_request(
+    votes: impl IntoIterator<Item = (Vec<u8>, u64, Sha256Digest)>,
+) -> PerRequestGuard {
+    PER_REQUEST.with(|armed| {
+        *armed.borrow_mut() = Some(PerRequest {
+            stream: FuzzRng::new(Vec::new()),
+            votes: votes.into_iter().collect(),
+        });
+    });
+    PerRequestGuard(())
+}
+
+/// Whether this thread's run answers handoff requests per request.
+pub fn per_request_armed() -> bool {
+    PER_REQUEST.with(|armed| armed.borrow().is_some())
+}
+
+/// Whether the application of `leader` (its identity's bytes) may have cast a
+/// pipelined handoff vote for some term-start candidate at `view`: under
+/// per-request answers when it answered a request for `view` with `Vote`, and
+/// otherwise when the run-wide decision `run_wide` is `Vote`. For a check that
+/// exempts a term the vote may strand, whatever candidate it was for.
+pub fn may_vote_early(run_wide: Handoff<()>, leader: &[u8], view: u64) -> bool {
+    PER_REQUEST.with(|armed| match armed.borrow().as_ref() {
+        Some(per_request) => per_request
+            .votes
+            .iter()
+            .any(|(identity, voted, _)| identity.as_slice() == leader && *voted == view),
+        None => matches!(run_wide, Handoff::Vote(())),
+    })
+}
+
+/// Under per-request answers, whether the application of `leader` answered a
+/// request for `view` with `Vote` for the candidate `candidate`; `None` when
+/// the run answers with its run-wide decision.
+pub fn per_request_vote(leader: &[u8], view: u64, candidate: &Sha256Digest) -> Option<bool> {
+    PER_REQUEST.with(|armed| {
+        armed.borrow().as_ref().map(|per_request| {
+            per_request
+                .votes
+                .contains(&(leader.to_vec(), view, *candidate))
+        })
+    })
+}
+
+/// Whether the application of `leader` may have cast a pipelined handoff vote
+/// for the term-start candidate `candidate` at `view`: under per-request
+/// answers when it answered the request that built that candidate with `Vote`
+/// ([`per_request_vote`]), and otherwise when the run-wide decision `run_wide`
+/// is `Vote`. For a check that exempts the vote itself.
+pub fn may_vote_early_for(
+    run_wide: Handoff<()>,
+    leader: &[u8],
+    view: u64,
+    candidate: &Sha256Digest,
+) -> bool {
+    per_request_vote(leader, view, candidate).unwrap_or(matches!(run_wide, Handoff::Vote(())))
+}
+
+/// The decision of one handoff request: drawn under per-request answers, else
+/// `run_wide`.
+fn answer(run_wide: Handoff<()>) -> Handoff<()> {
+    PER_REQUEST.with(|armed| {
+        let mut armed = armed.borrow_mut();
+        let Some(per_request) = armed.as_mut() else {
+            return run_wide;
+        };
+        crate::HANDOFF_DECISIONS[per_request
+            .stream
+            .random_range(0..crate::HANDOFF_DECISIONS.len())]
+    })
+}
+
+/// Records, under per-request answers, that the application `me` answered its
+/// request for `view` with `Vote` for the candidate `candidate` it built.
+fn record_vote(me: &[u8], view: u64, candidate: Sha256Digest) {
+    PER_REQUEST.with(|armed| {
+        if let Some(per_request) = armed.borrow_mut().as_mut() {
+            per_request.votes.insert((me.to_vec(), view, candidate));
+        }
+    });
+}
 
 type Filter<P> = Arc<dyn Fn(&P, Option<u64>, &P, u64, &Sha256Digest, &Bytes) -> bool + Send + Sync>;
 
@@ -459,6 +608,8 @@ pub struct Application<E: Clock + Rng + Spawner, P: Array> {
     relay_tag: u64,
     /// The decision attached to a handoff candidate. `Wait` builds nothing.
     handoff: Handoff<()>,
+    /// The round of the last handoff request.
+    prepared: Option<Round>,
     pending: HashMap<Sha256Digest, Bytes>,
     seen: HashMap<Sha256Digest, Bytes>,
     verified: HashSet<Sha256Digest>,
@@ -492,6 +643,7 @@ impl<E: Clock + Rng + Spawner, P: Array> Application<E, P> {
                 should_certify: cfg.should_certify,
                 relay_tag,
                 handoff: Handoff::Wait,
+                prepared: None,
                 pending: HashMap::new(),
                 seen: HashMap::new(),
                 verified: HashSet::new(),
@@ -643,14 +795,21 @@ impl<E: Clock + Rng + Spawner, P: Array> Application<E, P> {
             Some(message) = self.mailbox.recv() else break => {
                 match message {
                     Message::Prepare { context, response } => {
-                        let decision = self.handoff;
+                        let honest = self.relay_tag != RELAY_TAG_TWIN_PRIMARY
+                            && self.relay_tag != RELAY_TAG_TWIN_SECONDARY;
+                        let round = context.round;
+                        if honest && self.prepared.replace(round) == Some(round) {
+                            reach::record(SECOND_PREPARE);
+                        }
+                        let decision = answer(self.handoff);
                         if decision.is_wait() {
                             response.send_lossy(Handoff::Wait);
                             continue;
                         }
                         let digest = self.propose(context).await;
-                        let honest = self.relay_tag != RELAY_TAG_TWIN_PRIMARY
-                            && self.relay_tag != RELAY_TAG_TWIN_SECONDARY;
+                        if matches!(decision, Handoff::Vote(())) {
+                            record_vote(self.me.as_ref(), round.view().get(), digest);
+                        }
                         match decision {
                             Handoff::Vote(()) if honest => reach::record(HANDOFF_VOTE),
                             Handoff::Stage(()) if honest => reach::record(HANDOFF_STAGE),
@@ -795,5 +954,78 @@ mod tests {
         );
         assert!(primary_rx.try_recv().is_err());
         assert!(secondary_rx.try_recv().is_ok());
+    }
+
+    /// Some tapes arm per-request answers and others do not; an armed run
+    /// records exactly the requests it answered with `Vote`, ignores the
+    /// run-wide decision, and disarms with its guard.
+    #[test]
+    fn per_request_answers_are_drawn_recorded_and_disarmed() {
+        let tapes: Vec<Vec<u8>> = (0u8..64).map(|seed| vec![seed; 16]).collect();
+        assert!(arm_per_request(&[]).is_none());
+        let armed: Vec<bool> = tapes
+            .iter()
+            .map(|tape| arm_per_request(tape).is_some())
+            .collect();
+        assert!(armed.contains(&true) && armed.contains(&false), "{armed:?}");
+        assert!(!per_request_armed());
+
+        let tape = &tapes[armed.iter().position(|armed| *armed).unwrap()];
+        let guard = arm_per_request(tape).unwrap();
+        let candidate = |view: u64| Sha256Digest::from([view as u8; 32]);
+        let mut answers = Vec::new();
+        for view in 1..=60 {
+            let decision = answer(Handoff::Wait);
+            if matches!(decision, Handoff::Vote(())) {
+                record_vote(b"me", view, candidate(view));
+            }
+            answers.push((view, decision));
+        }
+        let kinds: HashSet<_> = answers
+            .iter()
+            .map(|(_, decision)| std::mem::discriminant(decision))
+            .collect();
+        assert_eq!(kinds.len(), 3, "{answers:?}");
+        for (view, decision) in &answers {
+            let voted = matches!(decision, Handoff::Vote(()));
+            assert_eq!(may_vote_early(Handoff::Wait, b"me", *view), voted);
+            assert_eq!(may_vote_early(Handoff::Vote(()), b"me", *view), voted);
+            assert!(!may_vote_early(Handoff::Vote(()), b"other", *view));
+            // Only the candidate the request built is exempt.
+            let other = Sha256Digest::from([0xFF; 32]);
+            assert_eq!(
+                per_request_vote(b"me", *view, &candidate(*view)),
+                Some(voted)
+            );
+            assert_eq!(
+                may_vote_early_for(Handoff::Vote(()), b"me", *view, &candidate(*view)),
+                voted
+            );
+            assert!(!may_vote_early_for(Handoff::Vote(()), b"me", *view, &other));
+        }
+        drop(guard);
+        assert!(!per_request_armed());
+        assert!(may_vote_early(Handoff::Vote(()), b"other", 1));
+        assert!(!may_vote_early(Handoff::Stage(()), b"me", 1));
+        let any = Sha256Digest::from([0xFF; 32]);
+        assert_eq!(per_request_vote(b"me", 1, &any), None);
+        assert!(may_vote_early_for(Handoff::Vote(()), b"other", 1, &any));
+        assert!(!may_vote_early_for(Handoff::Stage(()), b"me", 1, &any));
+    }
+
+    /// A forced record exempts exactly the candidates it names and disarms
+    /// with its guard.
+    #[test]
+    fn a_forced_per_request_record_names_its_candidates() {
+        let voted = Sha256Digest::from([1; 32]);
+        let replaced = Sha256Digest::from([2; 32]);
+        let guard = force_per_request([(b"me".to_vec(), 3, voted)]);
+        assert!(per_request_armed());
+        assert!(may_vote_early(Handoff::Wait, b"me", 3));
+        assert!(may_vote_early_for(Handoff::Wait, b"me", 3, &voted));
+        assert!(!may_vote_early_for(Handoff::Vote(()), b"me", 3, &replaced));
+        assert!(!may_vote_early(Handoff::Vote(()), b"me", 4));
+        drop(guard);
+        assert!(!per_request_armed());
     }
 }

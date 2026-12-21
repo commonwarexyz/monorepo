@@ -17,6 +17,8 @@ pub mod invariants;
 pub mod knobs;
 pub(crate) mod mallory;
 pub mod n7;
+#[cfg(test)]
+mod pairwise;
 #[cfg(any(feature = "mocks", test))]
 pub mod proposal_switch;
 pub mod rollback;
@@ -394,6 +396,73 @@ pub(crate) fn fault_schedule(input: &FuzzInput, trusted: bool) -> Option<FaultSc
 
 /// The shortest post-GST window (see [`post_gst_window`]).
 const POST_GST_WINDOW_FLOOR: Duration = Duration::from_secs(300);
+
+/// The leader timeout of the Standard runner's engines.
+const STANDARD_LEADER_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The certification timeout of the Standard runner's engines.
+const STANDARD_CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Slack of [`progress_gap_bound`] for link delays and resolver fetches.
+const PROGRESS_GAP_MARGIN: Duration = Duration::from_secs(10);
+
+/// The longest an honest node of a Standard run may go without finalizing a new
+/// view inside its progress window ([`invariants::check_progress_gaps`]), with
+/// `faults` Byzantine participants and the stall timeout `stall`.
+///
+/// After GST every honest-led term whose predecessor is honest-led finalizes. A
+/// term that does not ends by a timeout within `stall` plus the leader and
+/// certification timeouts: a view without a proposal by the leader timeout, one
+/// without a certificate by the certification timeout, and a term whose views
+/// certify without a finalization by the stall timeout. With leaders that cycle
+/// through the participants ([`gaps_checked`]), at most `2 * faults + 1` such
+/// terms come in a row (each Byzantine-led term and the honest term after it,
+/// whose leader's pipelined handoff vote it can strand), then a finalizing one.
+/// A node that entered the window backing off its nullify retries, or behind
+/// its peers, may first wait a retry interval and a skip timeout.
+fn progress_gap_bound(faults: u32, stall: Duration) -> Duration {
+    let settings = commonware_consensus_fuzz_core::EngineSettings::default();
+    let skip = match settings.skip {
+        SkipPolicy::Enabled { timeout, .. } => timeout,
+        SkipPolicy::Disabled => Duration::ZERO,
+    };
+    (stall + STANDARD_LEADER_TIMEOUT + STANDARD_CERTIFICATION_TIMEOUT) * (2 * faults + 2)
+        + settings.timeout_retry
+        + skip
+        + PROGRESS_GAP_MARGIN
+}
+
+/// The record of finalization advances a Standard run's progress wait keeps for
+/// [`check_gaps`], when the run is one [`progress_gap_bound`] holds for: `P`'s
+/// leaders cycle through the participants ([`simplex::Simplex::CYCLIC_LEADERS`]), so a
+/// Byzantine participant leads one term per cycle, and the timing is the one it
+/// assumes: `default_timing` (no continuation, the default engines), every
+/// honest application certifying, and no clog or slow link leaving a backlog past
+/// the heal.
+fn gaps_checked<P: simplex::Simplex>(
+    default_timing: bool,
+    certify: CertifyChoice,
+) -> Option<Advances> {
+    (P::CYCLIC_LEADERS
+        && default_timing
+        && matches!(certify, CertifyChoice::Always)
+        && !clog::clogged_run()
+        && !slow::slowed_run())
+    .then(Advances::default)
+}
+
+/// Judges the advances of `gaps` ([`gaps_checked`]) inside the window of
+/// `phase` against [`progress_gap_bound`] for `faults` Byzantine participants
+/// and the run's stall timeout ([`simplex::stall_timeout`]).
+fn check_gaps(gaps: Option<Advances>, phase: &Phase<'_>, faults: u32) {
+    if let Some(gaps) = gaps {
+        invariants::check_progress_gaps(
+            &gaps.lock(),
+            phase.since,
+            progress_gap_bound(faults, simplex::stall_timeout()),
+        );
+    }
+}
 
 /// How long after its GST a run has to reach its progress target:
 /// `max(300 s, 14 s x required_containers)`.
@@ -858,6 +927,39 @@ where
     K: Array,
     R: Monitor<Index = View>,
 {
+    spawn_clocked_finalizers(
+        context,
+        participants,
+        reporters,
+        target,
+        skip,
+        baselines,
+        None,
+    )
+    .await
+}
+
+/// The times each watched node's finalized view advanced, by participant index,
+/// as [`spawn_clocked_finalizers`] records them.
+type Advances = Arc<commonware_utils::sync::Mutex<Vec<(usize, Vec<SystemTime>)>>>;
+
+/// [`spawn_finalizers`], with each task also recording in `advances`, when it is
+/// given, the simulated time of every advance of its node's finalized view, under
+/// the node's participant index. Reading the clock is no runtime event, so the
+/// run is the same either way.
+async fn spawn_clocked_finalizers<K, R>(
+    context: &deterministic::Context,
+    participants: &[K],
+    reporters: &mut [(K, R)],
+    target: u64,
+    skip: Option<&K>,
+    baselines: Option<&[u64]>,
+    advances: Option<&Advances>,
+) -> (Vec<Handle<()>>, Vec<Watch>)
+where
+    K: Array,
+    R: Monitor<Index = View>,
+{
     let mut finalizers = Vec::new();
     let mut watches = Vec::new();
     for (index, (validator, reporter)) in reporters.iter_mut().enumerate() {
@@ -865,21 +967,31 @@ where
             continue;
         }
         let (mut latest, mut monitor): (View, IndexSubscription<View>) = reporter.subscribe().await;
+        let node = participants
+            .iter()
+            .position(|key| key == validator)
+            .expect("every reporter is a participant");
         watches.push(Watch {
-            node: participants
-                .iter()
-                .position(|key| key == validator)
-                .expect("every reporter is a participant"),
+            node,
             baseline: baselines.map_or(latest.get(), |views| views[index]),
             target,
         });
+        let advances = advances.cloned();
         finalizers.push(
             context
                 .child("finalizer")
                 .with_attribute("public_key", validator)
-                .spawn(move |_| async move {
+                .spawn(move |context| async move {
+                    let mut times = Vec::new();
                     while latest.get() < target {
-                        latest = monitor.recv().await.expect("event missing");
+                        let next = monitor.recv().await.expect("event missing");
+                        if next > latest {
+                            times.push(context.current());
+                        }
+                        latest = next;
+                    }
+                    if let Some(advances) = advances {
+                        advances.lock().push((node, times));
                     }
                 }),
         );
@@ -1865,6 +1977,12 @@ fn run_standard_once_with<P: simplex::Simplex>(
     engines: Option<knobs::OldTargetEngines<P>>,
 ) -> Option<RunAudit> {
     let schedule = fault_schedule(&input, hook.is_some());
+    // One run in four answers each handoff request on its own.
+    let _per_request = block_relay::arm_per_request(input.runtime_tape());
+    // The engines take a stall timeout drawn per input.
+    let _stall = hook
+        .is_none()
+        .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
     let executor = deterministic::Runner::new(runtime_config(
         input.runtime_tape(),
         &input,
@@ -2051,8 +2169,8 @@ fn run_standard_once_with<P: simplex::Simplex>(
                         validator.clone(),
                         P::elector(term_length, input.optimistic_views),
                         relay.clone(),
-                        Duration::from_secs(1),
-                        Duration::from_secs(2),
+                        STANDARD_LEADER_TIMEOUT,
+                        STANDARD_CERTIFICATION_TIMEOUT,
                         input.mailbox_size,
                         input.forwarding,
                         pending,
@@ -2083,8 +2201,8 @@ fn run_standard_once_with<P: simplex::Simplex>(
                     validator.clone(),
                     P::elector(term_length, input.optimistic_views),
                     relay.clone(),
-                    Duration::from_secs(1),
-                    Duration::from_secs(2),
+                    STANDARD_LEADER_TIMEOUT,
+                    STANDARD_CERTIFICATION_TIMEOUT,
                     input.mailbox_size,
                     input.forwarding,
                     pending,
@@ -2149,24 +2267,38 @@ fn run_standard_once_with<P: simplex::Simplex>(
         } else if let Some(target) = target {
             #[cfg(test)]
             let target = tests::unreachable_or(target);
-            let (finalizers, watches) = spawn_finalizers(
+            #[cfg(test)]
+            tests::plant_outage(
+                &context,
+                &oracle,
+                &participants,
+                &baseline,
+                heal.as_ref(),
+                &mut reporters,
+            )
+            .await;
+            let gaps = gaps_checked::<P>(runner.is_none() && engines.is_none(), input.certify);
+            let (finalizers, watches) = spawn_clocked_finalizers(
                 &context,
                 &participants,
                 &mut reporters,
                 target,
                 None,
                 heal.as_ref().map(|heal| heal.views.as_slice()),
+                gaps.as_ref(),
             )
             .await;
+            let phase = standard_phase(started, heal.as_ref(), input.required_containers);
             join_finalizers(
                 &context,
-                &standard_phase(started, heal.as_ref(), input.required_containers),
+                &phase,
                 finalizers,
                 &watches,
                 &participants,
                 &mut reporters,
             )
             .await;
+            check_gaps(gaps, &phase, config.faults);
             // Simplex promises honest terms only with every participant honest
             // (see `invariants::check_honest_terms_finalize`).
             if !quiet
@@ -2318,7 +2450,13 @@ fn run_standard_once_with<P: simplex::Simplex>(
                     after,
                     &leaders,
                     &(0..config.faults as usize).collect(),
-                    matches!(input.handoff, Handoff::Vote(())),
+                    |start, leader| {
+                        block_relay::may_vote_early(
+                            input.handoff,
+                            participants[leader].as_ref(),
+                            start,
+                        )
+                    },
                     &exempt,
                     finalized,
                     &nullified,
@@ -2434,6 +2572,12 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     hook: Option<continuation::Hook<P>>,
 ) -> AuditRun {
     let schedule = fault_schedule(&input, hook.is_some());
+    // One run in four answers each handoff request on its own.
+    let _per_request = block_relay::arm_per_request(input.runtime_tape());
+    // The engines take a stall timeout drawn per input.
+    let _stall = hook
+        .is_none()
+        .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
     let executor = deterministic::Runner::new(runtime_config(
         input.runtime_tape(),
         &input,
@@ -2505,8 +2649,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     validator,
                     P::elector(term_length, input.optimistic_views),
                     relay.clone(),
-                    Duration::from_secs(1),
-                    Duration::from_secs(2),
+                    STANDARD_LEADER_TIMEOUT,
+                    STANDARD_CERTIFICATION_TIMEOUT,
                     input.mailbox_size,
                     input.forwarding,
                     pending,
@@ -2568,8 +2712,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     validator.clone(),
                     P::elector(term_length, input.optimistic_views),
                     relay.clone(),
-                    Duration::from_secs(1),
-                    Duration::from_secs(2),
+                    STANDARD_LEADER_TIMEOUT,
+                    STANDARD_CERTIFICATION_TIMEOUT,
                     input.mailbox_size,
                     input.forwarding,
                     (sender, receiver),
@@ -2589,8 +2733,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     validator.clone(),
                     P::elector(term_length, input.optimistic_views),
                     relay.clone(),
-                    Duration::from_secs(1),
-                    Duration::from_secs(2),
+                    STANDARD_LEADER_TIMEOUT,
+                    STANDARD_CERTIFICATION_TIMEOUT,
                     input.mailbox_size,
                     input.forwarding,
                     pending,
@@ -2629,24 +2773,28 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             let omitted_validator = notarize_omission
                 .as_ref()
                 .map(|omission| &participants[omission.victim]);
-            let (finalizers, watches) = spawn_finalizers(
+            let gaps = gaps_checked::<P>(runner.is_none(), input.certify);
+            let (finalizers, watches) = spawn_clocked_finalizers(
                 &context,
                 &participants,
                 &mut reporters,
                 target,
                 omitted_validator,
                 heal.as_ref().map(|heal| heal.views.as_slice()),
+                gaps.as_ref(),
             )
             .await;
+            let phase = standard_phase(started, heal.as_ref(), input.required_containers);
             join_finalizers(
                 &context,
-                &standard_phase(started, heal.as_ref(), input.required_containers),
+                &phase,
                 finalizers,
                 &watches,
                 &participants,
                 &mut reporters,
             )
             .await;
+            check_gaps(gaps, &phase, config.faults);
             if notarize_omission.is_none()
                 && config.faults == 0
                 && !clog::clogged_run()
@@ -2795,7 +2943,9 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     term_length,
                 ),
                 &(0..config.faults as usize).collect(),
-                matches!(input.handoff, Handoff::Vote(())),
+                |start, leader| {
+                    block_relay::may_vote_early(input.handoff, participants[leader].as_ref(), start)
+                },
                 &[Some(startup), lost].into_iter().flatten().collect(),
                 invariants::lowest_finalized_view(&summary_reporters),
                 &invariants::nullified_views(&summary_reporters),
@@ -4535,6 +4685,7 @@ fn print_fault_summary(summary: &fault_log::Summary) {
 }
 
 pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     if matches!(M::MODE, Mode::Byzzfuzz) {
         install_byzzfuzz_panic_hook();
     } else if matches!(M::MODE, Mode::MalloryContainer) {
@@ -4641,15 +4792,18 @@ pub fn fuzz_chaos_hosts<P: simplex::Simplex>(input: FuzzInput) {
 /// targets. It runs the same basic and vote invariants as Standard mode, then
 /// dispatches the additional audit invariants through [`invariants::check`].
 pub fn fuzz_audit<P: simplex::Simplex>(mut input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     // Rejected certification is sampled only for instantiations that expose a
     // statically known Byzantine-led view. General fuzz targets never receive
     // this override, so they cannot accidentally reject a correct proposer's
-    // certifiable-by-construction payload. The known Byzantine-led view assumes
-    // the rotating (term length one) leader schedule, so longer terms skip it.
+    // certifiable-by-construction payload. Under stable terms the view lies
+    // inside the Byzantine leader's term, after its first view.
     if input.certify == CertifyChoice::Always
-        && input.term_length == TermLength::ONE
         && input.raw_bytes.first().is_some_and(|byte| byte % 4 == 0)
-        && let Some(view) = P::audit_rejection_view(input.configuration)
+        && let Some(view) = P::audit_rejection_view(
+            input.configuration,
+            P::effective_term_length(input.term_length),
+        )
         && input.required_containers >= view.get()
     {
         input.certify = CertifyChoice::RejectView { view };
@@ -4674,6 +4828,7 @@ pub fn fuzz_audit<P: simplex::Simplex>(mut input: FuzzInput) {
 /// non-notarize votes remain connected, as do notarization and nullification
 /// certificates on both the certificate and resolver channels.
 pub fn fuzz_audit_notarize_omission<P: simplex::Simplex>(mut input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     force_notarize_omission(&mut input);
     let omission = NotarizeOmission::new(notarize_omission_victim(&input));
 
@@ -4703,6 +4858,7 @@ pub fn fuzz_audit_notarize_omission<P: simplex::Simplex>(mut input: FuzzInput) {
 /// history for correct engines. Compromised twin halves retain the ordinary
 /// summary Reporter and participate only in signer-filtered vote checks.
 pub fn fuzz_twins_audit<P: simplex::Simplex, M: FuzzMode>(input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let role = match M::MODE {
         Mode::TwinsMutator => TwinsRole::Mutator,
         Mode::TwinsCampaign => TwinsRole::Campaign,
@@ -4761,6 +4917,11 @@ mod tests {
         /// sync point without a nullification.
         pub(super) static TAIL_UNREACHABLE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Cuts every link of each later Standard run on this thread for this
+        /// long, from the first advance of its first reporter's finalized view
+        /// after its heal (see [`plant_outage`]).
+        pub(super) static POST_HEAL_OUTAGE: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
         /// Makes the next audited run on this thread report an unverifiable
         /// accusation through its first observer, the faulty slot's normal engine.
         pub(super) static FORGED_OBSERVER_ACCUSATION: std::cell::Cell<bool> =
@@ -4998,6 +5159,37 @@ mod tests {
     /// `target`, or one no run reaches while [`UNREACHABLE`] is set.
     pub(super) fn unreachable_or(target: u64) -> u64 {
         if UNREACHABLE.get() { u64::MAX } else { target }
+    }
+
+    /// Plants the outage of [`POST_HEAL_OUTAGE`], when it is set, in a run healed
+    /// at `heal`: once the finalized view of the first of `reporters` advances,
+    /// every link among `participants` is cut for the outage's length, then the
+    /// `baseline` links come back.
+    pub(super) async fn plant_outage<K, R>(
+        context: &deterministic::Context,
+        oracle: &Oracle<K, deterministic::Context>,
+        participants: &[K],
+        baseline: &BaselineTopology,
+        heal: Option<&Heal>,
+        reporters: &mut [(K, R)],
+    ) where
+        K: Array,
+        R: Monitor<Index = View>,
+    {
+        let (Some(outage), Some(_)) = (POST_HEAL_OUTAGE.get(), heal) else {
+            return;
+        };
+        let (start, mut monitor) = reporters[0].1.subscribe().await;
+        let oracle = oracle.clone();
+        let participants = participants.to_vec();
+        let baseline = baseline.clone();
+        context.child("outage").spawn(move |context| async move {
+            while monitor.recv().await.expect("event missing") <= start {}
+            let cut = SetPartition::isolated_all(participants.len());
+            apply_partition_over_topology(&oracle, &participants, &baseline, Some(&cut)).await;
+            context.sleep(outage).await;
+            apply_partition_over_topology(&oracle, &participants, &baseline, None).await;
+        });
     }
 
     const PROPERTY_TEST_CONTAINERS: u64 = 30;
@@ -5249,6 +5441,32 @@ mod tests {
         });
     }
 
+    /// Both Twins roles and a Chaos episode run under threshold VRF leader
+    /// election, over stable terms with lookahead and a `Vote` handoff too (a
+    /// no-panic smoke of the VRF targets' runners).
+    #[test]
+    fn threshold_vrf_runs_twins_and_chaos() {
+        let stable = FuzzInput {
+            optimistic_views: ViewDelta::new(2),
+            handoff: Handoff::Vote(()),
+            ..test_input(SEED, VRF_CONTAINERS, TermLength::new(NZU32!(3)))
+        };
+        for input in [test_input(SEED, VRF_CONTAINERS, TermLength::ONE), stable] {
+            for role in [TwinsRole::Mutator, TwinsRole::Campaign] {
+                let _ = run_twins::<SimplexBls12381ThresholdVrf>(
+                    input.clone(),
+                    role,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+            }
+            chaos::runner::run::<SimplexBls12381ThresholdVrf>(input);
+        }
+    }
+
     /// A connected and a cut audited threshold VRF run each end in the same state,
     /// with the same leaders, when they run again.
     #[test]
@@ -5328,6 +5546,9 @@ mod tests {
             knobs::input::SCENARIO_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
             SCHEME_TAG,
+            blackout::SHAPE_TAG,
+            block_relay::PER_REQUEST_TAG,
+            simplex::STALL_TAG,
         ];
         assert!(!tags.contains(&LEAD_IN_TAG), "{tags:?}");
     }
@@ -5364,6 +5585,9 @@ mod tests {
             knobs::input::SCENARIO_TAG,
             commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
             SCHEME_TAG,
+            blackout::SHAPE_TAG,
+            block_relay::PER_REQUEST_TAG,
+            simplex::STALL_TAG,
         ];
         let unique: std::collections::BTreeSet<u8> = tags.into_iter().collect();
         assert_eq!(
@@ -6348,6 +6572,59 @@ mod tests {
             })
         });
         assert!(message.starts_with(invariants::HONEST_TERM), "{message}");
+    }
+
+    #[test]
+    fn the_progress_gap_bound_covers_the_timeouts_of_every_term_in_a_row() {
+        let stall = Duration::from_secs(12);
+        assert_eq!(progress_gap_bound(0, stall), Duration::from_secs(61));
+        assert_eq!(progress_gap_bound(1, stall), Duration::from_secs(91));
+        assert_eq!(progress_gap_bound(2, stall), Duration::from_secs(121));
+        let shortest = Duration::from_millis(*simplex::STALL_TIMEOUT_MS.start());
+        assert!(progress_gap_bound(0, shortest) > STANDARD_CERTIFICATION_TIMEOUT * 2);
+        assert!(shortest > STANDARD_CERTIFICATION_TIMEOUT);
+        assert!(progress_gap_bound(2, stall) < POST_GST_WINDOW_FLOOR);
+    }
+
+    /// The gap check runs only for electors whose leaders cycle through the
+    /// participants: the threshold VRF elector can elect a Byzantine leader any
+    /// number of times in a row, and the Byzantine-first elector adds a
+    /// Byzantine term to its cycle.
+    #[test]
+    fn only_cyclic_electors_check_progress_gaps() {
+        assert!(gaps_checked::<SimplexBls12381ThresholdVrf>(true, CertifyChoice::Always).is_none());
+        assert!(
+            gaps_checked::<SimplexCertificateMockByzantineFirstLeader>(true, CertifyChoice::Always)
+                .is_none()
+        );
+        assert!(gaps_checked::<SimplexCertificateMock>(true, CertifyChoice::Always).is_some());
+        assert!(
+            gaps_checked::<SimplexCertificateMockAttributable>(true, CertifyChoice::Always)
+                .is_some()
+        );
+        assert!(gaps_checked::<SimplexCertificateMock>(false, CertifyChoice::Always).is_none());
+    }
+
+    /// A live control of the progress-gap check: an all-honest run cut until GST
+    /// loses every link for longer than the bound once one node finalizes after
+    /// the sync point, then finalizes its target within the window.
+    #[test]
+    fn an_outage_after_the_sync_point_fails_the_progress_gap_check() {
+        POST_HEAL_OUTAGE.set(Some(Duration::from_secs(120)));
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            standard(FuzzInput {
+                configuration: N4F0C4,
+                partition: Partition::Static(SetPartition::n4(5)),
+                ..test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::ONE)
+            })
+        }));
+        POST_HEAL_OUTAGE.set(None);
+        let payload = result.expect_err("a run silent for longer than the bound must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(message.starts_with(invariants::PROGRESS_GAP), "{message}");
     }
 
     /// A live control of the honest-term tail: after the sync point of an
@@ -7423,6 +7700,34 @@ mod tests {
             reporting: ReporterWiring::EmptySlot,
         };
         fuzz_audit::<simplex::SimplexCertificateMock>(input);
+    }
+
+    /// The rejection view lies inside the Byzantine leader's stable term at
+    /// every term length, and an audited run that rejects it there passes
+    /// under every handoff, without and with the widest lookahead (a no-panic
+    /// smoke).
+    #[test]
+    fn a_rejection_inside_a_stable_term_passes_the_audit() {
+        for length in [2, crate::MAX_TERM_LENGTH] {
+            let term_length = TermLength::new(NZU32!(length));
+            let view = <simplex::SimplexCertificateMock as simplex::Simplex>::audit_rejection_view(
+                N4F1C3,
+                term_length,
+            )
+            .expect("N4F1C3 samples a rejection view");
+            for optimistic_views in [0, u64::from(length) + 2] {
+                for handoff in HANDOFF_DECISIONS {
+                    let mut input = audit_input();
+                    input.configuration = N4F1C3;
+                    input.term_length = term_length;
+                    input.optimistic_views = ViewDelta::new(optimistic_views);
+                    input.handoff = handoff;
+                    input.required_containers = view.get() + 1;
+                    input.certify = CertifyChoice::RejectView { view };
+                    let _ = run_audited_standard_once::<simplex::SimplexCertificateMock>(input);
+                }
+            }
+        }
     }
 
     #[test]

@@ -4,8 +4,9 @@
 //!
 //! The counts never gate a fuzz run. Smoke tests read them after a fixed input,
 //! so a configuration that never arms what it samples fails there instead of
-//! passing vacuously. They are kept apart from [`crate::byzantine`], whose
-//! totals an honest run must keep at zero.
+//! passing vacuously, and a fuzz entry point that holds a [`RunLog`] prints
+//! them under `CONSENSUS_FUZZ_LOG`. They are kept apart from
+//! [`crate::byzantine`], whose totals an honest run must keep at zero.
 //!
 //! The counts are thread-local, as the Byzantine ones are: the deterministic
 //! runtime executes every task inline on the thread that started it.
@@ -34,4 +35,25 @@ pub fn reset() {
 /// Count one occurrence of `event`.
 pub fn record(event: &'static str) {
     COUNTS.with(|counts| *counts.borrow_mut().entry(event).or_insert(0) += 1);
+}
+
+/// The counts of one fuzz run: [`RunLog::start`] restarts this thread's counts,
+/// and with `CONSENSUS_FUZZ_LOG` set the log prints every count the run reached
+/// when it is dropped, after a pass or while a failure unwinds.
+pub struct RunLog(());
+
+impl RunLog {
+    /// Restarts this thread's counts for a run that lasts as long as the log.
+    pub fn start() -> Self {
+        reset();
+        Self(())
+    }
+}
+
+impl Drop for RunLog {
+    fn drop(&mut self) {
+        if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
+            eprintln!("reach: {:?}", snapshot());
+        }
+    }
 }

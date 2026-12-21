@@ -82,6 +82,7 @@ impl fmt::Display for Report {
 /// The entry of `exp_simplex_cert_mock_compound`: the Standard run of
 /// `envelope`'s input with its stacked faults (see the module documentation).
 pub fn fuzz<P: Simplex>(envelope: FaultEnvelope<FuzzInput>) -> Report {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     run(envelope, standard::<P, Standard, CodeCoverage>)
 }
 

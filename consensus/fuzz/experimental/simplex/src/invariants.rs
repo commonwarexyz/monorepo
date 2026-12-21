@@ -11,7 +11,7 @@ use commonware_consensus::{
     types::{Attributable, Epoch, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    Configuration, JournaledVotes, bounds,
+    Configuration, JournaledVotes, block_relay, bounds,
     durability::{ReportedArtifacts, check_reported_durable},
     reach,
     simplex::Simplex,
@@ -28,6 +28,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     hash::Hash,
+    time::{Duration, SystemTime},
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -1102,6 +1103,11 @@ fn check_basic_invariants_from<P: Simplex>(
     // directly to the next term start), so a proposal at a view other than its
     // term start must extend exactly the preceding view, regardless of
     // nullification coverage.
+    for &view in nullified_by_view.keys() {
+        if !is_term_start(view, term_length) {
+            reach::record(NULLIFIED_INSIDE_TERM);
+        }
+    }
     let certified =
         |view: u64| notarized_by_view.contains_key(&view) || finalized_by_view.contains_key(&view);
     for (&view, &(idx, (parent, _))) in notarized_by_view.iter() {
@@ -1704,6 +1710,74 @@ pub const HONEST_TERM: &str = "HONEST-TERM violated";
 /// Label each term [`check_honest_terms_finalize`] judges counts under ([`reach`]).
 pub const HONEST_TERM_JUDGED: &str = "honest_term_judged";
 
+/// Label each nullified view other than its term's first counts under
+/// ([`reach`]): a nullification inside a stable term, which covers the rest of
+/// the term. Counted once per view of the certificate union.
+pub const NULLIFIED_INSIDE_TERM: &str = "nullified_inside_term";
+
+/// Label an honest node's notarize vote cast before it entered the view counts
+/// under ([`reach`]), at a mid-term view: an optimistic vote ahead of its
+/// parent's certification. Counted per log, so a vote a durable restart
+/// re-reports counts again, as do the reach labels below.
+pub const OPTIMISTIC_VOTE: &str = "optimistic_vote";
+
+/// Label an honest leader's pipelined handoff vote counts under ([`reach`]): its
+/// notarize at a term start cast before it entered the view.
+pub const EARLY_HANDOFF_VOTE: &str = "early_handoff_vote";
+
+/// Label a pipelined handoff vote counts under ([`reach`]) when, by the end of
+/// its node's log, a nullification covers the vote's parent view: the vote is
+/// stranded and its term times out.
+pub const STRANDED_EARLY_VOTE: &str = "stranded_early_vote";
+
+/// Label an honest node's nullify vote at a view where it had voted notarize
+/// counts under ([`reach`]): a notarize vote leaves the view's certification
+/// deadline armed, so the view was not certified in time, its certification
+/// failed, or the term's stall timeout fired.
+pub const NULLIFY_AFTER_NOTARIZE: &str = "nullify_after_notarize";
+
+/// The start of the failure message of [`check_progress_gaps`].
+pub const PROGRESS_GAP: &str = "PROGRESS-GAP violated";
+
+/// Label each node [`check_progress_gaps`] judges counts under ([`reach`]).
+pub const PROGRESS_GAPS_JUDGED: &str = "progress_gaps_judged";
+
+/// Checks that no watched node went longer than `bound` between two advances of
+/// its finalized view inside a progress window that opens at `since`.
+/// `advances` holds each node's participant index and the times its finalized
+/// view advanced. The stretch from `since` to a node's first advance is not
+/// judged: a node may still be catching up there, and the window's own deadline
+/// bounds it. With [`crate::FUZZ_LOG_ENV`] set it prints the longest gap.
+///
+/// # Panics
+///
+/// Panics with [`PROGRESS_GAP`], the node, the gap, where it starts and the bound
+/// when one gap is longer than `bound`.
+pub fn check_progress_gaps(
+    advances: &[(usize, Vec<SystemTime>)],
+    since: SystemTime,
+    bound: Duration,
+) {
+    let mut longest = Duration::ZERO;
+    for (node, times) in advances {
+        reach::record(PROGRESS_GAPS_JUDGED);
+        let judged: Vec<_> = times.iter().filter(|time| **time >= since).collect();
+        for pair in judged.windows(2) {
+            let gap = pair[1].duration_since(*pair[0]).unwrap_or_default();
+            longest = longest.max(gap);
+            assert!(
+                gap <= bound,
+                "{PROGRESS_GAP}: node {node} finalized no new view for {gap:?} from {:?} \
+                 after the window opened, above the bound of {bound:?}",
+                pair[0].duration_since(since).unwrap_or_default(),
+            );
+        }
+    }
+    if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
+        eprintln!("progress gaps: longest {longest:?} of {bound:?}");
+    }
+}
+
 /// The leader of each term start that `reporters` recorded, as a participant
 /// index: from the certificates each reporter observed (the first reporter that
 /// recorded a view wins; conflicts are judged by
@@ -1904,12 +1978,14 @@ where
 /// of its views fails the check, whether or not the run passed the term; a term
 /// the run passed (every honest reporter has finalized a view at or above its
 /// last view, `finalized`, see [`lowest_finalized_view`]) and that holds no
-/// nullification is also in the finalized chain. With `handoff_vote`, a term
-/// whose previous term is not judged (it starts at or below `after`, is
-/// exempt, or has a Byzantine or unknown leader) is not judged either: its
-/// leader voted for its term-start proposal before the outgoing term's last view
-/// certified, and an outgoing term that loses that view strands the vote, so
-/// the term times out (see "Pipelined Handoff" in the Simplex docs).
+/// nullification is also in the finalized chain. A term whose leader may have
+/// cast a pipelined handoff vote for its start (`handoff_vote` of the term start
+/// and the leader's index, see [`block_relay::may_vote_early`]) and whose
+/// previous term is not judged (it starts at or below `after`, is exempt, or
+/// has a Byzantine or unknown leader) is not judged either: its leader voted for
+/// its term-start proposal before the outgoing term's last view certified, and
+/// an outgoing term that loses that view strands the vote, so the term times out
+/// (see "Pipelined Handoff" in the Simplex docs).
 ///
 /// Source: a nullification covering view `v` forms only if `f+1` honest
 /// participants vote `nullify` at one view of `v`'s term prefix, and an honest
@@ -1933,7 +2009,7 @@ pub fn check_honest_terms_finalize(
     after: u64,
     leaders: &BTreeMap<u64, usize>,
     byzantine: &HashSet<usize>,
-    handoff_vote: bool,
+    handoff_vote: impl Fn(u64, usize) -> bool,
     exempt: &BTreeSet<u64>,
     finalized: u64,
     nullified: &[Vec<u64>],
@@ -1944,7 +2020,7 @@ pub fn check_honest_terms_finalize(
         if byzantine.contains(leader) || exempt.contains(&start) {
             continue;
         }
-        if handoff_vote
+        if handoff_vote(start, *leader)
             && start > length
             && (start - length <= after
                 || exempt.contains(&(start - length))
@@ -2093,10 +2169,11 @@ where
 /// The term start that a pipelined handoff vote lost together with the startup
 /// view, if the recorded run proves that cause.
 ///
-/// Returns `startup_view + term_length` when `handoff` is [`Handoff::Vote`],
-/// the elector names the leader of that view early (before the certificate
-/// that unlocks it exists), and [`handoff_vote_proven`] holds over the
-/// recorders' histories for that leader. Returns `None` otherwise.
+/// Returns `startup_view + term_length` when the elector names the leader of
+/// that view early (before the certificate that unlocks it exists), that leader
+/// may have voted early there ([`block_relay::may_vote_early`] with the run-wide
+/// `handoff`), and [`handoff_vote_proven`] holds over the recorders' histories
+/// for that leader. Returns `None` otherwise.
 ///
 /// Other validators verify a term-start proposal only on certified ancestry,
 /// and the leader, having voted, cannot propose again, so such a view ends in
@@ -2113,15 +2190,19 @@ where
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
-    if !matches!(handoff, Handoff::Vote(())) {
+    if !matches!(handoff, Handoff::Vote(())) && !block_relay::per_request_armed() {
         return None;
     }
     let term_start = startup_view + term_length.get();
     let input = <L::Elector as ElectorInstance<S>>::Mode::early()?;
-    let leader = recorders
-        .first()?
+    let first = recorders.first()?;
+    let leader = first
         .elector()
         .elect(Round::new(epoch, View::new(term_start)), input);
+    let key = first.inner().participants.key(leader)?;
+    if !block_relay::may_vote_early(handoff, key.as_ref(), term_start) {
+        return None;
+    }
     let histories: Vec<_> = recorders
         .iter()
         .map(|recorder| handoff_records(recorder, leader))
@@ -2585,7 +2666,9 @@ fn check_vote_invariants_with_byzantine_from<E, S, L>(
     let mut notarize_conflicts: BTreeMap<(u64, Vec<u8>), BTreeSet<Sha256Digest>> = BTreeMap::new();
     let mut finalize_conflicts: BTreeMap<(u64, Vec<u8>), BTreeSet<Sha256Digest>> = BTreeMap::new();
     let mut correct_vote_views: BTreeSet<(u64, Vec<u8>)> = BTreeSet::new();
-    let mut correct_notarize_views: BTreeSet<(u64, Vec<u8>)> = BTreeSet::new();
+    // The payloads each correct signer notarized in each view.
+    let mut correct_notarize_views: BTreeMap<(u64, Vec<u8>), BTreeSet<Sha256Digest>> =
+        BTreeMap::new();
     let mut correct_entry_votes: BTreeSet<(u64, Vec<u8>)> = BTreeSet::new();
     let mut correct_raw_notarize_payloads: BTreeMap<u64, BTreeSet<Sha256Digest>> = BTreeMap::new();
     let mut notarization_cert_payloads: BTreeMap<u64, BTreeSet<Sha256Digest>> = BTreeMap::new();
@@ -2612,7 +2695,10 @@ fn check_vote_invariants_with_byzantine_from<E, S, L>(
                         pk.as_ref()
                     );
                     correct_vote_views.insert((view.get(), pk.as_ref().to_vec()));
-                    correct_notarize_views.insert((view.get(), pk.as_ref().to_vec()));
+                    correct_notarize_views
+                        .entry((view.get(), pk.as_ref().to_vec()))
+                        .or_default()
+                        .insert(*digest);
                     correct_raw_notarize_payloads
                         .entry(view.get())
                         .or_default()
@@ -2711,7 +2797,10 @@ fn check_vote_invariants_with_byzantine_from<E, S, L>(
                     continue;
                 }
                 correct_vote_views.insert((view, pk.as_ref().to_vec()));
-                correct_notarize_views.insert((view, pk.as_ref().to_vec()));
+                correct_notarize_views
+                    .entry((view, pk.as_ref().to_vec()))
+                    .or_default()
+                    .insert(payload);
                 record_payload_conflict(
                     &mut seen_notarize_payload,
                     &mut notarize_conflicts,
@@ -2981,12 +3070,13 @@ fn check_vote_invariants_with_byzantine_from<E, S, L>(
     // leader of term start v casts its own notarize vote on v-1 held as
     // optimistic ancestry, so that vote is exempt while the leader's own
     // notarize at v-1 is in the union (an observed notarization at v-1 is
-    // already entry evidence). Its nullify and finalize at v still need entry
-    // evidence, as do all other signers' votes; a Dynamic elector never
-    // pipelines.
+    // already entry evidence). Under per-request answers only a vote for a
+    // candidate whose request its application answered with Vote is exempt.
+    // Its nullify and finalize at v still need entry evidence, as do all other
+    // signers' votes; a Dynamic elector never pipelines.
     let handoff_elector = reporters
         .first()
-        .filter(|_| matches!(handoff, Handoff::Vote(())))
+        .filter(|_| matches!(handoff, Handoff::Vote(())) || block_relay::per_request_armed())
         .map(|first| {
             (
                 elector.clone().build(&first.participants),
@@ -3007,7 +3097,14 @@ fn check_vote_invariants_with_byzantine_from<E, S, L>(
         participants
             .key(leader)
             .is_some_and(|key| key.as_ref() == signer.as_slice())
-            && correct_notarize_views.contains(&(view - 1, signer.clone()))
+            && correct_notarize_views
+                .get(&(view, signer.clone()))
+                .is_some_and(|payloads| {
+                    payloads.iter().all(|payload| {
+                        block_relay::may_vote_early_for(handoff, signer, view, payload)
+                    })
+                })
+            && correct_notarize_views.contains_key(&(view - 1, signer.clone()))
             && !correct_entry_votes.contains(&(view, signer.clone()))
     };
     let mut premature_votes = BTreeSet::new();
@@ -3254,6 +3351,8 @@ fn check_fuzz_invariants_at_from<E, S, L>(
         // rounds of this node's own notarize votes.
         let mut directly_notarized: BTreeSet<Round> = BTreeSet::new();
         let mut own_notarized_views: BTreeSet<Round> = BTreeSet::new();
+        // This log's pipelined handoff votes, for the stranded count.
+        let mut early_votes: Vec<Round> = Vec::new();
 
         // Resolves an attributable certificate's signer bitmap to participant
         // keys; `None` for non-attributable schemes.
@@ -3386,6 +3485,8 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                     // so there a vote with the shape of a handoff vote counts as
                     // one: a term start on the immediately preceding view, held
                     // as its own notarize vote or an observed notarization.
+                    // Under per-request answers the run's record must also
+                    // hold a Vote answer for that candidate.
                     let handoff_vote = match activity {
                         Activity::Notarize(vote)
                             if vote.signer() == observer_idx && application =>
@@ -3414,6 +3515,11 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                                     || observed_notarizations
                                         .iter()
                                         .any(|proposal| proposal.round == parent_round))
+                                && block_relay::per_request_vote(
+                                    &observer_bytes,
+                                    view,
+                                    &vote.proposal.payload,
+                                ) != Some(false)
                         }
                         _ => false,
                     };
@@ -3642,14 +3748,20 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                             let view = vote.proposal.round.view().get();
                             if view >= 2 {
                                 let epoch = vote.proposal.round.epoch();
-                                let entered = predecessor_evidence.contains(&(view - 1))
+                                let entry_evidence = predecessor_evidence.contains(&(view - 1))
                                     || entered_round_via_nullification(
                                         view,
                                         epoch,
                                         &observed_nullifications,
                                         term_length,
-                                    )
-                                    || handoff_vote;
+                                    );
+                                if !entry_evidence && handoff_vote {
+                                    reach::record(EARLY_HANDOFF_VOTE);
+                                    early_votes.push(vote.proposal.round);
+                                } else if !entry_evidence {
+                                    reach::record(OPTIMISTIC_VOTE);
+                                }
+                                let entered = entry_evidence || handoff_vote;
                                 let issuance =
                                     optimistic_issuance_floor(view, term_length, optimistic_views)
                                         .map(|floor| {
@@ -3679,6 +3791,9 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                             own_notarized_views.insert(vote.proposal.round);
                         }
                         Activity::Nullify(vote) if vote.signer() == observer_idx => {
+                            if own_notarized_views.contains(&vote.round) {
+                                reach::record(NULLIFY_AFTER_NOTARIZE);
+                            }
                             // Invariant: local_view_entry_requires_certified_predecessor
                             // (see the notarize arm above; nullify votes are
                             // current-view-only in the voter).
@@ -4074,6 +4189,16 @@ fn check_fuzz_invariants_at_from<E, S, L>(
                         _ => {}
                     }
                 }
+            }
+        }
+
+        for round in &early_votes {
+            let parent = round.view().get() - 1;
+            if observed_nullifications.iter().any(|nullified| {
+                nullified.epoch() == round.epoch()
+                    && nullification_covers(nullified.view().get(), parent, term_length)
+            }) {
+                reach::record(STRANDED_EARLY_VOTE);
             }
         }
 
@@ -4900,6 +5025,36 @@ mod tests {
     use commonware_runtime::Supervisor as _;
 
     #[test]
+    fn progress_gaps_up_to_the_bound_pass() {
+        let since = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let at = |secs| since + Duration::from_secs(secs);
+        let bound = Duration::from_secs(10);
+        // The stretch before the first advance and advances before the window
+        // are not judged.
+        check_progress_gaps(
+            &[(
+                0,
+                vec![since - Duration::from_secs(50), at(40), at(50), at(55)],
+            )],
+            since,
+            bound,
+        );
+        check_progress_gaps(&[(1, Vec::new()), (2, vec![at(3)])], since, bound);
+    }
+
+    #[test]
+    #[should_panic(expected = "PROGRESS-GAP violated: node 3 finalized no new view for 11s")]
+    fn a_progress_gap_above_the_bound_panics() {
+        let since = SystemTime::UNIX_EPOCH;
+        let at = |secs| since + Duration::from_secs(secs);
+        check_progress_gaps(
+            &[(0, vec![at(1), at(2)]), (3, vec![at(1), at(5), at(16)])],
+            since,
+            Duration::from_secs(10),
+        );
+    }
+
+    #[test]
     fn blocks_that_name_a_byzantine_participant_return() {
         let byzantine = HashSet::from([0]);
         check_no_honest_blocks(&byzantine, &HashSet::new(), &[]);
@@ -5058,7 +5213,7 @@ mod tests {
             0,
             &leaders,
             &byzantine,
-            false,
+            |_, _| false,
             &BTreeSet::new(),
             8,
             &nullified,
@@ -5075,7 +5230,7 @@ mod tests {
             0,
             &leaders,
             &byzantine,
-            false,
+            |_, _| false,
             &BTreeSet::new(),
             0,
             &[vec![2]],
@@ -5086,7 +5241,7 @@ mod tests {
             3,
             &leaders,
             &byzantine,
-            false,
+            |_, _| false,
             &BTreeSet::new(),
             8,
             &[vec![3]],
@@ -5097,7 +5252,7 @@ mod tests {
             0,
             &leaders,
             &byzantine,
-            false,
+            |_, _| false,
             &BTreeSet::from([3]),
             8,
             &[vec![3]],
@@ -5108,7 +5263,7 @@ mod tests {
             3,
             &leaders,
             &byzantine,
-            true,
+            |_, _| true,
             &BTreeSet::new(),
             8,
             &[vec![5]],
@@ -5119,7 +5274,7 @@ mod tests {
             0,
             &leaders,
             &byzantine,
-            true,
+            |_, _| true,
             &BTreeSet::new(),
             16,
             &[vec![3, 11]],
@@ -5134,7 +5289,7 @@ mod tests {
             10,
             &BTreeMap::from([(11, 1)]),
             &HashSet::new(),
-            false,
+            |_, _| false,
             &BTreeSet::new(),
             10,
             &[vec![11]],
@@ -5150,7 +5305,7 @@ mod tests {
             0,
             &leaders,
             &byzantine,
-            true,
+            |_, _| true,
             &BTreeSet::new(),
             8,
             &[vec![5]],
@@ -5197,6 +5352,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         N4F1C3, N4F3C1,
         simplex::{SimplexCertificateMock, SimplexCertificateMockAttributable},
+        simplex_audit::ActivityRecorder,
         simplex_certificate_mock as cert_mock,
     };
     use commonware_cryptography::{
@@ -6798,6 +6954,52 @@ mod tests {
             3,
             leader,
             false,
+            false,
+            Handoff::Vote(()),
+        );
+    }
+
+    /// Arms per-request answers whose record holds one `Vote` answer of the
+    /// leader of term start 3: for the candidate `payload`.
+    fn leader_voted_for(payload: u8) -> block_relay::PerRequestGuard {
+        let (participants, _) = vote_fixture();
+        let leader = term_start_leader(TermLength::ONE, ViewDelta::zero(), 3);
+        block_relay::force_per_request([(
+            participants[leader].as_ref().to_vec(),
+            3,
+            digest(payload),
+        )])
+    }
+
+    #[test]
+    fn per_request_handoff_vote_for_its_candidate_passes() {
+        let _record = leader_voted_for(0xB);
+        let leader = term_start_leader(TermLength::ONE, ViewDelta::zero(), 3);
+        check_early_vote(
+            TermLength::ONE,
+            ViewDelta::zero(),
+            3,
+            leader,
+            true,
+            false,
+            Handoff::Wait,
+        );
+    }
+
+    /// A planted control: the leader's first request at view 3 was answered
+    /// with `Vote` for a candidate it never voted for, its replacement was not,
+    /// and it voted early for the replacement alone.
+    #[test]
+    #[should_panic(expected = "voted in view 3 without entry evidence at predecessor view 2")]
+    fn per_request_handoff_vote_for_a_replaced_candidate_is_rejected() {
+        let _record = leader_voted_for(0xC);
+        let leader = term_start_leader(TermLength::ONE, ViewDelta::zero(), 3);
+        check_early_vote(
+            TermLength::ONE,
+            ViewDelta::zero(),
+            3,
+            leader,
+            true,
             false,
             Handoff::Vote(()),
         );
@@ -8874,6 +9076,58 @@ mod tests {
     #[should_panic(expected = "local notarize without entry evidence for view 3")]
     fn audited_term_start_vote_without_handoff_decision_is_rejected() {
         check_audited_term_start_vote(ParentHold::OwnVote, None);
+    }
+
+    /// Activity-only log (no application result) of the leader of term start
+    /// 3 under single-view terms: it notarizes the outgoing view 2 itself and
+    /// then the term-start candidate `(3, 2, 0xB)` while view 2 never
+    /// certifies, then runs the history checks.
+    fn check_activity_only_term_start_vote() {
+        let (participants, schemes) = vote_fixture();
+        let leader = leader_index(&participants, RoundRobin::default(), 3);
+        let mut reporter = ActivityRecorder::<TestRng, MockScheme, RoundRobin, Sha256Digest>::new(
+            test_rng(),
+            participants[leader].clone(),
+            ReporterConfig {
+                participants: Set::try_from(participants.to_vec()).expect("unique keys"),
+                scheme: schemes[leader].clone(),
+                elector: RoundRobin::default(),
+            },
+        )
+        .recording()
+        .clone();
+        assert!(!reporter.audit().records_application());
+        reporter.report(Activity::Finalization(finalization_activity(
+            &schemes, 1, 0, 0xC,
+        )));
+        reporter.report(Activity::Notarize(
+            Notarize::sign(&schemes[leader], proposal(2, 1, 0xA)).unwrap(),
+        ));
+        reporter.report(Activity::Notarize(
+            Notarize::sign(&schemes[leader], proposal(3, 2, 0xB)).unwrap(),
+        ));
+        check_history(TermLength::ONE, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    fn activity_only_handoff_shaped_vote_passes() {
+        check_activity_only_term_start_vote();
+    }
+
+    #[test]
+    fn activity_only_per_request_handoff_vote_for_its_candidate_passes() {
+        let _record = leader_voted_for(0xB);
+        check_activity_only_term_start_vote();
+    }
+
+    /// A planted control: under per-request answers the record holds the
+    /// leader's `Vote` answer for another candidate at view 3 only, so its
+    /// handoff-shaped vote for this one needs entry evidence.
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 3")]
+    fn activity_only_per_request_handoff_vote_for_a_replaced_candidate_is_rejected() {
+        let _record = leader_voted_for(0xC);
+        check_activity_only_term_start_vote();
     }
 
     #[test]

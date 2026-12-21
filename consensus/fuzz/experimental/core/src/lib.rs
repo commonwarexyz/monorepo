@@ -79,6 +79,7 @@ use commonware_utils::{
     Array, FuzzRng, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, channel::mpsc,
     probability,
 };
+use rand::RngExt as _;
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
     SimplexBls12381ThresholdVrf, SimplexCertificateMock, SimplexCertificateMockAttributable,
@@ -801,6 +802,21 @@ pub fn sample_optimistic_views(
 ) -> arbitrary::Result<u64> {
     let max = max_optimistic_views(term_length);
     Ok(fold_optimistic_views(u.int_in_range(0..=2 * max - 1)?, max))
+}
+
+/// The lookahead and handoff of a harness that draws its run shape from a
+/// stream instead of the input decoder, with the decoder's distribution:
+/// lookahead zero for half the draws, otherwise uniform over
+/// `[1, term_length + 2]` ([`sample_optimistic_views`]), and each of
+/// [`HANDOFF_DECISIONS`] for a third.
+pub fn draw_lookahead_and_handoff(
+    stream: &mut FuzzRng,
+    term_length: TermLength,
+) -> (ViewDelta, Handoff<()>) {
+    let max = max_optimistic_views(term_length);
+    let lookahead = fold_optimistic_views(stream.random_range(0..2 * max), max);
+    let handoff = HANDOFF_DECISIONS[stream.random_range(0..HANDOFF_DECISIONS.len())];
+    (ViewDelta::new(lookahead), handoff)
 }
 
 /// Maps a draw over `[0, 2 * max)` to zero for its lower half and to

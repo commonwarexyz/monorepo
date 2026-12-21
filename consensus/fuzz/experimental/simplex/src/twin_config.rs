@@ -431,6 +431,7 @@ fn fuzz_planned<P: simplex::Simplex>(input: TwinConfigInput, terms: bool) {
 /// liveness wait after the scripted prefix). On a panic it prints the input's
 /// `raw_bytes` and plan before resuming it.
 pub fn fuzz_twin_config<P: simplex::Simplex>(input: TwinConfigInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     fuzz_planned::<P>(input, false);
 }
 
@@ -441,6 +442,7 @@ pub fn fuzz_twin_config<P: simplex::Simplex>(input: TwinConfigInput) {
 /// routers, the relay filter, every reporter and the checks keep the run's
 /// term length.
 pub fn fuzz_twin_terms<P: simplex::Simplex>(input: TwinConfigInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     fuzz_planned::<P>(input, true);
 }
 

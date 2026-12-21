@@ -68,6 +68,14 @@ path = "tests/consensus_c7_acceptance.rs"
 required-features = ["blame"]
 
 [[bin]]
+name = "exp_simplex_bls12381_vrf_twins_mutator"
+path = "fuzz_targets/exp_simplex_bls12381_vrf_twins_mutator.rs"
+test = false
+doc = false
+bench = false
+required-features = ["twins"]
+
+[[bin]]
 name = "exp_simplex_cert_mock_shuffled_twins_mutator"
 path = "fuzz_targets/exp_simplex_cert_mock_shuffled_twins_mutator.rs"
 test = false
@@ -414,6 +422,14 @@ required-features = ["base"]
 [[bin]]
 name = "exp_simplex_bls12381_vrf_audit"
 path = "fuzz_targets/exp_simplex_bls12381_vrf_audit.rs"
+test = false
+doc = false
+bench = false
+required-features = ["base"]
+
+[[bin]]
+name = "exp_simplex_bls12381_vrf_chaos"
+path = "fuzz_targets/exp_simplex_bls12381_vrf_chaos.rs"
 test = false
 doc = false
 bench = false

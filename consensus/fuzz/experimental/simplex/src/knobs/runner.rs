@@ -68,9 +68,6 @@ use std::{
 /// runs its input with every knob at its default.
 pub const TRIAGE_ENV: &str = "CONSENSUS_FUZZ_KNOBS_DEFAULTS";
 
-/// The stall timeout of a multi-view term, the value the old target's elector uses.
-const TERM_STALL_TIMEOUT: Duration = Duration::from_secs(12);
-
 /// The view of the nullify that [`Plant::FarVote`] adds.
 const FAR_VOTE_VIEW: u64 = 1_000_000;
 
@@ -91,7 +88,9 @@ pub(crate) fn plan_elector(
     } else {
         rotation.with_term(
             term_length,
-            NonZeroDuration::new_panic(TERM_STALL_TIMEOUT),
+            // The old target's stall timeout: drawn per input there, the
+            // default in a knob run, which arms none.
+            NonZeroDuration::new_panic(commonware_consensus_fuzz_core::simplex::stall_timeout()),
             lookahead,
         )
     }
@@ -1117,6 +1116,7 @@ fn install_report_hook() {
 /// [`last_observation`](super::last_observation) then gives `None`, so the run frees
 /// what it allocates. In any other build the record stays, as after every run.
 pub fn fuzz<P: Simplex<Elector = RoundRobin>>(input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let input = if triage_requested() {
         input.with_default_plan()
     } else {
