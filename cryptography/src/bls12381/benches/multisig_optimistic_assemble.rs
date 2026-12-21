@@ -6,7 +6,7 @@ use commonware_cryptography::{
         ops::{compute_public, sign_proof_of_possession, verify_proof_of_possession},
         variant::{MinPk, MinSig, Variant},
     },
-    certificate::{Attestation, Scheme as _},
+    certificate::{Attestation, Signer as _},
     ed25519, impl_certificate_bls12381_multisig,
     sha256::Digest as Sha256Digest,
 };

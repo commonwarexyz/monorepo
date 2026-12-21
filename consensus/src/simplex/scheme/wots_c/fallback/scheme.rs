@@ -12,7 +12,7 @@ use commonware_codec::types::lazy::Lazy;
 use commonware_cryptography::{
     Digest, PublicKey, Signer,
     certificate::{
-        AssemblyError, Attestation, Membership, Roster, Scheme as CertificateScheme,
+        AssemblyError, Attestation, Attester, Membership, Roster, Signer as _, StatefulSigner,
         UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
     },
 };
@@ -186,24 +186,14 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Verifier for S
     }
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> CertificateScheme
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> StatefulSigner
     for Scheme<P, V, E, K>
 {
-    type Signature = Proof<VoteSignature<V, E>, K::Signature>;
-
-    fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
-        // Retired views cannot request their slots again, so no journal section needs pinning.
-        let signer = self.assigned.as_ref()?;
-        if let Proof::Wots(vote) = signature
-            .get()
-            .expect("the journaled signature must decode")
-        {
-            signer.lock().mark_spent(vote.slot);
-        }
-        None
-    }
-
-    fn sign<D: Digest>(&self, subject: Subject<'_, D>) -> Option<Attestation<Self>> {
+    fn sign_after<D: Digest>(
+        &self,
+        subject: Subject<'_, D>,
+        _finalized: u64,
+    ) -> Option<Attestation<Self>> {
         match Route::new::<E, _>(self.epoch, subject)? {
             Route::Wots(slot) => {
                 let mut signer = self.assigned.as_ref()?.lock();
@@ -221,6 +211,22 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> CertificateSch
             }
         }
     }
+
+    fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
+        // Retired views cannot request their slots again, so no journal section needs pinning.
+        let signer = self.assigned.as_ref()?;
+        if let Proof::Wots(vote) = signature
+            .get()
+            .expect("the journaled signature must decode")
+        {
+            signer.lock().mark_spent(vote.slot);
+        }
+        None
+    }
+}
+
+impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Attester for Scheme<P, V, E, K> {
+    type Signature = Proof<VoteSignature<V, E>, K::Signature>;
 
     fn verify_attestation<R: CryptoRng, D: Digest>(
         &self,

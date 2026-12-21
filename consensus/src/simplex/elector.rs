@@ -42,7 +42,7 @@ use commonware_codec::Encode;
 use commonware_cryptography::{
     Hasher, Sha256,
     bls12381::primitives::variant::Variant,
-    certificate::{Scheme, Verifier},
+    certificate::{Roster, Verifier},
 };
 use commonware_utils::{Array, NonZeroDuration, Widen, modulo, ordered::Set};
 use std::{
@@ -65,7 +65,7 @@ use std::{
 /// This is stronger than returning the same output for identical inputs because
 /// honest participants may call [`Elector::elect`] with different certificates for
 /// the same round. See [`Elector`] for the certificate handling requirements.
-pub trait Config<S: Scheme>: Clone + Send + 'static {
+pub trait Config<S: Roster>: Clone + Send + 'static {
     /// The initialized elector type.
     type Elector: Elector<S>;
 
@@ -278,7 +278,7 @@ pub type Input<'a, S, E> =
 /// recovered threshold seed signature, which is independent of vote type and quorum
 /// subset for a given round. [`Random`] does not support `term_length > 1` because
 /// certificates from different views carry different seed signatures.
-pub trait Elector<S: Scheme>: Clone + Send + 'static {
+pub trait Elector<S: Roster>: Clone + Send + 'static {
     /// Whether [`Self::elect`] derives leaders from the unlocking certificate ([`Dynamic`])
     /// or from a schedule fixed when the elector is built ([`Scheduled`]).
     type Mode: Mode;
@@ -368,7 +368,7 @@ impl<H: Hasher> RoundRobin<H> {
     }
 }
 
-impl<S: Scheme, H: Hasher> Config<S> for RoundRobin<H> {
+impl<S: Roster, H: Hasher> Config<S> for RoundRobin<H> {
     type Elector = RoundRobinElector<S>;
 
     fn build(self, participants: &Set<S::Name>) -> RoundRobinElector<S> {
@@ -394,13 +394,13 @@ impl<S: Scheme, H: Hasher> Config<S> for RoundRobin<H> {
 ///
 /// Created via [`RoundRobin::build`].
 #[derive(Clone, Debug)]
-pub struct RoundRobinElector<S: Scheme> {
+pub struct RoundRobinElector<S: Roster> {
     permutation: Vec<Participant>,
     terms: Terms,
     _phantom: PhantomData<S>,
 }
 
-impl<S: Scheme> Elector<S> for RoundRobinElector<S> {
+impl<S: Roster> Elector<S> for RoundRobinElector<S> {
     type Mode = Scheduled;
 
     fn terms(&self) -> Terms {
@@ -524,13 +524,13 @@ where
 /// Initialized random leader elector using threshold signature randomness.
 ///
 /// Created via [`Random::build`].
-pub struct RandomElector<S: Scheme, H: Hasher = Sha256> {
+pub struct RandomElector<S: Roster, H: Hasher = Sha256> {
     n: NonZeroU32,
     version: Random<H>,
     _phantom: PhantomData<S>,
 }
 
-impl<S: Scheme, H: Hasher> Clone for RandomElector<S, H> {
+impl<S: Roster, H: Hasher> Clone for RandomElector<S, H> {
     fn clone(&self) -> Self {
         Self {
             n: self.n,
@@ -540,7 +540,7 @@ impl<S: Scheme, H: Hasher> Clone for RandomElector<S, H> {
     }
 }
 
-impl<S: Scheme, H: Hasher> fmt::Debug for RandomElector<S, H> {
+impl<S: Roster, H: Hasher> fmt::Debug for RandomElector<S, H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RandomElector")
             .field("n", &self.n)
@@ -597,8 +597,11 @@ mod tests {
         types::{Epoch, View},
     };
     use commonware_cryptography::{
-        Sha256, bls12381::primitives::variant::MinPk, certificate::mocks::Fixture,
-        ed25519::PublicKey, sha256::Digest as Sha256Digest,
+        Sha256,
+        bls12381::primitives::variant::MinPk,
+        certificate::{Attester as _, Signer as _, mocks::Fixture},
+        ed25519::PublicKey,
+        sha256::Digest as Sha256Digest,
     };
     use commonware_parallel::Sequential;
     use commonware_utils::{

@@ -2,14 +2,15 @@
 //!
 //! # Roles
 //!
-//! Multimmit uses a separate certificate scheme for each of three roles.
+//! Multimmit uses three signing roles. It does not replay local signatures to
+//! restore signing state, so each role requires [`certificate::Signer`].
 //!
-//! - The ordinary [`Bundler`] signs transaction blocks, leader blocks, votes, and novotes. V-QCs
-//!   and L-QCs carry a [`Bundle`](Bundler::Bundle) of attestations. Each certificate's transcript
-//!   identifies the [`OrdinarySubject`] each signer attested to.
-//! - The data-availability [`certificate::Scheme`] signs [`DaSubject`]s and forms DA certificates
+//! - The ordinary role signs transaction blocks, leader blocks, votes, and novotes.
+//!   Its [`Bundler`] combines attestations for V-QCs and L-QCs. Each certificate's
+//!   transcript identifies the [`OrdinarySubject`] each signer attested to.
+//! - The data-availability [`certificate::Signer`] signs [`DaSubject`]s and forms DA certificates
 //!   at `n - 2f` ([`Available`]).
-//! - The nullification [`certificate::Scheme`] signs [`NullifySubject`]s and forms nullifications
+//! - The nullification [`certificate::Signer`] signs [`NullifySubject`]s and forms nullifications
 //!   at `2f + 1` ([`NullifyFaults`]).
 //!
 //! A role can only sign its own subject type. A [`Scheme`] names one scheme per role, and
@@ -330,13 +331,13 @@ pub type NullificationOf<S> = <<S as Scheme>::Nullify as Verifier>::Certificate;
 pub type BundleOf<S> = <<S as Scheme>::Ordinary as Bundler>::Bundle;
 
 /// The signature type of a suite's ordinary keys.
-pub type OrdinarySignature<S> = <<S as Scheme>::Ordinary as certificate::Scheme>::Signature;
+pub type OrdinarySignature<S> = <<S as Scheme>::Ordinary as certificate::Attester>::Signature;
 
 /// The signature type of a suite's data-availability keys.
-pub type DaSignature<S> = <<S as Scheme>::Da as certificate::Scheme>::Signature;
+pub type DaSignature<S> = <<S as Scheme>::Da as certificate::Attester>::Signature;
 
 /// The signature type of a suite's nullification keys.
-pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::Signature;
+pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Attester>::Signature;
 
 /// A suite of signature schemes for Multimmit's three key roles.
 ///
@@ -358,21 +359,22 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     ///
     /// Sealing needs the exact width of each missing producer signature to check the
     /// export size before fencing the epoch partition.
-    type Ordinary: for<'a> Bundler<
+    type Ordinary: Bundler
+        + for<'a> certificate::Signer<
             Name = Self::Name,
             Signature: FixedSize,
             Subject<'a, RoleDigest> = OrdinarySubject,
         >;
 
     /// Signs data-availability votes and forms DA certificates.
-    type Da: for<'a> certificate::Scheme<
+    type Da: for<'a> certificate::Signer<
             Name = Self::Name,
             Faults = Available,
             Subject<'a, RoleDigest> = &'a DaSubject,
         >;
 
     /// Signs nullify shares and forms nullifications.
-    type Nullify: for<'a> certificate::Scheme<
+    type Nullify: for<'a> certificate::Signer<
             Name = Self::Name,
             Faults = NullifyFaults,
             Subject<'a, RoleDigest> = &'a NullifySubject,

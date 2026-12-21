@@ -13,9 +13,9 @@ pub type Certificate = individual::Certificate<Signature>;
 
 /// Generates an Ed25519 signing scheme wrapper for a specific protocol.
 ///
-/// This macro creates a complete wrapper struct with constructors, `Scheme` trait
-/// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
-/// enabled. The generated wrapper verifies attestations and certificates in batches.
+/// The generated `Scheme` implements [`crate::certificate::Signer`]. The `mocks` feature
+/// also generates a `fixture` function for tests. The scheme verifies attestations and
+/// certificates in batches.
 ///
 /// The constructors of `Scheme<N>` take a map from participant names of type `N` to their
 /// Ed25519 signing public keys. When the names are the signing keys, pass `BiMap::from(names)`

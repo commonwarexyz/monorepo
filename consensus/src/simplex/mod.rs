@@ -419,7 +419,7 @@
 //!
 //! ### Batched Verification
 //!
-//! [`Scheme::is_batchable()`](commonware_cryptography::certificate::Scheme::is_batchable) controls
+//! [`Attester::is_batchable()`](commonware_cryptography::certificate::Attester::is_batchable) controls
 //! when the batcher checks pending votes. For [scheme::ed25519], [scheme::bls12381_multisig],
 //! [scheme::bls12381_threshold] and [scheme::wots_c], verification can wait until pending and
 //! verified votes together reach quorum.
@@ -429,7 +429,7 @@
 //!
 //! When buffered votes of one kind reach quorum, the `Batcher` asks the scheme to construct an
 //! authenticated certificate using
-//! [`Scheme::optimistic_assemble`](commonware_cryptography::certificate::Scheme::optimistic_assemble).
+//! [`Attester::optimistic_assemble`](commonware_cryptography::certificate::Attester::optimistic_assemble).
 //! Successful construction does not guarantee individual vote validity. Failed attempts retain valid
 //! votes and block identified invalid senders via [commonware_p2p::Blocker].
 //!
@@ -528,10 +528,10 @@
 //!
 //! ## Pluggable Hashing and Cryptography
 //!
-//! Hashing is abstracted via the [commonware_cryptography::Hasher] trait and cryptography is abstracted via
-//! the [commonware_cryptography::certificate::Scheme] trait, allowing deployments to employ approaches that best match their
-//! requirements (or to provide their own without modifying any consensus logic). The following schemes
-//! are supported out-of-the-box:
+//! Choose a [commonware_cryptography::Hasher] and a [scheme::Scheme] for the voting engine.
+//! Simplex journals votes before broadcast and replays local signatures on restart, so it
+//! supports [stateful](commonware_cryptography::certificate::StatefulSigner) and
+//! [stateless](commonware_cryptography::certificate::Signer) signing.
 //!
 //! ### [scheme::ed25519]
 //!

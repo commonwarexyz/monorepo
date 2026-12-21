@@ -4,8 +4,8 @@ use super::{Bundle, Certificate, bundle::collect_signatures};
 use crate::{
     BatchEntry, BatchVerifier, Digest, Signer, Verifier as _,
     certificate::{
-        AssemblyError, Attestation, Bundler, Claim, Namespace, Scheme, Subject, Term, Verification,
-        Verifier,
+        self, AssemblyError, Attestation, Attester, Bundler, Claim, Namespace, Subject, Term,
+        Verification, Verifier,
     },
 };
 #[cfg(not(feature = "std"))]
@@ -101,7 +101,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Signs a subject and returns the attestation.
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: certificate::Signer<Signature = K::Signature>,
     {
         let (index, private_key) = self.signer.as_ref()?;
 
@@ -120,7 +120,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         attestation: &Attestation<S>,
     ) -> bool
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
     {
         let Some(public_key) = self.participants.value(attestation.signer.into()) else {
             return false;
@@ -144,7 +144,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         attestations: I,
     ) -> Verification<S>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -180,7 +180,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         attestations: NonEmpty<I>,
     ) -> Result<Certificate<K::Signature>, AssemblyError>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
         // Require a quorum of distinct signers before sorting.
@@ -221,7 +221,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         attestations: NonEmpty<I>,
     ) -> Result<Bundle<K::Signature>, AssemblyError>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         I: Iterator<Item = &'a Attestation<S>>,
     {
         Bundle::assemble(self.participants.keys(), attestations)
@@ -234,7 +234,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         bundle: &Bundle<K::Signature>,
     ) -> bool
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         S::Subject<'a, D>: Subject<Namespace = N>,
         D: Digest,
     {
@@ -314,7 +314,7 @@ where
         strategy: &impl Strategy,
     ) -> Verification<S>
     where
-        S: Scheme<Signature = K::Signature>,
+        S: Attester<Signature = K::Signature>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -485,8 +485,8 @@ where
 /// Prefix with `batch,` when `<$private_key as Signer>::PublicKey` implements [`BatchVerifier`].
 /// A scheme declared with `batch,` verifies attestations and certificates in batches, isolates
 /// invalid certificates by bisection in `Verifier::verify_certificates`, and reports
-/// `Scheme::is_batchable` as `true`. Without `batch,`, the scheme verifies signatures one by one
-/// and reports `Scheme::is_batchable` as `false`.
+/// `Attester::is_batchable` as `true`. Without `batch,`, the scheme verifies signatures one by one
+/// and reports `Attester::is_batchable` as `false`.
 ///
 /// `$name` names the signature scheme in the generated docs. The optional `$param: $bound` adds a
 /// type parameter to `Scheme`, after the identity type, that `$private_key` may use. The other
@@ -762,17 +762,10 @@ macro_rules! impl_certificate_individual {
             }
         }
 
-        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Scheme
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Attester
             for Scheme<N $(, $param)?>
         {
             type Signature = <$private_key as $crate::Signer>::Signature;
-
-            fn sign<D: $crate::Digest>(
-                &self,
-                subject: Self::Subject<'_, D>,
-            ) -> Option<$crate::certificate::Attestation<Self>> {
-                self.generic.sign(subject)
-            }
 
             fn verify_attestation<R, D>(
                 &self,
@@ -844,19 +837,23 @@ macro_rules! impl_certificate_individual {
                 self.generic.assemble::<Self, _>(attestations)
             }
 
-            fn apply_signature(
-                &self,
-                _signature: &$crate::certificate::__private::Lazy<Self::Signature>,
-            ) -> Option<u64> {
-                None
-            }
-
             fn is_attributable() -> bool {
                 $crate::certificate::individual::Generic::<N, $private_key, $namespace>::is_attributable()
             }
 
             fn is_batchable() -> bool {
                 $crate::impl_certificate_individual!(@mode $mode, single { false } batch { true })
+            }
+        }
+
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Signer
+            for Scheme<N $(, $param)?>
+        {
+            fn sign<D: $crate::Digest>(
+                &self,
+                subject: Self::Subject<'_, D>,
+            ) -> Option<$crate::certificate::Attestation<Self>> {
+                self.generic.sign(subject)
             }
         }
 

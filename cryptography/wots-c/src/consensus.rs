@@ -97,8 +97,7 @@ use commonware_codec::{
 use commonware_cryptography::{
     Hasher as _, PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
     certificate::{
-        AssemblyError, Attestation, Namespace, Scheme as CertificateScheme, Signers, Subject,
-        Verification,
+        AssemblyError, Attestation, Attester, Namespace, Signers, Subject, Verification,
     },
 };
 use commonware_parallel::Strategy;
@@ -1446,7 +1445,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
     /// Without `std`, signing rebuilds the active subtree to obtain the authentication path.
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
-        S: CertificateScheme<Signature = VoteSignature<V, E>>,
+        S: commonware_cryptography::certificate::StatefulSigner<Signature = VoteSignature<V, E>>,
     {
         // Include the registered identity even if another validator copied this subtree.
         let signer = self.signer.as_ref()?;
@@ -1468,7 +1467,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         attestation: &Attestation<S>,
     ) -> bool
     where
-        S: CertificateScheme<Signature = VoteSignature<V, E>>,
+        S: Attester<Signature = VoteSignature<V, E>>,
     {
         // Resolve the claimed signer before recovering its one-time key.
         let idx: usize = attestation.signer.into();
@@ -1504,7 +1503,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         strategy: &impl Strategy,
     ) -> Verification<S>
     where
-        S: CertificateScheme<Signature = VoteSignature<V, E>>,
+        S: Attester<Signature = VoteSignature<V, E>>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -1563,7 +1562,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         attestations: NonEmpty<I>,
     ) -> Result<Certificate<V, E>, AssemblyError>
     where
-        S: CertificateScheme<Signature = VoteSignature<V, E>>,
+        S: Attester<Signature = VoteSignature<V, E>>,
         F: Faults,
         I: Iterator<Item = Attestation<S>>,
     {
@@ -1616,7 +1615,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         strategy: &impl Strategy,
     ) -> Result<Certificate<V, E>, Verification<S>>
     where
-        S: CertificateScheme<Signature = VoteSignature<V, E>>,
+        S: Attester<Signature = VoteSignature<V, E>>,
         F: Faults,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
@@ -2747,7 +2746,7 @@ pub mod __private {
     pub use std::vec::Vec;
 }
 
-/// Generates a consensus WOTS+C [commonware_cryptography::certificate::Scheme] wrapper for a
+/// Generates a consensus WOTS+C [commonware_cryptography::certificate::StatefulSigner] wrapper for a
 /// protocol's `Subject`, `Namespace`, and `Faults`.
 #[macro_export]
 macro_rules! impl_certificate_wots_c {
@@ -2906,16 +2905,9 @@ macro_rules! impl_certificate_wots_c {
             P: commonware_cryptography::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::Scheme for Scheme<P, V, E>
+        > commonware_cryptography::certificate::Attester for Scheme<P, V, E>
         {
             type Signature = $crate::consensus::VoteSignature<V, E>;
-
-            fn sign<D: commonware_cryptography::Digest>(
-                &self,
-                subject: Self::Subject<'_, D>,
-            ) -> Option<commonware_cryptography::certificate::Attestation<Self>> {
-                self.generic.sign::<Self>(subject)
-            }
 
             fn verify_attestation<R, D>(
                 &self,
@@ -2981,19 +2973,34 @@ macro_rules! impl_certificate_wots_c {
                 self.generic.assemble::<Self, $faults, _>(attestations)
             }
 
-            fn apply_signature(
-                &self,
-                signature: &$crate::consensus::__private::Lazy<Self::Signature>,
-            ) -> Option<u64> {
-                self.generic.apply_signature(signature)
-            }
-
             fn is_attributable() -> bool {
                 $crate::consensus::Generic::<P, V, E, $namespace>::is_attributable()
             }
 
             fn is_batchable() -> bool {
                 $crate::consensus::Generic::<P, V, E, $namespace>::is_batchable()
+            }
+        }
+
+        impl<
+            P: commonware_cryptography::PublicKey,
+            V: $crate::Variant,
+            E: $crate::consensus::EpochConfig,
+        > commonware_cryptography::certificate::StatefulSigner for Scheme<P, V, E>
+        {
+            fn sign_after<D: commonware_cryptography::Digest>(
+                &self,
+                subject: Self::Subject<'_, D>,
+                _finalized: u64,
+            ) -> Option<commonware_cryptography::certificate::Attestation<Self>> {
+                self.generic.sign::<Self>(subject)
+            }
+
+            fn apply_signature(
+                &self,
+                signature: &$crate::consensus::__private::Lazy<Self::Signature>,
+            ) -> Option<u64> {
+                self.generic.apply_signature(signature)
             }
         }
 
@@ -3136,7 +3143,10 @@ mod tests {
     use bytes::Bytes;
     use commonware_codec::{Decode as _, Encode as _};
     use commonware_cryptography::{
-        Digest, certificate::Verifier as _, ed25519, sha256::Digest as Sha256Digest,
+        Digest,
+        certificate::{StatefulSigner as _, Verifier as _},
+        ed25519,
+        sha256::Digest as Sha256Digest,
     };
     use commonware_cryptography_slh_dsa::{
         PrivateKey as SlhKey, PublicKey as SlhPublicKey, SlhDsaBlake3_128f,
@@ -3299,7 +3309,7 @@ mod tests {
 
             let not_atts: Vec<_> = schemes[..3]
                 .iter()
-                .map(|s| s.sign(not_sub).unwrap())
+                .map(|s| s.sign_after(not_sub, 0).unwrap())
                 .collect();
             for att in &not_atts {
                 assert_eq!(att.signature.get().unwrap().slot as u64, first_slot);
@@ -3345,7 +3355,7 @@ mod tests {
             // Nullify and finalize each spend another slot, even with the same view number.
             let nul_atts: Vec<_> = schemes[..3]
                 .iter()
-                .map(|s| s.sign(nul_sub).unwrap())
+                .map(|s| s.sign_after(nul_sub, 0).unwrap())
                 .collect();
             let nul_cert = verifier
                 .optimistic_assemble(&mut rng, nul_sub, nul_atts, &[], &Sequential)
@@ -3355,7 +3365,7 @@ mod tests {
 
             let fin_atts: Vec<_> = schemes[..3]
                 .iter()
-                .map(|s| s.sign(fin_sub).unwrap())
+                .map(|s| s.sign_after(fin_sub, 0).unwrap())
                 .collect();
             let fin_cert = verifier
                 .optimistic_assemble(&mut rng, fin_sub, fin_atts, &[], &Sequential)
@@ -3366,11 +3376,14 @@ mod tests {
 
         // Slot 63 is the final one-time key. The next signing attempt must fail.
         let last_sub = TestSubject::<Sha256Digest>::Nullify { view: 99_999_999 };
-        let att = schemes[0].sign(last_sub).unwrap();
+        let att = schemes[0].sign_after(last_sub, 0).unwrap();
         assert_eq!(att.signature.get().unwrap().slot, 63);
         assert!(
             schemes[0]
-                .sign(TestSubject::<Sha256Digest>::Nullify { view: 100_000_000 })
+                .sign_after(
+                    TestSubject::<Sha256Digest>::Nullify { view: 100_000_000 },
+                    0
+                )
                 .is_none()
         );
     }
@@ -3459,18 +3472,18 @@ mod tests {
         // Preparing the next subtree must leave slot 0 available for the first signature.
         schemes[0].prepare_next_subtree(16);
         let nul = TestSubject::<Sha256Digest>::Nullify { view: 42 };
-        let a1 = schemes[0].sign(nul).unwrap();
+        let a1 = schemes[0].sign_after(nul, 0).unwrap();
         assert_eq!(a1.signature.get().unwrap().slot, 0);
         assert_eq!(schemes[0].next_slot(), Some(1));
 
         // Cross into subtree 1 and save the signature at slot 21 for recovery.
         for v in 1..=20u64 {
             let _ = schemes[0]
-                .sign(TestSubject::<Sha256Digest>::Nullify { view: v })
+                .sign_after(TestSubject::<Sha256Digest>::Nullify { view: v }, 0)
                 .unwrap();
         }
         let att20 = schemes[0]
-            .sign(TestSubject::<Sha256Digest>::Nullify { view: 100 })
+            .sign_after(TestSubject::<Sha256Digest>::Nullify { view: 100 }, 0)
             .unwrap();
         assert_eq!(att20.signature.get().unwrap().slot, 21);
 
@@ -3485,7 +3498,7 @@ mod tests {
 
         // The first vote after recovery must use slot 22 in subtree 1.
         let post_restart = TestSubject::<Sha256Digest>::Nullify { view: 101 };
-        let att22 = restarted.sign(post_restart).unwrap();
+        let att22 = restarted.sign_after(post_restart, 0).unwrap();
         assert_eq!(att22.signature.get().unwrap().slot, 22);
         assert!(verifier.verify_attestation(&mut rng, post_restart, &att22, &Sequential));
 
@@ -3533,7 +3546,7 @@ mod tests {
         let scheme = Scheme::signer(b"prefix-test", participants, rebuilt).unwrap();
         for v in 0..32u64 {
             let att = scheme
-                .sign(TestSubject::<Sha256Digest>::Nullify { view: v })
+                .sign_after(TestSubject::<Sha256Digest>::Nullify { view: v }, 0)
                 .unwrap();
             assert!(scheme.verify_attestation(
                 &mut rng,
@@ -3544,7 +3557,7 @@ mod tests {
         }
         assert!(
             scheme
-                .sign(TestSubject::<Sha256Digest>::Nullify { view: 32 })
+                .sign_after(TestSubject::<Sha256Digest>::Nullify { view: 32 }, 0)
                 .is_none()
         );
     }
@@ -3640,7 +3653,10 @@ mod tests {
                 view,
                 payload: &payload,
             };
-            let atts: Vec<_> = schemes[..3].iter().map(|s| s.sign(sub).unwrap()).collect();
+            let atts: Vec<_> = schemes[..3]
+                .iter()
+                .map(|s| s.sign_after(sub, 0).unwrap())
+                .collect();
             let cert = verifier
                 .assemble(non_empty![@atts.into_iter()], &Sequential)
                 .unwrap();
@@ -3783,7 +3799,7 @@ mod tests {
         let signer_a = Scheme::signer(ns, participants.clone(), trees.remove(0)).unwrap();
         let verifier = Scheme::verifier(ns, participants);
         let sub = TestSubject::<Sha256Digest>::Nullify { view: 7 };
-        let att_a = signer_a.sign(sub).unwrap();
+        let att_a = signer_a.sign_after(sub, 0).unwrap();
         assert_eq!(att_a.signer, Participant::new(0));
         assert!(verifier.verify_attestation(&mut rng, sub, &att_a, &Sequential));
 
@@ -3804,7 +3820,7 @@ mod tests {
 
         // Add a third vote so the forged certificate has enough entries for a quorum.
         let signer_c = Scheme::signer(ns, participants_for_c, trees.remove(1)).unwrap();
-        let att_c = signer_c.sign(sub).unwrap();
+        let att_c = signer_c.sign_after(sub, 0).unwrap();
         let forged_cert = verifier
             .assemble(non_empty![att_a, forged_b, att_c], &Sequential)
             .unwrap();
@@ -3900,8 +3916,8 @@ mod tests {
             if skip > 0 {
                 scheme.recover_slot((skip - 1) as u64);
             }
-            atts_a.push(scheme.sign(subject_a).unwrap());
-            atts_b.push(scheme.sign(subject_b).unwrap());
+            atts_a.push(scheme.sign_after(subject_a, 0).unwrap());
+            atts_b.push(scheme.sign_after(subject_b, 0).unwrap());
         }
         let cert_a = full_verifier
             .assemble(NonEmpty::try_new(atts_a.into_iter()).unwrap(), &Sequential)
@@ -4090,7 +4106,7 @@ mod tests {
                 .iter()
                 .rev()
                 .take(quorum)
-                .map(|s| s.sign(subject).unwrap())
+                .map(|s| s.sign_after(subject, 0).unwrap())
                 .collect();
             let cert = full_verifier
                 .assemble(NonEmpty::try_new(atts.into_iter()).unwrap(), &Sequential)
@@ -4100,7 +4116,10 @@ mod tests {
             assert!(lc.verify_certificate(&mut rng, subject, &light_cert, &Sequential));
 
             // With every participant signing, the proof still needs to account for padding leaves.
-            let all_atts: Vec<_> = schemes.iter().map(|s| s.sign(subject).unwrap()).collect();
+            let all_atts: Vec<_> = schemes
+                .iter()
+                .map(|s| s.sign_after(subject, 0).unwrap())
+                .collect();
             let all_cert = full_verifier
                 .assemble(
                     NonEmpty::try_new(all_atts.into_iter()).unwrap(),

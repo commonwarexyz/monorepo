@@ -9,7 +9,7 @@ use crate::{
     simplex::elector::{self, Input, Terms},
     types::{Participant, Round},
 };
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::Roster;
 use commonware_utils::ordered::Set;
 use std::sync::Arc;
 
@@ -64,7 +64,7 @@ pub struct ElectorState<E> {
 
 impl<S, C> elector::Config<S> for Elector<C>
 where
-    S: Scheme,
+    S: Roster,
     C: elector::Config<S>,
 {
     type Elector = ElectorState<C::Elector>;
@@ -79,7 +79,7 @@ where
 
 impl<S, E> elector::Elector<S> for ElectorState<E>
 where
-    S: Scheme,
+    S: Roster,
     E: elector::Elector<S>,
 {
     // Scripted leaders never read the input, so the fallback decides whether

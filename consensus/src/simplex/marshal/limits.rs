@@ -147,9 +147,12 @@ mod tests {
             ] {
                 let attestations = schemes.iter().take(count).map(|scheme| {
                     scheme
-                        .sign::<V::Commitment>(Subject::Notarize {
-                            proposal: &proposal,
-                        })
+                        .sign_after::<V::Commitment>(
+                            Subject::Notarize {
+                                proposal: &proposal,
+                            },
+                            0,
+                        )
                         .unwrap()
                 });
                 let certificate = schemes[0]

@@ -67,7 +67,7 @@ macro_rules! certificate_tests {
         use $crate::{
             Signer as _,
             certificate::{
-                AssemblyError, Attestation, Bundler as _, Membership, Roster as _, Scheme as _,
+                AssemblyError, Attestation, Attester as _, Bundler as _, Membership, Roster as _, Signer as _,
                 Signers, Subject, UnboundedCodec, Verifier as _, individual::Generic,
             },
             sha256::Digest as Sha256Digest,

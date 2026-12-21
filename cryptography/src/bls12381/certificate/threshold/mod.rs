@@ -8,7 +8,7 @@
 //! certificates of every committee that shares the key:
 //!
 //! ```text
-//!   generated type        built from                          Verifier  Roster  Scheme
+//!   generated type        built from                          Verifier  Roster  Signer
 //!   Scheme                participants, polynomial (, share)  yes       yes     yes
 //!   CertificateVerifier   group key                           yes       no      no
 //! ```
@@ -40,7 +40,9 @@ use crate::{
         sharing::Sharing,
         variant::{PartialSignature, Variant},
     },
-    certificate::{AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification},
+    certificate::{
+        AssemblyError, Attestation, Attester, Namespace, Signer, Signers, Subject, Verification,
+    },
 };
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, vec::Vec};
@@ -233,7 +235,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Signs a subject and returns the attestation.
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Signer<Signature = V::Signature>,
     {
         let share = self.share()?;
 
@@ -257,7 +259,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         attestation: &Attestation<S>,
     ) -> bool
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Attester<Signature = V::Signature>,
     {
         let Ok(evaluated) = self.polynomial().partial_public(attestation.signer) else {
             return false;
@@ -284,7 +286,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         strategy: &impl Strategy,
     ) -> Verification<S>
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Attester<Signature = V::Signature>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -336,7 +338,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         strategy: &impl Strategy,
     ) -> Result<Certificate<V>, AssemblyError>
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Attester<Signature = V::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
         // Decode each partial signature under its attestation's claimed signer.
@@ -587,10 +589,9 @@ where
 
 /// Generates a BLS12-381 threshold signing scheme wrapper for a specific protocol.
 ///
-/// This macro creates a complete wrapper struct with constructors, `Scheme` trait
-/// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
-/// enabled. It also creates `CertificateVerifier`, which verifies the certificates of the
-/// scheme from the group key alone and implements neither `Roster` nor `Scheme`.
+/// The generated `Scheme` implements [`crate::certificate::Signer`]. The `mocks` feature
+/// also generates a `fixture` function for tests. The generated `CertificateVerifier`
+/// checks certificates with the group key alone and needs no committee roster.
 ///
 /// # Parameters
 ///
@@ -755,7 +756,7 @@ macro_rules! impl_certificate_bls12381_threshold {
         /// certificates of every committee that shares it. It knows no committee:
         ///
         /// ```text
-        ///   type                  Verifier  Roster  Scheme
+        ///   type                  Verifier  Roster  Signer
         ///   Scheme                yes       yes     yes
         ///   CertificateVerifier   yes       no      no
         /// ```
@@ -921,15 +922,8 @@ macro_rules! impl_certificate_bls12381_threshold {
         impl<
             N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Scheme for Scheme<N, V> {
+        > $crate::certificate::Attester for Scheme<N, V> {
             type Signature = V::Signature;
-
-            fn sign<D: $crate::Digest>(
-                &self,
-                subject: Self::Subject<'_, D>,
-            ) -> Option<$crate::certificate::Attestation<Self>> {
-                self.generic.sign(subject)
-            }
 
             fn verify_attestation<R, D>(
                 &self,
@@ -993,19 +987,24 @@ macro_rules! impl_certificate_bls12381_threshold {
                 self.generic.assemble::<Self, _>(attestations, strategy)
             }
 
-            fn apply_signature(
-                &self,
-                _signature: &$crate::certificate::__private::Lazy<Self::Signature>,
-            ) -> Option<u64> {
-                None
-            }
-
             fn is_attributable() -> bool {
                 $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_attributable()
             }
 
             fn is_batchable() -> bool {
                 $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_batchable()
+            }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Signer for Scheme<N, V> {
+            fn sign<D: $crate::Digest>(
+                &self,
+                subject: Self::Subject<'_, D>,
+            ) -> Option<$crate::certificate::Attestation<Self>> {
+                self.generic.sign(subject)
             }
         }
     };
@@ -1024,7 +1023,7 @@ mod tests {
                 variant::{MinPk, MinSig, Variant},
             },
         },
-        certificate::{Membership, Roster as _, Scheme as _, UnboundedCodec, Verifier as _},
+        certificate::{Membership, Roster as _, UnboundedCodec, Verifier as _},
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };

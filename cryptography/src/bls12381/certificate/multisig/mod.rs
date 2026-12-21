@@ -21,7 +21,8 @@ use crate::{
         variant::Variant,
     },
     certificate::{
-        AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification, Verifier,
+        AssemblyError, Attestation, Attester, Namespace, Signer, Signers, Subject, Verification,
+        Verifier,
     },
 };
 #[cfg(not(feature = "std"))]
@@ -124,7 +125,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Signs a subject and returns the attestation.
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Signer<Signature = V::Signature>,
     {
         let (index, private_key) = self.signer.as_ref()?;
 
@@ -147,7 +148,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         attestation: &Attestation<S>,
     ) -> bool
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Attester<Signature = V::Signature>,
     {
         let Some(public_key) = self.participants.value(attestation.signer.into()) else {
             return false;
@@ -174,7 +175,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         strategy: &impl Strategy,
     ) -> Verification<S>
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Attester<Signature = V::Signature>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -230,7 +231,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Assembles a certificate from a non-empty collection of attestations.
     pub fn assemble<S, I>(&self, attestations: NonEmpty<I>) -> Result<Certificate<V>, AssemblyError>
     where
-        S: Scheme<Signature = V::Signature>,
+        S: Attester<Signature = V::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
         // Collect the signers and signatures.
@@ -385,9 +386,8 @@ where
 
 /// Generates a BLS12-381 multisig signing scheme wrapper for a specific protocol.
 ///
-/// This macro creates a complete wrapper struct with constructors, `Scheme` trait
-/// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
-/// enabled.
+/// The generated `Scheme` implements [`crate::certificate::Signer`]. The `mocks` feature
+/// also generates a `fixture` function for tests.
 ///
 /// # Parameters
 ///
@@ -614,15 +614,8 @@ macro_rules! impl_certificate_bls12381_multisig {
         impl<
             N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Scheme for Scheme<N, V> {
+        > $crate::certificate::Attester for Scheme<N, V> {
             type Signature = V::Signature;
-
-            fn sign<D: $crate::Digest>(
-                &self,
-                subject: Self::Subject<'_, D>,
-            ) -> Option<$crate::certificate::Attestation<Self>> {
-                self.generic.sign(subject)
-            }
 
             fn verify_attestation<R, D>(
                 &self,
@@ -686,19 +679,24 @@ macro_rules! impl_certificate_bls12381_multisig {
                 self.generic.assemble::<Self, _>(attestations)
             }
 
-            fn apply_signature(
-                &self,
-                _signature: &$crate::certificate::__private::Lazy<Self::Signature>,
-            ) -> Option<u64> {
-                None
-            }
-
             fn is_attributable() -> bool {
                 $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::is_attributable()
             }
 
             fn is_batchable() -> bool {
                 $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::is_batchable()
+            }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Signer for Scheme<N, V> {
+            fn sign<D: $crate::Digest>(
+                &self,
+                subject: Self::Subject<'_, D>,
+            ) -> Option<$crate::certificate::Attestation<Self>> {
+                self.generic.sign(subject)
             }
         }
     };
@@ -714,7 +712,7 @@ mod tests {
             ops::compute_public,
             variant::{MinPk, MinSig, Variant},
         },
-        certificate::{Attestation, Membership, Roster as _, Scheme as _, Scoped, UnboundedCodec},
+        certificate::{Attestation, Membership, Roster as _, Scoped, UnboundedCodec},
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };

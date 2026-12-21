@@ -5,7 +5,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::Encode;
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Verifier};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A record in the voter's journal for this epoch.
@@ -25,7 +25,7 @@ pub enum Update {
 }
 
 impl Update {
-    pub fn received<S: Scheme, D: Digest>(certificate: &Certificate<S, D>) -> Self {
+    pub fn received<S: Verifier, D: Digest>(certificate: &Certificate<S, D>) -> Self {
         let view = certificate.view();
         match certificate {
             Certificate::Notarization(_) => Self::Notarization(view),
