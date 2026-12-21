@@ -335,6 +335,7 @@ where
         }
     }
 
+    /// Reads the finalization at `height`. On a miss, the actor may still have it cached by digest.
     async fn get_finalization(
         &self,
         height: Height,
@@ -345,6 +346,8 @@ where
             .map_err(|err| read_error("failed to read finalization", err))
     }
 
+    /// Reads the finalized block at `height` in its stored form. [Self::finalized] restores
+    /// it with the digest from the finalization.
     async fn stored_block(&self, height: Height) -> Result<Option<B::Block>, Interrupted> {
         self.blocks
             .get(height)
@@ -352,6 +355,7 @@ where
             .map_err(|err| read_error("failed to read finalized block", err))
     }
 
+    /// Reads and restores the finalized block at `height` without a known digest.
     async fn get_block<V>(&self, height: Height) -> Result<Option<V::Block>, Interrupted>
     where
         V: Variant<StoredBlock = B::Block>,
@@ -362,7 +366,8 @@ where
         Ok(Some(V::restore_across(stored, &self.strategy).await))
     }
 
-    /// A repaired block may have no finalization of its own.
+    /// Reads the height and digest from the finalization. Only a confirmed miss permits
+    /// falling back to the block.
     async fn get_info<V>(
         &self,
         height: Height,
@@ -376,13 +381,15 @@ where
                 V::commitment_to_inner(finalization.proposal.payload),
             )));
         }
+
+        // A block repaired from a later finalization may have no certificate of its own.
         Ok(self
             .get_block::<V>(height)
             .await?
             .map(|block| (block.height(), block.digest())))
     }
 
-    /// A finalized reply needs both records. A miss still lets the other read finish.
+    /// A finalized reply needs both records. A miss must not hide a failure in the other read.
     async fn finalized<V>(&self, height: Height) -> Result<Option<Bytes>, Interrupted>
     where
         V: Variant<Commitment = C::Commitment, StoredBlock = B::Block>,
@@ -400,10 +407,13 @@ where
     }
 }
 
+/// A prepared read can span stores with different error types. Map their
+/// interruptions to the single error the reader loop handles.
 pub(super) fn prepared<T>(read: Result<T, impl StorageError>) -> Result<T, Interrupted> {
     read.map_err(|err| read_error("prepared peer read failed", err))
 }
 
+/// An interrupted read ends the reader loop. Any other read error panics with its cause.
 fn read_error(operation: &str, error: impl StorageError) -> Interrupted {
     if error.is_closed_or_aborted() {
         return Interrupted;
@@ -423,6 +433,7 @@ async fn answer<T>(
     Ok(())
 }
 
+/// Skip reads for closed channels. On a miss, drop the peer reply without asking the actor.
 async fn serve(
     response: oneshot::Sender<Bytes>,
     read: impl Future<Output = Result<Option<Bytes>, Interrupted>>,
