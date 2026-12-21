@@ -1,11 +1,9 @@
 //! Bundles with one signature per signer, in term order.
 
-use super::Generic;
 use crate::{
-    Digest, Signer, Verifier as _,
+    Digest,
     certificate::{
-        AssemblyError, Attestation, Bundler, Claim, Namespace, Scheme, Signers, Subject, Term,
-        distinct_terms, max_listed_size,
+        AssemblyError, Attestation, Scheme, Signers, Term, distinct_terms, max_listed_size,
     },
 };
 #[cfg(not(feature = "std"))]
@@ -14,8 +12,7 @@ use bytes::BufMut;
 use commonware_codec::{
     Buf, CodecFixed, EncodeSize, Error, Read, ReadRangeExt, Write, types::lazy::Lazy,
 };
-use commonware_parallel::Strategy;
-use commonware_utils::{Array, Participant, iter::NonEmpty, ordered::Set};
+use commonware_utils::{Participant, iter::NonEmpty, ordered::Set};
 
 /// One signature per term in assembly order. The caller supplies the signers and subjects
 /// when verifying the bundle.
@@ -141,66 +138,6 @@ impl<'a, S: CodecFixed<Cfg = ()> + Eq + arbitrary::Arbitrary<'a>> arbitrary::Arb
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         let signatures = Vec::<S>::arbitrary(u)?;
         Ok(Self::new(signatures.into_iter().map(Lazy::from).collect()))
-    }
-}
-
-impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
-    /// Lists signatures in the order supplied by the caller.
-    pub fn bundle<'a, S, I>(
-        &self,
-        attestations: NonEmpty<I>,
-    ) -> Result<Bundle<K::Signature>, AssemblyError>
-    where
-        S: Scheme<Signature = K::Signature>,
-        I: Iterator<Item = &'a Attestation<S>>,
-    {
-        Bundle::assemble(self.participants.keys(), attestations)
-    }
-
-    /// Verifies one signature list in term order.
-    pub fn verify_bundle<'a, S, D>(
-        &self,
-        terms: &[Term<'a, S, D>],
-        bundle: &Bundle<K::Signature>,
-    ) -> bool
-    where
-        S: Scheme<Signature = K::Signature>,
-        S::Subject<'a, D>: Subject<Namespace = N>,
-        D: Digest,
-    {
-        bundle.verify(
-            self.participants.keys(),
-            terms,
-            |signer, subject, signature| {
-                self.participants.value(signer.into()).is_some_and(|key| {
-                    key.verify(
-                        subject.namespace(&self.namespace),
-                        &subject.message(),
-                        signature,
-                    )
-                })
-            },
-        )
-    }
-
-    /// Verifies independent claims in parallel, preserving their input order.
-    pub fn verify_claims<'a, S, D>(
-        &self,
-        claims: &[Claim<'_, 'a, S, D>],
-        strategy: &impl Strategy,
-    ) -> Vec<bool>
-    where
-        S: Bundler<Signature = K::Signature, Bundle = Bundle<K::Signature>>,
-        S::Subject<'a, D>: Subject<Namespace = N>,
-        D: Digest,
-    {
-        strategy.map_collect_vec(claims, |claim| match claim {
-            Claim::Attestation {
-                subject,
-                attestation,
-            } => self.verify_attestation(subject, attestation),
-            Claim::Bundle { terms, bundle } => self.verify_bundle(terms, bundle),
-        })
     }
 }
 
