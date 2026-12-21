@@ -3,11 +3,15 @@
 //!
 //! ## Architecture
 //!
-//! Reads, writes, syncs, and resizes register requests with the worker that first polls them.
-//! Requests stay on that worker, with completion forwarded when their futures are polled elsewhere.
+//! Reads, writes, syncs, and resizes register requests with the worker that first polls them,
+//! except that a blocking worker has no ring and hands them to the runtime's blocking I/O worker. A
+//! request stays on the worker whose ring performs it. That worker forwards completion through a
+//! channel when the operation is polled on another thread, and the blocking I/O worker always does.
 //! Storage and blob handles retain no ring identity and can move between workers. Moving a future
-//! does not keep its original worker alive. Empty reads and writes return without touching the
-//! ring. Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
+//! does not keep its original worker alive. A registered read first observed after its worker
+//! finishes cleanup returns [crate::Error::Closed]. Empty reads and writes bypass the ring.
+//!
+//! Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
 //! worker. The kernel runs every resize on an io-wq thread. A later operation on the same open can
 //! complete before a pending resize. On XFS, for example, a write issued while a truncation is
 //! pending, or after its future was dropped, lands first and is then truncated.
@@ -71,7 +75,10 @@
 //! This implementation is only available on Linux systems that support io_uring.
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
-use super::{Generation, Layout, Pending, create_header, hold::Hold, resolve_header, sync_dir};
+use super::{
+    Generation, Layout, Pending, create_header, hold::Hold, open_partition_dir, resolve_header,
+    sync_dir, sync_open_dir,
+};
 use crate::{
     BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     iouring::{
@@ -111,11 +118,16 @@ pub struct Config {
     pub blob_layouts: RangeInclusive<Layout>,
 }
 
-/// Filesystem storage with one logical open per blob. Each request executes on the worker
-/// that registers it.
+/// Filesystem storage with one logical open per blob. Each request executes on the worker that
+/// registers it, or on the blocking I/O worker when a blocking worker registers it.
 ///
 /// Namespace operations (open, scan, and removal) run synchronously on the calling worker, so
 /// [crate::Storage::start_remove_many] removes its whole batch before it returns.
+///
+/// A blob removal holds the blob open across its unlink and closes that descriptor after
+/// releasing the namespace lock, so namespace operations on other workers do not wait for the
+/// close. The call returns after the close. Another handle or link to the file keeps its space in
+/// use after the call returns.
 ///
 /// Errors from a durability barrier during content sync, or from the filesystem write of a
 /// [crate::WriteOptions::SYNC] request, remain errors on later opens through this instance until
@@ -155,6 +167,42 @@ impl Storage {
             hold,
             pending: Arc::new(Pending::default()),
         }
+    }
+
+    /// Remove a blob or a partition and make the removal durable. The caller holds the
+    /// namespace lock. A removed blob is left open in `unlinked` on success and on a failed
+    /// directory sync, so the caller decides where it is closed.
+    fn remove_locked(
+        &self,
+        partition: &str,
+        name: Option<&[u8]>,
+        unlinked: &mut Option<File>,
+    ) -> Result<(), Error> {
+        let path = self.storage_directory.join(partition);
+        if let Some(name) = name {
+            // Open the directory for the sync below before the blob can take a descriptor.
+            let dir = open_partition_dir(&path, partition, name)?;
+            // Distinguish a missing blob from other filesystem failures.
+            *unlinked =
+                super::unlink(&path.join(hex(name))).map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
+                    _ => Error::Io(error.into()),
+                })?;
+
+            // Retire the removed name before the directory sync makes the removal durable.
+            self.pending.forget(partition, Some(name));
+            return sync_open_dir(&dir, &path);
+        }
+
+        // Distinguish missing partitions from other filesystem failures.
+        fs::remove_dir_all(&path).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
+            _ => Error::Io(error.into()),
+        })?;
+
+        // Retire the removed names before the directory sync makes the removal durable.
+        self.pending.forget(partition, None);
+        sync_dir(&self.storage_directory)
     }
 }
 
@@ -250,32 +298,21 @@ impl crate::Storage for Storage {
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         super::validate_names(partition, name)?;
 
-        // Acquire the filesystem lock
-        let _guard = self.lock.lock();
+        // Remove under the filesystem lock. A removed blob stays open past it.
+        let guard = self.lock.lock();
+        let mut unlinked = None;
+        let result = self.remove_locked(partition, name, &mut unlinked);
+        drop(guard);
 
-        let path = self.storage_directory.join(partition);
-        let sync_path = if let Some(name) = name {
-            // Distinguish a missing blob from other filesystem failures.
-            let blob_path = path.join(hex(name));
-            fs::remove_file(blob_path).map_err(|error| match error.kind() {
-                ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
-                _ => Error::Io(error.into()),
-            })?;
+        #[cfg(test)]
+        if unlinked.is_some() {
+            self.pending.before_close();
+        }
 
-            &path
-        } else {
-            // Distinguish missing partitions from other filesystem failures.
-            fs::remove_dir_all(&path).map_err(|error| match error.kind() {
-                ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-                _ => Error::Io(error.into()),
-            })?;
-
-            &self.storage_directory
-        };
-
-        // Retire the removed names before the directory sync makes the removal durable.
-        self.pending.forget(partition, name);
-        sync_dir(sync_path)
+        // Closing the removed blob can free its blocks, which takes time. The close runs with the
+        // lock released, so namespace operations on other workers do not wait for it.
+        drop(unlinked);
+        result
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
@@ -446,8 +483,7 @@ impl Blob {
     /// Register a read of every physical range of a batch on the current worker, returning the
     /// reads in range order.
     ///
-    /// Every read is admitted to the worker before this returns, so none waits for its handle to
-    /// be polled.
+    /// Every read is registered before this returns, so none waits for its handle to be polled.
     fn register_all(&self, ranges: &[(u64, usize)], options: ReadOptions) -> Vec<RangeRead> {
         // An uncached batch opens the direct descriptor at most once, and only when it has a
         // range to read.
@@ -476,7 +512,7 @@ impl Future for RangeRead {
                 Poll::Ready(result.take().expect("a completed read must not be polled"))
             }
             Self::Pending(operation) => operation.poll_unpin(cx).map(|output| {
-                let RequestOutput::ReadAt(result) = output.map_err(|_| Error::ReadFailed)? else {
+                let RequestOutput::ReadAt(result) = output? else {
                     unreachable!("read request returned another output kind");
                 };
                 result.map(Into::into).map_err(|(_, error)| error)
@@ -539,9 +575,7 @@ impl crate::Blob for Blob {
             }
         };
 
-        let output = Operation::register(Request::ReadAt(request))
-            .await
-            .map_err(|_| Error::ReadFailed)?;
+        let output = Operation::register(Request::ReadAt(request)).await?;
         let RequestOutput::ReadAt(result) = output else {
             unreachable!("read request returned another output kind");
         };
@@ -715,8 +749,7 @@ impl crate::Blob for Blob {
             Ok(None) => return Handle::ready(Ok(())),
             Err(error) => return Handle::ready(Err(error)),
         };
-        let receiver = operation::start_sync(request);
-        Handle::from_future(async move { receiver.await.unwrap_or(Err(Error::Closed)) })
+        Handle::from_receiver(operation::start_sync(request))
     }
 }
 
@@ -735,7 +768,7 @@ mod tests {
         },
         storage::{Header, Layout, shared, tests::run_storage_tests},
     };
-    use commonware_utils::{NZU16, NZUsize, channel::oneshot};
+    use commonware_utils::{NZU16, NZU32, NZUsize, channel::oneshot};
     use futures::TryStreamExt as _;
     use std::{
         collections::VecDeque,
@@ -1627,6 +1660,51 @@ mod tests {
         });
     }
 
+    /// A blob removal releases the namespace lock before it closes the blob it unlinked, so
+    /// another thread's open and scan do not wait for that close.
+    #[test]
+    fn test_remove_releases_namespace_before_blob_closes() {
+        let (storage, storage_directory) = create_test_storage();
+        drop(futures::executor::block_on(storage.open("partition", b"blob")).unwrap());
+
+        // Hold the removal between releasing the lock and closing the blob.
+        let (mut entering, release) = storage.pending.pause_close();
+        let remover = thread::spawn({
+            let storage = storage.clone();
+            move || futures::executor::block_on(storage.remove("partition", Some(b"blob")))
+        });
+        while entering.try_recv().is_err() {
+            assert!(
+                !remover.is_finished(),
+                "removal must pause ahead of its close"
+            );
+            thread::yield_now();
+        }
+
+        // Another thread recreates the removed name and scans the partition while the blob is
+        // open.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opener = thread::spawn({
+            let storage = storage.clone();
+            move || {
+                let opened = futures::executor::block_on(storage.open("partition", b"blob"));
+                let names = futures::executor::block_on(storage.scan("partition"));
+                tx.send((opened.unwrap().1, names.unwrap())).unwrap();
+            }
+        });
+        let (len, names) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the namespace must be free while the removed blob is open");
+        assert_eq!(len, 0);
+        assert_eq!(names, vec![b"blob".to_vec()]);
+        assert!(!remover.is_finished());
+        release.send(()).unwrap();
+        remover.join().unwrap().unwrap();
+        opener.join().unwrap();
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&storage_directory);
+    }
+
     #[test]
     fn test_scan_ignores_non_utf8_file_names() {
         iouring::Runner::default().start(|_| async {
@@ -2042,8 +2120,8 @@ mod tests {
 
         iouring::Runner::new(
             iouring::Config::default()
-                .with_ring_size(1)
-                .with_storage_queue_depth(1),
+                .with_ring_size(NZU32!(1))
+                .with_storage_queue_depth(NZU32!(1)),
         )
         .start(|_| async {
             // With a ring of one, each resize waits for the one before it to complete.
@@ -2149,7 +2227,7 @@ mod tests {
 
         assert!(matches!(
             futures::executor::block_on(read),
-            Err(Error::ReadFailed)
+            Err(Error::Closed)
         ));
         assert!(matches!(
             futures::executor::block_on(write),
@@ -2178,8 +2256,8 @@ mod tests {
     fn test_queued_write_and_start_sync_finish_through_shutdown() {
         let (blob, handle, directory) = iouring::Runner::new(
             iouring::Config::default()
-                .with_ring_size(1)
-                .with_storage_queue_depth(1),
+                .with_ring_size(NZU32!(1))
+                .with_storage_queue_depth(NZU32!(1)),
         )
         .start(|_| async {
             let (storage, directory) = create_test_storage();
@@ -3678,7 +3756,7 @@ mod tests {
     #[rstest::rstest]
     fn test_read_many_serves_more_ranges_than_the_ring_holds(#[values(1, 2, 128)] size: u32) {
         // Every ring size here holds fewer entries than the batch has ranges.
-        let config = iouring::Config::default().with_ring_size(size);
+        let config = iouring::Config::default().with_ring_size(NZU32!(size));
         iouring::Runner::new(config).start(|context| async move {
             // Sixteen 2048-byte chunks, read as 257 ranges cycling through them.
             let data: Vec<u8> = (0..16 * 2048).map(|i| (i % 251) as u8).collect();

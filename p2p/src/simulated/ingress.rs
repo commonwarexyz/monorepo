@@ -1,98 +1,101 @@
 use super::{Error, Receiver, Sender};
 use crate::{
-    Address, AddressableTrackedPeers, BlockedSubscription, Channel, PeerSetSubscription,
+    Address, AddressedPeerSet, BlockedSubscription, Channel, PeerSet, PeerSetSubscription,
     Recipients, TrackedPeers,
 };
 use commonware_actor::Feedback;
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, IoBuf, Quota};
 use commonware_utils::{
-    NZUsize, Probability,
+    Array, NZUsize,
     channel::{fallible::FallibleExt, mpsc, oneshot, ring},
     ordered::{Map, Set},
 };
-use rand_distr::Normal;
-use std::time::Duration;
+use std::num::NonZeroUsize;
 
-pub enum Message<P: PublicKey, E: Clock> {
+pub enum Message<N: Array, E: Clock> {
     Register {
         channel: Channel,
-        public_key: P,
+        name: N,
         quota: Quota,
-        #[allow(clippy::type_complexity)]
-        result: oneshot::Sender<Result<(Sender<P, E>, Receiver<P>), Error>>,
+        result: oneshot::Sender<(Sender<N, E>, Receiver<N>)>,
     },
     Send {
         channel: Channel,
-        origin: P,
-        recipients: Recipients<P>,
+        origin: N,
+        recipients: Recipients<N>,
         message: IoBuf,
         priority: bool,
     },
     Track {
-        owner: Option<P>,
+        owner: Option<N>,
         id: u64,
-        peers: TrackedPeers<P>,
+        peers: TrackedPeers<Set<N>>,
     },
     ResetPeerSets {
-        owner: P,
+        owner: N,
     },
     PeerSet {
-        owner: Option<P>,
+        owner: Option<N>,
         id: u64,
-        response: oneshot::Sender<Option<TrackedPeers<P>>>,
+        response: oneshot::Sender<Option<TrackedPeers<Set<N>>>>,
     },
     Subscribe {
-        owner: Option<P>,
-        response: oneshot::Sender<PeerSetSubscription<P>>,
-    },
-    SubscribePeers {
-        exclude: P,
-        sender: ring::Sender<Vec<P>>,
+        owner: Option<N>,
+        response: oneshot::Sender<PeerSetSubscription<N>>,
     },
     LimitBandwidth {
-        public_key: P,
+        name: N,
         egress_cap: Option<usize>,
         ingress_cap: Option<usize>,
         result: oneshot::Sender<()>,
     },
+    LimitBacklog {
+        name: N,
+        messages: Option<NonZeroUsize>,
+        result: oneshot::Sender<()>,
+    },
     AddLink {
-        sender: P,
-        receiver: P,
-        sampler: Normal<f64>,
-        success_rate: Probability,
+        sender: N,
+        receiver: N,
+        config: Link,
+        result: oneshot::Sender<Result<(), Error>>,
+    },
+    UpdateLink {
+        sender: N,
+        receiver: N,
+        config: Link,
         result: oneshot::Sender<Result<(), Error>>,
     },
     RemoveLink {
-        sender: P,
-        receiver: P,
+        sender: N,
+        receiver: N,
         result: oneshot::Sender<Result<(), Error>>,
     },
     Block {
-        /// The public key of the peer sending the block request.
-        from: P,
-        /// The public key of the peer to block.
-        to: P,
+        /// The name of the peer sending the block request.
+        from: N,
+        /// The name of the peer to block.
+        to: N,
     },
     Unblock {
-        /// The public key of the peer lifting the block.
-        from: P,
-        /// The public key of the peer to unblock.
-        to: P,
+        /// The name of the peer lifting the block.
+        from: N,
+        /// The name of the peer to unblock.
+        to: N,
         /// One-shot channel to confirm the block was lifted.
-        result: oneshot::Sender<Result<(), Error>>,
+        result: oneshot::Sender<()>,
     },
     Blocked {
-        result: oneshot::Sender<Result<Vec<(P, P)>, Error>>,
+        result: oneshot::Sender<Vec<(N, N)>>,
     },
     SubscribeBlocked {
-        /// The public key of the peer whose blocked set is subscribed to.
-        from: P,
-        sender: ring::Sender<Set<P>>,
+        /// The name of the peer whose blocked set is subscribed to.
+        from: N,
+        sender: ring::Sender<Set<N>>,
     },
 }
 
-impl<P: PublicKey, E: Clock> std::fmt::Debug for Message<P, E> {
+impl<N: Array, E: Clock> std::fmt::Debug for Message<N, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Register { .. } => f.debug_struct("Register").finish_non_exhaustive(),
@@ -115,12 +118,10 @@ impl<P: PublicKey, E: Clock> std::fmt::Debug for Message<P, E> {
                 .debug_struct("Subscribe")
                 .field("owner", owner)
                 .finish_non_exhaustive(),
-            Self::SubscribePeers { exclude, .. } => f
-                .debug_struct("SubscribePeers")
-                .field("exclude", exclude)
-                .finish_non_exhaustive(),
             Self::LimitBandwidth { .. } => f.debug_struct("LimitBandwidth").finish_non_exhaustive(),
+            Self::LimitBacklog { .. } => f.debug_struct("LimitBacklog").finish_non_exhaustive(),
             Self::AddLink { .. } => f.debug_struct("AddLink").finish_non_exhaustive(),
+            Self::UpdateLink { .. } => f.debug_struct("UpdateLink").finish_non_exhaustive(),
             Self::RemoveLink { .. } => f.debug_struct("RemoveLink").finish_non_exhaustive(),
             Self::Block { from, to } => f
                 .debug_struct("Block")
@@ -141,9 +142,9 @@ impl<P: PublicKey, E: Clock> std::fmt::Debug for Message<P, E> {
     }
 }
 
-fn enqueue<P: PublicKey, E: Clock>(
-    sender: &mpsc::UnboundedSender<Message<P, E>>,
-    message: Message<P, E>,
+fn enqueue<N: Array, E: Clock>(
+    sender: &mpsc::UnboundedSender<Message<N, E>>,
+    message: Message<N, E>,
 ) -> Feedback {
     if sender.send_lossy(message) {
         Feedback::Ok
@@ -152,45 +153,31 @@ fn enqueue<P: PublicKey, E: Clock>(
     }
 }
 
-async fn request<P, E, R, F>(
-    sender: &mpsc::UnboundedSender<Message<P, E>>,
+async fn request<N, E, R, F>(
+    sender: &mpsc::UnboundedSender<Message<N, E>>,
     make_msg: F,
 ) -> Option<R>
 where
-    P: PublicKey,
+    N: Array,
     E: Clock,
     R: Send,
-    F: FnOnce(oneshot::Sender<R>) -> Message<P, E> + Send,
+    F: FnOnce(oneshot::Sender<R>) -> Message<N, E> + Send,
 {
     sender.request(make_msg).await
 }
 
-/// Describes a connection between two peers.
-///
-/// Links are unidirectional (and must be set up in both directions
-/// for a bidirectional connection).
-#[derive(Clone)]
-pub struct Link {
-    /// Mean latency for the delivery of a message.
-    pub latency: Duration,
-
-    /// Standard deviation of the latency for the delivery of a message.
-    pub jitter: Duration,
-
-    /// Probability of a message being delivered successfully.
-    pub success_rate: Probability,
-}
+pub use commonware_runtime::network::simulated::delivery::Link;
 
 /// Interface for modifying the simulated network.
 ///
 /// At any point, peers can be added/removed and links
 /// between said peers can be modified.
 #[derive(Debug)]
-pub struct Oracle<P: PublicKey, E: Clock> {
-    sender: mpsc::UnboundedSender<Message<P, E>>,
+pub struct Oracle<N: Array, E: Clock> {
+    sender: mpsc::UnboundedSender<Message<N, E>>,
 }
 
-impl<P: PublicKey, E: Clock> Clone for Oracle<P, E> {
+impl<N: Array, E: Clock> Clone for Oracle<N, E> {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
@@ -198,14 +185,14 @@ impl<P: PublicKey, E: Clock> Clone for Oracle<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> Oracle<P, E> {
+impl<N: Array, E: Clock> Oracle<N, E> {
     /// Create a new instance of the oracle.
-    pub(crate) const fn new(sender: mpsc::UnboundedSender<Message<P, E>>) -> Self {
+    pub(crate) const fn new(sender: mpsc::UnboundedSender<Message<N, E>>) -> Self {
         Self { sender }
     }
 
     /// Create a new [Control] interface for some peer.
-    pub fn control(&self, me: P) -> Control<P, E> {
+    pub fn control(&self, me: N) -> Control<N, E> {
         Control {
             me,
             sender: self.sender.clone(),
@@ -215,7 +202,7 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
     /// Create a new [Manager] for the network-wide peer sets.
     ///
     /// Useful for mocking [crate::authenticated::discovery].
-    pub fn manager(&self) -> Manager<P, E> {
+    pub fn manager(&self) -> Manager<N, E> {
         Manager {
             oracle: self.clone(),
             owner: None,
@@ -225,7 +212,7 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
     /// Create a new [SocketManager] for the network-wide peer sets.
     ///
     /// Useful for mocking [crate::authenticated::lookup].
-    pub fn socket_manager(&self) -> SocketManager<P, E> {
+    pub fn socket_manager(&self) -> SocketManager<N, E> {
         SocketManager {
             oracle: self.clone(),
             owner: None,
@@ -233,17 +220,17 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
     }
 
     /// Return a list of all blocked peers.
-    pub async fn blocked(&self) -> Result<Vec<(P, P)>, Error> {
+    pub async fn blocked(&self) -> Result<Vec<(N, N)>, Error> {
         request(&self.sender, |result| Message::Blocked { result })
             .await
-            .ok_or(Error::NetworkClosed)?
+            .ok_or(Error::NetworkClosed)
     }
 
     /// Lift a block that `from` placed on `to`.
-    pub async fn unblock(&self, from: P, to: P) -> Result<(), Error> {
+    pub async fn unblock(&self, from: N, to: N) -> Result<(), Error> {
         request(&self.sender, |result| Message::Unblock { from, to, result })
             .await
-            .ok_or(Error::NetworkClosed)?
+            .ok_or(Error::NetworkClosed)
     }
 
     /// Set bandwidth limits for a peer.
@@ -254,12 +241,12 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
     /// Bandwidth can be specified before a peer is registered or linked.
     pub async fn limit_bandwidth(
         &self,
-        public_key: P,
+        name: N,
         egress_cap: Option<usize>,
         ingress_cap: Option<usize>,
     ) -> Result<(), Error> {
         request(&self.sender, move |result| Message::LimitBandwidth {
-            public_key,
+            name,
             egress_cap,
             ingress_cap,
             result,
@@ -268,30 +255,64 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
         .ok_or(Error::NetworkClosed)
     }
 
+    /// Limit how many messages a peer holds per recipient while they wait to be sent.
+    ///
+    /// Messages wait while a bandwidth limit keeps an earlier message to that recipient sending.
+    /// Only waiting messages count, not the one being sent. Priority and non-priority messages
+    /// are counted separately, and a message that finds its queue full is dropped. Lowering the
+    /// limit does not drop messages already waiting. Use `None` to remove the limit.
+    pub async fn limit_backlog(
+        &self,
+        name: N,
+        messages: Option<NonZeroUsize>,
+    ) -> Result<(), Error> {
+        request(&self.sender, move |result| Message::LimitBacklog {
+            name,
+            messages,
+            result,
+        })
+        .await
+        .ok_or(Error::NetworkClosed)
+    }
+
     /// Create a unidirectional link between two peers.
     ///
-    /// Link can be called multiple times for the same sender/receiver. The latest
-    /// setting will be used.
+    /// A pair has at most one link, and adding a second returns [Error::LinkExists]. Use
+    /// [Oracle::update_link] to change the settings of a link in place.
     ///
     /// Link can be called before a peer is registered or bandwidth is specified.
-    pub async fn add_link(&self, sender: P, receiver: P, config: Link) -> Result<(), Error> {
+    pub async fn add_link(&self, sender: N, receiver: N, config: Link) -> Result<(), Error> {
         // Sanity checks
         if sender == receiver {
             return Err(Error::LinkingSelf);
         }
 
-        // Convert Duration to milliseconds as f64 for the Normal distribution
-        let latency_ms = config.latency.as_secs_f64() * 1000.0;
-        let jitter_ms = config.jitter.as_secs_f64() * 1000.0;
-
-        // Create distribution
-        let sampler = Normal::new(latency_ms, jitter_ms).unwrap();
-
         request(&self.sender, move |result| Message::AddLink {
             sender,
             receiver,
-            sampler,
-            success_rate: config.success_rate,
+            config,
+            result,
+        })
+        .await
+        .ok_or(Error::NetworkClosed)?
+    }
+
+    /// Change the latency, jitter and success rate of a unidirectional link between two peers.
+    ///
+    /// No message is lost and messages keep their order. A message the link has already accepted
+    /// keeps the latency and outcome drawn for it, and later messages use the new settings.
+    ///
+    /// If no link exists, this will return an error.
+    pub async fn update_link(&self, sender: N, receiver: N, config: Link) -> Result<(), Error> {
+        // Sanity checks
+        if sender == receiver {
+            return Err(Error::LinkingSelf);
+        }
+
+        request(&self.sender, move |result| Message::UpdateLink {
+            sender,
+            receiver,
+            config,
             result,
         })
         .await
@@ -300,8 +321,13 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
 
     /// Remove a unidirectional link between two peers.
     ///
+    /// Removal ends the link the way a disconnect ends a connection. A message due to arrive by
+    /// then still arrives. Every other message the link has accepted is discarded, whether it
+    /// waits, is being sent or has been sent, and the bandwidth it was using is released. A link
+    /// added for the pair later starts empty.
+    ///
     /// If no link exists, this will return an error.
-    pub async fn remove_link(&self, sender: P, receiver: P) -> Result<(), Error> {
+    pub async fn remove_link(&self, sender: N, receiver: N) -> Result<(), Error> {
         // Sanity checks
         if sender == receiver {
             return Err(Error::LinkingSelf);
@@ -317,12 +343,12 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
     }
 
     /// Set the peers for a given id.
-    fn track(&self, owner: Option<P>, id: u64, peers: TrackedPeers<P>) -> Feedback {
+    fn track(&self, owner: Option<N>, id: u64, peers: TrackedPeers<Set<N>>) -> Feedback {
         enqueue(&self.sender, Message::Track { owner, id, peers })
     }
 
     /// Get the primary and secondary peers for a given ID.
-    async fn peer_set(&self, owner: Option<P>, id: u64) -> Option<TrackedPeers<P>> {
+    async fn peer_set(&self, owner: Option<N>, id: u64) -> Option<TrackedPeers<Set<N>>> {
         request(&self.sender, move |response| Message::PeerSet {
             owner,
             id,
@@ -333,7 +359,7 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
     }
 
     /// Subscribe to notifications when new peer sets are added.
-    async fn subscribe(&self, owner: Option<P>) -> PeerSetSubscription<P> {
+    async fn subscribe(&self, owner: Option<N>) -> PeerSetSubscription<N> {
         request(&self.sender, |response| Message::Subscribe {
             owner,
             response,
@@ -349,15 +375,15 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
 /// Implementation of [crate::Manager] for peers.
 ///
 /// Useful for mocking [crate::authenticated::discovery].
-pub struct Manager<P: PublicKey, E: Clock> {
+pub struct Manager<N: Array, E: Clock> {
     /// The oracle to send messages to.
-    oracle: Oracle<P, E>,
+    oracle: Oracle<N, E>,
 
     /// The peer whose own sets this manager tracks, or `None` for the network-wide sets.
-    owner: Option<P>,
+    owner: Option<N>,
 }
 
-impl<P: PublicKey, E: Clock> std::fmt::Debug for Manager<P, E> {
+impl<N: Array, E: Clock> std::fmt::Debug for Manager<N, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Manager")
             .field("owner", &self.owner)
@@ -365,7 +391,7 @@ impl<P: PublicKey, E: Clock> std::fmt::Debug for Manager<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> Clone for Manager<P, E> {
+impl<N: Array, E: Clock> Clone for Manager<N, E> {
     fn clone(&self) -> Self {
         Self {
             oracle: self.oracle.clone(),
@@ -374,24 +400,31 @@ impl<P: PublicKey, E: Clock> Clone for Manager<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> crate::Provider for Manager<P, E> {
-    type PublicKey = P;
+impl<N: Array, E: Clock> crate::Provider for Manager<N, E> {
+    type Name = N;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         self.oracle.peer_set(self.owner.clone(), id).await
     }
 
-    async fn subscribe(&mut self) -> PeerSetSubscription<Self::PublicKey> {
+    async fn subscribe(&mut self) -> PeerSetSubscription<Self::Name> {
         self.oracle.subscribe(self.owner.clone()).await
     }
 }
 
-impl<P: PublicKey, E: Clock> crate::Manager for Manager<P, E> {
+impl<N: Array, E: Clock> crate::Manager for Manager<N, E> {
+    type Suite = ();
+
     fn track<R>(&mut self, id: u64, peers: R) -> Feedback
     where
-        R: Into<TrackedPeers<Self::PublicKey>> + Send,
+        R: Into<PeerSet<Self::Name, Self::Suite>> + Send,
     {
-        self.oracle.track(self.owner.clone(), id, peers.into())
+        let peers = peers.into().into_inner();
+        self.oracle.track(
+            self.owner.clone(),
+            id,
+            TrackedPeers::new(peers.primary.into_keys(), peers.secondary.into_keys()),
+        )
     }
 }
 
@@ -404,15 +437,15 @@ impl<P: PublicKey, E: Clock> crate::Manager for Manager<P, E> {
 /// Because addresses are never exposed in [crate::simulated],
 /// there is nothing to assert submitted data against. We thus consider
 /// all addresses to be valid.
-pub struct SocketManager<P: PublicKey, E: Clock> {
+pub struct SocketManager<N: Array, E: Clock> {
     /// The oracle to send messages to.
-    oracle: Oracle<P, E>,
+    oracle: Oracle<N, E>,
 
     /// The peer whose own sets this manager tracks, or `None` for the network-wide sets.
-    owner: Option<P>,
+    owner: Option<N>,
 }
 
-impl<P: PublicKey, E: Clock> std::fmt::Debug for SocketManager<P, E> {
+impl<N: Array, E: Clock> std::fmt::Debug for SocketManager<N, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SocketManager")
             .field("owner", &self.owner)
@@ -420,7 +453,7 @@ impl<P: PublicKey, E: Clock> std::fmt::Debug for SocketManager<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> Clone for SocketManager<P, E> {
+impl<N: Array, E: Clock> Clone for SocketManager<N, E> {
     fn clone(&self) -> Self {
         Self {
             oracle: self.oracle.clone(),
@@ -429,25 +462,27 @@ impl<P: PublicKey, E: Clock> Clone for SocketManager<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> crate::Provider for SocketManager<P, E> {
-    type PublicKey = P;
+impl<N: Array, E: Clock> crate::Provider for SocketManager<N, E> {
+    type Name = N;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         self.oracle.peer_set(self.owner.clone(), id).await
     }
 
-    async fn subscribe(&mut self) -> PeerSetSubscription<P> {
+    async fn subscribe(&mut self) -> PeerSetSubscription<N> {
         self.oracle.subscribe(self.owner.clone()).await
     }
 }
 
-impl<P: PublicKey, E: Clock> crate::AddressableManager for SocketManager<P, E> {
+impl<N: Array, E: Clock> crate::AddressableManager for SocketManager<N, E> {
+    type Suite = ();
+
     fn track<R>(&mut self, id: u64, peers: R) -> Feedback
     where
-        R: Into<AddressableTrackedPeers<Self::PublicKey>> + Send,
+        R: Into<AddressedPeerSet<Self::Name, Self::Suite>> + Send,
     {
         // Ignore all addresses (simulated network doesn't use them)
-        let peers = peers.into();
+        let peers = peers.into().into_inner();
         self.oracle.track(
             self.owner.clone(),
             id,
@@ -455,7 +490,7 @@ impl<P: PublicKey, E: Clock> crate::AddressableManager for SocketManager<P, E> {
         )
     }
 
-    fn overwrite(&mut self, _peers: Map<Self::PublicKey, Address>) -> Feedback {
+    fn overwrite(&mut self, _peers: Map<Self::Name, Address>) -> Feedback {
         // We consider all addresses to be valid, so this is a no-op
         Feedback::Ok
     }
@@ -463,15 +498,15 @@ impl<P: PublicKey, E: Clock> crate::AddressableManager for SocketManager<P, E> {
 
 /// Individual control interface for a peer in the simulated network.
 #[derive(Debug)]
-pub struct Control<P: PublicKey, E: Clock> {
-    /// The public key of the peer this control interface is for.
-    me: P,
+pub struct Control<N: Array, E: Clock> {
+    /// The name of the peer this control interface is for.
+    me: N,
 
     /// Sender for messages to the oracle.
-    sender: mpsc::UnboundedSender<Message<P, E>>,
+    sender: mpsc::UnboundedSender<Message<N, E>>,
 }
 
-impl<P: PublicKey, E: Clock> Clone for Control<P, E> {
+impl<N: Array, E: Clock> Clone for Control<N, E> {
     fn clone(&self) -> Self {
         Self {
             me: self.me.clone(),
@@ -480,7 +515,7 @@ impl<P: PublicKey, E: Clock> Clone for Control<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> Control<P, E> {
+impl<N: Array, E: Clock> Control<N, E> {
     /// Register the communication interfaces for the peer over a given [Channel].
     ///
     /// # Rate Limiting
@@ -498,16 +533,16 @@ impl<P: PublicKey, E: Clock> Control<P, E> {
         &self,
         channel: Channel,
         quota: Quota,
-    ) -> Result<(Sender<P, E>, Receiver<P>), Error> {
-        let public_key = self.me.clone();
+    ) -> Result<(Sender<N, E>, Receiver<N>), Error> {
+        let name = self.me.clone();
         request(&self.sender, move |result| Message::Register {
             channel,
-            public_key,
+            name,
             quota,
             result,
         })
         .await
-        .ok_or(Error::NetworkClosed)?
+        .ok_or(Error::NetworkClosed)
     }
 
     /// Create a [Manager] that tracks peer sets for this peer alone.
@@ -516,7 +551,7 @@ impl<P: PublicKey, E: Clock> Control<P, E> {
     /// managers for this peer share its sets.
     ///
     /// Useful for mocking [crate::authenticated::discovery].
-    pub fn manager(&self) -> Manager<P, E> {
+    pub fn manager(&self) -> Manager<N, E> {
         Manager {
             oracle: Oracle::new(self.sender.clone()),
             owner: Some(self.me.clone()),
@@ -528,7 +563,7 @@ impl<P: PublicKey, E: Clock> Control<P, E> {
     /// See [Self::manager] for the peer sets it reports.
     ///
     /// Useful for mocking [crate::authenticated::lookup].
-    pub fn socket_manager(&self) -> SocketManager<P, E> {
+    pub fn socket_manager(&self) -> SocketManager<N, E> {
         SocketManager {
             oracle: Oracle::new(self.sender.clone()),
             owner: Some(self.me.clone()),
@@ -540,6 +575,9 @@ impl<P: PublicKey, E: Clock> Control<P, E> {
     /// The peer forgets every set it tracks, including the network-wide ones. Subscriptions to the
     /// old sets end, and components holding them stop, so call this only while none of this peer's
     /// components are running.
+    ///
+    /// The network delivers messages already due, then discards traffic still in flight
+    /// to and from this peer. Link settings are preserved.
     pub fn reset_peer_sets(&self) {
         let _ = enqueue(
             &self.sender,
@@ -550,20 +588,20 @@ impl<P: PublicKey, E: Clock> Control<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> crate::Blocker for Control<P, E> {
-    type PublicKey = P;
+impl<N: Array, E: Clock> crate::Blocker for Control<N, E> {
+    type Name = N;
 
-    fn block(&mut self, public_key: P) -> Feedback {
+    fn block(&mut self, peer: N) -> Feedback {
         enqueue(
             &self.sender,
             Message::Block {
                 from: self.me.clone(),
-                to: public_key,
+                to: peer,
             },
         )
     }
 
-    fn blocked(&mut self) -> BlockedSubscription<P> {
+    fn blocked(&mut self) -> BlockedSubscription<N> {
         let (sender, receiver) = ring::channel(NZUsize!(1));
         let _ = enqueue(
             &self.sender,

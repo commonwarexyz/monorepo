@@ -16,11 +16,12 @@
 //!    shards are available. Both participants and non-participants can
 //!    reconstruct blocks: participants receive their own indexed shard from
 //!    the leader, while non-participants reconstruct from shards gossiped
-//!    by participants. All participants gossip their validated shard to peers.
+//!    by participants. Each participant relays its validated shard to all connected
+//!    peers except the peer that supplied it.
 //!
-//! The engine treats a node as a participant in an epoch when its scheme for
-//! that epoch reports the node's membership through [`CertificateScheme::me`].
-//! Signer and member schemes report it, and verifier schemes do not. A
+//! The engine treats a node as a participant in an epoch when its roster for
+//! that epoch reports the node's membership through [`Roster::me`].
+//! Signer and member instances report it, and instances without an identity do not. A
 //! participant's assigned shard is the one at its index. A non-participant has
 //! no assigned shard.
 //!
@@ -188,8 +189,8 @@ use commonware_actor::mailbox;
 use commonware_codec::{Codec, Decode, EncodeSize, Error as CodecError};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
-    Committable, Digested, Digestible, Hasher, PublicKey,
-    certificate::{Provider, Scheme as CertificateScheme},
+    Committable, Digested, Digestible, Hasher,
+    certificate::{Provider, Roster},
 };
 use commonware_macros::select_loop;
 use commonware_p2p::{
@@ -201,7 +202,7 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::metrics::HistogramExt,
 };
 use commonware_utils::{
-    Widen,
+    Array, Widen,
     channel::{fallible::OneshotExt, oneshot},
     futures::{AbortablePool, Aborter},
     iter::zip_eq,
@@ -251,28 +252,28 @@ enum Outcome<B, C: CodingScheme> {
 }
 
 /// A finished reconstruction job.
-struct Reconstructed<P, B, C: CodingScheme, H> {
+struct Reconstructed<N, B, C: CodingScheme, H> {
     /// The commitment whose block the job reconstructs.
     commitment: Commitment<B, C, H>,
     /// When the job was submitted.
     start: SystemTime,
     /// Senders whose shards failed verification.
-    invalid: Vec<P>,
+    invalid: Vec<N>,
     /// The result of verification and decoding.
     outcome: Outcome<B, C>,
 }
 
 /// Verifies `pending` shards and decodes the block once at least the minimum are checked.
-fn reconstruct<P, B, C, H>(
+fn reconstruct<N, B, C, H>(
     commitment: Commitment<B, C, H>,
     start: SystemTime,
     mut checked: Vec<SizedShard<C>>,
-    pending: Vec<(P, IndexedShard<C>)>,
+    pending: Vec<(N, IndexedShard<C>)>,
     cfg: &B::Cfg,
     strategy: &impl Strategy,
-) -> Reconstructed<P, B, C, H>
+) -> Reconstructed<N, B, C, H>
 where
-    P: PublicKey,
+    N: Array,
     B: CertifiableBlock + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -362,22 +363,22 @@ enum BlockSubscriptionKey<K, D> {
 }
 
 /// Configuration for the [`Engine`].
-pub struct Config<P, S, X, D, B, T>
+pub struct Config<N, S, X, D, B, T>
 where
-    P: PublicKey,
+    N: Array,
     S: Provider<Scope = Epoch>,
-    X: Blocker<PublicKey = P>,
-    D: PeerProvider<PublicKey = P>,
+    X: Blocker<Name = N>,
+    D: PeerProvider<Name = N>,
     B: CertifiableBlock + Codec,
     T: Strategy,
 {
-    /// The scheme provider.
+    /// The provider of each epoch's roster.
     ///
-    /// A scheme registered for an epoch in which this node is a committee member must report
-    /// the node's membership ([`CertificateScheme::me`]) even when it cannot sign. The leader
+    /// A value registered for an epoch in which this node is a committee member must report
+    /// the node's membership ([`Roster::me`]) even when it cannot sign. The leader
     /// sends each committee member the shard at its index, and the engine needs that index to
     /// accept the shard, gossip it once verified, and disperse the node's own proposals.
-    pub scheme_provider: S,
+    pub verifier_provider: S,
 
     /// The peer blocker.
     pub blocker: X,
@@ -427,59 +428,59 @@ where
     /// commitment's record are buffered per peer only while that peer is a
     /// primary of some tracked peer set
     /// ([`commonware_p2p::PeerSetUpdate::all`]), matching
-    /// [`commonware_broadcast::buffered::Engine`]. Broadcast delivery uses
-    /// the whole [`commonware_p2p::PeerSetUpdate::all`] union.
+    /// [`commonware_broadcast::buffered::Engine`]. The proposer uses the
+    /// whole union to find non-participants. Relays use the sender's connected peers.
     pub peer_provider: D,
 }
 
 /// The data currently owned for a consensus commitment.
-enum CommitmentPhase<B, C, H, P>
+enum CommitmentPhase<B, C, H, N>
 where
     B: Block,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     /// Shards are still being accumulated or validated.
-    Reconstructing(ReconstructionState<P, B, C, H>),
+    Reconstructing(ReconstructionState<N, B, C, H>),
     /// The block is cached. Retained reconstruction state holds no shards and only
     /// tracks verification of a late assigned shard.
     Cached {
         block: Arc<CodedBlock<B, C, H>>,
-        reconstruction: Option<ReconstructionState<P, B, C, H>>,
+        reconstruction: Option<ReconstructionState<N, B, C, H>>,
     },
 }
 
 /// The single lifecycle owner for a consensus commitment.
 ///
 /// The observation round determines both the eviction order and the epoch whose
-/// participant scheme classifies shards. Keeping it outside the phase prevents
+/// roster classifies shards. Keeping it outside the phase prevents
 /// cached and reconstructing views of the same commitment from diverging.
-struct CommitmentRecord<B, C, H, P>
+struct CommitmentRecord<B, C, H, N>
 where
     B: Block,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     round: Round,
-    phase: CommitmentPhase<B, C, H, P>,
+    phase: CommitmentPhase<B, C, H, N>,
     proposed: bool,
 }
 
 /// Lifecycle records keyed by the complete commitment, including its coding
 /// root and configuration.
-type CommitmentRecords<B, C, H, P> = BTreeMap<Commitment<B, C, H>, CommitmentRecord<B, C, H, P>>;
+type CommitmentRecords<B, C, H, N> = BTreeMap<Commitment<B, C, H>, CommitmentRecord<B, C, H, N>>;
 
-impl<B, C, H, P> CommitmentRecord<B, C, H, P>
+impl<B, C, H, N> CommitmentRecord<B, C, H, N>
 where
     B: Block,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     /// Creates a record that is reconstructing a commitment observed at `round`.
-    const fn reconstructing(round: Round, reconstruction: ReconstructionState<P, B, C, H>) -> Self {
+    const fn reconstructing(round: Round, reconstruction: ReconstructionState<N, B, C, H>) -> Self {
         Self {
             round,
             phase: CommitmentPhase::Reconstructing(reconstruction),
@@ -529,7 +530,7 @@ where
     }
 
     /// Returns shard reconstruction state retained for the commitment, if any.
-    const fn reconstruction(&self) -> Option<&ReconstructionState<P, B, C, H>> {
+    const fn reconstruction(&self) -> Option<&ReconstructionState<N, B, C, H>> {
         match &self.phase {
             CommitmentPhase::Reconstructing(reconstruction) => Some(reconstruction),
             CommitmentPhase::Cached { reconstruction, .. } => reconstruction.as_ref(),
@@ -537,7 +538,7 @@ where
     }
 
     /// Returns mutable shard reconstruction state retained for the commitment, if any.
-    const fn reconstruction_mut(&mut self) -> Option<&mut ReconstructionState<P, B, C, H>> {
+    const fn reconstruction_mut(&mut self) -> Option<&mut ReconstructionState<N, B, C, H>> {
         match &mut self.phase {
             CommitmentPhase::Reconstructing(reconstruction) => Some(reconstruction),
             CommitmentPhase::Cached { reconstruction, .. } => reconstruction.as_mut(),
@@ -601,17 +602,17 @@ where
 /// arrived on the engine's receiver, so the receiver must yield no payload larger than the
 /// sender's network admits. The channels of one p2p network and the paired subchannels of a
 /// [`Muxer`](commonware_p2p::utils::mux::Muxer) meet this.
-pub struct Engine<E, S, X, D, C, H, B, P, T>
+pub struct Engine<E, S, X, D, C, H, B, N, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: CertificateScheme<PublicKey = P>,
+    S::Verifier: Roster<Name = N>,
     X: Blocker,
-    D: PeerProvider<PublicKey = P>,
+    D: PeerProvider<Name = N>,
     C: CodingScheme,
     H: Hasher,
     B: CertifiableBlock + Codec,
-    P: PublicKey,
+    N: Array,
     T: Strategy,
 {
     /// Context held by the actor.
@@ -620,8 +621,8 @@ where
     /// Receiver for incoming messages to the actor.
     mailbox: mailbox::Receiver<Message<B, C, H>>,
 
-    /// The scheme provider.
-    scheme_provider: S,
+    /// The provider of each epoch's roster.
+    verifier_provider: S,
 
     /// The peer blocker.
     blocker: X,
@@ -634,13 +635,13 @@ where
     strategy: T,
 
     /// The cache and reconstruction lifecycle for each observed [`Commitment`].
-    records: CommitmentRecords<B, C, H, P>,
+    records: CommitmentRecords<B, C, H, N>,
 
     /// Per-peer ring buffers for shards received before consensus reports their commitment.
     ///
     /// Empty buffers are retained for active peers and only evicted when the
     /// peer is no longer a primary of any tracked peer set.
-    peer_buffers: BTreeMap<P, VecDeque<Shard<B, C, H>>>,
+    peer_buffers: BTreeMap<N, VecDeque<Shard<B, C, H>>>,
 
     /// Maximum buffered shards per peer.
     peer_buffer_size: NonZeroUsize,
@@ -653,10 +654,10 @@ where
 
     /// Latest union of peer membership from the peer set subscription
     /// ([`commonware_p2p::PeerSetUpdate::all`]).
-    aggregate_peers: Set<P>,
+    aggregate_peers: Set<N>,
 
     /// Primary peers of every tracked peer set, allowed to retain shard buffers.
-    primary_peers: Set<P>,
+    primary_peers: Set<N>,
 
     /// Open subscriptions for assigned shard verification for the keyed
     /// [`Commitment`].
@@ -679,34 +680,34 @@ where
 
     /// Reconstruction jobs. Each job's [`Aborter`] is held by the reconstruction state of its
     /// commitment.
-    jobs: AbortablePool<'static, Reconstructed<P, B, C, H>>,
+    jobs: AbortablePool<'static, Reconstructed<N, B, C, H>>,
 
     /// Metrics for the shard engine.
-    metrics: ShardMetrics<P>,
+    metrics: ShardMetrics<N>,
 }
 
-impl<E, S, X, D, C, H, B, P, T> Engine<E, S, X, D, C, H, B, P, T>
+impl<E, S, X, D, C, H, B, N, T> Engine<E, S, X, D, C, H, B, N, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: CertificateScheme<PublicKey = P>,
-    X: Blocker<PublicKey = P>,
-    D: PeerProvider<PublicKey = P>,
+    S::Verifier: Roster<Name = N>,
+    X: Blocker<Name = N>,
+    D: PeerProvider<Name = N>,
     C: CodingScheme,
     H: Hasher,
     B: CertifiableBlock + BoundedBlock + Codec,
-    P: PublicKey,
+    N: Array,
     T: Strategy,
 {
     /// Create a new [`Engine`] with the given configuration.
-    pub fn new(context: E, config: Config<P, S, X, D, B, T>) -> (Self, Mailbox<B, C, H>) {
+    pub fn new(context: E, config: Config<N, S, X, D, B, T>) -> (Self, Mailbox<B, C, H>) {
         let metrics = ShardMetrics::new(&context);
         let (sender, mailbox) = mailbox::new(context.child("mailbox"), config.mailbox_size);
         (
             Self {
                 context: ContextCell::new(context),
                 mailbox,
-                scheme_provider: config.scheme_provider,
+                verifier_provider: config.verifier_provider,
                 blocker: config.blocker,
                 block_codec_config: config.block_codec_config,
                 strategy: config.strategy,
@@ -733,19 +734,16 @@ where
     /// block bound of [`Config::block_codec_config`].
     pub fn start(
         mut self,
-        network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
+        network: (impl Sender<Name = N>, impl Receiver<Name = N>),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
     }
 
     /// Run the shard engine's event loop.
-    async fn run(
-        mut self,
-        (sender, receiver): (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
-    ) {
+    async fn run(mut self, (sender, receiver): (impl Sender<Name = N>, impl Receiver<Name = N>)) {
         let mut sender = WrappedSender::<_, Shard<B, C, H>>::new(sender);
         let (receiver_service, mut receiver) =
-            WrappedBackgroundReceiver::<_, P, X, _, Shard<B, C, H>, T>::new(
+            WrappedBackgroundReceiver::<_, N, X, _, Shard<B, C, H>, T>::new(
                 self.context.child("shard_ingress"),
                 receiver,
                 B::max_encode_size(&self.block_codec_config),
@@ -795,8 +793,15 @@ where
                     Message::Disperse { block, round } => {
                         self.disperse_shards(&mut sender, round, block);
                     }
-                    Message::Gather { commitment, round } => {
+                    Message::Gather {
+                        commitment,
+                        round,
+                        recovery,
+                    } => {
                         self.handle_gather(&mut sender, commitment, round);
+                        if let Some((target, recovery)) = recovery {
+                            self.defer_recovery(target, round, recovery);
+                        }
                     }
                     Message::GetByCommitment {
                         commitment,
@@ -852,10 +857,10 @@ where
     }
 
     /// Handles a decoded shard received from the network.
-    fn handle_network_shard<Sr: Sender<PublicKey = P>>(
+    fn handle_network_shard<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
-        peer: P,
+        peer: N,
         shard: Shard<B, C, H>,
     ) {
         self.metrics.shards_received.get_or_create_by(&peer).inc();
@@ -869,8 +874,8 @@ where
             && record.reconstruction().is_some()
         {
             let round = record.round();
-            let Some(scheme) = self.scheme_provider.scheme(round.epoch()) else {
-                debug!(%commitment, "no scheme for epoch, ignoring shard");
+            let Some(verifier) = self.verifier_provider.verifier(round.epoch()) else {
+                debug!(%commitment, "no verifier for epoch, ignoring shard");
                 return;
             };
             let state = self
@@ -881,7 +886,7 @@ where
             let progressed = state.on_network_shard(
                 peer,
                 shard,
-                scheme.as_ref(),
+                verifier.as_ref(),
                 &mut self.blocker,
                 &self.strategy,
             );
@@ -906,8 +911,8 @@ where
                 .reconstruction()
                 .is_some_and(|s| !s.is_assigned_shard_verified())
                 && self
-                    .scheme_provider
-                    .scheme(record.round().epoch())
+                    .verifier_provider
+                    .verifier(record.round().epoch())
                     .is_some_and(|scheme| scheme.me().is_some());
         }
         true
@@ -947,7 +952,27 @@ where
         let job = self.strategy.spawn(len, move |strategy| {
             reconstruct(commitment, start, checked, pending, &cfg, &strategy)
         });
-        state.job = Some(self.jobs.push(job));
+        state.job = Some(ReconstructionJob {
+            _aborter: self.jobs.push(job),
+            recovery_waiters: Vec::new(),
+        });
+    }
+
+    /// Hold the recovery check only for the job that owns these shards.
+    /// An insufficient batch releases the check before the next job starts.
+    fn defer_recovery(
+        &mut self,
+        commitment: Commitment<B, C, H>,
+        round: Round,
+        recovery: oneshot::Sender<()>,
+    ) {
+        if let Some(record) = self.records.get_mut(&commitment)
+            && record.validate_epoch(round).is_ok()
+            && let Some(ReconstructionState::AwaitingQuorum(state)) = record.reconstruction_mut()
+            && let Some(job) = &mut state.job
+        {
+            job.recovery_waiters.push(recovery);
+        }
     }
 
     /// Applies a finished reconstruction job to the record that started it.
@@ -956,7 +981,7 @@ where
     /// reconstruction removes the record and closes its commitment-specific subscriptions. With
     /// too few valid shards, the checked shards return to the record and another job starts once
     /// enough shards are available.
-    fn complete(&mut self, reconstructed: Reconstructed<P, B, C, H>) {
+    fn complete(&mut self, reconstructed: Reconstructed<N, B, C, H>) {
         let Reconstructed {
             commitment,
             start,
@@ -1033,7 +1058,7 @@ where
     /// A commitment that already has a record only records the observation. A reconstructing
     /// record ingested its buffered shards when it was created and handles later ones on
     /// arrival, and a cached block needs no buffered shard.
-    fn handle_gather<Sr: Sender<PublicKey = P>>(
+    fn handle_gather<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         commitment: Commitment<B, C, H>,
@@ -1050,8 +1075,8 @@ where
             }
             return;
         }
-        let Some(scheme) = self.scheme_provider.scheme(round.epoch()) else {
-            warn!(%commitment, "no scheme for epoch, ignoring gather call");
+        let Some(verifier) = self.verifier_provider.verifier(round.epoch()) else {
+            warn!(%commitment, "no verifier for epoch, ignoring gather call");
             return;
         };
 
@@ -1065,14 +1090,14 @@ where
             return;
         }
         self.insert_reconstruction_record(commitment, round, ReconstructionState::new());
-        let buffered_progress = self.ingest_buffered_shards(commitment, scheme.as_ref());
+        let buffered_progress = self.ingest_buffered_shards(commitment, verifier.as_ref());
         if buffered_progress {
             self.try_advance(sender, commitment);
         }
     }
 
     /// Buffer a shard from a peer until consensus reports its commitment.
-    fn buffer_peer_shard(&mut self, peer: P, shard: Shard<B, C, H>) {
+    fn buffer_peer_shard(&mut self, peer: N, shard: Shard<B, C, H>) {
         if self.primary_peers.position(&peer).is_none() {
             debug!(
                 ?peer,
@@ -1087,7 +1112,7 @@ where
         queue.push_back(shard);
     }
 
-    fn update_primary_peers(&mut self, peers: Set<P>) {
+    fn update_primary_peers(&mut self, peers: Set<N>) {
         self.peer_buffers
             .retain(|peer, _| peers.position(peer).is_some());
         self.primary_peers = peers;
@@ -1095,11 +1120,11 @@ where
 
     /// Ingest every shard buffered for a commitment into its new reconstruction state.
     ///
-    /// `scheme` belongs to the record's epoch and classifies the shards.
+    /// `roster` belongs to the record's epoch and classifies the shards.
     fn ingest_buffered_shards(
         &mut self,
         commitment: Commitment<B, C, H>,
-        scheme: &S::Scheme,
+        roster: &S::Verifier,
     ) -> bool {
         let mut buffered = Vec::new();
         for (peer, queue) in self.peer_buffers.iter_mut() {
@@ -1124,7 +1149,7 @@ where
         let mut progressed = false;
         for (peer, shard) in buffered {
             progressed |=
-                state.on_network_shard(peer, shard, scheme, &mut self.blocker, &self.strategy);
+                state.on_network_shard(peer, shard, roster, &mut self.blocker, &self.strategy);
         }
         progressed
     }
@@ -1134,7 +1159,7 @@ where
         &mut self,
         commitment: Commitment<B, C, H>,
         round: Round,
-        reconstruction: ReconstructionState<P, B, C, H>,
+        reconstruction: ReconstructionState<N, B, C, H>,
     ) {
         let Entry::Vacant(entry) = self.records.entry(commitment) else {
             unreachable!("the commitment must have no record");
@@ -1213,7 +1238,7 @@ where
     ///
     /// - Participants receive the shard matching their participant index.
     /// - Non-participants in aggregate membership receive the leader's shard.
-    fn disperse_shards<Sr: Sender<PublicKey = P>>(
+    fn disperse_shards<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         round: Round,
@@ -1233,12 +1258,12 @@ where
             return;
         }
 
-        let Some(scheme) = self.scheme_provider.scheme(round.epoch()) else {
-            warn!(%commitment, "no scheme available, cannot disperse shards");
+        let Some(verifier) = self.verifier_provider.verifier(round.epoch()) else {
+            warn!(%commitment, "no verifier available, cannot disperse shards");
             return;
         };
-        let participants = scheme.participants();
-        let Some(my_index) = scheme.me().map(|m| Widen::widen(m.index().get())) else {
+        let participants = verifier.participants();
+        let Some(my_index) = verifier.me().map(|m| Widen::widen(m.index().get())) else {
             warn!(
                 %commitment,
                 "cannot disperse shards: local proposer is not a participant"
@@ -1281,7 +1306,7 @@ where
         }
 
         // Send the leader's shard to peers in aggregate membership who are not participants.
-        let non_participants: Vec<P> = self
+        let non_participants: Vec<N> = self
             .aggregate_peers
             .iter()
             .filter(|peer| participants.index(peer).is_none())
@@ -1306,35 +1331,26 @@ where
         debug!(?commitment, "dispersed shards");
     }
 
-    /// Gossips a validated [`Shard`] using [`commonware_p2p::Recipients::All`].
-    fn broadcast_shard<Sr: Sender<PublicKey = P>>(
-        &mut self,
-        sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
-        shard: Shard<B, C, H>,
-    ) {
-        let commitment = shard.commitment();
-        let peers = sender.send(Recipients::All, shard, true);
-        debug!(
-            ?commitment,
-            peers = peers.len(),
-            "broadcasted shard to all peers"
-        );
-    }
-
     /// Broadcasts any pending validated shard and starts reconstruction when enough shards
     /// are available.
-    fn try_advance<Sr: Sender<PublicKey = P>>(
+    fn try_advance<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         commitment: Commitment<B, C, H>,
     ) {
-        if let Some(shard) = self
+        if let Some((source, shard)) = self
             .records
             .get_mut(&commitment)
             .and_then(CommitmentRecord::reconstruction_mut)
             .and_then(ReconstructionState::take_pending_relay)
         {
-            self.broadcast_shard(sender, shard);
+            // Any participant may have supplied this shard, even when the leader
+            // proposed a different commitment in the same round.
+            if let Ok(checked) = sender.check(Recipients::AllBut(source))
+                && checked.send(shard, true).accepted()
+            {
+                debug!(?commitment, "relayed assigned shard");
+            }
             self.notify_assigned_shard_verified_subscribers(commitment);
         }
         self.try_reconstruct(commitment);
@@ -1436,9 +1452,9 @@ where
 }
 
 /// Erasure coded block reconstruction state machine.
-enum ReconstructionState<P, B, C, H>
+enum ReconstructionState<N, B, C, H>
 where
-    P: PublicKey,
+    N: Array,
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
@@ -1446,9 +1462,9 @@ where
     /// Stage 1: accumulate shards. The shard for our assigned index is verified
     /// immediately. Other shards are buffered, and reconstruction jobs verify those
     /// that decoding needs.
-    AwaitingQuorum(AwaitingQuorumState<P, B, C, H>),
+    AwaitingQuorum(AwaitingQuorumState<N, B, C, H>),
     /// Stage 2: the block is cached. Only the assigned shard is still accepted.
-    Ready(ReadyState<B, C, H>),
+    Ready(ReadyState<N, B, C, H>),
 }
 
 /// A coding shard paired with its participant index.
@@ -1464,14 +1480,14 @@ struct SizedShard<C: CodingScheme> {
 }
 
 /// State shared across all reconstruction phases.
-struct CommonState<B, C, H>
+struct CommonState<N, B, C, H>
 where
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
 {
-    /// Our verified assigned shard, until it is relayed to peers.
-    pending_relay: Option<Shard<B, C, H>>,
+    /// The validated shard and its authenticated source, held until relay.
+    pending_relay: Option<(N, Shard<B, C, H>)>,
     /// Whether the shard for our assigned index has been verified.
     assigned_shard_verified: bool,
 }
@@ -1481,37 +1497,45 @@ where
 /// Sender-indexed shards are buffered until enough are available to attempt
 /// batch validation. A participant's assigned shard is verified eagerly via
 /// `C::check`, regardless of which participant delivered it.
-struct AwaitingQuorumState<P, B, C, H>
+struct AwaitingQuorumState<N, B, C, H>
 where
-    P: PublicKey,
+    N: Array,
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
 {
-    common: CommonState<B, C, H>,
+    common: CommonState<N, B, C, H>,
     /// Raw shard data received per index, retained for equivocation detection.
     received_shards: BTreeMap<u16, C::Shard>,
     /// Shards that have been verified and are ready to contribute to reconstruction.
     checked_shards: Vec<SizedShard<C>>,
     /// Shards pending batch validation, keyed by sender.
-    pending_shards: BTreeMap<P, IndexedShard<C>>,
+    pending_shards: BTreeMap<N, IndexedShard<C>>,
     /// The in-flight reconstruction job. Dropping it discards the job's result.
-    job: Option<Aborter>,
+    job: Option<ReconstructionJob>,
+}
+
+struct ReconstructionJob {
+    /// Evicting the record or caching a proposal discards the job's result.
+    _aborter: Aborter,
+    /// Certification and children can all wait on the same decode. Dropping the
+    /// job releases every caller to recheck local availability independently.
+    recovery_waiters: Vec<oneshot::Sender<()>>,
 }
 
 /// Phase data for `ReconstructionState::Ready`.
 ///
 /// The block is cached and no shards are retained. Only the assigned shard is still accepted.
-struct ReadyState<B, C, H>
+struct ReadyState<N, B, C, H>
 where
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
 {
-    common: CommonState<B, C, H>,
+    common: CommonState<N, B, C, H>,
 }
 
-impl<B, C, H> CommonState<B, C, H>
+impl<N, B, C, H> CommonState<N, B, C, H>
 where
     B: Digestible,
     C: CodingScheme,
@@ -1526,9 +1550,9 @@ where
     }
 }
 
-impl<P, B, C, H> ReconstructionState<P, B, C, H>
+impl<N, B, C, H> ReconstructionState<N, B, C, H>
 where
-    P: PublicKey,
+    N: Array,
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
@@ -1556,7 +1580,7 @@ where
     }
 
     /// Access common state shared across all phases.
-    const fn common(&self) -> &CommonState<B, C, H> {
+    const fn common(&self) -> &CommonState<N, B, C, H> {
         match self {
             Self::AwaitingQuorum(state) => &state.common,
             Self::Ready(state) => &state.common,
@@ -1564,7 +1588,7 @@ where
     }
 
     /// Mutably access common state shared across all phases.
-    const fn common_mut(&mut self) -> &mut CommonState<B, C, H> {
+    const fn common_mut(&mut self) -> &mut CommonState<N, B, C, H> {
         match self {
             Self::AwaitingQuorum(state) => &mut state.common,
             Self::Ready(state) => &mut state.common,
@@ -1580,7 +1604,7 @@ where
     ///
     /// Returns [`None`] if the assigned shard hasn't been verified yet or was
     /// already taken.
-    const fn take_pending_relay(&mut self) -> Option<Shard<B, C, H>> {
+    const fn take_pending_relay(&mut self) -> Option<(N, Shard<B, C, H>)> {
         self.common_mut().pending_relay.take()
     }
 
@@ -1591,10 +1615,10 @@ where
     /// success.
     fn verify_assigned_shard(
         &mut self,
-        sender: P,
+        sender: N,
         commitment: Commitment<B, C, H>,
         shard: IndexedShard<C>,
-        blocker: &mut impl Blocker<PublicKey = P>,
+        blocker: &mut impl Blocker<Name = N>,
         strategy: &impl Strategy,
     ) -> bool {
         let Ok(checked) = C::check(
@@ -1610,7 +1634,10 @@ where
 
         let common = self.common_mut();
         common.assigned_shard_verified = true;
-        common.pending_relay = Some(Shard::new(commitment, shard.index, shard.data.clone()));
+        common.pending_relay = Some((
+            sender,
+            Shard::new(commitment, shard.index, shard.data.clone()),
+        ));
         if let Self::AwaitingQuorum(state) = self {
             state.checked_shards.push(SizedShard {
                 shard: checked,
@@ -1634,7 +1661,7 @@ where
     /// - MUST be sent by a participant in the current epoch. Non-participant
     ///   senders are blocked.
     /// - Any participant may deliver the shard at the local node's index when
-    ///   the local scheme reports its membership.
+    ///   the local roster reports its membership.
     /// - Other shards MUST match the sender's participant index. Any other
     ///   shard index results in blocking.
     /// - Each shard index may only contribute ONE shard per commitment.
@@ -1661,19 +1688,19 @@ where
     /// - Before a reconstruction state exists, shards are buffered at the
     ///   engine level in bounded per-peer queues until [`Mailbox::gather`]
     ///   creates state for this commitment.
-    fn on_network_shard<Sch, X>(
+    fn on_network_shard<R, X>(
         &mut self,
-        sender: P,
+        sender: N,
         shard: Shard<B, C, H>,
-        scheme: &Sch,
+        roster: &R,
         blocker: &mut X,
         strategy: &impl Strategy,
     ) -> bool
     where
-        Sch: CertificateScheme<PublicKey = P>,
-        X: Blocker<PublicKey = P>,
+        R: Roster<Name = N>,
+        X: Blocker<Name = N>,
     {
-        let Some(sender_index) = scheme.participants().index(&sender) else {
+        let Some(sender_index) = roster.participants().index(&sender) else {
             commonware_p2p::block!(blocker, sender, "shard sent by non-participant");
             return false;
         };
@@ -1690,7 +1717,7 @@ where
             .get()
             .try_into()
             .expect("participant index impossibly out of bounds");
-        let assigned_index: Option<u16> = scheme.me().map(|m| {
+        let assigned_index: Option<u16> = roster.me().map(|m| {
             m.index()
                 .get()
                 .try_into()
@@ -1753,11 +1780,11 @@ mod tests {
         types::{Epoch, Height, View},
     };
     use bytes::Bytes;
-    use commonware_codec::{Encode, FixedSize};
+    use commonware_codec::{Encode, FixedSize, Read};
     use commonware_coding::{Config as CodingConfig, ReedSolomon};
     use commonware_cryptography::{
         Committable, Digest, Sha256, Signer,
-        certificate::{Membership, Scoped, Subject},
+        certificate::{Membership, Scoped, Subject, Verifier},
         ed25519::{PrivateKey, PublicKey},
         impl_certificate_ed25519,
         sha256::Digest as Sha256Digest,
@@ -1770,8 +1797,11 @@ mod tests {
     use commonware_parallel::{Rayon, Sequential, mocks::Explorer, rayon::ThreadPoolBuilder};
     use commonware_runtime::{Quota, Runner, Supervisor as _, deterministic, utils::reschedule};
     use commonware_utils::{
-        N3f1, NZU16, NZU32, NZUsize, Participant, channel::oneshot::error::TryRecvError,
-        ordered::Set, probability, sync::Mutex,
+        N3f1, NZU16, NZU32, NZUsize, Participant,
+        channel::oneshot::error::TryRecvError,
+        ordered::{BiMap, Set},
+        probability,
+        sync::Mutex,
     };
     use futures::FutureExt as _;
     use std::{
@@ -1848,17 +1878,17 @@ mod tests {
     /// epochs with different participant sets.
     #[derive(Clone)]
     struct MultiEpochProvider {
-        schemes: BTreeMap<Epoch, Arc<Scheme>>,
+        schemes: BTreeMap<Epoch, Arc<Scheme<P>>>,
     }
 
     impl MultiEpochProvider {
-        fn single(scheme: Scheme) -> Self {
+        fn single(scheme: Scheme<P>) -> Self {
             let mut schemes = BTreeMap::new();
             schemes.insert(Epoch::zero(), Arc::new(scheme));
             Self { schemes }
         }
 
-        fn with_epoch(mut self, epoch: Epoch, scheme: Scheme) -> Self {
+        fn with_epoch(mut self, epoch: Epoch, scheme: Scheme<P>) -> Self {
             self.schemes.insert(epoch, Arc::new(scheme));
             self
         }
@@ -1866,10 +1896,16 @@ mod tests {
 
     impl Provider for MultiEpochProvider {
         type Scope = Epoch;
-        type Scheme = Scheme;
+        type Verifier = Scheme<P>;
 
-        fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
-            self.schemes.get(&scope).cloned().map(Scoped::scheme)
+        fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme<P>>> {
+            self.schemes.get(&scope).cloned().map(Scoped::full)
+        }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
+            Scheme::<P>::certificate_codec_config_unbounded()
         }
     }
 
@@ -1877,12 +1913,12 @@ mod tests {
     /// of successful scope lookups.
     #[derive(Clone)]
     struct ChurningProvider {
-        scheme: Arc<Scheme>,
+        scheme: Arc<Scheme<P>>,
         remaining_successes: Arc<AtomicIsize>,
     }
 
     impl ChurningProvider {
-        fn new(scheme: Scheme, successes: isize) -> Self {
+        fn new(scheme: Scheme<P>, successes: isize) -> Self {
             Self {
                 scheme: Arc::new(scheme),
                 remaining_successes: Arc::new(AtomicIsize::new(successes)),
@@ -1892,16 +1928,22 @@ mod tests {
 
     impl Provider for ChurningProvider {
         type Scope = Epoch;
-        type Scheme = Scheme;
+        type Verifier = Scheme<P>;
 
-        fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
+        fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme<P>>> {
             if scope != Epoch::zero() {
                 return None;
             }
             if self.remaining_successes.fetch_sub(1, Ordering::AcqRel) <= 0 {
                 return None;
             }
-            Some(Scoped::scheme(Arc::clone(&self.scheme)))
+            Some(Scoped::full(Arc::clone(&self.scheme)))
+        }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
+            Scheme::<P>::certificate_codec_config_unbounded()
         }
     }
 
@@ -2100,7 +2142,7 @@ mod tests {
             reduce_op: RD,
         ) -> R
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             INIT: Fn() -> T + Send + Sync,
             T: Send,
             R: Send,
@@ -2119,7 +2161,7 @@ mod tests {
             reduce_op: RD,
         ) -> Result<R, E>
         where
-            I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+            I: IntoIterator<Item: Send>,
             R: Send,
             E: Send,
             ID: Fn() -> R + Send + Sync,
@@ -2238,7 +2280,7 @@ mod tests {
                 private_keys.sort_by_key(|s| s.public_key());
                 let peer_keys: Vec<P> = private_keys.iter().map(|c| c.public_key()).collect();
 
-                let participants: Set<P> = Set::from_iter_dedup(peer_keys.clone());
+                let participants = BiMap::from(Set::from_iter_dedup(peer_keys.clone()));
 
                 let mut np_private_keys = (0..self.num_secondary_peers)
                     .map(|i| PrivateKey::from_seed((self.num_primary_peers + i) as u64))
@@ -2307,7 +2349,7 @@ mod tests {
                         )
                         .expect("signer scheme must be created")
                     };
-                    let mut scheme_provider = MultiEpochProvider::single(scheme);
+                    let mut verifier_provider = MultiEpochProvider::single(scheme);
                     for epoch in self.additional_scheme_epochs.iter().copied() {
                         let scheme = Scheme::signer(
                             SCHEME_NAMESPACE,
@@ -2315,11 +2357,11 @@ mod tests {
                             private_keys[idx].clone(),
                         )
                         .expect("signer scheme must be created");
-                        scheme_provider = scheme_provider.with_epoch(epoch, scheme);
+                        verifier_provider = verifier_provider.with_epoch(epoch, scheme);
                     }
 
                     let config = Config {
-                        scheme_provider,
+                        verifier_provider,
                         blocker: control,
                         block_codec_config: (),
                         strategy: STRATEGY,
@@ -2352,16 +2394,16 @@ mod tests {
                         .with_attribute("index", idx);
 
                     let scheme = Scheme::verifier(SCHEME_NAMESPACE, participants.clone());
-                    let mut scheme_provider = MultiEpochProvider::single(scheme);
+                    let mut verifier_provider = MultiEpochProvider::single(scheme);
                     for epoch in self.additional_scheme_epochs.iter().copied() {
-                        scheme_provider = scheme_provider.with_epoch(
+                        verifier_provider = verifier_provider.with_epoch(
                             epoch,
                             Scheme::verifier(SCHEME_NAMESPACE, participants.clone()),
                         );
                     }
 
                     let config = Config {
-                        scheme_provider,
+                        verifier_provider,
                         blocker: control,
                         block_codec_config: (),
                         strategy: STRATEGY,
@@ -2410,8 +2452,12 @@ mod tests {
     ) {
         let participants: Set<P> =
             Set::from_iter_dedup(private_keys.iter().map(|key| key.public_key()));
-        let scheme = Scheme::signer(SCHEME_NAMESPACE, participants, private_keys[index].clone())
-            .expect("signer scheme must be created");
+        let scheme = Scheme::signer(
+            SCHEME_NAMESPACE,
+            BiMap::from(participants),
+            private_keys[index].clone(),
+        )
+        .expect("signer scheme must be created");
         unstarted_with(
             context,
             oracle,
@@ -2429,7 +2475,7 @@ mod tests {
         context: &deterministic::Context,
         oracle: &O,
         key: P,
-        scheme: Scheme,
+        scheme: Scheme<P>,
         records: NonZeroUsize,
         strategy: T,
     ) -> (
@@ -2443,7 +2489,7 @@ mod tests {
             .await
             .expect("registration should succeed");
         let config: Config<_, _, _, _, _, _> = Config {
-            scheme_provider: MultiEpochProvider::single(scheme),
+            verifier_provider: MultiEpochProvider::single(scheme),
             blocker: control,
             block_codec_config: (),
             strategy,
@@ -2996,6 +3042,50 @@ mod tests {
 
     /// A local proposal from a round the full window declines still delivers each participant
     /// its shard and resolves the proposer's subscriptions without retaining the block.
+    /// A round of an epoch the provider names no verifier for is ignored: the proposer caches
+    /// and sends nothing, and a gather call creates no record. The same block in a round of a
+    /// known epoch then reaches every peer.
+    #[test_traced]
+    fn test_round_of_unknown_epoch_is_ignored() {
+        let fixture = Fixture::<C>::default();
+        fixture.start(
+            |config, context, oracle, mut peers, _, coding_config| async move {
+                let inner = B::new(Sha256Digest::EMPTY, Height::new(1), 100);
+                let coded_block = encode_block::<B, C, H>(inner, coding_config);
+                let commitment = coded_block.commitment();
+
+                // The provider of the fixture names epoch 0 only.
+                let unknown = Round::new(Epoch::new(1), View::new(1));
+                peers[0].mailbox.disperse(unknown, coded_block.clone());
+                for peer in peers[1..].iter_mut() {
+                    peer.mailbox.gather(commitment, unknown);
+                }
+                context.sleep(config.link.latency * 2).await;
+                for peer in peers.iter_mut() {
+                    assert!(peer.mailbox.get(commitment).await.is_none());
+                }
+
+                // A round of epoch 0 disperses and reconstructs the block.
+                let known = Round::new(Epoch::zero(), View::new(1));
+                peers[0].mailbox.disperse(known, coded_block);
+                for peer in peers[1..].iter_mut() {
+                    peer.mailbox.gather(commitment, known);
+                }
+                for peer in peers.iter_mut() {
+                    peer.mailbox
+                        .subscribe_assigned_shard_verified(commitment)
+                        .await
+                        .expect("shard subscription should complete");
+                }
+                context.sleep(config.link.latency).await;
+                for peer in peers.iter_mut() {
+                    assert!(peer.mailbox.get(commitment).await.is_some());
+                }
+                assert!(oracle.blocked().await.unwrap().is_empty());
+            },
+        );
+    }
+
     #[test_traced]
     fn test_declined_proposal_still_dispersed() {
         let fixture = Fixture::<C> {
@@ -3242,14 +3332,14 @@ mod tests {
             let (mut engine, mut sender) =
                 unstarted(&context, &oracle, &private_keys, 0, NZUsize!(16), STRATEGY).await;
 
-            // Peer 1 observes the engine's gossip.
+            // Peer 2 observes the engine's gossip.
             let (_, mut observer) = oracle
-                .control(peer_keys[1].clone())
+                .control(peer_keys[2].clone())
                 .register(0, TEST_QUOTA)
                 .await
                 .expect("registration should succeed");
             oracle
-                .add_link(peer_keys[0].clone(), peer_keys[1].clone(), DEFAULT_LINK)
+                .add_link(peer_keys[0].clone(), peer_keys[2].clone(), DEFAULT_LINK)
                 .await
                 .expect("link should be added");
             oracle.manager().track(0, participants.clone());
@@ -3344,8 +3434,9 @@ mod tests {
         record_verifies_assigned_shard(true, false);
     }
 
+    /// The relay excludes the sender of each verified shard, even across conflicting proposals.
     fn record_verifies_assigned_shard(member: bool, early: bool) {
-        let executor = deterministic::Runner::default();
+        let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|context| async move {
             let (network, oracle) = simulated::Network::<deterministic::Context, P>::new(
                 context.child("network"),
@@ -3363,9 +3454,13 @@ mod tests {
             // Install the member's scheme before the engine handles any message, so every
             // handler observes the same role.
             if member {
-                engine.scheme_provider = MultiEpochProvider::single(
-                    Scheme::member(SCHEME_NAMESPACE, participants.clone(), &peer_keys[0])
-                        .expect("local key must be a participant"),
+                engine.verifier_provider = MultiEpochProvider::single(
+                    Scheme::member(
+                        SCHEME_NAMESPACE,
+                        BiMap::from(participants.clone()),
+                        &peer_keys[0],
+                    )
+                    .expect("local key must be a participant"),
                 );
             }
             let index = participants
@@ -3377,21 +3472,28 @@ mod tests {
                 Membership::Signer(index)
             };
             let scheme = engine
-                .scheme_provider
-                .scheme(Epoch::zero())
+                .verifier_provider
+                .verifier(Epoch::zero())
                 .expect("epoch zero scheme must exist");
             assert_eq!(scheme.me(), Some(role));
 
-            // Peer 1 observes the engine's gossip.
-            let (_, mut observer) = oracle
+            // Both senders can receive gossip, so a missing echo tests the relay filter.
+            let (_, mut source) = oracle
                 .control(peer_keys[1].clone())
                 .register(0, TEST_QUOTA)
                 .await
-                .expect("registration should succeed");
-            oracle
-                .add_link(peer_keys[0].clone(), peer_keys[1].clone(), DEFAULT_LINK)
+                .unwrap();
+            let (_, mut observer) = oracle
+                .control(peer_keys[2].clone())
+                .register(0, TEST_QUOTA)
                 .await
-                .expect("link should be added");
+                .unwrap();
+            for peer in &peer_keys[1..=2] {
+                oracle
+                    .add_link(peer_keys[0].clone(), peer.clone(), DEFAULT_LINK)
+                    .await
+                    .unwrap();
+            }
             oracle.manager().track(0, participants.clone());
             context.sleep(Duration::from_millis(10)).await;
 
@@ -3449,16 +3551,36 @@ mod tests {
                 assert!(matches!(verified.try_recv(), Ok(())));
             }
 
-            // The assigned shard is gossiped once. A repeated gather call and a duplicate delivery
-            // gossip nothing more.
+            // Only the observer gets the shard. Allow two link delays for any duplicate or echo.
             let (from, gossip) = observer.recv().await.expect("gossip must arrive");
             assert_eq!(from, peer_keys[0]);
             assert_eq!(gossip.as_ref(), assigned.encode().as_ref());
             engine.handle_gather(&mut sender, commitment, round);
             engine.handle_network_shard(&mut sender, proposer, assigned);
             select! {
+                _ = source.recv() => panic!("the shard was sent back to its source"),
                 _ = observer.recv() => panic!("the assigned shard must be gossiped once"),
-                _ = context.sleep(Duration::from_millis(100)) => {},
+                _ = context.sleep(DEFAULT_LINK.latency * 2) => {},
+            }
+
+            // A different peer supplies the assigned shard for another commitment
+            // in this round. The first peer must receive this one.
+            let other = encode_block::<B, C, H>(
+                B::new(Sha256Digest::EMPTY, Height::new(1), 101),
+                coding_config,
+            );
+            let second = other.shard(0).unwrap();
+            engine.handle_gather(&mut sender, other.commitment(), round);
+            engine.handle_network_shard(&mut sender, peer_keys[2].clone(), second.clone());
+            let (from, gossip) = source
+                .recv()
+                .await
+                .expect("the other commitment must arrive");
+            assert_eq!(from, peer_keys[0]);
+            assert_eq!(gossip.as_ref(), second.encode().as_ref());
+            select! {
+                _ = observer.recv() => panic!("the second shard was echoed to its source"),
+                _ = context.sleep(DEFAULT_LINK.latency * 2) => {},
             }
             assert!(oracle.blocked().await.unwrap().is_empty());
         });
@@ -3557,14 +3679,14 @@ mod tests {
             let (mut engine, mut sender) =
                 unstarted(&context, &oracle, &private_keys, 0, NZUsize!(16), STRATEGY).await;
 
-            // Peer 1 observes the engine's gossip.
+            // Peer 2 observes the engine's gossip.
             let (_, mut observer) = oracle
-                .control(peer_keys[1].clone())
+                .control(peer_keys[2].clone())
                 .register(0, TEST_QUOTA)
                 .await
                 .expect("the observer channel must register");
             oracle
-                .add_link(peer_keys[0].clone(), peer_keys[1].clone(), DEFAULT_LINK)
+                .add_link(peer_keys[0].clone(), peer_keys[2].clone(), DEFAULT_LINK)
                 .await
                 .expect("the observer link must be added");
             oracle.manager().track(0, participants.clone());
@@ -5854,17 +5976,23 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             // Set up the receiver's engine with a multi-epoch provider.
-            let scheme_epoch0 =
-                Scheme::signer(SCHEME_NAMESPACE, epoch0_set.clone(), receiver_key.clone())
-                    .expect("signer scheme must be created");
-            let scheme_epoch1 =
-                Scheme::signer(SCHEME_NAMESPACE, epoch1_set.clone(), receiver_key.clone())
-                    .expect("signer scheme must be created");
-            let scheme_provider =
+            let scheme_epoch0 = Scheme::signer(
+                SCHEME_NAMESPACE,
+                BiMap::from(epoch0_set.clone()),
+                receiver_key.clone(),
+            )
+            .expect("signer scheme must be created");
+            let scheme_epoch1 = Scheme::signer(
+                SCHEME_NAMESPACE,
+                BiMap::from(epoch1_set.clone()),
+                receiver_key.clone(),
+            )
+            .expect("signer scheme must be created");
+            let verifier_provider =
                 MultiEpochProvider::single(scheme_epoch0).with_epoch(Epoch::new(1), scheme_epoch1);
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider,
+                verifier_provider,
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -5979,7 +6107,7 @@ mod tests {
 
             let broadcaster_scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[broadcaster_idx].clone(),
             )
             .expect("signer scheme must be created");
@@ -5988,7 +6116,7 @@ mod tests {
             // second. Any additional lookup for epoch 0 churns to `None`.
             let broadcaster_provider = ChurningProvider::new(broadcaster_scheme, 2);
             let broadcaster_config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: broadcaster_provider,
+                verifier_provider: broadcaster_provider,
                 blocker: broadcaster_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -6003,12 +6131,12 @@ mod tests {
 
             let receiver_scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[receiver_idx].clone(),
             )
             .expect("signer scheme must be created");
             let receiver_config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(receiver_scheme),
+                verifier_provider: MultiEpochProvider::single(receiver_scheme),
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -6108,12 +6236,12 @@ mod tests {
                 .expect("receiver should be registered");
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[2].clone(),
             )
             .expect("signer scheme must be created");
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme),
+                verifier_provider: MultiEpochProvider::single(scheme),
                 blocker: control,
                 block_codec_config: (),
                 strategy: Explorer::parallel(
@@ -6150,17 +6278,37 @@ mod tests {
                 release: release_rx,
                 engine: thread::current().id(),
             });
+            let round = |view| Round::new(Epoch::zero(), View::new(view));
             let a = make_block(1);
-            mailbox.gather(a.commitment(), Round::new(Epoch::zero(), View::new(1)));
+            mailbox.gather(a.commitment(), round(1));
             send(&mut senders, &a, 0, 2);
             send(&mut senders, &a, 1, 1);
             while started.try_recv().is_err() {
                 reschedule().await;
             }
 
-            // The engine verifies the receiver's shard of B while A's decode holds.
+            // Only A has a decode in progress. B needs recovery without waiting for shards.
+            let mut decoding =
+                mailbox.gather_for_recovery(a.commitment(), round(1), a.commitment());
             let b = make_block(2);
-            mailbox.gather(b.commitment(), Round::new(Epoch::zero(), View::new(2)));
+            let mut parent = mailbox.gather_for_recovery(b.commitment(), round(2), a.commitment());
+            let missing = mailbox.gather_for_recovery(b.commitment(), round(2), b.commitment());
+            assert!(missing.await.is_err());
+
+            // A competing parent with the same digest has no job of its own.
+            let other = Commitment::from((
+                a.digest(),
+                b.commitment().root(),
+                a.commitment().context(),
+                coding_config,
+            ));
+            assert_ne!(other, a.commitment());
+            let conflict = mailbox.gather_for_recovery(b.commitment(), round(2), other);
+            assert!(conflict.await.is_err());
+            assert!(matches!(decoding.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(parent.try_recv(), Err(TryRecvError::Empty)));
+
+            // The engine verifies the receiver's shard of B while A's decode holds.
             let mut verified = mailbox.subscribe_assigned_shard_verified(b.commitment());
             send(&mut senders, &b, 0, 2);
             while verified.try_recv().is_err() {
@@ -6168,11 +6316,14 @@ mod tests {
             }
             assert!(mailbox.get(a.commitment()).await.is_none());
 
-            // Releasing the decode reconstructs A.
+            // Keep the deterministic runner moving while the Rayon worker finishes.
+            // The first lookup after the recovery check wakes must find A.
             release.send(()).unwrap();
-            while mailbox.get(a.commitment()).await.is_none() {
+            while matches!(decoding.try_recv(), Err(TryRecvError::Empty)) {
                 reschedule().await;
             }
+            assert!(mailbox.get(a.commitment()).await.is_some());
+            assert!(matches!(parent.try_recv(), Err(TryRecvError::Closed)));
             assert!(oracle.blocked().await.unwrap().is_empty());
         });
     }
@@ -6195,12 +6346,12 @@ mod tests {
             let participants: Set<P> = Set::from_iter_dedup(peer_keys.clone());
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[0].clone(),
             )
             .expect("signer scheme must be created");
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme.clone()),
+                verifier_provider: MultiEpochProvider::single(scheme.clone()),
                 blocker: oracle.control(peer_keys[0].clone()),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -6239,6 +6390,11 @@ mod tests {
                 engine.try_reconstruct(commitment);
                 assert_eq!(engine.jobs.len(), 1, "{action}");
 
+                // Certification waits only while the record owns this job.
+                let (recovery, mut check) = oneshot::channel();
+                engine.defer_recovery(commitment, round, recovery);
+                assert!(matches!(check.try_recv(), Err(TryRecvError::Empty)));
+
                 // The record is evicted or cached before the job's result is applied.
                 match action {
                     "evicted" => engine.evict(commitment),
@@ -6250,7 +6406,8 @@ mod tests {
                     _ => unreachable!(),
                 }
 
-                // The job yields nothing, and the record keeps the state the action left.
+                // The discarded job releases recovery without changing the record.
+                assert!(matches!(check.try_recv(), Err(TryRecvError::Closed)));
                 assert!(
                     matches!(engine.jobs.next_completed().now_or_never(), Some(Err(_))),
                     "{action}"
@@ -6337,12 +6494,19 @@ mod tests {
             assert!(state.pending_shards.is_empty());
             assert!(state.job.is_some());
 
+            // A second attempt must not inherit the first attempt's wait.
+            let (recovery, mut check) = oneshot::channel();
+            let round = Round::new(Epoch::zero(), View::new(1));
+            engine.defer_recovery(commitment, round, recovery);
+            assert!(matches!(check.try_recv(), Err(TryRecvError::Empty)));
+
             // The job finds peer 2's shard invalid and returns peer 3's checked shard, which joins
             // the assigned shard. The two reach the minimum and start a job that rebuilds the
             // block.
             let reconstructed = finished(&mut engine).await;
             assert!(matches!(reconstructed.outcome, Outcome::Insufficient(_)));
             engine.complete(reconstructed);
+            assert!(matches!(check.try_recv(), Err(TryRecvError::Closed)));
             assert_blocked(&oracle, &peer_keys[0], &peer_keys[2]).await;
             assert_eq!(engine.jobs.len(), 1);
             let reconstructed = finished(&mut engine).await;
@@ -6869,8 +7033,7 @@ mod tests {
     fn test_withholding_leader_victim_reconstructs_via_gossip() {
         // A Byzantine leader withholds the shard destined for one participant.
         // That participant should still reconstruct the block from shards
-        // gossiped by other participants (sent via Recipients::All) without
-        // any backfill mechanism.
+        // gossiped by other participants without fetching it from a peer.
         let fixture = Fixture {
             num_primary_peers: 10,
             ..Default::default()
@@ -6898,7 +7061,7 @@ mod tests {
                 peers[0].mailbox.disperse(round, coded_block.clone());
 
                 // Inform all non-leader peers of the commitment so they validate
-                // and re-broadcast their shards via Recipients::All.
+                // and relay their shards to the other followers.
                 for peer in peers[1..].iter_mut() {
                     peer.mailbox.gather(commitment, round);
                 }
@@ -7138,7 +7301,7 @@ mod tests {
             let peer_keys: Vec<P> = private_keys.iter().map(|key| key.public_key()).collect();
             let participants: Set<P> = Set::from_iter_dedup(peer_keys.clone());
             let local = PrivateKey::from_seed(4).public_key();
-            let scheme = Scheme::verifier(SCHEME_NAMESPACE, participants.clone());
+            let scheme = Scheme::verifier(SCHEME_NAMESPACE, BiMap::from(participants.clone()));
             assert!(scheme.me().is_none());
             let (mut engine, mut sender) = unstarted_with(
                 &context,
@@ -7423,13 +7586,13 @@ mod tests {
 
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[receiver_idx].clone(),
             )
             .expect("signer scheme must be created");
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme),
+                verifier_provider: MultiEpochProvider::single(scheme),
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -7579,13 +7742,13 @@ mod tests {
             let receiver_control = oracle.control(receiver_pk);
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[0].clone(),
             )
             .expect("signer scheme must be created");
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme),
+                verifier_provider: MultiEpochProvider::single(scheme),
                 blocker: receiver_control,
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -7686,15 +7849,21 @@ mod tests {
             oracle.manager().track(0, epoch0_set.clone());
             context.sleep(Duration::from_millis(10)).await;
 
-            let scheme_epoch0 =
-                Scheme::signer(SCHEME_NAMESPACE, epoch0_set.clone(), receiver_key.clone())
-                    .expect("epoch 0 signer scheme must be created");
-            let scheme_epoch1 =
-                Scheme::signer(SCHEME_NAMESPACE, epoch1_set.clone(), receiver_key.clone())
-                    .expect("epoch 1 signer scheme must be created");
+            let scheme_epoch0 = Scheme::signer(
+                SCHEME_NAMESPACE,
+                BiMap::from(epoch0_set.clone()),
+                receiver_key.clone(),
+            )
+            .expect("epoch 0 signer scheme must be created");
+            let scheme_epoch1 = Scheme::signer(
+                SCHEME_NAMESPACE,
+                BiMap::from(epoch1_set.clone()),
+                receiver_key.clone(),
+            )
+            .expect("epoch 1 signer scheme must be created");
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme_epoch0)
+                verifier_provider: MultiEpochProvider::single(scheme_epoch0)
                     .with_epoch(Epoch::new(1), scheme_epoch1),
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
@@ -7829,13 +7998,13 @@ mod tests {
 
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[receiver_idx].clone(),
             )
             .expect("signer scheme must be created");
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme),
+                verifier_provider: MultiEpochProvider::single(scheme),
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,

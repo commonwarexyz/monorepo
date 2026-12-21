@@ -29,15 +29,17 @@ mod tests {
     use super::*;
     use crate::{
         journal::{
-            authenticated::Config as MerkleConfig, contiguous::variable::Config as JournalConfig,
+            Error as JournalError, authenticated::Config as MerkleConfig,
+            contiguous::variable::Config as JournalConfig,
         },
         merkle::{Family, mmb, mmr},
         qmdb::{
-            Error,
+            Error, ProofExt as _,
             immutable::tests::{self, immutable_tests},
         },
         translator::TwoCap,
     };
+    use commonware_codec::{Error as CodecError, RangeCfg};
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_macros::{boxed, test_traced};
     use commonware_parallel::Sequential;
@@ -52,6 +54,10 @@ mod tests {
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(9);
 
     fn config(suffix: &str) -> Config<TwoCap, ((), ()), Sequential> {
+        config_with_codec(suffix, ((), ()))
+    }
+
+    fn config_with_codec<C>(suffix: &str, codec_config: C) -> Config<TwoCap, C, Sequential> {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         super::BaseConfig {
             merkle: MerkleConfig {
@@ -64,7 +70,7 @@ mod tests {
                 partition: format!("log-{suffix}"),
                 items_per_section: NZU64!(5),
                 compression: None,
-                codec_config: ((), ()),
+                codec_config,
                 page_cache,
                 write_buffer: NZUsize!(1024),
                 replay_buffer: NZUsize!(1024),
@@ -73,6 +79,71 @@ mod tests {
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(2),
         }
+    }
+
+    #[rstest::rstest]
+    #[test_traced]
+    fn restart_decodes_configured_keys_only(
+        #[values(NZUsize!(1), NZUsize!(2))] tasks: NonZeroUsize,
+    ) {
+        type TestDb =
+            Db<mmr::Family, deterministic::Context, Vec<u8>, Vec<u8>, Sha256, TwoCap, Sequential>;
+
+        deterministic::Runner::default().start(|context| async move {
+            let limit = |max: usize| (RangeCfg::from(..=max), ());
+            let mut cfg = config_with_codec("keys", (limit(4), limit(64)));
+            cfg.init_concurrency = tasks;
+            let key = vec![1, 2, 3, 4];
+            let value = vec![7; 64];
+
+            // The index uses the key bytes without their encoded length prefix.
+            let db = TestDb::init(context.child("seed"), cfg.clone(), None)
+                .await
+                .unwrap();
+            let batch = db
+                .new_batch()
+                .set(key.clone(), value.clone())
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(batch).await.unwrap().sync().await.unwrap();
+            let root = db.root();
+            drop(db);
+
+            // Verify the rebuilt index and an operation proof against the original root.
+            let db = TestDb::init(context.child("valid"), cfg.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(db.root(), root);
+            assert_eq!(db.get(&key).await.unwrap(), Some(value));
+            let start = db.bounds().start;
+            let (proof, ops) = db.proof(start, NZU64!(3)).await.unwrap();
+            assert!(proof.verify::<Sha256, _>(start, &ops, &root));
+            drop(db);
+
+            // A value the decoder rejects stays in the root and fails only on lookup.
+            cfg.log.codec_config.1 = limit(0);
+            let db = TestDb::init(context.child("keys_only"), cfg.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(db.root(), root);
+            assert!(matches!(
+                db.get(&key).await,
+                Err(Error::Journal(JournalError::Codec(
+                    CodecError::InvalidLength(_)
+                )))
+            ));
+            drop(db);
+
+            // The key must pass the journal's decoder before it enters the index.
+            cfg.log.codec_config = (limit(3), limit(64));
+            assert!(matches!(
+                TestDb::init(context.child("reject_key"), cfg, None).await,
+                Err(Error::Journal(JournalError::Codec(
+                    CodecError::InvalidLength(_)
+                )))
+            ));
+        });
     }
 
     async fn open_db<F: Family>(

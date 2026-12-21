@@ -17,7 +17,6 @@ use futures::{
     future::{self, Either},
     stream,
 };
-use governor::clock::{Clock as GovernorClock, ReasonablyRealtime};
 use rand::{TryCryptoRng, TryRng};
 use std::{
     collections::VecDeque,
@@ -32,7 +31,33 @@ cfg_if::cfg_if! {
         use crate::utils::reschedule;
         use futures::poll;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{runtime::Builder, task::coop};
     }
+}
+
+/// Run a check with one unit of Tokio's cooperative budget left.
+/// A ready channel can spend this unit and leave the next ready channel yielding.
+///
+/// Call from outside Tokio, such as a synchronous test or the deterministic runtime.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn with_last_budget_unit<F: Future>(check: F) -> F::Output {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // Spend the budget except for the last permit, which restores itself on drop.
+            poll_fn(|cx| {
+                loop {
+                    let permit = std::task::ready!(coop::poll_proceed(cx));
+                    if !coop::has_budget_remaining() {
+                        return Poll::Ready(());
+                    }
+                    permit.made_progress();
+                }
+            })
+            .await;
+            check.await
+        })
 }
 
 /// In-memory storage with exclusive logical opens and durable snapshot inspection.
@@ -92,6 +117,7 @@ impl crate::Storage for Storage {
         let opened = self.opens.open(
             partition,
             name,
+            || {},
             self.inner.open_versioned(partition, name, versions),
         )?;
         Ok(opened.finish())
@@ -487,9 +513,8 @@ impl State {
     }
 }
 
-/// Forwards [Supervisor], [Clock], [GovernorClock], [ReasonablyRealtime],
-/// [Metrics], [TryRng], and [TryCryptoRng] to the wrapped context for test
-/// context wrappers with one extra field (named by the second argument).
+/// Forwards [Supervisor], [Clock], [Metrics], [TryRng], and [TryCryptoRng] to the wrapped
+/// context for test context wrappers with one extra field (named by the second argument).
 macro_rules! forward_context {
     ($wrapper:ident, $field:ident) => {
         impl<E: Supervisor> Supervisor for $wrapper<E> {
@@ -531,16 +556,6 @@ macro_rules! forward_context {
                 self.inner.sleep_until(deadline)
             }
         }
-
-        impl<E: Clock> GovernorClock for $wrapper<E> {
-            type Instant = std::time::SystemTime;
-
-            fn now(&self) -> Self::Instant {
-                self.current()
-            }
-        }
-
-        impl<E: Clock> ReasonablyRealtime for $wrapper<E> {}
 
         impl<E: Metrics> Metrics for $wrapper<E> {
             fn register<N: Into<String>, H: Into<String>, M: Metric>(

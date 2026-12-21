@@ -117,7 +117,7 @@ mod tests {
 
     impl crate::Relay for MockRelay {
         type Digest = Sha256Digest;
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Plan = Plan<PublicKey>;
 
         fn broadcast(&mut self, payload: Sha256Digest, plan: Self::Plan) -> Feedback {
@@ -366,14 +366,14 @@ mod tests {
     struct RecordingBlocker(Arc<Mutex<Vec<PublicKey>>>);
 
     impl commonware_p2p::Blocker for RecordingBlocker {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        fn block(&mut self, peer: Self::PublicKey) -> Feedback {
+        fn block(&mut self, peer: Self::Name) -> Feedback {
             self.0.lock().push(peer);
             Feedback::Ok
         }
 
-        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
             let (_, receiver) =
                 commonware_utils::channel::ring::channel(commonware_utils::NZUsize!(1));
             receiver
@@ -412,7 +412,7 @@ mod tests {
     /// Drives a quorum of network votes through a [Round] using `strategy`.
     async fn verify_and_construct<S, F>(mut fixture: F, strategy: impl Strategy)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -479,7 +479,7 @@ mod tests {
     /// certificates establish authority, and later votes cannot reopen certification.
     async fn certify_mixed_votes<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         for kind in [Kind::Notarization, Kind::Nullification, Kind::Finalization] {
@@ -577,7 +577,7 @@ mod tests {
     /// trigger another fallback, and a valid replacement completes the quorum.
     async fn optimistic_assembly_fallback<S, F>(mut fixture: F, valid_quorum: bool)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         for kind in [Kind::Notarization, Kind::Nullification, Kind::Finalization] {
@@ -845,7 +845,7 @@ mod tests {
     /// before a leader update arrives.
     async fn constructed_quorum_without_leader<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1875,15 +1875,15 @@ mod tests {
     struct BufferedFinalization {
         oracle: Oracle<PublicKey, deterministic::Context>,
         participants: Vec<PublicKey>,
-        schemes: Vec<ed25519::Scheme>,
+        schemes: Vec<ed25519::Scheme<PublicKey>>,
         /// Vote-channel senders per participant (`None` for the local node).
         participant_senders: Vec<Option<Sender<PublicKey, deterministic::Context>>>,
         me: PublicKey,
         proposal: Proposal<Sha256Digest>,
         quorum: usize,
-        voter_receiver: mailbox::Receiver<voter::Message<ed25519::Scheme, Sha256Digest>>,
+        voter_receiver: mailbox::Receiver<voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         /// Keeps the batcher's mailbox open for the life of the test.
-        _batcher_mailbox: Mailbox<ed25519::Scheme, Sha256Digest>,
+        _batcher_mailbox: Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
         /// Keeps the local node's registered channels open.
         _local_senders: (
             Sender<PublicKey, deterministic::Context>,
@@ -1921,7 +1921,7 @@ mod tests {
         );
         let (batcher, mut batcher_mailbox) = Actor::new(context.child("actor"), batcher_cfg);
         let (voter_sender, voter_receiver) = mailbox::new::<
-            voter::Message<ed25519::Scheme, Sha256Digest>,
+            voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
         >(context.child("mailbox"), NZUsize!(1024));
         let voter_mailbox = voter::Mailbox::new(voter_sender);
 
@@ -2089,7 +2089,8 @@ mod tests {
             let notarization = build_notarization(&s.schemes, &s.proposal, s.quorum);
             certificate_injector.send(
                 Recipients::One(s.me.clone()),
-                Certificate::<ed25519::Scheme, Sha256Digest>::Notarization(notarization).encode(),
+                Certificate::<ed25519::Scheme<PublicKey>, Sha256Digest>::Notarization(notarization)
+                    .encode(),
                 true,
             );
 
@@ -2154,7 +2155,7 @@ mod tests {
 
     fn certificate_forwarding_from_network<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -2317,7 +2318,7 @@ mod tests {
     /// finalize votes even though that view's leader is not yet known.
     fn notarization_unlocks_future_finalizes<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -2501,7 +2502,7 @@ mod tests {
     /// after a nullification for `V` has been observed and current view moved to `V+1`.
     fn old_notarization_after_nullification_is_forwarded<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -2647,7 +2648,7 @@ mod tests {
     /// valid certificate from the same sender must not.
     fn invalid_certificate_blocks_sender<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -2781,7 +2782,7 @@ mod tests {
     /// certificate-established proposal.
     fn future_notarization_without_leader_does_not_panic<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -2918,7 +2919,7 @@ mod tests {
 
     fn quorum_votes_construct_certificate<S, F>(mut fixture: F, traces: TraceStorage)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -3348,7 +3349,7 @@ mod tests {
     /// entering the next view with an explicit forwardable proposal does.
     fn forward_emitted_on_view_advance_with_forwardable_proposal<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -3521,7 +3522,7 @@ mod tests {
     /// only when that leader's matching vote was not observed locally.
     fn silent_leader_forwarding_respects_missing_vote<S, F>(mut fixture: F, leader_voted: bool)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -3748,7 +3749,7 @@ mod tests {
     /// the previous proposal as forwardable before forwarding the block.
     fn forward_emitted_for_network_notarization_on_view_advance<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -3962,7 +3963,7 @@ mod tests {
     /// The batcher runs as participant 0 with the scheme `local` builds.
     fn self_excluded_from_forward_targets<S, F, L>(mut fixture: F, local: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: FnOnce(&Fixture<S>, &[u8]) -> S,
     {
@@ -4147,17 +4148,14 @@ mod tests {
     /// A committee member whose scheme cannot sign does not forward to itself.
     #[test_traced]
     fn test_member_without_share_excluded_from_forward_targets() {
-        self_excluded_from_forward_targets(ed25519::fixture, |fixture, namespace| {
-            let participants = Set::try_from(fixture.participants.clone()).unwrap();
-            ed25519::Scheme::member(namespace, participants, &fixture.participants[0]).unwrap()
-        });
+        self_excluded_from_forward_targets(ed25519::fixture, ed25519::first_member);
     }
 
     /// Regression: a peer that voted for a conflicting proposal still needs the
     /// leader proposal forwarded if it did not vote for the winning notarization.
     fn conflicting_notarize_voter_is_forwarded<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 7;
@@ -4366,7 +4364,7 @@ mod tests {
     /// already has the block and must not be included in the forwarding set.
     fn finalize_voter_excluded_from_forwarding<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 7;
@@ -4553,7 +4551,7 @@ mod tests {
     /// Test that if both votes and a certificate arrive, only one certificate is sent to voter.
     fn votes_and_certificate_deduplication<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -4741,7 +4739,7 @@ mod tests {
 
     fn conflicting_votes_dont_produce_invalid_certificate<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 7;
@@ -4938,7 +4936,7 @@ mod tests {
     /// the proposal is forwarded to the voter (when we are not the leader).
     fn proposal_forwarded_after_leader_set<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -5060,7 +5058,7 @@ mod tests {
     /// the proposal is forwarded to the voter once the leader is set (when we are not the leader).
     fn proposal_forwarded_before_leader_set<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -5181,7 +5179,7 @@ mod tests {
     /// its proposal to the voter even when current view is behind.
     fn optimistic_future_proposal_forwarded<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -5293,7 +5291,7 @@ mod tests {
     /// 3. Local leader inactivity is suppressed.
     fn leader_activity_detection<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -5430,7 +5428,7 @@ mod tests {
     /// Test that a stale leader is reported inactive once the rest of the network is active.
     fn leader_inactivity_reported_after_quorum_activity<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -5589,7 +5587,7 @@ mod tests {
             let (batcher, mut batcher_mailbox) = Actor::new(context.child("actor"), batcher_cfg);
 
             let (voter_sender, mut voter_receiver) = mailbox::new::<
-                voter::Message<ed25519::Scheme, Sha256Digest>,
+                voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
             >(
                 context.child("mailbox"), NZUsize!(1024)
             );
@@ -5639,7 +5637,7 @@ mod tests {
                     .expect("peer nullify");
                 sender.send(
                     Recipients::One(me.clone()),
-                    Vote::<ed25519::Scheme, Sha256Digest>::Nullify(vote).encode(),
+                    Vote::<ed25519::Scheme<PublicKey>, Sha256Digest>::Nullify(vote).encode(),
                     true,
                 );
             }
@@ -5664,7 +5662,7 @@ mod tests {
             .expect("leader nullify");
             leader_sender.send(
                 Recipients::One(me.clone()),
-                Vote::<ed25519::Scheme, Sha256Digest>::Nullify(leader_nullify).encode(),
+                Vote::<ed25519::Scheme<PublicKey>, Sha256Digest>::Nullify(leader_nullify).encode(),
                 true,
             );
             expect_timeout(
@@ -5681,7 +5679,7 @@ mod tests {
     /// heuristics.
     fn leader_nullify_marks_active<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -5831,7 +5829,7 @@ mod tests {
     /// even when the leader does not emit any vote.
     fn leader_certificate_marks_active<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -5993,7 +5991,7 @@ mod tests {
     /// when its view becomes current.
     fn leader_nullify_on_view_entry<S, F>(mut fixture: F, skip: SkipPolicy)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -6126,7 +6124,7 @@ mod tests {
     /// nullify vote is for a different view.
     fn leader_nullify_wrong_view_no_expire<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -6232,7 +6230,7 @@ mod tests {
     /// usable).
     fn same_term_optimistic_future_votes_are_admitted<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -6362,7 +6360,7 @@ mod tests {
 
     fn same_term_optimistic_future_votes_can_construct_notarization<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -6504,7 +6502,7 @@ mod tests {
     /// but votes at or below finalized do not.
     fn votes_skipped_for_finalized_views<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -6677,7 +6675,7 @@ mod tests {
 
     fn startup_votes_below_activity_window_not_reported<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -6820,7 +6818,7 @@ mod tests {
 
     fn votes_below_finalized_within_activity_window_reported<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -6971,7 +6969,7 @@ mod tests {
 
     fn constructed_votes_are_not_future_bounded<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -7117,7 +7115,7 @@ mod tests {
 
     fn latest_vote_metric_tracking<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -7350,7 +7348,7 @@ mod tests {
 
     fn duplicate_vote_with_different_attestation_blocks_peer<S, F, V>(mut fixture: F, sign_vote: V)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         V: Fn(&S, Proposal<Sha256Digest>) -> Vote<S, Sha256Digest> + Send + 'static,
     {
@@ -7542,7 +7540,7 @@ mod tests {
         sign_vote: V,
         is_expected_activity: A,
     ) where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         V: Fn(&S, Proposal<Sha256Digest>) -> Vote<S, Sha256Digest> + Send + 'static,
         A: Fn(&Activity<S, Sha256Digest>) -> bool + Send + 'static,
@@ -7831,13 +7829,13 @@ mod tests {
     ) -> (
         Oracle<PublicKey, deterministic::Context>,
         Vec<PublicKey>,
-        Vec<ed25519::Scheme>,
+        Vec<ed25519::Scheme<PublicKey>>,
         Vec<Sender<PublicKey, deterministic::Context>>,
-        Mailbox<ed25519::Scheme, Sha256Digest>,
-        mailbox::Receiver<voter::Message<ed25519::Scheme, Sha256Digest>>,
+        Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        mailbox::Receiver<voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         mocks::reporter::Reporter<
             deterministic::Context,
-            ed25519::Scheme,
+            ed25519::Scheme<PublicKey>,
             RoundRobin,
             Sha256Digest,
         >,

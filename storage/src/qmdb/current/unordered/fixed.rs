@@ -170,15 +170,15 @@ pub mod test {
                 .await
                 .unwrap();
             assert_eq!(overridden.root(), explicit.root());
-            let child = staged.new_batch::<Sha256>().merkleize(&db).await.unwrap();
+            let child = staged.new_batch().merkleize(&db).await.unwrap();
             let sibling = staged
-                .new_batch::<Sha256>()
+                .new_batch()
                 .with_metadata(metadata)
                 .with_metadata(None);
             let sibling = sibling.merkleize(&db).await.unwrap();
             assert_eq!(child.root(), sibling.root());
             let (cleared, _) = staged
-                .new_batch::<Sha256>()
+                .new_batch()
                 .with_metadata(metadata)
                 .stage(&[&key], &db)
                 .await
@@ -291,7 +291,7 @@ pub mod test {
                 let new_batch = || {
                     parent
                         .as_ref()
-                        .map_or_else(|| db.new_batch(), |p| p.new_batch::<Sha256>())
+                        .map_or_else(|| db.new_batch(), |p| p.new_batch())
                 };
 
                 let mut nb = new_batch();
@@ -319,12 +319,8 @@ pub mod test {
         open_db
     );
 
-    /// A staged read that resolved in a grandparent's diff must survive that grandparent
-    /// being applied and dropped before `Staged::merkleize`, through the current layer:
-    /// the re-derived bases feed the grafted bitmap and `compute_current_layer`, so the
-    /// staged root must match the explicit path's and the full lifecycle must read back.
-    /// Mirrors the `any::unordered::variable` coverage of this interleaving (see
-    /// `StagedLoc`).
+    /// A staged write must replace the update it read even if the
+    /// grandparent that wrote it has since been applied and dropped.
     #[test_traced("WARN")]
     pub fn test_current_unordered_fixed_staged_ancestor_applied_before_merkleize() {
         fn key(i: u64) -> Digest {
@@ -356,22 +352,17 @@ pub mod test {
                 .await
                 .unwrap();
             let parent = grandparent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1_002)))
                 .merkleize(&db)
                 .await
                 .unwrap();
 
             let keys = [key(0), key(100)];
-            let (staged, values) = parent
-                .new_batch::<Sha256>()
-                .stage(&keys, &db)
-                .await
-                .unwrap();
+            let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
             assert_eq!(values, vec![Some(val(1_000)), Some(val(1_001))]);
 
-            // Apply and drop the grandparent, so the staged resolutions' locations migrate
-            // into the database region, retiring their recorded bases.
+            // Publish the staged locations before merkleizing the child.
             let db = db.apply_batch(grandparent).await.unwrap();
 
             let slots = vec![Slot::Put(val(2_000)), Slot::Put(val(2_001))];
@@ -379,7 +370,7 @@ pub mod test {
 
             // The explicit path over the same applied state must agree.
             let explicit_root = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(0), Some(val(2_000)))
                 .write(key(100), Some(val(2_001)))
                 .merkleize(&db)
@@ -473,10 +464,10 @@ pub mod test {
 
     /// Build a `P`-partitioned current db with churny ops across two commits (so the second commit's
     /// updates and deletes inactivate locations from the first), prune it, then assert that
-    /// reopening it at a range of worker counts reconstructs the identical root and key-value
+    /// reopening it at a range of task counts reconstructs the identical root and key-value
     /// state. Unlike the `any` equivalence tests, the current root commits to the activity bitmap,
-    /// so this exercises the parallel build's bitmap reconstruction (`for_each_value` +
-    /// last-commit) over a pruned prefix, not just the key index and MMR.
+    /// so this exercises the build's bitmap reconstruction (each surviving key's bit and the
+    /// last commit's) over a pruned prefix, not just the key index and MMR.
     #[commonware_macros::boxed]
     async fn check_current_parallel_init_equivalence<const P: usize>(
         context: deterministic::Context,
@@ -621,7 +612,6 @@ pub mod test {
                 },
                 grafted_metadata_partition: "rebranch-current-metadata".into(),
                 translator: TwoCap,
-                init_cache: Some(NZUsize!(1024)),
                 init_buffer: NZUsize!(1 << 16),
                 init_concurrency: NZUsize!(2),
             }

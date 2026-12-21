@@ -1,7 +1,7 @@
 //! Communicate with a fixed set of authenticated peers with known addresses.
 //!
 //! `lookup` provides multiplexed communication between fully-connected peers
-//! identified by a developer-specified cryptographic identity (i.e. BLS, ed25519, etc.).
+//! identified by a developer-specified name, usually a public key (i.e. BLS, ed25519, etc.).
 //! Unlike `discovery`, peers in `lookup` don't use a discovery mechanism to find each other;
 //! each peer's address is supplied by the application layer.
 //!
@@ -16,26 +16,236 @@
 //!
 //! [`Config`] and [`Network`] are generic over [`commonware_stream::Upgrader`], which
 //! authenticates peers and supplies their message streams. The upgrader defines the
-//! public key type and supplies the local identity.
+//! type that names a peer and supplies the local identity.
+//!
+//! The application addresses a peer by name. The listener uses the dialer's claimed name
+//! to look up the suites it accepts for that peer.
+//!
+//! ```text
+//!   name --(tracked peer sets)--> address, suites --(upgrader)--> authenticated connection
+//! ```
+//!
+//! `lookup` only compares, orders, and encodes a name, so any fixed-size byte string
+//! ([`Array`](commonware_utils::Array)) can be one. With
+//! [`SakeCups`](commonware_stream::SakeCups) the suite says which key the peer must hold. The
+//! name is that key, or it is a label and the suite carries the key, so a peer can keep its name
+//! while its key changes:
+//!
+//! ```text
+//!   name    address          suite
+//!   K       1.2.3.4:9000     keyed, versions
+//!   N       1.2.3.4:9001     named, key K', scheme
+//! ```
+//!
+//! The peer sets are the only source of the key for a label, so every peer must register the
+//! same one. A listener accepts a dialer only under a suite that one of its tracked peer sets
+//! gives the name the dialer claims.
+//!
+//! Peer sets may map several names to one key, and p2p does not check this. An application that
+//! needs one name per key, or that takes keys from parties it does not trust, must check that keys
+//! are unique and verify a proof of possession for each before it calls
+//! [`track`](crate::AddressableManager::track).
+//!
+//! With [SAKE](commonware_stream::sake::Sake), V0 and V1 leave names out of the signed
+//! transcript, so each peer's name must encode its signing key. SAKE V2 also commits both
+//! names and the scheme byte, allowing either peer to use a label. See
+//! [`sake::Suite`](commonware_stream::sake::Suite) for the matching rules and the
+//! [V0 and V1 limits](commonware_stream::sake::Sake#limits) for convertible signatures.
 //!
 //! ## Discovery
 //!
 //! This module operates under the assumption that all peers are aware of and synchronized on
-//! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps to a
-//! list of peer `PublicKey`/`SocketAddr` pairs (`(u64, Vec<(PublicKey, SocketAddr)>)`).
+//! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps peer
+//! names (`Array`) to addresses (`Address`) and handshake suites
+//! ([`Suite`](commonware_stream::Upgrader::Suite)).
 //!
-//! On startup, the application supplies the initial set of peers. The [`Oracle`] implements
-//! [`AddressableManager`](crate::AddressableManager) which provides two ways to update peer addresses:
+//! On startup, the application supplies the initial set of peers. [`Oracle`] implements
+//! [`AddressableManager`](crate::AddressableManager) which provides two ways to update peers:
 //!
 //! - [`AddressableManager::track`](crate::AddressableManager::track): Track a new peer set at a
-//!   monotonically increasing index. Use this when the peer set composition changes (peers added/removed).
-//!   This accepts either a list of primary peers or an
-//!   [`AddressableTrackedPeers`](crate::AddressableTrackedPeers) value containing both primary and
-//!   secondary peers.
+//!   monotonically increasing index, pairing each peer with its address and handshake suite. Use
+//!   this when the peer set composition or suites change. This accepts either a map of primary
+//!   peers or a [`TrackedPeers`](crate::TrackedPeers) value containing both primary and secondary
+//!   peers, bound to one registry entry ([`Entry`](commonware_stream::Entry)) that makes the
+//!   suite of each peer from the key the set gives it.
 //! - [`AddressableManager::overwrite`](crate::AddressableManager::overwrite): Update multiple
-//!   peers' addresses in-place without creating a new peer set. Use this when only peer IPs change but
-//!   the peer set composition stays the same. Peers not in the directory (or unchanged) are silently skipped (so the application doesn't
-//!   need to remember what their last submitted peer set was).
+//!   peers' addresses in-place without creating a new peer set. Each peer keeps its suites. Use
+//!   this when only peer IPs change while the peer set composition stays the same. Peers not in
+//!   the directory (or unchanged) are silently skipped.
+//!
+//! Each peer set registers a [`Suite`](commonware_stream::Upgrader::Suite) alongside the peer's
+//! address, so two peers agree on how to connect without negotiating:
+//!
+//! ```text
+//!   dialer                                   listener
+//!     | pair = (own suite, suite of listener) |
+//!     |-- claimed name ----------------------->| suites = tracked sets[claimed name]
+//!     |<------- handshake under the pair ----->| finds the suites the dialer used
+//! ```
+//!
+//! A peer set keeps the suite it registers for a peer until the set is evicted. A peer is
+//! accepted under the suite of any tracked set, so two peers that register a new suite at
+//! different times stay connected.
+//!
+//! ## Keys and Links
+//!
+//! When a network uses [registry entries](commonware_stream::Entry), each tracked set
+//! uses one entry and gives each member one key. A node can start with several keys for
+//! one entry. A later set can select another of those keys or move the peer to another
+//! entry without a restart. A missing key affects only the handshakes that need it. The
+//! network keeps no peer set across a restart, so the application must register its sets again.
+//!
+//! A link is identified by its pair: the own suite and the peer suite, the keys the two ends
+//! authenticated under. A peer is dialed under its candidate pairs in order:
+//!
+//! ```text
+//!   tracked sets    set 10: local a0, peer b0    set 11: local a1    set 12: peer b2
+//!
+//!   candidates      (a1, b2)   preferred: the peer's newest suite, the newest own suite
+//!                   (a0, b0)   the pair of each tracked set that names both, newest first
+//!
+//!   no link         dial (a1, b2). A failed dial moves to (a0, b0), then wraps around
+//!   link (a0, b0)   dial (a1, b2) to replace it. A connection returns to the first pair
+//!   link (a1, b2)   nothing to dial
+//! ```
+//!
+//! A node that is ahead of its peer reaches it under a pair the peer tracks, and a node that is
+//! behind dials the pairs it knows, which the node ahead accepts while it tracks them. A pair that
+//! several sets register is tried once. New sets that change the candidates return the next dial
+//! to the preferred pair, and sets that leave them unchanged keep its place. Each try is an
+//! ordinary dial, paced by `dial_frequency` and `peer_connection_cooldown`.
+//!
+//! ### Every Failed Dial Moves to the Next Pair
+//!
+//! A failed dial moves the next dial to the next pair, whatever made it fail. That includes a
+//! dial that failed because the peer was dialing at the same moment:
+//!
+//! ```text
+//!   A, candidates (a1, b1) (a0, b0)                B
+//!     dial (a1, b1)  ------x      x--------------  dial     each end refuses the other while
+//!                                                           its own dial is reserved
+//!     dial (a0, b0)  --------------------------->           the next pair, not (a1, b1) again
+//! ```
+//!
+//! The transport may report a dialer's claimed name before authenticating it. If that claim
+//! could hold the dial order in place, anyone claiming the peer's name could prevent fallback.
+//! Two nodes that dial each other at the same time may therefore connect under an older pair
+//! first and then move to the preferred one.
+//!
+//! A replacement must rank ahead of the live link when chosen. If no tracked set names
+//! a compatible local key, the link ranks at the newest set naming its peer suite.
+//! Older shared sets become available again if the link closes.
+//!
+//! ```text
+//!   candidates       (a2, b2)   (a1, b1)   (a0, b0)
+//!
+//!   link (a2, b2)    nothing to dial
+//!   link (a1, b1)    one pair ahead: dial (a2, b2), and (a2, b2) again after each failed dial
+//!   link (a0, b0)    two pairs ahead: dial (a2, b2), (a1, b1), (a2, b2), ... one step for
+//!                    each failed dial, starting again at the newest
+//! ```
+//!
+//! The next dial follows the pair tried last, not a count of failed dials. If the link closes
+//! after the dial of (a2, b2) failed, the next dial runs under (a1, b1), the pair after it. A
+//! registration that changes the pairs returns the next dial to the first, also when a dial that
+//! was running then fails.
+//!
+//! A listener drops a handshake over `allowed_handshake_rate_per_ip` or
+//! `allowed_handshake_rate_per_subnet` without an answer, and the dialer moves to the next pair
+//! as after any failed dial. A node whose dials reach a peer sooner than the peer admits its
+//! address again could have every dial of one pair dropped. So `peer_connection_cooldown`
+//! must be longer than the quotas of the peers take to replenish one handshake. Take into
+//! account that dials vary in the time they take to arrive. A slow dial followed by a fast one
+//! reaches the peer closer together than they were sent:
+//!
+//! ```text
+//!   sent       dial 1 |<--------------- cooldown --------------->| dial 2
+//!   travels           |-------- slow -------->                   |-> fast
+//!   arrives                            dial 1 |<------- gap ------>| dial 2
+//! ```
+//!
+//! ### A Claim Writes No Tracker State
+//!
+//! The listener chooses which pairs to admit before replying. With no link, it admits every
+//! suite a tracked set registers for the dialer, under any key it holds. With a link, it admits
+//! exactly the candidates ahead of the link's pair, the pairs that would replace it, and nothing
+//! during the cooldown or while a replacement is reserved. A dial it refuses never costs the
+//! link.
+//!
+//! A node that no tracked set names under the entry of a peer's suite prefers no own key for
+//! that suite. With a link, it admits each such suite ahead of the link's peer suite under any
+//! key it holds, so a peer that has not learned the newest set yet still moves its link:
+//!
+//! ```text
+//!   suites of P      v2   v1   v0       newest first, no tracked set names the local node
+//!   link under v0    admits v2 and v1
+//!   link under v1    admits v2
+//! ```
+//!
+//! The tracker treats the dialer's claimed name as unverified. It returns the pairs it would
+//! admit without changing any state. The listener keeps that decision until it reserves the
+//! authenticated connection.
+//!
+//! ```text
+//!   listener                               tracker
+//!     claim of P  ----- acceptable ----->  decides, writes nothing
+//!                 <---- decision --------
+//!     handshake under an admitted pair
+//!     reserve     ----- decision ------->  reserves under that decision
+//! ```
+//!
+//! If a claim wrote tracker state, a party that only sends the name of a peer could keep the
+//! real peer from connecting, or undo the decision taken for a handshake of that peer while it
+//! runs.
+//!
+//! ### A Replacement Is Judged Once at Each End
+//!
+//! The dialer judges a replacement when it reserves the dial, and the listener before it answers
+//! the handshake. A new set can change the order of the pairs during the handshake.
+//! Neither end ranks the replacement again at installation.
+//!
+//! ```text
+//!   dialer, link (a0, b0)                         listener, link (a0, b0)
+//!     reserves (a1, b0): ahead of (a0, b0)
+//!     ---------- handshake under (a1, b0) ------->  admits (a1, b0): ahead of (a0, b0)
+//!                                                   installs (a1, b0), closes (a0, b0)
+//!     installs (a1, b0), closes (a0, b0)
+//! ```
+//!
+//! After the handshake the listener can install the replacement without hearing from the
+//! dialer again. If the dialer drops it just because a new set ranks it lower, both ends
+//! could lose their link. Instead each end dials any pairs now ahead of the one it has.
+//!
+//! A replacement connects while the old connection carries traffic:
+//!
+//! ```text
+//!   link to P         (a0, b0)
+//!   dial or accept    (a1, b0), a candidate ahead of (a0, b0)
+//!   (a1, b0) up       each end installs it in its router, then its tracker closes (a0, b0)
+//! ```
+//!
+//! Evicting the peer's suite closes a link. Evicting only the local suite leaves it open.
+//! When sets name compatible local keys, a pair outside the candidate list ranks last.
+//! Even a pair with an older accepted peer key can then replace it. Peers never named
+//! together in a tracked set have no assurance of connecting.
+//!
+//! When a replacement takes over, this end's router has installed it before the tracker asks the
+//! old connection to close. The tracker asks only if the replacement is still its pending
+//! replacement when it learns of the installation. A replacement that the tracker refused or
+//! withdrew before then, or that the listener refused before the handshake completed, leaves the
+//! old connection open. This does not cover:
+//!
+//! - A replacement that ends on its own once installed, as when the far end dropped it right
+//!   after the handshake because both peers dialed at once, or on an error. The old connection is
+//!   still asked to close, and this end can be without a connection to P until the two connect
+//!   again, after `peer_connection_cooldown`.
+//! - The far end, which closes the old connection at its own step and can be first.
+//! - A block, a peer suite that no tracked set registers any more, or a changed address, which
+//!   close a connection at once, whatever the state of a replacement.
+//!
+//! Through a replacement, an end's router keeps a connection to P as long as the replacement stays
+//! registered until the old connection is released. Messages queued on a closing link can
+//! be lost, including sends routed to a withdrawn replacement before the router removes it.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -44,6 +254,78 @@
 //!
 //! Any inbound connection attempts from an IP address that is not in the union of all registered
 //! primary or secondary peers will be rejected.
+//!
+//! ## Suite Overlap
+//!
+//! A suite stays accepted for a peer while a tracked set registers it, whatever suites newer
+//! sets register, and no timer ends this overlap. With `tracked_peer_sets = n`, a set is
+//! evicted when the `n`-th set after it is tracked:
+//!
+//! ```text
+//!   n = 2      tracked sets              accepted from P while P has no connection
+//!   track 5    5: P -> A                 A
+//!   track 6    5: P -> A    6: P -> B    B, A
+//!   track 7    6: P -> B    7: P -> B    B
+//! ```
+//!
+//! During the overlap:
+//!
+//! - A peer without a connection is accepted under every suite a tracked set registers for it,
+//!   so its name is as strong as the weakest of those suites. Whoever can complete the handshake
+//!   of an accepted old suite from an address the peer is accepted from can connect under the
+//!   name while the peer has no connection.
+//! - A party on the network path can keep two peers on the old suite by dropping the handshakes
+//!   of the new one, which can differ in size. Once the old suite is evicted, the peers stay
+//!   apart while it drops them.
+//! - A node that is ahead reaches a node that is behind only under a pair that one of them
+//!   dials and the other admits. A set both track always gives such a pair. Sets with different
+//!   indexes that register the same entry and keys give one too, as a handshake carries no set
+//!   index. Once the node ahead evicts every set that gives one, the two stay apart until the
+//!   node behind tracks the newer sets. So register the next suite in a newer set while the
+//!   set that carries the current suite is still tracked, and track enough sets to keep both
+//!   until the nodes behind have caught up. The network keeps no peer set across a restart, so
+//!   after a restart register the tracked sets again, including the one that gives the peer
+//!   the next suite.
+//!
+//! All peers sharing a peer set index must agree on its membership and suites.
+//! Each end uses the suites it registers for the other.
+//!
+//! ```text
+//!   X dials Y      X runs the suite X registers for Y
+//!                  Y accepts under a suite Y registers for X
+//! ```
+//!
+//! The [`SakeCups`](commonware_stream::SakeCups) type fixes the cipher. Both peers must agree on
+//! the key type, KEM, transcript hasher, SAKE version and CUPS version. V2 peers must also agree on
+//! the scheme byte.
+//!
+//! The listener cannot distinguish suites that differ only in CUPS version. When changing the
+//! record version, also change the handshake suite, for example by assigning a new V2 scheme byte.
+//! Configure it on every peer before registering the shared set. Keep the old set during the
+//! overlap described above.
+//!
+//! A SAKE configuration mismatch can produce the same error as a wrong key.
+//! An intermediary that can convert signatures between two keyed entries
+//! over the same key can make the handshake succeed under different entries at each end
+//! ([SAKE limits](commonware_stream::sake::Sake#limits)). Peers that differ only in CUPS
+//! version complete the handshake and then fail to open each other's records.
+//!
+//! On an upgrade error, the dialer logs the pair it tried at debug level. A timeout of
+//! the whole dial reports the peer and address. The listener can log the claimed name
+//! and admission decision once the tracker has answered.
+//!
+//! ## Known Limits
+//!
+//! - Two keyed entries with the same SAKE version, key type and transcript hasher cannot coexist
+//!   if they differ only in record protocol or if their KEMs have equal-length encapsulation keys.
+//!   The listener cannot distinguish the handshakes. Give the new entry its own SAKE V2 scheme
+//!   byte.
+//! - A SAKE listener reads a first frame of up to the size of a V2 claim before it refuses one of
+//!   any other length, even when it accepts only keyed suites. Valid V0 and V1 peers see no
+//!   difference.
+//! - Nothing checks that `peer_connection_cooldown` exceeds the replenish interval of the peers'
+//!   handshake quotas. Where it does not, a peer with several pairs can have every dial of one
+//!   pair dropped.
 //!
 //! ## Messages
 //!
@@ -83,9 +365,10 @@
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
 //! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
-//! - `rate` (per channel and peer): The same quota is enforced independently for inbound traffic
-//!   from each peer and outbound traffic to each recipient. Aggregate inbound traffic can scale
-//!   with the number of connected peers.
+//! - `rate` (per channel): The same quota is enforced independently for inbound traffic on each
+//!   connection and outbound traffic to each recipient. A peer has one connection, and two while
+//!   one replaces the other, so its inbound traffic can use two quotas for that time. Aggregate
+//!   inbound traffic can scale with the number of connected peers.
 //!
 //! _Users should consider these rate limits as best-effort protection against moderate abuse. Targeted abuse (e.g. DDoS)
 //! must be mitigated with an external proxy (that limits inbound connection attempts to authorized IPs)._
@@ -121,9 +404,11 @@
 //!
 //! ```rust
 //! use commonware_p2p::{authenticated::lookup::{self, Network}, Address, AddressableManager, Sender, Recipients};
-//! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
+//! use commonware_cryptography::{
+//!     Blake3, ChaCha20Poly1305, PrivateKey as _, PublicKey as _, Signer, ed25519,
+//! };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
-//! use commonware_stream::{cups::{self, Cups}, sake::{self, Sake}};
+//! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Identity, Sake}};
 //! use commonware_utils::{NZU32, NZUsize, ordered::Map};
 //! use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
 //!
@@ -158,17 +443,25 @@
 //! // In production, use a more conservative configuration like `Config::recommended`.
 //! const MAX_MESSAGE_SIZE: u32 = 1_024; // 1KB
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
-//! let p2p_cfg = lookup::Config::local(
-//!     Cups::<_, ChaCha20Poly1305>::new(
-//!         Sake {
-//!             signer: signer.clone(),
-//!             kem: sake::X25519,
-//!             synchrony_bound: Duration::from_secs(5),
-//!             max_handshake_age: Duration::from_secs(10),
-//!             version: sake::Version::V1,
-//!         },
-//!         cups::Version::V1,
+//! let handshake = Cups::<_, ChaCha20Poly1305>::new(
+//!     Sake::new(
+//!         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
+//!         Duration::from_secs(5),
+//!         Duration::from_secs(10),
 //!     ),
+//! );
+//!
+//! // Create the registry entries the handshake runs
+//! //
+//! // A keyed entry names each peer by its key. A named entry makes each name a label for the
+//! // key a peer set gives it, at SAKE V2 with its scheme byte. Creating an entry the handshake
+//! // holds no key for panics.
+//! let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+//!     handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+//! let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+//!     handshake.named(sake::X25519, 1, cups::Version::V1);
+//! let p2p_cfg = lookup::Config::local(
+//!     handshake,
 //!     application_namespace,
 //!     my_addr,
 //!     max_peers_per_set,
@@ -184,14 +477,20 @@
 //!     // Register authorized peers
 //!     //
 //!     // In production, this would be updated as new peer sets are created (like when
-//!     // the composition of a validator set changes).
+//!     // the composition of a validator set changes). Each set registers all of its peers
+//!     // under one entry: addresses alone for the keyed entry, the address and key of each name
+//!     // for a named one.
 //!     let peers: Map<_, Address> = [
 //!         (signer.public_key(), my_addr.into()),
 //!         (peer1, peer1_addr.into()),
 //!         (peer2, peer2_addr.into()),
 //!         (peer3, peer3_addr.into()),
 //!     ].try_into().unwrap();
-//!     oracle.track(0, peers);
+//!     oracle.track(0, keyed.peers(peers.clone()));
+//!     let keys = Map::from_iter_dedup(
+//!         peers.into_iter().map(|(name, address)| (name.clone(), (address, name))),
+//!     );
+//!     oracle.track(1, named.peers(keys));
 //!
 //!     // Register a channel
 //!     let (mut sender, receiver) = network.register(0, Quota::per_second(NZU32!(1)));
@@ -214,6 +513,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
+    Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
@@ -225,30 +525,39 @@ pub use network::Network;
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, AddressableTrackedPeers, CheckedSender as _, Ingress,
-        LimitedSender as _, Provider, Receiver, Recipients, Sender,
+        Address, AddressableManager, Blocker as _, CheckedSender as _, Ingress, LimitedSender as _,
+        Provider, Receiver, Recipients, Sender, TrackedPeers,
         authenticated::{
             MAX_PAYLOAD_OVERHEAD, channels,
+            data::Data,
             relay::Relay,
             router::{Actor as RouterActor, Config as RouterConfig, Messenger as RouterMessenger},
+            stream::test_upgrader,
+            utils::{
+                Attacks, arm_slow_reader, assert_attacks, assert_closed_without_peer_payload,
+                assert_mesh, assert_mesh_metrics, confirm_live_peer, dial_as, listen_as,
+                slow_handshakes, spawn_probe_reader, stall_handshakes, stall_writer, wait_closed,
+            },
         },
     };
     use commonware_actor::{Feedback, Unreliable};
-    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
+    use commonware_codec::Encode as _;
+    use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer, ed25519};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_runtime::{
         Clock, IoBuf, IoBufs, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink, Spawner,
         Stream, Supervisor as _, deterministic,
-        telemetry::metrics::{count_running_tasks, metric_samples},
+        deterministic::network::{Behavior as NetBehavior, Link as NetLink},
+        telemetry::metrics::{count_running_tasks, metric_samples, metric_sum},
         tokio,
     };
     use commonware_stream::{
-        Receiver as StreamReceiver, SakeCups, Sender as StreamSender, Upgrader,
-        cups::{self, Cups},
-        sake::{self, Sake},
+        Admission, Entry as _, Peers, Receiver as StreamReceiver, SakeCups, SakeCupsSuite,
+        Sender as StreamSender, Upgrader, cups, sake,
     };
+    use commonware_stream_wots_c::{Config as WotsConfig, WotsC};
     use commonware_utils::{
-        Hostname, NZU32, NZUsize, TryCollect,
+        Hostname, NZDuration, NZU32, NZUsize, NonZeroDuration, TryCollect,
         channel::mpsc,
         hostname,
         ordered::{Map, Set},
@@ -275,7 +584,30 @@ mod tests {
         One,
     }
 
-    const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024; // 1MB
+    const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024;
+
+    /// Entry every peer runs under the upgrader of [Config::test]: peers named by their Ed25519
+    /// keys at SAKE V1 and CUPS V1.
+    type KeyedEntry = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
+
+    /// Returns the keyed entry used by [Config::test].
+    fn keyed_entry() -> KeyedEntry {
+        let signer = ed25519::PrivateKey::from_seed(0);
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        Config::test(signer, address, 0).handshake.keyed(
+            sake::X25519,
+            sake::KeyedVersion::V1,
+            cups::Version::V1,
+        )
+    }
+
+    /// Binds every peer address in `peers` to the [KeyedEntry].
+    fn keyed_peers<R>(peers: R) -> Peers<KeyedEntry, TrackedPeers<Map<ed25519::PublicKey, Address>>>
+    where
+        R: Into<TrackedPeers<Map<ed25519::PublicKey, Address>>>,
+    {
+        keyed_entry().peers(peers.into())
+    }
 
     #[test]
     fn test_drop_before_start_closes_channels() {
@@ -371,7 +703,7 @@ mod tests {
             let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
             // Register peers
-            oracle.track(0, Map::try_from(peers.clone()).unwrap());
+            oracle.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
 
             // Register basic application
             let (mut sender, mut receiver) = network.register(0, Quota::per_second(NZU32!(100)));
@@ -587,19 +919,21 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
                 // Register peers at separate indices
-                oracle.track(0, Map::try_from([peers[0].clone()]).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from([peers[0].clone()]).unwrap()));
                 oracle.track(
                     1,
-                    Map::try_from([peers[1].clone(), peers[2].clone()]).unwrap(),
+                    keyed_peers(Map::try_from([peers[1].clone(), peers[2].clone()]).unwrap()),
                 );
                 oracle.track(
                     2,
-                    peers
-                        .iter()
-                        .skip(2)
-                        .cloned()
-                        .try_collect::<Map<_, _>>()
-                        .unwrap(),
+                    keyed_peers(
+                        peers
+                            .iter()
+                            .skip(2)
+                            .cloned()
+                            .try_collect::<Map<_, _>>()
+                            .unwrap(),
+                    ),
                 );
 
                 // Register basic application
@@ -662,7 +996,7 @@ mod tests {
 
     #[test]
     fn test_max_message_size_stream_boundary() {
-        let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+        let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
         for size in [0, limit] {
             deterministic::Runner::default().start(|context| async move {
                 let config = Config::test(
@@ -679,7 +1013,7 @@ mod tests {
     #[should_panic(expected = "maximum message size exceeds stream limit")]
     fn test_max_message_size_above_stream_boundary() {
         deterministic::Runner::default().start(|context| async move {
-            let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+            let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
             let config = Config::test(
                 ed25519::PrivateKey::from_seed(0),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -724,7 +1058,7 @@ mod tests {
             let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
             // Register peers
-            oracle.track(0, peers.clone());
+            oracle.track(0, keyed_peers(peers.clone()));
 
             // Register basic application
             let (mut sender, _) = network.register(0, Quota::per_second(NZU32!(10)));
@@ -771,7 +1105,7 @@ mod tests {
             let config0 = Config::test(signer0, addr0, 1_024 * 1_024); // 1MB
             let (mut network0, mut oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
-            oracle0.track(0, peers.clone());
+            oracle0.track(0, keyed_peers(peers.clone()));
             let (mut sender0, _receiver0) = network0.register(0, Quota::per_minute(NZU32!(1)));
             network0.start();
 
@@ -779,7 +1113,7 @@ mod tests {
             let config1 = Config::test(signer1, addr1, 1_024 * 1_024); // 1MB
             let (mut network1, mut oracle1) =
                 Network::new(context.child("peer").with_attribute("index", 1), config1);
-            oracle1.track(0, peers.clone());
+            oracle1.track(0, keyed_peers(peers.clone()));
             let (_sender1, _receiver1) = network1.register(0, Quota::per_minute(NZU32!(1)));
             network1.start();
 
@@ -838,7 +1172,7 @@ mod tests {
                 .map(|(_, pk, addr)| (pk.clone(), (*addr).into()))
                 .try_collect()
                 .unwrap();
-            oracle.track(10, set10.clone());
+            oracle.track(10, keyed_peers(set10.clone()));
             let update = subscription.recv().await.unwrap();
             assert_eq!(update.index, 10);
             assert_eq!(&update.latest.primary, set10.keys());
@@ -853,7 +1187,7 @@ mod tests {
                 .map(|(_, pk, addr)| (pk.clone(), (*addr).into()))
                 .try_collect()
                 .unwrap();
-            oracle.track(9, set9.clone());
+            oracle.track(9, keyed_peers(set9.clone()));
 
             // Add new peer set
             let set11: Map<_, _> = nodes
@@ -862,7 +1196,7 @@ mod tests {
                 .map(|(_, pk, addr)| (pk.clone(), (*addr).into()))
                 .try_collect()
                 .unwrap();
-            oracle.track(11, set11.clone());
+            oracle.track(11, keyed_peers(set11.clone()));
             let update = subscription.recv().await.unwrap();
             assert_eq!(update.index, 11);
             assert_eq!(&update.latest.primary, set11.keys());
@@ -878,6 +1212,7 @@ mod tests {
         });
     }
 
+    /// Stopping a connected network shuts down both halves of its live peers.
     #[test_traced]
     fn test_graceful_shutdown() {
         let base_port = 3000;
@@ -907,7 +1242,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
 
                 // Register peer set
-                oracle.track(0, peers.clone());
+                oracle.track(0, keyed_peers(peers.clone()));
 
                 let (mut sender, mut receiver) =
                     network.register(0, Quota::per_second(NZU32!(100)));
@@ -982,9 +1317,14 @@ mod tests {
                 );
             }
 
-            // All peers are connected, so trigger graceful shutdown
+            // Exercise shutdown with live connections in both directions.
+            for half in ["sender", "receiver"] {
+                let name = format!("peer_network_spawner_peer_{half}");
+                assert!(tasks_running(&metrics_before, &name).is_some_and(|n| n > 0));
+            }
+
+            // Trigger graceful shutdown.
             context.child("shutdown").spawn(move |context| async move {
-                // Trigger graceful shutdown
                 let result = context.stop(0, Some(Duration::from_secs(5))).await;
 
                 // Shutdown should complete successfully without timeout
@@ -1000,16 +1340,8 @@ mod tests {
             // Give the runtime a tick to process task completions and update metrics
             context.sleep(Duration::from_millis(100)).await;
 
-            // Verify that all network actors stopped
-            let metrics_after = context.encode();
-            for actor in ["tracker", "router", "spawner", "listener", "dialer"] {
-                let name = format!("peer_network_{actor}");
-                assert_eq!(
-                    tasks_running(&metrics_after, &name),
-                    Some(0),
-                    "{name} should be stopped"
-                );
-            }
+            // Include the peer tasks and their children in the shutdown check.
+            assert_eq!(count_running_tasks(&context, "peer_network"), 0);
         });
     }
 
@@ -1036,7 +1368,7 @@ mod tests {
 
             // Register a peer set that does NOT include self
             let peer_set: Map<_, _> = [(other_pk.clone(), other_addr.into())].try_into().unwrap();
-            oracle.track(1, peer_set.clone());
+            oracle.track(1, keyed_peers(peer_set.clone()));
 
             // Receive subscription notification
             let update = subscription.recv().await.unwrap();
@@ -1076,7 +1408,7 @@ mod tests {
             ]
             .try_into()
             .unwrap();
-            oracle.track(2, peer_set.clone());
+            oracle.track(2, keyed_peers(peer_set.clone()));
 
             // Receive subscription notification
             let update = subscription.recv().await.unwrap();
@@ -1161,7 +1493,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
                 // Register peers with DNS addresses
-                oracle.track(0, Map::try_from(peers.clone()).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
 
                 // Register channel
                 let (mut sender, mut receiver) =
@@ -1292,7 +1624,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
                 // Register peers with mixed addresses
-                oracle.track(0, Map::try_from(peers.clone()).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
 
                 // Register channel
                 let (mut sender, mut receiver) =
@@ -1397,7 +1729,7 @@ mod tests {
                 (signer0.public_key(), Address::Symmetric(socket0)),
                 (signer1.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle0.track(0, Map::try_from(peers0).unwrap());
+            oracle0.track(0, keyed_peers(Map::try_from(peers0).unwrap()));
 
             let (_sender0, mut receiver0) = network0.register(0, Quota::per_second(NZU32!(100)));
             network0.start();
@@ -1422,7 +1754,7 @@ mod tests {
                 ),
                 (signer1.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle1.track(0, Map::try_from(peers1).unwrap());
+            oracle1.track(0, keyed_peers(Map::try_from(peers1).unwrap()));
 
             let (mut sender1, _receiver1) = network1.register(0, Quota::per_second(NZU32!(100)));
             network1.start();
@@ -1516,7 +1848,7 @@ mod tests {
                 let config0 = Config::test(signer0.clone(), socket0, 1_024 * 1_024);
                 let (mut network0, mut oracle0) =
                     Network::new(context.child("peer").with_attribute("index", 0), config0);
-                oracle0.track(0, Map::try_from(peers.clone()).unwrap());
+                oracle0.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
                 let (_sender0, mut receiver0) =
                     network0.register(0, Quota::per_second(NZU32!(100)));
                 network0.start();
@@ -1525,7 +1857,7 @@ mod tests {
                 let config1 = Config::test(signer1.clone(), socket1, 1_024 * 1_024);
                 let (mut network1, mut oracle1) =
                     Network::new(context.child("peer").with_attribute("index", 1), config1);
-                oracle1.track(0, Map::try_from(peers.clone()).unwrap());
+                oracle1.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
                 let (mut sender1, _receiver1) =
                     network1.register(0, Quota::per_second(NZU32!(100)));
                 network1.start();
@@ -1567,7 +1899,8 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<ed25519::PublicKey, SakeCupsSuite>>> =
+                (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -1601,7 +1934,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
 
                 // Register peer set
-                oracle.track(0, Map::try_from(peer_set.clone()).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from(peer_set.clone()).unwrap()));
 
                 let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
                 senders[i] = Some(sender);
@@ -1675,7 +2008,7 @@ mod tests {
                     for oracle in oracles.iter_mut().flatten() {
                         oracle.track(
                             (round * (n - 1) + restart_peer_idx) as u64,
-                            Map::try_from(updated_peer_set.clone()).unwrap(),
+                            keyed_peers(Map::try_from(updated_peer_set.clone()).unwrap()),
                         );
                     }
 
@@ -1694,7 +2027,7 @@ mod tests {
 
                     oracle.track(
                         (round * (n - 1) + restart_peer_idx) as u64,
-                        Map::try_from(updated_peer_set.clone()).unwrap(),
+                        keyed_peers(Map::try_from(updated_peer_set.clone()).unwrap()),
                     );
 
                     let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
@@ -1788,7 +2121,8 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<ed25519::PublicKey, SakeCupsSuite>>> =
+                (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -1804,7 +2138,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
 
                 // Register peer set
-                oracle.track(0, Map::try_from(peer_set.clone()).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from(peer_set.clone()).unwrap()));
 
                 let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
                 senders[i] = Some(sender);
@@ -1876,10 +2210,10 @@ mod tests {
                 .collect();
 
             // Update oracle on peer 0 (the only running peer)
-            oracles[0]
-                .as_mut()
-                .unwrap()
-                .track(1, Map::try_from(updated_peer_set.clone()).unwrap());
+            oracles[0].as_mut().unwrap().track(
+                1,
+                keyed_peers(Map::try_from(updated_peer_set.clone()).unwrap()),
+            );
 
             // Restart all shutdown peers with new ports
             for &idx in &restart_peers {
@@ -1891,7 +2225,10 @@ mod tests {
                 );
                 let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
 
-                oracle.track(1, Map::try_from(updated_peer_set.clone()).unwrap());
+                oracle.track(
+                    1,
+                    keyed_peers(Map::try_from(updated_peer_set.clone()).unwrap()),
+                );
 
                 let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
                 senders[idx] = Some(sender);
@@ -1953,7 +2290,7 @@ mod tests {
                 Address::Symmetric(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5200));
             let peers: Map<ed25519::PublicKey, Address> =
                 vec![(address.clone(), peer_addr)].try_into().unwrap();
-            oracle.track(0, peers.clone());
+            oracle.track(0, keyed_peers(peers.clone()));
 
             // Start and immediately abort the network
             let handle = network.start();
@@ -1963,7 +2300,7 @@ mod tests {
             context.sleep(Duration::from_millis(100)).await;
 
             // Oracle operations should not panic even after shutdown
-            oracle.track(1, peers.clone());
+            oracle.track(1, keyed_peers(peers.clone()));
             let _ = oracle.peer_set(0).await;
             let _ = oracle.subscribe().await;
             crate::block_peer(&mut oracle, address.clone());
@@ -1996,7 +2333,7 @@ mod tests {
                 Address::Symmetric(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5200));
             let peers: Map<ed25519::PublicKey, Address> =
                 vec![(signer.public_key(), peer_addr)].try_into().unwrap();
-            oracle.track(0, peers);
+            oracle.track(0, keyed_peers(peers));
 
             // Start the network
             let handle = network.start();
@@ -2058,7 +2395,7 @@ mod tests {
                 (signer1.public_key(), Address::Symmetric(socket1)),
                 (signer2.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle0.track(0, Map::try_from(peer_set0).unwrap());
+            oracle0.track(0, keyed_peers(Map::try_from(peer_set0).unwrap()));
 
             // Wait for connections to be attempted
             context.sleep(Duration::from_secs(30)).await;
@@ -2084,7 +2421,7 @@ mod tests {
                 (signer1.public_key(), Address::Symmetric(socket1)),
                 (signer2.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle1.track(0, Map::try_from(peer_set1).unwrap());
+            oracle1.track(0, keyed_peers(Map::try_from(peer_set1).unwrap()));
 
             // Wait for connections to be made
             context.sleep(Duration::from_secs(30)).await;
@@ -2148,8 +2485,8 @@ mod tests {
                 (signer1.public_key(), Address::Symmetric(socket1)),
                 (signer2.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle0.track(0, Map::try_from(peer_set.clone()).unwrap());
-            oracle2.track(0, Map::try_from(peer_set).unwrap());
+            oracle0.track(0, keyed_peers(Map::try_from(peer_set.clone()).unwrap()));
+            oracle2.track(0, keyed_peers(Map::try_from(peer_set).unwrap()));
 
             // Wait for connections to be made
             context.sleep(Duration::from_secs(30)).await;
@@ -2183,7 +2520,7 @@ mod tests {
                 (signer1.public_key(), Address::Symmetric(socket1)),
                 (signer2.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle1.track(0, Map::try_from(peer_set1).unwrap());
+            oracle1.track(0, keyed_peers(Map::try_from(peer_set1).unwrap()));
 
             // Wait for connections to be made
             context.sleep(Duration::from_secs(30)).await;
@@ -2236,7 +2573,7 @@ mod tests {
             let (slow_relay, _slow_receivers) =
                 Relay::new(context.child("slow_relay"), NZUsize!(10));
             assert!(
-                mailbox.ready(slow_peer, slow_relay).await.is_some(),
+                mailbox.ready(slow_peer, 0, slow_relay).await.is_some(),
                 "Failed to register slow peer"
             );
 
@@ -2244,7 +2581,7 @@ mod tests {
             let (fast_relay, mut fast_receivers) =
                 Relay::new(context.child("fast_relay"), NZUsize!(100));
             assert!(
-                mailbox.ready(fast_peer, fast_relay).await.is_some(),
+                mailbox.ready(fast_peer, 0, fast_relay).await.is_some(),
                 "Failed to register fast peer"
             );
 
@@ -2350,16 +2687,21 @@ mod tests {
     impl<const MAX_SIZE: u32> Upgrader for TestHandshake<MAX_SIZE> {
         const MAX_SIZE: u32 = MAX_SIZE;
 
-        type PublicKey = ed25519::PublicKey;
+        type Name = ed25519::PublicKey;
+        type Suite = ();
         type Error = TestHandshakeError;
         type Sender<I: Stream, O: Sink> =
-            TestSender<<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Sender<I, O>>;
+            TestSender<<SakeCups<ed25519::PublicKey, ChaCha20Poly1305> as Upgrader>::Sender<I, O>>;
         type Receiver<I: Stream, O: Sink> = TestReceiver<
-            <SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Receiver<I, O>,
+            <SakeCups<ed25519::PublicKey, ChaCha20Poly1305> as Upgrader>::Receiver<I, O>,
         >;
 
-        fn public_key(&self) -> Self::PublicKey {
+        fn name(&self) -> Self::Name {
             self.application_key.clone()
+        }
+
+        fn pairs(_own: &Self::Suite, _peer: &Self::Suite) -> bool {
+            true
         }
 
         async fn dial<C, I, O>(
@@ -2368,9 +2710,11 @@ mod tests {
             namespace: &[u8],
             max_message_size: u32,
             expected_peer: ed25519::PublicKey,
+            _suite: Self::Suite,
+            _own: Option<Self::Suite>,
             stream: I,
             sink: O,
-        ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+        ) -> Result<(Self::Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
         where
             C: Clock + CryptoRng,
             I: Stream,
@@ -2389,27 +2733,29 @@ mod tests {
                 .map(|(transport, _)| transport.clone())
                 .ok_or(TestHandshakeError::UnknownApplicationIdentity)?;
             self.authenticate().await?;
-            let (sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: self.transport_signer,
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+            let (_, sender, receiver) = test_upgrader(
+                self.transport_signer,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
             )
             .dial(
                 context,
                 namespace,
                 max_message_size,
-                transport_peer,
+                transport_peer.clone(),
+                SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
+                    sake::X25519,
+                    sake::KeyedVersion::V1,
+                    cups::Version::V1,
+                ),
+                None,
                 stream,
                 sink,
             )
             .await?;
 
             Ok((
+                (),
                 TestSender { inner: sender },
                 TestReceiver { inner: receiver },
             ))
@@ -2423,13 +2769,22 @@ mod tests {
             bouncer: B,
             stream: I,
             sink: O,
-        ) -> Result<(ed25519::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+        ) -> Result<
+            (
+                ed25519::PublicKey,
+                Self::Suite,
+                Self::Suite,
+                Self::Sender<I, O>,
+                Self::Receiver<I, O>,
+            ),
+            Self::Error,
+        >
         where
             C: Clock + CryptoRng,
             I: Stream,
             O: Sink,
             B: FnOnce(ed25519::PublicKey) -> F + Send,
-            F: Future<Output = bool> + Send,
+            F: Future<Output = Admission<Self::Suite>> + Send,
         {
             assert!(
                 max_message_size <= Self::MAX_SIZE,
@@ -2437,15 +2792,10 @@ mod tests {
             );
             self.observations.listens.fetch_add(1, Ordering::Relaxed);
             let handshake = self.clone();
-            let (transport_peer, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: self.transport_signer.clone(),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+            let (transport_peer, _, _, sender, receiver) = test_upgrader(
+                self.transport_signer.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
             )
             .listen(
                 context,
@@ -2455,10 +2805,10 @@ mod tests {
                     let Some(application_peer) =
                         handshake.transport_to_application.get(&transport_peer)
                     else {
-                        return false;
+                        return Vec::new().into();
                     };
                     let acceptable = bouncer(application_peer.clone()).await;
-                    if !acceptable
+                    if acceptable.pairs.is_empty()
                         || handshake
                             .observations
                             .reject_inbound
@@ -2468,9 +2818,17 @@ mod tests {
                             .observations
                             .rejections
                             .fetch_add(1, Ordering::Relaxed);
-                        return false;
+                        return Vec::new().into();
                     }
-                    handshake.authenticate().await.is_ok()
+                    if handshake.authenticate().await.is_err() {
+                        return Vec::new().into();
+                    }
+                    vec![SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
+                        sake::X25519,
+                        sake::KeyedVersion::V1,
+                        cups::Version::V1,
+                    )]
+                    .into()
                 },
                 stream,
                 sink,
@@ -2486,6 +2844,8 @@ mod tests {
 
             Ok((
                 application_peer,
+                (),
+                (),
                 TestSender { inner: sender },
                 TestReceiver { inner: receiver },
             ))
@@ -2545,10 +2905,10 @@ mod tests {
         let mut config = custom_config(handshake, listen, CUSTOM_MAX_MESSAGE_SIZE);
 
         // Recovery within the test deadline must come from the handshake timeout.
-        config.handshake_timeout = Duration::from_millis(50);
-        config.dial_timeout = Duration::from_secs(20);
+        config.handshake_timeout = NZDuration!(Duration::from_millis(50));
+        config.dial_timeout = NZDuration!(Duration::from_secs(20));
         config.peer_connection_cooldown = Duration::from_millis(10);
-        config.dial_frequency = Duration::from_millis(5);
+        config.dial_frequency = NZDuration!(Duration::from_millis(5));
         config.max_concurrent_handshakes = NZU32!(2);
         config
     }
@@ -2583,8 +2943,8 @@ mod tests {
         listener_handshake: TestHandshake,
         dialer_handshake: TestHandshake,
     ) -> Pair {
-        let listener_key = listener_handshake.public_key();
-        let dialer_key = dialer_handshake.public_key();
+        let listener_key = listener_handshake.name();
+        let dialer_key = dialer_handshake.name();
         let listener_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
         let dialer_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
         let (mut listener_network, mut listener_oracle) = Network::new(
@@ -2602,7 +2962,7 @@ mod tests {
 
         listener_oracle.track(
             0,
-            AddressableTrackedPeers::new(
+            TrackedPeers::new(
                 Map::<_, Address>::try_from([(listener_key.clone(), listener_address.into())])
                     .unwrap(),
                 Map::<_, Address>::try_from([(dialer_key.clone(), dialer_address.into())]).unwrap(),
@@ -2778,7 +3138,7 @@ mod tests {
         local: (ed25519::PublicKey, SocketAddr),
         peers: impl IntoIterator<Item = (ed25519::PublicKey, SocketAddr)>,
         dial_peers: bool,
-    ) -> AddressableTrackedPeers<ed25519::PublicKey> {
+    ) -> TrackedPeers<Map<ed25519::PublicKey, Address>> {
         let peers = peers
             .into_iter()
             .map(|(key, address)| (key, address.into()))
@@ -2790,7 +3150,7 @@ mod tests {
         } else {
             peers
         };
-        AddressableTrackedPeers::new(
+        TrackedPeers::new(
             Map::try_from(primary).unwrap(),
             Map::try_from(secondary).unwrap(),
         )
@@ -2800,7 +3160,7 @@ mod tests {
         context: deterministic::Context,
         central_dials: bool,
     ) {
-        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+        const HANDSHAKE_TIMEOUT: NonZeroDuration = NZDuration!(Duration::from_secs(5));
 
         let mut handshakes =
             make_handshakes::<CUSTOM_MAX_FRAME_SIZE>(&[(10, 110), (11, 111), (12, 112)])
@@ -2812,9 +3172,9 @@ mod tests {
             .stall_next
             .store(true, Ordering::Relaxed);
 
-        let central_key = central_handshake.public_key();
-        let blocked_key = blocked_handshake.public_key();
-        let healthy_key = healthy_handshake.public_key();
+        let central_key = central_handshake.name();
+        let blocked_key = blocked_handshake.name();
+        let healthy_key = healthy_handshake.name();
         let central_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_300);
         let blocked_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_301);
         let healthy_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_302);
@@ -2898,7 +3258,7 @@ mod tests {
         let (peer, message) = receiver.recv().await.unwrap();
         assert_eq!(peer, expected_peer);
         assert_eq!(message.as_ref(), b"healthy peer progressed");
-        assert!(context.current().duration_since(stalled_at).unwrap() < HANDSHAKE_TIMEOUT);
+        assert!(context.current().duration_since(stalled_at).unwrap() < HANDSHAKE_TIMEOUT.get());
         assert_eq!(central_observations.pending.load(Ordering::Relaxed), 1);
 
         if central_dials {
@@ -2956,6 +3316,1260 @@ mod tests {
             assert!(
                 context.current().duration_since(stalled_at).unwrap() >= Duration::from_millis(50)
             );
+        });
+    }
+
+    /// Runs real authenticated lookup peers on distinct deterministic hosts (same port, unique
+    /// IPs) over the runtime's simulated network with link latency, bandwidth limits, partitions,
+    /// and isolated per-host metrics.
+    #[test_traced]
+    fn test_multihead_simulated_network() {
+        deterministic::Runner::timed(Duration::from_secs(60)).orchestrate(|world| async move {
+            let ips = [
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+            ];
+            let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 8080)).collect();
+            let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
+
+            // Configure full-mesh links with 20ms latency and a 100 KB/s cap on host 0.
+            let oracle = world.network();
+            let link = deterministic::network::Link::new(Duration::from_millis(20));
+            for &from in &ips {
+                for &to in &ips {
+                    if from != to {
+                        oracle.add_link(from, to, link).unwrap();
+                    }
+                }
+            }
+            oracle.limit_bandwidth(ips[0], Some(100_000), Some(100_000));
+
+            // Start three lookup peers bound to the same port on distinct host IPs.
+            let signers: Vec<_> = (0..3)
+                .map(|i| ed25519::PrivateKey::from_seed(100 + i))
+                .collect();
+            let pks: Vec<_> = signers.iter().map(|s| s.public_key()).collect();
+            let peer_map = Map::from_iter_dedup(
+                pks.iter()
+                    .cloned()
+                    .zip(addrs.iter().copied().map(Address::Symmetric)),
+            );
+
+            let mut senders = Vec::new();
+            let mut receivers = Vec::new();
+            for (i, (host, signer)) in hosts.iter().zip(signers.iter()).enumerate() {
+                let config = Config::test(signer.clone(), addrs[i], MAX_MESSAGE_SIZE);
+                let (mut network, mut peer_oracle) = Network::new(host.context(), config);
+                let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
+                peer_oracle.track(0, keyed_peers(peer_map.clone()));
+                network.start();
+                senders.push(sender);
+                receivers.push(receiver);
+            }
+
+            // Wait for host 0 and host 1 to establish an authenticated connection.
+            let mut s0 = senders.remove(0);
+            let mut r1 = receivers.remove(1);
+            loop {
+                let _ = s0.send(Recipients::One(pks[1].clone()), b"warmup".as_slice(), false);
+                select! {
+                    msg = r1.recv() => {
+                        let (from, payload) = msg.unwrap();
+                        assert_eq!(from, pks[0]);
+                        assert_eq!(payload.as_ref(), b"warmup");
+                        break;
+                    },
+                    _ = world.sleep(Duration::from_millis(25)) => {},
+                }
+            }
+
+            // Drain any duplicate warmup frames that were already in flight.
+            loop {
+                select! {
+                    msg = r1.recv() => {
+                        let (from, payload) = msg.unwrap();
+                        assert_eq!(from, pks[0]);
+                        assert_eq!(payload.as_ref(), b"warmup");
+                    },
+                    _ = world.sleep(Duration::from_millis(50)) => break,
+                }
+            }
+
+            // Measure one-way delivery latency and bandwidth pacing (16 KB @ 100 KB/s >= 160ms + 20ms).
+            let payload = vec![7u8; 16_000];
+            let sent_at = world.current();
+            let sent = s0.send(Recipients::One(pks[1].clone()), payload.clone(), false);
+            assert_eq!(sent, vec![pks[1].clone()]);
+            let (from, msg) = r1.recv().await.unwrap();
+            assert_eq!(from, pks[0]);
+            assert_eq!(msg.as_ref(), payload.as_slice());
+            let elapsed = world.current().duration_since(sent_at).unwrap();
+            assert!(
+                elapsed >= Duration::from_millis(180),
+                "expected at least 180ms (160ms tx + 20ms latency), got {elapsed:?}"
+            );
+
+            // Partition host 0 and host 1, verify traffic drops, then heal and verify recovery.
+            oracle.partition(ips[0], ips[1]);
+            world.sleep(Duration::from_millis(50)).await;
+            let _ = s0.send(
+                Recipients::One(pks[1].clone()),
+                b"during-partition".as_slice(),
+                false,
+            );
+            select! {
+                msg = r1.recv() => panic!("unexpected message during partition: {msg:?}"),
+                _ = world.sleep(Duration::from_millis(200)) => {},
+            }
+
+            oracle.heal(ips[0], ips[1]);
+            loop {
+                let _ = s0.send(Recipients::One(pks[1].clone()), b"healed".as_slice(), false);
+                select! {
+                    msg = r1.recv() => {
+                        let (from, payload) = msg.unwrap();
+                        assert_eq!(from, pks[0]);
+                        assert_eq!(payload.as_ref(), b"healed");
+                        break;
+                    },
+                    _ = world.sleep(Duration::from_millis(100)) => {},
+                }
+            }
+
+            // Check socket activity and per-host visibility on the connected mesh.
+            assert_mesh_metrics(&hosts[..2], &pks[..2]);
+        });
+    }
+
+    /// Runs a multi-headed lookup mesh through shaky links (asymmetric failures, blackholes,
+    /// partitions, offline flaps, latency/jitter spikes, tight bandwidth caps) and live host
+    /// crashes/restarts, verifying full-mesh recovery and deterministic execution.
+    #[test_traced]
+    fn test_multihead_chaos_shaky_network_and_crash_recovery() {
+        const N: usize = 5;
+        const CH: u64 = 0;
+        const PROBE_TAG: u8 = 0xEE;
+
+        let run_chaos = |seed: u64| {
+            let cfg = deterministic::Config::default()
+                .with_seed(seed)
+                .with_timeout(Some(Duration::from_secs(180)));
+            deterministic::Runner::new(cfg).orchestrate(|mut world| async move {
+                let ips: Vec<IpAddr> = (1..=N)
+                    .map(|i| IpAddr::V4(Ipv4Addr::new(10, 1, 0, i as u8)))
+                    .collect();
+                let addrs: Vec<SocketAddr> =
+                    ips.iter().map(|&ip| SocketAddr::new(ip, 8080)).collect();
+                let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
+                let signers: Vec<_> = (0..N)
+                    .map(|i| ed25519::PrivateKey::from_seed(1_000 + seed * 16 + i as u64))
+                    .collect();
+                let pks: Vec<_> = signers.iter().map(|s| s.public_key()).collect();
+                let full_map = Map::from_iter_dedup(
+                    pks.iter()
+                        .cloned()
+                        .zip(addrs.iter().copied().map(Address::Symmetric)),
+                );
+
+                // Configure realistic jittery full-mesh links with asymmetric bandwidth caps.
+                let net = world.network();
+                net.set_default_link(None);
+                let base_link =
+                    NetLink::new(Duration::from_millis(25)).with_jitter(Duration::from_millis(15));
+                for &from in &ips {
+                    for &to in &ips {
+                        if from != to {
+                            net.add_link(from, to, base_link).unwrap();
+                        }
+                    }
+                }
+                for (i, &ip) in ips.iter().enumerate() {
+                    let cap = 32_000 + (i * 16_000);
+                    net.limit_bandwidth(ip, Some(cap), Some(cap));
+                }
+
+                // A restarted host records probes under the same authenticated identity.
+                let seen_probes: Vec<Arc<Mutex<HashSet<usize>>>> = (0..N)
+                    .map(|_| Arc::new(Mutex::new(HashSet::new())))
+                    .collect();
+
+                let start_node =
+                    |host_ctx: deterministic::Context,
+                     i: usize,
+                     set_idx: u64,
+                     peers: Map<ed25519::PublicKey, Address>| {
+                        let mut cfg = Config::test(signers[i].clone(), addrs[i], MAX_MESSAGE_SIZE);
+                        cfg.handshake_timeout = NZDuration!(Duration::from_secs(1));
+                        cfg.dial_timeout = NZDuration!(Duration::from_secs(2));
+                        cfg.peer_connection_cooldown = Duration::from_millis(100);
+                        cfg.ping_frequency = NZDuration!(Duration::from_millis(500));
+                        cfg.dial_frequency = NZDuration!(Duration::from_millis(100));
+                        let (mut network, mut oracle) =
+                            Network::new(host_ctx.child("network"), cfg);
+                        let (sender, receiver) =
+                            network.register(CH, Quota::per_second(NZU32!(200)));
+                        oracle.track(set_idx, keyed_peers(peers));
+                        network.start();
+                        spawn_probe_reader(
+                            host_ctx,
+                            receiver,
+                            pks.clone(),
+                            PROBE_TAG,
+                            seen_probes[i].clone(),
+                        );
+                        (oracle, sender)
+                    };
+
+                let mut oracles = Vec::new();
+                let mut senders = Vec::new();
+                for (i, host) in hosts.iter().enumerate() {
+                    let (oracle, sender) = start_node(host.context(), i, 0, full_map.clone());
+                    oracles.push(oracle);
+                    senders.push(sender);
+                }
+
+                // Change links and peer sets while hosts crash and recover.
+                let mut set_idx = 0u64;
+                let mut active_partitions: Vec<(usize, usize)> = Vec::new();
+                let mut offline_hosts: Vec<usize> = Vec::new();
+                for round in 0..16u64 {
+                    // Send mixed small + multi-KB frames across all hosts.
+                    for (i, sender) in senders.iter_mut().enumerate() {
+                        let mut small = vec![0x01, i as u8, round as u8];
+                        small.extend_from_slice(&[i as u8; 32]);
+                        let _ = sender.send(Recipients::All, small, round % 2 == 0);
+                        let mut bulk = vec![0x02, i as u8, round as u8];
+                        bulk.resize(4_096, (round as u8) ^ (i as u8));
+                        let _ = sender.send(Recipients::All, bulk, false);
+                    }
+
+                    let a = (world.next_u32() as usize) % N;
+                    let b = (a + 1 + ((world.next_u32() as usize) % (N - 1))) % N;
+                    match world.next_u32() % 7 {
+                        0 => {
+                            // Asymmetric link failure (a -> b fails while b -> a still delivers).
+                            let _ = net.update_link(
+                                ips[a],
+                                ips[b],
+                                NetLink::ZERO.with_behavior(NetBehavior::Fail),
+                            );
+                        }
+                        1 => {
+                            // Transient blackhole on a -> b.
+                            let _ = net.update_link(
+                                ips[a],
+                                ips[b],
+                                NetLink::ZERO.with_behavior(NetBehavior::Blackhole),
+                            );
+                        }
+                        2 => {
+                            // Bidirectional partition.
+                            net.partition(ips[a], ips[b]);
+                            active_partitions.push((a, b));
+                        }
+                        3 => {
+                            // Flip a host offline temporarily.
+                            net.set_online(ips[a], false);
+                            offline_hosts.push(a);
+                        }
+                        4 => {
+                            // Extreme latency/jitter spike + bandwidth starvation.
+                            let _ = net.update_link(
+                                ips[a],
+                                ips[b],
+                                NetLink::new(Duration::from_millis(250))
+                                    .with_jitter(Duration::from_millis(120)),
+                            );
+                            net.limit_bandwidth(ips[a], Some(2_048), Some(2_048));
+                        }
+                        5 => {
+                            // Heal partitions, bring hosts online and omit one peer from the next set.
+                            for (x, y) in active_partitions.drain(..) {
+                                net.heal(ips[x], ips[y]);
+                            }
+                            for h in offline_hosts.drain(..) {
+                                net.set_online(ips[h], true);
+                            }
+                            set_idx += 1;
+                            let drop_idx = (round as usize) % N;
+                            let subset = Map::from_iter_dedup(
+                                pks.iter()
+                                    .enumerate()
+                                    .filter(|(j, _)| *j != drop_idx)
+                                    .map(|(j, pk)| (pk.clone(), Address::Symmetric(addrs[j]))),
+                            );
+                            for oracle in &mut oracles {
+                                oracle.track(set_idx, keyed_peers(subset.clone()));
+                            }
+                        }
+                        _ => {
+                            // Restore a previously degraded link back to Deliver.
+                            let _ = net.update_link(ips[a], ips[b], base_link);
+                            net.limit_bandwidth(ips[a], Some(64_000), Some(64_000));
+                        }
+                    }
+
+                    // Crash and restart rotating hosts mid-chaos.
+                    if round == 6 || round == 11 {
+                        let victim = if round == 6 { 3 } else { 4 };
+                        hosts[victim].crash();
+                        world.sleep(Duration::from_millis(150)).await;
+                        let restarted_ctx = hosts[victim].restart();
+                        set_idx += 1;
+                        (oracles[victim], senders[victim]) =
+                            start_node(restarted_ctx, victim, set_idx, full_map.clone());
+                        for (j, oracle) in oracles.iter_mut().enumerate() {
+                            if j != victim {
+                                oracle.track(set_idx, keyed_peers(full_map.clone()));
+                            }
+                        }
+                    }
+
+                    world.sleep(Duration::from_millis(250)).await;
+                }
+
+                // Heal the entire network and track the final full peer set on all hosts.
+                for (x, y) in active_partitions.drain(..) {
+                    net.heal(ips[x], ips[y]);
+                }
+                for h in offline_hosts.drain(..) {
+                    net.set_online(ips[h], true);
+                }
+                for &from in &ips {
+                    net.limit_bandwidth(from, Some(128_000), Some(128_000));
+                    for &to in &ips {
+                        if from != to {
+                            net.update_link(from, to, base_link).unwrap();
+                        }
+                    }
+                }
+                set_idx += 1;
+                for oracle in &mut oracles {
+                    oracle.track(set_idx, keyed_peers(full_map.clone()));
+                }
+
+                // Require a fresh probe in each direction between every pair of honest peers.
+                assert_mesh(
+                    &world,
+                    &mut senders,
+                    &seen_probes,
+                    (PROBE_TAG, Recipients::All),
+                    Duration::from_millis(200),
+                    Duration::from_secs(30),
+                    &format!("lookup chaos (seed {seed})"),
+                )
+                .await;
+
+                world.auditor().state()
+            })
+        };
+
+        let digest_1 = run_chaos(1);
+        assert_eq!(digest_1, run_chaos(1), "chaos run must be deterministic");
+        let _ = run_chaos(2);
+        let _ = run_chaos(3);
+    }
+
+    /// Exercise four honest hosts under incomplete handshakes, malformed length prefixes,
+    /// empty claims, authenticated invalid payloads, ping floods and repeated reconnects.
+    /// A slow reader keeps its connection open under a tight ingress cap.
+    #[test_traced]
+    fn test_multihead_byzantine_adversaries_and_slow_peers() {
+        const HONEST: usize = 4;
+        const CH: u64 = 0;
+        const DURING: u8 = 0xDA;
+        const AFTER: u8 = 0xDD;
+
+        let cfg = deterministic::Config::default()
+            .with_seed(77)
+            .with_timeout(Some(Duration::from_secs(120)));
+        deterministic::Runner::new(cfg).orchestrate(|world| async move {
+            let honest_ips: Vec<IpAddr> = (1..=HONEST)
+                .map(|i| IpAddr::V4(Ipv4Addr::new(10, 2, 0, i as u8)))
+                .collect();
+            let honest_addrs: Vec<SocketAddr> = honest_ips
+                .iter()
+                .map(|&ip| SocketAddr::new(ip, 8080))
+                .collect();
+            let honest_hosts: Vec<_> = honest_ips.iter().map(|&ip| world.host(ip)).collect();
+
+            // Use a distinct source IP for each adversary.
+            let slowloris_host = world.host(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 10)));
+            let garbage_host = world.host(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 11)));
+            let byz_ip = IpAddr::V4(Ipv4Addr::new(10, 2, 0, 12));
+            let slow_ip = IpAddr::V4(Ipv4Addr::new(10, 2, 0, 13));
+            let byz_host = world.host(byz_ip);
+            let slow_host = world.host(slow_ip);
+
+            let net = world.network();
+            let base_link =
+                NetLink::new(Duration::from_millis(20)).with_jitter(Duration::from_millis(10));
+            net.set_default_link(Some(base_link));
+
+            // Choke the slow-reader's ingress to maximize outbound backpressure on honest senders.
+            net.limit_bandwidth(slow_ip, Some(2_048), Some(2_048));
+
+            let honest_signers: Vec<_> = (0..HONEST)
+                .map(|i| ed25519::PrivateKey::from_seed(2_000 + i as u64))
+                .collect();
+            let byz_signer = ed25519::PrivateKey::from_seed(2_099);
+            let slow_signer = ed25519::PrivateKey::from_seed(2_098);
+            let honest_pks: Vec<_> = honest_signers.iter().map(|s| s.public_key()).collect();
+            let byz_pk = byz_signer.public_key();
+            let slow_pk = slow_signer.public_key();
+
+            let mut entries: Vec<(ed25519::PublicKey, Address)> = honest_pks
+                .iter()
+                .cloned()
+                .zip(honest_addrs.iter().copied().map(Address::Symmetric))
+                .collect();
+            entries.push((
+                byz_pk.clone(),
+                Address::Symmetric(SocketAddr::new(byz_ip, 8080)),
+            ));
+
+            // Keep honest dialers from reserving the slow reader's slot during
+            // its single inbound handshake with each host.
+            let inbound_only = Map::from_iter_dedup([(
+                slow_pk.clone(),
+                Address::Symmetric(SocketAddr::new(slow_ip, 8080)),
+            )]);
+            let peers = TrackedPeers::new(Map::from_iter_dedup(entries), inbound_only);
+
+            let mut oracles = Vec::new();
+            let mut senders = Vec::new();
+            let during: [Arc<Mutex<HashSet<usize>>>; HONEST] = Default::default();
+            let after: [Arc<Mutex<HashSet<usize>>>; HONEST] = Default::default();
+            let byz_msgs_before_block = Arc::new(AtomicUsize::new(0));
+            let byz_msgs_after_block = Arc::new(AtomicUsize::new(0));
+
+            let byz_blocked = Arc::new(AtomicBool::new(false));
+
+            for i in 0..HONEST {
+                let mut cfg =
+                    Config::test(honest_signers[i].clone(), honest_addrs[i], MAX_MESSAGE_SIZE);
+
+                // Admit unauthenticated Slowloris and garbage hosts past the IP check so they
+                // exercise the handshake parser and timeout paths. IP filtering is
+                // exercised in test_multihead_byzantine_protocol_edge_cases.
+                cfg.bypass_ip_check = true;
+                cfg.handshake_timeout = NZDuration!(Duration::from_millis(500));
+                cfg.dial_timeout = NZDuration!(Duration::from_secs(1));
+                cfg.peer_connection_cooldown = Duration::from_millis(100);
+                cfg.max_concurrent_handshakes = NZU32!(16);
+                cfg.ping_frequency = NZDuration!(Duration::from_millis(500));
+                cfg.dial_frequency = NZDuration!(Duration::from_millis(100));
+                let host_ctx = honest_hosts[i].context();
+                let (mut network, mut oracle) = Network::new(host_ctx.child("network"), cfg);
+                let (sender, mut receiver) = network.register(CH, Quota::per_second(NZU32!(200)));
+                oracle.track(0, keyed_peers(peers.clone()));
+                network.start();
+                oracles.push(oracle);
+                senders.push(sender);
+
+                let honest_pks_c = honest_pks.clone();
+                let byz_pk_c = byz_pk.clone();
+                let slow_pk_c = slow_pk.clone();
+                let during = during[i].clone();
+                let after = after[i].clone();
+                let blocked_flag = byz_blocked.clone();
+                let before_hits = byz_msgs_before_block.clone();
+                let blocked_hits = byz_msgs_after_block.clone();
+                host_ctx.child("reader").spawn(move |_| async move {
+                    while let Ok((from, payload)) = receiver.recv().await {
+                        if from == byz_pk_c {
+                            if blocked_flag.load(Ordering::SeqCst) {
+                                blocked_hits.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                before_hits.fetch_add(1, Ordering::SeqCst);
+                            }
+                            continue;
+                        }
+                        if from == slow_pk_c {
+                            continue;
+                        }
+                        let idx = honest_pks_c
+                            .iter()
+                            .position(|pk| pk == &from)
+                            .expect("untracked attacker delivered an application message");
+                        let bytes = payload.as_ref();
+                        assert!(bytes.len() >= 2 && bytes[1] as usize == idx);
+                        match bytes[0] {
+                            DURING => {
+                                during.lock().insert(idx);
+                            }
+                            AFTER => {
+                                after.lock().insert(idx);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+
+            // Keep incomplete handshakes open while other clients send malformed frames.
+            let attacks = Attacks::default();
+            let sl_handle = slow_handshakes(&slowloris_host, honest_addrs.clone(), &attacks);
+
+            // Mix malformed length prefixes with arbitrary wire data.
+            let gb_targets = honest_addrs.clone();
+            let gb_rounds = attacks.rounds(12);
+            let gb_handle = garbage_host
+                .context()
+                .child("garbage")
+                .spawn(move |ctx| async move {
+                    for round in gb_rounds {
+                        for &target in &gb_targets {
+                            if let Ok((mut sink, _stream)) = ctx.dial(target).await {
+                                let payload: Vec<u8> = match round % 3 {
+                                    0 => vec![0xFF, 0xFF, 0xFF, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF],
+                                    1 => vec![0x00, 0x00, 0x00, 0x40, 0x01, 0x02],
+                                    _ => vec![0xAA; 64],
+                                };
+                                let _ = sink.send(IoBuf::from(payload)).await;
+                            }
+                        }
+                        ctx.sleep(Duration::from_millis(120)).await;
+                    }
+                });
+
+            // Alternate malformed frames with control floods on authenticated connections.
+            let byz_targets = honest_addrs.clone();
+            let byz_pks = honest_pks.clone();
+            let byz_rounds = attacks.rounds(8);
+            let byz_handle = byz_host
+                .context()
+                .child("byzantine")
+                .spawn(move |ctx| async move {
+                    for round in byz_rounds {
+                        // Keep each receive half alive until replies to this round can arrive.
+                        let mut readers = Vec::new();
+                        for (i, &target) in byz_targets.iter().enumerate() {
+                            let Some((mut tx, rx)) = dial_as(
+                                ctx.child("dial"),
+                                byz_signer.clone(),
+                                target,
+                                byz_pks[i].clone(),
+                                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+                            )
+                            .await
+                            else {
+                                continue;
+                            };
+                            readers.push(rx);
+
+                            match (round + i) % 5 {
+                                0 => {
+                                    // Invalid Message discriminant (forces DecodeFailed disconnect).
+                                    let _ = tx.send(IoBuf::from(vec![0xFF, 0x01, 0x02])).await;
+                                }
+                                1 => {
+                                    // Ping flood well above ping_frequency / 2.
+                                    for _ in 0..10 {
+                                        let _ = tx.send(types::Message::Ping.encode()).await;
+                                    }
+                                }
+                                2 => {
+                                    // Data on unregistered channel 999.
+                                    let bad_ch = types::Message::Data(Data {
+                                        channel: 999,
+                                        message: IoBuf::from(b"bad-channel".as_slice()),
+                                    });
+                                    let _ = tx.send(bad_ch.encode()).await;
+                                }
+                                3 => {
+                                    // Valid application frame on registered channel CH.
+                                    let good_ch = types::Message::Data(Data {
+                                        channel: CH,
+                                        message: IoBuf::from(b"from-byz".as_slice()),
+                                    });
+                                    let _ = tx.send(good_ch.encode()).await;
+                                }
+                                _ => {
+                                    // Close both halves immediately.
+                                    drop((tx, readers.pop()));
+                                }
+                            }
+                        }
+                        ctx.sleep(Duration::from_millis(250)).await;
+                    }
+                });
+
+            // Stop reading after authentication to fill the send windows.
+            let slow_targets = honest_addrs.clone();
+            let slow_pks = honest_pks.clone();
+            let _slow_handle =
+                slow_host
+                    .context()
+                    .child("slow_reader")
+                    .spawn(move |ctx| async move {
+                        let mut parked = Vec::new();
+                        for (i, &target) in slow_targets.iter().enumerate() {
+                            if let Some((tx, rx)) = dial_as(
+                                ctx.child("dial"),
+                                slow_signer.clone(),
+                                target,
+                                slow_pks[i].clone(),
+                                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+                            )
+                            .await
+                            {
+                                parked.push((tx, rx));
+                            }
+                        }
+                        pending::<()>().await;
+                    });
+
+            // Fill the slow reader's pipe while the other attacks run.
+            for round in 0..12u8 {
+                for (i, sender) in senders.iter_mut().enumerate() {
+                    let mut bulk = vec![0x01, i as u8, round];
+                    bulk.resize(8_192, round ^ (i as u8));
+                    let _ = sender.send(Recipients::All, bulk, false);
+                }
+
+                if round == 4 {
+                    // Require fresh delivery in every honest direction while all attackers run.
+                    assert_mesh(
+                        &world,
+                        &mut senders,
+                        &during,
+                        (DURING, Recipients::Some(honest_pks.clone())),
+                        Duration::from_millis(200),
+                        Duration::from_secs(10),
+                        "lookup under attack",
+                    )
+                    .await;
+
+                    // Block the Byzantine peer on all honest hosts mid-attack, barrier on each
+                    // tracker's FIFO mailbox, and wait past link latency for any pre-block
+                    // in-flight frame to settle before arming the post-block assertion.
+                    for oracle in &mut oracles {
+                        crate::block_peer(oracle, byz_pk.clone());
+                        let _ = oracle.peer_set(0).await;
+                    }
+                    world.sleep(Duration::from_millis(200)).await;
+                    byz_blocked.store(true, Ordering::SeqCst);
+                }
+                world.sleep(Duration::from_millis(250)).await;
+            }
+
+            // A delayed probe from the attack cannot satisfy the recovery round.
+            attacks.finish_probes();
+            sl_handle.await.unwrap();
+            gb_handle.await.unwrap();
+            byz_handle.await.unwrap();
+            assert_attacks(&honest_hosts, &byz_pk, "ping", &slow_pk);
+
+            // Each honest peer must hear a fresh probe from every other honest peer.
+            assert_mesh(
+                &world,
+                &mut senders,
+                &after,
+                (AFTER, Recipients::Some(honest_pks)),
+                Duration::from_millis(200),
+                Duration::from_secs(20),
+                "lookup after attacks",
+            )
+            .await;
+            assert!(
+                byz_msgs_before_block.load(Ordering::SeqCst) > 0,
+                "Byzantine peer never delivered a pre-block message"
+            );
+            assert_eq!(
+                byz_msgs_after_block.load(Ordering::SeqCst),
+                0,
+                "blocked Byzantine peer delivered messages after block()"
+            );
+        });
+    }
+
+    /// Blocking a slow reader interrupts a pending write and releases its reservation.
+    /// The old connection must stop delivering application frames by the time it is released.
+    #[test_traced]
+    fn test_multihead_block_kills_stalled_slow_reader() {
+        let cfg = deterministic::Config::default()
+            .with_seed(101)
+            .with_timeout(Some(Duration::from_secs(30)));
+        deterministic::Runner::new(cfg).orchestrate(|world| async move {
+            let ip_a = IpAddr::V4(Ipv4Addr::new(10, 5, 0, 1));
+            let ip_b = IpAddr::V4(Ipv4Addr::new(10, 5, 0, 2));
+            let addr_a = SocketAddr::new(ip_a, 8080);
+            let addr_b = SocketAddr::new(ip_b, 8080);
+            let host_a = world.host(ip_a);
+            let host_b = world.host(ip_b);
+            let net = world.network();
+
+            let signer_a = ed25519::PrivateKey::from_seed(5001);
+            let signer_b = ed25519::PrivateKey::from_seed(5002);
+            let pk_a = signer_a.public_key();
+            let pk_b = signer_b.public_key();
+
+            let peer_map = Map::from_iter_dedup([
+                (pk_a.clone(), Address::Symmetric(addr_a)),
+                (pk_b.clone(), Address::Symmetric(addr_b)),
+            ]);
+
+            // Bind B synchronously before starting A so A dials B with zero readiness sleeps.
+            let ctx_b = host_b.context();
+            let mut listener_b = ctx_b.bind(addr_b).await.unwrap();
+
+            let mut cfg_a = Config::test(signer_a, addr_a, MAX_MESSAGE_SIZE);
+            let block_duration = Duration::from_millis(500);
+            cfg_a.block_duration = block_duration;
+            cfg_a.peer_connection_cooldown = Duration::from_millis(50);
+            cfg_a.dial_frequency = NZDuration!(Duration::from_millis(50));
+            let (mut net_a, mut oracle_a) = Network::new(host_a.context().child("network"), cfg_a);
+            let (mut sender_a, mut receiver_a) = net_a.register(0, Quota::per_second(NZU32!(100)));
+            oracle_a.track(0, keyed_peers(peer_map));
+            net_a.start();
+
+            // Exchange application frames in both directions before B stops reading.
+            let (peer, mut tx_b, mut rx_b) = listen_as(
+                ctx_b.child("first"),
+                &mut listener_b,
+                signer_b.clone(),
+                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+            )
+            .await;
+            assert_eq!(peer, pk_a);
+            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b, b"before-block").await;
+            arm_slow_reader(&mut sender_a, &pk_b, &mut rx_b).await;
+
+            // Hold one authenticated frame across the unread socket window.
+            stall_writer(
+                &net,
+                &host_a,
+                &mut sender_a,
+                &pk_b,
+                vec![0xAB; 96 * 1024],
+                1,
+            )
+            .await;
+
+            // The connection must still carry a fresh B-to-A frame after the window fills.
+            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b, b"window-full").await;
+
+            // Subscribe after the block so the first snapshot confirms the tracker applied it.
+            let block_time = world.current();
+            crate::block_peer(&mut oracle_a, pk_b.clone());
+            let mut blocked = oracle_a.blocked();
+            assert!(blocked.recv().await.unwrap().position(&pk_b).is_some());
+
+            // Check the old socket within the same 50 ms budget as the release.
+            assert_closed_without_peer_payload(
+                &host_a,
+                &mut receiver_a,
+                &pk_b,
+                (tx_b, rx_b),
+                block_time,
+                "lookup blocked slow-reader",
+            )
+            .await;
+
+            // A must initiate a fresh session after the block expires.
+            let (peer, mut tx_b, _rx_b) = listen_as(
+                ctx_b.child("second"),
+                &mut listener_b,
+                signer_b,
+                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+            )
+            .await;
+            assert_eq!(peer, pk_a);
+            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b, b"after-unblock").await;
+            assert!(world.current() >= block_time + block_duration);
+        });
+    }
+
+    /// Checks inbound admission, malformed frames, handshake timeouts and eviction of a
+    /// stalled peer while the honest peers continue to exchange application messages.
+    #[test_traced]
+    fn test_multihead_byzantine_protocol_edge_cases() {
+        const LIMIT: u32 = 1_024;
+
+        let cfg = deterministic::Config::default()
+            .with_seed(202)
+            .with_timeout(Some(Duration::from_secs(60)));
+        deterministic::Runner::new(cfg).orchestrate(|world| async move {
+            let ip_a = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 1));
+            let ip_b = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2));
+            let ip_byz = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 10));
+            let ip_spoof = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 11));
+            let ip_sec = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 12));
+            let addr_a = SocketAddr::new(ip_a, 8080);
+            let addr_b = SocketAddr::new(ip_b, 8080);
+            let addr_byz = SocketAddr::new(ip_byz, 8080);
+            let addr_sec = SocketAddr::new(ip_sec, 8080);
+
+            let host_a = world.host(ip_a);
+            let host_b = world.host(ip_b);
+            let host_byz = world.host(ip_byz);
+            let host_spoof = world.host(ip_spoof);
+            let host_sec = world.host(ip_sec);
+            let net = world.network();
+
+            let signer_a = ed25519::PrivateKey::from_seed(8001);
+            let signer_b = ed25519::PrivateKey::from_seed(8002);
+            let signer_byz = ed25519::PrivateKey::from_seed(8003);
+            let signer_sec = ed25519::PrivateKey::from_seed(8004);
+            let pk_a = signer_a.public_key();
+            let pk_b = signer_b.public_key();
+            let pk_byz = signer_byz.public_key();
+            let pk_sec = signer_sec.public_key();
+
+            // A accepts these identities inbound. Its dialer cannot race their admission checks.
+            let inbound_only = Map::from_iter_dedup([
+                (pk_byz.clone(), Address::Symmetric(addr_byz)),
+                (pk_sec.clone(), Address::Symmetric(addr_sec)),
+            ]);
+            let honest_only_map = Map::from_iter_dedup([
+                (pk_a.clone(), Address::Symmetric(addr_a)),
+                (pk_b.clone(), Address::Symmetric(addr_b)),
+            ]);
+
+            let make_cfg = |signer: ed25519::PrivateKey, addr: SocketAddr| {
+                let mut c = Config::test(signer, addr, LIMIT);
+                c.bypass_ip_check = false;
+                c.tracked_peer_sets = NZUsize!(2);
+                c.max_concurrent_handshakes = NZU32!(4);
+                c.handshake_timeout = NZDuration!(Duration::from_millis(300));
+                c.dial_timeout = NZDuration!(Duration::from_millis(400));
+                c.peer_connection_cooldown = Duration::from_millis(50);
+                c.dial_frequency = NZDuration!(Duration::from_millis(50));
+                c.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(100));
+                c.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(100));
+                c
+            };
+
+            let (mut net_a, mut oracle_a) = Network::new(
+                host_a.context().child("network"),
+                make_cfg(signer_a.clone(), addr_a),
+            );
+            let (mut sender_a, mut receiver_a) = net_a.register(0, Quota::per_second(NZU32!(500)));
+            oracle_a.track(
+                0,
+                keyed_peers(TrackedPeers::new(honest_only_map.clone(), inbound_only)),
+            );
+            net_a.start();
+
+            let (mut net_b, mut oracle_b) = Network::new(
+                host_b.context().child("network"),
+                make_cfg(signer_b.clone(), addr_b),
+            );
+            let (mut sender_b, mut receiver_b) = net_b.register(0, Quota::per_second(NZU32!(500)));
+            oracle_b.track(0, keyed_peers(honest_only_map.clone()));
+            net_b.start();
+
+            // Wait for honest A <-> B to connect by exchanging an initial probe.
+            let mut got_a_from_b = false;
+            let mut got_b_from_a = false;
+            while !(got_a_from_b && got_b_from_a) {
+                if !got_b_from_a {
+                    let _ = sender_a.send(Recipients::One(pk_b.clone()), b"hi-b".as_slice(), true);
+                }
+                if !got_a_from_b {
+                    let _ = sender_b.send(Recipients::One(pk_a.clone()), b"hi-a".as_slice(), true);
+                }
+                select! {
+                    msg = receiver_a.recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == pk_b && body.as_ref() == b"hi-a" {
+                            got_a_from_b = true;
+                        }
+                    },
+                    msg = receiver_b.recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == pk_a && body.as_ref() == b"hi-b" {
+                            got_b_from_a = true;
+                        }
+                    },
+                    _ = world.sleep(Duration::from_millis(20)) => {},
+                }
+            }
+
+            let ctx_spoof = host_spoof.context();
+            let ctx_byz = host_byz.context();
+            let ctx_sec = host_sec.context();
+
+            // An unregistered IP is blocked by the listener before the key is considered.
+            let server = host_a.context();
+            let blocked = || metric_sum(&server.encode(), "handshakes_blocked_total", &[]);
+            let before = blocked();
+            assert!(
+                dial_as(
+                    ctx_spoof.child("spoof_byz"),
+                    signer_byz.clone(),
+                    addr_a,
+                    pk_a.clone(),
+                    LIMIT + MAX_PAYLOAD_OVERHEAD,
+                )
+                .await
+                .is_none(),
+                "unregistered IP must be rejected when bypass_ip_check=false"
+            );
+            assert!(
+                dial_as(
+                    ctx_spoof.child("spoof_b"),
+                    signer_b.clone(),
+                    addr_a,
+                    pk_a.clone(),
+                    LIMIT + MAX_PAYLOAD_OVERHEAD,
+                )
+                .await
+                .is_none(),
+                "unregistered IP spoofing honest peer must be rejected"
+            );
+
+            let after = blocked();
+            assert_eq!(after, before + 2.0);
+
+            // A registered IP claiming a disconnected peer must match its registered egress IP.
+            assert!(
+                dial_as(
+                    ctx_byz.child("spoof_sec_from_reg"),
+                    signer_sec.clone(),
+                    addr_a,
+                    pk_a.clone(),
+                    LIMIT + MAX_PAYLOAD_OVERHEAD,
+                )
+                .await
+                .is_none(),
+                "peer dialing with disconnected sec's key from Byz's IP must fail IP check"
+            );
+            assert_eq!(blocked(), after, "the listener blocked a registered IP");
+
+            // From its registered IP, the secondary must deliver an empty application message.
+            let (mut tx, mut rx) = dial_as(
+                ctx_sec.child("sec_control"),
+                signer_sec.clone(),
+                addr_a,
+                pk_a.clone(),
+                LIMIT + MAX_PAYLOAD_OVERHEAD,
+            )
+            .await
+            .expect("secondary handshake from its registered IP");
+            tx.send(
+                types::Message::Data(Data {
+                    channel: 0,
+                    message: IoBuf::from(b"".as_slice()),
+                })
+                .encode(),
+            )
+            .await
+            .unwrap();
+
+            // A failed reservation closes the socket. Only B's initial probes can precede delivery.
+            let delivery = async {
+                loop {
+                    let (from, body) = receiver_a.recv().await.unwrap();
+                    if from == pk_sec {
+                        break body;
+                    }
+                    assert_eq!((from, body.as_ref()), (pk_b.clone(), b"hi-a".as_slice()));
+                }
+            };
+            select! {
+                body = delivery => assert!(body.is_empty()),
+                _ = async { while rx.recv().await.is_ok() {} } => {
+                    panic!("secondary disconnected before its message reached A");
+                },
+            }
+            drop((tx, rx));
+
+            // Only the disconnected secondary above isolates the source-IP check.
+            // B is already connected, and the listener always rejects its own key.
+            assert!(
+                dial_as(
+                    ctx_byz.child("spoof_b_from_reg"),
+                    signer_b.clone(),
+                    addr_a,
+                    pk_a.clone(),
+                    LIMIT + MAX_PAYLOAD_OVERHEAD,
+                )
+                .await
+                .is_none(),
+                "a second session for B must be refused"
+            );
+            assert!(
+                dial_as(
+                    ctx_byz.child("spoof_self"),
+                    signer_a.clone(),
+                    addr_a,
+                    pk_a.clone(),
+                    LIMIT + MAX_PAYLOAD_OVERHEAD,
+                )
+                .await
+                .is_none(),
+                "peer claiming A's own key must be rejected"
+            );
+
+            // A valid application probe proves admission on the connection under test.
+            let admitted =
+                async |label: &'static str, receiver: &mut super::Receiver<ed25519::PublicKey>| {
+                    world.sleep(Duration::from_millis(60)).await;
+                    let (mut tx, rx) = dial_as(
+                        ctx_byz.child(label),
+                        signer_byz.clone(),
+                        addr_a,
+                        pk_a.clone(),
+                        LIMIT + MAX_PAYLOAD_OVERHEAD,
+                    )
+                    .await
+                    .expect("attacker handshake");
+                    tx.send(
+                        types::Message::Data(Data {
+                            channel: 0,
+                            message: IoBuf::from(label.as_bytes()),
+                        })
+                        .encode(),
+                    )
+                    .await
+                    .unwrap();
+                    let (from, body) = receiver.recv().await.unwrap();
+                    assert_eq!((from, body.as_ref()), (pk_byz.clone(), label.as_bytes()));
+                    (tx, rx)
+                };
+
+            // Exact payload bounds use a client with enough headroom to send the oversized frame.
+            let (mut tx, rx) = dial_as(
+                ctx_byz.child("bounds"),
+                signer_byz.clone(),
+                addr_a,
+                pk_a.clone(),
+                LIMIT + MAX_PAYLOAD_OVERHEAD + 64,
+            )
+            .await
+            .expect("bounds handshake");
+
+            // Exact max_message_size (1024 bytes).
+            let exact = vec![0x42u8; LIMIT as usize];
+            tx.send(
+                types::Message::Data(Data {
+                    channel: 0,
+                    message: IoBuf::from(exact.clone()),
+                })
+                .encode(),
+            )
+            .await
+            .unwrap();
+            let (from, body) = receiver_a.recv().await.unwrap();
+            assert_eq!(from, pk_byz);
+            assert_eq!(body.as_ref(), exact.as_slice());
+
+            // max_message_size + 1 (1025 bytes) must disconnect Byz and NOT deliver.
+            let oversized = vec![0x43u8; LIMIT as usize + 1];
+            tx.send(
+                types::Message::Data(Data {
+                    channel: 0,
+                    message: IoBuf::from(oversized),
+                })
+                .encode(),
+            )
+            .await
+            .unwrap();
+            wait_closed(&world, rx, "oversized payload (LIMIT + 1)").await;
+            drop(tx);
+
+            // An unregistered channel ends the connection before the next message.
+            let (mut tx, rx) = admitted("bad_chan", &mut receiver_a).await;
+            tx.send(
+                types::Message::Data(Data {
+                    channel: u64::MAX,
+                    message: IoBuf::from(b"bad-ch".as_slice()),
+                })
+                .encode(),
+            )
+            .await
+            .unwrap();
+            let _ = tx
+                .send(
+                    types::Message::Data(Data {
+                        channel: 0,
+                        message: IoBuf::from(b"never-deliver".as_slice()),
+                    })
+                    .encode(),
+                )
+                .await;
+            wait_closed(&world, rx, "unregistered channel u64::MAX").await;
+            drop(tx);
+
+            // Empty frames and unknown discriminants terminate the connection.
+            for (tag, bad_frame) in [
+                ("empty decoded message frame", b"".as_slice()),
+                ("invalid wire discriminant 0xFF", &[0xFFu8][..]),
+            ] {
+                let (mut tx, rx) = admitted("bad_disc", &mut receiver_a).await;
+                tx.send(IoBuf::from(bad_frame)).await.unwrap();
+                wait_closed(&world, rx, tag).await;
+                drop(tx);
+            }
+
+            // Ten dials compete for four handshakes and one routed connection.
+            world.sleep(Duration::from_millis(60)).await;
+            let mut race_handles = Vec::new();
+            for k in 0..10usize {
+                let ctx_k = ctx_byz.child("race").with_attribute("k", k);
+                let signer_k = signer_byz.clone();
+                let pk_a_k = pk_a.clone();
+                race_handles.push(ctx_k.spawn(move |c| {
+                    dial_as(c, signer_k, addr_a, pk_a_k, LIMIT + MAX_PAYLOAD_OVERHEAD)
+                }));
+            }
+            let mut race_conns = Vec::new();
+            for h in race_handles {
+                if let Some(conn) = h.await.unwrap() {
+                    race_conns.push(conn);
+                }
+            }
+            assert!(
+                race_conns.len() >= 2,
+                "duplicate handshakes must reach the reservation race"
+            );
+
+            // A second routed probe would precede the next admission marker on receiver_a.
+            for (tx, _) in &mut race_conns {
+                let _ = tx
+                    .send(
+                        types::Message::Data(Data {
+                            channel: 0,
+                            message: IoBuf::from(b"race-ok".as_slice()),
+                        })
+                        .encode(),
+                    )
+                    .await;
+            }
+            let (from, body) = receiver_a.recv().await.unwrap();
+            assert_eq!(from, pk_byz);
+            assert_eq!(body.as_ref(), b"race-ok");
+            drop(race_conns);
+
+            // All inbound slots must recover while the original clients keep their sockets.
+            let slow_held = stall_handshakes(&host_a.context(), [&ctx_byz, &ctx_byz], addr_a).await;
+            let sec_after_sl = dial_as(
+                ctx_sec.child("sec_after_sl"),
+                signer_sec.clone(),
+                addr_a,
+                pk_a.clone(),
+                LIMIT + MAX_PAYLOAD_OVERHEAD,
+            )
+            .await
+            .expect("inbound handshake after recovery");
+            drop((sec_after_sl, slow_held));
+
+            // Confirm the slow peer is routed before testing peer-set eviction.
+            let (mut tx, mut rx) = admitted("evict_slow", &mut receiver_a).await;
+
+            arm_slow_reader(&mut sender_a, &pk_byz, &mut rx).await;
+            stall_writer(
+                &net,
+                &host_a,
+                &mut sender_a,
+                &pk_byz,
+                vec![0x77; LIMIT as usize],
+                100,
+            )
+            .await;
+
+            confirm_live_peer(&mut tx, &mut receiver_a, &pk_byz, b"window-full").await;
+
+            // Two new sets evict the last set that contains the slow peer.
+            let evict_time = world.current();
+            oracle_a.track(1, keyed_peers(honest_only_map.clone()));
+            oracle_a.track(2, keyed_peers(honest_only_map));
+            assert!(oracle_a.peer_set(2).await.is_some());
+
+            // Check the old socket within the same 50 ms budget as the release.
+            assert_closed_without_peer_payload(
+                &host_a,
+                &mut receiver_a,
+                &pk_byz,
+                (tx, rx),
+                evict_time,
+                "lookup evicted slow-reader",
+            )
+            .await;
+
+            // Require fresh messages in both directions between A and B.
+            assert_eq!(
+                sender_a.send(Recipients::One(pk_b.clone()), b"honest-a".as_slice(), true),
+                vec![pk_b.clone()]
+            );
+            assert_eq!(
+                sender_b.send(Recipients::One(pk_a.clone()), b"honest-b".as_slice(), true),
+                vec![pk_a.clone()]
+            );
+            loop {
+                let (from_b, body_b) = receiver_b.recv().await.unwrap();
+                if from_b == pk_a && body_b.as_ref() == b"hi-b" {
+                    continue;
+                }
+                assert_eq!((from_b, body_b.as_ref()), (pk_a, b"honest-a".as_slice()));
+                break;
+            }
+            loop {
+                let (from_a, body_a) = receiver_a.recv().await.unwrap();
+                if from_a == pk_b && body_a.as_ref() == b"hi-a" {
+                    continue;
+                }
+                assert_eq!((from_a, body_a.as_ref()), (pk_b, b"honest-b".as_slice()));
+                break;
+            }
+        });
+    }
+
+    /// A lookup broadcast reaches both WOTS+C links with the same message boundaries.
+    #[test_traced]
+    fn wots_c_fanout() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
+            // Only the two secondary peers dial. Both connect to the broadcaster.
+            let keys = [10, 11, 12].map(ed25519::PrivateKey::from_seed);
+            let address = |i: usize| SocketAddr::from(([127, 0, 0, 1], 12_000 + i as u16));
+            let peer = |i: usize| (keys[i].public_key(), Address::Symmetric(address(i)));
+            let peers = TrackedPeers::new(
+                Map::try_from([peer(0)]).unwrap(),
+                Map::try_from([peer(1), peer(2)]).unwrap(),
+            );
+            let source = keys[0].public_key();
+            let mut nodes = keys.into_iter().enumerate().map(|(i, key)| {
+                let handshake: WotsC<_> = WotsC::new(key, WotsConfig::default());
+                let cfg = Config::local(
+                    handshake,
+                    b"fanout",
+                    address(i),
+                    NZUsize!(3),
+                    64,
+                    NZUsize!(8),
+                );
+                let (mut network, mut oracle) =
+                    Network::new(context.child("peer").with_attribute("index", i), cfg);
+                oracle.track(0, peers.clone());
+                let channel = network.register(0, Quota::per_second(NZU32!(100)));
+                network.start();
+                channel
+            });
+            let (mut sender, _incoming) = nodes.next().unwrap();
+            let receivers: Vec<_> = nodes.map(|(_, receiver)| receiver).collect();
+
+            // Submit two messages in one turn once both routes are installed.
+            loop {
+                let checked = sender.check(Recipients::All).unwrap();
+                if checked.recipients().len() == 2 {
+                    assert!(checked.send(b"first", false).accepted());
+                    break;
+                }
+                context.sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(sender.send(Recipients::All, b"second", false).len(), 2);
+
+            // Verify the authenticated sender, payload and order on each independent chain.
+            for mut receiver in receivers {
+                for expected in [b"first".as_slice(), b"second"] {
+                    let (from, bytes) = receiver.recv().await.unwrap();
+                    assert_eq!(from, source);
+                    assert_eq!(bytes.as_ref(), expected);
+                }
+            }
         });
     }
 }

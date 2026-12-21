@@ -54,6 +54,7 @@
 //! metadata they write to the operation log. For example, if byte values are limited to 4096 bytes,
 //! check the length of the final value before adding it to a batch. A commit can succeed with an
 //! out-of-bounds value. Reads, proofs, and recovery can then fail when they decode it.
+//! A successful open does not guarantee that every retained value was decoded.
 //! [Compact databases](compact) apply the same requirement to commit metadata in their witnesses.
 //!
 //! [`codec_config`]: crate::journal::contiguous::variable::Config#structfield.codec_config
@@ -63,7 +64,9 @@
 //! `commit()` makes applied state durable. `start_sync()` is its pipelined form, which also
 //! tries to advance the recovery watermark to bound startup recovery. `sync()` makes applied state
 //! durable and advances the operation journal's recovery watermark. Full databases rebuild their
-//! Merkle digests from retained operations at every startup.
+//! Merkle digests by hashing the retained operation encodings at every startup.
+//! For proofs and replay to agree, re-encoding a decoded key or value must reproduce the bytes
+//! the log holds, including writes from earlier versions.
 //!
 //! # Initialization bounds
 //!
@@ -121,7 +124,6 @@ use thiserror::Error;
 
 pub mod any;
 pub(crate) mod bitmap;
-mod cache;
 pub mod chain;
 pub mod compact;
 #[cfg(test)]
@@ -273,11 +275,11 @@ fn single_operation_root<F: Family, H: Hasher>(operation: &impl Encode) -> H::Di
 }
 
 /// Look up the inactivity floor declared by the commit at `size - 1`. Returns `None` for
-/// size zero or when the retained operation at `size - 1` is not a commit.
+/// size zero or when the readable operation at `size - 1` is not a commit.
 ///
 /// # Errors
 ///
-/// - [`JournalError::ItemPruned`] if `size - 1` precedes the oldest retained location.
+/// - [`JournalError::ItemPruned`] if `size - 1` precedes the pruning boundary.
 /// - [`Error::DataCorrupted`] if the commit declares a floor past its own location.
 pub(crate) async fn commit_floor_at<F, R>(
     reader: &R,
@@ -312,9 +314,9 @@ where
 ///
 /// # Errors
 ///
-/// - [`Error::HistoricalFloorPruned`] if `size` is zero or the retained operation at
+/// - [`Error::HistoricalFloorPruned`] if `size` is zero or the readable operation at
 ///   `size - 1` has no commit floor.
-/// - [`JournalError::ItemPruned`] if `size - 1` precedes the oldest retained location.
+/// - [`JournalError::ItemPruned`] if `size - 1` precedes the pruning boundary.
 /// - [`Error::DataCorrupted`] if the commit declares a floor past its own location.
 pub(crate) async fn find_inactivity_floor_at<F, R>(
     reader: &R,

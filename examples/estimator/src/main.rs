@@ -2,112 +2,33 @@
 
 use clap::{Arg, Command as ClapCommand, value_parser};
 use colored::Colorize;
-use commonware_cryptography::{Signer, ed25519};
-use commonware_macros::{boxed, select_loop};
-use commonware_p2p::{
-    simulated::{Config, Link, MAX_SIZE, Network, Receiver, Sender},
-    utils::codec::{WrappedReceiver, WrappedSender, wrap},
-};
 use commonware_runtime::{
-    Clock, Handle, Metrics, Network as RNetwork, Quota, Runner, Spawner, deterministic,
+    IoBuf,
+    network::simulated::delivery::{Event, Link, Network},
 };
-use commonware_utils::{
-    NZUsize, Probability,
-    channel::{mpsc, oneshot},
-    futures::try_join_all,
-    probability,
-};
+use commonware_utils::{TestRng, probability};
 use estimator::{
-    Command, Distribution, Latencies, RegionConfig, calculate_proposer_region, calculate_threshold,
-    count_peers, crate_version, get_latency_data, mean, median, parse_task, std_dev,
+    Command, Distribution, Latencies, RegionConfig, can_command_advance, count_peers,
+    crate_version, get_latency_data, mean, median, parse_task, std_dev,
 };
-use rand_core::Rng;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroU32,
-    time::{Duration, SystemTime},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tracing::debug;
-
-/// Default rate limit set high enough to not interfere with normal operation
-const DEFAULT_QUOTA: Quota = Quota::per_second(NonZeroU32::MAX);
-
-/// The channel to use for all messages
-const DEFAULT_CHANNEL: u64 = 0;
-
-/// The success probability over all links (100%).
-const DEFAULT_SUCCESS_RATE: Probability = probability!(1.0);
-
-/// Returns a network configuration that accepts every supported application payload size.
-const fn network_config(max_peers_per_set: usize) -> Config {
-    Config {
-        max_size: MAX_SIZE,
-        max_peers_per_set: NZUsize!(max_peers_per_set),
-        disconnect_on_block: true,
-        tracked_peer_sets: NZUsize!(1),
-    }
-}
-
-/// The message type
-type Message = Vec<u8>;
-
-/// Create a message containing the ID encoded as a big-endian u32,
-/// padded to the given size.
-fn create_message(id: u32, target_size: Option<usize>) -> Message {
-    target_size.map_or_else(
-        || id.to_be_bytes().to_vec(),
-        |size| {
-            let mut message = Vec::with_capacity(size);
-            message.extend_from_slice(&id.to_be_bytes());
-            if size > 4 {
-                message.resize(size, 0);
-            }
-            message
-        },
-    )
-}
-
-/// Extract the ID from a message.
-fn extract_id_from_message(message: &Message) -> u32 {
-    // Messages are always at least 4 bytes by construction
-    u32::from_be_bytes([message[0], message[1], message[2], message[3]])
-}
-
-/// All state for a given peer
-type PeerIdentity<C> = (
-    ed25519::PublicKey,
-    String,
-    WrappedSender<Sender<ed25519::PublicKey, C>, Message>,
-    WrappedReceiver<Receiver<ed25519::PublicKey>, Message>,
-);
-
-/// The result of a peer job execution
-type PeerResult = (
-    String,
-    Vec<(usize, Duration)>,
-    Option<Vec<(usize, Duration)>>,
-);
-
-/// Context data for command processing
-struct CommandContext {
-    identity: ed25519::PublicKey,
-    proposer_identity: ed25519::PublicKey,
-    peers: usize,
-    start: SystemTime,
-}
 
 /// A map of line numbers to the latencies of all regions for that line
 type Observations = BTreeMap<usize, BTreeMap<String, Vec<f64>>>;
 
-/// A map of line numbers to the latencies of all regions for that line
-#[derive(Clone)]
+/// Completion times in milliseconds, grouped by task line.
+#[derive(Debug, Default, PartialEq)]
 struct Steps {
     all: Observations,
     proposer: BTreeMap<usize, f64>,
 }
 
 /// Results from a single simulation run
-#[derive(Clone)]
+#[derive(Debug, PartialEq)]
 struct Simulation {
     proposer_idx: usize,
     proposer_region: String,
@@ -124,6 +45,7 @@ struct Arguments {
 fn main() {
     // Initialize logging
     tracing_subscriber::fmt()
+        .without_time()
         .with_max_level(tracing::Level::DEBUG)
         .init();
 
@@ -253,10 +175,8 @@ fn run_all_simulations(
     latency_map: &Latencies,
     task_content: &str,
 ) -> Vec<Simulation> {
-    let proposers: Vec<usize> = (0..peers).collect();
-    let mut results = Vec::new();
-
-    for proposer_idx in proposers {
+    let mut results = Vec::with_capacity(peers);
+    for proposer_idx in 0..peers {
         let result = run_single_simulation(proposer_idx, distribution, dsl, latency_map);
         print_simulation_results(&result, task_content);
         results.push(result);
@@ -265,452 +185,191 @@ fn run_all_simulations(
     results
 }
 
-/// Run a single simulation with the specified proposer
+/// A peer reads one queued message each time a condition blocks.
+struct Peer {
+    next: usize,
+    ready_at: SystemTime,
+    waiting: bool,
+    inbox: VecDeque<(usize, u32)>,
+    received: BTreeMap<u32, BTreeSet<usize>>,
+}
+
+/// A compound check pays both processing costs and has no completion delay of its own.
+fn delays(command: &Command) -> (Duration, Duration) {
+    match command {
+        Command::Wait(_, _, Some(costs)) | Command::Collect(_, _, Some(costs)) => *costs,
+        Command::And(left, right) | Command::Or(left, right) => {
+            (delays(left).0 + delays(right).0, Duration::ZERO)
+        }
+        _ => (Duration::ZERO, Duration::ZERO),
+    }
+}
+
+impl Steps {
+    fn record(&mut self, line: usize, region: &str, proposer: bool, at: SystemTime) {
+        let millis = at.duration_since(UNIX_EPOCH).unwrap().as_millis() as f64;
+        self.all
+            .entry(line)
+            .or_default()
+            .entry(region.to_owned())
+            .or_default()
+            .push(millis);
+        if proposer {
+            self.proposer.insert(line, millis);
+        }
+    }
+}
+
+/// Apply per-peer bandwidth limits and one-way propagation delays.
+fn build_network(
+    regions: &[&String],
+    distribution: &Distribution,
+    latencies: &Latencies,
+) -> Network<usize> {
+    let mut network = Network::new(UNIX_EPOCH);
+    for (from, &region) in regions.iter().enumerate() {
+        let config = &distribution[region];
+        network.limit_bandwidth(&from, config.egress_cap, config.ingress_cap);
+        for (to, &other) in regions.iter().enumerate() {
+            if from == to {
+                continue;
+            }
+            let (latency, jitter) = latencies[region][other];
+            network.add_link(
+                from,
+                to,
+                Link {
+                    latency: Duration::from_micros((latency * 1000.0) as u64),
+                    jitter: Duration::from_micros((jitter * 1000.0) as u64),
+                    success_rate: probability!(1.0),
+                },
+            );
+        }
+    }
+    network
+}
+
+/// Each proposer seeds a separate run. Region order fixes peer IDs and breaks ties
+/// between simultaneous sends.
 fn run_single_simulation(
     proposer_idx: usize,
     distribution: &Distribution,
     commands: &[(usize, Command)],
     latencies: &Latencies,
 ) -> Simulation {
-    let proposer_region = calculate_proposer_region(proposer_idx, distribution);
-    let peers = count_peers(distribution);
-    let runtime_cfg = deterministic::Config::default()
-        .with_seed(proposer_idx as u64)
-        .with_cycle(Duration::from_micros(1));
-    let executor = deterministic::Runner::new(runtime_cfg);
+    // Number the peers in the same order on every run.
+    let regions: Vec<_> = distribution
+        .iter()
+        .flat_map(|(region, config)| std::iter::repeat_n(region, config.count))
+        .collect();
+    let count = regions.len();
+    let mut network = build_network(&regions, distribution, latencies);
+    let mut rng = TestRng::new(proposer_idx as u64);
+    let mut now = UNIX_EPOCH;
+    let mut peers: Vec<_> = (0..count)
+        .map(|_| Peer {
+            next: 0,
+            ready_at: now,
+            waiting: false,
+            inbox: VecDeque::new(),
+            received: BTreeMap::new(),
+        })
+        .collect();
+    let mut steps = Steps::default();
+    loop {
+        // Queue arrivals before resuming peers at the same instant.
+        for event in network.advance(now) {
+            if let Event::Received {
+                origin,
+                recipient,
+                tag,
+                ..
+            } = event
+            {
+                let id = u32::try_from(tag).expect("message IDs fit in a u32");
+                peers[recipient].inbox.push_back((origin, id));
+            }
+        }
 
-    // Run the simulation
-    let steps = executor.start(async move |context| {
-        run_simulation_logic(
-            context,
-            proposer_idx,
-            peers,
-            distribution,
-            commands,
-            latencies,
-        )
-        .await
-    });
+        // A peer blocked on a condition consumes one message per check.
+        for (index, peer) in peers.iter_mut().enumerate() {
+            let is_proposer = index == proposer_idx;
+            while let Some((line, command)) = commands.get(peer.next) {
+                if peer.ready_at > now {
+                    break;
+                }
+                if peer.waiting {
+                    let Some((from, id)) = peer.inbox.pop_front() else {
+                        break;
+                    };
+                    peer.received.entry(id).or_default().insert(from);
+                }
+
+                // Self-delivery is immediate. The network charges only remote recipients.
+                match command {
+                    Command::Propose(..) | Command::Collect(..) if !is_proposer => {}
+                    Command::Propose(id, size)
+                    | Command::Broadcast(id, size)
+                    | Command::Reply(id, size) => {
+                        let recipients = if matches!(command, Command::Reply(..)) {
+                            proposer_idx..proposer_idx + 1
+                        } else {
+                            0..count
+                        };
+                        let mut bytes = vec![0; size.unwrap_or(4).max(4)];
+                        bytes[..4].copy_from_slice(&id.to_be_bytes());
+                        let payload = IoBuf::from(bytes);
+                        for to in recipients {
+                            if index == to {
+                                peer.received.entry(*id).or_default().insert(index);
+                            } else {
+                                network.send(
+                                    &mut rng,
+                                    index,
+                                    to,
+                                    u64::from(*id),
+                                    payload.clone(),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        // A successful check is visible before its completion delay expires.
+                        let (check, completion) = delays(command);
+                        peer.ready_at = now + check;
+                        peer.waiting =
+                            !can_command_advance(command, is_proposer, count, &peer.received);
+                        if peer.waiting {
+                            continue;
+                        }
+                        steps.record(*line, regions[index], is_proposer, peer.ready_at);
+                        peer.ready_at += completion;
+                    }
+                }
+                peer.next += 1;
+            }
+        }
+
+        // Only a delivery or the end of a processing delay can unblock a peer.
+        if peers.iter().all(|peer| peer.next == commands.len()) {
+            break;
+        }
+        let timers = peers
+            .iter()
+            .filter(|peer| peer.next < commands.len() && peer.ready_at > now)
+            .map(|peer| peer.ready_at);
+        now = timers
+            .chain(network.next_event())
+            .min()
+            .expect("simulation stalled");
+    }
 
     Simulation {
         proposer_idx,
-        proposer_region,
+        proposer_region: regions[proposer_idx].clone(),
         steps,
     }
-}
-
-/// Core simulation logic that runs the network simulation
-async fn run_simulation_logic<C: Spawner + Clock + Metrics + RNetwork + Rng>(
-    context: C,
-    proposer_idx: usize,
-    peers: usize,
-    distribution: &Distribution,
-    commands: &[(usize, Command)],
-    latencies: &Latencies,
-) -> Steps {
-    let mut peer_addresses: Vec<(ed25519::PublicKey, String)> = Vec::with_capacity(peers);
-    for (region, config) in distribution {
-        for _ in 0..config.count {
-            let peer_idx = peer_addresses.len() as u64;
-            peer_addresses.push((
-                ed25519::PrivateKey::from_seed(peer_idx).public_key(),
-                region.clone(),
-            ));
-        }
-    }
-
-    let (network, mut oracle) = Network::new_with_peers(
-        context.child("network"),
-        network_config(peer_addresses.len()),
-        peer_addresses.iter().map(|(k, _)| k.clone()),
-    )
-    .await;
-    network.start();
-
-    let identities = setup_network_identities(&peer_addresses, &mut oracle, distribution).await;
-    setup_network_links(&mut oracle, &identities, latencies).await;
-
-    let (tx, mut rx) = mpsc::channel(peers);
-    let jobs = spawn_peer_jobs(&context, proposer_idx, peers, identities, commands, tx);
-
-    // Wait for all jobs to indicate they're done
-    let mut responders = Vec::with_capacity(peers);
-    for _ in 0..peers {
-        responders.push(rx.recv().await.unwrap());
-    }
-
-    // Ensure any messages in the simulator are queued (this is virtual time)
-    context.sleep(Duration::from_secs(10)).await;
-
-    // Send the shutdown signal to all jobs
-    for responder in responders {
-        responder.send(()).unwrap();
-    }
-
-    let results = try_join_all(jobs).await.unwrap();
-    process_simulation_results(results)
-}
-
-/// Set up network identities for all peers across regions
-async fn setup_network_identities<C: Clock>(
-    peers: &[(ed25519::PublicKey, String)],
-    oracle: &mut commonware_p2p::simulated::Oracle<ed25519::PublicKey, C>,
-    distribution: &Distribution,
-) -> Vec<PeerIdentity<C>> {
-    let mut identities = Vec::with_capacity(peers.len());
-
-    // Register all peers
-    for (identity, region) in peers {
-        let (sender, receiver) = oracle
-            .control(identity.clone())
-            .register(DEFAULT_CHANNEL, DEFAULT_QUOTA)
-            .await
-            .unwrap();
-        let codec_config = (commonware_codec::RangeCfg::from(..), ());
-        let (sender, receiver) = wrap::<_, _, Message>(codec_config, sender, receiver);
-        identities.push((identity.clone(), region.clone(), sender, receiver));
-    }
-
-    // Set bandwidth limits for each peer based on their region config
-    for (identity, region, _, _) in &identities {
-        let config = &distribution[region];
-        oracle
-            .limit_bandwidth(identity.clone(), config.egress_cap, config.ingress_cap)
-            .await
-            .unwrap();
-    }
-
-    identities
-}
-
-/// Set up network links between all peers with appropriate latencies
-async fn setup_network_links<C: Clock>(
-    oracle: &mut commonware_p2p::simulated::Oracle<ed25519::PublicKey, C>,
-    identities: &[PeerIdentity<C>],
-    latencies: &Latencies,
-) {
-    for (i, (identity, region, _, _)) in identities.iter().enumerate() {
-        for (j, (other_identity, other_region, _, _)) in identities.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            let latency = latencies[region][other_region];
-            let link = Link {
-                latency: Duration::from_micros((latency.0 * 1000.0) as u64),
-                jitter: Duration::from_micros((latency.1 * 1000.0) as u64),
-                success_rate: DEFAULT_SUCCESS_RATE,
-            };
-            oracle
-                .add_link(identity.clone(), other_identity.clone(), link)
-                .await
-                .unwrap();
-        }
-    }
-}
-
-/// Spawn jobs for all peers in the simulation
-fn spawn_peer_jobs<C: Spawner + Metrics + Clock>(
-    context: &C,
-    proposer_idx: usize,
-    peers: usize,
-    identities: Vec<PeerIdentity<C>>,
-    commands: &[(usize, Command)],
-    tx: mpsc::Sender<oneshot::Sender<()>>,
-) -> Vec<Handle<PeerResult>> {
-    let proposer_identity = identities[proposer_idx].0.clone();
-    let mut jobs = Vec::new();
-    for (i, (identity, region, mut sender, mut receiver)) in identities.into_iter().enumerate() {
-        let proposer_identity = proposer_identity.clone();
-        let tx = tx.clone();
-        let job = context.child("job");
-        let commands = commands.to_vec();
-        jobs.push(job.spawn(move |ctx| async move {
-            let start = ctx.current();
-            let mut completions: Vec<(usize, Duration)> = Vec::new();
-            let mut current_index = 0;
-            let mut received: BTreeMap<u32, BTreeSet<ed25519::PublicKey>> = BTreeMap::new();
-
-            loop {
-                if current_index >= commands.len() {
-                    break;
-                }
-
-                // Process commands that can be executed immediately
-                let mut advanced = true;
-                while advanced {
-                    if current_index >= commands.len() {
-                        break;
-                    }
-
-                    let mut command_ctx = CommandContext {
-                        proposer_identity: proposer_identity.clone(),
-                        peers,
-                        identity: identity.clone(),
-                        start,
-                    };
-                    let command = &commands[current_index];
-                    advanced = process_command(
-                        &ctx,
-                        &mut command_ctx,
-                        &mut current_index,
-                        command,
-                        &mut sender,
-                        &mut received,
-                        &mut completions,
-                    )
-                    .await;
-                }
-
-                if current_index >= commands.len() {
-                    break;
-                }
-
-                // Wait for incoming message
-                let (other_identity, message) = receiver.recv().await.unwrap();
-                let msg = message.unwrap();
-                let msg_id = extract_id_from_message(&msg);
-                received.entry(msg_id).or_default().insert(other_identity);
-            }
-
-            let maybe_proposer = if i == proposer_idx {
-                Some(completions.clone())
-            } else {
-                None
-            };
-
-            // Signal completion and wait for shutdown
-            let (shutter, mut listener) = oneshot::channel::<()>();
-            tx.send(shutter).await.unwrap();
-
-            // Process remaining messages until shutdown
-            select_loop! {
-                ctx,
-                on_stopped => {},
-                _ = receiver.recv() => {
-                    // Discard message
-                },
-                _ = &mut listener => {
-                    break;
-                },
-            }
-
-            (region, completions, maybe_proposer)
-        }));
-    }
-
-    jobs
-}
-
-/// Check if a single command would succeed without executing side effects
-#[boxed]
-async fn process_single_command_check<C: Clock>(
-    ctx: &C,
-    command_ctx: &CommandContext,
-    command: &(usize, Command),
-    received: &BTreeMap<u32, BTreeSet<ed25519::PublicKey>>,
-) -> bool {
-    let is_proposer = command_ctx.identity == command_ctx.proposer_identity;
-
-    // Handle delays for time-sensitive commands before checking conditions
-    match &command.1 {
-        Command::Collect(_, _, delay) | Command::Wait(_, _, delay) => {
-            if let Some((message, _)) = delay {
-                ctx.sleep(*message).await;
-            }
-        }
-        _ => {} // No delays for other commands
-    }
-
-    // For compound commands, we need to handle recursion with delays
-    match &command.1 {
-        Command::Or(cmd1, cmd2) => {
-            let cmd1_test = (command.0, cmd1.as_ref().clone());
-            let cmd2_test = (command.0, cmd2.as_ref().clone());
-            let result1 =
-                process_single_command_check(ctx, command_ctx, &cmd1_test, received).await;
-            let result2 =
-                process_single_command_check(ctx, command_ctx, &cmd2_test, received).await;
-            result1 || result2
-        }
-        Command::And(cmd1, cmd2) => {
-            let cmd1_test = (command.0, cmd1.as_ref().clone());
-            let cmd2_test = (command.0, cmd2.as_ref().clone());
-            let result1 =
-                process_single_command_check(ctx, command_ctx, &cmd1_test, received).await;
-            let result2 =
-                process_single_command_check(ctx, command_ctx, &cmd2_test, received).await;
-            result1 && result2
-        }
-        _ => {
-            // Use shared logic for basic command evaluation
-            estimator::can_command_advance(&command.1, is_proposer, command_ctx.peers, received)
-        }
-    }
-}
-
-/// Process a single command in the DSL
-async fn process_command<C: Clock>(
-    ctx: &C,
-    command_ctx: &mut CommandContext,
-    current_index: &mut usize,
-    command: &(usize, Command),
-    sender: &mut WrappedSender<Sender<ed25519::PublicKey, C>, Message>,
-    received: &mut BTreeMap<u32, BTreeSet<ed25519::PublicKey>>,
-    completions: &mut Vec<(usize, Duration)>,
-) -> bool {
-    let is_proposer = command_ctx.identity == command_ctx.proposer_identity;
-    match &command.1 {
-        Command::Propose(id, size) => {
-            if is_proposer {
-                let message = create_message(*id, *size);
-                sender.send(commonware_p2p::Recipients::All, message, true);
-                received
-                    .entry(*id)
-                    .or_default()
-                    .insert(command_ctx.identity.clone());
-            }
-            *current_index += 1;
-            true
-        }
-        Command::Broadcast(id, size) => {
-            let message = create_message(*id, *size);
-            sender.send(commonware_p2p::Recipients::All, message, true);
-            received
-                .entry(*id)
-                .or_default()
-                .insert(command_ctx.identity.clone());
-            *current_index += 1;
-            true
-        }
-        Command::Reply(id, size) => {
-            if is_proposer {
-                received
-                    .entry(*id)
-                    .or_default()
-                    .insert(command_ctx.identity.clone());
-            } else {
-                let message = create_message(*id, *size);
-                sender.send(
-                    commonware_p2p::Recipients::One(command_ctx.proposer_identity.clone()),
-                    message,
-                    true,
-                );
-            }
-            *current_index += 1;
-            true
-        }
-        Command::Collect(id, thresh, delay) => {
-            if is_proposer {
-                let count = received.get(id).map_or(0, |s| s.len());
-                let required = calculate_threshold(thresh, command_ctx.peers);
-                if let Some((message, _)) = delay {
-                    ctx.sleep(*message).await;
-                }
-                if count >= required {
-                    let duration = ctx.current().duration_since(command_ctx.start).unwrap();
-                    completions.push((command.0, duration));
-                    if let Some((_, completion)) = delay {
-                        ctx.sleep(*completion).await;
-                    }
-                    *current_index += 1;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                *current_index += 1;
-                true
-            }
-        }
-        Command::Wait(id, thresh, delay) => {
-            let count = received.get(id).map_or(0, |s| s.len());
-            let required = calculate_threshold(thresh, command_ctx.peers);
-            if let Some((message, _)) = delay {
-                ctx.sleep(*message).await;
-            }
-            if count >= required {
-                let duration = ctx.current().duration_since(command_ctx.start).unwrap();
-                completions.push((command.0, duration));
-                if let Some((_, completion)) = delay {
-                    ctx.sleep(*completion).await;
-                }
-                *current_index += 1;
-                true
-            } else {
-                false
-            }
-        }
-        Command::Or(cmd1, cmd2) => {
-            // For OR: succeed if either command would succeed
-            // Create temporary command structs for testing
-            let cmd1_test = (command.0, cmd1.as_ref().clone());
-            let cmd2_test = (command.0, cmd2.as_ref().clone());
-
-            // Test first command
-            let result1 =
-                process_single_command_check(ctx, command_ctx, &cmd1_test, received).await;
-            let result2 =
-                process_single_command_check(ctx, command_ctx, &cmd2_test, received).await;
-
-            if result1 || result2 {
-                let duration = ctx.current().duration_since(command_ctx.start).unwrap();
-                completions.push((command.0, duration));
-                *current_index += 1;
-                true
-            } else {
-                false
-            }
-        }
-        Command::And(cmd1, cmd2) => {
-            // For AND: succeed only if both commands would succeed
-            // Create temporary command structs for testing
-            let cmd1_test = (command.0, cmd1.as_ref().clone());
-            let cmd2_test = (command.0, cmd2.as_ref().clone());
-
-            // Test both commands
-            let result1 =
-                process_single_command_check(ctx, command_ctx, &cmd1_test, received).await;
-            let result2 =
-                process_single_command_check(ctx, command_ctx, &cmd2_test, received).await;
-
-            if result1 && result2 {
-                let duration = ctx.current().duration_since(command_ctx.start).unwrap();
-                completions.push((command.0, duration));
-                *current_index += 1;
-                true
-            } else {
-                false
-            }
-        }
-    }
-}
-
-/// Process simulation results and extract wait/proposer latencies
-fn process_simulation_results(results: Vec<PeerResult>) -> Steps {
-    let mut steps = Steps {
-        all: BTreeMap::new(),
-        proposer: BTreeMap::new(),
-    };
-
-    for (region, completions, maybe_proposer) in results {
-        for (line, duration) in completions {
-            steps
-                .all
-                .entry(line)
-                .or_default()
-                .entry(region.clone())
-                .or_default()
-                .push(duration.as_millis() as f64);
-        }
-        if let Some(completions) = maybe_proposer {
-            steps.proposer = completions
-                .into_iter()
-                .map(|(line, dur)| (line, dur.as_millis() as f64))
-                .collect();
-        }
-    }
-
-    steps
 }
 
 /// Print results for a single simulation
@@ -902,11 +561,79 @@ fn print_aggregated_regional_statistics(observations: &Observations, line_num: u
 mod tests {
     use super::*;
 
+    fn local_pair(egress_cap: Option<usize>) -> (Distribution, Latencies) {
+        let region = String::from("local");
+        let distribution = BTreeMap::from([(
+            region.clone(),
+            RegionConfig {
+                count: 2,
+                egress_cap,
+                ingress_cap: None,
+            },
+        )]);
+        let latencies = BTreeMap::from([(region.clone(), BTreeMap::from([(region, (0.0, 0.0))]))]);
+        (distribution, latencies)
+    }
+
     #[test]
-    fn accepts_config() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let _ = Network::<_, ed25519::PublicKey>::new(context, network_config(1));
-        });
+    fn transmission_charges_the_declared_message_size() {
+        // Two peers share a region with no propagation delay.
+        let (distribution, latencies) = local_pair(Some(4));
+        let commands = parse_task(
+            "propose{0}\nwait{0, threshold=1}\nreply{1, size=8}\ncollect{1, threshold=2}",
+        );
+
+        // At 4 B/s the 4-byte proposal takes 1 s and the 8-byte reply takes 2 s.
+        let result = run_single_simulation(0, &distribution, &commands, &latencies);
+        assert_eq!(result.steps.all[&2]["local"], [0.0, 1000.0]);
+        assert_eq!(result.steps.proposer[&4], 3000.0);
+    }
+
+    #[test]
+    fn delays_keep_arrivals_queued_until_the_peer_can_process_them() {
+        // The proposal arrives during the follower's first check.
+        let (distribution, latencies) = local_pair(None);
+        let commands = parse_task(
+            "propose{0}\n\
+             wait{0, threshold=1, delay=(2,3)}\n\
+             reply{1}\n\
+             collect{1, threshold=2, delay=(1,2)}\n\
+             wait{0, threshold=1, delay=(1,0)} || wait{9, threshold=1, delay=(2,0)}",
+        );
+        let result = run_single_simulation(0, &distribution, &commands, &latencies);
+
+        // Times in milliseconds. Both branches of the final check incur their delay.
+        // proposer   2 + 3 -> 5   wait for reply -> 7 + 1 -> 8 + 2 -> 10 + 3 -> 13
+        // follower   2 + 2 -> 4 + 3 -> reply at 7 -> 7 + 3 -> 10
+        assert_eq!(result.steps.all[&2]["local"], [2.0, 4.0]);
+        assert_eq!(result.steps.proposer[&4], 8.0);
+        assert_eq!(result.steps.all[&5]["local"], [10.0, 13.0]);
+    }
+
+    #[test]
+    fn repeatable_with_jitter_and_bandwidth_limits() {
+        // The proposer sends across regions and shares its uplink across three sends.
+        let distribution = ["eu-west-1", "us-east-1"]
+            .into_iter()
+            .map(|region| {
+                (
+                    region.to_owned(),
+                    RegionConfig {
+                        count: 2,
+                        egress_cap: Some(1000),
+                        ingress_cap: Some(500),
+                    },
+                )
+            })
+            .collect();
+        let latencies = get_latency_data(false);
+        let commands = parse_task(include_str!("../simplex_with_certificates.lazy"));
+
+        // Compare all wait times, including those from non-proposers.
+        let run = || run_single_simulation(2, &distribution, &commands, &latencies);
+        let first = run();
+        assert_eq!(first.steps.proposer.len(), 3);
+        assert!(first.steps.proposer.values().any(|&ms| ms > 0.0));
+        assert_eq!(first, run());
     }
 }

@@ -13,6 +13,7 @@ clippy_toolchain := if use_rustup == "true" { "+" + clippy_version } else { "" }
 rustfmt_toolchain := if use_rustup == "true" { if env("RUSTFMT", "") == "" { "+" + rustfmt_version } else { "" } } else { "" }
 dylint_toolchain := if use_rustup == "true" { "+" + dylint_version } else { "" }
 partition := "1/1"
+fuzz_jobs := "1"
 
 alias f := fix-fmt
 alias l := lint
@@ -206,6 +207,10 @@ cooldown:
 dylint: install-dylint-toolchain
     cargo {{ dylint_toolchain }} dylint --all --workspace -- --all-targets --features commonware-utils/analysis
 
+# Scan generic bounds with rustc's trait elaboration. Pass --fix to apply suggestions.
+implied-bounds *args: install-dylint-toolchain
+    cargo {{ dylint_toolchain }} dylint --lib implied_bounds --workspace {{ args }} -- --all-targets --features commonware-utils/analysis
+
 # Install the compiler and components pinned for the custom lints (skipped when COMMONWARE_NO_RUSTUP is set)
 install-dylint-toolchain:
     if [ "{{ use_rustup }}" = "true" ]; then rustup toolchain install {{ dylint_version }} --profile minimal --component rustc-dev --component llvm-tools-preview; fi
@@ -213,9 +218,15 @@ install-dylint-toolchain:
 # Run all fuzz tests in a given directory.
 #
 # `partition` is "N/M", run partition N of M, where targets are hash-distributed across M jobs.
+# `fuzz_jobs` sets how many fuzz targets run concurrently within this partition (default 1).
 fuzz fuzz_dir max_time='60' max_mem='4000':
     #!/usr/bin/env bash
     set -euo pipefail
+    jobs="{{fuzz_jobs}}"
+    if ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: fuzz_jobs must be a positive integer, got '$jobs'" >&2
+        exit 1
+    fi
     # cargo-fuzz sets RUSTFLAGS itself, which takes precedence over .cargo/config.toml.
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg commonware_stability_WIP"
     targets=$(cargo {{nightly_version}} fuzz list --fuzz-dir {{fuzz_dir}} | python3 .github/scripts/hash_partition.py {{partition}})
@@ -232,10 +243,23 @@ fuzz fuzz_dir max_time='60' max_mem='4000':
     trap 'mv "$manifest.orig" "$manifest"' EXIT
     python3 .github/scripts/keep_fuzz_targets.py "$manifest" $targets
     cargo {{nightly_version}} fuzz build --fuzz-dir {{fuzz_dir}}
-    for target in $targets; do
-        cargo {{nightly_version}} fuzz run $target --fuzz-dir {{fuzz_dir}} -- -max_total_time={{max_time}} -rss_limit_mb={{max_mem}}
-        rm -f {{fuzz_dir}}/target/*/release/$target
-    done
+    target_list=()
+    while IFS= read -r target; do
+        [ -n "$target" ] && target_list+=("$target")
+    done <<< "$targets"
+    if [ "$jobs" -eq 1 ] || [ "${#target_list[@]}" -le 1 ]; then
+        for target in "${target_list[@]}"; do
+            cargo {{nightly_version}} fuzz run "$target" --fuzz-dir {{fuzz_dir}} -- -max_total_time={{max_time}} -rss_limit_mb={{max_mem}}
+        done
+    else
+        python3 .github/scripts/run_fuzz_targets.py \
+            --jobs "$jobs" \
+            --fuzz-dir {{fuzz_dir}} \
+            --max-time {{max_time}} \
+            --max-mem {{max_mem}} \
+            --toolchain "{{nightly_version}}" \
+            "${target_list[@]}"
+    fi
 
 # Run cargo-hack with feature powerset
 hack *args='':
@@ -322,15 +346,26 @@ check-stability *args='':
     # wrapper (which breaks sccache). The wrapper script invokes it internally.
     export COMMONWARE_RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
     export NIGHTLY_VERSION="{{ env_nightly_version }}"
+    has_pkg=false
+    for arg in $extra_args; do
+        case "$arg" in
+            -p|--package|--package=*) has_pkg=true ;;
+        esac
+    done
+    if [ "$has_pkg" = true ]; then
+        scope_args="$extra_args"
+    else
+        scope_args="--workspace $excludes $extra_args"
+    fi
     if [ -z "$level" ]; then
         for name in "${LEVEL_NAMES[@]}"; do
             echo "Checking commonware_stability_${name}..."
-            COMMONWARE_STABILITY_LEVEL="${name}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${name}" cargo check --workspace --lib $excludes $extra_args || exit 1
+            COMMONWARE_STABILITY_LEVEL="${name}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${name}" cargo check --lib $scope_args || exit 1
         done
         echo "All stability levels pass!"
         echo "Checking for unmarked public items..."
         ./scripts/find_unstable_public.sh $extra_args
     else
         echo "Checking commonware_stability_${level}..."
-        COMMONWARE_STABILITY_LEVEL="${level}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${level}" cargo check --workspace --lib $excludes $extra_args
+        COMMONWARE_STABILITY_LEVEL="${level}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${level}" cargo check --lib $scope_args
     fi

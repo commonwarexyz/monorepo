@@ -67,10 +67,11 @@ type TestOperator = Operator<PublicKey, PrivateKey, Sha256, u64>;
 type TestSender = Sender<PrivateKey, PublicKey, Sha256, u64>;
 type TestReceiver = Receiver<PublicKey, PublicKey, Sha256, u64>;
 type TestValidator = DeployedValidator<PublicKey, PublicKey, u64>;
-type TestLedger = Ledger<PublicKey, PublicKey, scheme::Scheme, Sha256, u64>;
+type TestScheme = scheme::Scheme<PublicKey>;
+type TestLedger = Ledger<PublicKey, PublicKey, TestScheme, Sha256, u64>;
 type TestClose = Close<PublicKey, PublicKey, u64>;
 type TestProposal = Proposal<PublicKey, Sha256, Sequential, u64>;
-type TestDeployment = Deployment<PublicKey, PrivateKey, scheme::Scheme, u64>;
+type TestDeployment = Deployment<PublicKey, PrivateKey, TestScheme, u64>;
 
 /// A validator of a deployment under test with user keys `P`, operator key `O`, and amounts `A`.
 type DeployedValidator<P, O, A> =
@@ -278,7 +279,6 @@ fn config_for<O: commonware_cryptography::PublicKey>(
             log: log(name.to_string()),
             grafted_metadata_partition: format!("{name}-grafted-metadata"),
             translator: EightCap,
-            init_cache: None,
             init_buffer: NZUsize!(1024),
             init_concurrency: NZUsize!(2),
         },
@@ -321,7 +321,7 @@ struct Deployment<
 
 /// Returns the signing schemes of `validators` validators and the verifier of their
 /// certificates. Every call returns the same keys.
-fn committee(validators: u32) -> (Vec<scheme::Scheme>, scheme::Scheme) {
+fn committee(validators: u32) -> (Vec<TestScheme>, TestScheme) {
     let fixture = scheme::fixture(&mut test_rng(), NAMESPACE, validators);
     (fixture.schemes, fixture.verifier)
 }

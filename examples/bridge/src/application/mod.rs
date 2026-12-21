@@ -2,7 +2,7 @@
 //! This includes things like how to produce/verify blocks and how to identify which
 //! participants are active at a given view.
 
-use crate::Scheme;
+use crate::{CertificateVerifier, Scheme};
 use commonware_cryptography::Hasher;
 use std::num::NonZeroUsize;
 
@@ -29,7 +29,7 @@ pub struct Config<S: Sender, R: Receiver> {
     pub this_network: Scheme,
 
     /// Certificate verifier for the other network.
-    pub other_network: Scheme,
+    pub other_network: CertificateVerifier,
 
     /// Number of messages from consensus to hold in our backlog
     /// before blocking.

@@ -1,6 +1,6 @@
-//! Keccak-256 implementation of the [Hasher] trait.
+//! Keccak-256 implementation of the [crate::Hasher] trait.
 //!
-//! Uses the `sha3` crate with Keccak padding, as used by Ethereum.
+//! Uses the `sha3` crate with Ethereum's original Keccak padding.
 //! Keccak-256 and SHA3-256 produce different digests.
 //!
 //! # Example
@@ -19,20 +19,7 @@
 //! println!("digest: {:?}", digest);
 //! ```
 
-use crate::Hasher;
-use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_formatting::Hex;
-use commonware_math::algebra::Random;
-use commonware_parallel::Strategy;
-use commonware_utils::{Array, Span, sequence::FixedBytes};
-use core::{
-    cmp::Ordering,
-    fmt::{Debug, Display},
-    ops::Deref,
-};
-use rand_core::CryptoRng;
-use sha3::Digest as _;
+use commonware_codec::FixedArray;
 use zeroize::Zeroize;
 
 /// The underlying Keccak-256 implementation.
@@ -40,144 +27,25 @@ pub type CoreKeccak256 = sha3::Keccak256;
 
 const DIGEST_LENGTH: usize = 32;
 
-/// Keccak-256 hasher.
-#[derive(Debug, Default)]
-pub struct Keccak256 {
-    hasher: CoreKeccak256,
-}
-
-impl Hasher for Keccak256 {
-    type Digest = Digest;
-
-    fn hash(parts: &[&[u8]]) -> Self::Digest {
-        let mut hasher = Self::default();
-        for part in parts {
-            hasher.update(part);
-        }
-        hasher.finalize().1
-    }
-
-    fn hash_pair(
-        left: &[&[u8]],
-        right: &[&[u8]],
-        _strategy: &impl Strategy,
-    ) -> (Self::Digest, Self::Digest) {
-        (Self::hash(left), Self::hash(right))
-    }
-
-    fn update(&mut self, message: &[u8]) -> &mut Self {
-        self.hasher.update(message);
-        self
-    }
-
-    fn finalize(mut self) -> (Self, Self::Digest) {
-        let finalized = self.hasher.finalize_reset();
-        let array: [u8; DIGEST_LENGTH] = finalized.into();
-        (self, Self::Digest::from(array))
-    }
-}
+/// Keccak-256 with the original domain suffix. Transcripts use SHAKE256 for noise.
+#[derive(Clone, Debug, Default)]
+pub struct Keccak256(pub(super) CoreKeccak256);
 
 /// Digest of a Keccak-256 hashing operation.
-#[derive(Clone, Copy, Eq, PartialEq, Hash, FixedArray)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash, FixedArray, Zeroize)]
 #[fixed_array(infallible)]
 #[repr(transparent)]
 pub struct Digest(pub [u8; DIGEST_LENGTH]);
 
-impl Ord for Digest {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        FixedBytes::new(self.0).cmp(&FixedBytes::new(other.0))
-    }
-}
-
-impl PartialOrd for Digest {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[cfg(feature = "arbitrary")]
-impl<'a> arbitrary::Arbitrary<'a> for Digest {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let len = u.int_in_range(0..=256)?;
-        let data = u.bytes(len)?;
-        Ok(Keccak256::hash(&[data]))
-    }
-}
-
-impl Write for Digest {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.0.write(buf);
-    }
-}
-
-impl Read for Digest {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let array = <[u8; DIGEST_LENGTH]>::read(buf)?;
-        Ok(Self(array))
-    }
-}
-
-impl FixedSize for Digest {
-    const SIZE: usize = DIGEST_LENGTH;
-}
-
-impl Span for Digest {}
-
-impl Array for Digest {}
-
-impl AsRef<[u8]> for Digest {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Deref for Digest {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Debug for Digest {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.0))
-    }
-}
-
-impl Display for Digest {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.0))
-    }
-}
-
-impl crate::Digest for Digest {
-    const EMPTY: Self = Self([0u8; DIGEST_LENGTH]);
-}
-
-impl Random for Digest {
-    fn random(mut rng: impl CryptoRng) -> Self {
-        let mut array = [0u8; DIGEST_LENGTH];
-        rng.fill_bytes(&mut array);
-        Self(array)
-    }
-}
-
-impl Zeroize for Digest {
-    fn zeroize(&mut self) {
-        self.0.zeroize();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::{Copying, DecodeExt, Encode};
+    use crate::Hasher;
+    use commonware_codec::{Copying, DecodeExt, Encode, FixedSize};
     use commonware_formatting::hex;
     use commonware_parallel::Sequential;
+    use core::cmp::Ordering;
+    use sha3::Digest as _;
 
     const EMPTY_DIGEST: [u8; DIGEST_LENGTH] =
         hex!("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");

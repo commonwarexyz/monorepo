@@ -6,7 +6,7 @@
 
 use crate::{
     Context,
-    index::{Factory as IndexFactory, Unordered},
+    index::Factory as IndexFactory,
     journal::{authenticated, contiguous::Mutable},
     merkle::{self, Location},
     qmdb::{
@@ -17,6 +17,7 @@ use crate::{
             operation::{Operation, update::Update},
         },
         metrics::Metrics,
+        operation::KeyConfig,
         sync,
     },
 };
@@ -42,7 +43,6 @@ async fn build_db<F, E, U, I, H, C, S>(
     apply_batch_size: NonZeroU64,
     init_concurrency: NonZeroUsize,
     init_buffer: NonZeroUsize,
-    cache_size: Option<NonZeroUsize>,
 ) -> Result<Db<F, E, C, I, H, U, S>, qmdb::Error<F>>
 where
     F: merkle::Family,
@@ -52,7 +52,7 @@ where
     H: Hasher,
     C: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     let hasher = qmdb::hasher::<H>();
 
@@ -77,7 +77,6 @@ where
         None,
         init_concurrency,
         init_buffer,
-        cache_size,
         metrics,
     )
     .await?;
@@ -95,11 +94,11 @@ where
             Config = <C as sync::Journal<F>>::Config,
         > + sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
+    I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     type Family = F;
     type Context = E;
@@ -142,11 +141,11 @@ where
             Config = <C as sync::Journal<F>>::Config,
         > + sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
+    I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     async fn from_sync_result(
         context: E,
@@ -166,13 +165,15 @@ where
             apply_batch_size,
             config.init_concurrency,
             config.init_buffer,
-            config.init_cache,
         )
         .await
     }
 
     async fn persist_sync_result(mut self) -> Result<Self, qmdb::Error<F>> {
         self.log = self.log.persist_boundary().await?;
+
+        // Recording the boundary releases blobs, which the retained gauge counts.
+        self.update_metrics();
         Ok(self)
     }
 

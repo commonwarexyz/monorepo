@@ -1,10 +1,10 @@
 {
-  "range-1024-middle-64-calldata": "119580",
-  "range-1024-middle-64-memory": "126295",
-  "range-2-calldata": "4113",
-  "range-2-memory": "4611",
-  "single-1024-last-calldata": "6482",
-  "single-1024-last-memory": "6752",
-  "single-2-calldata": "2974",
-  "single-2-memory": "3166"
+  "range-1024-middle-64-calldata": "117798",
+  "range-1024-middle-64-memory": "124508",
+  "range-2-calldata": "4044",
+  "range-2-memory": "4543",
+  "single-1024-last-calldata": "4543",
+  "single-1024-last-memory": "4814",
+  "single-2-calldata": "2909",
+  "single-2-memory": "3102"
 }

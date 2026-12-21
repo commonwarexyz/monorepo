@@ -31,13 +31,15 @@ use commonware_codec::{
     Encode, Error as CodecError, ReadExt,
     varint::{MAX_U64_VARINT_SIZE, UInt},
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, IoBuf, IoBufs, Spawner, spawn_cell};
-use commonware_utils::channel::{
-    fallible::FallibleExt,
-    mpsc::{self, error::TrySendError},
-    oneshot,
+use commonware_utils::{
+    Array,
+    channel::{
+        fallible::FallibleExt,
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
 };
 use std::{collections::HashMap, fmt::Debug, num::NonZeroUsize, time::SystemTime};
 use thiserror::Error;
@@ -61,33 +63,33 @@ pub fn parse(mut buf: IoBuf) -> Result<(Channel, IoBuf), CodecError> {
 }
 
 /// Control messages for the [Muxer].
-enum Control<P: PublicKey> {
+enum Control<N: Array> {
     Register {
         subchannel: Channel,
-        sender: oneshot::Sender<mpsc::Receiver<Message<P>>>,
+        sender: oneshot::Sender<mpsc::Receiver<Message<N>>>,
     },
     Deregister {
         subchannel: Channel,
     },
 }
 
-/// Routing table mapping each [Channel] to the [mpsc::Sender] for [`Message<P>`].
-type Routes<P> = HashMap<Channel, mpsc::Sender<Message<P>>>;
+/// Routing table mapping each [Channel] to the [mpsc::Sender] for [`Message<N>`].
+type Routes<N> = HashMap<Channel, mpsc::Sender<Message<N>>>;
 
 /// A backup channel response with the [Channel] that wasn't registered and the [Message] received.
-type BackupResponse<P> = (Channel, Message<P>);
+type BackupResponse<N> = (Channel, Message<N>);
 
 /// A multiplexer of p2p channels into subchannels.
 pub struct Muxer<E: Spawner, S: Sender, R: Receiver> {
     context: ContextCell<E>,
     sender: S,
     receiver: R,
-    control_rx: mpsc::UnboundedReceiver<Control<R::PublicKey>>,
-    routes: Routes<R::PublicKey>,
-    backup: Option<mpsc::Sender<BackupResponse<R::PublicKey>>>,
+    control_rx: mpsc::UnboundedReceiver<Control<R::Name>>,
+    routes: Routes<R::Name>,
+    backup: Option<mpsc::Sender<BackupResponse<R::Name>>>,
 }
 
-impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R> {
+impl<E: Spawner, S: Sender, R: Receiver<Name = S::Name>> Muxer<E, S, R> {
     /// Create a multiplexed wrapper around a [Sender] and [Receiver] pair, and return a ([Muxer],
     /// [MuxHandle]) pair that can be used to register routes dynamically.
     pub fn new(context: E, sender: S, receiver: R) -> (Self, MuxHandle<S>) {
@@ -157,11 +159,11 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
             // Process network messages.
             message = self.receiver.recv() => {
                 // Decode the message.
-                let (pk, bytes) = message?;
+                let (name, bytes) = message?;
                 let (subchannel, bytes) = match parse(bytes) {
                     Ok(parsed) => parsed,
                     Err(_) => {
-                        debug!(?pk, "invalid message: missing subchannel");
+                        debug!(?name, "invalid message: missing subchannel");
                         continue;
                     }
                 };
@@ -170,7 +172,7 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
                 let Some(sender) = self.routes.get_mut(&subchannel) else {
                     // Attempt to use the backup channel if available.
                     if let Some(backup) = &mut self.backup
-                        && let Err(e) = backup.try_send((subchannel, (pk, bytes)))
+                        && let Err(e) = backup.try_send((subchannel, (name, bytes)))
                     {
                         debug!(?subchannel, ?e, "failed to send message to backup channel");
                     }
@@ -182,7 +184,7 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
 
                 // Send the message to the subchannel using non-blocking try_send
                 // to avoid head-of-line blocking when one subchannel is slow.
-                if let Err(e) = sender.try_send((pk, bytes)) {
+                if let Err(e) = sender.try_send((name, bytes)) {
                     // Check if the channel is disconnected (receiver dropped)
                     if matches!(e, TrySendError::Closed(_)) {
                         // Remove the route for the subchannel.
@@ -204,7 +206,7 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
 #[derive(Clone)]
 pub struct MuxHandle<S: Sender> {
     sender: S,
-    control_tx: mpsc::UnboundedSender<Control<S::PublicKey>>,
+    control_tx: mpsc::UnboundedSender<Control<S::Name>>,
     capacity: NonZeroUsize,
 }
 
@@ -216,7 +218,7 @@ impl<S: Sender> MuxHandle<S> {
     pub async fn register(
         &mut self,
         subchannel: Channel,
-    ) -> Result<(SubSender<S>, SubReceiver<S::PublicKey>), Error> {
+    ) -> Result<(SubSender<S>, SubReceiver<S::Name>), Error> {
         let (tx, rx) = oneshot::channel();
         self.control_tx
             .send(Control::Register {
@@ -249,12 +251,12 @@ pub struct SubSender<S: Sender> {
 }
 
 impl<S: Sender> LimitedSender for SubSender<S> {
-    type PublicKey = S::PublicKey;
-    type Checked<'a> = CheckedGlobalSender<'a, S>;
+    type Name = S::Name;
+    type Checked<'a> = CheckedSubSender<'a, S>;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.inner
             .check(recipients)
@@ -263,18 +265,18 @@ impl<S: Sender> LimitedSender for SubSender<S> {
 }
 
 /// Receiver that yields messages for a specific subchannel.
-pub struct SubReceiver<P: PublicKey> {
-    receiver: mpsc::Receiver<Message<P>>,
-    control_tx: Option<mpsc::UnboundedSender<Control<P>>>,
+pub struct SubReceiver<N: Array> {
+    receiver: mpsc::Receiver<Message<N>>,
+    control_tx: Option<mpsc::UnboundedSender<Control<N>>>,
     subchannel: Channel,
     capacity: NonZeroUsize,
 }
 
-impl<P: PublicKey> Receiver for SubReceiver<P> {
+impl<N: Array> Receiver for SubReceiver<N> {
     type Error = Error;
-    type PublicKey = P;
+    type Name = N;
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         self.receiver.recv().await.ok_or(Error::RecvFailed)
     }
 
@@ -283,13 +285,13 @@ impl<P: PublicKey> Receiver for SubReceiver<P> {
     }
 }
 
-impl<P: PublicKey> Debug for SubReceiver<P> {
+impl<N: Array> Debug for SubReceiver<N> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SubReceiver({})", self.subchannel)
     }
 }
 
-impl<P: PublicKey> Drop for SubReceiver<P> {
+impl<N: Array> Drop for SubReceiver<N> {
     fn drop(&mut self) {
         // Take the control channel to avoid cloning.
         let control_tx = self
@@ -304,7 +306,14 @@ impl<P: PublicKey> Drop for SubReceiver<P> {
     }
 }
 
-/// Sender that can send messages over any sub [Channel].
+/// Sends on an explicit subchannel. Use [MuxHandle::register] for a generic [Sender].
+///
+/// ```compile_fail
+/// use commonware_p2p::{Sender, utils::mux::GlobalSender};
+/// fn unbound<S: Sender>(sender: GlobalSender<S>) -> impl Sender {
+///     sender
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct GlobalSender<S: Sender> {
     inner: S,
@@ -320,7 +329,7 @@ impl<S: Sender> GlobalSender<S> {
     pub fn send(
         &mut self,
         subchannel: Channel,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
         payload: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> Unreliable<Feedback> {
@@ -329,48 +338,53 @@ impl<S: Sender> GlobalSender<S> {
             |checked| checked.with_subchannel(subchannel).send(payload, priority),
         )
     }
-}
 
-impl<S: Sender> LimitedSender for GlobalSender<S> {
-    type PublicKey = S::PublicKey;
-    type Checked<'a> = CheckedGlobalSender<'a, S>;
-
-    fn check(
+    /// Spend the recipients' quota once. Select a subchannel before sending.
+    pub fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
+        recipients: Recipients<S::Name>,
+    ) -> Result<CheckedGlobalSender<'_, S>, SystemTime> {
         self.inner
             .check(recipients)
-            .map(|checked| CheckedGlobalSender {
-                subchannel: None,
-                inner: checked,
-            })
+            .map(|inner| CheckedGlobalSender { inner })
     }
 }
 
-/// A checked sender for a [GlobalSender].
+/// Recipients checked by a [GlobalSender] before choosing a subchannel.
 pub struct CheckedGlobalSender<'a, S: Sender> {
-    subchannel: Option<Channel>,
     inner: S::Checked<'a>,
 }
 
 impl<'a, S: Sender> CheckedGlobalSender<'a, S> {
-    /// Set the subchannel for this sender.
-    pub const fn with_subchannel(mut self, subchannel: Channel) -> Self {
-        self.subchannel = Some(subchannel);
-        self
+    /// Returns the recipients retained by the check.
+    pub fn recipients(&self) -> Vec<S::Name> {
+        self.inner.recipients()
+    }
+
+    /// Bind the subchannel without charging the recipients again.
+    pub fn with_subchannel(self, subchannel: Channel) -> CheckedSubSender<'a, S> {
+        CheckedSubSender {
+            subchannel,
+            inner: self.inner,
+        }
     }
 }
 
-impl<'a, S: Sender> CheckedSender for CheckedGlobalSender<'a, S> {
-    type PublicKey = S::PublicKey;
+/// A checked send bound to one subchannel.
+pub struct CheckedSubSender<'a, S: Sender> {
+    subchannel: Channel,
+    inner: S::Checked<'a>,
+}
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+impl<S: Sender> CheckedSender for CheckedSubSender<'_, S> {
+    type Name = S::Name;
+
+    fn recipients(&self) -> Vec<Self::Name> {
         self.inner.recipients()
     }
 
     fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
-        let subchannel = UInt(self.subchannel.expect("subchannel not set"));
+        let subchannel = UInt(self.subchannel);
         let mut message = message.into();
         message.prepend(subchannel.encode().into());
         self.inner.send(message, priority)
@@ -435,7 +449,7 @@ impl<E: Spawner, S: Sender, R: Receiver> MuxerBuilder<E, S, R> {
 pub struct MuxerBuilderWithBackup<E: Spawner, S: Sender, R: Receiver> {
     mux: Muxer<E, S, R>,
     mux_handle: MuxHandle<S>,
-    backup_rx: mpsc::Receiver<BackupResponse<R::PublicKey>>,
+    backup_rx: mpsc::Receiver<BackupResponse<R::Name>>,
 }
 
 impl<E: Spawner, S: Sender, R: Receiver> MuxerBuilderWithBackup<E, S, R> {
@@ -456,7 +470,7 @@ impl<E: Spawner, S: Sender, R: Receiver> Builder for MuxerBuilderWithBackup<E, S
     type Output = (
         Muxer<E, S, R>,
         MuxHandle<S>,
-        mpsc::Receiver<BackupResponse<R::PublicKey>>,
+        mpsc::Receiver<BackupResponse<R::Name>>,
     );
 
     fn build(self) -> Self::Output {
@@ -498,7 +512,7 @@ impl<E: Spawner, S: Sender, R: Receiver> Builder for MuxerBuilderWithGlobalSende
 pub struct MuxerBuilderAllOpts<E: Spawner, S: Sender, R: Receiver> {
     mux: Muxer<E, S, R>,
     mux_handle: MuxHandle<S>,
-    backup_rx: mpsc::Receiver<BackupResponse<R::PublicKey>>,
+    backup_rx: mpsc::Receiver<BackupResponse<R::Name>>,
     global_sender: GlobalSender<S>,
 }
 
@@ -506,7 +520,7 @@ impl<E: Spawner, S: Sender, R: Receiver> Builder for MuxerBuilderAllOpts<E, S, R
     type Output = (
         Muxer<E, S, R>,
         MuxHandle<S>,
-        mpsc::Receiver<BackupResponse<R::PublicKey>>,
+        mpsc::Receiver<BackupResponse<R::Name>>,
         GlobalSender<S>,
     );
 
@@ -535,6 +549,7 @@ mod tests {
     use commonware_macros::{select, test_traced};
     use commonware_runtime::{Clock as _, IoBuf, Quota, Runner, Supervisor as _, deterministic};
     use commonware_utils::{NZU32, NZUsize, Widen, ordered::Set, probability};
+    use rstest::rstest;
     use std::time::{Duration, SystemTime};
 
     const LINK: Link = Link {
@@ -561,7 +576,7 @@ mod tests {
 
     impl Receiver for MockReceiver {
         type Error = Error;
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         async fn recv(&mut self) -> Result<Message<PublicKey>, Error> {
             self.receiver.recv().await.ok_or(Error::RecvFailed)
@@ -613,10 +628,7 @@ mod tests {
         context: &deterministic::Context,
         oracle: &mut Oracle<PublicKey, deterministic::Context>,
         seed: u64,
-    ) -> (
-        PublicKey,
-        MuxHandle<impl Sender<PublicKey = PublicKey> + use<>>,
-    ) {
+    ) -> (PublicKey, MuxHandle<impl Sender<Name = PublicKey> + use<>>) {
         let pubkey = pk(seed);
         let (sender, receiver) = oracle
             .control(pubkey.clone())
@@ -635,7 +647,7 @@ mod tests {
         seed: u64,
     ) -> (
         PublicKey,
-        MuxHandle<impl Sender<PublicKey = PublicKey> + use<>>,
+        MuxHandle<impl Sender<Name = PublicKey> + use<>>,
         mpsc::Receiver<BackupResponse<PublicKey>>,
         GlobalSender<simulated::Sender<PublicKey, deterministic::Context>>,
     ) {
@@ -717,9 +729,9 @@ mod tests {
     struct UnusedCheckedSender;
 
     impl CheckedSender for UnusedCheckedSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        fn recipients(&self) -> Vec<Self::PublicKey> {
+        fn recipients(&self) -> Vec<Self::Name> {
             unreachable!("rate-limited sender should not produce a checked sender");
         }
 
@@ -729,13 +741,10 @@ mod tests {
     }
 
     impl LimitedSender for RateLimitedSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Checked<'a> = UnusedCheckedSender;
 
-        fn check(
-            &mut self,
-            _: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
+        fn check(&mut self, _: Recipients<Self::Name>) -> Result<Self::Checked<'_>, SystemTime> {
             Err(SystemTime::UNIX_EPOCH)
         }
     }
@@ -798,9 +807,10 @@ mod tests {
         });
     }
 
+    /// A subchannel routes both direct sends and sends to a filtered set of peers.
     #[test]
     fn test_basic_routing() {
-        // Can register a subchannel and send messages to it.
+        // Connect two peers on the same subchannel.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let mut oracle = start_network(context.child("network"));
@@ -812,12 +822,21 @@ mod tests {
             let (_, mut sub_rx1) = handle1.register(7).await.unwrap();
             let (mut sub_tx2, _) = handle2.register(7).await.unwrap();
 
-            // Send and receive
+            // A direct send reaches the registered receiver.
             let payload = IoBuf::from(b"hello");
             let _ = sub_tx2.send(Recipients::One(pk1.clone()), payload.clone(), false);
             let (from, bytes) = sub_rx1.recv().await.unwrap();
             assert_eq!(from, pk2);
             assert_eq!(bytes, payload);
+
+            // The subchannel forwards the exclusion to the underlying sender.
+            let excluded = sub_tx2.check(Recipients::AllBut(pk1.clone())).unwrap();
+            assert!(excluded.recipients().is_empty());
+            assert!(excluded.send(b"excluded", false).accepted());
+            let checked = sub_tx2.check(Recipients::AllBut(pk(2))).unwrap();
+            assert_eq!(checked.recipients(), vec![pk1]);
+            assert!(checked.send(payload.clone(), false).accepted());
+            assert_eq!(sub_rx1.recv().await.unwrap(), (pk2, payload));
         });
     }
 
@@ -979,10 +998,13 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_backup_for_unregistered_subchannel_response() {
-        // Messages are forwarded to the backup channel if the subchannel they are for
-        // is not registered.
+    /// A reply to a backup message uses the request's subchannel in both send paths.
+    #[rstest]
+    // The caller supplies the subchannel with the message.
+    #[case::direct(false)]
+    // The caller checks quota before binding the subchannel.
+    #[case::checked(true)]
+    fn test_backup_for_unregistered_subchannel_response(#[case] check_first: bool) {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let mut oracle = start_network(context.child("network"));
@@ -1003,9 +1025,15 @@ mod tests {
             let (subchannel, (from, _)) = backup2.recv().await.unwrap();
             assert_eq!(subchannel, 1);
             assert_eq!(from, pk1);
-            let checked = global_sender2.check(Recipients::One(pk1.clone())).unwrap();
-            assert_eq!(checked.recipients(), vec![pk1]);
-            checked.with_subchannel(subchannel).send(b"TEST", true);
+            let recipients = Recipients::One(from);
+            let sent = if check_first {
+                let checked = global_sender2.check(recipients).unwrap();
+                assert_eq!(checked.recipients(), vec![pk1]);
+                checked.with_subchannel(subchannel).send(b"TEST", true)
+            } else {
+                global_sender2.send(subchannel, recipients, b"TEST", true)
+            };
+            assert!(sent.accepted());
 
             // Receive the response with pk1's receiver.
             let (from, bytes) = rx1.recv().await.unwrap();

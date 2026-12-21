@@ -1,14 +1,10 @@
+use super::{Location, Update};
 use crate::{
-    Epochable, Viewable,
-    simplex::{
-        actors::{Ask, Kind},
-        types::{Certificate, Notarization},
-    },
+    simplex::actors::{Ask, Kind},
     types::View,
 };
 use bytes::Bytes;
 use commonware_actor::mailbox::{Overflow, Policy, Sender};
-use commonware_cryptography::{Digest, certificate::Scheme};
 use commonware_resolver::{Consumer, Delivery, Outcome, p2p::Producer};
 use commonware_runtime::telemetry::traces::TracedExt as _;
 use commonware_utils::{channel::oneshot, sequence::U64, vec::NonEmptyVec};
@@ -16,22 +12,22 @@ use std::collections::VecDeque;
 use tracing::{Span, info_span};
 
 /// Messages sent to the resolver actor from the voter.
-pub enum MailboxMessage<S: Scheme, D: Digest> {
+pub enum MailboxMessage<N, R> {
     /// A certificate was received or produced.
     Updated {
         /// The span carried with this message.
         span: Span,
-        /// The certificate.
-        certificate: Certificate<S, D>,
+        /// The view and the evidence the resolver can serve.
+        certificate: Update,
     },
     /// Certification verdict for a notarization.
     Certified {
         /// The span carried with this message.
         span: Span,
-        /// The notarization whose proposal was judged.
-        notarization: Notarization<S, D>,
-        /// Whether certification succeeded.
-        success: bool,
+        /// View whose proposal was judged.
+        view: View,
+        /// Location of the notarization on success, or `None` on rejection.
+        location: Option<Location>,
     },
     /// Fetch missing proposal ancestry.
     Resolve {
@@ -44,23 +40,25 @@ pub enum MailboxMessage<S: Scheme, D: Digest> {
         /// The certificate that is needed.
         kind: Kind,
         /// When set, the resolver queries only this peer.
-        target: Option<S::PublicKey>,
+        target: Option<N>,
     },
     /// The voter finished replaying its journal, so every recovered
     /// certificate precedes this message and background repair may begin.
     Replayed {
+        /// The journal reader for this epoch.
+        reader: R,
         /// The span carried with this message.
         span: Span,
     },
 }
 
-impl<S: Scheme, D: Digest> MailboxMessage<S, D> {
+impl<N, R> MailboxMessage<N, R> {
     /// Returns the message view used for pruning and deduplication. The
     /// replay marker carries no view and is never pruned or coalesced.
-    pub(crate) fn view(&self) -> View {
+    pub(crate) const fn view(&self) -> View {
         match self {
             Self::Updated { certificate, .. } => certificate.view(),
-            Self::Certified { notarization, .. } => notarization.view(),
+            Self::Certified { view, .. } => *view,
             Self::Resolve { view, .. } => *view,
             Self::Replayed { .. } => View::zero(),
         }
@@ -72,7 +70,7 @@ impl<S: Scheme, D: Digest> MailboxMessage<S, D> {
             Self::Updated { span, .. }
             | Self::Certified { span, .. }
             | Self::Resolve { span, .. }
-            | Self::Replayed { span } => span,
+            | Self::Replayed { span, .. } => span,
         }
     }
 
@@ -88,12 +86,12 @@ impl<S: Scheme, D: Digest> MailboxMessage<S, D> {
 }
 
 /// Pending resolver messages retained after the mailbox fills.
-pub struct Pending<S: Scheme, D: Digest> {
-    finalization: Option<MailboxMessage<S, D>>,
-    messages: VecDeque<MailboxMessage<S, D>>,
+pub struct Pending<N, R> {
+    finalization: Option<MailboxMessage<N, R>>,
+    messages: VecDeque<MailboxMessage<N, R>>,
 }
 
-impl<S: Scheme, D: Digest> Default for Pending<S, D> {
+impl<N, R> Default for Pending<N, R> {
     fn default() -> Self {
         Self {
             finalization: None,
@@ -102,14 +100,14 @@ impl<S: Scheme, D: Digest> Default for Pending<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Overflow<MailboxMessage<S, D>> for Pending<S, D> {
+impl<N, R> Overflow<MailboxMessage<N, R>> for Pending<N, R> {
     fn is_empty(&self) -> bool {
         self.finalization.is_none() && self.messages.is_empty()
     }
 
     fn drain<F>(&mut self, mut push: F)
     where
-        F: FnMut(MailboxMessage<S, D>) -> Option<MailboxMessage<S, D>>,
+        F: FnMut(MailboxMessage<N, R>) -> Option<MailboxMessage<N, R>>,
     {
         if let Some(finalization) = self.finalization.take()
             && let Some(finalization) = push(finalization)
@@ -127,8 +125,8 @@ impl<S: Scheme, D: Digest> Overflow<MailboxMessage<S, D>> for Pending<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Policy for MailboxMessage<S, D> {
-    type Overflow = Pending<S, D>;
+impl<N, R> Policy for MailboxMessage<N, R> {
+    type Overflow = Pending<N, R>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
         // The replay marker must follow every message queued before it and
@@ -143,8 +141,8 @@ impl<S: Scheme, D: Digest> Policy for MailboxMessage<S, D> {
         let new_view = message.view();
         if matches!(
             overflow.finalization.as_ref(),
-            Some(Self::Updated { certificate: Certificate::Finalization(old_finalized), .. })
-                if old_finalized.view() >= new_view
+            Some(Self::Updated { certificate: Update::Finalization(old_finalized, _), .. })
+                if *old_finalized >= new_view
         ) {
             return;
         }
@@ -153,7 +151,7 @@ impl<S: Scheme, D: Digest> Policy for MailboxMessage<S, D> {
         if matches!(
             &message,
             Self::Updated {
-                certificate: Certificate::Finalization(_),
+                certificate: Update::Finalization(..),
                 ..
             }
         ) {
@@ -183,23 +181,12 @@ impl<S: Scheme, D: Digest> Policy for MailboxMessage<S, D> {
                     },
                 ) => {
                     new_certificate.view() == old_certificate.view()
-                        && matches!(
-                            (new_certificate, old_certificate),
-                            (Certificate::Notarization(_), Certificate::Notarization(_))
-                                | (Certificate::Nullification(_), Certificate::Nullification(_))
-                                | (Certificate::Finalization(_), Certificate::Finalization(_))
-                        )
+                        && std::mem::discriminant(new_certificate)
+                            == std::mem::discriminant(old_certificate)
                 }
-                (
-                    Self::Certified {
-                        notarization: new_notarization,
-                        ..
-                    },
-                    Self::Certified {
-                        notarization: old_notarization,
-                        ..
-                    },
-                ) => new_notarization.view() == old_notarization.view(),
+                (Self::Certified { view: new, .. }, Self::Certified { view: old, .. }) => {
+                    new == old
+                }
                 (
                     Self::Resolve {
                         proposal: new_proposal,
@@ -234,25 +221,22 @@ impl<S: Scheme, D: Digest> Policy for MailboxMessage<S, D> {
 }
 
 #[derive(Clone)]
-pub struct Mailbox<S: Scheme, D: Digest> {
-    sender: Sender<MailboxMessage<S, D>>,
+pub struct Mailbox<N, R> {
+    sender: Sender<MailboxMessage<N, R>>,
 }
 
-impl<S: Scheme, D: Digest> Mailbox<S, D> {
+impl<N, R> Mailbox<N, R> {
     /// Create a new mailbox.
-    pub const fn new(sender: Sender<MailboxMessage<S, D>>) -> Self {
+    pub const fn new(sender: Sender<MailboxMessage<N, R>>) -> Self {
         Self { sender }
     }
 
-    /// Send a certificate.
-    ///
-    /// A certificate may be sent more than once, including one the resolver
-    /// delivered. Sending it again opens no fetches.
-    pub fn updated(&mut self, certificate: Certificate<S, D>) {
+    /// Record a certificate, including one the resolver delivered. Its journal
+    /// location lets the resolver serve evidence it already holds.
+    pub fn updated(&mut self, certificate: Update) {
         let _ = self.sender.enqueue(MailboxMessage::Updated {
             span: info_span!(
                 "simplex.resolver.mailbox.updated",
-                epoch = certificate.epoch().traced(),
                 view = certificate.view().traced()
             ),
             certificate,
@@ -260,36 +244,31 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
     }
 
     /// Notify the resolver of a certification verdict.
-    pub fn certified(&mut self, notarization: Notarization<S, D>, success: bool) {
+    pub fn certified(&mut self, view: View, location: Option<Location>) {
         let _ = self.sender.enqueue(MailboxMessage::Certified {
             span: info_span!(
                 "simplex.resolver.mailbox.certified",
-                view = notarization.view().traced(),
-                success
+                view = view.traced(),
+                success = location.is_some()
             ),
-            notarization,
-            success,
+            view,
+            location,
         });
     }
 
     /// Notify the resolver that journal replay is complete. Every recovered
     /// certificate and verdict was sent before this, so the resolver can start
     /// background repair above the recovered floor.
-    pub fn replayed(&mut self) {
+    pub fn replayed(&mut self, reader: R) {
         let _ = self.sender.enqueue(MailboxMessage::Replayed {
             span: info_span!("simplex.resolver.mailbox.replayed"),
+            reader,
         });
     }
 
     /// Requests missing proposal ancestry. If `target` is provided, the
     /// resolver queries only that peer.
-    pub(crate) fn resolve(
-        &mut self,
-        proposal: View,
-        view: View,
-        kind: Kind,
-        target: Option<S::PublicKey>,
-    ) {
+    pub(crate) fn resolve(&mut self, proposal: View, view: View, kind: Kind, target: Option<N>) {
         let _ = self.sender.enqueue(MailboxMessage::Resolve {
             span: info_span!(
                 "simplex.resolver.mailbox.resolve",
@@ -360,9 +339,8 @@ impl Policy for HandlerMessage {
     type Overflow = HandlerPending;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
-        // Drop produce requests so the serve backlog stays bounded by the ready
-        // queue. We prefer handling our own responses over serving peers, who can
-        // ask a less loaded peer instead.
+        // Only deliveries can overflow the ready queue. Reads already in flight
+        // continue independently, and a dropped requester can try another peer.
         if matches!(message, Self::Produce { .. }) {
             return;
         }
@@ -427,81 +405,27 @@ impl Producer for Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        simplex::{
-            scheme::ed25519,
-            types::{
-                Certificate, Finalization, Finalize, Notarization, Notarize, Nullification,
-                Nullify, Proposal,
-            },
-        },
-        types::{Epoch, Round},
-    };
+    use crate::simplex::scheme::ed25519;
     use commonware_actor::mailbox::Policy;
-    use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
-    use commonware_parallel::Sequential;
-    use commonware_utils::{non_empty, test_rng};
+    use commonware_cryptography::{certificate::mocks::Fixture, ed25519::PublicKey};
+    use commonware_utils::test_rng;
     use std::collections::VecDeque;
 
-    type TestScheme = ed25519::Scheme;
-    const EPOCH: Epoch = Epoch::new(1);
-
-    fn fixture() -> (Vec<TestScheme>, TestScheme) {
-        let mut rng = test_rng();
-        let Fixture {
-            schemes, verifier, ..
-        } = ed25519::fixture(&mut rng, b"resolver-policy", 5);
-        (schemes, verifier)
-    }
-
-    fn proposal(view: View) -> Proposal<Sha256Digest> {
-        Proposal::new(
-            Round::new(EPOCH, view),
-            view.previous().unwrap_or(View::zero()),
-            Sha256Digest::from([view.get() as u8; 32]),
+    fn nullification(view: View) -> Update {
+        Update::Nullification(
+            view,
+            Some(Location {
+                section: view.get(),
+                offset: 0,
+            }),
         )
     }
 
-    fn nullification(view: View) -> Certificate<TestScheme, Sha256Digest> {
-        let (schemes, verifier) = fixture();
-        let round = Round::new(EPOCH, view);
-        let votes: Vec<_> = schemes
-            .iter()
-            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).expect("nullify"))
-            .collect();
-        Certificate::Nullification(
-            Nullification::from_nullifies(&verifier, non_empty![@&votes], &Sequential)
-                .expect("nullification"),
-        )
+    fn finalization(view: View) -> Update {
+        Update::Finalization(view, Bytes::new())
     }
 
-    fn notarization(view: View) -> Notarization<TestScheme, Sha256Digest> {
-        let (schemes, verifier) = fixture();
-        let proposal = proposal(view);
-        let votes: Vec<_> = schemes
-            .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).expect("notarize"))
-            .collect();
-        Notarization::from_notarizes(&verifier, non_empty![@&votes], &Sequential)
-            .expect("notarization")
-    }
-
-    fn finalization(view: View) -> Certificate<TestScheme, Sha256Digest> {
-        let (schemes, verifier) = fixture();
-        let proposal = proposal(view);
-        let votes: Vec<_> = schemes
-            .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("finalize"))
-            .collect();
-        Certificate::Finalization(
-            Finalization::from_finalizes(&verifier, non_empty![@&votes], &Sequential)
-                .expect("finalization"),
-        )
-    }
-
-    fn drain(
-        mut overflow: Pending<TestScheme, Sha256Digest>,
-    ) -> VecDeque<MailboxMessage<TestScheme, Sha256Digest>> {
+    fn drain(mut overflow: Pending<PublicKey, ()>) -> VecDeque<MailboxMessage<PublicKey, ()>> {
         let mut messages = VecDeque::new();
         Overflow::drain(&mut overflow, |message| {
             messages.push_back(message);
@@ -510,28 +434,25 @@ mod tests {
         messages
     }
 
-    fn certificate_msg(
-        certificate: Certificate<TestScheme, Sha256Digest>,
-    ) -> MailboxMessage<TestScheme, Sha256Digest> {
+    fn certificate_msg(certificate: Update) -> MailboxMessage<PublicKey, ()> {
         MailboxMessage::Updated {
             span: Span::none(),
             certificate,
         }
     }
 
-    fn certified_msg(view: View, success: bool) -> MailboxMessage<TestScheme, Sha256Digest> {
+    fn certified_msg(view: View, success: bool) -> MailboxMessage<PublicKey, ()> {
         MailboxMessage::Certified {
             span: Span::none(),
-            notarization: notarization(view),
-            success,
+            view,
+            location: success.then_some(Location {
+                section: view.get(),
+                offset: 1,
+            }),
         }
     }
 
-    fn resolve_msg(
-        proposal: View,
-        view: View,
-        kind: Kind,
-    ) -> MailboxMessage<TestScheme, Sha256Digest> {
+    fn resolve_msg(proposal: View, view: View, kind: Kind) -> MailboxMessage<PublicKey, ()> {
         let mut rng = test_rng();
         let Fixture { participants, .. } = ed25519::fixture(&mut rng, b"resolver-policy-target", 5);
         MailboxMessage::Resolve {
@@ -547,7 +468,7 @@ mod tests {
         proposal: View,
         view: View,
         kind: Kind,
-    ) -> MailboxMessage<TestScheme, Sha256Digest> {
+    ) -> MailboxMessage<PublicKey, ()> {
         MailboxMessage::Resolve {
             span: Span::none(),
             proposal,
@@ -615,21 +536,21 @@ mod tests {
         assert_eq!(overflow.len(), 3);
         assert!(matches!(
             overflow.pop_front(),
-            Some(MailboxMessage::Updated { certificate: Certificate::Finalization(f), .. })
-                if f.view() == View::new(3)
+            Some(MailboxMessage::Updated { certificate: Update::Finalization(f, _), .. })
+                if f == View::new(3)
         ));
         assert!(matches!(
             overflow.pop_front(),
-            Some(MailboxMessage::Updated { certificate: Certificate::Nullification(n), .. })
-                if n.view() == View::new(5)
+            Some(MailboxMessage::Updated { certificate: Update::Nullification(n, _), .. })
+                if n == View::new(5)
         ));
         assert!(matches!(
             overflow.pop_front(),
             Some(MailboxMessage::Certified {
-                notarization,
-                success: false,
+                view,
+                location: None,
                 ..
-            }) if notarization.view() == View::new(5)
+            }) if view == View::new(5)
         ));
     }
 
@@ -650,8 +571,8 @@ mod tests {
         assert_eq!(overflow.len(), 2);
         assert!(matches!(
             overflow.pop_front(),
-            Some(MailboxMessage::Updated { certificate: Certificate::Finalization(f), .. })
-                if f.view() == View::new(3)
+            Some(MailboxMessage::Updated { certificate: Update::Finalization(f, _), .. })
+                if f == View::new(3)
         ));
         assert!(matches!(
             overflow.pop_front(),
@@ -768,7 +689,7 @@ mod tests {
 
     #[test]
     fn duplicate_certified_result_is_ignored() {
-        let mut overflow = Pending::<TestScheme, Sha256Digest>::default();
+        let mut overflow = Pending::<PublicKey, ()>::default();
         MailboxMessage::handle(&mut overflow, certified_msg(View::new(4), false));
         MailboxMessage::handle(&mut overflow, certified_msg(View::new(4), true));
 
@@ -777,10 +698,10 @@ mod tests {
         assert!(matches!(
             overflow.pop_front(),
             Some(MailboxMessage::Certified {
-                notarization,
-                success: false,
+                view,
+                location: None,
                 ..
-            }) if notarization.view() == View::new(4)
+            }) if view == View::new(4)
         ));
     }
 
@@ -806,13 +727,13 @@ mod tests {
         assert_eq!(overflow.len(), 3);
         assert!(matches!(
             overflow.pop_front(),
-            Some(MailboxMessage::Updated { certificate: Certificate::Finalization(f), .. })
-                if f.view() == View::new(3)
+            Some(MailboxMessage::Updated { certificate: Update::Finalization(f, _), .. })
+                if f == View::new(3)
         ));
         assert!(matches!(
             overflow.pop_front(),
-            Some(MailboxMessage::Updated { certificate: Certificate::Nullification(n), .. })
-                if n.view() == View::new(4)
+            Some(MailboxMessage::Updated { certificate: Update::Nullification(n, _), .. })
+                if n == View::new(4)
         ));
         assert!(matches!(
             overflow.pop_front(),
@@ -834,8 +755,8 @@ mod tests {
         assert_eq!(overflow.len(), 1);
         assert!(matches!(
             overflow.pop_front(),
-            Some(MailboxMessage::Updated { certificate: Certificate::Finalization(f), .. })
-                if f.view() == View::new(3)
+            Some(MailboxMessage::Updated { certificate: Update::Finalization(f, _), .. })
+                if f == View::new(3)
         ));
     }
 
@@ -851,8 +772,8 @@ mod tests {
         assert_eq!(overflow.len(), 1);
         assert!(matches!(
             overflow.pop_front(),
-            Some(MailboxMessage::Updated { certificate: Certificate::Finalization(f), .. })
-                if f.view() == View::new(5)
+            Some(MailboxMessage::Updated { certificate: Update::Finalization(f, _), .. })
+                if f == View::new(5)
         ));
     }
 
@@ -867,16 +788,16 @@ mod tests {
         assert_eq!(overflow.len(), 2);
         assert!(matches!(
             overflow.pop_front(),
-            Some(MailboxMessage::Updated { certificate: Certificate::Nullification(n), .. })
-                if n.view() == View::new(4)
+            Some(MailboxMessage::Updated { certificate: Update::Nullification(n, _), .. })
+                if n == View::new(4)
         ));
         assert!(matches!(
             overflow.pop_front(),
             Some(MailboxMessage::Certified {
-                notarization,
-                success: true,
+                view,
+                location: Some(_),
                 ..
-            }) if notarization.view() == View::new(4)
+            }) if view == View::new(4)
         ));
     }
 
@@ -892,7 +813,10 @@ mod tests {
             }
             MailboxMessage::handle(
                 &mut overflow,
-                MailboxMessage::Replayed { span: Span::none() },
+                MailboxMessage::Replayed {
+                    span: Span::none(),
+                    reader: (),
+                },
             );
             if !finalization_first {
                 MailboxMessage::handle(&mut overflow, certificate_msg(finalization(View::new(3))));
@@ -903,8 +827,8 @@ mod tests {
             assert_eq!(overflow.len(), 3);
             assert!(matches!(
                 overflow.pop_front(),
-                Some(MailboxMessage::Updated { certificate: Certificate::Finalization(f), .. })
-                    if f.view() == View::new(3)
+                Some(MailboxMessage::Updated { certificate: Update::Finalization(f, _), .. })
+                    if f == View::new(3)
             ));
             assert!(matches!(
                 overflow.pop_front(),
@@ -912,8 +836,8 @@ mod tests {
             ));
             assert!(matches!(
                 overflow.pop_front(),
-                Some(MailboxMessage::Updated { certificate: Certificate::Nullification(n), .. })
-                    if n.view() == View::new(5)
+                Some(MailboxMessage::Updated { certificate: Update::Nullification(n, _), .. })
+                    if n == View::new(5)
             ));
         }
     }

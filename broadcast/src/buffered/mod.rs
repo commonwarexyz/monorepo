@@ -23,10 +23,13 @@
 //!
 //! # Ingress
 //!
-//! A background receiver decodes inbound messages with [`Config::strategy`] and blocks peers
-//! whose messages fail to decode with [`Config::blocker`]. Decoded messages wait in an inbox
-//! sized to the network receiver's [`capacity`](commonware_p2p::Receiver::capacity) and are
-//! dropped when it is full.
+//! A background receiver uses [`Config::strategy`] to decode each message and compute its digest
+//! in the same job. If decoding fails, the receiver blocks the peer with [`Config::blocker`]
+//! and skips the digest.
+//!
+//! The background receiver queues each message with its digest in an inbox sized to the
+//! network receiver's [`capacity`](commonware_p2p::Receiver::capacity). A full inbox drops
+//! the message after the receiver has computed its digest.
 //!
 //! # Message Caching
 //!
@@ -64,7 +67,9 @@ mod tests {
         Feedback,
         mailbox::{Overflow, Policy},
     };
-    use commonware_codec::{Encode as _, RangeCfg};
+    use commonware_codec::{
+        Buf, Encode as _, EncodeSize, Error as CodecError, RangeCfg, Read, Write,
+    };
     use commonware_cryptography::{
         Digested, Digestible, Hasher, Sha256, Signer as _,
         ed25519::{PrivateKey, PublicKey},
@@ -74,19 +79,24 @@ mod tests {
         Manager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,
         simulated::{Control, Link, Manager, Network, Oracle, Receiver, Sender},
     };
-    use commonware_parallel::Sequential;
-    use commonware_runtime::{
-        Clock, Error, IoBuf, Metrics as _, Quota, Runner, Supervisor as _, deterministic,
-        telemetry::metrics::count_running_tasks,
+    use commonware_parallel::{
+        Sequential, Strategy,
+        mocks::{Explorer, pooled},
     };
-    use commonware_utils::{NZU32, NZUsize, Probability, probability};
+    use commonware_runtime::{
+        BufMut, Clock, Error, IoBuf, Metrics as _, Quota, Runner, Supervisor as _, deterministic,
+        telemetry::metrics::count_running_tasks, utils::reschedule,
+    };
+    use commonware_utils::{NZU32, NZUsize, Probability, probability, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         collections::{BTreeMap, VecDeque},
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
+            mpsc,
         },
+        thread,
         time::Duration,
     };
 
@@ -131,7 +141,7 @@ mod tests {
         oracle: &Oracle<PublicKey, deterministic::Context>,
     ) -> Config<PublicKey, RangeCfg<usize>, TestManager, TestControl, Sequential> {
         Config {
-            public_key: peer.clone(),
+            name: peer.clone(),
             mailbox_size: NZUsize!(1024),
             deque_size: CACHE_SIZE,
             priority: false,
@@ -139,6 +149,24 @@ mod tests {
             peer_provider: oracle.manager(),
             blocker: oracle.control(peer.clone()),
             strategy: Sequential,
+        }
+    }
+
+    fn digest_config<T: Strategy>(
+        peer: &PublicKey,
+        oracle: &Oracle<PublicKey, deterministic::Context>,
+        probe: Arc<DigestProbe>,
+        strategy: T,
+    ) -> Config<PublicKey, Arc<DigestProbe>, TestManager, TestControl, T> {
+        Config {
+            name: peer.clone(),
+            mailbox_size: NZUsize!(16),
+            deque_size: 1,
+            priority: false,
+            codec_config: probe,
+            peer_provider: oracle.manager(),
+            blocker: oracle.control(peer.clone()),
+            strategy,
         }
     }
 
@@ -155,6 +183,67 @@ mod tests {
         fn digest(&self) -> Self::Digest {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Sha256::hash(&[&self.value.to_be_bytes()])
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct DigestProbe {
+        direct: AtomicUsize,
+        across: AtomicUsize,
+        /// When armed, hold the next digest on a worker until the engine has served a read.
+        gate: Mutex<Option<(thread::ThreadId, mpsc::Receiver<()>)>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct StrategyCountingMessage {
+        payload: u64,
+        probe: Arc<DigestProbe>,
+    }
+
+    impl Digestible for StrategyCountingMessage {
+        type Digest = <Sha256 as Hasher>::Digest;
+
+        fn digest(&self) -> Self::Digest {
+            self.probe.direct.fetch_add(1, Ordering::Relaxed);
+            Sha256::hash(&[&self.payload.to_be_bytes()])
+        }
+
+        fn digest_across(&self, _strategy: &impl Strategy) -> Self::Digest {
+            // Take the gate before signaling entry so the next digest can run independently.
+            let gate = self.probe.gate.lock().take();
+            self.probe.across.fetch_add(1, Ordering::Relaxed);
+            if let Some((engine, release)) = gate {
+                assert_ne!(
+                    thread::current().id(),
+                    engine,
+                    "digest ran on the engine thread"
+                );
+                release.recv().expect("digest gate dropped");
+            }
+            Sha256::hash(&[&self.payload.to_be_bytes()])
+        }
+    }
+
+    impl Write for StrategyCountingMessage {
+        fn write(&self, buf: &mut impl BufMut) {
+            self.payload.write(buf);
+        }
+    }
+
+    impl EncodeSize for StrategyCountingMessage {
+        fn encode_size(&self) -> usize {
+            self.payload.encode_size()
+        }
+    }
+
+    impl Read for StrategyCountingMessage {
+        type Cfg = Arc<DigestProbe>;
+
+        fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
+            Ok(Self {
+                payload: u64::read_cfg(buf, &())?,
+                probe: cfg.clone(),
+            })
         }
     }
 
@@ -2162,6 +2251,119 @@ mod tests {
                 Some(&msg),
                 "message should survive when another peer in the primary set still references it"
             );
+        });
+    }
+
+    #[test_traced]
+    fn test_network_receive_uses_digest_across_and_skips_trailing_bytes() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|context| async move {
+            // Count both digest methods on the receiving peer.
+            let (peers, mut registrations, oracle) =
+                initialize_simulation(context.child("network"), 2, probability!(1.0)).await;
+            let sender = peers[0].clone();
+            let receiver = peers[1].clone();
+            let probe = Arc::new(DigestProbe::default());
+            let cfg = digest_config(&receiver, &oracle, probe.clone(), Sequential);
+            let (engine, mailbox) = Engine::<_, _, StrategyCountingMessage, _, _, _>::new(
+                context.child("receiver"),
+                cfg,
+            );
+            engine.start(registrations.remove(&receiver).unwrap());
+            let (mut raw_sender, _raw_receiver) = registrations.remove(&sender).unwrap();
+
+            // A complete frame uses the strategy-aware digest.
+            let valid = 77u64.encode();
+            let expected_digest = Sha256::hash(&[&77u64.to_be_bytes()]);
+            let waiting = mailbox.subscribe(expected_digest);
+            let sent =
+                raw_sender.send(Recipients::One(receiver.clone()), IoBuf::from(valid), false);
+            assert_eq!(sent, vec![receiver.clone()]);
+            assert_eq!(waiting.await.unwrap().inner().payload, 77);
+            assert_eq!(
+                mailbox
+                    .get(expected_digest)
+                    .await
+                    .map(|d| d.inner().payload),
+                Some(77)
+            );
+            assert_eq!(probe.across.load(Ordering::Relaxed), 1);
+            assert_eq!(probe.direct.load(Ordering::Relaxed), 0);
+
+            // The peer block confirms that the receiver rejected the trailing byte.
+            let mut trailing = 88u64.encode().to_vec();
+            trailing.push(0xAA);
+            let sent = raw_sender.send(
+                Recipients::One(receiver.clone()),
+                IoBuf::from(trailing),
+                false,
+            );
+            assert_eq!(sent, vec![receiver.clone()]);
+            let blocked = (receiver, sender);
+            while !oracle.blocked().await.unwrap().contains(&blocked) {
+                reschedule().await;
+            }
+            assert_eq!(probe.across.load(Ordering::Relaxed), 1);
+            assert_eq!(probe.direct.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test_traced]
+    fn test_mailbox_serves_reads_while_digest_is_pending() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|context| async move {
+            // Give the second message a worker while the first digest is held.
+            let (peers, mut registrations, oracle) =
+                initialize_simulation(context.child("network"), 2, probability!(1.0)).await;
+            let sender = &peers[0];
+            let receiver = &peers[1];
+            let (release, gate) = mpsc::channel();
+            let probe = Arc::new(DigestProbe {
+                gate: Mutex::new(Some((thread::current().id(), gate))),
+                ..Default::default()
+            });
+            let strategy = Explorer::parallel(&pooled(NZUsize!(2), NZUsize!(2)));
+            let cfg = digest_config(receiver, &oracle, probe.clone(), strategy);
+            let (engine, mailbox) = Engine::<_, _, StrategyCountingMessage, _, _, _>::new(
+                context.child("receiver"),
+                cfg,
+            );
+            engine.start(registrations.remove(receiver).unwrap());
+            let (mut raw_sender, _raw_receiver) = registrations.remove(sender).unwrap();
+
+            // Keep the simulated executor runnable while a pool worker finishes the digest.
+            let read = async |digest| {
+                loop {
+                    if let Some(message) = mailbox.get(digest).await {
+                        break message.inner().payload;
+                    }
+                    reschedule().await;
+                }
+            };
+            let mut send = |payload: u64| {
+                let sent =
+                    raw_sender.send(Recipients::One(receiver.clone()), payload.encode(), false);
+                assert_eq!(sent, vec![receiver.clone()]);
+                Sha256::hash(&[&payload.to_be_bytes()])
+            };
+
+            // The first message has decoded, but its digest cannot finish yet.
+            let first = send(1);
+            while probe.across.load(Ordering::Relaxed) == 0 {
+                reschedule().await;
+            }
+            let mut waiting = mailbox.subscribe(first);
+
+            // The engine must cache and serve the second message before we release the first.
+            let second = send(2);
+            assert_eq!(read(second).await, 2);
+            assert!((&mut waiting).now_or_never().is_none());
+
+            // The last completed digest takes the sender's only cache slot.
+            release.send(()).unwrap();
+            assert_eq!(read(first).await, 1);
+            assert_eq!(waiting.await.unwrap().inner().payload, 1);
+            assert!(mailbox.get(second).await.is_none());
         });
     }
 }

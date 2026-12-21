@@ -81,16 +81,17 @@ type Snapshot<E, V> = Arc<variable::Reader<'static, E, V>>;
 /// plus an [RMap](crate::rmap::RMap) of acked positions above the floor. When items are acked
 /// contiguously from the floor, the floor advances automatically.
 ///
-/// Acks are **not** persisted. The durable equivalent is the journal's pruning
-/// boundary, advanced by [sync](Self::sync). On restart, the reader delivers recovered
-/// items regardless of prior ack state.
+/// Acks are **not** persisted. The durable equivalent is the pruning that [sync](Self::sync)
+/// performs below the ack floor. It removes only whole sections, so on restart the reader
+/// delivers every recovered item regardless of prior ack state.
 ///
 /// # Crash Recovery
 ///
-/// On restart, `ack_floor` is set to the journal's pruning boundary.
-/// Committed items survive unless pruned. The journal may also recover a prefix of later
-/// appends, even if the writer never called commit. The reader delivers those items too.
-/// Applications must handle duplicates (idempotent processing).
+/// On restart, `ack_floor` is set to the start of the oldest section still on disk. Committed
+/// items survive unless their section was removed, so acknowledged items in the oldest section
+/// are delivered again. The journal may also recover a prefix of later appends, even if the
+/// writer never called commit. The reader delivers those items too. Applications must handle
+/// duplicates (idempotent processing).
 ///
 /// Storage-mutating functions consume the queue and return it only on success: an error (or a
 /// dropped future) destroys the handle. The reader then delivers every published item and returns
@@ -102,8 +103,8 @@ pub struct Queue<E: Context, V: CodecShared> {
     /// Total enqueued items.
     tip: Gauge,
 
-    /// Bounds of the last published snapshot.
-    published: Range<u64>,
+    /// End of the last published snapshot.
+    published_end: u64,
 
     /// Publishes snapshots to the reader.
     snapshots: watch::Sender<Snapshot<E, V>>,
@@ -116,7 +117,7 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
     /// Initialize a queue from storage, returning it with its [Reader].
     ///
     /// On first initialization, creates an empty queue. On restart, the reader begins from the
-    /// journal's pruning boundary and delivers all recovered items.
+    /// start of the oldest section still on disk and delivers all recovered items.
     /// Both handles must be dropped before the queue is reopened.
     ///
     /// # Errors
@@ -142,7 +143,7 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
         )
         .await?;
 
-        // On restart, the ack floor is the pruning boundary (items below are deleted).
+        // On restart, the ack floor is the start of the oldest section still on disk.
         // In-memory acknowledgements are lost on restart.
         let bounds = journal.bounds();
         debug!(floor = bounds.start, size = bounds.end, "queue initialized");
@@ -158,7 +159,7 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
         let queue = Self {
             journal,
             tip: metrics.tip,
-            published: bounds,
+            published_end: bounds.end,
             snapshots: sender,
             floor: floor.clone(),
         };
@@ -231,23 +232,23 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
     /// recovery and prunes acknowledged items, use [Self::sync] instead.
     pub async fn commit(mut self) -> Result<Self, Error> {
         self.journal = self.journal.commit().await?;
-        self.publish().await
+        self.publish(false).await
     }
 
     /// Durably persist the queue, guaranteeing the current state will survive a crash, and that
     /// no recovery will be needed on startup.
     ///
-    /// This also prunes items below the reader's ack floor and publishes the result to the reader.
+    /// This also prunes items below the reader's ack floor and publishes a new snapshot when
+    /// items were appended or whole sections were removed.
     pub async fn sync(mut self) -> Result<Self, Error> {
         // Make appended items durable before pruning their predecessors.
         self.journal = self.journal.sync().await?;
 
         // Sample the reader's monotonic floor. A stale value only delays pruning.
         let floor = self.floor.load(Ordering::Relaxed);
-        (self.journal, _) = self.journal.prune(floor).await?;
-
-        // Publish a view with the retained bounds.
-        self.publish().await
+        let removed;
+        (self.journal, removed) = self.journal.prune(floor).await?;
+        self.publish(removed).await
     }
 
     /// Returns the total number of items that have been appended.
@@ -255,17 +256,18 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
         self.journal.size()
     }
 
-    /// Publish a snapshot of the journal if its bounds changed since the last one.
-    async fn publish(mut self) -> Result<Self, Error> {
-        let bounds = self.journal.bounds();
-        if bounds == self.published {
+    /// Publish new items and release removed blobs. The reader already skips items below
+    /// its own ack floor, so moving the floor within a section needs no new snapshot.
+    async fn publish(mut self, removed: bool) -> Result<Self, Error> {
+        let end = self.journal.size();
+        if !removed && end == self.published_end {
             return Ok(self);
         }
 
-        // Capture the new view before publishing its bounds and waking the reader.
+        // Capture the new view before waking the reader.
         let snapshot;
         (self.journal, snapshot) = self.journal.snapshot().await?;
-        self.published = bounds;
+        self.published_end = end;
         self.snapshots.send_replace(Arc::new(snapshot));
         Ok(self)
     }
@@ -942,13 +944,14 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_crash_recovery_replays_from_pruning_boundary() {
-        // On restart, ack_floor = pruning_boundary. Items not pruned are re-delivered.
+    fn test_crash_recovery_replays_from_retained_section() {
+        // On restart, the ack floor is the start of the oldest retained section, so every item
+        // the journal still holds is re-delivered.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = test_config("test_recovery_replay");
 
-            // First session: enqueue items, ack some (but not enough to prune)
+            // First session: enqueue items and ack some, but not enough to remove a section
             {
                 let (mut queue, mut reader) =
                     Queue::<_, Vec<u8>>::init(context.child("first"), cfg.clone())
@@ -959,23 +962,27 @@ mod tests {
                     (queue, _) = queue.enqueue(&vec![i]).await.unwrap();
                 }
 
-                // Ack items 0, 1, 2 - but items_per_section=10, so no pruning
+                // Ack items 0, 1, 2. With ten items per section, the sync prunes to 3 without
+                // removing a section.
                 reader.ack(0).unwrap();
                 reader.ack(1).unwrap();
                 reader.ack(2).unwrap();
                 assert_eq!(reader.ack_floor(), 3);
 
-                queue.sync().await.unwrap();
+                // The reader already skips acknowledged items. No blob needs releasing.
+                reader.snapshots.borrow_and_update();
+                let _queue = queue.sync().await.unwrap();
+                assert!(!reader.snapshots.has_changed().unwrap());
             }
 
-            // Second session: all items are re-delivered (no pruning occurred)
+            // Second session: all items are re-delivered, since no section was removed
             {
                 let (_queue, mut reader) =
                     Queue::<_, Vec<u8>>::init(context.child("second"), cfg.clone())
                         .await
                         .unwrap();
 
-                // ack_floor = pruning_boundary = 0 (nothing was pruned)
+                // The reopened journal starts at its retained section, so the ack floor is 0.
                 assert_eq!(reader.ack_floor(), 0);
 
                 // All items re-delivered
@@ -989,7 +996,7 @@ mod tests {
 
     #[test_traced]
     fn test_crash_recovery_with_pruning() {
-        // Items pruned before crash are not re-delivered.
+        // Items in sections removed before the crash are not re-delivered.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = test_config("test_recovery_pruned");
@@ -1015,24 +1022,26 @@ mod tests {
                 // Sync triggers pruning
                 queue = queue.sync().await.unwrap();
 
-                // Verify pruning occurred
+                // Pruning moves the journal's boundary to the ack floor.
                 let pruning_boundary = queue.journal.bounds().start;
-                assert!(pruning_boundary > 0, "expected some pruning to occur");
+                assert_eq!(pruning_boundary, 15);
 
                 pruning_boundary
             };
 
-            // Second session: only non-pruned items are available
+            // Second session: only items in retained sections are available
             {
                 let (queue, mut reader) =
                     Queue::<_, Vec<u8>>::init(context.child("second"), cfg.clone())
                         .await
                         .unwrap();
 
-                // ack_floor = pruning_boundary (items 0-9 were pruned)
+                // Reopening relaxes the boundary to the start of the retained section, since only
+                // items 0-9 were removed, and the ack floor follows it.
                 let pruning_boundary = queue.journal.bounds().start;
                 assert_eq!(reader.ack_floor(), pruning_boundary);
-                assert_eq!(pruning_boundary, expected_pruning_boundary);
+                assert_eq!(pruning_boundary, 10);
+                assert!(pruning_boundary < expected_pruning_boundary);
 
                 // Items from pruning_boundary to 24 are re-delivered
                 for i in pruning_boundary..25 {
@@ -1650,7 +1659,13 @@ mod tests {
             pending.arm();
             let second = b"second".to_vec();
             let mut enqueue = Box::pin(queue.enqueue(&second));
-            assert!(futures::poll!(enqueue.as_mut()).is_pending());
+            while pending.calls() == 0 {
+                assert!(
+                    futures::poll!(enqueue.as_mut()).is_pending(),
+                    "enqueue must park at the armed sync gate"
+                );
+                commonware_runtime::reschedule().await;
+            }
             drop(enqueue);
 
             // The reader delivers the published item, then returns None.
@@ -1701,14 +1716,14 @@ mod tests {
             drop(queue);
             drop(reader);
 
-            // A restart resumes delivery at the pruning boundary.
+            // A restart resumes delivery at the start of the oldest retained section.
             let (_queue, reader) = init(context.child("second"), cfg).await.unwrap();
             assert_eq!(reader.ack_floor(), 10);
         });
     }
 
-    /// The queue prunes below the reader's ack floor on sync, the reader keeps receiving
-    /// across the prune, and a restart re-delivers from the pruning boundary.
+    /// The queue prunes below the reader's ack floor on sync, the reader keeps receiving across the
+    /// prune, and a restart re-delivers from the start of the oldest retained section.
     #[test_traced]
     fn test_reader_sync_prunes_below_ack_floor() {
         let executor = deterministic::Runner::default();
@@ -1721,8 +1736,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Acknowledge the first 15 items, then sync. Sections hold 10 items, so the
-            // journal prunes to position 10.
+            // Acknowledge the first 15 items, then sync. Sections hold 10 items, so the journal
+            // removes the first section and reads from position 15.
             for i in 0..15 {
                 let (pos, _) = reader.recv().await.unwrap().unwrap();
                 assert_eq!(pos, i);
@@ -1735,7 +1750,7 @@ mod tests {
             // The reader moves to the pruned snapshot before its next read and receives the rest.
             let (pos, _) = reader.recv().await.unwrap().unwrap();
             assert_eq!(pos, 15);
-            assert_eq!(reader.snapshot.bounds().start, 10);
+            assert_eq!(reader.snapshot.bounds().start, 15);
             for i in 16..25 {
                 let (pos, item) = reader.recv().await.unwrap().unwrap();
                 assert_eq!(pos, i);
@@ -1745,7 +1760,7 @@ mod tests {
             drop(queue);
             drop(reader);
 
-            // A restart resumes delivery at the pruning boundary.
+            // A restart resumes delivery at the start of the oldest retained section.
             let (_queue, mut reader) = init(context.child("second"), cfg).await.unwrap();
             assert_eq!(reader.ack_floor(), 10);
             let (pos, item) = reader.recv().await.unwrap().unwrap();

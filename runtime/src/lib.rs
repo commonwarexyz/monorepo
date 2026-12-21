@@ -7,8 +7,8 @@
 //! pool drives its tasks and I/O together on its own ring, and the first runs
 //! on the calling thread. The `mimalloc` feature exports mimalloc's allocator
 //! statistics as runtime metrics when the process's global allocator is
-//! `commonware_allocator::mimalloc::MiMalloc`, and the `bcmalloc` feature does
-//! the same for `commonware_allocator::bcmalloc::Bcmalloc`. For testing and
+//! `commonware_allocator::mimalloc::MiMalloc`, and the `mailloc` feature does
+//! the same for `commonware_allocator::mailloc::Mailloc`. For testing and
 //! simulation, the `deterministic` module provides a runtime that allows for
 //! deterministic execution of tasks (given a fixed seed).
 //!
@@ -32,7 +32,6 @@ use commonware_macros::stability_scope;
 #[macro_use]
 mod macros;
 
-mod network;
 mod process;
 mod storage;
 
@@ -57,10 +56,6 @@ stability_scope!(BETA {
     use commonware_macros::select;
     use commonware_parallel::Rayon;
     use futures::FutureExt as _;
-    #[allow(dead_code, reason = "callers still use the governor aliases below")]
-    mod limiter;
-    /// Re-export of [governor::Quota] for rate limiting configuration.
-    pub use governor::Quota;
     use std::{
         future::Future,
         io::Error as IoError,
@@ -71,6 +66,11 @@ stability_scope!(BETA {
     };
     pub(crate) use telemetry::metrics::{METRICS_PREFIX, child_label, prefixed_name};
     use thiserror::Error;
+
+    mod limiter;
+    pub use limiter::{KeyedRateLimiter, Quota, RateLimiter};
+
+    pub mod network;
 
     pub mod iobuf;
     pub use iobuf::{Builder as IoBufsBuilder, IoBuf, IoBufMut, IoBufs, IoBufsMut};
@@ -180,6 +180,8 @@ stability_scope!(BETA {
     pub enum Error {
         #[error("exited")]
         Exited,
+        /// The resource is closed. Network and storage operations return this
+        /// error when the runtime revokes the local handle.
         #[error("closed")]
         Closed,
         #[error("aborted")]
@@ -240,6 +242,13 @@ stability_scope!(BETA {
         OffsetOverflow,
         #[error("io error: {0}")]
         Io(Arc<IoError>),
+    }
+
+    impl Error {
+        /// A closed resource or an aborted wait can leave the operation's outcome unknown.
+        pub const fn is_closed_or_aborted(&self) -> bool {
+            matches!(self, Self::Closed | Self::Aborted)
+        }
     }
 
     impl From<IoError> for Error {
@@ -517,42 +526,12 @@ stability_scope!(BETA {
         fn encode(&self) -> String;
     }
 
-    /// A direct (non-keyed) rate limiter using the provided [governor::clock::Clock] `C`.
-    ///
-    /// This is a convenience type alias for creating single-entity rate limiters.
-    /// For per-key rate limiting, use [KeyedRateLimiter].
-    pub type RateLimiter<C> = governor::RateLimiter<
-        governor::state::NotKeyed,
-        governor::state::InMemoryState,
-        C,
-        governor::middleware::NoOpMiddleware<<C as governor::clock::Clock>::Instant>,
-    >;
-
-    /// A rate limiter keyed by `K` using the provided [governor::clock::Clock] `C`.
-    ///
-    /// This is a convenience type alias for creating per-peer rate limiters
-    /// using governor's [HashMapStateStore].
-    ///
-    /// [HashMapStateStore]: governor::state::keyed::HashMapStateStore
-    pub type KeyedRateLimiter<K, C> = governor::RateLimiter<
-        K,
-        governor::state::keyed::HashMapStateStore<K>,
-        C,
-        governor::middleware::NoOpMiddleware<<C as governor::clock::Clock>::Instant>,
-    >;
-
     /// Interface that any task scheduler must implement to provide
     /// time-based operations.
     ///
     /// It is necessary to mock time to provide deterministic execution
     /// of arbitrary tasks.
-    pub trait Clock:
-        governor::clock::Clock<Instant = SystemTime>
-        + governor::clock::ReasonablyRealtime
-        + Send
-        + Sync
-        + 'static
-    {
+    pub trait Clock: Send + Sync + 'static {
         /// Returns the current time.
         fn current(&self) -> SystemTime;
 
@@ -618,6 +597,9 @@ stability_scope!(BETA {
         type Listener: Listener;
 
         /// Bind to the given socket address.
+        ///
+        /// Returns [`Error::Closed`] if the runtime revoked this network and
+        /// [`Error::BindFailed`] if the address cannot be bound.
         fn bind(
             &self,
             socket: SocketAddr,
@@ -728,28 +710,27 @@ stability_scope!(BETA {
     ///
     /// Dropping an operation's future does not guarantee cancellation: the
     /// operation may still complete, and later operations may observe its
-    /// effect.
+    /// effect. Leaving the future of an open, a scan, or a removal unpolled
+    /// must not hold up the directory operations ordered behind it.
     ///
     /// Runtimes must ensure that no operation issued by a previous run against
     /// the same storage is still in flight when a new run begins.
     ///
     /// # Names
     ///
-    /// Partition names must be non-empty and contain only ASCII alphanumeric
-    /// characters, dashes (`-`), or underscores (`_`). An empty partition name or one
-    /// containing other characters (e.g., `/`, `.`, spaces) returns
-    /// [Error::PartitionNameInvalid], which takes precedence over the length and
-    /// empty-blob-name checks below when a request violates both. On case-insensitive
-    /// filesystems, partition names that differ only by letter case must not both
-    /// be used.
+    /// Partition names must be non-empty and contain only ASCII alphanumeric characters,
+    /// dashes (`-`), or underscores (`_`). An empty name or one containing other characters
+    /// returns [Error::PartitionNameInvalid]. On case-insensitive filesystems, partition names
+    /// that differ only by letter case must not both be used.
     ///
     /// Blob names are non-empty byte strings. Passing `None` to [Storage::remove] removes the
     /// entire partition.
     ///
-    /// A partition name can have at most 255 bytes and a blob name at most 127 bytes. Partition
-    /// syntax is checked first, returning [Error::PartitionNameInvalid]. An open, remove, or scan
-    /// given an empty blob name or a name beyond these limits returns [Error::Io] with
-    /// [std::io::ErrorKind::InvalidInput] before changing the namespace.
+    /// A partition name can have at most 255 bytes and a blob name at most 127 bytes. An open,
+    /// remove, or scan given an empty blob name or an overlong name returns [Error::Io] with
+    /// [std::io::ErrorKind::InvalidInput] before changing the namespace. For each partition,
+    /// [Error::PartitionNameInvalid] takes precedence over length errors in its name or the
+    /// blob name.
     ///
     /// An open that fails while creating a blob can leave an empty partition or a blob file
     /// visible to [Storage::scan] behind.
@@ -814,7 +795,7 @@ stability_scope!(BETA {
         /// [`Error::PartitionCreationFailed`] if creating the partition directory fails,
         /// [`Error::BlobOpenFailed`] / [`Error::BlobResizeFailed`] / [`Error::BlobSyncFailed`]
         /// if opening or initializing the blob fails, or [`Error::Io`] for out-of-range name
-        /// lengths, header/metadata I/O errors, or injected faults.
+        /// lengths or header/metadata I/O errors.
         ///
         /// # Returns
         ///
@@ -910,9 +891,10 @@ stability_scope!(BETA {
         /// partition and removes nothing. It completes with `after`'s result, so it acts as a
         /// barrier for that lineage.
         ///
-        /// A batch naming an invalid partition (see Partition Names) fails at submission. Its
-        /// [Removal] reports [Error::PartitionNameInvalid] without waiting for `after`, and no
-        /// blob of the batch is removed.
+        /// Submission checks each `(partition, name)` pair in order. For the first invalid pair,
+        /// [Removal] reports [Error::PartitionNameInvalid] for invalid partition syntax or
+        /// `Error::Io` with `InvalidInput` for an empty blob name or an overlong name. The batch
+        /// fails without waiting for `after` or removing any blobs.
         ///
         /// # Ordering
         ///
@@ -941,14 +923,15 @@ stability_scope!(BETA {
         ///
         /// # Lineage
         ///
-        /// When `after` is given, the batch waits for it before removing anything, removes nothing
-        /// unless it completed successfully, and otherwise fails with its error. `after` may come
-        /// from batches submitted through this or another storage instance, but the batches it
-        /// covers must not depend on this one. While `after` is pending, this batch waits, and
-        /// later directory operations through this instance may wait behind it.
+        /// After validating the names, the batch waits for `after` if supplied. If `after` fails,
+        /// the batch returns its error without removing anything. Later directory operations
+        /// through this instance may wait behind the batch.
         ///
-        /// The default implementation checks every partition name, waits for `after`, then
-        /// removes each blob with [Self::remove] before returning a finished [Removal].
+        /// `after` may come from this or another storage instance. The batches it covers must
+        /// not depend on this one.
+        ///
+        /// The default implementation validates the names, waits for `after`, then removes each
+        /// blob with [Self::remove] before returning a finished [Removal].
         // Submission returns a separately awaitable completion.
         #[allow(clippy::async_yields_async)]
         fn start_remove_many(
@@ -1095,8 +1078,7 @@ stability_scope!(BETA {
     /// [`Error::BlobResizeFailed`] with the operating system's error. A [`Blob::sync`] or
     /// [`Blob::start_sync`] that the operating system fails returns [`Error::BlobSyncFailed`],
     /// and a write with [`WriteOptions::SYNC`] whose sync fails returns [`Error::BlobSyncFailed`]
-    /// or [`Error::Io`]. Fault injection in the deterministic runtime returns [`Error::Io`] for
-    /// injected failures, and operations that fail without an operating system error (such as
+    /// or [`Error::Io`]. Operations that fail without an operating system error (such as
     /// cancellation, a zero-progress write, or a closed worker) may return [`Error::ReadFailed`],
     /// [`Error::WriteFailed`], or [`Error::Closed`].
     ///
@@ -1446,6 +1428,15 @@ mod tests {
         task::{Context as TContext, Poll, Waker},
     };
     use utils::reschedule;
+
+    #[test]
+    fn test_closed_or_aborted() {
+        assert!(Error::Closed.is_closed_or_aborted());
+        assert!(Error::Aborted.is_closed_or_aborted());
+        assert!(!Error::Exited.is_closed_or_aborted());
+        assert!(!Error::Timeout.is_closed_or_aborted());
+        assert!(!Error::WriteFailed.is_closed_or_aborted());
+    }
 
     #[test]
     fn test_blob_version() {
@@ -2465,6 +2456,30 @@ mod tests {
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
     #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
+    fn test_bind_after_stop<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Spawner + Network,
+    {
+        runner.start(|context| async move {
+            // Keep a listener open across cooperative shutdown.
+            let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+            let listener = context.bind(loopback).await.unwrap();
+            let occupied = listener.local_addr().unwrap();
+            context.child("stop").stop(0, None).await.unwrap();
+
+            // The original binding still conflicts and a free port still works.
+            assert!(matches!(
+                context.bind(occupied).await,
+                Err(Error::BindFailed)
+            ));
+            context.bind(loopback).await.unwrap();
+        });
+    }
+
+    #[rstest]
+    #[case::deterministic(deterministic::Runner::default())]
+    #[case::tokio(tokio::Runner::default())]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_shutdown_multiple_signals<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics + Clock,
@@ -3010,19 +3025,12 @@ mod tests {
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
     #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    fn test_spawn_blocking<R: Runner>(
-        #[case] runner: R,
-        #[values(Execution::Shared(true), Execution::Dedicated)] execution: Execution,
-    ) where
+    fn test_spawn_blocking<R: Runner>(#[case] runner: R)
+    where
         R::Context: Spawner,
     {
         runner.start(|context| async move {
-            let context = match execution {
-                Execution::Dedicated => context.dedicated(),
-                Execution::Shared(blocking) => context.shared(blocking),
-            };
-
-            let handle = context.spawn(|_| async move { 42 });
+            let handle = context.shared(true).spawn(|_| async move { 42 });
             let result = handle.await;
             assert!(matches!(result, Ok(42)));
         });

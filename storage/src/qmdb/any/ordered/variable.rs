@@ -32,9 +32,8 @@ pub type Config<T, C, S> = any::Config<T, JournalConfig<C>, S>;
 /// - [partitioned::p256::Db] for 256 partitions (P=1)
 /// - [partitioned::p64k::Db] for 65,536 partitions (P=2)
 ///
-/// `p256` suits smaller datasets, but its partitions spill to a `BTreeMap` once the index holds more
-/// than 130,816 entries (see [`crate::index::partitioned::ordered`]); prefer `p64k` to keep ordered
-/// access mostly inline at larger scale.
+/// `p256` uses fewer partition headers. At larger scales, `p64k` can keep more
+/// partitions in a single [leaf](crate::index::partitioned::ordered).
 pub mod partitioned {
     pub use super::{Config, Operation, Update};
     use crate::{
@@ -81,11 +80,12 @@ pub mod partitioned {
 pub(crate) mod test {
     use super::*;
     use crate::{
+        journal::Error as JournalError,
         mmr,
         qmdb::{
-            Error,
+            Error, ProofExt as _,
             any::{
-                batch::{DiffEntry, Slot, StagedLoc, lookup_sorted},
+                batch::{DiffEntry, Slot, lookup_sorted},
                 ordered::test::{
                     test_ordered_any_db_basic, test_ordered_any_db_empty,
                     test_ordered_any_update_collision_edge_case,
@@ -93,9 +93,12 @@ pub(crate) mod test {
                 test::variable_db_config,
             },
             floor::Bounded,
+            operation::Key,
         },
         translator::TwoCap,
     };
+    use bytes::Bytes;
+    use commonware_codec::{Error as CodecError, RangeCfg};
     use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
     use commonware_macros::test_traced;
     use commonware_math::algebra::Random;
@@ -108,21 +111,23 @@ pub(crate) mod test {
     use commonware_utils::{NZU16, NZU64, NZUsize, TestRng, sequence::FixedBytes};
     use core::num::NonZeroUsize;
     use rand::Rng;
+    use rstest::rstest;
+
     // Janky page & cache sizes to exercise boundary conditions.
     const PAGE_SIZE: u16 = 103;
     const PAGE_CACHE_SIZE: usize = 13;
 
-    pub(crate) type VarConfig = any::Config<
-        TwoCap,
-        JournalConfig<((), (commonware_codec::RangeCfg<usize>, ()))>,
-        Sequential,
-    >;
+    pub(crate) type VarConfig<C = ()> = Config<TwoCap, (C, (RangeCfg<usize>, ())), Sequential>;
 
     /// Type alias for the concrete [Db] type used in these unit tests.
     pub(crate) type AnyTest =
         Db<mmr::Family, deterministic::Context, Digest, Vec<u8>, Sha256, TwoCap, Sequential>;
 
     pub(crate) fn create_test_config(seed: u64, init_concurrency: NonZeroUsize) -> VarConfig {
+        config_for_keys(seed, init_concurrency, ())
+    }
+
+    fn config_for_keys<C>(seed: u64, init_concurrency: NonZeroUsize, key_cfg: C) -> VarConfig<C> {
         let page_cache = CacheRef::new(NZU16!(PAGE_SIZE), NZUsize!(PAGE_CACHE_SIZE));
         any::Config {
             merkle: crate::journal::authenticated::Config {
@@ -137,11 +142,10 @@ pub(crate) mod test {
                 write_buffer: NZUsize!(64),
                 replay_buffer: NZUsize!(64),
                 compression: None,
-                codec_config: ((), ((0..=10000).into(), ())),
+                codec_config: (key_cfg, ((0..=10000).into(), ())),
                 page_cache,
             },
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
@@ -186,27 +190,38 @@ pub(crate) mod test {
         });
     }
 
-    /// Serial-vs-parallel init equivalence for the variable-value partitioned db. The parallel
-    /// build streams variable-size ops through the shared log, which the fixed-value equivalence
-    /// tests cannot cover.
+    /// Compare serial and parallel replay with and without compression for length-prefixed
+    /// keys and raw arrays. Arrays expose index bytes through AsRef without implementing Deref.
+    #[rstest]
+    #[case::array(|key| key, (), None)]
+    #[case::vec(
+        |key: [u8; 32]| key[..16 + usize::from(key[0] % 17)].to_vec(),
+        ((..=32).into(), ()),
+        Some(((..=15).into(), ()))
+    )]
+    #[case::bytes(
+        |key: [u8; 32]| Bytes::copy_from_slice(&key),
+        (..=32).into(),
+        Some((..=31).into())
+    )]
     #[test_traced("WARN")]
-    fn test_ordered_partitioned_variable_parallel_init_equivalence() {
+    fn test_ordered_partitioned_variable_parallel_init_equivalence<K: Key>(
+        #[case] make_key: fn([u8; 32]) -> K,
+        #[case] allowed: K::Cfg,
+        #[case] rejected: Option<K::Cfg>,
+        #[values(None, Some(3))] compression: Option<u8>,
+    ) {
         deterministic::Runner::default().start(|context| async move {
-            type PartDb<S> = partitioned::Db<
-                mmr::Family,
-                deterministic::Context,
-                [u8; 32],
-                Vec<u8>,
-                Sha256,
-                TwoCap,
-                1,
-                S,
-            >;
+            type PartDb<K> =
+                partitioned::Db<mmr::Family, Context, K, Vec<u8>, Sha256, TwoCap, 1, Sequential>;
 
-            // Raw arrays provide key bytes through AsRef without implementing Deref.
-            fn key(i: u64) -> [u8; 32] {
-                Sha256::hash(&[&i.to_be_bytes()]).0
-            }
+            // Derive a reproducible key for each write and lookup.
+            let key = |i: u64| make_key(Sha256::hash(&[&i.to_be_bytes()]).0);
+            let config = |tasks| {
+                let mut cfg = config_for_keys(77, tasks, allowed.clone());
+                cfg.log.compression = compression;
+                cfg
+            };
 
             /// The value each key holds after the two commits below.
             fn expected_value(i: u64) -> Option<Vec<u8>> {
@@ -219,9 +234,9 @@ pub(crate) mod test {
                 }
             }
 
-            // Commit 1: insert every key.
-            let cfg = create_test_config(77, NZUsize!(1));
-            let db = PartDb::<Sequential>::init(context.child("populate"), cfg, None)
+            // Insert every key.
+            let cfg = config(NZUsize!(1));
+            let db = PartDb::<K>::init(context.child("populate"), cfg, None)
                 .await
                 .unwrap();
             let mut batch = db.new_batch();
@@ -233,7 +248,7 @@ pub(crate) mod test {
             let db = db.apply_batch(merkleized).await.unwrap();
             let db = db.commit().await.unwrap();
 
-            // Commit 2: update a third and delete a seventh so the replay carries churn.
+            // Update a third and delete a seventh to exercise both keyed operations.
             let mut batch = db.new_batch();
             for i in (0u64..500).step_by(3) {
                 batch = batch.write(key(i), Some(vec![0xAB; (i % 17 + 1) as usize]));
@@ -248,13 +263,15 @@ pub(crate) mod test {
             let root = db.root();
             drop(db);
 
+            // Both restart paths must recover the committed root and the same live keys.
             for concurrency in [1usize, 4] {
-                let cfg =
-                    create_test_config(77, core::num::NonZeroUsize::new(concurrency).unwrap());
+                let tasks = NonZeroUsize::new(concurrency).unwrap();
                 let ctx = context
                     .child("reopen")
                     .with_attribute("concurrency", concurrency);
-                let db = PartDb::<Sequential>::init(ctx, cfg, None).await.unwrap();
+                let db = PartDb::<K>::init(ctx.child("read"), config(tasks), None)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     db.root(),
                     root,
@@ -272,7 +289,40 @@ pub(crate) mod test {
                     db.get_many(&indices.map(key)).await.unwrap(),
                     indices.map(expected_value)
                 );
+
+                // A proof re-encodes decoded operations and must verify against the original root.
+                let start = db.bounds().start;
+                let (proof, ops) = db.proof(start, NZU64!(17)).await.unwrap();
+                assert!(proof.verify::<Sha256, _>(start, &ops, &root));
                 drop(db);
+
+                // A limit that rejects every value distinguishes key-only replay from decoding
+                // full updates. The log still commits to the value that the lookup rejects.
+                let mut cfg = config(tasks);
+                cfg.log.codec_config.1 = ((..=0).into(), ());
+                let db = PartDb::<K>::init(ctx.child("keys_only"), cfg, None)
+                    .await
+                    .unwrap();
+                assert_eq!(db.root(), root);
+                assert!(matches!(
+                    db.get(&key(2)).await,
+                    Err(Error::Journal(JournalError::Codec(
+                        CodecError::InvalidLength(_)
+                    )))
+                ));
+                drop(db);
+
+                // Tightening only the key limit must reject the update during replay.
+                if let Some(limit) = rejected.clone() {
+                    let mut cfg = config(tasks);
+                    cfg.log.codec_config.0 = limit;
+                    assert!(matches!(
+                        PartDb::<K>::init(ctx.child("reject_key"), cfg, None).await,
+                        Err(Error::Journal(JournalError::Codec(
+                            CodecError::InvalidLength(16..=32)
+                        )))
+                    ));
+                }
             }
         });
     }
@@ -505,11 +555,8 @@ pub(crate) mod test {
         });
     }
 
-    /// A staged read that resolved in a grandparent's diff must stay correct when that grandparent
-    /// is applied and dropped before `Staged::merkleize`. The resolved location and the cached
-    /// successor both come from the grandparent's update, and applying the grandparent makes that
-    /// update the key's database update. Merkleize must therefore supersede the resolved location
-    /// and link each rewritten key to its cached successor (see `StagedLoc`).
+    /// Applying and dropping the grandparent must preserve the locations
+    /// and successor links the staged read captured.
     #[test_traced("WARN")]
     fn ordered_variable_staged_ancestor_applied_before_merkleize() {
         deterministic::Runner::default().start(|context| async move {
@@ -536,7 +583,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             let parent = grandparent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(to_bytes(1_002)))
                 .merkleize(&db)
                 .await
@@ -545,26 +592,18 @@ pub(crate) mod test {
             // Stage both keys through the parent. Each must resolve in the grandparent's diff.
             let read_keys = [key(0), key(100)];
             let keys: Vec<&Digest> = read_keys.iter().collect();
-            let (staged, values) = parent
-                .new_batch::<Sha256>()
-                .stage(&keys, &db)
-                .await
-                .unwrap();
+            let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
             assert_eq!(values, vec![Some(to_bytes(1_000)), Some(to_bytes(1_001))]);
             for (resolved, key) in staged.resolved_locs().into_iter().zip(&read_keys) {
                 let written =
                     lookup_sorted(grandparent.diff.as_slice(), key).and_then(DiffEntry::loc);
-                assert!(
-                    matches!(
-                        resolved,
-                        Some(StagedLoc::Ancestor { loc, .. }) if Some(loc) == written
-                    ),
-                    "a staged read must resolve in the grandparent's diff"
+                assert_eq!(
+                    resolved,
+                    Some(written.expect("ancestor wrote the staged key"))
                 );
             }
 
-            // Apply and drop the grandparent, so the staged resolutions' locations migrate
-            // into the database region, retiring their recorded bases.
+            // Publish the staged locations before merkleizing the child.
             let db = db.apply_batch(grandparent).await.unwrap();
 
             // Merkleize the staged writes over the applied state.
@@ -573,7 +612,7 @@ pub(crate) mod test {
 
             // The explicit path over the same applied state must agree.
             let explicit_root = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(0), Some(to_bytes(2_000)))
                 .write(key(100), Some(to_bytes(2_001)))
                 .merkleize(&db)
@@ -595,16 +634,8 @@ pub(crate) mod test {
         });
     }
 
-    /// A staged read that resolved in an unapplied ancestor's diff keeps its recorded base while
-    /// that ancestor is reachable at `Staged::merkleize` (see `StagedLoc`). The full lifecycle must
-    /// hold under both apply shapes: one `apply_batch` call applying the unapplied ancestors with
-    /// the staged batch (the recorded bases are used directly), and the ancestors applied first by
-    /// their own calls (the staged batch's apply re-resolves each base in the applied ancestors'
-    /// diffs).
-    ///
-    /// Covers grandparent-updated, grandparent-created, and parent-updated keys plus a staged
-    /// delete, so both `Some` and `None` recorded bases flow through each path. The delete also
-    /// rewrites its predecessor's link.
+    /// The same staged updates and delete must apply separately or together
+    /// with the ancestors that created and updated the affected keys.
     #[test_traced("WARN")]
     fn ordered_variable_staged_ancestor_alive_through_apply() {
         deterministic::Runner::default().start(|context| async move {
@@ -620,7 +651,7 @@ pub(crate) mod test {
 
                 // Seed a committed base state. The grandparent's write of key(0) and the parent's
                 // write of key(1) supersede committed locations. key(100) is created by the
-                // grandparent, so its recorded base is `None`. Enough keys are seeded that key(3)
+                // grandparent, so it has no previous location. Enough keys are seeded that key(3)
                 // stays in the database.
                 let mut seed = db.new_batch();
                 for i in 0..64u64 {
@@ -637,7 +668,7 @@ pub(crate) mod test {
                     .await
                     .unwrap();
                 let parent = grandparent
-                    .new_batch::<Sha256>()
+                    .new_batch()
                     .write(key(1), Some(to_bytes(1_002)))
                     .merkleize(&db)
                     .await
@@ -647,11 +678,7 @@ pub(crate) mod test {
                 // other keys), so its staged read stays committed-resolved.
                 let read_keys = [key(0), key(100), key(1), key(3)];
                 let keys: Vec<&Digest> = read_keys.iter().collect();
-                let (staged, values) = parent
-                    .new_batch::<Sha256>()
-                    .stage(&keys, &db)
-                    .await
-                    .unwrap();
+                let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
                 assert_eq!(
                     values,
                     vec![
@@ -674,21 +701,17 @@ pub(crate) mod test {
                 .enumerate()
                 {
                     let written = written.and_then(DiffEntry::loc);
-                    assert!(
-                        matches!(
-                            resolved[slot],
-                            Some(StagedLoc::Ancestor { loc, .. }) if Some(loc) == written
-                        ),
-                        "slot {slot} must resolve in the diff of the ancestor that wrote it"
+                    assert_eq!(
+                        resolved[slot],
+                        Some(written.expect("ancestor wrote the staged key"))
                     );
                 }
                 assert!(
-                    matches!(resolved[3], Some(StagedLoc::Committed(_))),
+                    resolved[3].is_some_and(|loc| loc < db.bounds().end),
                     "a key no ancestor wrote must resolve in the database"
                 );
 
-                // Merkleize with every ancestor still held, so the ancestor-resolved slots
-                // trust their recorded bases. Slot 2 is a staged delete.
+                // Keep both ancestors alive while deleting the key in slot 2.
                 let slots = vec![
                     Slot::Put(to_bytes(2_000)),
                     Slot::Put(to_bytes(2_001)),
@@ -699,7 +722,7 @@ pub(crate) mod test {
 
                 // The explicit path over the same chain must agree.
                 let explicit_root = parent
-                    .new_batch::<Sha256>()
+                    .new_batch()
                     .write(key(0), Some(to_bytes(2_000)))
                     .write(key(100), Some(to_bytes(2_001)))
                     .write(key(1), None)
@@ -769,7 +792,7 @@ pub(crate) mod test {
             let key_a = Digest::random(TestRng::new(800));
             let val_a = vec![1u8; 10];
             let parent_batch = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_a, Some(val_a.clone()))
                 .merkleize(&db)
                 .await
@@ -779,7 +802,7 @@ pub(crate) mod test {
             let key_b = Digest::random(TestRng::new(801));
             let val_b = vec![2u8; 10];
             let child_batch = parent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_b, Some(val_b.clone()))
                 .merkleize(&db)
                 .await
@@ -817,14 +840,14 @@ pub(crate) mod test {
             let key_x = Digest::random(TestRng::new(810));
             let val_x = vec![10u8; 8];
             let parent_batch = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, Some(val_x.clone()))
                 .merkleize(&db)
                 .await
                 .unwrap();
 
             let child_batch = parent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, None)
                 .merkleize(&db)
                 .await
@@ -861,7 +884,7 @@ pub(crate) mod test {
             let key_x = Digest::random(TestRng::new(820));
             let val_a = vec![10u8; 8];
             let parent_batch = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, Some(val_a.clone()))
                 .merkleize(&db)
                 .await
@@ -869,7 +892,7 @@ pub(crate) mod test {
 
             let val_b = vec![20u8; 8];
             let child_batch = parent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, Some(val_b.clone()))
                 .merkleize(&db)
                 .await

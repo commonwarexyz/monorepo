@@ -1,0 +1,68 @@
+[package]
+name = "commonware-cryptography-crc"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Compute CRC-32C checksums."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/crc"
+documentation = "https://docs.rs/commonware-cryptography-crc"
+
+[lints]
+workspace = true
+
+[dependencies]
+arbitrary = { workspace = true, optional = true }
+bytes.workspace = true
+commonware-codec.workspace = true
+commonware-cryptography.workspace = true
+commonware-formatting.workspace = true
+commonware-macros.workspace = true
+commonware-math.workspace = true
+commonware-parallel.workspace = true
+commonware-simd.workspace = true
+commonware-utils.workspace = true
+rand_core.workspace = true
+
+[dev-dependencies]
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
+commonware-conformance.workspace = true
+commonware-cryptography = { workspace = true, features = ["fuzz", "mocks"] }
+commonware-invariants.workspace = true
+criterion.workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "crc32c"
+harness = false
+path = "src/benches/bench.rs"
+required-features = [ "std" ]
+
+[features]
+default = [ "std" ]
+arbitrary = [
+	"commonware-codec/arbitrary",
+	"commonware-cryptography/arbitrary",
+	"commonware-math/arbitrary",
+	"commonware-utils/arbitrary",
+	"dep:arbitrary",
+	"std",
+]
+fuzz = [ "arbitrary", "std" ]
+std = [
+	"bytes/std",
+	"commonware-codec/std",
+	"commonware-cryptography/std",
+	"commonware-formatting/std",
+	"commonware-macros/std",
+	"commonware-math/std",
+	"commonware-parallel/std",
+	"commonware-simd/std",
+	"commonware-utils/std",
+]

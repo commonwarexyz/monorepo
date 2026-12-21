@@ -17,14 +17,78 @@ use rand_core::CryptoRng;
 use tracing::debug;
 
 /// Instance of `simplex` consensus engine.
+///
+/// The engine votes, so its scheme must sign. The scheme of one committee does:
+///
+/// ```
+/// # use commonware_consensus::{
+/// #     CertifiableAutomaton, Relay, Reporter,
+/// #     simplex::{Engine, Plan, elector, scheme::ed25519, types::{Activity, Context}},
+/// # };
+/// # use commonware_cryptography::{ed25519::PublicKey, sha256::Digest};
+/// # use commonware_p2p::Blocker;
+/// # use commonware_parallel::Strategy;
+/// # use commonware_runtime::{Clock, Metrics, Spawner, Storage};
+/// # use rand_core::CryptoRng;
+/// type S = ed25519::Scheme<PublicKey>;
+///
+/// fn engine<E, L, B, A, R, F, T>(_: Engine<E, S, L, B, Digest, A, R, F, T>)
+/// where
+///     E: Clock + CryptoRng + Spawner + Storage + Metrics,
+///     L: elector::Config<S>,
+///     B: Blocker<Name = PublicKey>,
+///     A: CertifiableAutomaton<Context = Context<Digest, PublicKey>, Digest = Digest>,
+///     R: Relay<Digest = Digest, Name = PublicKey, Plan = Plan<PublicKey>>,
+///     F: Reporter<Activity = Activity<S, Digest>>,
+///     T: Strategy,
+/// {
+/// }
+/// ```
+///
+/// A scheme that only verifies is refused when the engine is named. The index over several
+/// schemes is one:
+///
+/// ```compile_fail,E0277
+/// # use commonware_consensus::{
+/// #     CertifiableAutomaton, Relay, Reporter,
+/// #     simplex::{Engine, Plan, elector, scheme::ed25519, types::{Activity, Context}},
+/// # };
+/// # use commonware_cryptography::{ed25519::PublicKey, sha256::Digest};
+/// # use commonware_p2p::Blocker;
+/// # use commonware_parallel::Strategy;
+/// # use commonware_runtime::{Clock, Metrics, Spawner, Storage};
+/// # use rand_core::CryptoRng;
+/// mod index {
+///     use commonware_consensus::{simplex::scheme::ed25519, types::Epoch};
+///     use commonware_cryptography::ed25519::PublicKey;
+///
+///     commonware_cryptography::impl_certificate_indexed!(
+///         Epoch;
+///         Ed25519 => ed25519::Scheme<PublicKey>,
+///     );
+/// }
+/// type S = index::Verifier;
+///
+/// fn engine<E, L, B, A, R, F, T>(_: Engine<E, S, L, B, Digest, A, R, F, T>)
+/// where
+///     E: Clock + CryptoRng + Spawner + Storage + Metrics,
+///     L: elector::Config<S>,
+///     B: Blocker<Name = PublicKey>,
+///     A: CertifiableAutomaton<Context = Context<Digest, PublicKey>, Digest = Digest>,
+///     R: Relay<Digest = Digest, Name = PublicKey, Plan = Plan<PublicKey>>,
+///     F: Reporter<Activity = Activity<S, Digest>>,
+///     T: Strategy,
+/// {
+/// }
+/// ```
 pub struct Engine<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>, Digest = D>,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,
 > {
@@ -37,17 +101,17 @@ pub struct Engine<
     batcher_mailbox: batcher::Mailbox<S, D>,
 
     resolver: resolver::Actor<E, S, B, D, T>,
-    resolver_mailbox: resolver::Mailbox<S, D>,
+    resolver_mailbox: resolver::Inbox<E, S, D>,
 }
 
 impl<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>, Digest = D>,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,
 > Engine<E, S, L, B, D, A, R, F, T>
@@ -104,11 +168,12 @@ impl<
                 mailbox_size: cfg.mailbox_size,
                 epoch: cfg.epoch,
                 floor: cfg.floor,
-                leader_timeout: cfg.leader_timeout,
+                leader_timeout: cfg.leader_timeout.get(),
                 certification_timeout: cfg.certification_timeout,
-                timeout_retry: cfg.timeout_retry,
+                timeout_retry: cfg.timeout_retry.get(),
                 skip_budget,
                 view_retention: cfg.view_retention,
+                views_per_section: cfg.views_per_section,
                 replay_buffer: cfg.replay_buffer,
                 write_buffer: cfg.write_buffer,
                 page_cache: cfg.page_cache,
@@ -189,18 +254,9 @@ impl<
     /// rejects it as invalid, which also blocks the peer.
     pub fn start(
         mut self,
-        vote_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        certificate_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        resolver_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        certificate_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        resolver_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
@@ -210,18 +266,9 @@ impl<
 
     async fn run(
         self,
-        vote_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        certificate_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        resolver_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        certificate_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        resolver_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
     ) {
         // Start the batcher (receives votes via vote_network, certificates via certificate_network)
         // Batcher sends proposals/certificates to voter via voter_mailbox

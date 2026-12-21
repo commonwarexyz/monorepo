@@ -7,7 +7,10 @@ use crate::{
     CertifiableAutomaton, Handoff, LATENCY, Relay, Reporter, Viewable,
     simplex::{
         Floor, Plan,
-        actors::{Kind, batcher, resolver},
+        actors::{
+            Kind, batcher,
+            resolver::{self, Location, Update},
+        },
         elector::Elector,
         metrics::{
             self, HandoffAbandoned, HandoffAbandonedReason, HandoffEvent, HandoffEventKind,
@@ -15,8 +18,8 @@ use crate::{
         },
         scheme::Scheme,
         types::{
-            Activity, Artifact, Certificate, Context, Finalization, Finalize, Notarization,
-            Notarize, Nullification, Nullify, Vote,
+            Activity, Artifact, Certificate, Context, Finalize, Kind as CertificateKind,
+            Notarization, Notarize, Nullify, Vote,
         },
     },
     types::{Round as Rnd, View},
@@ -27,15 +30,19 @@ use commonware_cryptography::Digest;
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Recipients, Sender, utils::codec::WrappedSender};
 use commonware_runtime::{
-    Clock, ContextCell, Handle, Metrics, ReadOptions, Spawner, Storage,
+    Clock, ContextCell, Handle, IoBufs, Metrics, ReadOptions, Spawner, Storage,
     buffer::paged::CacheRef,
+    iobuf::EncodeExt as _,
     spawn_cell,
     telemetry::{
         metrics::{CounterFamily, Histogram, MetricsExt as _},
         traces::TracedExt as _,
     },
 };
-use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
+use commonware_storage::journal::{
+    self,
+    segmented::variable::{Config as JConfig, Journal},
+};
 use commonware_utils::{
     channel::oneshot,
     futures::{AbortablePool, rebind},
@@ -44,26 +51,31 @@ use core::{
     future::{Future, pending},
     panic,
 };
+use futures::TryFutureExt as _;
 use rand_core::CryptoRng;
 use std::{
-    num::NonZeroUsize,
+    collections::BTreeMap,
+    num::{NonZeroU64, NonZeroUsize},
     pin::Pin,
     task::{self, Poll},
 };
 use tracing::{Instrument as _, Span, debug, info, info_span, trace, warn};
 
+/// A successful verdict needs the original notarization for the application.
+struct Verdict<S: Scheme<D>, D: Digest> {
+    view: View,
+    certified: Option<(Location, Notarization<S, D>)>,
+}
+
 /// Messages built and recorded during an event loop iteration, staged for
 /// broadcast after the journal sync barrier (see [Actor::construct] and
 /// [Actor::notify]).
-#[allow(clippy::type_complexity)]
 struct Staged<S: Scheme<D>, D: Digest> {
-    nullify: Option<(Nullify<S>, Option<Certificate<S, D>>)>,
-    certification: Option<(bool, Notarization<S, D>)>,
+    nullify: Option<(bool, Nullify<S>)>,
+    certification: Option<Verdict<S, D>>,
     notarize: Option<Notarize<S, D>>,
-    notarization: Option<Notarization<S, D>>,
-    nullification: Option<Nullification<S>>,
+    certificate: Option<(Certificate<S, D>, Location)>,
     finalize: Option<Finalize<S, D>>,
-    finalization: Option<Finalization<S, D>>,
 }
 
 /// An outstanding request to the automaton.
@@ -146,9 +158,9 @@ pub struct Actor<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
 > {
@@ -162,11 +174,19 @@ pub struct Actor<
 
     certificate_config: <S::Certificate as Read>::Cfg,
     partition: String,
+    views_per_section: NonZeroU64,
     replay_buffer: NonZeroUsize,
     write_buffer: NonZeroUsize,
     page_cache: CacheRef,
     journal: Option<Journal<E, Artifact<S, D>>>,
-    dirty_section: Option<View>,
+    dirty_view: Option<View>,
+    last_signed: Option<(u64, View)>,
+
+    // Keep the entry proof for timeout retries and one recent notarization for
+    // certification. A late verdict can fetch the original proof by its offset.
+    entry: Option<Certificate<S, D>>,
+    recent: Option<Notarization<S, D>>,
+    pending: BTreeMap<View, Location>,
 
     mailbox_receiver: mailbox::Receiver<Message<S, D>>,
 
@@ -183,10 +203,10 @@ impl<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::Name>>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
 > Actor<E, S, L, B, D, A, R, F>
 {
@@ -249,11 +269,16 @@ impl<
 
                 certificate_config,
                 partition: cfg.partition,
+                views_per_section: cfg.views_per_section,
                 replay_buffer: cfg.replay_buffer,
                 write_buffer: cfg.write_buffer,
                 page_cache: cfg.page_cache,
                 journal: None,
-                dirty_section: None,
+                dirty_view: None,
+                last_signed: None,
+                entry: None,
+                recent: None,
+                pending: BTreeMap::new(),
 
                 mailbox_receiver,
 
@@ -281,28 +306,47 @@ impl<
         Some(elapsed.as_secs_f64())
     }
 
-    /// Drops views and journal entries that are below the activity floor.
+    /// Groups consecutive views into sections. Replay recognizes legacy journals
+    /// because only a width of one maps a nonzero view to its own number.
+    fn journal_section(&self, view: View) -> u64 {
+        view.get() / self.views_per_section
+    }
+
+    /// Prunes inactive rounds and keeps the journal evidence needed to recover the signer.
     async fn prune_views(mut self) -> Self {
-        let removed = self.state.prune();
-        if removed.is_empty() {
-            return self;
-        }
-        for view in &removed {
+        for view in self.state.prune() {
+            self.pending.remove(&view);
             debug!(
                 %view,
                 last_finalized = %self.state.last_finalized(),
                 "pruned view"
             );
         }
-        let min_active = self.state.min_active();
-        if self.journal.is_some() {
+
+        // A quorum can advance without us. Stop pruning at the vote that spent our highest slot,
+        // even if its round has left memory.
+        let mut min = self.state.min_active();
+        if let Some((_, view)) = self.last_signed {
+            min = min.min(view);
+        }
+
+        // A skipped view or a newly synced vote can release a section even
+        // when no in-memory round was evicted.
+        let section = self.journal_section(min);
+        if let Some(oldest) = self.journal.as_ref().and_then(Journal::oldest_section)
+            && oldest < section
+        {
+            assert!(
+                self.dirty_view.is_none(),
+                "the journal must be synced before pruning"
+            );
             let span = info_span!(
                 "simplex.voter.journal.prune",
                 epoch = self.state.epoch().traced(),
-                min = min_active.traced()
+                min = min.traced()
             );
             rebind(&mut self.journal, |journal| {
-                journal.prune(min_active.get()).instrument(span)
+                journal.prune(section).instrument(span)
             })
             .await
             .expect("unable to prune journal");
@@ -310,31 +354,45 @@ impl<
         self
     }
 
+    /// Tracks the view that spent the highest local slot. A late vote can spend a higher slot in an
+    /// earlier view, so journal order alone cannot identify it.
+    ///
+    /// ```text
+    /// signing order     nullify(2)    finalize(1)
+    /// slot                   0             1
+    /// per-view scan        second        first
+    /// same-section scan    first         second
+    /// ```
+    fn record_signed_slot(&mut self, artifact: &Artifact<S, D>) {
+        if let Some(slot) = self.state.recover_artifact(artifact)
+            && self.last_signed.is_none_or(|(highest, _)| slot > highest)
+        {
+            self.last_signed = Some((slot, artifact.view()));
+        }
+    }
+
     /// Appends a verified message to the journal.
     ///
     /// The append is not immediately durable. All appends in an event loop
     /// iteration target the view being processed and are synced together by
     /// [Self::sync_journal].
-    ///
-    /// Inert until replay attaches the journal, so handlers called during
-    /// replay do not re-journal the artifacts they restore.
-    async fn append_journal(mut self, artifact: Artifact<S, D>) -> Self {
-        if self.journal.is_some() {
-            let view = artifact.view();
-            rebind(&mut self.journal, |journal| {
-                journal.append(view.get(), &artifact)
-            })
-            .await
-            .expect("unable to append to journal");
-            match self.dirty_section {
-                Some(dirty) => assert_eq!(
-                    dirty, view,
-                    "one voter iteration must append to a single journal section"
-                ),
-                None => self.dirty_section = Some(view),
-            }
+    async fn append_journal(mut self, artifact: Artifact<S, D>) -> (Self, Location) {
+        self.record_signed_slot(&artifact);
+        let view = artifact.view();
+        let section = self.journal_section(view);
+        let (offset, _) = rebind(&mut self.journal, |journal| {
+            journal.append(section, &artifact)
+        })
+        .await
+        .expect("unable to append to journal");
+        match self.dirty_view {
+            Some(dirty) => assert_eq!(
+                dirty, view,
+                "journal appends in one voter iteration must share a view"
+            ),
+            None => self.dirty_view = Some(view),
         }
-        self
+        (self, Location { section, offset })
     }
 
     /// Syncs the journal section written by this iteration, if any.
@@ -344,22 +402,22 @@ impl<
     /// this sync, but the voter consumes their responses and dispatches child
     /// certification only in the next iteration, so a durable child certification
     /// implies its parent anchor is durable. A single sync coalesces all appends.
-    async fn sync_journal(mut self) -> Self {
-        let Some(view) = self.dirty_section else {
-            return self;
+    async fn sync_journal(mut self) -> Result<Self, journal::Error> {
+        let Some(view) = self.dirty_view else {
+            return Ok(self);
         };
         let span = info_span!(
             "simplex.voter.journal.sync",
             epoch = self.state.epoch().traced(),
             view = view.traced()
         );
+        let section = self.journal_section(view);
         rebind(&mut self.journal, |journal| {
-            journal.sync(view.get()).instrument(span)
+            journal.sync(section).instrument(span)
         })
-        .await
-        .expect("unable to sync journal");
-        self.dirty_section = None;
-        self
+        .await?;
+        self.dirty_view = None;
+        Ok(self)
     }
 
     /// Publishes a durable local vote to the batcher and every peer.
@@ -394,23 +452,23 @@ impl<
     /// so any state we advertise to the network survives a restart.
     fn broadcast_certificate<T: Sender>(
         &mut self,
-        sender: &mut WrappedSender<T, Certificate<S, D>>,
-        certificate: Certificate<S, D>,
+        sender: &mut T,
+        kind: CertificateKind,
+        encoded: IoBufs,
     ) {
-        // Update outbound metrics
-        let metric = match &certificate {
-            Certificate::Notarization(_) => metrics::Outbound::notarization(),
-            Certificate::Nullification(_) => metrics::Outbound::nullification(),
-            Certificate::Finalization(_) => metrics::Outbound::finalization(),
+        let metric = match kind {
+            CertificateKind::Notarization => metrics::Outbound::notarization(),
+            CertificateKind::Nullification => metrics::Outbound::nullification(),
+            CertificateKind::Finalization => metrics::Outbound::finalization(),
         };
         self.outbound_messages.get_or_create(metric).inc();
 
         // Broadcast certificate
-        sender.send(Recipients::All, certificate, true);
+        sender.send(Recipients::All, encoded, true);
     }
 
     /// Blocks an equivocator.
-    fn block_equivocator(&mut self, equivocator: Option<S::PublicKey>) {
+    fn block_equivocator(&mut self, equivocator: Option<S::Name>) {
         let Some(equivocator) = equivocator else {
             return;
         };
@@ -432,7 +490,7 @@ impl<
     }
 
     /// Attempt to propose a new block.
-    async fn try_propose(&mut self) -> PendingProposal<D, S::PublicKey> {
+    async fn try_propose(&mut self) -> PendingProposal<D, S::Name> {
         // Check if we are ready to propose
         let request = self.state.try_propose()?;
         let context = request.context().clone();
@@ -467,7 +525,7 @@ impl<
 
     /// Attempt to verify a proposed block.
     #[allow(clippy::async_yields_async)]
-    async fn try_verify(&mut self, resolver: &mut resolver::Mailbox<S, D>) -> PendingVerification {
+    async fn try_verify(&mut self, resolver: &mut resolver::Inbox<E, S, D>) -> PendingVerification {
         // Check if we are ready to verify
         let (context, proposal) = match self.state.try_verify() {
             Verify::Ready(context, proposal) => (context, proposal),
@@ -503,8 +561,8 @@ impl<
     /// Drops obsolete pending application requests and dispatches eligible new ones.
     async fn reconcile_application_requests(
         &mut self,
-        resolver: &mut resolver::Mailbox<S, D>,
-        pending_propose: &mut PendingProposal<D, S::PublicKey>,
+        resolver: &mut resolver::Inbox<E, S, D>,
+        pending_propose: &mut PendingProposal<D, S::Name>,
         pending_verify: &mut PendingVerification,
     ) {
         // Retain requests for the current and optimistic future views. Drop requests for exited
@@ -583,103 +641,103 @@ impl<
         }
     }
 
-    /// Handle a timeout.
-    ///
-    /// Builds a nullify vote for the current view (as many times as required
-    /// until we exit the view) and records it on the first attempt. Returns
-    /// the vote for broadcast by [Self::notify], along with the best entry
-    /// certificate for the current view (on retry) to help others enter it
-    /// (see [State::get_best_certificate]).
-    async fn timeout(
-        mut self,
-        reason: TimeoutReason,
-    ) -> (Self, Option<(Nullify<S>, Option<Certificate<S, D>>)>) {
-        // Construct a nullify vote for the current view
+    /// Stage the current view's timeout vote. On retry, [Self::notify] sends the entry proof too.
+    async fn timeout(mut self, reason: TimeoutReason) -> (Self, Option<(bool, Nullify<S>)>) {
+        // A listener or a signer without a vote has nothing to broadcast.
         let view = self.state.current_view();
         let Some((retry, nullify)) = self.state.construct_nullify(view, reason) else {
             return (self, None);
         };
 
-        // Persist the nullify if it is a first attempt
+        // Journal the vote once. Retries reuse the signed bytes, including after replay.
         if !retry {
-            self = self
+            (self, _) = self
                 .append_journal(Artifact::Nullify(nullify.clone()))
                 .await;
-            return (self, Some((nullify, None)));
         }
-
-        // Include entry to help others enter the view (if on retry).
-        //
-        // We don't worry about recording this certificate because it must've already existed (and thus
-        // we must've already broadcast and persisted it).
-        let entry = self.state.get_best_certificate();
-        (self, Some((nullify, entry)))
+        (self, Some((retry, nullify)))
     }
 
-    /// Tracks a verified nullification certificate and returns whether it is new.
-    async fn handle_nullification(mut self, nullification: Nullification<S>) -> (Self, bool) {
-        let artifact = Artifact::Nullification(nullification.clone());
-
-        // Add verified nullification to journal
-        if !self.state.add_nullification(nullification) {
-            return (self, false);
-        }
-        (self.append_journal(artifact).await, true)
-    }
-
-    /// Records a notarization certificate, blocks any equivocating leader, and
-    /// returns whether it is new.
-    async fn handle_notarization(mut self, notarization: Notarization<S, D>) -> (Self, bool) {
-        let artifact = Artifact::Notarization(notarization.clone());
-        let (added, equivocator) = self.state.add_notarization(notarization);
-        if added {
-            self = self.append_journal(artifact).await;
-        }
-        self.block_equivocator(equivocator);
-        (self, added)
-    }
-
-    /// Handles the certification of a proposal.
-    ///
-    /// If certification succeeds, the proposal can be used in future views. If it fails, we
-    /// should nullify the view as fast as possible.
-    async fn handle_certification(
-        mut self,
-        view: View,
-        success: bool,
-    ) -> (Self, Option<Notarization<S, D>>) {
-        // Get the notarization before advancing state
-        let Some(notarization) = self.state.certified(view, success) else {
-            return (self, None);
+    /// Insert each certificate once. Only a new live insertion is journaled and broadcast.
+    fn record_certificate(&mut self, certificate: &Certificate<S, D>) -> bool {
+        let (added, equivocator) = match certificate {
+            Certificate::Notarization(n) => self.state.add_notarization(n),
+            Certificate::Nullification(n) => (self.state.add_nullification(n), None),
+            Certificate::Finalization(f) => self.state.add_finalization(f),
         };
-
-        // Record the certification result for recovery. It is synced before this
-        // iteration's broadcast phase. If lost to a crash before then, certification
-        // is re-requested on restart.
-        let artifact = Artifact::Certification(Rnd::new(self.state.epoch(), view), success);
-        self = self.append_journal(artifact).await;
-
-        (self, Some(notarization))
-    }
-
-    /// Stores a finalization certificate, guards against leader equivocation, and
-    /// returns whether it is new.
-    ///
-    /// The finalization is appended to the journal without an immediate sync.
-    /// If a crash loses a finalization that healed the same-term finalize
-    /// gate, replay restores the blocked gate (which is safe) and it heals
-    /// again as soon as peers redeliver any covering finalization.
-    async fn handle_finalization(mut self, finalization: Finalization<S, D>) -> (Self, bool) {
-        let artifact = Artifact::Finalization(finalization.clone());
-        let (added, equivocator) = self.state.add_finalization(finalization);
-        if added {
-            self = self.append_journal(artifact).await;
-        }
         self.block_equivocator(equivocator);
-        (self, added)
+        added
     }
 
-    /// Builds and records a notarize vote when this view is ready.
+    /// Index the same record on live insertion and replay.
+    fn index_certificate(&mut self, certificate: &Certificate<S, D>, location: Location) -> Update {
+        // A late proof can improve a retry even if it did not advance the view.
+        // A notarization can become the entry proof only once it certifies.
+        if !matches!(certificate, Certificate::Notarization(_))
+            && self.state.get_best_certificate() == Some((certificate.view(), certificate.kind()))
+        {
+            self.entry = Some(certificate.clone());
+        }
+        match certificate {
+            Certificate::Notarization(n) => {
+                // A late proof covered by finalization cannot receive a certification verdict.
+                let view = n.view();
+                if view > self.state.last_finalized() {
+                    self.pending.insert(view, location);
+                    self.recent = Some(n.clone());
+                }
+                Update::Notarization(view)
+            }
+            Certificate::Nullification(n) => Update::Nullification(n.view(), Some(location)),
+            Certificate::Finalization(_) => Update::received(certificate),
+        }
+    }
+
+    /// Replay visits a view's notarization before its verdict, so only live, delayed
+    /// certification can miss the recent proof.
+    async fn verdict(&mut self, view: View, success: bool) -> Verdict<S, D> {
+        self.state.certified(view, success);
+        let location = self
+            .pending
+            .remove(&view)
+            .expect("missing notarization location");
+        let recent = self.recent.take_if(|n| n.view() == view);
+        if !success {
+            return Verdict {
+                view,
+                certified: None,
+            };
+        }
+
+        // A successful verdict needs the original proof for the report. A newer
+        // notarization can displace it while the application decides.
+        let notarization = if let Some(n) = recent {
+            n
+        } else {
+            let journal = self
+                .journal
+                .as_ref()
+                .expect("replayed verdict must follow its notarization");
+            let artifact = journal
+                .get(location.section, location.offset)
+                .await
+                .expect("unable to read notarization");
+            let Artifact::Notarization(n) = artifact else {
+                panic!("notarization location must name a notarization");
+            };
+            assert_eq!(n.view(), view);
+            n
+        };
+        if self.state.get_best_certificate() == Some((view, CertificateKind::Notarization)) {
+            self.entry = Some(Certificate::Notarization(notarization.clone()));
+        }
+        Verdict {
+            view,
+            certified: Some((location, notarization)),
+        }
+    }
+
+    /// Builds and records a notarize vote if the round provides a candidate.
     async fn prepare_notarize(mut self, view: View) -> (Self, Option<Notarize<S, D>>) {
         // Construct a notarize vote
         let Some(notarize) = self.state.construct_notarize(view) else {
@@ -687,25 +745,10 @@ impl<
         };
 
         // Record the vote locally before sharing it.
-        self = self
+        (self, _) = self
             .append_journal(Artifact::Notarize(notarize.clone()))
             .await;
         (self, Some(notarize))
-    }
-
-    /// Returns the notarization certificate to broadcast, at most once per view.
-    fn prepare_notarization(&mut self, view: View) -> Option<Notarization<S, D>> {
-        let notarization = self.state.broadcast_notarization(view)?;
-
-        // Record leader-local latency at certificate readiness.
-        if let Some(elapsed) = self.leader_elapsed(view) {
-            self.notarization_latency.observe(elapsed);
-            if let Some(since_entry) = self.state.elapsed_since_entry(view) {
-                self.notarization_latency_from_view_entry
-                    .observe(since_entry.as_secs_f64());
-            }
-        }
-        Some(notarization)
     }
 
     /// Builds and records a finalize vote if the round provides a candidate.
@@ -716,25 +759,32 @@ impl<
         };
 
         // Record the vote locally before sharing it.
-        self = self
+        (self, _) = self
             .append_journal(Artifact::Finalize(finalize.clone()))
             .await;
         (self, Some(finalize))
     }
 
-    /// Returns the finalization certificate to broadcast, at most once per view.
-    fn prepare_finalization(&mut self, view: View) -> Option<Finalization<S, D>> {
-        let finalization = self.state.broadcast_finalization(view)?;
-
-        // Only record latency if we are the current leader.
+    /// Record leader-local latency at certificate readiness.
+    fn observe_certificate(&self, certificate: &Certificate<S, D>) {
+        let view = certificate.view();
+        let (latency, from_entry) = match certificate {
+            Certificate::Notarization(_) => (
+                &self.notarization_latency,
+                &self.notarization_latency_from_view_entry,
+            ),
+            Certificate::Finalization(_) => (
+                &self.finalization_latency,
+                &self.finalization_latency_from_view_entry,
+            ),
+            Certificate::Nullification(_) => return,
+        };
         if let Some(elapsed) = self.leader_elapsed(view) {
-            self.finalization_latency.observe(elapsed);
+            latency.observe(elapsed);
             if let Some(since_entry) = self.state.elapsed_since_entry(view) {
-                self.finalization_latency_from_view_entry
-                    .observe(since_entry.as_secs_f64());
+                from_entry.observe(since_entry.as_secs_f64());
             }
         }
-        Some(finalization)
     }
 
     /// Processes the automaton's response to a proposal request.
@@ -745,7 +795,7 @@ impl<
     /// Returns the view to notify if the proposal was recorded.
     fn process_proposed(
         &mut self,
-        request: ProposalRequest<D, S::PublicKey>,
+        request: ProposalRequest<D, S::Name>,
         proposed: Result<D, oneshot::error::RecvError>,
         released: bool,
     ) -> Option<View> {
@@ -842,14 +892,12 @@ impl<
 
     /// Processes the automaton's response to a certification request.
     ///
-    /// Returns whether the round was still active (false if it was already
-    /// pruned) and, if the result was recorded, the certification outcome to
-    /// stage for [Self::notify].
+    /// A dropped application response leaves the verdict for a later restart.
     async fn process_certified(
         mut self,
         round: Rnd,
         certified: Result<bool, oneshot::error::RecvError>,
-    ) -> (Self, bool, Option<(bool, Notarization<S, D>)>) {
+    ) -> (Self, Option<Verdict<S, D>>) {
         // Unlike propose/verify (where failing to act will lead to a timeout
         // and subsequent nullification), failing to certify can lead to a halt
         // because we'll never exit the view without a notarization + certification.
@@ -861,18 +909,19 @@ impl<
             Ok(certified) => certified,
             Err(err) => {
                 debug!(?err, ?round, "failed to certify proposal");
-                return (self, true, None);
+                return (self, None);
             }
         };
         if !certified {
             warn!(?round, "proposal failed certification");
         }
-        let notarization;
-        (self, notarization) = self.handle_certification(round.view(), certified).await;
-        let Some(notarization) = notarization else {
-            return (self, false, None);
-        };
-        (self, true, Some((certified, notarization)))
+        let verdict = self.verdict(round.view(), certified).await;
+
+        // A lost verdict leaves the notarization eligible for certification on restart.
+        (self, _) = self
+            .append_journal(Artifact::Certification(round, certified))
+            .await;
+        (self, Some(verdict))
     }
 
     /// Processes a message from the resolver or batcher.
@@ -880,7 +929,7 @@ impl<
     /// Returns the view to notify.
     async fn process_message(
         mut self,
-        resolver: &mut resolver::Mailbox<S, D>,
+        staged: &mut Option<(Certificate<S, D>, Location)>,
         msg: Message<S, D>,
     ) -> (Self, Option<View>) {
         match msg {
@@ -904,27 +953,16 @@ impl<
                     return (self, None);
                 }
 
-                // Record the certificate, keeping a copy to report if it is new.
-                // This includes certificates the resolver delivered, which it
-                // accepts again (see `resolver::Mailbox::updated`).
-                let forward = certificate.clone();
-                let added;
-                match certificate {
-                    Certificate::Notarization(notarization) => {
-                        trace!(%view, "received notarization");
-                        (self, added) = self.handle_notarization(notarization).await;
-                    }
-                    Certificate::Nullification(nullification) => {
-                        trace!(%view, "received nullification");
-                        (self, added) = self.handle_nullification(nullification).await;
-                    }
-                    Certificate::Finalization(finalization) => {
-                        trace!(%view, "received finalization");
-                        (self, added) = self.handle_finalization(finalization).await;
-                    }
+                match &certificate {
+                    Certificate::Notarization(_) => trace!(%view, "received notarization"),
+                    Certificate::Nullification(_) => trace!(%view, "received nullification"),
+                    Certificate::Finalization(_) => trace!(%view, "received finalization"),
                 }
-                if added {
-                    resolver.updated(forward);
+                if self.record_certificate(&certificate) {
+                    let location;
+                    (self, location) = self.append_journal(certificate.clone().into()).await;
+                    self.observe_certificate(&certificate);
+                    *staged = Some((certificate, location));
                 }
                 (self, Some(view))
             }
@@ -937,8 +975,7 @@ impl<
         }
     }
 
-    /// Builds and records any votes that became available for `view`, and takes
-    /// any certificates for `view` not yet broadcast.
+    /// Builds and records any votes that became available for `view`.
     ///
     /// Returned artifacts must be synced through [Self::sync_journal] before
     /// [Self::notify] publishes them.
@@ -951,20 +988,15 @@ impl<
     async fn construct(mut self, view: View) -> (Self, Staged<S, D>) {
         let (notarize, finalize);
         (self, notarize) = self.prepare_notarize(view).await;
-        let notarization = self.prepare_notarization(view);
-        let nullification = self.state.broadcast_nullification(view);
         (self, finalize) = self.prepare_finalize(view).await;
-        let finalization = self.prepare_finalization(view);
         (
             self,
             Staged {
                 nullify: None,
                 certification: None,
                 notarize,
-                notarization,
-                nullification,
+                certificate: None,
                 finalize,
-                finalization,
             },
         )
     }
@@ -976,81 +1008,159 @@ impl<
     fn notify<Sp: Sender, Sr: Sender>(
         &mut self,
         batcher: &mut batcher::Mailbox<S, D>,
-        resolver: &mut resolver::Mailbox<S, D>,
+        resolver: &mut resolver::Inbox<E, S, D>,
         vote_sender: &mut WrappedSender<Sp, Vote<S, D>>,
-        certificate_sender: &mut WrappedSender<Sr, Certificate<S, D>>,
+        certificate_sender: &mut Sr,
         staged: Staged<S, D>,
     ) {
         assert!(
-            self.dirty_section.is_none(),
+            self.dirty_view.is_none(),
             "journal must be synced before broadcast"
         );
 
-        if let Some((certified, notarization)) = staged.certification {
-            // Always forward certification outcomes to resolver. This can happen
-            // after a nullification for the same view because certification is
-            // asynchronous; finalization is the boundary that cancels in-flight
-            // certification and suppresses late reporting.
-            resolver.certified(notarization.clone(), certified);
-            if certified {
-                self.reporter.report(Activity::Certification(notarization));
-            }
+        if let Some(verdict) = staged.certification {
+            self.report_verdict(resolver, verdict);
         }
 
-        if let Some((nullify, entry)) = staged.nullify {
+        if let Some((retry, nullify)) = staged.nullify {
             debug!(round=?nullify.round(), "broadcasting nullify");
             self.publish_vote(batcher, vote_sender, Vote::Nullify(nullify));
 
-            // Broadcast entry to help others enter the view (if on retry).
-            if let Some(entry) = entry {
-                self.broadcast_certificate(certificate_sender, entry);
+            // A retry also helps peers enter this view.
+            if retry && let Some(entry) = &self.entry {
+                self.broadcast_certificate(certificate_sender, entry.kind(), entry.encode_iobufs());
             }
         }
         if let Some(notarize) = staged.notarize {
             debug!(proposal=?notarize.proposal, "broadcasting notarize");
             self.publish_vote(batcher, vote_sender, Vote::Notarize(notarize));
         }
-        if let Some(notarization) = staged.notarization {
-            debug!(proposal=?notarization.proposal, "broadcasting notarization");
-            self.broadcast_certificate(
-                certificate_sender,
-                Certificate::Notarization(notarization.clone()),
-            );
-            self.reporter.report(Activity::Notarization(notarization));
-        }
-        if let Some(nullification) = staged.nullification {
-            debug!(round=?nullification.round(), "broadcasting nullification");
-            self.broadcast_certificate(
-                certificate_sender,
-                Certificate::Nullification(nullification.clone()),
-            );
-            self.reporter.report(Activity::Nullification(nullification));
+        if let Some((certificate, location)) = staged.certificate {
+            // Publish the section before handing out its location. A finalization
+            // already has the bytes that both the resolver and the network need.
+            let update = self.index_certificate(&certificate, location);
+            let encoded = match &update {
+                Update::Finalization(_, bytes) => bytes.clone().into(),
+                _ => {
+                    self.journal
+                        .as_mut()
+                        .expect("journal missing during publication")
+                        .publish(location.section)
+                        .expect("synced section must be readable");
+                    certificate.encode_iobufs()
+                }
+            };
+            resolver.updated(update);
+
+            // Only newly recorded certificates are broadcast and reported here.
+            match &certificate {
+                Certificate::Notarization(n) => {
+                    debug!(proposal=?n.proposal, "broadcasting notarization")
+                }
+                Certificate::Nullification(n) => {
+                    debug!(round=?n.round(), "broadcasting nullification")
+                }
+                Certificate::Finalization(f) => {
+                    debug!(proposal=?f.proposal, "broadcasting finalization")
+                }
+            }
+            self.broadcast_certificate(certificate_sender, certificate.kind(), encoded);
+            self.report_certificate(certificate);
         }
         if let Some(finalize) = staged.finalize {
             debug!(proposal=?finalize.proposal, "broadcasting finalize");
             self.publish_vote(batcher, vote_sender, Vote::Finalize(finalize));
         }
-        if let Some(finalization) = staged.finalization {
-            debug!(proposal=?finalization.proposal, "broadcasting finalization");
-            self.broadcast_certificate(
-                certificate_sender,
-                Certificate::Finalization(finalization.clone()),
-            );
-            self.reporter.report(Activity::Finalization(finalization));
+    }
+
+    fn report_certificate(&mut self, certificate: Certificate<S, D>) {
+        self.reporter.report(match certificate {
+            Certificate::Notarization(n) => Activity::Notarization(n),
+            Certificate::Nullification(n) => Activity::Nullification(n),
+            Certificate::Finalization(f) => Activity::Finalization(f),
+        });
+    }
+
+    fn report_verdict(&mut self, resolver: &mut resolver::Inbox<E, S, D>, verdict: Verdict<S, D>) {
+        resolver.certified(
+            verdict.view,
+            verdict.certified.as_ref().map(|(location, _)| *location),
+        );
+        if let Some((_, notarization)) = verdict.certified {
+            self.reporter.report(Activity::Certification(notarization));
         }
+    }
+
+    fn replay_vote(&mut self, vote: Vote<S, D>) {
+        self.state.replay(&vote);
+        self.reporter.report(match vote {
+            Vote::Notarize(n) => Activity::Notarize(n),
+            Vote::Nullify(n) => Activity::Nullify(n),
+            Vote::Finalize(f) => Activity::Finalize(f),
+        });
+    }
+
+    /// Restores one section in view order and leaves the buffer ready for reuse.
+    async fn replay_section(
+        mut self,
+        resolver: &mut resolver::Inbox<E, S, D>,
+        artifacts: &mut Vec<(Location, Artifact<S, D>)>,
+    ) -> Self {
+        // Parents must precede children. A stable sort keeps each notarization
+        // ahead of its certification within the same view.
+        //
+        //   views per section = 10
+        //   append    7  9a   8  9b  |  11  10
+        //   replay    7   8  9a  9b  |  10  11
+        artifacts.sort_by_key(|(_, artifact)| artifact.view());
+
+        for (location, artifact) in artifacts.drain(..) {
+            let certificate = match artifact {
+                Artifact::Notarize(n) => {
+                    self.replay_vote(Vote::Notarize(n));
+                    continue;
+                }
+                Artifact::Nullify(n) => {
+                    self.replay_vote(Vote::Nullify(n));
+                    continue;
+                }
+                Artifact::Finalize(f) => {
+                    self.replay_vote(Vote::Finalize(f));
+                    continue;
+                }
+                Artifact::Certification(round, success) => {
+                    let verdict = self.verdict(round.view(), success).await;
+                    self.report_verdict(resolver, verdict);
+                    continue;
+                }
+                Artifact::Notarization(n) => Certificate::Notarization(n),
+                Artifact::Nullification(n) => Certificate::Nullification(n),
+                Artifact::Finalization(f) => Certificate::Finalization(f),
+            };
+            self.record_certificate(&certificate);
+            resolver.updated(self.index_certificate(&certificate, location));
+            self.report_certificate(certificate);
+        }
+        self
     }
 
     /// Spawns the actor event loop with the provided channels.
     pub fn start(
         mut self,
         batcher: batcher::Mailbox<S, D>,
-        resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<PublicKey = S::PublicKey>,
-        certificate_sender: impl Sender<PublicKey = S::PublicKey>,
+        resolver: resolver::Inbox<E, S, D>,
+        vote_sender: impl Sender<Name = S::Name>,
+        certificate_sender: impl Sender<Name = S::Name>,
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
             self.run(batcher, resolver, vote_sender, certificate_sender)
+                .unwrap_or_else(|err| match err {
+                    journal::Error::Runtime(e) if e.is_closed_or_aborted() => {
+                        debug!("journal sync interrupted, stopping voter");
+                    }
+                    e => panic!("unable to sync journal: {e}"),
+                })
         )
     }
 
@@ -1058,16 +1168,13 @@ impl<
     async fn run(
         mut self,
         mut batcher: batcher::Mailbox<S, D>,
-        mut resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<PublicKey = S::PublicKey>,
-        certificate_sender: impl Sender<PublicKey = S::PublicKey>,
-    ) {
-        // Wrap channels
+        mut resolver: resolver::Inbox<E, S, D>,
+        vote_sender: impl Sender<Name = S::Name>,
+        mut certificate_sender: impl Sender<Name = S::Name>,
+    ) -> Result<(), journal::Error> {
         let mut vote_sender = WrappedSender::new(vote_sender);
-        let mut certificate_sender = WrappedSender::new(certificate_sender);
 
-        // Open the journal. Replayed artifacts become in-memory state, so journal pages don't
-        // need to stay in the OS page cache.
+        // Replay is a sequential scan. Later point reads use the journal's page cache.
         let mut replay = Journal::<_, Artifact<S, D>>::init(
             self.context.child("journal"),
             JConfig {
@@ -1083,8 +1190,7 @@ impl<
         .await
         .expect("unable to open journal");
 
-        // Add initial view from the configured floor. Replay skips all
-        // artifacts at or below the floor's view.
+        // Apply the floor to round replay only after recovering the signing slot.
         let floor = self.floor.take().expect("floor not initialized");
         let replay_floor = floor.view();
 
@@ -1101,22 +1207,54 @@ impl<
         // floor does not roll the voter back.
         let mut floor_finalization = start_span.in_scope(|| {
             let finalization = self.state.set_floor(floor)?;
-            resolver.updated(Certificate::Finalization(finalization.clone()));
+            let certificate = Certificate::Finalization(finalization.clone());
+            resolver.updated(Update::received(&certificate));
+            self.entry = Some(certificate);
             self.reporter
                 .report(Activity::Finalization(finalization.clone()));
             Some(finalization)
         });
 
         // Rebuild from journal, nested under the startup span.
-        let replayed;
-        (self, replayed) = async {
-            while let Some(artifact) = replay.next().await {
-                let (_, _, _, artifact) = artifact.expect("unable to replay journal");
+        self = async {
+            let mut previous_section = None;
+            let mut artifacts = Vec::new();
+            while let Some(record) = replay.next().await {
+                let (section, offset, _, artifact) = record.expect("unable to replay journal");
+                let view = artifact.view();
+
+                // Inspect the first record even if the replay floor covers it.
+                // Every recorded view is positive, so dividing by any width greater than one
+                // gives `section < view`. A single match identifies a per-view journal.
+                //
+                //   view                 1  2  3  4  5  6  7  8
+                //   section = view / 1   1  2  3  4  5  6  7  8
+                //   section = view / 4   0  0  0  1  1  1  1  2
+                if previous_section.is_none() && section == view.get() {
+                    self.views_per_section = NonZeroU64::MIN;
+                }
+
+                // Sections arrive in order. Replay each one before buffering the next.
+                if previous_section.is_some_and(|previous| previous != section) {
+                    self = self.replay_section(&mut resolver, &mut artifacts).await;
+                }
+                previous_section = Some(section);
+
+                // Check every record against the layout selected by the first.
+                assert_eq!(
+                    self.journal_section(view),
+                    section,
+                    "voter journal section for view {} is incompatible with views_per_section={}",
+                    view,
+                    self.views_per_section
+                );
+
+                // The vote that spent our highest slot can be at or below the replay floor.
+                self.record_signed_slot(&artifact);
 
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.
-                if matches!(artifact, Artifact::Finalization(_)) && artifact.view() >= replay_floor
-                {
+                if matches!(artifact, Artifact::Finalization(_)) && view >= replay_floor {
                     floor_finalization = None;
                 }
 
@@ -1126,76 +1264,37 @@ impl<
                 // same-term view), so the gate would treat it as healed anyway.
                 // If the gate ever stops keying off last_finalized, this skip
                 // must be revisited.
-                if artifact.view() <= replay_floor {
-                    continue;
+                if view > replay_floor {
+                    artifacts.push((Location { section, offset }, artifact));
                 }
-
-                self.state.replay(&artifact);
-                match artifact {
-                    Artifact::Notarize(notarize) => {
-                        self.reporter.report(Activity::Notarize(notarize));
-                    }
-                    Artifact::Notarization(notarization) => {
-                        (self, _) = self.handle_notarization(notarization.clone()).await;
-                        resolver.updated(Certificate::Notarization(notarization.clone()));
-                        self.reporter.report(Activity::Notarization(notarization));
-                    }
-                    Artifact::Certification(round, success) => {
-                        let notarization;
-                        (self, notarization) =
-                            self.handle_certification(round.view(), success).await;
-                        let Some(notarization) = notarization else {
-                            continue;
-                        };
-                        resolver.certified(notarization.clone(), success);
-                        if success {
-                            self.reporter.report(Activity::Certification(notarization));
-                        }
-                    }
-                    Artifact::Nullify(nullify) => {
-                        self.reporter.report(Activity::Nullify(nullify));
-                    }
-                    Artifact::Nullification(nullification) => {
-                        (self, _) = self.handle_nullification(nullification.clone()).await;
-                        resolver.updated(Certificate::Nullification(nullification.clone()));
-                        self.reporter.report(Activity::Nullification(nullification));
-                    }
-                    Artifact::Finalize(finalize) => {
-                        self.reporter.report(Activity::Finalize(finalize));
-                    }
-                    Artifact::Finalization(finalization) => {
-                        (self, _) = self.handle_finalization(finalization.clone()).await;
-                        resolver.updated(Certificate::Finalization(finalization.clone()));
-                        self.reporter.report(Activity::Finalization(finalization));
-                    }
-                }
-
-                // We deliberately avoid re-seeding the batcher with our
-                // own votes (or the votes of other peers) on replay. We assume that
-                // whatever view we were in during shutdown is no longer the latest
-                // and we'll quickly jump ahead to a new view.
-                //
-                // If this is not the case (cluster-wide shutdown), we will recover
-                // when timing out.
             }
-            (self, replay.finish().expect("unable to replay journal"))
+
+            // Replay the last section before enabling journal writes.
+            self = self.replay_section(&mut resolver, &mut artifacts).await;
+            self.journal = Some(replay.finish().expect("unable to replay journal"));
+            self
         }
         .instrument(info_span!(parent: &start_span, "simplex.voter.replay", epoch = epoch.traced()))
         .await;
-        self.journal = Some(replayed);
 
-        // Every recovered certificate has been forwarded, so the resolver can
-        // start background repair above the recovered floor.
-        resolver.replayed();
+        // The resolver has every recovered location and verdict queued ahead of
+        // the reader. It can now serve the records and begin background repair.
+        resolver.replayed(
+            self.journal
+                .as_mut()
+                .expect("journal missing after replay")
+                .reader()
+                .expect("replayed sections must be readable"),
+        );
         if let Some(finalization) = floor_finalization {
             self = async {
-                self.append_journal(Artifact::Finalization(finalization))
-                    .await
-                    .sync_journal()
-                    .await
+                let (actor, _) = self
+                    .append_journal(Artifact::Finalization(finalization))
+                    .await;
+                actor.sync_journal().await
             }
             .instrument(start_span)
-            .await;
+            .await?;
         }
 
         // Log current view after recovery
@@ -1208,7 +1307,9 @@ impl<
             "consensus initialized"
         );
 
-        // Initialize batcher with leader for current view
+        // Give the batcher the recovered leader without replaying votes into it. Peers
+        // usually move ahead during a restart. After a cluster-wide stop, timeouts
+        // let the voters advance together.
         let leader = self
             .state
             .leader_index(observed_view)
@@ -1222,7 +1323,7 @@ impl<
         );
 
         // Process messages
-        let mut pending_propose: PendingProposal<D, S::PublicKey> = None;
+        let mut pending_propose: PendingProposal<D, S::Name> = None;
         let mut pending_verify: PendingVerification = None;
         let mut certify_pool = AbortablePool::default();
         select_loop! {
@@ -1303,6 +1404,7 @@ impl<
                 let start = self.state.current_view();
                 let mut nullify = None;
                 let mut certification = None;
+                let mut certificate = None;
                 let view;
             },
             on_stopped => {
@@ -1383,15 +1485,10 @@ impl<
             Ok((round, span, certified)) = certify_wait else continue => {
                 // Handle response to our certification request.
                 view = round.view();
-                let (processed, certification_result);
-                (self, processed, certification_result) = self
+                (self, certification) = self
                     .process_certified(round, certified)
                     .instrument(span)
                     .await;
-                if !processed {
-                    continue;
-                }
-                certification = certification_result;
             },
             Some(msg) = self.mailbox_receiver.recv() else break => {
                 // Handle messages from resolver and batcher
@@ -1404,7 +1501,7 @@ impl<
                 );
                 let processed;
                 (self, processed) = self
-                    .process_message(&mut resolver, msg)
+                    .process_message(&mut certificate, msg)
                     .instrument(span)
                     .await;
                 let Some(processed_view) = processed else {
@@ -1433,6 +1530,7 @@ impl<
                     (self, staged) = self.construct(view).await;
                     staged.nullify = nullify;
                     staged.certification = certification;
+                    staged.certificate = certificate;
 
                     // A constructed notarize advances the optimistic frontier and
                     // can make child requests eligible. Start those requests before
@@ -1449,7 +1547,7 @@ impl<
                     // This runs even if there is nothing to broadcast (e.g. a
                     // certification result was recorded) so every artifact is
                     // durable by the end of the iteration that appended it.
-                    self = self.sync_journal().await;
+                    self = self.sync_journal().await?;
 
                     // Broadcast everything we built (and report it to the application).
                     self.notify(
@@ -1459,10 +1557,10 @@ impl<
                         &mut certificate_sender,
                         staged,
                     );
-                    self
+                    Ok::<_, journal::Error>(self)
                 }
                 .instrument(span)
-                .await;
+                .await?;
 
                 // Close the root span of any view the chain has now decided.
                 // This runs after notify so the finalization broadcast and the
@@ -1502,6 +1600,6 @@ impl<
             .expect("journal missing on voter exit")
             .sync_all()
             .await
-            .expect("unable to sync journal");
+            .map(drop)
     }
 }

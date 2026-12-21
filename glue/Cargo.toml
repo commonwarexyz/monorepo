@@ -18,12 +18,10 @@ ahash = { workspace = true, features = ["std", "runtime-rng"] }
 arbitrary = { workspace = true, optional = true, features = ["derive"] }
 bytes.workspace = true
 commonware-actor.workspace = true
-commonware-broadcast.workspace = true
 commonware-codec.workspace = true
 commonware-consensus.workspace = true
 commonware-cryptography.workspace = true
 commonware-macros.workspace = true
-commonware-math.workspace = true
 commonware-p2p.workspace = true
 commonware-parallel.workspace = true
 commonware-resolver.workspace = true
@@ -39,22 +37,21 @@ tracing.workspace = true
 
 [dev-dependencies]
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
 commonware-broadcast.workspace = true
 commonware-codec.workspace = true
-commonware-coding.workspace = true
 commonware-conformance.workspace = true
 commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-cryptography = { workspace = true, features = ["mocks"] }
-commonware-formatting.workspace = true
 commonware-p2p = { workspace = true, features = ["mocks"] }
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-resolver.workspace = true
 commonware-runtime = { workspace = true, features = ["test-utils"] }
 commonware-storage = { workspace = true, features = ["test-traits"] }
-commonware-stream.workspace = true
 criterion.workspace = true
 rand = { workspace = true, features = ["alloc"] }
 rstest.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 tracing-subscriber.workspace = true
 
 [features]
@@ -63,7 +60,6 @@ arbitrary = [
 	"commonware-codec/arbitrary",
 	"commonware-consensus/arbitrary",
 	"commonware-cryptography/arbitrary",
-	"commonware-math/arbitrary",
 	"commonware-p2p/arbitrary",
 	"commonware-resolver/arbitrary",
 	"commonware-runtime/arbitrary",
@@ -74,6 +70,11 @@ arbitrary = [
 
 [lib]
 bench = false
+
+[[bench]]
+name = "stateful"
+harness = false
+path = "src/stateful/benches/bench.rs"
 
 [[bench]]
 name = "transfers"

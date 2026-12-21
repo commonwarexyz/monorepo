@@ -25,11 +25,10 @@
 //! revisits scanned views on its own (a rescan re-issues fetches for requests that are still
 //! pending, which the resolver engine deduplicates).
 //!
-//! On startup the voter forwards every certificate it recovers from its journal in view order, so
-//! a certificate can arrive before the finalization or certified notarization that covers it.
-//! Background repair waits until the voter reports that replay is complete. Certificates and
-//! verdicts received before then are recorded. Repair then scans anchors above the recovered floor
-//! and requests exact views for failed certifications that still need a covering nullification.
+//! On startup the voter replays certificate locations and verdicts in view order. Once the
+//! voter hands over the journal reader, the resolver can serve those locations and start
+//! background repair. It scans anchors above the recovered floor and requests exact views for
+//! failed certifications that still need a covering nullification.
 //!
 //! # Proposal Ancestry
 //!
@@ -90,18 +89,27 @@ mod actor;
 mod ingress;
 mod state;
 
-use crate::types::{Epoch, TermLength};
+use crate::{
+    simplex::types::Artifact,
+    types::{Epoch, TermLength},
+};
 pub use actor::Actor;
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::{Roster, Scheme};
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
+use commonware_runtime::Storage;
+use commonware_storage::journal::segmented::variable::Reader;
 use commonware_utils::NonZeroDuration;
 pub use ingress::Mailbox;
 #[cfg(test)]
 pub use ingress::MailboxMessage;
 #[cfg(test)]
 pub(crate) use state::{Effect, State};
+pub use state::{Location, Update};
 use std::{num::NonZeroUsize, time::Duration};
+
+pub type JournalReader<E, S, D> = Reader<<E as Storage>::Blob, Artifact<S, D>>;
+pub type Inbox<E, S, D> = Mailbox<<S as Roster>::Name, JournalReader<E, S, D>>;
 
 pub struct Config<S: Scheme, B: Blocker, T: Strategy> {
     pub scheme: S,
@@ -118,7 +126,7 @@ pub struct Config<S: Scheme, B: Blocker, T: Strategy> {
     pub term_length: TermLength,
 }
 
-/// Certificate builders shared by the resolver test modules.
+/// Certificate builders for resolver tests.
 #[cfg(test)]
 mod test_helpers {
     use crate::{
@@ -130,11 +138,11 @@ mod test_helpers {
         },
         types::{Epoch, Round, View},
     };
-    use commonware_cryptography::sha256::Digest as Sha256Digest;
+    use commonware_cryptography::{ed25519::PublicKey, sha256::Digest as Sha256Digest};
     use commonware_parallel::Sequential;
     use commonware_utils::non_empty;
 
-    type TestScheme = ed25519::Scheme;
+    type TestScheme = ed25519::Scheme<PublicKey>;
 
     pub(super) fn build_nullification(
         schemes: &[TestScheme],

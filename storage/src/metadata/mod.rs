@@ -95,7 +95,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use commonware_codec::{FixedSize, RangeCfg};
-    use commonware_cryptography::crc32;
+    use commonware_cryptography_crc as crc32;
     use commonware_formatting::hex;
     use commonware_macros::{test_group, test_traced};
     use commonware_runtime::{
@@ -403,12 +403,12 @@ mod tests {
 
                         // Fail removals at random until one destroy stops between its two copy
                         // removals.
-                        *context.storage_fault_config().write() = FaultConfig {
+                        context.storage().set_config(FaultConfig {
                             remove_rate: Some(probability!(0.5)),
                             ..Default::default()
-                        };
+                        });
                         let failed = metadata.destroy().await.is_err();
-                        *context.storage_fault_config().write() = FaultConfig::default();
+                        context.storage().set_config(FaultConfig::default());
                         failed
                             && context
                                 .scan(PARTITION)

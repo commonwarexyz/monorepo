@@ -25,9 +25,9 @@ use crate::{
     },
 };
 use commonware_codec::Codec;
-use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
-use commonware_runtime::Handle;
+use commonware_runtime::{Error as RuntimeError, Handle};
 use core::borrow::Borrow;
 use std::{ops::Range, sync::Arc};
 
@@ -69,7 +69,7 @@ where
     type Key = K;
     type Value = V::Value;
     type Metadata = V::Value;
-    type Merkleized = Arc<MerkleizedBatch<F, H::Digest, update::Unordered<K, V>, N, S>>;
+    type Merkleized = Arc<MerkleizedBatch<F, H, update::Unordered<K, V>, N, S>>;
 
     fn with_metadata(self, metadata: impl Into<Option<V::Value>>) -> Self {
         Self::with_metadata(self, metadata)
@@ -106,7 +106,7 @@ where
     type Key = K;
     type Value = V::Value;
     type Metadata = V::Value;
-    type Merkleized = Arc<MerkleizedBatch<F, H::Digest, update::Ordered<K, V>, N, S>>;
+    type Merkleized = Arc<MerkleizedBatch<F, H, update::Ordered<K, V>, N, S>>;
 
     fn with_metadata(self, metadata: impl Into<Option<V::Value>>) -> Self {
         Self::with_metadata(self, metadata)
@@ -125,14 +125,14 @@ where
     }
 }
 
-impl<F: Graftable, D: Digest, U: update::Update, const N: usize, S: Strategy> MerkleizedBatchTrait
-    for Arc<MerkleizedBatch<F, D, U, N, S>>
+impl<F: Graftable, H: Hasher, U: update::Update, const N: usize, S: Strategy> MerkleizedBatchTrait
+    for Arc<MerkleizedBatch<F, H, U, N, S>>
 where
     Operation<F, U>: Codec,
 {
-    type Digest = D;
+    type Digest = H::Digest;
 
-    fn root(&self) -> D {
+    fn root(&self) -> H::Digest {
         MerkleizedBatch::root(self)
     }
 }
@@ -153,13 +153,13 @@ where
             Key = U::Key,
             Value = U::Value,
             Metadata = U::Value,
-            Merkleized = Arc<MerkleizedBatch<F, H::Digest, U, N, S>>,
+            Merkleized = Arc<MerkleizedBatch<F, H, U, N, S>>,
         >,
 {
     type Family = F;
     type Key = U::Key;
     type Value = U::Value;
-    type Merkleized = Arc<MerkleizedBatch<F, H::Digest, U, N, S>>;
+    type Merkleized = Arc<MerkleizedBatch<F, H, U, N, S>>;
     type Batch = UnmerkleizedBatch<F, H, U, N, S>;
 
     fn new_batch(&self) -> Self::Batch {
@@ -199,12 +199,19 @@ where
         Self::get_many(self, keys).await
     }
 
-    fn prefetch<Q: Borrow<U::Key>>(&self, keys: &[Q]) -> impl Future<Output = ()> + Send + 'static {
+    fn prefetch<Q: Borrow<U::Key>>(
+        &self,
+        keys: &[Q],
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         Self::prefetch(self, keys)
     }
 
-    fn prefetch_floor(&self, candidates: usize) -> impl Future<Output = ()> + Send + 'static {
-        Self::prefetch_floor(self, candidates)
+    fn prefetch_floor(
+        &self,
+        floor: Location<F>,
+        candidates: usize,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        Self::prefetch_floor(self, floor, candidates)
     }
 
     fn root(&self) -> H::Digest {

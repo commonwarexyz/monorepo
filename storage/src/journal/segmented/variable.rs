@@ -87,20 +87,28 @@
 //! });
 //! ```
 
-use super::manager::{AppendFactory, Config as ManagerConfig, Manager};
-use crate::journal::{
-    Error,
-    frame::{
-        FrameInfo, Limited, UncompressedFrame, decode_item, decode_length_prefix,
-        encode_compressed_frame_into, find_frame, read_frame_at,
+use super::manager::{
+    BufferFactory, Config as ManagerConfig, LiveFactory, Manager, RecoveryFactory,
+};
+use crate::{
+    journal::{
+        Error,
+        frame::{
+            FrameInfo, Limited, UncompressedFrame, decode_item, decode_length_prefix,
+            encode_compressed_frame_into, find_frame, read_frame_at,
+        },
     },
+    view::{Latest, Publisher},
 };
 use bytes::Bytes;
-use commonware_codec::{Codec, CodecShared, Copying, Encode as _, varint::MAX_U32_VARINT_SIZE};
+use commonware_codec::{
+    Codec, CodecShared, Copying, Encode as _, Read, varint::MAX_U32_VARINT_SIZE,
+};
 use commonware_runtime::{
     Blob, Buf, Error as RError, Handle, IoBuf, Metrics, ReadOptions, Storage,
-    buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay as BlobReplay},
+    buffer::paged::{CacheRef, Replay as BlobReplay, Sealed, Writer},
 };
+use commonware_utils::radix::Map;
 use std::{collections::VecDeque, num::NonZeroUsize};
 use tracing::{trace, warn};
 
@@ -140,9 +148,12 @@ struct SectionReplay<B: Blob> {
     offset: u64,
 }
 
-/// The journal's state, boxed so the public [Journal] handle stays pointer-sized.
-struct Inner<E: Storage + Metrics, V: Codec> {
-    manager: Manager<E, AppendFactory>,
+/// Recovery owns the state directly. Publication boxes it to keep [Journal] pointer-sized.
+struct Inner<E: Storage + Metrics, V: Codec, F: BufferFactory<E::Blob> = LiveFactory> {
+    manager: Manager<E, F>,
+
+    /// Only journals with concurrent readers capture section tails.
+    publisher: Option<Publisher<Map<Sealed<E::Blob>>>>,
 
     /// Compression level (if enabled).
     compression: Option<u8>,
@@ -151,23 +162,12 @@ struct Inner<E: Storage + Metrics, V: Codec> {
     codec_config: V::Cfg,
 }
 
-impl<E: Storage + Metrics, V: Codec> Inner<E, V> {
-    /// The section's writer. Only a failed or cancelled repair removes a replayed section, and
-    /// either ends the replay.
-    fn writer(&self, section: u64) -> Result<&PagedRecovery<E::Blob>, Error> {
-        Ok(self
-            .manager
-            .get(section)?
-            .expect("replayed section is present"))
-    }
-}
-
-impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
+impl<E: Storage + Metrics, V: CodecShared> Inner<E, V, RecoveryFactory> {
     /// See [Journal::init].
     async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         let manager_cfg = ManagerConfig {
             partition: cfg.partition,
-            factory: AppendFactory {
+            factory: RecoveryFactory {
                 write_buffer: cfg.write_buffer,
                 page_cache_ref: cfg.page_cache,
             },
@@ -175,16 +175,51 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         let manager = Manager::init(context, manager_cfg).await?;
         Ok(Self {
             manager,
+            publisher: None,
             compression: cfg.compression,
             codec_config: cfg.codec_config,
         })
     }
 
+    /// Consumes the opened journal into a [Recovery] over every section from offset zero.
+    async fn recover(
+        mut self,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> Result<Recovery<E, V>, Error> {
+        // Capture independent replay views while returning each writer to the manager.
+        let mut sections = VecDeque::new();
+        let replayed: Vec<_> = self.manager.sections().collect();
+        for section in replayed {
+            let blob = self.manager.take(section).await?;
+            let (blob, reader) = blob.replay(buffer, read_options).await?;
+            self.manager.put(section, blob);
+            sections.push_back(SectionReplay {
+                section,
+                reader,
+                offset: 0,
+            });
+        }
+        let finished = sections.is_empty();
+        Ok(Recovery {
+            journal: self,
+            sections,
+            buffer,
+            read_options,
+            finished,
+            errored: false,
+            repairing: false,
+            in_progress: false,
+        })
+    }
+}
+
+impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
     /// Reads an item from the blob at the given offset.
     async fn read(
         compressed: bool,
         cfg: &V::Cfg,
-        blob: &PagedRecovery<E::Blob>,
+        blob: &Writer<E::Blob>,
         offset: u64,
     ) -> Result<(u64, u32, V), Error> {
         read_frame_at(blob, offset, cfg, compressed).await
@@ -352,6 +387,10 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
     async fn prune(mut self: Box<Self>, min: u64) -> Result<(Box<Self>, bool), Error> {
         let (manager, pruned) = self.manager.prune(min).await?;
         self.manager = manager;
+        if pruned && let Some(publisher) = &mut self.publisher {
+            publisher.view_mut().remove_below(min);
+            publisher.publish();
+        }
         Ok((self, pruned))
     }
 
@@ -388,6 +427,10 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
     /// See [Journal::clear].
     async fn clear(mut self: Box<Self>) -> Result<Box<Self>, Error> {
         self.manager = self.manager.clear().await?;
+        if let Some(publisher) = &mut self.publisher {
+            *publisher.view_mut() = Map::new();
+            publisher.publish();
+        }
         Ok(self)
     }
 }
@@ -416,6 +459,47 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
 /// handle.
 pub struct Journal<E: Storage + Metrics, V: Codec>(Box<Inner<E, V>>);
 
+/// Reads published records while the journal owner keeps appending.
+///
+/// ```text
+/// writer    append A   publish   append B   publish   prune
+/// reader       -          A         A         A B       -
+/// ```
+///
+/// A read holds only its section across I/O. It can finish after pruning, clearing or dropping
+/// the journal. New reads then miss the removed records. Finish or drop outstanding reads before
+/// reopening the partition.
+pub struct Reader<B: Blob, V: Codec> {
+    sections: Latest<Map<Sealed<B>>>,
+    compressed: bool,
+    codec_config: V::Cfg,
+}
+
+impl<B: Blob, V: Codec> Clone for Reader<B, V> {
+    fn clone(&self) -> Self {
+        Self {
+            sections: self.sections.clone(),
+            compressed: self.compressed,
+            codec_config: self.codec_config.clone(),
+        }
+    }
+}
+
+impl<B: Blob, V: CodecShared> Reader<B, V> {
+    /// Read at an offset returned by append or replay. Returns `None` outside the published extent.
+    pub async fn get(&self, section: u64, offset: u64) -> Result<Option<V>, Error> {
+        let Some(blob) = self.sections.load().and_then(|s| s.get(section).cloned()) else {
+            return Ok(None);
+        };
+        if offset >= blob.size() {
+            return Ok(None);
+        }
+        let (_, _, item) =
+            read_frame_at(&blob, offset, &self.codec_config, self.compressed).await?;
+        Ok(Some(item))
+    }
+}
+
 impl<E: Storage + Metrics, V: CodecShared> std::fmt::Debug for Journal<E, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Journal")
@@ -426,6 +510,54 @@ impl<E: Storage + Metrics, V: CodecShared> std::fmt::Debug for Journal<E, V> {
 }
 
 impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
+    /// Open a concurrent reader. The first call captures all sections, including replayed data.
+    /// Further calls share the same view. Call [Self::publish] to expose subsequent appends.
+    ///
+    /// Capture performs no I/O. It fails with [Error::SectionNotFlushed] if a full page is
+    /// still buffered. Calling this immediately after [Recovery::finish] always succeeds.
+    pub fn reader(&mut self) -> Result<Reader<E::Blob, V>, Error> {
+        let publisher = match &self.0.publisher {
+            Some(publisher) => publisher,
+            None => {
+                let mut sections = Map::new();
+                for section in self.0.manager.sections() {
+                    sections.insert(section, Self::capture(&self.0.manager, section)?);
+                }
+                self.0.publisher.insert(Publisher::new(sections))
+            }
+        };
+        Ok(Reader {
+            sections: publisher.latest(),
+            compressed: self.0.compression.is_some(),
+            codec_config: self.0.codec_config.clone(),
+        })
+    }
+
+    /// Pin a section without I/O. A snapshot can copy the partial tail only
+    /// after the writer has flushed every full page.
+    fn capture(manager: &Manager<E, LiveFactory>, section: u64) -> Result<Sealed<E::Blob>, Error> {
+        manager
+            .get(section)?
+            .ok_or(Error::SectionOutOfRange(section))?
+            .try_snapshot()
+            .ok_or(Error::SectionNotFlushed(section))
+    }
+
+    /// Expose this section's appended records to readers without I/O. Full pages share storage
+    /// and the page cache. Only the partial last page is copied. Before [Self::reader] this is a
+    /// no-op. Publication alone does not make records durable.
+    ///
+    /// Returns [Error::SectionNotFlushed] if a full page is still buffered. [Self::sync] and
+    /// [Self::start_sync] flush these pages.
+    pub fn publish(&mut self, section: u64) -> Result<(), Error> {
+        if let Some(publisher) = &mut self.0.publisher {
+            let snapshot = Self::capture(&self.0.manager, section)?;
+            publisher.view_mut().insert(section, snapshot);
+            publisher.publish();
+        }
+        Ok(())
+    }
+
     /// Open through `(section, logical byte end)` and remove later sections.
     ///
     /// An end inside an item rounds down. All retained data is validated before returning.
@@ -438,6 +570,7 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
         section: u64,
         end: u64,
     ) -> Result<Self, Error> {
+        // Remove later sections before opening writers so replay stays within the requested pages.
         let replay_buffer = cfg.replay_buffer;
         let mut end = end;
         super::manager::truncate_paged_tail(
@@ -448,10 +581,10 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
             end,
         )
         .await?;
-        let mut journal = Self(Box::new(Inner::init(context, cfg).await?));
+        let mut journal = Inner::<E, V, RecoveryFactory>::init(context, cfg).await?;
 
         // Resolve a torn page before truncation tries to rewrite its partial checksum.
-        if let Some(blob) = journal.0.manager.get(section)?
+        if let Some(blob) = journal.manager.get(section)?
             && end > 0
             && end < blob.size()
         {
@@ -460,7 +593,9 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
                     .await?,
             );
         }
-        journal.0.manager = journal.0.manager.truncate_pending(section, end).await?;
+
+        // Replay the retained bytes to find the last complete frame.
+        journal.manager = journal.manager.truncate_pending(section, end).await?;
         let mut recovery = journal
             .recover(replay_buffer, ReadOptions::default())
             .await?;
@@ -482,40 +617,8 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
         read_options: ReadOptions,
     ) -> Result<Recovery<E, V>, Error> {
         let buffer = cfg.replay_buffer;
-        let journal = Self(Box::new(Inner::init(context, cfg).await?));
+        let journal = Inner::<E, V, RecoveryFactory>::init(context, cfg).await?;
         journal.recover(buffer, read_options).await
-    }
-
-    /// Consumes the opened journal into a [Recovery] over every section from offset zero.
-    async fn recover(
-        mut self,
-        buffer: NonZeroUsize,
-        read_options: ReadOptions,
-    ) -> Result<Recovery<E, V>, Error> {
-        // Capture independent replay views while returning each writer to the manager.
-        let mut sections = VecDeque::new();
-        let replayed: Vec<_> = self.0.manager.sections().collect();
-        for section in replayed {
-            let blob = self.0.manager.take(section).await?;
-            let (blob, reader) = blob.replay(buffer, read_options).await?;
-            self.0.manager.put(section, blob);
-            sections.push_back(SectionReplay {
-                section,
-                reader,
-                offset: 0,
-            });
-        }
-        let finished = sections.is_empty();
-        Ok(Recovery {
-            journal: self,
-            sections,
-            buffer,
-            read_options,
-            finished,
-            errored: false,
-            repairing: false,
-            in_progress: false,
-        })
     }
 
     /// Appends an item to `Journal` in a given `section`, returning the offset
@@ -591,7 +694,18 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
         Ok(self)
     }
 
-    /// Prunes all `sections` less than `min`. Returns true if any sections were pruned.
+    /// Evict complete pages before the first frame the section owner still needs.
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) fn prune_prefix(&self, section: u64, offset: u64) -> Result<(), Error> {
+        if let Some(blob) = self.0.manager.get(section)? {
+            blob.prune(offset);
+        }
+        Ok(())
+    }
+
+    /// Remove sections below `min` and reject access to them, even if none exist yet.
+    /// The floor only advances until [Self::clear] or reopen. Returns true if any section
+    /// was removed.
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
         let (inner, pruned) = self.0.prune(min).await?;
         self.0 = inner;
@@ -600,8 +714,7 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
 
     /// Returns true when `section` is below the prune floor.
     ///
-    /// The floor only tracks prunes from the current execution and resets at init, so a
-    /// section pruned in a previous execution reports false.
+    /// [Self::clear] and reopening the journal reset the floor.
     pub fn pruned(&self, section: u64) -> bool {
         self.0.pruned(section)
     }
@@ -646,7 +759,7 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
 /// encountered. Dropping it before [Recovery::finish] destroys the handle, and the owner must
 /// initialize again.
 pub struct Recovery<E: Storage + Metrics, V: Codec> {
-    journal: Journal<E, V>,
+    journal: Inner<E, V, RecoveryFactory>,
     sections: VecDeque<SectionReplay<E::Blob>>,
     buffer: NonZeroUsize,
     read_options: ReadOptions,
@@ -672,11 +785,13 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
         let size = current.reader.blob_size();
         let offset = current.offset;
 
-        // Forward-validate from the replayed prefix to find where well-formed pages end.
+        // Validate forward from the replayed prefix. Only a failed or cancelled repair can
+        // leave the section without a writer, and either ends replay.
         let recoverable = self
             .journal
-            .0
-            .writer(section)?
+            .manager
+            .get(section)?
+            .expect("replayed section is present")
             .recoverable_prefix_len(offset, self.buffer, self.read_options)
             .await?;
 
@@ -722,10 +837,10 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
             .pop_front()
             .expect("repaired section is present");
         drop(current.reader);
-        let writer = self.journal.0.manager.take(section).await?;
+        let writer = self.journal.manager.take(section).await?;
         let writer = writer.truncate(recoverable).await?;
         let (writer, mut reader) = writer.replay(self.buffer, self.read_options).await?;
-        self.journal.0.manager.put(section, writer);
+        self.journal.manager.put(section, writer);
         reader.seek_to(offset)?;
         self.sections.push_front(SectionReplay {
             section,
@@ -746,9 +861,9 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
         // track replay-time repaired sections separately. Mark the repair incomplete until
         // it is durable.
         self.repairing = true;
-        let writer = self.journal.0.manager.take(section).await?;
+        let writer = self.journal.manager.take(section).await?;
         let writer = writer.truncate(offset).await?;
-        self.journal.0.manager.put(section, writer);
+        self.journal.manager.put(section, writer);
         self.repairing = false;
         Ok(())
     }
@@ -760,6 +875,14 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
     /// Errors while mutating storage to repair a section end the replay. Dropping a pending call
     /// also ends it. The next call returns [Error::ReplayInterrupted] and [Self::finish] fails.
     pub async fn next(&mut self) -> Option<Result<(u64, u64, u32, V), Error>> {
+        self.next_as::<V>(|cfg| cfg).await
+    }
+
+    /// Read a projection of one complete frame under the same recovery rules as [Self::next].
+    pub(crate) async fn next_as<T: Read>(
+        &mut self,
+        config: impl FnOnce(&V::Cfg) -> &T::Cfg,
+    ) -> Option<Result<(u64, u64, u32, T), Error>> {
         if self.in_progress {
             self.in_progress = false;
             self.repairing = false;
@@ -769,12 +892,15 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
 
         // Leave this set if the future is dropped at any await in the replay.
         self.in_progress = true;
-        let result = self.next_inner().await;
+        let result = self.next_inner::<T>(config).await;
         self.in_progress = false;
         result
     }
 
-    async fn next_inner(&mut self) -> Option<Result<(u64, u64, u32, V), Error>> {
+    async fn next_inner<T: Read>(
+        &mut self,
+        config: impl FnOnce(&V::Cfg) -> &T::Cfg,
+    ) -> Option<Result<(u64, u64, u32, T), Error>> {
         // A failed storage repair may have dropped its writer. Stop after its error.
         if self.repairing {
             self.repairing = false;
@@ -861,10 +987,10 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
                     return self.fail(Error::OffsetOverflow);
                 }
             };
-            match decode_item::<V>(
+            match decode_item::<T>(
                 Limited::new(&mut current.reader, item_size),
-                &self.journal.0.codec_config,
-                self.journal.0.compression.is_some(),
+                config(&self.journal.codec_config),
+                self.journal.compression.is_some(),
             ) {
                 Ok(decoded) => {
                     current.offset = next_offset;
@@ -886,7 +1012,7 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
     }
 
     /// Records a yielded error, which is fatal to the journal.
-    const fn fail(&mut self, err: Error) -> Option<Result<(u64, u64, u32, V), Error>> {
+    const fn fail<T>(&mut self, err: Error) -> Option<Result<(u64, u64, u32, T), Error>> {
         self.errored = true;
         Some(Err(err))
     }
@@ -896,10 +1022,18 @@ impl<E: Storage + Metrics, V: CodecShared> Recovery<E, V> {
     /// Fails with [Error::ReplayFailed] when the recovery was not fully drained, yielded an
     /// error, or was interrupted.
     pub fn finish(self) -> Result<Journal<E, V>, Error> {
+        // A cancelled or failed replay may have left a section without its writer.
         if self.in_progress || self.errored || !self.finished {
             return Err(Error::ReplayFailed);
         }
-        Ok(self.journal)
+
+        // Once replay has repaired every tail, the writers can evict complete pages.
+        Ok(Journal(Box::new(Inner {
+            manager: self.journal.manager.publish(),
+            publisher: None,
+            compression: self.journal.compression,
+            codec_config: self.journal.codec_config,
+        })))
     }
 }
 
@@ -917,8 +1051,8 @@ mod tests {
         buffer::paged::corrupt_page,
         deterministic,
         mocks::{
-            DelayedSyncContext, PendingSyncs, ReadGateContext, RecordingContext,
-            release_pending_syncs,
+            DelayedReadContext, DelayedSyncContext, Gates, PendingSyncs, ReadGateContext,
+            RecordingContext, release_pending_syncs,
         },
     };
     use commonware_utils::{NZU16, NZUsize, probability};
@@ -936,7 +1070,7 @@ mod tests {
 
     impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
         async fn test_reopen_at_most(self, section: u64, end: u64) -> Result<Self, Error> {
-            let (context, partition, factory) = self.0.manager.test_configuration();
+            let (context, partition, LiveFactory(factory)) = self.0.manager.test_configuration();
             let cfg = Config {
                 partition,
                 write_buffer: factory.write_buffer,
@@ -950,7 +1084,8 @@ mod tests {
         }
 
         async fn test_reopen_section(self, section: u64, end: u64) -> Result<Self, Error> {
-            let (context, partition, factory) = self.0.manager.test_configuration();
+            // Save the configuration and sync all writes before reopening the same partition.
+            let (context, partition, LiveFactory(factory)) = self.0.manager.test_configuration();
             let replay_buffer = factory.write_buffer;
             let cfg = Config {
                 partition,
@@ -961,12 +1096,15 @@ mod tests {
                 codec_config: self.0.codec_config.clone(),
             };
             _ = self.sync_all().await?;
-            let mut journal = Self(Box::new(Inner::init(context, cfg).await?));
-            journal.0.manager = journal
-                .0
+
+            // Shorten only the selected section, keeping later sections intact.
+            let mut journal = Inner::<E, V, RecoveryFactory>::init(context, cfg).await?;
+            journal.manager = journal
                 .manager
                 .truncate_pending_section(section, end)
                 .await?;
+
+            // Drain replay before publishing the append-only writers.
             let mut replay = journal
                 .recover(replay_buffer, ReadOptions::default())
                 .await?;
@@ -1036,6 +1174,86 @@ mod tests {
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
+
+    #[rstest::rstest]
+    #[case::plain(None)]
+    #[case::compressed(Some(1))]
+    fn concurrent_reader(#[case] compression: Option<u8>) {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = Config {
+                partition: "reader".into(),
+                compression,
+                codec_config: (),
+                page_cache: CacheRef::new(NZU16!(16), NZUsize!(1)),
+                write_buffer: NZUsize!(512),
+                replay_buffer: NZUsize!(32),
+            };
+
+            // First attach after recovery, then extend a section with a partial last page.
+            let journal = init_journal(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+            let (mut journal, first, _) = journal.append(3, &[1u8; 64]).await.unwrap();
+            assert!(matches!(journal.reader(), Err(Error::SectionNotFlushed(3))));
+            drop(journal.sync(3).await.unwrap());
+            let gates = Gates::default();
+            let open = DelayedReadContext {
+                inner: context.child("open"),
+                pending: gates.clone(),
+            };
+            let mut journal = init_journal::<_, [u8; 64]>(open, cfg.clone())
+                .await
+                .unwrap();
+            let reader = journal.reader().unwrap();
+            assert_eq!(reader.get(3, first).await.unwrap(), Some([1; 64]));
+
+            // Attaching another reader shares the published view even during a write.
+            let (mut journal, second, _) = journal.append(3, &[2; 64]).await.unwrap();
+            let other = journal.reader().unwrap();
+            assert!(matches!(
+                journal.publish(3),
+                Err(Error::SectionNotFlushed(3))
+            ));
+            assert_eq!(reader.get(3, first).await.unwrap(), Some([1; 64]));
+            let mut journal = journal.sync(3).await.unwrap();
+            assert_eq!(other.get(3, second).await.unwrap(), None);
+            journal.publish(3).unwrap();
+            assert_eq!(other.get(3, second).await.unwrap(), Some([2; 64]));
+
+            // Hold a cold read after it selects the section, then prune it.
+            cfg.page_cache.clear();
+            let gated = gates.arm();
+            let read = reader.get(3, first);
+            futures::pin_mut!(read);
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            gated.blocked.await.unwrap();
+            let (journal, _) = journal.prune(4).await.unwrap();
+
+            // A new read misses, but the held read finishes on the old blob.
+            assert_eq!(reader.get(3, first).await.unwrap(), None);
+            gated.release.send(()).unwrap();
+            assert_eq!(read.await.unwrap(), Some([1; 64]));
+
+            // Neither clearing nor closing leaves the reader holding a named blob open.
+            let (journal, offset, _) = journal.append(4, &[3; 64]).await.unwrap();
+            let mut journal = journal.sync(4).await.unwrap();
+            journal.publish(4).unwrap();
+            assert_eq!(reader.get(4, offset).await.unwrap(), Some([3; 64]));
+            let journal = journal.clear().await.unwrap();
+            assert_eq!(reader.get(4, offset).await.unwrap(), None);
+            let (journal, offset, _) = journal.append(4, &[4; 64]).await.unwrap();
+            let mut journal = journal.sync(4).await.unwrap();
+            journal.publish(4).unwrap();
+            assert_eq!(reader.get(4, offset).await.unwrap(), Some([4; 64]));
+            drop(journal);
+            assert_eq!(reader.get(4, offset).await.unwrap(), None);
+            drop(
+                init_journal::<_, [u8; 64]>(context.child("reopen"), cfg)
+                    .await
+                    .unwrap(),
+            );
+        });
+    }
 
     /// Writes sections whose section 1 has a torn interior page and returns their configuration.
     async fn torn_interior_page_config(
@@ -1638,6 +1856,17 @@ mod tests {
                 .await
                 .expect("Failed to initialize journal");
 
+            // An empty prune still fences off late arrivals, even after a lower request.
+            let removed;
+            (journal, removed) = journal.prune(1).await.unwrap();
+            assert!(!removed);
+            (journal, _) = journal.prune(0).await.unwrap();
+            assert!(journal.pruned(0));
+            assert!(matches!(
+                journal.get(0, 0).await,
+                Err(Error::AlreadyPrunedToSection(1))
+            ));
+
             // Append items to sections 1-5
             for section in 1u64..=5u64 {
                 (journal, _, _) = journal
@@ -1956,13 +2185,13 @@ mod tests {
             let mut replay = Journal::init(context.child("second"), cfg, ReadOptions::default())
                 .await
                 .expect("Failed to re-initialize journal");
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 resize_rate: Some(deterministic::ResizeConfig {
                     failure_rate: probability!(1.0),
                     partial_rate: probability!(0.0),
                 }),
                 ..Default::default()
-            };
+            });
 
             let first = replay
                 .next()
@@ -2021,13 +2250,13 @@ mod tests {
             )
             .await
             .expect("Failed to re-initialize journal");
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 resize_rate: Some(deterministic::ResizeConfig {
                     failure_rate: probability!(1.0),
                     partial_rate: probability!(0.0),
                 }),
                 ..Default::default()
-            };
+            });
 
             let _ = replay
                 .next()
@@ -2093,10 +2322,13 @@ mod tests {
             {
                 let fut = replay.next();
                 futures::pin_mut!(fut);
-                assert!(
-                    futures::poll!(fut.as_mut()).is_pending(),
-                    "repair must suspend on the gated sync"
-                );
+                while pending.calls() == 0 {
+                    assert!(
+                        futures::poll!(fut.as_mut()).is_pending(),
+                        "repair must suspend on the gated sync"
+                    );
+                    commonware_runtime::reschedule().await;
+                }
             }
             release_pending_syncs(&pending);
 
@@ -2379,13 +2611,13 @@ mod tests {
                 "segmented-variable-failed-interior-repair",
             )
             .await;
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 resize_rate: Some(deterministic::ResizeConfig {
                     failure_rate: probability!(1.0),
                     partial_rate: probability!(0.0),
                 }),
                 ..Default::default()
-            };
+            });
 
             // Section 0 delays validation of the torn section until iteration. Section 2 proves a
             // fatal repair error cannot be treated like an ordinary per-section decode error.
@@ -2410,16 +2642,18 @@ mod tests {
                 assert_eq!((section, offset, value), (1, expected * 9, expected));
             }
 
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 write_rate: Some(deterministic::WriteConfig {
                     failure_rate: probability!(1.0),
                     retention_rate: probability!(1.0),
                     mode: deterministic::PartialWriteMode::Prefix,
                 }),
                 ..Default::default()
-            };
+            });
             assert!(matches!(replay.next().await, Some(Err(Error::Runtime(_)))));
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
 
             assert!(replay.next().await.is_none());
             assert!(matches!(replay.finish(), Err(Error::ReplayFailed)));

@@ -99,8 +99,8 @@ pub struct Config<J, S: Strategy> {
     /// Configuration for the operations log journal.
     pub log: J,
 
-    /// Tasks that initialization spawns to scan the log at once. With 1, initialization spawns
-    /// nothing, and the calling task scans the log while the strategy hashes it.
+    /// Tasks that hash stored operations during initialization. With 1, the caller hashes
+    /// each batch of leaves while the strategy hashes the previous batch's parents.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -112,9 +112,16 @@ pub(crate) mod tests {
         merkle::Location,
         qmdb::{
             Error, ProofExt as _,
-            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
+            sync::{
+                Request, Source as _,
+                source::tests::{
+                    assert_serves_after_prune, assert_snapshot_serves, serve_encoded,
+                    snapshot_requests,
+                },
+            },
         },
     };
+    use commonware_codec::Encode as _;
     use commonware_cryptography::Sha256;
     use commonware_macros::boxed;
     use commonware_parallel::Strategy;
@@ -239,7 +246,7 @@ pub(crate) mod tests {
             .unwrap();
         let base_b = a.bounds().tip.size;
         let b = a
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(3))
             .append(V::Value::make(4))
             .merkleize(&db)
@@ -247,12 +254,12 @@ pub(crate) mod tests {
             .unwrap();
         let base_c = b.bounds().tip.size;
         let c = b
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(5))
             .merkleize(&db)
             .await
             .unwrap();
-        let child = c.new_batch::<Sha256>();
+        let child = c.new_batch();
         drop(a);
         drop(b);
 
@@ -395,7 +402,7 @@ pub(crate) mod tests {
         ));
 
         // Its unmerkleized child builds on the parent's floor.
-        let child = parent.new_batch::<Sha256>();
+        let child = parent.new_batch();
         assert!(matches!(
             child.get(Location::new(3), &db).await,
             Err(Error::BelowInactivityFloor(loc)) if loc == Location::new(3)
@@ -466,7 +473,7 @@ pub(crate) mod tests {
         // Two identical children built before the apply, appending enough that their merkleize
         // merges deep over the database's Merkle nodes.
         let build = |parent: &Arc<batch::MerkleizedBatch<F, _, V, S>>| {
-            let mut child = parent.new_batch::<Sha256>();
+            let mut child = parent.new_batch();
             for i in 200..280 {
                 child = child.append(V::Value::make(i));
             }
@@ -523,7 +530,7 @@ pub(crate) mod tests {
         assert_eq!(winner.bounds().tip.size, loser.bounds().tip.size);
         assert_ne!(winner.root(), loser.root());
 
-        let child = loser.new_batch::<Sha256>().append(V::Value::make(3));
+        let child = loser.new_batch().append(V::Value::make(3));
         let direct = db.new_batch().append(V::Value::make(4));
         let committed = Location::new(0);
         let db = db.apply_batch(winner).await.unwrap();
@@ -607,12 +614,41 @@ pub(crate) mod tests {
         let expected = serve_encoded(&db, &requests).await;
         let (db, snapshot) = db.snapshot().await.unwrap();
 
+        // Advance the floor to the first operation after the old commit.
         let db = append(db, 20..40, latest).await;
         let db = db.commit().await.unwrap();
         let boundary = db.sync_boundary();
+        let size = db.bounds().end;
+
+        // The old commit is still readable both at its own size and at the new tip.
+        let start = latest - 1;
+        let pruned = [
+            Request::Boundary {
+                size: latest,
+                start,
+            },
+            Request::Operations {
+                size,
+                start,
+                max_ops: NZU64!(1),
+            },
+        ];
+        for request in pruned {
+            db.serve(request).await.unwrap();
+        }
+        let retained = Request::Boundary {
+            size,
+            start: boundary,
+        };
+        let proof = db.serve(retained).await.unwrap().0.encode();
+
+        // Only the earlier snapshot can still serve the old commit after pruning.
         let db = db.prune(boundary).await.unwrap();
-        assert!(db.bounds().start > Location::new(4));
+        assert_eq!(db.bounds().start, latest);
         assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+        let (db, fresh) = db.snapshot().await.unwrap();
+        assert_serves_after_prune(&db, &pruned, retained, &proof).await;
+        assert_serves_after_prune(&fresh, &pruned, retained, &proof).await;
 
         db.destroy().await.unwrap();
     }
@@ -640,7 +676,7 @@ pub(crate) mod tests {
         let loc = Location::new(1);
         assert_eq!(parent.get(loc, &db).await.unwrap(), Some(V::Value::make(1)));
         let child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(2))
             .merkleize(&db)
             .await
@@ -695,7 +731,7 @@ pub(crate) mod tests {
             .merkleize(&db)
             .await
             .unwrap();
-        let child = parent.new_batch::<Sha256>().append(V::Value::make(44));
+        let child = parent.new_batch().append(V::Value::make(44));
         assert!(matches!(
             child.merkleize(&foreign).await,
             Err(Error::StaleBatch)
@@ -728,7 +764,7 @@ pub(crate) mod tests {
             .merkleize(&db)
             .await
             .unwrap();
-        let child = parent.new_batch::<Sha256>().append(V::Value::make(44));
+        let child = parent.new_batch().append(V::Value::make(44));
         let sibling = db
             .new_batch()
             .append(V::Value::make(55))
@@ -758,13 +794,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let parent = grandparent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(2))
             .merkleize(&db)
             .await
             .unwrap();
         let pending = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(3))
             .merkleize(&db)
             .await
@@ -773,7 +809,7 @@ pub(crate) mod tests {
         // The database may advance to a held intermediate ancestor.
         let db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
         let applied = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(3))
             .merkleize(&db)
             .await
@@ -783,7 +819,7 @@ pub(crate) mod tests {
         // Once that ancestor is dropped, its commitment becomes the effective boundary.
         drop(grandparent);
         let retired = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(3))
             .merkleize(&db)
             .await
@@ -793,7 +829,7 @@ pub(crate) mod tests {
 
         // A child created before its immediate parent is applied still merkleizes and applies
         // afterward.
-        let child = parent.new_batch::<Sha256>().append(V::Value::make(3));
+        let child = parent.new_batch().append(V::Value::make(3));
         let db = db.apply_batch(parent).await.unwrap();
         let child = child.merkleize(&db).await.unwrap();
         assert_eq!(pending.root(), child.root());
@@ -900,7 +936,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let child = parent
-            .new_batch::<H>()
+            .new_batch()
             .append(V::Value::make(4))
             .merkleize(&db)
             .await
@@ -1563,7 +1599,7 @@ pub(crate) mod tests {
             parent.get_many(&[loc1, end], &db).await,
             Err(Error::LocationOutOfBounds(loc, bound)) if loc == end && bound == end
         ));
-        let child = parent.new_batch::<Sha256>().append(V::Value::make(4));
+        let child = parent.new_batch().append(V::Value::make(4));
         let results = child.get_many(&[loc1, loc2], &db).await.unwrap();
         assert_eq!(results, vec![Some(v1.clone()), Some(v2.clone())]);
         assert!(matches!(
@@ -1591,7 +1627,7 @@ pub(crate) mod tests {
         let parent = parent.append(v1.clone());
         let parent_m = parent.merkleize(&db).await.unwrap();
 
-        let child = parent_m.new_batch::<Sha256>();
+        let child = parent_m.new_batch();
         let loc2 = child.size();
         let child = child.append(v2.clone());
         let loc3 = child.size();
@@ -1666,13 +1702,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let b = a
-            .new_batch::<H>()
+            .new_batch()
             .append(V::Value::make(20))
             .merkleize(&db)
             .await
             .unwrap();
         let c = b
-            .new_batch::<H>()
+            .new_batch()
             .append(V::Value::make(30))
             .merkleize(&db)
             .await
@@ -1712,12 +1748,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let b = a
-            .new_batch::<H>()
+            .new_batch()
             .append(V::Value::make(20))
             .merkleize(&db)
             .await
             .unwrap();
-        let c = b.new_batch::<H>().append(V::Value::make(30));
+        let c = b.new_batch().append(V::Value::make(30));
 
         let db = db.apply_batch(a).await.unwrap();
         let c = c.merkleize(&db).await.unwrap();
@@ -1744,7 +1780,7 @@ pub(crate) mod tests {
         let view = db.to_batch();
         assert_eq!(view.root(), db.root());
 
-        let child_batch = view.new_batch::<Sha256>();
+        let child_batch = view.new_batch();
         let loc2 = child_batch.size();
         let child_batch = child_batch.append(V::Value::make(20));
         let merkleized = child_batch.merkleize(&db).await.unwrap();
@@ -2186,7 +2222,7 @@ pub(crate) mod tests {
         let parent = parent.append(v1.clone());
         let parent_m = parent.merkleize(&db).await.unwrap();
 
-        let child = parent_m.new_batch::<Sha256>();
+        let child = parent_m.new_batch();
         assert_eq!(child.get(loc1, &db).await.unwrap(), Some(v1));
 
         let loc2 = child.size();
@@ -2400,7 +2436,7 @@ pub(crate) mod tests {
         let parent_m = parent.append(v1.clone()).merkleize(&db).await.unwrap();
 
         let v2 = V::Value::make(2);
-        let child = parent_m.new_batch::<Sha256>();
+        let child = parent_m.new_batch();
         let loc2 = child.size();
         let child_m = child.append(v2.clone()).merkleize(&db).await.unwrap();
 
@@ -2484,13 +2520,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let sibling_a = common_parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(11))
             .merkleize(&db)
             .await
             .unwrap();
         let sibling_b = common_parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(12))
             .merkleize(&db)
             .await
@@ -2514,7 +2550,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let child_b = parent_b
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(3))
             .merkleize(&db)
             .await
@@ -2543,7 +2579,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(2))
             .merkleize(&db)
             .await
@@ -2570,7 +2606,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(2))
             .merkleize(&db)
             .await
@@ -2599,7 +2635,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let pending_child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .append(V::Value::make(2))
             .merkleize(&db)
             .await
@@ -3185,7 +3221,7 @@ pub(crate) mod tests {
 
         // child: 1 append + commit at loc 4 with floor=1 (regressed from parent's floor=2).
         let Err(err) = parent
-            .new_batch::<H>()
+            .new_batch()
             .append(V::Value::make(2))
             .with_inactivity_floor(Location::new(1))
             .merkleize(&db)
@@ -3225,7 +3261,7 @@ pub(crate) mod tests {
         // child: 1 append + commit at loc 4, declaring floor=5 (one past its commit). The error
         // names commit location 4, so the bound counts the parent's operations.
         let Err(err) = parent
-            .new_batch::<H>()
+            .new_batch()
             .append(V::Value::make(2))
             .with_inactivity_floor(Location::new(5))
             .merkleize(&db)
@@ -3276,16 +3312,11 @@ pub(crate) mod tests {
         assert_eq!(db.inactivity_floor(), commit_loc);
         let root_after_commit = db.root();
 
-        // Prune at the floor, the maximum prune allowed under the invariant. Pruning is
-        // blob-aligned, so `bounds.start` may not physically advance all the way to `commit_loc`.
-        // What matters semantically is that the floor has authorized pruning of everything below
-        // the commit and that any further prune is rejected.
+        // Prune at the floor, the maximum prune allowed. The floor authorizes pruning everything
+        // below the commit, and any further prune is rejected.
         let db = db.prune(commit_loc).await.unwrap();
         let bounds = db.bounds();
-        assert!(
-            bounds.start <= commit_loc,
-            "prune must not advance bounds.start past the floor"
-        );
+        assert_eq!(bounds.start, commit_loc);
         assert_eq!(bounds.end, commit_loc + 1);
 
         // The commit op remains readable; its metadata is intact.
@@ -3366,14 +3397,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let child = parent
-            .new_batch::<H>()
+            .new_batch()
             .append(V::Value::make(2))
             .with_inactivity_floor(Location::new(3))
             .merkleize(&db)
             .await
             .unwrap();
         let grandchild = child
-            .new_batch::<H>()
+            .new_batch()
             .append(V::Value::make(3))
             .with_inactivity_floor(Location::new(5))
             .merkleize(&db)

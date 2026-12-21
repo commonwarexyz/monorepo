@@ -1,27 +1,35 @@
-//! Native implementation of the AArch64 NEON and SHA2 instruction profile.
+//! Native implementation of the AArch64 NEON profile.
 
 use super::partial::{load_below_8, store_below_8};
-use crate::{Neon, Operation, Simd};
+use crate::{ClMul, Neon, Operation, Simd};
+#[commonware_macros::stability(ALPHA)]
+use core::arch::aarch64::vextq_u64;
 use core::arch::aarch64::{
-    uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t, uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8,
-    vaddq_u32, vaddq_u64, vaddv_u8, vandq_u8, vandq_u32, vandq_u64, vbicq_u64, vbslq_u32,
-    vbslq_u64, vceqq_u8, vcgtq_u8, vcombine_u8, vcombine_u64, vcreate_u64, vdup_n_s32, vdup_n_u8,
-    vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8, vdupq_n_u32,
-    vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32, veorq_u64, vextq_u8, vextq_u32, vget_high_u8,
-    vget_low_u8, vgetq_lane_u8, vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8, vld1q_u32, vld1q_u64,
-    vmaxq_u8, vmaxvq_u8, vminq_u8, vminvq_u8, vmlal_u32, vmovn_u16, vmovn_u64, vmull_p8, vmull_u32,
-    vmulq_u32, vorrq_u8, vorrq_u32, vorrq_u64, vqaddq_u8, vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8,
-    vreinterpret_p8_u8, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16,
-    vreinterpretq_u32_u8, vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32,
-    vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32,
-    vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrq_n_u8, vst1q_u8, vst1q_u32,
-    vst1q_u64, vsubq_u8, vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8, vzip2q_u8,
+    __crc32cb, __crc32cd, __crc32ch, __crc32cw, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t,
+    uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8, vaddq_u16, vaddq_u32, vaddq_u64, vaddv_u8,
+    vaeseq_u8, vaesmcq_u8, vandq_u8, vandq_u16, vandq_u32, vandq_u64, vbicq_u64, vbslq_u32,
+    vbslq_u64, vceqq_u8, vceqq_u32, vceqq_u64, vcgtq_u8, vcleq_u64, vcombine_u8, vcombine_u64,
+    vcreate_u64, vdup_n_s32, vdup_n_u8, vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32,
+    vdupq_n_s64, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32,
+    veorq_u64, vextq_u8, vextq_u32, vget_high_u8, vget_low_s16, vget_low_u8, vget_low_u16,
+    vget_low_u32, vgetq_lane_u8, vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8, vld1q_u16, vld1q_u32,
+    vld1q_u64, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16, vminq_u32, vminvq_u8,
+    vmlal_high_u16, vmlal_high_u32, vmlal_u16, vmlal_u32, vmovn_u16, vmovn_u64, vmull_high_s16,
+    vmull_high_u16, vmull_p8, vmull_p64, vmull_s16, vmull_u16, vmull_u32, vmulq_u16, vmulq_u32,
+    vnegq_s64, vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32,
+    vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16,
+    vreinterpretq_s32_u32, vreinterpretq_s64_u64, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+    vreinterpretq_u8_u64, vreinterpretq_u16_p16, vreinterpretq_u16_s16, vreinterpretq_u16_u8,
+    vreinterpretq_u16_u32, vreinterpretq_u32_s32, vreinterpretq_u32_u8, vreinterpretq_u32_u16,
+    vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32, vrev32q_u8, vrev32q_u16,
+    vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshl_u32,
+    vshlq_n_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64, vshrq_n_u8, vsriq_n_u32,
+    vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16, vsubq_u32, vsubq_u64,
+    vuzp1q_u8, vuzp1q_u32, vuzp2q_u8, vuzp2q_u16, vuzp2q_u32, vzip1q_u8, vzip1q_u32, vzip1q_u64,
+    vzip2q_u8, vzip2q_u32, vzip2q_u64,
 };
 
-/// Native NEON execution token with 16 byte, four u32, and two u64 lanes.
-///
-/// Constructed only after checking for NEON and SHA2 support. Copies preserve this guarantee,
-/// so vector instructions and child operations need no additional feature checks.
+/// Native NEON execution token for 128-bit vectors.
 ///
 /// # Examples
 ///
@@ -42,20 +50,29 @@ use core::arch::aarch64::{
 pub struct NativeNeon(());
 
 impl NativeNeon {
-    /// Returns a token if the current CPU supports NEON and SHA2.
+    /// Returns a token if the CPU supports NEON, SHA2, CRC, AES, and PMULL.
     ///
-    /// Without `std`, SHA2 must be enabled at compile time. NEON is always enabled when
-    /// this type exists.
+    /// With `std`, checks at runtime. Otherwise the build must enable SHA2, CRC,
+    /// and AES. Rust's AES target feature includes PMULL. This type is available
+    /// only on targets with NEON.
     pub fn new() -> Option<Self> {
         #[cfg(feature = "std")]
         {
             (std::arch::is_aarch64_feature_detected!("neon")
-                && std::arch::is_aarch64_feature_detected!("sha2"))
+                && std::arch::is_aarch64_feature_detected!("sha2")
+                && std::arch::is_aarch64_feature_detected!("crc")
+                && std::arch::is_aarch64_feature_detected!("aes")
+                && std::arch::is_aarch64_feature_detected!("pmull"))
             .then_some(Self(()))
         }
         #[cfg(not(feature = "std"))]
         {
-            cfg!(target_feature = "sha2").then_some(Self(()))
+            cfg!(all(
+                target_feature = "sha2",
+                target_feature = "crc",
+                target_feature = "aes"
+            ))
+            .then_some(Self(()))
         }
     }
 }
@@ -63,6 +80,36 @@ impl NativeNeon {
 const _: () = crate::core::assert_lane_relation::<NativeNeon>();
 
 impl Simd for NativeNeon {
+    #[inline]
+    fn clmul_u64(self, a: u64, b: u64) -> u128 {
+        // SAFETY: Construction established PMULL.
+        unsafe { vmull_p64(a, b) }
+    }
+
+    #[inline]
+    fn crc32c_u8(self, crc: u32, word: u8) -> u32 {
+        // SAFETY: Construction established CRC support.
+        unsafe { __crc32cb(crc, word) }
+    }
+
+    #[inline]
+    fn crc32c_u16(self, crc: u32, word: u16) -> u32 {
+        // SAFETY: Construction established CRC support.
+        unsafe { __crc32ch(crc, word) }
+    }
+
+    #[inline]
+    fn crc32c_u32(self, crc: u32, word: u32) -> u32 {
+        // SAFETY: Construction established CRC support.
+        unsafe { __crc32cw(crc, word) }
+    }
+
+    #[inline]
+    fn crc32c_u64(self, crc: u32, word: u64) -> u32 {
+        // SAFETY: Construction established CRC support.
+        unsafe { __crc32cd(crc, word) }
+    }
+
     type U32x4 = uint32x4_t;
 
     #[inline]
@@ -160,10 +207,93 @@ impl Simd for NativeNeon {
         unsafe { vbslq_u32(vld1q_u32(mask.as_ptr()), b, a) }
     }
 
+    #[inline]
+    fn u32x4_load_le(self, input: &[u8]) -> uint32x4_t {
+        self.u32_load_le(input)
+    }
+
+    #[inline]
+    fn u32x4_store_le(self, value: uint32x4_t, output: &mut [u8]) {
+        self.u32_store_le(value, output)
+    }
+
+    #[inline]
+    fn u32x4_xor(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        self.u32_xor(a, b)
+    }
+
+    #[inline]
+    fn u32x4_rotate_right<const N: u32>(self, value: uint32x4_t) -> uint32x4_t {
+        self.u32_rotate_right::<N>(value)
+    }
+
+    #[inline]
+    fn u32x4_zip_lo(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vzip1q_u32(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_zip_hi(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vzip2q_u32(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_zip64_lo(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vreinterpretq_u32_u64(vzip1q_u64(
+                vreinterpretq_u64_u32(a),
+                vreinterpretq_u64_u32(b),
+            ))
+        }
+    }
+
+    #[inline]
+    fn u32x4_zip64_hi(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vreinterpretq_u32_u64(vzip2q_u64(
+                vreinterpretq_u64_u32(a),
+                vreinterpretq_u64_u32(b),
+            ))
+        }
+    }
+
+    #[inline]
+    fn u32x4_unzip_lo(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vuzp1q_u32(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_unzip_hi(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vuzp2q_u32(a, b) }
+    }
+
+    #[inline]
+    fn prefetch_read(self, data: &[u8]) {
+        if !data.is_empty() {
+            // SAFETY: PRFM hints at a readable byte in a nonempty slice. It writes no memory and
+            // preserves the stack and flags.
+            unsafe {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) data.as_ptr(),
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+        }
+    }
+
     type U8 = uint8x16_t;
+    type U16 = uint16x8_t;
     type U32 = uint32x4_t;
     type U64 = uint64x2_t;
     const U8_LANES: usize = 16;
+    const U16_LANES: usize = 8;
     const U32_LANES: usize = 4;
     const U64_LANES: usize = 2;
 
@@ -335,6 +465,104 @@ impl Simd for NativeNeon {
     }
 
     #[inline]
+    fn u16_load(self, input: &[u16]) -> uint16x8_t {
+        assert!(input.len() >= 8);
+        // SAFETY: Construction of this token established NEON support. The validated slice
+        // contains 8 readable lanes, and vector alignment is not required.
+        unsafe { vld1q_u16(input.as_ptr()) }
+    }
+
+    #[inline]
+    fn u16_store(self, value: uint16x8_t, output: &mut [u16]) {
+        assert!(output.len() >= 8);
+        // SAFETY: Construction of this token established NEON support. The validated slice
+        // contains 8 writable lanes, and vector alignment is not required.
+        unsafe { vst1q_u16(output.as_mut_ptr(), value) }
+    }
+
+    #[inline]
+    fn u16_splat(self, value: u16) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vdupq_n_u16(value) }
+    }
+
+    #[inline]
+    fn u16_add(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vaddq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_sub(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vsubq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmulq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul_high(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // UMULL and UMULL2 form the 32-bit products of lanes 0 to 3 and 4 to 7. As 16-bit
+        // lanes, the high half of each product is the odd lane, which UZP2 gathers in order.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            let low = vmull_u16(vget_low_u16(a), vget_low_u16(b));
+            let high = vmull_high_u16(a, b);
+            vuzp2q_u16(vreinterpretq_u16_u32(low), vreinterpretq_u16_u32(high))
+        }
+    }
+
+    #[inline]
+    fn u16_mul_add_pairs(self, a: uint16x8_t, b: uint16x8_t) -> uint32x4_t {
+        // SMULL and SMULL2 form the exact signed 32-bit products of lanes 0 to 3 and 4 to 7,
+        // and ADDP adds adjacent products modulo 2^32.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            let a = vreinterpretq_s16_u16(a);
+            let b = vreinterpretq_s16_u16(b);
+            let low = vmull_s16(vget_low_s16(a), vget_low_s16(b));
+            let high = vmull_high_s16(a, b);
+            vreinterpretq_u32_s32(vpaddq_s32(low, high))
+        }
+    }
+
+    #[inline]
+    fn u16_min(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vminq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_and(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vandq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_xor(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { veorq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_shl<const N: u32>(self, value: uint16x8_t) -> uint16x8_t {
+        assert!(N < 16);
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vshlq_u16(value, vdupq_n_s16(N as i16)) }
+    }
+
+    #[inline]
+    fn u16_shr<const N: u32>(self, value: uint16x8_t) -> uint16x8_t {
+        assert!(N < 16);
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vshlq_u16(value, vdupq_n_s16(-(N as i16))) }
+    }
+
+    #[inline]
     fn u32_load(self, input: &[u32]) -> uint32x4_t {
         assert!(input.len() >= 4);
         // SAFETY: Construction of this token established NEON support. The validated slice
@@ -348,6 +576,32 @@ impl Simd for NativeNeon {
         // SAFETY: Construction of this token established NEON support. The validated slice
         // contains 4 writable lanes, and vector alignment is not required.
         unsafe { vst1q_u32(output.as_mut_ptr(), value) }
+    }
+
+    #[inline]
+    fn u32_load_le(self, input: &[u8]) -> uint32x4_t {
+        assert!(input.len() >= 16);
+        // SAFETY: Construction of this token established NEON support. The slice has 16
+        // readable bytes, and the load accepts unaligned memory.
+        unsafe {
+            let bytes = vld1q_u8(input.as_ptr());
+            #[cfg(target_endian = "big")]
+            let bytes = vrev32q_u8(bytes);
+            vreinterpretq_u32_u8(bytes)
+        }
+    }
+
+    #[inline]
+    fn u32_store_le(self, value: uint32x4_t, output: &mut [u8]) {
+        assert!(output.len() >= 16);
+        // SAFETY: Construction of this token established NEON support. The slice has 16
+        // writable bytes, and the store accepts unaligned memory.
+        unsafe {
+            let bytes = vreinterpretq_u8_u32(value);
+            #[cfg(target_endian = "big")]
+            let bytes = vrev32q_u8(bytes);
+            vst1q_u8(output.as_mut_ptr(), bytes)
+        }
     }
 
     #[inline]
@@ -513,6 +767,30 @@ impl Simd for NativeNeon {
     }
 
     #[inline]
+    fn u64_shl_var(self, value: uint64x2_t, shift: uint64x2_t) -> uint64x2_t {
+        // USHL takes a signed count from the low byte. Check the full lane so every shift of 64 or
+        // more yields zero.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            let shifted = vshlq_u64(value, vreinterpretq_s64_u64(shift));
+            let in_range = vcleq_u64(shift, vdupq_n_u64(63));
+            vandq_u64(shifted, in_range)
+        }
+    }
+
+    #[inline]
+    fn u64_shr_var(self, value: uint64x2_t, shift: uint64x2_t) -> uint64x2_t {
+        // Negate the count for a right shift. Check the original full lane before keeping the
+        // result because USHL reads only the low byte.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            let shifted = vshlq_u64(value, vnegq_s64(vreinterpretq_s64_u64(shift)));
+            let in_range = vcleq_u64(shift, vdupq_n_u64(63));
+            vandq_u64(shifted, in_range)
+        }
+    }
+
+    #[inline]
     fn u8_load_partial(self, input: &[u8]) -> uint8x16_t {
         assert!(input.len() <= 16);
         if let Some(full) = input.first_chunk::<16>() {
@@ -582,19 +860,73 @@ impl Simd for NativeNeon {
     #[inline]
     fn u32_rotate_right<const N: u32>(self, value: uint32x4_t) -> uint32x4_t {
         assert!(N < 32);
-        // SAFETY: Construction of this token established NEON support.
-        unsafe {
-            vorrq_u32(
-                vshlq_u32(value, vdupq_n_s32(-(N as i32))),
-                vshlq_u32(value, vdupq_n_s32((32 - N) as i32)),
-            )
+        macro_rules! rot_imm {
+            ($($k:literal => $rev:literal),* $(,)?) => {
+                // SAFETY: Construction of this token established NEON support.
+                unsafe {
+                    match N {
+                        0 => value,
+                        16 => vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(value))),
+                        $($k => vsriq_n_u32::<$k>(vshlq_n_u32::<$rev>(value), value),)*
+                        _ => unreachable!(),
+                    }
+                }
+            };
         }
+        rot_imm!(
+            1 => 31, 2 => 30, 3 => 29, 4 => 28, 5 => 27, 6 => 26, 7 => 25, 8 => 24,
+            9 => 23, 10 => 22, 11 => 21, 12 => 20, 13 => 19, 14 => 18, 15 => 17,
+            17 => 15, 18 => 14, 19 => 13, 20 => 12, 21 => 11, 22 => 10, 23 => 9,
+            24 => 8, 25 => 7, 26 => 6, 27 => 5, 28 => 4, 29 => 3, 30 => 2, 31 => 1,
+        )
     }
 
     #[inline]
     fn u32_select(self, mask: uint32x4_t, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe { vbslq_u32(mask, a, b) }
+    }
+
+    #[inline]
+    fn u32_mul(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmulq_u32(a, b) }
+    }
+
+    #[inline]
+    fn u32_mul_even(self, a: uint32x4_t, b: uint32x4_t) -> uint64x2_t {
+        // XTN keeps the low half of each 64-bit lane, which is an even 32-bit lane.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vmull_u32(
+                vmovn_u64(vreinterpretq_u64_u32(a)),
+                vmovn_u64(vreinterpretq_u64_u32(b)),
+            )
+        }
+    }
+
+    #[inline]
+    fn u32_mul_odd(self, a: uint32x4_t, b: uint32x4_t) -> uint64x2_t {
+        // SHRN by 32 keeps the high half of each 64-bit lane, which is an odd 32-bit lane.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vmull_u32(
+                vshrn_n_u64::<32>(vreinterpretq_u64_u32(a)),
+                vshrn_n_u64::<32>(vreinterpretq_u64_u32(b)),
+            )
+        }
+    }
+
+    #[inline]
+    fn u32_min(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vminq_u32(a, b) }
+    }
+
+    #[inline]
+    fn u32_max(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmaxq_u32(a, b) }
     }
 
     #[inline]
@@ -668,6 +1000,30 @@ impl Simd for NativeNeon {
     }
 
     #[inline]
+    fn u8_as_u16(self, value: uint8x16_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vreinterpretq_u16_u8(value) }
+    }
+
+    #[inline]
+    fn u16_as_u8(self, value: uint16x8_t) -> uint8x16_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vreinterpretq_u8_u16(value) }
+    }
+
+    #[inline]
+    fn u16_as_u32(self, value: uint16x8_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vreinterpretq_u32_u16(value) }
+    }
+
+    #[inline]
+    fn u32_as_u16(self, value: uint32x4_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vreinterpretq_u16_u32(value) }
+    }
+
+    #[inline]
     fn u8_as_u32(self, value: uint8x16_t) -> uint32x4_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe { vreinterpretq_u32_u8(value) }
@@ -706,7 +1062,7 @@ impl Simd for NativeNeon {
     #[inline]
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output {
         #[inline]
-        #[target_feature(enable = "neon,sha2")]
+        #[target_feature(enable = "neon,sha2,crc,aes")]
         unsafe fn execute_neon<O: Operation<NativeNeon>>(
             simd: NativeNeon,
             operation: O,
@@ -714,12 +1070,28 @@ impl Simd for NativeNeon {
             operation.neon(simd)
         }
 
-        // SAFETY: Construction of this token established NEON and SHA2 support.
+        // SAFETY: The token guarantees NEON, SHA2, CRC, and AES with PMULL.
         unsafe { execute_neon(self, operation) }
     }
 }
 
+impl ClMul for NativeNeon {
+    #[inline]
+    fn u64_clmul<const A: usize, const B: usize>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        const { assert!(A < 2 && B < 2) };
+        let product = self.clmul_u64(self.u64_extract::<A>(a), self.u64_extract::<B>(b));
+        self.u64_load(&[product as u64, (product >> 64) as u64])
+    }
+}
+
 impl Neon for NativeNeon {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees NEON. One lane is half of a register.
+        unsafe { vextq_u64::<1>(a, b) }
+    }
+
     #[inline]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         // SAFETY: Construction of this token established NEON and SHA2 support.
@@ -744,7 +1116,18 @@ impl Neon for NativeNeon {
         unsafe { vsha256su1q_u32(a, b, c) }
     }
 
-    type U16 = uint16x8_t;
+    #[inline]
+    fn u32_eq(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vceqq_u32(a, b) }
+    }
+
+    #[inline]
+    fn u64_eq(self, a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vceqq_u64(a, b) }
+    }
+
     type U32Half = uint32x2_t;
 
     #[inline]
@@ -775,29 +1158,32 @@ impl Neon for NativeNeon {
     }
 
     #[inline]
-    fn u16_xor(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-        // SAFETY: Construction of this token established NEON support.
-        unsafe { veorq_u16(a, b) }
-    }
-
-    #[inline]
-    fn u16_shl<const N: u32>(self, value: uint16x8_t) -> uint16x8_t {
-        assert!(N < 16);
-        // SAFETY: Construction of this token established NEON support.
-        unsafe { vshlq_u16(value, vdupq_n_s16(N as i16)) }
-    }
-
-    #[inline]
-    fn u16_shr<const N: u32>(self, value: uint16x8_t) -> uint16x8_t {
-        assert!(N < 16);
-        // SAFETY: Construction of this token established NEON support.
-        unsafe { vshlq_u16(value, vdupq_n_s16(-(N as i16))) }
-    }
-
-    #[inline]
     fn u16_narrow_pair(self, low: uint16x8_t, high: uint16x8_t) -> uint8x16_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe { vcombine_u8(vmovn_u16(low), vmovn_u16(high)) }
+    }
+
+    #[inline]
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmlal_u16(acc, vget_low_u16(a), vget_low_u16(b)) }
+    }
+
+    #[inline]
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmlal_high_u16(acc, a, b) }
+    }
+
+    #[inline]
+    fn u16_doubling_mul_high(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vreinterpretq_u16_s16(vqdmulhq_s16(
+                vreinterpretq_s16_u16(a),
+                vreinterpretq_s16_u16(b),
+            ))
+        }
     }
 
     #[inline]
@@ -835,6 +1221,41 @@ impl Neon for NativeNeon {
     fn u32_widen_madd(self, acc: uint64x2_t, a: uint32x2_t, b: uint32x2_t) -> uint64x2_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe { vmlal_u32(acc, a, b) }
+    }
+
+    #[inline]
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmlal_u32(acc, vget_low_u32(a), vget_low_u32(b)) }
+    }
+
+    #[inline]
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmlal_high_u32(acc, a, b) }
+    }
+
+    #[inline]
+    fn u32_doubling_mul_high(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vreinterpretq_u32_s32(vqdmulhq_s32(
+                vreinterpretq_s32_u32(a),
+                vreinterpretq_s32_u32(b),
+            ))
+        }
+    }
+
+    #[inline]
+    fn aes_enc(self, state: uint8x16_t, round_key: uint8x16_t) -> uint8x16_t {
+        // SAFETY: Construction of this token established NEON and AES support.
+        unsafe { vaeseq_u8(state, round_key) }
+    }
+
+    #[inline]
+    fn aes_mix_columns(self, state: uint8x16_t) -> uint8x16_t {
+        // SAFETY: Construction of this token established NEON and AES support.
+        unsafe { vaesmcq_u8(state) }
     }
 }
 
@@ -1016,6 +1437,8 @@ mod tests {
 mod sha_tests {
     use super::*;
     use crate::emulated::EmulatedNeon;
+    use core::array;
+
     fn words(simd: NativeNeon, value: <NativeNeon as Simd>::U32x4) -> [u32; 4] {
         let mut output = [0; 4];
         simd.u32x4_store(value, &mut output);
@@ -1056,6 +1479,25 @@ mod sha_tests {
                     emulated.sha256_su1(a, b, c)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_aes_native_matches_emulated() {
+        let Some(simd) = NativeNeon::new() else {
+            return;
+        };
+        let emulated = EmulatedNeon;
+
+        // Compare AESE and AESMC separately so an error in one cannot mask the other.
+        for step in 0..64u8 {
+            let s: [u8; 16] = array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(step));
+            let k: [u8; 16] = array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(!step));
+            let mut got = [0u8; 16];
+            simd.u8_store(simd.aes_enc(simd.u8_load(&s), simd.u8_load(&k)), &mut got);
+            assert_eq!(got, emulated.aes_enc(s, k));
+            simd.u8_store(simd.aes_mix_columns(simd.u8_load(&s)), &mut got);
+            assert_eq!(got, emulated.aes_mix_columns(s));
         }
     }
 }

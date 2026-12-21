@@ -39,9 +39,8 @@ pub mod partitioned {
     //! - [p256::Db] for 256 partitions (P=1)
     //! - [p64k::Db] for 65,536 partitions (P=2)
     //!
-    //! `p256` suits smaller datasets, but its partitions spill to a `BTreeMap` once the index holds
-    //! more than 130,816 entries (see [`crate::index::partitioned::ordered`]). Prefer `p64k` to
-    //! keep ordered access mostly inline at larger scale.
+    //! `p256` uses fewer partition headers. At larger scales, `p64k` can keep more
+    //! partitions in a single [leaf](crate::index::partitioned::ordered).
     //!
     //! [Any's counterpart]: crate::qmdb::any::ordered::fixed::partitioned
 
@@ -91,7 +90,7 @@ pub mod test {
         mmb, mmr,
         qmdb::{
             Error,
-            any::batch::{DiffEntry, Slot, StagedLoc, lookup_sorted},
+            any::batch::{DiffEntry, Slot, lookup_sorted},
             current::{
                 ordered::tests as shared,
                 tests::{fixed_config, fixed_config_partitioned},
@@ -241,12 +240,8 @@ pub mod test {
         open_db::<mmr::Family>
     );
 
-    /// A staged read that resolved in a grandparent's diff must survive that grandparent being
-    /// applied and dropped before `Staged::merkleize`, through the current layer. The re-derived
-    /// bases feed the grafted bitmap and `compute_current_layer`, and the cached successors feed
-    /// the rewritten links. The staged root must therefore match the explicit path's, and the full
-    /// lifecycle must read back. Mirrors the `any::ordered::variable` coverage of this interleaving
-    /// (see `StagedLoc`).
+    /// Applying and dropping the grandparent must preserve the locations
+    /// and successor links the staged read captured.
     #[test_traced("WARN")]
     pub fn test_current_ordered_fixed_staged_ancestor_applied_before_merkleize() {
         fn key(i: u64) -> Digest {
@@ -279,7 +274,7 @@ pub mod test {
                 .await
                 .unwrap();
             let parent = grandparent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1_002)))
                 .merkleize(&db)
                 .await
@@ -288,26 +283,18 @@ pub mod test {
             // Stage both keys through the parent. Each must resolve in the grandparent's diff.
             let read_keys = [key(0), key(100)];
             let keys: Vec<&Digest> = read_keys.iter().collect();
-            let (staged, values) = parent
-                .new_batch::<Sha256>()
-                .stage(&keys, &db)
-                .await
-                .unwrap();
+            let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
             assert_eq!(values, vec![Some(val(1_000)), Some(val(1_001))]);
             for (resolved, key) in staged.resolved_locs().into_iter().zip(&read_keys) {
                 let written =
                     lookup_sorted(grandparent.inner.diff.as_slice(), key).and_then(DiffEntry::loc);
-                assert!(
-                    matches!(
-                        resolved,
-                        Some(StagedLoc::Ancestor { loc, .. }) if Some(loc) == written
-                    ),
-                    "a staged read must resolve in the grandparent's diff"
+                assert_eq!(
+                    resolved,
+                    Some(written.expect("ancestor wrote the staged key"))
                 );
             }
 
-            // Apply and drop the grandparent, so the staged resolutions' locations migrate
-            // into the database region, retiring their recorded bases.
+            // Publish the staged locations before merkleizing the child.
             let db = db.apply_batch(grandparent).await.unwrap();
 
             // Merkleize the staged writes over the applied state.
@@ -316,7 +303,7 @@ pub mod test {
 
             // The explicit path over the same applied state must agree.
             let explicit_root = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(0), Some(val(2_000)))
                 .write(key(100), Some(val(2_001)))
                 .merkleize(&db)
@@ -338,10 +325,10 @@ pub mod test {
 
     /// Build a `P`-partitioned current db with churny ops across two commits (so the second commit's
     /// updates and deletes inactivate locations from the first), prune it, then assert that
-    /// reopening it at a range of worker counts reconstructs the identical root and key-value
+    /// reopening it at a range of task counts reconstructs the identical root and key-value
     /// state. Unlike the `any` equivalence tests, the current root commits to the activity bitmap,
-    /// so this exercises the parallel build's bitmap reconstruction (`for_each_value` +
-    /// last-commit) over a pruned prefix, not just the key index and MMR.
+    /// so this exercises the build's bitmap reconstruction (each surviving key's bit and the
+    /// last commit's) over a pruned prefix, not just the key index and MMR.
     #[boxed]
     async fn check_current_parallel_init_equivalence<const P: usize>(
         context: deterministic::Context,

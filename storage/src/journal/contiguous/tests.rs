@@ -2,12 +2,17 @@
 
 use super::{Batch, Contiguous, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
+use commonware_codec::Encode;
 use commonware_macros::boxed;
 use commonware_runtime::{
-    Blob as _, ReadOptions, Runner as _, Spawner as _, Storage as _, Supervisor as _, WriteOptions,
+    Blob as _, Error as RuntimeError, ReadOptions, Runner as _, Spawner as _, Storage as _,
+    Supervisor as _, WriteOptions,
     buffer::paged::CacheRef,
     deterministic,
-    mocks::{DelayedSyncContext, PendingSyncs, RecordingContext},
+    mocks::{
+        DelayedSyncContext, PendingSyncs, RecordingContext, next_pending_sync,
+        release_pending_syncs,
+    },
     reschedule,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize};
@@ -191,21 +196,58 @@ where
     assert_eq!(bounds.start, 0);
     assert_eq!(bounds.end, 30);
 
-    // Prune first section - trait only guarantees section-aligned pruning
+    // Prune the first section.
     (journal, _) = journal.prune(10).await.unwrap();
 
-    // Assumed blob-aligned pruning and items_per_blob = 10.
     let bounds = journal.bounds();
     assert_eq!(bounds.start, 10);
     assert_eq!(bounds.end, 30);
 
-    // Prune more
-    (journal, _) = journal.prune(25).await.unwrap();
+    // Before the prune, the third section reads back through both the async and sync paths.
+    let below: Vec<u64> = (20..25).collect();
+    let values: Vec<u64> = below.iter().map(|pos| pos * 100).collect();
+    assert_eq!(journal.read_many(&below).await.unwrap(), values);
+    let cached: Vec<_> = below
+        .iter()
+        .map(|&pos| journal.try_read_sync(pos))
+        .collect();
+    assert_eq!(cached, values.iter().copied().map(Some).collect::<Vec<_>>());
 
-    // bounds.start should have advanced to 20 (section-aligned)
+    // Pruning inside the third section moves the boundary to the position itself.
+    (journal, _) = journal.prune(25).await.unwrap();
     let bounds = journal.bounds();
-    assert_eq!(bounds.start, 20);
+    assert_eq!(bounds.start, 25);
     assert_eq!(bounds.end, 30);
+
+    // The third section still holds 20 through 24, but every read path reports them pruned.
+    for &pos in &below {
+        assert!(matches!(journal.read(pos).await, Err(Error::ItemPruned(p)) if p == pos));
+        assert_eq!(journal.try_read_sync(pos), None);
+    }
+    assert!(matches!(
+        journal.read_many(&below).await,
+        Err(Error::ItemPruned(20))
+    ));
+    assert!(matches!(
+        journal.read_many_encoded(&below).await,
+        Err(Error::ItemPruned(20))
+    ));
+    assert!(
+        journal
+            .try_read_many_sync(&below)
+            .iter()
+            .all(Option::is_none)
+    );
+    assert_eq!(
+        journal.try_read_many_sync(&[24, 25]),
+        vec![None, Some(2500)]
+    );
+    assert!(matches!(
+        journal
+            .replay(20..30, NZUsize!(1024), ReadOptions::default())
+            .await,
+        Err(Error::ItemPruned(20))
+    ));
 
     // Prune all
     (journal, _) = journal.prune(30).await.unwrap();
@@ -220,6 +262,29 @@ where
     let bounds = journal.bounds();
     assert!(bounds.is_empty());
     journal.destroy().await.unwrap();
+}
+
+/// Runs [test_bounds_after_prune] on the fixed journal.
+#[test]
+fn test_fixed_bounds_after_prune() {
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let opened = AtomicUsize::new(0);
+        test_bounds_after_prune(&|name: String| {
+            let cfg = fixed::Config {
+                partition: format!("fixed-{name}"),
+                items_per_blob: NZU64!(10),
+                page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let context = context
+                .child("journal")
+                .with_attribute("index", opened.fetch_add(1, Ordering::SeqCst));
+            fixed::Journal::<_, u64>::init(context, cfg).boxed()
+        })
+        .await;
+    });
 }
 
 /// Test that append returns sequential positions and size increments.
@@ -426,6 +491,31 @@ where
     journal.destroy().await.unwrap();
 }
 
+/// Check that encoded replay visits every position once with the original item bytes.
+pub(crate) async fn check_encoded_replay<B: AsRef<[u8]>>(
+    journal: &impl Contiguous,
+    range: Range<u64>,
+    buffer: NonZeroUsize,
+    expected: impl Fn(u64) -> B + Sync,
+) {
+    let mut next = range.start;
+    journal
+        .replay_encoded(
+            range.clone(),
+            buffer,
+            ReadOptions::DONT_CACHE,
+            |pos, bytes, _| {
+                assert_eq!(pos, next);
+                assert_eq!(bytes, expected(pos).as_ref());
+                next += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(next, range.end);
+}
+
 /// Drain `journal.replay(range)` with `buffer`, checking that the batches tile `range` in
 /// position order, hold `expected(position)`, never cross a boundary between blobs of
 /// `items_per_blob` items, and exceed `buffer` by less than one item of `item_len` stored bytes.
@@ -517,19 +607,27 @@ where
     journal.destroy().await.unwrap();
 }
 
-/// Check the predicted and actual retained start for each prune request.
+/// Check the predicted and actual retained start for each prune request, and that the readable
+/// start follows the request.
 pub(super) async fn assert_prune_target<J: Mutable>(mut journal: J, cases: &[(u64, u64)]) -> J {
     for &(request, expected) in cases {
-        let start = journal.bounds().start;
+        // Pruning to zero releases nothing, so its target is the current retained start.
+        let retained = journal.prune_target(0);
+        let bounds = journal.bounds();
         assert_eq!(
             journal.prune_target(request),
             expected,
             "prune_target({request})"
         );
-        let advanced;
-        (journal, advanced) = journal.prune(request).await.unwrap();
-        assert_eq!(journal.bounds().start, expected, "prune({request})");
-        assert_eq!(advanced, expected > start);
+        let released;
+        (journal, released) = journal.prune(request).await.unwrap();
+        assert_eq!(journal.prune_target(0), expected, "prune({request})");
+        assert_eq!(
+            journal.bounds().start,
+            request.clamp(bounds.start, bounds.end),
+            "prune({request})"
+        );
+        assert_eq!(released, expected > retained);
     }
     journal
 }
@@ -628,8 +726,7 @@ where
     let (journal, _) = journal.prune(10).await.unwrap();
 
     {
-        // Replay from a position that may or may not be pruned (section-aligned)
-        // We replay from position 10 which should be safe
+        // Replay from the pruning boundary at position 10
         let stream = replay_items(
             &journal,
             10..journal.bounds().end,
@@ -1067,6 +1164,10 @@ where
 
     let borrowed = [&1u64, &4, &12];
     assert_eq!(journal.read_many(&borrowed).await.unwrap(), items);
+    assert_eq!(
+        journal.read_many_encoded(&borrowed).await.unwrap(),
+        items.iter().map(Encode::encode).collect::<Vec<_>>()
+    );
     assert_eq!(
         journal.try_read_many_sync(&borrowed),
         journal.try_read_many_sync(&[1, 4, 12])
@@ -1897,6 +1998,121 @@ fn variable_overlap_cfg(partition: &str) -> variable::Config<()> {
     }
 }
 
+/// A failed watermark must surface even when the data worker stalls or stops.
+async fn check_watermark_failure<J: Mutable<Item = u64>>(
+    journal: J,
+    pending: PendingSyncs,
+    stop_data: bool,
+) {
+    // The first flush establishes the prefix that the next watermark can publish.
+    let (journal, _) = journal.append(&1).await.unwrap();
+    let (journal, first) = journal.start_sync().await.unwrap();
+    release_pending_syncs(&pending);
+    first.await.unwrap();
+
+    // The watermark starts last, after all writes for the second item.
+    let (journal, _) = journal.append(&2).await.unwrap();
+    let (_journal, mut handle) = journal.start_sync().await.unwrap();
+    assert!(futures::poll!(&mut handle).is_pending());
+    let watermark = pending.lock().pop().unwrap();
+    assert!(!pending.lock().is_empty());
+    watermark
+        .release
+        .send(Err(RuntimeError::WriteFailed))
+        .unwrap();
+    if stop_data {
+        drop(next_pending_sync(&pending));
+    }
+    assert!(matches!(
+        handle.now_or_never(),
+        Some(Err(RuntimeError::WriteFailed))
+    ));
+}
+
+#[rstest::rstest]
+fn start_sync_reports_watermark_failure(
+    #[values(false, true)] variable: bool,
+    #[values(false, true)] stop_data: bool,
+) {
+    deterministic::Runner::default().start(|context| async move {
+        let pending = PendingSyncs::default();
+        let context = DelayedSyncContext {
+            inner: context,
+            pending: pending.clone(),
+        };
+        if variable {
+            let journal = variable::Journal::init(context, variable_overlap_cfg("variable"))
+                .await
+                .unwrap();
+            check_watermark_failure(journal, pending, stop_data).await;
+        } else {
+            let journal = fixed::Journal::init(context, fixed_overlap_cfg("fixed"))
+                .await
+                .unwrap();
+            check_watermark_failure(journal, pending, stop_data).await;
+        }
+    });
+}
+
+#[rstest::rstest]
+fn start_sync_reports_tail_failure(#[values(false, true)] stop_predecessor: bool) {
+    deterministic::Runner::default().start(|context| async move {
+        // Seal one blob and leave a dirty tail in the next.
+        let pending = PendingSyncs::default();
+        let context = DelayedSyncContext {
+            inner: context,
+            pending: pending.clone(),
+        };
+        let mut cfg = fixed_overlap_cfg("rollover");
+        cfg.items_per_blob = NZU64!(2);
+        let journal = fixed::Journal::<_, u64>::init(context, cfg).await.unwrap();
+        let (journal, _) = journal.append_many(Many::Flat(&[1, 2, 3])).await.unwrap();
+        assert_eq!(pending.lock().len(), 1);
+
+        // A boundary check can see the stop before the tail reports its failure.
+        if stop_predecessor {
+            drop(next_pending_sync(&pending));
+        }
+        let (_journal, handle) = journal.start_sync().await.unwrap();
+        let tail = pending.lock().pop().unwrap();
+        tail.release.send(Err(RuntimeError::WriteFailed)).unwrap();
+        assert!(matches!(
+            handle.now_or_never(),
+            Some(Err(RuntimeError::WriteFailed))
+        ));
+    });
+}
+
+#[test]
+fn start_sync_reports_offsets_failure() {
+    deterministic::Runner::default().start(|context| async move {
+        // Both writers own the same prefix.
+        let pending = PendingSyncs::default();
+        let context = DelayedSyncContext {
+            inner: context,
+            pending: pending.clone(),
+        };
+        let journal = variable::Journal::<_, u64>::init(context, variable_overlap_cfg("offsets"))
+            .await
+            .unwrap();
+        let (journal, _) = journal.append(&1).await.unwrap();
+        let (_journal, handle) = journal.start_sync().await.unwrap();
+
+        // A stopped data writer must not mask a failure in the offsets.
+        assert_eq!(pending.lock().len(), 2);
+        drop(next_pending_sync(&pending));
+        let offsets = next_pending_sync(&pending);
+        offsets
+            .release
+            .send(Err(RuntimeError::WriteFailed))
+            .unwrap();
+        assert!(matches!(
+            handle.now_or_never(),
+            Some(Err(RuntimeError::WriteFailed))
+        ));
+    });
+}
+
 #[test]
 fn test_fixed_start_sync_overlaps_predecessor_and_tail() {
     let executor = deterministic::Runner::default();
@@ -2041,12 +2257,16 @@ async fn test_prune_waits_for_pending_sync<F, Fut, J>(
     }
     assert!(pending.starts() > 0);
 
+    let entered = pending.entered();
     let prune = journal.prune(3);
     futures::pin_mut!(prune);
-    assert!(
-        prune.as_mut().now_or_never().is_none(),
-        "prune proceeded while the rollover sync was pending"
-    );
+    while pending.entered() == entered {
+        assert!(
+            prune.as_mut().now_or_never().is_none(),
+            "prune proceeded while the rollover sync was pending"
+        );
+        reschedule().await;
+    }
     pending.unblock();
     let (journal, _) = prune.await.unwrap();
     assert_eq!(journal.bounds(), 3..4);

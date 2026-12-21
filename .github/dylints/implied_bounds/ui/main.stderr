@@ -218,5 +218,45 @@ LL | |     G: Read,
    |
    = note: implied by `G: Read`
 
-error: aborting due to 22 previous errors
+error: bound `Self: std::marker::Sized` is implied by other bounds
+  --> $DIR/main.rs:207:27
+   |
+LL | pub trait Packet: Bytes + Sized + Read<Cfg = ()> {
+   |                        ---^^^^^
+   |                        |
+   |                        help: remove this bound
+   |
+   = note: implied by `Self: Bytes`
+
+error: bound `Self: Read` is implied by other bounds
+  --> $DIR/main.rs:207:35
+   |
+LL | pub trait Packet: Bytes + Sized + Read<Cfg = ()> {
+   |                                ---^^^^^^^^^^^^^^
+   |                                |
+   |                                help: remove this bound
+   |
+   = note: implied by `Self: Bytes`
+
+error: bound `Self: std::marker::Sized` is implied by other bounds
+  --> $DIR/main.rs:210:15
+   |
+LL | /     where
+LL | |         Self: Sized;
+   | |               ^^^^-
+   | |___________________|
+   |                     help: remove this bound
+   |
+   = note: implied by `Self: std::marker::Sized` on the enclosing item
+
+error: bound `<K as Keys>::Key: std::clone::Clone` is implied by other bounds
+  --> $DIR/main.rs:218:13
+   |
+LL | / where
+LL | |     K::Key: Clone,
+   | |_____________^^^^^- help: remove this bound
+   |
+   = note: declared on associated type `Keys::Key`
+
+error: aborting due to 26 previous errors
 

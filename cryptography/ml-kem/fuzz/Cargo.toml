@@ -1,0 +1,25 @@
+[package]
+name = "commonware-cryptography-ml-kem-fuzz"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata]
+cargo-fuzz = true
+
+[lints.cargo]
+unused_dependencies = "allow"
+
+[dependencies]
+arbitrary.workspace = true
+commonware-cryptography-ml-kem = { workspace = true, features = [ "fuzz" ] }
+libfuzzer-sys.workspace = true
+
+[[bin]]
+name = "ml_kem"
+path = "fuzz_targets/ml_kem.rs"
+test = false
+doc = false
+bench = false

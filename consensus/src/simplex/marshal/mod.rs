@@ -46,7 +46,7 @@
 //!
 //! Marshal sends requests, responses, and errors through its resolver on the backfill network, and
 //! its buffer ([`commonware_broadcast::buffered`] or [`coding::shards::Engine`]) disseminates
-//! blocks or their shards. `V` and `S` are the variant and certificate scheme given to
+//! blocks or their shards. `V` and `S` are the variant and certificate verifier given to
 //! [`max_payload_size`]:
 //!
 //! ```text
@@ -178,12 +178,83 @@
 //! recommended for applications that support state sync and do not require full block history to
 //! participate in consensus._
 //!
+//! ## Scheme Changes
+//!
+//! Marshal uses one certificate verifier type. With [`commonware_cryptography::impl_certificate_indexed!`], an application
+//! generates a flat, zero-`dyn` multi-era verifier whose provider selects the active era by
+//! epoch. The wrapper preserves each scheme's native certificate encoding with no tag byte, so
+//! marshal can read certificates stored or served by peers running the original schemes. It
+//! never signs, so each era's engine runs on its own scheme and marshal takes the engine's
+//! certificates through `report_certificate`.
+//!
+//! ```text
+//!   epochs         0..5                5..9                9..
+//!   engine         on A                on B                on C
+//!                    |                   |                   |
+//!             Certificate::A      Certificate::B      Certificate::C
+//!                    +-------------------+-------------------+
+//!                                        v
+//!                         marshal on indexed Verifier
+//! ```
+//!
+//! One provider configuration decodes stored certificates from every epoch. The application
+//! opens its [`store::Certificates`] archive with `Provider::certificate_codec_config_unbounded`
+//! of the provider it gives marshal, as marshal does for its own caches.
+//!
+//! ## Reads of Finalized Heights
+//!
+//! The actor is the only writer of [`store::Blocks`] and [`store::Certificates`]. A separate
+//! task holds their [`store::BlockReader`] and [`store::CertificateReader`]. Height lookups from
+//! [`core::Mailbox`] go straight to that task. Peer requests wait for the actor to forward them.
+//! Once forwarded, their reads can finish while the actor writes or waits for a sync.
+//!
+//! ```text
+//!  lookup by height --> reader task --hit--------------------------> caller
+//!                            |
+//!                            +--miss, failed read, pending floor--> actor --> caller
+//!
+//!  peer request     --> actor --> reader task --hit--> peer    (anything else is dropped)
+//! ```
+//!
+//! Each store publishes writes by the time their sync completes. A hit can precede durability.
+//! Unanswered lookups join the actor's queue behind earlier messages.
+//!
+//! A prune request leaves the published views available. Each store removes heights from
+//! its view as it prunes. A read that already loaded a view may still return a removed
+//! height. An overflowed lookup below a queued prune can miss immediately.
+//!
+//! After a floor request returns, the actor handles local height lookups until it applies
+//! or discards the floor, including while it waits for the anchor block. [`Start::Floor`]
+//! routes even the first lookup through the actor. Other startup modes let readers serve
+//! stored heights during recovery.
+//!
+//! Before reopening the archives, finish or cancel all outstanding reads.
+//!
+//! ## Serving Blocks and Notarizations
+//!
+//! Marshal uses its live index to prepare a read without copying the index. The reader
+//! keeps the selected records alive across I/O.
+//!
+//! ```text
+//! peer asks for       actor selects                    reader checks
+//! block commitment    one candidate per store  ----->  key and full commitment
+//! notarized round     proof and block by view  ----->  round and full commitment
+//! ```
+//!
+//! The actor pairs a proof and block only when both index entries are in memory and name
+//! the same digest. Otherwise it reads the proof first and looks up the commitment it names.
+//! If the key is ambiguous, the record is unflushed or the store cannot prepare the read,
+//! the actor handles the lookup itself.
+//!
 //! ## Durability
 //!
 //! Marshal stores finalized blocks in [`store::Blocks`] and their finalizations in
 //! [`store::Certificates`]. After it writes a block and its finalization, it syncs both stores
 //! before it delivers the block in an [`Update::Block`]. When consensus reports a finalization,
 //! marshal first syncs it into its cache.
+//!
+//! If either archive sync is interrupted, the actor stops without delivering the block
+//! or waiting for the other sync. A write failure returned to the actor is fatal.
 //!
 //! ```text
 //!                                 marshal waits    both syncs in flight
@@ -208,8 +279,10 @@
 //! above the block's height, so acknowledging a delivered block never moves the
 //! [processed height](core::Processed) above the highest stored finalization. Every stored block
 //! below a finalized block is one of its ancestors, so that finalization also covers a block that
-//! has none of its own. The block at height zero is delivered without one. The rule applies to
-//! every block [`store::Blocks`] serves, including a block that marshal did not write.
+//! has none of its own. The block at height zero is delivered without one, and a locally trusted
+//! anchor ([`Start::Anchor`]) advances the processed height without storing a certificate. The
+//! rule applies to every block [`store::Blocks`] serves, including a block that marshal did not
+//! write.
 //!
 //! The two syncs run concurrently, so a process that stops between them (span 3) can leave one
 //! store holding a height that the other lacks. The figure draws [`store::Blocks`] finishing

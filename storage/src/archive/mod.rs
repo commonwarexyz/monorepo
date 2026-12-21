@@ -24,6 +24,16 @@ pub enum Identifier<'a, K: Array> {
     Key(&'a K),
 }
 
+/// What the archive can tell from its in-memory index without starting I/O.
+pub enum Lookup<R> {
+    /// No retained record can match.
+    Missing,
+    /// An owned read can finish the lookup without borrowing the archive.
+    Read(R),
+    /// Only a lookup on the archive itself can answer.
+    Fallback,
+}
+
 /// Errors that can occur when interacting with the archive.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -138,6 +148,8 @@ pub trait Archive: Send + Sized {
     fn last_index(&self) -> Option<u64>;
 
     /// Sync all pending writes.
+    ///
+    /// Reports any earlier sync failure, including one from [Archive::start_sync].
     fn sync(self) -> impl Future<Output = Result<Self, Error>> + Send;
 
     /// Request that all pending writes are synced.
@@ -146,8 +158,9 @@ pub trait Archive: Send + Sized {
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
     ///
-    /// An error reported by the returned [Handle] is fatal to the archive: the caller must
-    /// stop using the returned archive.
+    /// Report an earlier sync failure before submitting new work or through the returned [Handle].
+    /// A put or prune can succeed despite that failure. Stop using the archive if the handle
+    /// returns an error.
     fn start_sync(self) -> impl Future<Output = Result<(Self, Handle<()>), Error>> + Send {
         async move {
             let archive = self.sync().await?;
@@ -227,7 +240,7 @@ mod tests {
         deterministic::{self, Context},
         telemetry::metrics::has_metric_value,
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize, sequence::FixedBytes};
+    use commonware_utils::{NZU8, NZU16, NZU32, NZU64, NZUsize, sequence::FixedBytes};
     use rand::RngExt as _;
     use std::{
         collections::BTreeMap,
@@ -273,8 +286,8 @@ mod tests {
             metadata_partition: "test-metadata".into(),
             freezer_table_partition: "test-freezer-table".into(),
             freezer_table_initial_size: 64,
-            freezer_table_resize_frequency: 2,
-            freezer_table_resize_chunk_size: 32,
+            freezer_table_resize_frequency: NZU8!(2),
+            freezer_table_resize_chunk_size: NZU32!(32),
             freezer_key_partition: "test-freezer-key".into(),
             freezer_key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             freezer_value_partition: "test-freezer-value".into(),

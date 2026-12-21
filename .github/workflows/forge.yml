@@ -15,13 +15,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  FOUNDRY_VERSION: v1.10.1
   FOUNDRY_ISOLATE: "false"
   FORGE_SNAPSHOT_CHECK: "true"
   FORGE_SNAPSHOT_EMIT: "false"
 
 jobs:
-  Forge:
+  Contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -36,28 +36,131 @@ jobs:
     - name: Install Foundry
       uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
       with:
-        version: v1.10.1
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        version: ${{ env.FOUNDRY_VERSION }}
+    - name: Restore Foundry cache
+      id: foundry-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        toolchain: stable
-    - name: Cache Rust dependencies
-      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      with:
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        path: |
+          sol/out
+          sol/cache
+        key: forge-${{ env.FOUNDRY_VERSION }}-default-${{ hashFiles('sol/foundry.toml', 'sol/src/**', 'sol/test/**', 'sol/lib/**') }}
+        restore-keys: |
+          forge-${{ env.FOUNDRY_VERSION }}-default-
     - name: Check Solidity formatting
       run: forge fmt --check
-    - name: Build Solidity contracts
-      run: forge build --sizes --deny warnings
     - name: Test Solidity contracts
       run: forge test
-    - name: Brutalized tests
-      run: FORGE_SNAPSHOT_CHECK=false forge test --brutalize
     - name: Install Z3
       run: sudo apt-get update && sudo apt-get install -y z3
     - name: Symbolic tests
       run: forge test --symbolic --match-test '^(check|prove)_'
+    - name: Save Foundry cache
+      if: github.ref == 'refs/heads/main' && steps.foundry-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          sol/out
+          sol/cache
+        key: ${{ steps.foundry-cache.outputs.cache-primary-key }}
+
+  Sizes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: sol
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        submodules: recursive
+        persist-credentials: false
+    - name: Install Foundry
+      uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+      with:
+        version: ${{ env.FOUNDRY_VERSION }}
+    - name: Restore Foundry cache
+      id: foundry-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          sol/out
+          sol/cache
+        key: forge-${{ env.FOUNDRY_VERSION }}-sizes-${{ hashFiles('sol/foundry.toml', 'sol/src/**', 'sol/test/**', 'sol/lib/**') }}
+        restore-keys: |
+          forge-${{ env.FOUNDRY_VERSION }}-sizes-
+    - name: Build Solidity contracts
+      run: forge build --sizes --deny warnings
+    - name: Save Foundry cache
+      if: github.ref == 'refs/heads/main' && steps.foundry-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          sol/out
+          sol/cache
+        key: ${{ steps.foundry-cache.outputs.cache-primary-key }}
+
+  Brutalized:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: sol
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        submodules: recursive
+        persist-credentials: false
+    - name: Install Foundry
+      uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+      with:
+        version: ${{ env.FOUNDRY_VERSION }}
+    - name: Brutalized tests
+      run: FORGE_SNAPSHOT_CHECK=false forge test --brutalize
+
+  Differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: sol
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        submodules: recursive
+        persist-credentials: false
+    - name: Configure swap
+      uses: ./.github/actions/swap
+    - name: Install Foundry
+      uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+      with:
+        version: ${{ env.FOUNDRY_VERSION }}
+    - name: Run setup
+      uses: ./.github/actions/setup
+      with:
+        kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
+        kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+        kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+        kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+    - name: Restore Foundry cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          sol/out
+          sol/cache
+        key: forge-${{ env.FOUNDRY_VERSION }}-default-${{ hashFiles('sol/foundry.toml', 'sol/src/**', 'sol/test/**', 'sol/lib/**') }}
+        restore-keys: |
+          forge-${{ env.FOUNDRY_VERSION }}-default-
     - name: Build fuzz input generator
-      run: cargo build --release --locked -p commonware-sol-fuzz
+      run: |
+        cargo build --release --locked -p commonware-sol-fuzz
+        mkdir -p "$GITHUB_WORKSPACE/target/release"
+        cp "${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/release/commonware-sol-fuzz" "$GITHUB_WORKSPACE/target/release/commonware-sol-fuzz"
+    # [profile.differential] in sol/foundry.toml only sets ffi, no_match_test, and fuzz.runs
+    # without changing compiler settings. Pass them via CLI so Foundry reuses the cached default
+    # build instead of recompiling via_ir contracts.
     - name: Differential tests
-      run: FOUNDRY_PROFILE=differential forge test --match-test 'test(Fuzz)?_Differential'
+      run: forge test --ffi --fuzz-runs 256 --no-match-test test_unused --match-test 'test(Fuzz)?_Differential'

@@ -9,27 +9,31 @@ use crate::{
 };
 use commonware_utils::{
     channel::oneshot,
+    futures::Shared,
     sync::{Exclusive, Mutex, Once},
 };
 use futures::{
+    FutureExt as _,
     future::{Either, poll_fn, select},
     pin_mut,
 };
 use std::{
     any::Any,
     future::Future,
-    panic::resume_unwind,
+    mem::ManuallyDrop,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     vec::IntoIter,
 };
+use tokio::task::coop::{Unconstrained, unconstrained};
 use tracing::error;
 
 /// Handle to an asynchronous result.
 ///
 /// Handles returned by [`crate::Spawner::spawn`] abort the spawned task. Completion handles only
-/// stop waiting when aborted, resolving to [`Error::Aborted`]; they do not cancel the underlying
+/// stop waiting when aborted, resolving to [`Error::Aborted`], and do not cancel the underlying
 /// work.
 pub struct Handle<T>
 where
@@ -242,6 +246,11 @@ where
         // and a proof that the task is `Send` stops at the cell.
         let cell = cell::FutureCell::new(f);
 
+        // Tuple fields drop in order, while separate captures drop in an unspecified one. One
+        // tuple makes a task destroyed before its first poll close supervision and finish its
+        // metric before it destroys the future, whose captures may observe both.
+        let unpolled = (guard, cell);
+
         // Add abort support and cleanup around the cell.
         //
         // Both live in a single async block (and the function is marked #[inline(always)])
@@ -250,7 +259,7 @@ where
         let task = async move {
             // Cancellation can destroy the user future during this poll. Close
             // its supervision subtree even if that destruction unwinds.
-            let _guard = guard;
+            let (_guard, cell) = unpolled;
 
             // Only this task's wakers poll this block, so the wrapper can skip re-registering
             // an unchanged one. The future is dropped at the end of this statement, before its
@@ -424,6 +433,53 @@ where
     }
 }
 
+impl Handle<()> {
+    /// Poll this handle once with the caller's waker.
+    ///
+    /// Use only for bounded completion checks. The poll bypasses the task's
+    /// cooperative budget when one applies.
+    pub fn poll_sync(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        unconstrained(self).poll_unpin(cx)
+    }
+
+    /// Let multiple observers wait independently for this handle's result.
+    /// Each poll uses the same scheduling rules as [`Self::poll_sync`].
+    pub fn share_sync(self) -> SyncCompletion {
+        // Shared remembers Pending until the next wake. A scheduling yield here
+        // would hide a delivered result even from a caller with budget left.
+        SyncCompletion(Shared::new(unconstrained(self)))
+    }
+}
+
+/// A sync result shared by all observers.
+///
+/// Clones can wait concurrently. Dropping one leaves the others able to
+/// observe the same result, including a failure.
+#[derive(Clone)]
+#[must_use = "dropping a sync completion discards its result"]
+pub struct SyncCompletion(Shared<Unconstrained<Handle<()>>>);
+
+impl SyncCompletion {
+    /// Return an independent observer. Aborting it only ends that wait.
+    pub fn handle(&self) -> Handle<()> {
+        Handle::from_future(self.clone())
+    }
+
+    /// Check once without consuming the result. Returns `None` if the sync
+    /// is pending or another observer is polling it.
+    pub fn peek(&self) -> Option<Result<(), Error>> {
+        self.clone().now_or_never()
+    }
+}
+
+impl Future for SyncCompletion {
+    type Output = Result<(), Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0.poll_unpin(cx)
+    }
+}
+
 /// Calls [`Handle::abort`] when dropped.
 ///
 /// Supervision ties spawned tasks to their spawning task's lifetime, but work spawned from a plain
@@ -583,24 +639,40 @@ impl Panicker {
     }
 
     /// Notifies the [Panicker] that a panic has occurred.
+    ///
+    /// Unless panics are caught, the first panic is sent before it is logged. A panic that is not
+    /// sent is destroyed outside the sender's lock and before it is logged, and a panic of its
+    /// destructor reaches the caller after the log.
     pub(crate) fn notify(&self, panic: Box<dyn Any + Send + 'static>) {
-        // Log the panic
         let err = extract_panic_message(&*panic);
-        error!(?err, "task panicked");
 
-        // If we are catching panics, just return
-        if self.catch {
-            return;
-        }
-
-        // If we've already sent a panic, ignore the new one
-        let mut sender = self.sender.lock();
-        let Some(sender) = sender.take() else {
-            return;
+        // Unless panics are caught or a panic was already sent, send the panic before logging it,
+        // so a panicking subscriber cannot lose it.
+        let sender = if self.catch {
+            None
+        } else {
+            self.sender.lock().take()
         };
 
-        // Send the panic
-        let _ = sender.send(panic);
+        let unsent = match sender {
+            Some(sender) => sender.send(panic).err(),
+            None => Some(panic),
+        };
+
+        // Destroy a panic that was not sent before logging and outside the lock, since its
+        // destructor can run user code that panics or notifies again. A panic of that
+        // destructor is kept until the original is logged.
+        let raised = catch_unwind(AssertUnwindSafe(|| drop(unsent)))
+            .err()
+            .map(ManuallyDrop::new);
+
+        // Log the panic. If the subscriber panics, a panic that the destructor raised is leaked,
+        // since its own destructor could panic during that unwind.
+        error!(?err, "task panicked");
+
+        if let Some(raised) = raised {
+            resume_unwind(ManuallyDrop::into_inner(raised));
+        }
     }
 }
 
@@ -674,21 +746,68 @@ mod tests {
     use super::{AbortOnDrop, Handle, MetricHandle, Panicker};
     use crate::{
         Error, Metrics as _, Runner, Spawner, Supervisor as _, deterministic,
+        mocks::with_last_budget_unit,
         telemetry::metrics::raw::Gauge,
         utils::{abort::AbortHandle, extract_panic_message, reschedule, supervision::Tree},
     };
-    use commonware_utils::{channel::oneshot, sync::Mutex};
+    use commonware_utils::{NZUsize, channel::oneshot, sync::Mutex};
     use futures::{FutureExt as _, future, poll};
     use rstest::rstest;
     use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
+        any::Any,
+        future::poll_fn,
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
         },
+        task::{Context, Wake, Waker},
+        thread,
+        time::Duration,
     };
 
     const METRIC_PREFIX: &str = "runtime_tasks_running{";
+
+    /// A subscriber that counts its events and then, if asked to, fails each.
+    struct CountingSubscriber {
+        /// Events received so far.
+        events: Arc<AtomicUsize>,
+        /// Whether each event panics once counted.
+        fail: bool,
+    }
+
+    impl tracing::Subscriber for CountingSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.events.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.fail, "subscriber failed");
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A panic payload whose destruction panics with the payload it holds.
+    struct FailingDrop(Option<Box<dyn Any + Send>>);
+
+    impl Drop for FailingDrop {
+        fn drop(&mut self) {
+            resume_unwind(self.0.take().unwrap());
+        }
+    }
 
     fn running_tasks_for_label(metrics: &str, label: &str) -> Option<u64> {
         let label_fragment = format!("name=\"{label}\"");
@@ -835,6 +954,99 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_probe_wakes_the_waiter_that_found_it_busy() {
+        #[derive(Default)]
+        struct WakeFlag(AtomicBool);
+
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // The caller registers after the worker's only wake.
+        //
+        // probe    poll --> Pending -------------------> return, drop
+        // worker               +--> send, wake               |
+        // caller                         poll -> busy <------+ wake
+        let (send, mut receive) = oneshot::channel();
+        let mut send = Some(send);
+        let woke = Arc::new(WakeFlag::default());
+        let waker = Waker::from(woke.clone());
+        let waiting = Arc::new(Mutex::new(None::<Handle<()>>));
+        let caller = waiting.clone();
+        let write = Handle::from_future(poll_fn(move |cx| {
+            let result = receive.poll_unpin(cx);
+            if let Some(send) = send.take() {
+                send.send(Ok(())).unwrap();
+                let mut slot = caller.lock();
+                let waiter = slot.as_mut().unwrap();
+                assert!(
+                    waiter
+                        .poll_sync(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            result.map(Result::unwrap)
+        }));
+
+        // The worker has no further notifications to send.
+        let probe = write.share_sync();
+        *waiting.lock() = Some(probe.handle());
+        assert!(probe.peek().is_none());
+        drop(probe);
+        let waiter = waiting.lock().take().unwrap();
+        assert!(woke.0.load(Ordering::SeqCst));
+        assert!(matches!(waiter.now_or_never(), Some(Ok(()))));
+    }
+
+    #[test]
+    fn a_budget_yield_cannot_hide_a_failure_from_another_observer() {
+        // One caller has no budget left when it first checks the completed write.
+        with_last_budget_unit(async {
+            let write = Handle::ready(Err(Error::WriteFailed)).share_sync();
+            Handle::ready(Ok(())).await.unwrap();
+            let _ = write.clone().now_or_never();
+            assert!(matches!(write.peek(), Some(Err(Error::WriteFailed))));
+        });
+    }
+
+    #[rstest]
+    fn aborting_a_sync_observer_leaves_the_result_for_others(#[values(false, true)] fail: bool) {
+        // Either caller can drive the wait, but each can abort only its own handle.
+        let (send, receive) = oneshot::channel();
+        let sync = Handle::from_receiver(receive).share_sync();
+        let mut cancelled = sync.handle();
+        let mut other = sync.handle();
+        assert!((&mut cancelled).now_or_never().is_none());
+        assert!((&mut other).now_or_never().is_none());
+        cancelled.abort();
+        assert!(matches!(
+            cancelled.now_or_never(),
+            Some(Err(Error::Aborted))
+        ));
+        assert!(sync.peek().is_none());
+
+        // The writer, the other caller and a late observer see the same result.
+        let outcome = if fail {
+            Err(Error::WriteFailed)
+        } else {
+            Ok(())
+        };
+        send.send(outcome).unwrap();
+        for result in [
+            other.now_or_never(),
+            sync.peek(),
+            sync.handle().now_or_never(),
+        ] {
+            assert!(matches!(
+                (fail, result),
+                (true, Some(Err(Error::WriteFailed))) | (false, Some(Ok(())))
+            ));
+        }
+    }
+
+    #[test]
     fn completion_handle_abort_stops_waiting() {
         deterministic::Runner::default().start(|_| async move {
             let (sender, receiver) = oneshot::channel();
@@ -918,12 +1130,12 @@ mod tests {
     /// task still observes its abort, drops its future and closes its handle.
     #[rstest]
     #[case::tokio(crate::tokio::Runner::new(
-        crate::tokio::Config::default().with_worker_threads(4)
+        crate::tokio::Config::default().with_worker_threads(NZUsize!(4))
     ))]
     #[cfg_attr(
         target_os = "linux",
         case::iouring(crate::iouring::Runner::new(
-            crate::iouring::Config::default().with_worker_threads(4)
+            crate::iouring::Config::default().with_worker_threads(NZUsize!(4))
         ))
     )]
     fn abort_races_polls<R: Runner>(#[case] runner: R)
@@ -1173,6 +1385,107 @@ mod tests {
         }));
         let panic = result.expect_err("panic sent while completing was dropped");
         assert_eq!(extract_panic_message(&*panic), "late");
+    }
+
+    /// A panic is sent even when logging it panics.
+    #[test]
+    fn notify_sends_before_logging() {
+        let subscriber = CountingSubscriber {
+            events: Arc::default(),
+            fail: true,
+        };
+
+        let (panicker, panicked) = Panicker::new(false);
+        let logged = tracing::subscriber::with_default(subscriber, || {
+            catch_unwind(AssertUnwindSafe(|| panicker.notify(Box::new("task"))))
+        });
+
+        let panic = logged.expect_err("the subscriber must fail");
+        assert_eq!(extract_panic_message(&*panic), "subscriber failed");
+
+        // The panic was sent before the subscriber failed.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            panicked.interrupt(future::pending::<()>()).now_or_never()
+        }));
+
+        let panic = result.expect_err("the panic must be sent");
+        assert_eq!(extract_panic_message(&*panic), "task");
+    }
+
+    /// A panic that cannot be sent is destroyed outside the sender's lock, so
+    /// its destructor runs and can notify again.
+    #[test]
+    fn notify_destroys_an_unsent_panic_outside_its_lock() {
+        // A panic payload whose destructor notifies its panicker and then
+        // signals completion.
+        struct Reentrant(Panicker, mpsc::Sender<()>);
+
+        impl Drop for Reentrant {
+            fn drop(&mut self) {
+                self.0.notify(Box::new("nested"));
+                self.1.send(()).unwrap();
+            }
+        }
+
+        // The receiver is gone, so sending returns the payload.
+        let (panicker, panicked) = Panicker::new(false);
+        drop(panicked);
+        let (done, finished) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            panicker.notify(Box::new(Reentrant(panicker.clone(), done)));
+        });
+
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("notify must destroy the unsent panic outside its lock");
+
+        handle.join().unwrap();
+    }
+
+    /// A panic that is not sent is logged even when its destructor panics.
+    #[test]
+    fn notify_logs_an_unsent_panic_whose_destructor_panics() {
+        let events = Arc::new(AtomicUsize::new(0));
+        let subscriber = CountingSubscriber {
+            events: events.clone(),
+            fail: false,
+        };
+
+        // Caught panics are never sent.
+        let (panicker, _panicked) = Panicker::new(true);
+        let payload = FailingDrop(Some(Box::new("destructor failed")));
+        let notified = tracing::subscriber::with_default(subscriber, || {
+            catch_unwind(AssertUnwindSafe(|| panicker.notify(Box::new(payload))))
+        });
+
+        // The destructor's panic reaches the caller once the panic is logged.
+        let panic = notified.expect_err("the destructor must fail");
+        assert_eq!(extract_panic_message(&*panic), "destructor failed");
+        assert_eq!(events.load(Ordering::SeqCst), 1);
+    }
+
+    /// A subscriber that fails does not unwind through the destructor of what
+    /// an unsent panic's destructor raised.
+    #[test]
+    fn notify_leaks_a_destructor_panic_when_logging_panics() {
+        let events = Arc::new(AtomicUsize::new(0));
+        let subscriber = CountingSubscriber {
+            events: events.clone(),
+            fail: true,
+        };
+
+        // Destroying the payload raises one whose own destruction would panic
+        // during the subscriber's unwind.
+        let (panicker, _panicked) = Panicker::new(true);
+        let raised = FailingDrop(Some(Box::new("raised payload destroyed")));
+        let payload = FailingDrop(Some(Box::new(raised)));
+        let notified = tracing::subscriber::with_default(subscriber, || {
+            catch_unwind(AssertUnwindSafe(|| panicker.notify(Box::new(payload))))
+        });
+
+        let panic = notified.expect_err("the subscriber must fail");
+        assert_eq!(extract_panic_message(&*panic), "subscriber failed");
+        assert_eq!(events.load(Ordering::SeqCst), 1);
     }
 
     /// A task whose supervisor closed before initialization is cancelled before its future can

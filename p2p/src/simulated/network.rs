@@ -4,60 +4,49 @@ use super::{
     Error,
     ingress::{self, Oracle},
     metrics,
-    transmitter::{self, Completion},
 };
 use crate::{
     Channel, Message as NetworkMessage, PeerSetSubscription, PeerSetUpdate, Recipients,
-    TrackedPeers, UnlimitedSender as _,
+    TrackedPeers,
     sizing::{max_retained_peers, peer_set_size},
     utils::{
         PeerSetsAtIndex as PeerSetsAtIndexBase,
-        limited::{CheckedSender as LimitedCheckedSender, Connected, LimitedSender},
+        limited::{CheckedSender as LimitedCheckedSender, LimitedSender},
     },
 };
 use commonware_actor::{Feedback, Unreliable};
-use commonware_codec::{DecodeExt, FixedSize};
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, ContextCell, Handle, IoBuf, IoBufs, Listener as _, Metrics, Network as RNetwork, Quota,
-    Spawner, spawn_cell,
+    Clock, ContextCell, Handle, IoBuf, IoBufs, Metrics, Quota, Spawner,
+    network::simulated::delivery::{Event, Network as Transport},
+    reschedule, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
-use commonware_stream::utils::codec::{recv_frame, send_frame};
 use commonware_utils::{
-    NZUsize, Probability, TryCollect,
+    Array, NZUsize, TryCollect,
     channel::{fallible::FallibleExt, mpsc, oneshot, ring},
     ordered::Set,
 };
-use either::Either;
-use futures::future;
+use futures::{FutureExt, future};
 use rand::Rng;
-use rand_distr::{Distribution, Normal};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fmt::Debug,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 use tracing::{debug, error, trace, warn};
 
 /// Primary and secondary [`Set`] at one peer set index.
-type PeerSetsAtIndex<P> = PeerSetsAtIndexBase<Set<P>, Set<P>>;
+type PeerSetsAtIndex<N> = PeerSetsAtIndexBase<Set<N>, Set<N>>;
 
-/// Task type representing a message to be sent within the network.
-type Task<P> = (Channel, P, Recipients<P>, IoBuf);
-
-/// Overhead from prepending a channel identifier to an application payload.
-const MAX_PAYLOAD_OVERHEAD: u32 = Channel::SIZE as u32;
-
-/// Maximum supported application payload size.
-pub const MAX_SIZE: u32 = u32::MAX - MAX_PAYLOAD_OVERHEAD;
+/// Largest configurable payload limit. Each message must also fit in one contiguous [IoBuf].
+pub const MAX_SIZE: u32 = u32::MAX;
 
 struct RegistrationGuard {
     active: Arc<AtomicBool>,
@@ -87,14 +76,15 @@ pub enum SplitOrigin {
     Secondary,
 }
 
-/// A function that forwards messages from [SplitOrigin] to [Recipients].
-pub trait SplitForwarder<P: PublicKey>:
-    Fn(SplitOrigin, &Recipients<P>, &IoBuf) -> Option<Recipients<P>> + Send + Sync + Clone + 'static
+/// Selects which of the requested peers receive a message from a [SplitOrigin].
+/// Peers outside the checked list cannot receive it. Returning `None` drops the message.
+pub trait SplitForwarder<N: Array>:
+    Fn(SplitOrigin, &Recipients<N>, &IoBuf) -> Option<Recipients<N>> + Send + Sync + Clone + 'static
 {
 }
 
-impl<P: PublicKey, F> SplitForwarder<P> for F where
-    F: Fn(SplitOrigin, &Recipients<P>, &IoBuf) -> Option<Recipients<P>>
+impl<N: Array, F> SplitForwarder<N> for F where
+    F: Fn(SplitOrigin, &Recipients<N>, &IoBuf) -> Option<Recipients<N>>
         + Send
         + Sync
         + Clone
@@ -103,13 +93,13 @@ impl<P: PublicKey, F> SplitForwarder<P> for F where
 }
 
 /// A function that routes incoming [NetworkMessage]s to a [SplitTarget].
-pub trait SplitRouter<P: PublicKey>:
-    Fn(&NetworkMessage<P>) -> SplitTarget + Send + Sync + 'static
+pub trait SplitRouter<N: Array>:
+    Fn(&NetworkMessage<N>) -> SplitTarget + Send + Sync + 'static
 {
 }
 
-impl<P: PublicKey, F> SplitRouter<P> for F where
-    F: Fn(&NetworkMessage<P>) -> SplitTarget + Send + Sync + 'static
+impl<N: Array, F> SplitRouter<N> for F where
+    F: Fn(&NetworkMessage<N>) -> SplitTarget + Send + Sync + 'static
 {
 }
 
@@ -121,18 +111,18 @@ struct PeerRefCounts {
 }
 
 /// The most recent peer sets tracked by one peer, or through the network-wide manager.
-struct Tracker<P: PublicKey> {
+struct Tracker<N: Array> {
     // Primary and secondary peer sets indexed by peer set ID.
-    sets: BTreeMap<u64, PeerSetsAtIndex<P>>,
+    sets: BTreeMap<u64, PeerSetsAtIndex<N>>,
 
     // Per-peer reference counts across tracked peer sets (entry removed when both are zero).
-    counts: BTreeMap<P, PeerRefCounts>,
+    counts: BTreeMap<N, PeerRefCounts>,
 
     // Subscribers to peer set updates (used by `Provider::subscribe`).
-    subscribers: Vec<mpsc::UnboundedSender<PeerSetUpdate<P>>>,
+    subscribers: Vec<mpsc::UnboundedSender<PeerSetUpdate<N>>>,
 }
 
-impl<P: PublicKey> Tracker<P> {
+impl<N: Array> Tracker<N> {
     /// Returns a tracker with no peer sets and no subscribers.
     const fn new() -> Self {
         Self {
@@ -152,17 +142,17 @@ impl<P: PublicKey> Tracker<P> {
     }
 
     /// Returns whether any tracked peer set lists `peer`.
-    fn contains(&self, peer: &P) -> bool {
+    fn contains(&self, peer: &N) -> bool {
         self.counts.contains_key(peer)
     }
 
     /// Peers listed by any tracked peer set, in key order.
-    fn peers(&self) -> impl Iterator<Item = &P> {
+    fn peers(&self) -> impl Iterator<Item = &N> {
         self.counts.keys()
     }
 
     /// Returns the primary and secondary peers tracked at `id`.
-    fn peer_set(&self, id: u64) -> Option<TrackedPeers<P>> {
+    fn peer_set(&self, id: u64) -> Option<TrackedPeers<Set<N>>> {
         self.sets
             .get(&id)
             .map(|e| TrackedPeers::new(e.primary.clone(), e.secondary.clone()))
@@ -177,12 +167,12 @@ impl<P: PublicKey> Tracker<P> {
 
     /// Track `peers` at an accepted `id`, evicting the oldest sets beyond `limit`, and send the
     /// update to every subscriber.
-    fn track(&mut self, id: u64, peers: TrackedPeers<P>, limit: NonZeroUsize) {
+    fn track(&mut self, id: u64, peers: TrackedPeers<Set<N>>, limit: NonZeroUsize) {
         let TrackedPeers { primary, secondary } = peers;
 
         // Track primary peers.
-        for public_key in primary.iter() {
-            self.counts.entry(public_key.clone()).or_default().primary += 1;
+        for name in primary.iter() {
+            self.counts.entry(name.clone()).or_default().primary += 1;
         }
 
         // Track secondary peers, treating overlaps as primary.
@@ -192,8 +182,8 @@ impl<P: PublicKey> Tracker<P> {
                 .filter(|s| primary.position(s).is_none())
                 .cloned(),
         );
-        for public_key in secondary.iter() {
-            self.counts.entry(public_key.clone()).or_default().secondary += 1;
+        for name in secondary.iter() {
+            self.counts.entry(name.clone()).or_default().secondary += 1;
         }
         self.sets.insert(id, PeerSetsAtIndex { primary, secondary });
 
@@ -202,39 +192,33 @@ impl<P: PublicKey> Tracker<P> {
             let (removed_index, sets) = self.sets.pop_first().unwrap();
             debug!(index = removed_index, "removed oldest tracked peer sets");
 
-            for public_key in sets.primary.iter() {
+            for name in sets.primary.iter() {
                 let counts = self
                     .counts
-                    .get_mut(public_key)
+                    .get_mut(name)
                     .expect("reference map out of sync with peer sets");
                 counts.primary = counts
                     .primary
                     .checked_sub(1)
                     .expect("reference count underflow");
                 if counts.primary == 0 && counts.secondary == 0 {
-                    self.counts.remove(public_key);
-                    debug!(
-                        ?public_key,
-                        "removed peer no longer in any tracked peer set"
-                    );
+                    self.counts.remove(name);
+                    debug!(?name, "removed peer no longer in any tracked peer set");
                 }
             }
 
-            for public_key in sets.secondary.iter() {
+            for name in sets.secondary.iter() {
                 let counts = self
                     .counts
-                    .get_mut(public_key)
+                    .get_mut(name)
                     .expect("reference map out of sync with peer sets");
                 counts.secondary = counts
                     .secondary
                     .checked_sub(1)
                     .expect("reference count underflow");
                 if counts.primary == 0 && counts.secondary == 0 {
-                    self.counts.remove(public_key);
-                    debug!(
-                        ?public_key,
-                        "removed peer no longer in any tracked peer set"
-                    );
+                    self.counts.remove(name);
+                    debug!(?name, "removed peer no longer in any tracked peer set");
                 }
             }
         }
@@ -249,9 +233,9 @@ impl<P: PublicKey> Tracker<P> {
 
     /// Primary and secondary peers across all tracked peer sets (reference-counted union).
     ///
-    /// Primary wins over secondary for the same public key: `secondary` includes only peers whose
+    /// Primary wins over secondary for the same peer name: `secondary` includes only peers whose
     /// only role across tracked sets is secondary (same as [`crate::Provider::subscribe`] for [`PeerSetUpdate::all`]).
-    fn aggregate_peer_membership(&self) -> TrackedPeers<P> {
+    fn aggregate_peer_membership(&self) -> TrackedPeers<Set<N>> {
         let primary = self
             .counts
             .iter()
@@ -269,7 +253,7 @@ impl<P: PublicKey> Tracker<P> {
     }
 
     /// Returns a [`PeerSetUpdate`] for the latest peer set (by id), if any.
-    fn latest_update(&self) -> Option<PeerSetUpdate<P>> {
+    fn latest_update(&self) -> Option<PeerSetUpdate<N>> {
         let (index, entry) = self.sets.last_key_value()?;
         Some(PeerSetUpdate {
             index: *index,
@@ -279,7 +263,7 @@ impl<P: PublicKey> Tracker<P> {
     }
 
     /// Subscribe to peer set updates, starting with the latest peer set.
-    fn subscribe(&mut self) -> PeerSetSubscription<P> {
+    fn subscribe(&mut self) -> PeerSetSubscription<N> {
         let (sender, receiver) = mpsc::unbounded_channel();
         if let Some(update) = self.latest_update() {
             sender.send_lossy(update);
@@ -291,11 +275,8 @@ impl<P: PublicKey> Tracker<P> {
 
 /// Configuration for the simulated network.
 pub struct Config {
-    /// Maximum size allowed for an application payload provided to a sender.
-    ///
-    /// The largest supported value is [`MAX_SIZE`].
-    ///
-    /// Providing a larger payload panics. Exchanged messages are larger due to framing overhead.
+    /// Maximum payload size, excluding the channel and peer identity.
+    /// A sender panics if the payload exceeds this limit.
     pub max_size: u32,
 
     /// Maximum number of distinct identities at one peer-set index.
@@ -304,9 +285,11 @@ pub struct Config {
     /// its own manager counts itself. The simulator panics if a set goes over the limit.
     pub max_peers_per_set: NonZeroUsize,
 
-    /// True if peers should disconnect upon being blocked. While production networking would
-    /// typically disconnect, for testing purposes it may be useful to keep peers connected,
-    /// allowing byzantine actors the ability to continue sending messages.
+    /// When enabled, a block discards messages still in flight in both directions after
+    /// delivering those already due. New messages are dropped while either peer blocks
+    /// the other. Link settings survive the block.
+    ///
+    /// Disable this to record blocks while allowing Byzantine peers to keep sending.
     pub disconnect_on_block: bool,
 
     /// The maximum number of peer sets each peer tracks (`tracked_peer_sets`). When a peer tracks
@@ -316,14 +299,11 @@ pub struct Config {
 }
 
 /// Implementation of a simulated network.
-pub struct Network<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> {
+pub struct Network<E: Spawner + Rng + Clock + Metrics, N: Array> {
     context: ContextCell<E>,
 
     // Maximum size of an application payload.
     max_size: u32,
-
-    // Maximum size of an internal message containing a channel identifier and payload.
-    max_frame_size: u32,
 
     // Maximum number of distinct identities in one peer set.
     max_peers_per_set: usize,
@@ -333,24 +313,20 @@ pub struct Network<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> 
     // to keep peers connected, allowing byzantine actors the ability to continue sending messages.
     disconnect_on_block: bool,
 
-    // Next socket address to assign to a new peer
-    // Incremented for each new peer
-    next_addr: SocketAddr,
+    // Control commands and peer messages share one queue.
+    ingress: mpsc::UnboundedReceiver<ingress::Message<N, E>>,
 
-    // Channel to receive messages from the oracle and peer sources.
-    ingress: mpsc::UnboundedReceiver<ingress::Message<P, E>>,
+    // Each registered channel sends through this queue.
+    ingress_sender: mpsc::UnboundedSender<ingress::Message<N, E>>,
 
-    // Sender for peer sources to subscribe through the main ingress path.
-    ingress_sender: mpsc::UnboundedSender<ingress::Message<P, E>>,
+    // The runtime owns links and all messages in flight.
+    transport: Transport<N>,
 
-    // A map from a pair of public keys (from, to) to a link between the two peers
-    links: HashMap<(P, P), Link>,
-
-    // A map from a public key to a peer
-    peers: BTreeMap<P, Peer<P>>,
+    // A map from a peer name to a peer
+    peers: BTreeMap<N, Peer<N>>,
 
     // Peer sets tracked through the network-wide manager. A new peer starts with a copy.
-    network_tracker: Tracker<P>,
+    network_tracker: Tracker<N>,
 
     // Maximum number of peer sets each tracker keeps.
     tracked_peer_sets: NonZeroUsize,
@@ -359,47 +335,31 @@ pub struct Network<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> 
     max_retained_peers: NonZeroUsize,
 
     // A map of peers blocking each other
-    blocks: BTreeSet<(P, P)>,
+    blocks: BTreeSet<(N, N)>,
 
-    // State of the transmitter
-    transmitter: transmitter::State<P>,
-
-    // Subscribers to the connectable peer list (used by PeerSource for LimitedSender)
-    peer_subscribers: Vec<(P, ring::Sender<Vec<P>>)>,
+    // Membership updates for each channel sender, excluding its own identity.
+    peer_subscribers: BTreeMap<(N, Channel), ring::Sender<Vec<N>>>,
 
     // Subscribers to the set of peers a given peer blocks (used by `Blocker::blocked`).
-    blocked_subscribers: Vec<(P, ring::Sender<Set<P>>)>,
+    blocked_subscribers: Vec<(N, ring::Sender<Set<N>>)>,
 
     // Metrics for received and sent messages
     received_messages: CounterFamily<metrics::Message>,
     sent_messages: CounterFamily<metrics::Message>,
 }
 
-impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> {
-    /// Create a new simulated network with a given runtime and configuration.
-    ///
-    /// Returns a tuple containing the network instance and the oracle that can
-    /// be used to modify the state of the network during context.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`Config::max_size`] exceeds [`MAX_SIZE`].
-    pub fn new(mut context: E, cfg: Config) -> (Self, Oracle<P, E>) {
+impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
+    /// Create a network and its control handle using the caller's clock and random source.
+    pub fn new(context: E, cfg: Config) -> (Self, Oracle<N, E>) {
         let (oracle_mailbox, oracle_receiver) = mpsc::unbounded_channel();
         let sent_messages = context.family("messages_sent", "messages sent");
         let received_messages = context.family("messages_received", "messages received");
-        let max_frame_size = cfg
-            .max_size
-            .checked_add(MAX_PAYLOAD_OVERHEAD)
-            .expect("maximum frame size overflow");
-        // Start with a pseudo-random IP address to assign sockets to for new peers
-        let next_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from_bits(context.next_u32())), 0);
+        let transport = Transport::new(context.current());
 
         (
             Self {
                 context: ContextCell::new(context),
                 max_size: cfg.max_size,
-                max_frame_size,
                 max_peers_per_set: cfg.max_peers_per_set.get(),
                 disconnect_on_block: cfg.disconnect_on_block,
                 tracked_peer_sets: cfg.tracked_peer_sets,
@@ -408,15 +368,13 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                     cfg.tracked_peer_sets,
                     0,
                 ),
-                next_addr,
                 ingress: oracle_receiver,
                 ingress_sender: oracle_mailbox.clone(),
-                links: HashMap::new(),
+                transport,
                 peers: BTreeMap::new(),
                 network_tracker: Tracker::new(),
                 blocks: BTreeSet::new(),
-                transmitter: transmitter::State::new(),
-                peer_subscribers: Vec::new(),
+                peer_subscribers: BTreeMap::new(),
                 blocked_subscribers: Vec::new(),
                 received_messages,
                 sent_messages,
@@ -429,9 +387,9 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
     ///
     /// This is a convenience for test setups that would otherwise call
     /// [`crate::Manager::track`] immediately after construction.
-    pub async fn new_with_peers<I>(context: E, cfg: Config, peers: I) -> (Self, Oracle<P, E>)
+    pub async fn new_with_peers<I>(context: E, cfg: Config, peers: I) -> (Self, Oracle<N, E>)
     where
-        I: IntoIterator<Item = P>,
+        I: IntoIterator<Item = N>,
     {
         Self::new_with_split_peers(context, cfg, peers, std::iter::empty()).await
     }
@@ -440,27 +398,26 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
     ///
     /// Peers are tracked at peer set ID `0` as [`TrackedPeers`], matching the most common test
     /// setup.
+    #[allow(clippy::unused_async)]
     pub async fn new_with_split_peers<I, J>(
         context: E,
         cfg: Config,
         primary: I,
         secondary: J,
-    ) -> (Self, Oracle<P, E>)
+    ) -> (Self, Oracle<N, E>)
     where
-        I: IntoIterator<Item = P>,
-        J: IntoIterator<Item = P>,
+        I: IntoIterator<Item = N>,
+        J: IntoIterator<Item = N>,
     {
         let (mut network, oracle) = Self::new(context, cfg);
-        network
-            .register_tracked_peer_set(
-                None,
-                0,
-                TrackedPeers::new(
-                    Set::from_iter_dedup(primary),
-                    Set::from_iter_dedup(secondary),
-                ),
-            )
-            .await;
+        network.register_tracked_peer_set(
+            None,
+            0,
+            TrackedPeers::new(
+                Set::from_iter_dedup(primary),
+                Set::from_iter_dedup(secondary),
+            ),
+        );
         (network, oracle)
     }
 
@@ -469,21 +426,21 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
     ///
     /// Returns whether the set was tracked. A set is rejected unless `id` is newer than every set
     /// already tracked for `owner`, or through the network-wide manager when there is no owner.
-    async fn register_tracked_peer_set(
+    fn register_tracked_peer_set(
         &mut self,
-        owner: Option<&P>,
+        owner: Option<&N>,
         id: u64,
-        peers: TrackedPeers<P>,
+        peers: TrackedPeers<Set<N>>,
     ) -> bool {
         // Reject an id that is not newer than every set already tracked.
-        if !self.tracker_mut(owner).await.accepts(id) {
+        if !self.tracker_mut(owner).accepts(id) {
             return false;
         }
 
         // Validate the peer set and create its peers.
         self.assert_peer_set_size(owner, &peers);
-        for public_key in peers.primary.iter().chain(peers.secondary.iter()) {
-            self.ensure_peer_exists(public_key).await;
+        for name in peers.primary.iter().chain(peers.secondary.iter()) {
+            self.ensure_peer_exists(name);
         }
 
         // Track the set for its owner. Without an owner, track it through the network-wide
@@ -496,17 +453,17 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 }
             }
         }
-        self.tracker_mut(owner).await.track(id, peers, limit);
+        self.tracker_mut(owner).track(id, peers, limit);
         true
     }
 
     /// The tracker of `owner`, or of the network-wide manager when there is no owner. Creates
     /// `owner` if it does not exist.
-    async fn tracker_mut(&mut self, owner: Option<&P>) -> &mut Tracker<P> {
+    fn tracker_mut(&mut self, owner: Option<&N>) -> &mut Tracker<N> {
         let Some(owner) = owner else {
             return &mut self.network_tracker;
         };
-        self.ensure_peer_exists(owner).await;
+        self.ensure_peer_exists(owner);
         &mut self
             .peers
             .get_mut(owner)
@@ -514,22 +471,20 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
             .tracker
     }
 
-    /// Returns whether `peer` tracks `other`.
-    fn tracks(&self, peer: &P, other: &P) -> bool {
-        self.peers
+    fn tracks(peers: &BTreeMap<N, Peer<N>>, peer: &N, other: &N) -> bool {
+        peers
             .get(peer)
             .is_some_and(|peer| peer.tracker.contains(other))
     }
 
-    /// Returns whether `origin` and `recipient` each track the other, as an authenticated network
-    /// requires to keep a connection.
-    fn is_connectable(&self, origin: &P, recipient: &P) -> bool {
-        self.tracks(origin, recipient) && self.tracks(recipient, origin)
+    /// Only peers that track each other can keep a connection.
+    fn is_connectable(peers: &BTreeMap<N, Peer<N>>, origin: &N, recipient: &N) -> bool {
+        Self::tracks(peers, origin, recipient) && Self::tracks(peers, recipient, origin)
     }
 
     /// Enforces the configured maximum over one peer set, counting `owner` when the set omits it,
     /// as an authenticated network counts its local identity.
-    fn assert_peer_set_size(&self, owner: Option<&P>, peers: &TrackedPeers<P>) {
+    fn assert_peer_set_size(&self, owner: Option<&N>, peers: &TrackedPeers<Set<N>>) {
         let peer_count = peer_set_size(peers.primary.iter(), peers.secondary.iter(), owner);
         assert!(
             peer_count <= self.max_peers_per_set,
@@ -538,46 +493,14 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
         );
     }
 
-    /// Returns (and increments) the next available socket address.
-    ///
-    /// The port number is incremented for each call, and the IP address is incremented if the port
-    /// number overflows.
-    fn get_next_socket(&mut self) -> SocketAddr {
-        let result = self.next_addr;
-
-        // Increment the port number, or the IP address if the port number overflows.
-        // Allows the ip address to overflow (wrapping).
-        match self.next_addr.port().checked_add(1) {
-            Some(port) => {
-                self.next_addr.set_port(port);
-            }
-            None => {
-                let ip = match self.next_addr.ip() {
-                    IpAddr::V4(ipv4) => ipv4,
-                    _ => unreachable!(),
-                };
-                let next_ip = Ipv4Addr::to_bits(ip).wrapping_add(1);
-                self.next_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from_bits(next_ip)), 0);
-            }
-        }
-
-        result
-    }
-
     /// Handle an ingress message.
     ///
     /// This method is called when a message is received from the oracle.
-    async fn handle_ingress(&mut self, message: ingress::Message<P, E>) {
-        // It is important to ensure that no failed receipt of a message will cause us to exit.
-        // This could happen if the caller drops the `Oracle` after updating the network topology.
-        // Thus, we create a helper function to send the result to the oracle and log any errors.
-        fn send_result<T: std::fmt::Debug>(
-            result: oneshot::Sender<Result<T, Error>>,
-            value: Result<T, Error>,
-        ) {
-            let success = value.is_ok();
-            if let Err(e) = result.send(value) {
-                error!(?e, "failed to send result to oracle (ok = {})", success);
+    fn handle_ingress(&mut self, message: ingress::Message<N, E>) {
+        // The command still takes effect if its caller drops the reply.
+        fn send_result<T: Debug>(result: oneshot::Sender<T>, value: T) {
+            if let Err(value) = result.send(value) {
+                error!(?value, "failed to send result to oracle");
             }
         }
 
@@ -587,33 +510,30 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 origin,
                 recipients,
                 message,
-                ..
+                priority,
             } => {
-                self.handle_task((channel, origin, recipients, message));
+                self.send(channel, origin, recipients, message, priority);
             }
             ingress::Message::Track { owner, id, peers } => {
-                // Broadcast updated tracked membership to SubscribePeers subscribers.
-                if self
-                    .register_tracked_peer_set(owner.as_ref(), id, peers)
-                    .await
-                {
+                if self.register_tracked_peer_set(owner.as_ref(), id, peers) {
+                    self.disconnect_untracked(owner.as_ref());
                     self.broadcast_peer_list();
                 }
             }
             ingress::Message::ResetPeerSets { owner } => {
-                // Dropping the peer's tracker ends its subscriptions. Broadcast updated tracked
-                // membership to SubscribePeers subscribers.
-                *self.tracker_mut(Some(&owner)).await = Tracker::new();
+                // Dropping the tracker closes its peer-set subscriptions.
+                *self.tracker_mut(Some(&owner)) = Tracker::new();
+                self.disconnect_untracked(Some(&owner));
                 self.broadcast_peer_list();
             }
             ingress::Message::Register {
                 channel,
-                public_key,
+                name,
                 quota,
                 result,
             } => {
                 // If peer does not exist, then create it.
-                self.ensure_peer_exists(&public_key).await;
+                self.ensure_peer_exists(&name);
 
                 // Report the capacity an authenticated network would give this channel.
                 let capacity = self
@@ -628,103 +548,99 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                     .context
                     .child("rate_limiter")
                     .with_attribute("channel", channel)
-                    .with_attribute("peer", &public_key);
+                    .with_attribute("peer", &name);
 
-                // Create a sender that allows sending messages to the network for a certain channel
-                let (sender, guard) = Sender::new(
-                    public_key.clone(),
+                // The initial snapshot is available even to a caller woken by the reply.
+                let (sender, guard, updates) = Sender::new(
+                    name.clone(),
                     channel,
                     self.max_size,
                     self.ingress_sender.clone(),
-                    self.connected_peers_for(&public_key),
+                    self.connected_peers_for(&name),
                     clock,
                     quota,
                 );
 
-                // Create a receiver that allows receiving messages from the network for a certain channel
-                let peer = self.peers.get_mut(&public_key).unwrap();
-                let receiver = match peer.register(channel, guard).await {
-                    Ok(receiver) => Receiver { receiver, capacity },
-                    Err(err) => return send_result(result, Err(err)),
-                };
+                // Replacing the registration invalidates the old sender and closes its inbox.
+                let peer = self.peers.get_mut(&name).unwrap();
+                let (tx, receiver) = mpsc::unbounded_channel();
+                if peer.mailboxes.insert(channel, (guard, tx)).is_some() {
+                    warn!(?name, ?channel, "overwriting existing channel");
+                }
+                let receiver = Receiver { receiver, capacity };
+                send_result(result, (sender, receiver));
 
-                send_result(result, Ok((sender, receiver)))
+                // Replacement revokes the previous sender even when the new reply is
+                // canceled. Install the new subscription before the next command.
+                let key = (name, channel);
+                if updates.is_closed() {
+                    self.peer_subscribers.remove(&key);
+                } else {
+                    self.peer_subscribers.insert(key, updates);
+                }
             }
             ingress::Message::PeerSet {
                 owner,
                 id,
                 response,
             } => {
-                let _ = response.send(self.tracker_mut(owner.as_ref()).await.peer_set(id));
+                let _ = response.send(self.tracker_mut(owner.as_ref()).peer_set(id));
             }
             ingress::Message::Subscribe { owner, response } => {
-                let _ = response.send(self.tracker_mut(owner.as_ref()).await.subscribe());
-            }
-            ingress::Message::SubscribePeers { exclude, sender } => {
-                self.subscribe_connected(exclude, sender);
+                let _ = response.send(self.tracker_mut(owner.as_ref()).subscribe());
             }
             ingress::Message::LimitBandwidth {
-                public_key,
+                name,
                 egress_cap,
                 ingress_cap,
                 result,
             } => {
-                // If peer does not exist, then create it.
-                self.ensure_peer_exists(&public_key).await;
-
-                // Update bandwidth limits
-                let now = self.context.current();
-                let completions = self
-                    .transmitter
-                    .limit(now, &public_key, egress_cap, ingress_cap);
-                self.process_completions(completions);
+                self.transport
+                    .limit_bandwidth(&name, egress_cap, ingress_cap);
 
                 // Notify the caller that the bandwidth update has been applied
+                let _ = result.send(());
+            }
+            ingress::Message::LimitBacklog {
+                name,
+                messages,
+                result,
+            } => {
+                self.transport.limit_backlog(&name, messages);
                 let _ = result.send(());
             }
             ingress::Message::AddLink {
                 sender,
                 receiver,
-                sampler,
-                success_rate,
+                config,
                 result,
             } => {
-                // If sender or receiver does not exist, then create it.
-                self.ensure_peer_exists(&sender).await;
-                let receiver_socket = self.ensure_peer_exists(&receiver).await;
-
-                // Require link to not already exist
-                let key = (sender.clone(), receiver.clone());
-                if self.links.contains_key(&key) {
-                    return send_result(result, Err(Error::LinkExists));
-                }
-
-                let link = Link::new(
-                    self.context.as_mut(),
-                    sender,
-                    receiver,
-                    receiver_socket,
-                    sampler,
-                    success_rate,
-                    self.max_frame_size,
-                    self.received_messages.clone(),
-                );
-                self.links.insert(key, link);
-                send_result(result, Ok(()))
+                let added = self.transport.add_link(sender, receiver, config);
+                send_result(result, added.then_some(()).ok_or(Error::LinkExists))
+            }
+            ingress::Message::UpdateLink {
+                sender,
+                receiver,
+                config,
+                result,
+            } => {
+                let updated = self.transport.update_link(sender, receiver, config);
+                send_result(result, updated.then_some(()).ok_or(Error::LinkMissing))
             }
             ingress::Message::RemoveLink {
                 sender,
                 receiver,
                 result,
             } => {
-                match self.links.remove(&(sender, receiver)) {
-                    Some(_) => (),
-                    None => return send_result(result, Err(Error::LinkMissing)),
-                }
-                send_result(result, Ok(()))
+                let removed = self.transport.remove_link(sender, receiver);
+                send_result(result, removed.then_some(()).ok_or(Error::LinkMissing))
             }
             ingress::Message::Block { from, to } => {
-                if self.blocks.insert((from.clone(), to)) {
+                if self.blocks.insert((from.clone(), to.clone())) {
+                    if self.disconnect_on_block {
+                        self.transport.disconnect(&from, &to);
+                        self.transport.disconnect(&to, &from);
+                    }
                     self.notify_blocked(&from);
                 }
             }
@@ -732,10 +648,10 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 if self.blocks.remove(&(from.clone(), to)) {
                     self.notify_blocked(&from);
                 }
-                send_result(result, Ok(()));
+                send_result(result, ());
             }
             ingress::Message::Blocked { result } => {
-                send_result(result, Ok(self.blocks.iter().cloned().collect()))
+                send_result(result, self.blocks.iter().cloned().collect())
             }
             ingress::Message::SubscribeBlocked { from, sender } => {
                 if sender.send_lossy(self.blocked_by(&from)) {
@@ -745,41 +661,24 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
         }
     }
 
-    /// Ensure a peer exists, creating it if necessary. A new peer starts with the peer sets
-    /// tracked through the network-wide manager.
-    ///
-    /// Returns the socket address of the peer.
-    async fn ensure_peer_exists(&mut self, public_key: &P) -> SocketAddr {
-        if !self.peers.contains_key(public_key) {
-            // Create peer
-            let socket = self.get_next_socket();
-            let peer = Peer::new(
-                self.context.child("peer"),
-                public_key.clone(),
-                socket,
-                self.max_frame_size,
-                self.network_tracker.fork(),
-            )
-            .await;
-
-            // Once ready, add to peers
-            self.peers.insert(public_key.clone(), peer);
-
-            socket
-        } else {
-            self.peers.get(public_key).unwrap().socket
-        }
+    /// Every pending send passed the membership check at admission. End both directions
+    /// as soon as one peer stops tracking the other.
+    fn disconnect_untracked(&mut self, owner: Option<&N>) {
+        self.transport.disconnect_where(|origin, recipient| {
+            owner.is_none_or(|peer| origin == peer || recipient == peer)
+                && !Self::is_connectable(&self.peers, origin, recipient)
+        });
     }
 
-    fn subscribe_connected(&mut self, exclude: P, sender: ring::Sender<Vec<P>>) {
-        let peers = self.connected_peers_for(&exclude);
-        if sender.send_lossy(peers) {
-            self.peer_subscribers.push((exclude, sender));
-        }
+    fn ensure_peer_exists(&mut self, name: &N) {
+        self.peers.entry(name.clone()).or_insert_with(|| Peer {
+            tracker: self.network_tracker.fork(),
+            mailboxes: BTreeMap::new(),
+        });
     }
 
     /// Returns the peers that `from` currently blocks.
-    fn blocked_by(&self, from: &P) -> Set<P> {
+    fn blocked_by(&self, from: &N) -> Set<N> {
         Set::from_iter_dedup(
             self.blocks
                 .iter()
@@ -790,7 +689,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
 
     /// Send the set of peers `from` blocks to its blocked-set subscribers, dropping
     /// subscribers that have gone away.
-    fn notify_blocked(&mut self, from: &P) {
+    fn notify_blocked(&mut self, from: &N) {
         let blocked = self.blocked_by(from);
         self.blocked_subscribers.retain(|(subscriber, sender)| {
             subscriber != from || sender.send_lossy(blocked.clone())
@@ -799,77 +698,93 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
 
     /// Broadcast updated peer list to all connected peer subscribers.
     ///
-    /// This runs when tracked membership changes ([`ingress::Message::Track`] or
-    /// [`ingress::Message::ResetPeerSets`]), not when peers are first discovered via register,
-    /// links, or bandwidth limits.
+    /// Notify subscribers when a tracker accepts a new set or resets its membership.
     ///
     /// Subscribers whose receivers have been dropped are removed to prevent
     /// memory leaks.
     fn broadcast_peer_list(&mut self) {
         let mut subscribers = std::mem::take(&mut self.peer_subscribers);
-        subscribers.retain(|(exclude, subscriber)| {
+        subscribers.retain(|(exclude, _), subscriber| {
             subscriber.send_lossy(self.connected_peers_for(exclude))
         });
         self.peer_subscribers = subscribers;
     }
 
-    /// Peers used when expanding [`Recipients::All`] for a sender.
-    fn connected_peers_for(&self, sender: &P) -> Vec<P> {
+    /// Peers available for broadcasts from a sender.
+    fn connected_peers_for(&self, sender: &N) -> Vec<N> {
         self.peers
             .get(sender)
             .into_iter()
             .flat_map(|peer| peer.tracker.peers())
-            .filter(|peer| *peer != sender && self.tracks(peer, sender))
+            .filter(|peer| *peer != sender && Self::tracks(&self.peers, peer, sender))
             .cloned()
             .collect()
     }
 
-    /// Process completions from the transmitter.
-    fn process_completions(&mut self, completions: Vec<Completion<P>>) {
-        for completion in completions {
-            // If there is no message to deliver, then skip
-            let Some(deliver_at) = completion.deliver_at else {
-                trace!(
-                    origin = ?completion.origin,
-                    recipient = ?completion.recipient,
-                    "message dropped before delivery",
-                );
-                continue;
-            };
-
-            // Send message to link
-            let key = (completion.origin.clone(), completion.recipient.clone());
-            let Some(link) = self.links.get_mut(&key) else {
-                // This can happen if the link is removed before the message is delivered
-                trace!(
-                    origin = ?completion.origin,
-                    recipient = ?completion.recipient,
-                    "missing link for completion",
-                );
-                continue;
-            };
-            if let Err(err) = link.send(completion.channel, completion.message, deliver_at) {
-                error!(?err, "failed to send");
+    /// Route all due messages before applying the next control or send.
+    fn advance(&mut self, now: SystemTime) {
+        for event in self.transport.advance(now) {
+            match event {
+                Event::Sent {
+                    origin,
+                    recipient,
+                    tag,
+                } => {
+                    self.sent_messages
+                        .get_or_create(&metrics::Message::new(&origin, &recipient, tag))
+                        .inc();
+                }
+                Event::Received {
+                    origin,
+                    recipient,
+                    tag,
+                    message,
+                } => {
+                    self.received_messages
+                        .get_or_create(&metrics::Message::new(&origin, &recipient, tag))
+                        .inc();
+                    let peer = self
+                        .peers
+                        .get(&recipient)
+                        .expect("admitted recipients remain in the peer map");
+                    let Some((_, tx)) = peer.mailboxes.get(&tag) else {
+                        trace!(
+                            ?recipient,
+                            channel = tag,
+                            reason = "missing channel",
+                            "dropping message"
+                        );
+                        continue;
+                    };
+                    if let Err(err) = tx.send((origin, message)) {
+                        debug!(?err, "failed to send message to mailbox");
+                    }
+                }
             }
         }
     }
 
-    /// Handle a task.
-    ///
-    /// This method is called when a task is received from the sender, which can come from
-    /// any peer in the network.
-    fn handle_task(&mut self, task: Task<P>) {
-        let (channel, origin, recipients, message) = task;
-
+    fn send(
+        &mut self,
+        channel: Channel,
+        origin: N,
+        recipients: Recipients<N>,
+        message: IoBuf,
+        priority: bool,
+    ) {
         // Collect recipients
         let recipients = match recipients {
             Recipients::All => self.connected_peers_for(&origin),
+            Recipients::AllBut(excluded) => {
+                let mut peers = self.connected_peers_for(&origin);
+                peers.retain(|peer| *peer != excluded);
+                peers
+            }
             Recipients::Some(keys) => keys,
             Recipients::One(key) => vec![key],
         };
 
         // Send to all recipients
-        let now = self.context.current();
         for recipient in recipients {
             // Skip self
             if recipient == origin {
@@ -877,7 +792,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 continue;
             }
 
-            if !self.is_connectable(&origin, &recipient) {
+            if !Self::is_connectable(&self.peers, &origin, &recipient) {
                 trace!(
                     ?origin,
                     ?recipient,
@@ -897,188 +812,107 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 continue;
             }
 
-            // Determine if there is a link between the origin and recipient
-            let Some(link) = self.links.get_mut(&o_r) else {
-                trace!(?origin, ?recipient, reason = "no link", "dropping message");
-                continue;
-            };
-
-            // Note: Rate limiting is handled by the Sender before messages reach here.
-            // The Sender filters recipients via LimitedSender::check() or in Sender::send().
-
-            // Record sent message as soon as we determine there is a link with recipient (approximates
-            // having an open connection)
-            self.sent_messages
-                .get_or_create(&metrics::Message::new(&origin, &recipient, channel))
-                .inc();
-
-            // Sample latency
-            let latency = Duration::from_millis(link.sampler.sample(self.context.as_mut()) as u64);
-
-            // Determine if the message should be delivered
-            let should_deliver = link.success_rate.sample(self.context.as_mut());
-
-            // Enqueue message for delivery
-            let completions = self.transmitter.enqueue(
-                now,
+            self.transport.send(
+                self.context.as_mut(),
                 origin.clone(),
                 recipient,
                 channel,
                 message.clone(),
-                latency,
-                should_deliver,
+                priority,
             );
-            self.process_completions(completions);
         }
     }
 
-    fn queue_task(
-        high: &mut VecDeque<Task<P>>,
-        low: &mut VecDeque<Task<P>>,
-        task: Task<P>,
-        priority: bool,
-    ) {
-        if priority {
-            high.push_back(task);
-        } else {
-            low.push_back(task);
-        }
-    }
-
-    fn handle_tasks(&mut self, high: &mut VecDeque<Task<P>>, low: &mut VecDeque<Task<P>>) {
-        while let Some(task) = high.pop_front() {
-            self.handle_task(task);
-        }
-        while let Some(task) = low.pop_front() {
-            self.handle_task(task);
-        }
-    }
-
-    async fn handle_ordered_ingress(
-        &mut self,
-        mut message: ingress::Message<P, E>,
-        high: &mut VecDeque<Task<P>>,
-        low: &mut VecDeque<Task<P>>,
-    ) {
-        loop {
-            match message {
-                ingress::Message::Send {
-                    channel,
-                    origin,
-                    recipients,
-                    message,
-                    priority,
-                } => {
-                    Self::queue_task(high, low, (channel, origin, recipients, message), priority);
-                }
-                message => {
-                    self.handle_tasks(high, low);
-                    self.handle_ingress(message).await;
-                    return;
-                }
-            }
-
-            message = match self.ingress.try_recv() {
-                Ok(message) => message,
-                Err(_) => {
-                    self.handle_tasks(high, low);
-                    return;
-                }
-            };
-        }
-    }
-
-    /// Run the simulated network.
-    ///
-    /// It is not necessary to invoke this method before modifying the network topology, however,
-    /// no messages will be sent until this method is called.
+    /// Start handling control requests and routing messages between peers.
     pub fn start(mut self) -> Handle<()> {
         spawn_cell!(self.context, self.run())
     }
 
     async fn run(mut self) {
-        let mut high = VecDeque::new();
-        let mut low = VecDeque::new();
+        // Closing an inbox can call its receiver's waker. Let a failed poll unwind
+        // before closing the inboxes so a callback panic cannot abort the process.
+        if let Err(failure) = AssertUnwindSafe(self.route()).catch_unwind().await {
+            // Release any handles owned by a callback's panic payload. If its
+            // destructor panics, the next payload could have the same destructor.
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(self)))
+                && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+            {
+                std::mem::forget(nested);
+            }
+            resume_unwind(failure);
+        }
+    }
+
+    async fn route(&mut self) {
+        let mut remaining = 0;
+
+        // A canceled deterministic sleep can still wake its task. Keep earlier
+        // deadlines on top so fast arrivals can reuse a displaced slow alarm.
+        //
+        //   slow pending       [10 s]
+        //   fast admitted      [10 s, 10 ms] <- poll
+        //   fast delivered     [10 s]        <- resume
+        let mut alarms = Vec::new();
         select_loop! {
             self.context,
-            on_start => {
-                let tick = match self.transmitter.next() {
-                    Some(when) => Either::Left(self.context.sleep_until(when)),
-                    None => Either::Right(future::pending()),
-                };
-            },
             on_stopped => {},
-            _ = tick => {
-                let now = self.context.current();
-                let completions = self.transmitter.advance(now);
-                self.process_completions(completions);
-            },
             Some(message) = self.ingress.recv() else break => {
-                self.handle_ordered_ingress(message, &mut high, &mut low)
-                    .await;
+                // A reply can synchronously enqueue another request. Process the
+                // commands already waiting together, then give other tasks a turn.
+                remaining = if remaining == 0 {
+                    self.ingress.len()
+                } else {
+                    remaining - 1
+                };
+
+                // Settle the previous topology, then drain immediate events before
+                // deciding whether the next alarm has changed.
+                let now = self.context.current();
+                self.advance(now);
+                self.handle_ingress(message);
+                self.advance(now);
+                if remaining == 0 && !self.ingress.is_empty() {
+                    reschedule().await;
+                }
+            },
+            // A queued command can replace the deadline. The command path already settles
+            // due traffic, so only arm a timer when the router needs to wait.
+            _ = async {
+                let next = self.transport.next_event();
+                while alarms.last().is_some_and(|(at, _)| next.is_none_or(|when| *at < when)) {
+                    alarms.pop();
+                }
+                if let Some(when) = next && alarms.last().is_none_or(|(at, _)| *at != when) {
+                    // Cuts and rate changes can supersede saved timers. Bound the cache by
+                    // one arrival per directed pair plus the next transmission.
+                    let n = self.peers.len();
+                    alarms.truncate(n.saturating_mul(n.saturating_sub(1)));
+                    alarms.push((when, Box::pin(self.context.sleep_until(when))));
+                }
+                match alarms.last_mut() {
+                    Some((_, tick)) => tick.await,
+                    None => future::pending().await,
+                }
+            } => {
+                alarms.pop();
+                self.advance(self.context.current());
             },
         }
-    }
-}
-
-/// Provides known peers from the simulated network.
-///
-/// This is derived from tracked peer sets and is not a liveness signal.
-pub struct ConnectedPeerProvider<P: PublicKey, E: Clock> {
-    me: P,
-    ingress: mpsc::UnboundedSender<ingress::Message<P, E>>,
-    peers: Vec<P>,
-}
-
-impl<P: PublicKey, E: Clock> Clone for ConnectedPeerProvider<P, E> {
-    fn clone(&self) -> Self {
-        Self {
-            me: self.me.clone(),
-            ingress: self.ingress.clone(),
-            peers: self.peers.clone(),
-        }
-    }
-}
-
-impl<P: PublicKey, E: Clock> ConnectedPeerProvider<P, E> {
-    const fn new(
-        me: P,
-        ingress: mpsc::UnboundedSender<ingress::Message<P, E>>,
-        peers: Vec<P>,
-    ) -> Self {
-        Self { me, ingress, peers }
-    }
-}
-
-impl<P: PublicKey, E: Clock> Connected for ConnectedPeerProvider<P, E> {
-    type PublicKey = P;
-
-    fn peers(&self) -> Vec<Self::PublicKey> {
-        self.peers.clone()
-    }
-
-    fn subscribe(&self) -> ring::Receiver<Vec<Self::PublicKey>> {
-        let (sender, receiver) = ring::channel(NZUsize!(1));
-        let _ = self.ingress.send_lossy(ingress::Message::SubscribePeers {
-            exclude: self.me.clone(),
-            sender,
-        });
-        receiver
     }
 }
 
 /// Implementation of a [crate::Sender] for the simulated network without rate limiting.
 ///
 /// This is the inner sender used by [`Sender`] which wraps it with rate limiting.
-pub struct UnlimitedSender<P: PublicKey, E: Clock> {
-    me: P,
+pub struct UnlimitedSender<N: Array, E: Clock> {
+    me: N,
     channel: Channel,
     max_size: u32,
-    sender: mpsc::UnboundedSender<ingress::Message<P, E>>,
+    sender: mpsc::UnboundedSender<ingress::Message<N, E>>,
     active: Arc<AtomicBool>,
 }
 
-impl<P: PublicKey, E: Clock> Clone for UnlimitedSender<P, E> {
+impl<N: Array, E: Clock> Clone for UnlimitedSender<N, E> {
     fn clone(&self) -> Self {
         Self {
             me: self.me.clone(),
@@ -1090,12 +924,12 @@ impl<P: PublicKey, E: Clock> Clone for UnlimitedSender<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> crate::UnlimitedSender for UnlimitedSender<P, E> {
-    type PublicKey = P;
+impl<N: Array, E: Clock> crate::UnlimitedSender for UnlimitedSender<N, E> {
+    type Name = N;
 
     fn send(
         &mut self,
-        recipients: Recipients<P>,
+        recipients: Recipients<N>,
         message: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> Unreliable<Feedback> {
@@ -1132,11 +966,11 @@ impl<P: PublicKey, E: Clock> crate::UnlimitedSender for UnlimitedSender<P, E> {
 ///
 /// Also implements [crate::LimitedSender] to support rate-limit checking
 /// before sending messages.
-pub struct Sender<P: PublicKey, E: Clock> {
-    limited_sender: LimitedSender<E, UnlimitedSender<P, E>, ConnectedPeerProvider<P, E>>,
+pub struct Sender<N: Array, E: Clock> {
+    limited_sender: LimitedSender<E, UnlimitedSender<N, E>, ()>,
 }
 
-impl<P: PublicKey, E: Clock> Clone for Sender<P, E> {
+impl<N: Array, E: Clock> Clone for Sender<N, E> {
     fn clone(&self) -> Self {
         Self {
             limited_sender: self.limited_sender.clone(),
@@ -1144,41 +978,55 @@ impl<P: PublicKey, E: Clock> Clone for Sender<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> Debug for Sender<P, E> {
+impl<N: Array, E: Clock> Debug for Sender<N, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sender").finish_non_exhaustive()
     }
 }
 
-impl<P: PublicKey, E: Clock> Sender<P, E> {
+impl<N: Array, E: Clock> Sender<N, E> {
     fn new(
-        me: P,
+        me: N,
         channel: Channel,
         max_size: u32,
-        ingress: mpsc::UnboundedSender<ingress::Message<P, E>>,
-        connected_peers: Vec<P>,
+        ingress: mpsc::UnboundedSender<ingress::Message<N, E>>,
+        connected_peers: Vec<N>,
         clock: E,
         quota: Quota,
-    ) -> (Self, RegistrationGuard) {
+    ) -> (Self, RegistrationGuard, ring::Sender<Vec<N>>) {
         let active = Arc::new(AtomicBool::new(true));
         let unlimited_sender = UnlimitedSender {
-            me: me.clone(),
+            me,
             channel,
             max_size,
-            sender: ingress.clone(),
+            sender: ingress,
             active: active.clone(),
         };
-        let peer_source = ConnectedPeerProvider::new(me, ingress, connected_peers);
-        let limited_sender = LimitedSender::new(unlimited_sender, quota, clock, peer_source);
+        let (updates, subscription) = ring::channel(NZUsize!(1));
+        let limited_sender = LimitedSender::with_subscription(
+            unlimited_sender,
+            quota,
+            clock,
+            (),
+            connected_peers,
+            subscription,
+        );
 
-        (Self { limited_sender }, RegistrationGuard { active })
+        (
+            Self { limited_sender },
+            RegistrationGuard { active },
+            updates,
+        )
     }
 
     /// Split this [Sender] into a [SplitOrigin::Primary] and [SplitOrigin::Secondary] sender.
-    pub fn split_with<F: SplitForwarder<P>>(
+    ///
+    /// The two halves share quota. Each check reserves the eligible recipients before the
+    /// forwarder sees the message. The forwarder can drop any of those deliveries.
+    pub fn split_with<F: SplitForwarder<N>>(
         self,
         forwarder: F,
-    ) -> (SplitSender<P, E, F>, SplitSender<P, E, F>) {
+    ) -> (SplitSender<N, E, F>, SplitSender<N, E, F>) {
         (
             SplitSender {
                 replica: SplitOrigin::Primary,
@@ -1194,29 +1042,29 @@ impl<P: PublicKey, E: Clock> Sender<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> crate::LimitedSender for Sender<P, E> {
-    type PublicKey = P;
+impl<N: Array, E: Clock> crate::LimitedSender for Sender<N, E> {
+    type Name = N;
     type Checked<'a>
-        = crate::utils::limited::CheckedSender<'a, UnlimitedSender<P, E>>
+        = crate::utils::limited::CheckedSender<'a, UnlimitedSender<N, E>>
     where
         Self: 'a;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.limited_sender.check(recipients)
     }
 }
 
 /// A sender that routes recipients per message via a user-provided function.
-pub struct SplitSender<P: PublicKey, E: Clock, F: SplitForwarder<P>> {
+pub struct SplitSender<N: Array, E: Clock, F: SplitForwarder<N>> {
     replica: SplitOrigin,
-    inner: Sender<P, E>,
+    inner: Sender<N, E>,
     forwarder: F,
 }
 
-impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> Clone for SplitSender<P, E, F> {
+impl<N: Array, E: Clock, F: SplitForwarder<N>> Clone for SplitSender<N, E, F> {
     fn clone(&self) -> Self {
         Self {
             replica: self.replica,
@@ -1226,7 +1074,7 @@ impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> Clone for SplitSender<P, E, F
     }
 }
 
-impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> std::fmt::Debug for SplitSender<P, E, F> {
+impl<N: Array, E: Clock, F: SplitForwarder<N>> std::fmt::Debug for SplitSender<N, E, F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SplitSender")
             .field("replica", &self.replica)
@@ -1235,13 +1083,13 @@ impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> std::fmt::Debug for SplitSend
     }
 }
 
-impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::LimitedSender for SplitSender<P, E, F> {
-    type PublicKey = P;
-    type Checked<'a> = SplitCheckedSender<'a, P, E, F>;
+impl<N: Array, E: Clock, F: SplitForwarder<N>> crate::LimitedSender for SplitSender<N, E, F> {
+    type Name = N;
+    type Checked<'a> = SplitCheckedSender<'a, N, E, F>;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         Ok(SplitCheckedSender {
             // Perform a rate limit check with the entire set of original recipients although
@@ -1258,19 +1106,19 @@ impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::LimitedSender for Spli
 ///
 /// This is necessary because [`SplitForwarder`] may examine message content to determine
 /// routing, but the message is not available at [`LimitedSender::check`] time.
-pub struct SplitCheckedSender<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> {
-    checked: LimitedCheckedSender<'a, UnlimitedSender<P, E>>,
+pub struct SplitCheckedSender<'a, N: Array, E: Clock, F: SplitForwarder<N>> {
+    checked: LimitedCheckedSender<'a, UnlimitedSender<N, E>>,
     replica: SplitOrigin,
     forwarder: F,
-    recipients: Recipients<P>,
+    recipients: Recipients<N>,
 }
 
-impl<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::CheckedSender
-    for SplitCheckedSender<'a, P, E, F>
+impl<'a, N: Array, E: Clock, F: SplitForwarder<N>> crate::CheckedSender
+    for SplitCheckedSender<'a, N, E, F>
 {
-    type PublicKey = P;
+    type Name = N;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         crate::CheckedSender::recipients(&self.checked)
     }
 
@@ -1283,37 +1131,28 @@ impl<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::CheckedSender
             return Unreliable::Rejected;
         };
 
-        // Extract the inner sender and send directly with the new recipients
-        //
-        // While SplitForwarder does not enforce any relationship between the original recipients
-        // and the new recipients, it is typically some subset of the original recipients. This
-        // means we may over-rate limit some recipients (who are never actually sent a message here) but
-        // we prefer this to not providing feedback at all (we would have to skip check entirely).
-        self.checked
-            .into_inner()
-            .send(recipients, message, priority)
+        // Expanding a broadcast again could include peers excluded by the check.
+        let Some(checked) = self.checked.restrict(&recipients) else {
+            return Unreliable::Rejected;
+        };
+        checked.send(message, priority)
     }
 }
 
-type MessageReceiver<P> = mpsc::UnboundedReceiver<NetworkMessage<P>>;
-type ChannelRegistration<P> = (
-    Channel,
-    RegistrationGuard,
-    oneshot::Sender<MessageReceiver<P>>,
-);
+type MessageReceiver<N> = mpsc::UnboundedReceiver<NetworkMessage<N>>;
 
 /// Implementation of a [crate::Receiver] for the simulated network.
 #[derive(Debug)]
-pub struct Receiver<P: PublicKey> {
-    receiver: MessageReceiver<P>,
+pub struct Receiver<N: Array> {
+    receiver: MessageReceiver<N>,
     capacity: NonZeroUsize,
 }
 
-impl<P: PublicKey> crate::Receiver for Receiver<P> {
+impl<N: Array> crate::Receiver for Receiver<N> {
     type Error = Error;
-    type PublicKey = P;
+    type Name = N;
 
-    async fn recv(&mut self) -> Result<NetworkMessage<Self::PublicKey>, Error> {
+    async fn recv(&mut self) -> Result<NetworkMessage<Self::Name>, Error> {
         self.receiver.recv().await.ok_or(Error::NetworkClosed)
     }
 
@@ -1322,9 +1161,9 @@ impl<P: PublicKey> crate::Receiver for Receiver<P> {
     }
 }
 
-impl<P: PublicKey> Receiver<P> {
+impl<N: Array> Receiver<N> {
     /// Split this [Receiver] into a [SplitTarget::Primary] and [SplitTarget::Secondary] receiver.
-    pub fn split_with<E: Spawner, R: SplitRouter<P>>(
+    pub fn split_with<E: Spawner, R: SplitRouter<N>>(
         mut self,
         context: E,
         router: R,
@@ -1378,227 +1217,10 @@ impl<P: PublicKey> Receiver<P> {
     }
 }
 
-/// A peer in the simulated network.
-///
-/// The peer can register channels, which allows it to receive messages sent to the channel from other peers.
-struct Peer<P: PublicKey> {
-    // Socket address that the peer is listening on
-    socket: SocketAddr,
-
-    // Control to register new channels
-    control: mpsc::UnboundedSender<ChannelRegistration<P>>,
-
-    // Peer sets that the peer tracks
-    tracker: Tracker<P>,
-}
-
-impl<P: PublicKey> Peer<P> {
-    /// Create and return a new peer.
-    ///
-    /// The peer will listen for incoming connections on the given `socket` address.
-    /// `max_frame_size` is the maximum size of an internal framed message.
-    /// `tracker` holds the peer sets that the peer starts with.
-    async fn new<E: Spawner + RNetwork + Metrics + Clock>(
-        context: E,
-        public_key: P,
-        socket: SocketAddr,
-        max_frame_size: u32,
-        tracker: Tracker<P>,
-    ) -> Self {
-        // The control is used to register channels.
-        let (control_sender, mut control_receiver): (
-            mpsc::UnboundedSender<ChannelRegistration<P>>,
-            _,
-        ) = mpsc::unbounded_channel();
-
-        // Whenever a message is received from a peer, it is placed in the inbox.
-        // The router polls the inbox and forwards the message to the appropriate mailbox.
-        let (inbox_sender, mut inbox_receiver) = mpsc::unbounded_channel();
-
-        // Spawn router
-        context.child("router").spawn(|context| async move {
-            // Map of channels to mailboxes (senders to particular channels)
-            let mut mailboxes = HashMap::new();
-
-            // Continually listen for control messages and outbound messages
-            select_loop! {
-                context,
-                on_stopped => {},
-                // Listen for control messages, which are used to register channels
-                Some((channel, guard, result_tx)) = control_receiver.recv() else break => {
-                    // Register channel
-                    let (receiver_tx, receiver_rx) = mpsc::unbounded_channel();
-                    if mailboxes.insert(channel, (receiver_tx, guard)).is_some() {
-                        warn!(?public_key, ?channel, "overwriting existing channel");
-                    }
-                    result_tx.send(receiver_rx).unwrap();
-                },
-
-                // Listen for messages from the inbox, which are forwarded to the appropriate mailbox
-                Some((channel, message)) = inbox_receiver.recv() else break => {
-                    // Send message to mailbox
-                    match mailboxes.get_mut(&channel) {
-                        Some((receiver_tx, _)) => {
-                            if let Err(err) = receiver_tx.send(message) {
-                                debug!(?err, "failed to send message to mailbox");
-                            }
-                        }
-                        None => {
-                            trace!(
-                                recipient = ?public_key,
-                                channel,
-                                reason = "missing channel",
-                                "dropping message",
-                            );
-                        }
-                    }
-                },
-            }
-        });
-
-        // Spawn a task that accepts new connections and spawns a task for each connection
-        let (ready_tx, ready_rx) = oneshot::channel();
-        context.child("listener").spawn(move |context| async move {
-            // Initialize listener
-            let mut listener = context.bind(socket).await.unwrap();
-            let _ = ready_tx.send(());
-
-            // Continually accept new connections
-            while let Ok((_, _, mut stream)) = listener.accept().await {
-                // New connection accepted. Spawn a task for this connection
-                context.child("receiver").spawn({
-                    let inbox_sender = inbox_sender.clone();
-                    move |_| async move {
-                        // Receive dialer's public key as a handshake
-                        let dialer = match recv_frame(&mut stream, max_frame_size).await {
-                            Ok(data) => data,
-                            Err(_) => {
-                                error!("failed to receive public key from dialer");
-                                return;
-                            }
-                        };
-                        let Ok(dialer) = P::decode(dialer.coalesce()) else {
-                            error!("received public key is invalid");
-                            return;
-                        };
-
-                        // Continually receive messages from the dialer and send them to the inbox
-                        while let Ok(data) = recv_frame(&mut stream, max_frame_size).await {
-                            let data = data.coalesce();
-                            let channel = Channel::from_be_bytes(
-                                data.as_ref()[..Channel::SIZE].try_into().unwrap(),
-                            );
-                            let message = data.slice(Channel::SIZE..);
-                            if let Err(err) =
-                                inbox_sender.send((channel, (dialer.clone(), message)))
-                            {
-                                debug!(?err, "failed to send message to mailbox");
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        // Wait for listener to start before returning
-        let _ = ready_rx.await;
-
-        // Return peer
-        Self {
-            socket,
-            control: control_sender,
-            tracker,
-        }
-    }
-
-    /// Register a channel with the peer.
-    ///
-    /// This allows the peer to receive messages sent to the channel.
-    /// Returns a receiver that can be used to receive messages sent to the channel.
-    async fn register(
-        &mut self,
-        channel: Channel,
-        guard: RegistrationGuard,
-    ) -> Result<MessageReceiver<P>, Error> {
-        let (result_tx, result_rx) = oneshot::channel();
-        self.control
-            .send((channel, guard, result_tx))
-            .map_err(|_| Error::NetworkClosed)?;
-        result_rx.await.map_err(|_| Error::NetworkClosed)
-    }
-}
-
-// A unidirectional link between two peers.
-// Messages can be sent over the link with a given latency, jitter, and success rate.
-struct Link {
-    sampler: Normal<f64>,
-    success_rate: Probability,
-    // Messages with their receive time for ordered delivery
-    inbox: mpsc::UnboundedSender<(Channel, IoBuf, SystemTime)>,
-}
-
-/// Buffered payload waiting for earlier messages on the same link to complete.
-impl Link {
-    #[allow(clippy::too_many_arguments)]
-    fn new<E: Spawner + RNetwork + Clock + Metrics, P: PublicKey>(
-        context: &mut E,
-        dialer: P,
-        receiver: P,
-        socket: SocketAddr,
-        sampler: Normal<f64>,
-        success_rate: Probability,
-        max_frame_size: u32,
-        received_messages: CounterFamily<metrics::Message>,
-    ) -> Self {
-        // Spawn a task that will wait for messages to be sent to the link and then send them
-        // over the network.
-        let (inbox, mut outbox) = mpsc::unbounded_channel::<(Channel, IoBuf, SystemTime)>();
-        context.child("link").spawn(move |context| async move {
-            // Dial the peer and handshake by sending it the dialer's public key
-            let (mut sink, _) = context.dial(socket).await.unwrap();
-            if let Err(err) = send_frame(&mut sink, dialer.as_ref().to_vec(), max_frame_size).await
-            {
-                error!(?err, "failed to send public key to listener");
-                return;
-            }
-
-            // Process messages in order, waiting for their receive time
-            while let Some((channel, message, receive_complete_at)) = outbox.recv().await {
-                // Wait until the message should arrive at receiver
-                context.sleep_until(receive_complete_at).await;
-
-                // Send the channel ahead of the message without copying the message
-                let mut data = IoBufs::from(message);
-                data.prepend(IoBuf::copy_from_slice(&channel.to_be_bytes()));
-                let _ = send_frame(&mut sink, data, max_frame_size).await;
-
-                // Bump received messages metric
-                received_messages
-                    .get_or_create(&metrics::Message::new(&dialer, &receiver, channel))
-                    .inc();
-            }
-        });
-
-        Self {
-            sampler,
-            success_rate,
-            inbox,
-        }
-    }
-
-    // Send a message over the link with receive timing.
-    fn send(
-        &mut self,
-        channel: Channel,
-        message: IoBuf,
-        receive_complete_at: SystemTime,
-    ) -> Result<(), Error> {
-        self.inbox
-            .send((channel, message, receive_complete_at))
-            .map_err(|_| Error::NetworkClosed)?;
-        Ok(())
-    }
+struct Peer<N: Array> {
+    tracker: Tracker<N>,
+    // Revoke the old sender before closing its inbox can wake a receiver.
+    mailboxes: BTreeMap<Channel, (RegistrationGuard, mpsc::UnboundedSender<NetworkMessage<N>>)>,
 }
 
 #[cfg(test)]
@@ -1609,10 +1231,15 @@ mod tests {
         Sender as _, TrackedPeers,
     };
     use commonware_cryptography::{Signer as _, ed25519};
-    use commonware_runtime::{Quota, Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{NZUsize, ordered::Set, probability};
-    use futures::FutureExt;
-    use std::num::NonZeroU32;
+    use commonware_runtime::{
+        Quota, Runner as _, Supervisor as _, deterministic, mocks::RecordingContext,
+    };
+    use commonware_utils::{
+        NZU32, NZUsize, ScriptedRng, ordered::Set, probability, sequence::FixedBytes,
+    };
+    use futures::task::{ArcWake, waker};
+    use rstest::rstest;
+    use std::{num::NonZeroU32, pin::pin, task::Context as TaskContext, time::Duration};
 
     const MAX_MESSAGE_SIZE: u32 = 1024 * 1024;
 
@@ -1637,14 +1264,15 @@ mod tests {
         }
     }
 
-    /// [`Network::new_with_peers`] seeds peers; controls can register channels and add a link once;
-    /// a duplicate link between the same pair returns [`Error::LinkExists`].
+    /// A context without sockets can seed peers and register channels at the full
+    /// payload limit. The second link registration must report [`Error::LinkExists`].
     #[test]
     fn test_register_and_link() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
+            let (context, _) = RecordingContext::new(context);
             let cfg = Config {
-                max_size: MAX_MESSAGE_SIZE,
+                max_size: u32::MAX,
                 max_peers_per_set: NZUsize!(2),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(3),
@@ -1687,65 +1315,200 @@ mod tests {
         });
     }
 
-    /// [`Config::max_size`] must leave enough frame capacity for internal overhead.
-    #[test]
-    #[should_panic(expected = "maximum frame size overflow")]
-    fn test_max_size_overflow_panics() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let cfg = Config {
-                max_size: u32::MAX,
-                max_peers_per_set: NZUsize!(1),
-                disconnect_on_block: true,
-                tracked_peer_sets: NZUsize!(1),
-            };
-            let _ = Network::<deterministic::Context, ed25519::PublicKey>::new(
-                context.child("network"),
-                cfg,
+    #[rstest::rstest]
+    #[case::before_reply(false)]
+    #[case::after_reply(true)]
+    fn test_canceled_registration_releases_peer_subscription(#[case] after_reply: bool) {
+        deterministic::Runner::default().start(|ctx| async move {
+            let (mut network, oracle) = Network::new(
+                ctx.child("network"),
+                Config {
+                    max_size: MAX_MESSAGE_SIZE,
+                    max_peers_per_set: NZUsize!(2),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
             );
+            let name = ed25519::PrivateKey::from_seed(1).public_key();
+            let control = oracle.control(name.clone());
+
+            // Keep the roster fixed so a membership broadcast cannot prune old subscriptions.
+            for _ in 0..2 {
+                let mut register = Box::pin(control.register(0, TEST_QUOTA));
+                assert!(register.as_mut().now_or_never().is_none());
+                if after_reply {
+                    // Cancel at the next reply, without ever reading the registration.
+                    let mut barrier = pin!(oracle.blocked());
+                    assert!(barrier.as_mut().now_or_never().is_none());
+                    for _ in 0..2 {
+                        let message = network.ingress.try_recv().unwrap();
+                        network.handle_ingress(message);
+                    }
+                    assert!(barrier.now_or_never().unwrap().is_ok());
+                }
+                drop(register);
+            }
+            while let Ok(message) = network.ingress.try_recv() {
+                network.handle_ingress(message);
+            }
+
+            // At most the current registration can own a subscription. A canceled
+            // request whose sender never reached the reply needs none.
+            assert_eq!(network.peers[&name].mailboxes.len(), 1);
+            assert_eq!(network.peer_subscribers.len(), usize::from(after_reply));
         });
     }
 
-    /// [`Config::max_size`] limits the payload without counting the internal channel identifier.
     #[test]
-    fn test_max_size_applies_to_payload() {
-        const MAX_SIZE: usize = 64;
+    fn test_router_preserves_draw_panic_on_inbox_close() {
+        struct OnClose(Arc<AtomicBool>);
+        struct Payload(Arc<AtomicBool>);
 
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                panic!("inbox panic payload dropped");
+            }
+        }
+
+        impl ArcWake for OnClose {
+            fn wake_by_ref(this: &Arc<Self>) {
+                // A second panic during unwinding would abort the test process.
+                if !std::thread::panicking() {
+                    std::panic::panic_any(Payload(this.0.clone()));
+                }
+            }
+        }
+
+        // Drive the router directly so only the link can draw from the empty script.
+        let cfg = deterministic::Config::default().with_rng(ScriptedRng::new([]));
+        deterministic::Runner::new(cfg).start(|context| async move {
+            let [a, b] = [1, 2].map(|id| FixedBytes::new([id]));
             let cfg = Config {
-                max_size: MAX_SIZE as u32,
+                max_size: 1,
                 max_peers_per_set: NZUsize!(2),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(1),
             };
-            let (network, oracle) = Network::new(context.child("network"), cfg);
+            let (network, oracle) =
+                Network::new_with_peers(context.child("network"), cfg, [a.clone(), b.clone()])
+                    .await;
+            let control = oracle.control(a.clone());
+            let mut register = pin!(control.register(0, TEST_QUOTA));
+            let mut link = pin!(oracle.add_link(
+                a,
+                b.clone(),
+                ingress::Link {
+                    latency: Duration::ZERO,
+                    jitter: Duration::from_millis(1),
+                    success_rate: probability!(1.0),
+                }
+            ));
+            let mut run = pin!(network.run());
+            assert!(register.as_mut().now_or_never().is_none());
+            assert!(link.as_mut().now_or_never().is_none());
+            assert!(run.as_mut().now_or_never().is_none());
+            let (mut sender, mut inbox) = register.now_or_never().unwrap().unwrap();
+            link.now_or_never().unwrap().unwrap();
+
+            // Only closing A's idle inbox can fire this callback on a send to B.
+            let dropped = Arc::new(AtomicBool::new(false));
+            let wake = waker(Arc::new(OnClose(dropped.clone())));
+            let mut read = pin!(inbox.recv());
+            assert!(
+                read.as_mut()
+                    .poll(&mut TaskContext::from_waker(&wake))
+                    .is_pending()
+            );
+            assert_eq!(sender.send(Recipients::One(b), b"x", false).len(), 1);
+
+            // The failed draw must reach the caller even if closing the inbox panics.
+            let panic = catch_unwind(AssertUnwindSafe(|| run.as_mut().now_or_never())).unwrap_err();
+            assert!(
+                dropped.load(Ordering::Relaxed),
+                "the router must wake the inbox after unwinding and release the callback payload"
+            );
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied());
+            assert!(message.unwrap().contains("scripted RNG"));
+        });
+    }
+
+    #[test]
+    fn test_registration_tracks_the_next_command_in_the_same_batch() {
+        deterministic::Runner::default().start(|ctx| async move {
+            let (network, oracle) = Network::new(
+                ctx.child("network"),
+                Config {
+                    max_size: 1024,
+                    max_peers_per_set: NZUsize!(2),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+            );
+            let a = ed25519::PrivateKey::from_seed(1).public_key();
+            let b = ed25519::PrivateKey::from_seed(2).public_key();
+            let control = oracle.control(a.clone());
+            let mut manager = oracle.manager();
+            let mut run = pin!(network.run());
+
+            // Register both channels before changing membership in the same actor turn.
+            let peer = oracle.control(b.clone());
+            let mut first = pin!(peer.register(0, TEST_QUOTA));
+            let mut second = pin!(control.register(0, TEST_QUOTA));
+            assert!(first.as_mut().now_or_never().is_none());
+            assert!(second.as_mut().now_or_never().is_none());
+            manager.track(1, Set::try_from([a, b.clone()]).unwrap());
+            let mut query = pin!(manager.peer_set(1));
+            assert!(query.as_mut().now_or_never().is_none());
+
+            // After the reply, a broadcast must include the tracked peer without another turn.
+            assert!(run.as_mut().now_or_never().is_none());
+            let _peer = first.now_or_never().unwrap().unwrap();
+            let (mut sender, _) = second.now_or_never().unwrap().unwrap();
+            assert!(query.now_or_never().unwrap().is_some());
+            assert_eq!(sender.check(Recipients::All).unwrap().recipients(), vec![b]);
+        });
+    }
+
+    /// The payload can fill the whole limit even when the peer name alone exceeds it.
+    #[test]
+    fn test_max_size_applies_to_payload() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                max_size: 1,
+                max_peers_per_set: NZUsize!(2),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(1),
+            };
+            let (network, oracle) =
+                Network::<_, FixedBytes<64>>::new(context.child("network"), cfg);
             let network_handle = network.start();
 
-            let sender_pk = ed25519::PrivateKey::from_seed(1).public_key();
-            let recipient_pk = ed25519::PrivateKey::from_seed(2).public_key();
-
+            let sender_name = FixedBytes::new([1; 64]);
+            let recipient_name = FixedBytes::new([2; 64]);
             let mut manager = oracle.manager();
             manager.track(
                 0,
-                Set::try_from([sender_pk.clone(), recipient_pk.clone()]).unwrap(),
+                Set::try_from([sender_name.clone(), recipient_name.clone()]).unwrap(),
             );
-
             let (mut sender, _) = oracle
-                .control(sender_pk.clone())
+                .control(sender_name.clone())
                 .register(0, TEST_QUOTA)
                 .await
                 .unwrap();
             let (_, mut receiver) = oracle
-                .control(recipient_pk.clone())
+                .control(recipient_name.clone())
                 .register(0, TEST_QUOTA)
                 .await
                 .unwrap();
-
             oracle
                 .add_link(
-                    sender_pk.clone(),
-                    recipient_pk.clone(),
+                    sender_name.clone(),
+                    recipient_name.clone(),
                     ingress::Link {
                         latency: Duration::ZERO,
                         jitter: Duration::ZERO,
@@ -1755,24 +1518,18 @@ mod tests {
                 .await
                 .unwrap();
 
-            let message = vec![42; MAX_SIZE];
-            send_when_ready(
-                &context,
-                &mut sender,
-                Recipients::One(recipient_pk),
-                1,
-                message.clone(),
-                false,
-            )
-            .await;
-
+            // Send across the link and expect delivery.
+            sender
+                .check(Recipients::One(recipient_name.clone()))
+                .unwrap()
+                .send(vec![7], false);
             let (origin, received) = context
                 .timeout(Duration::from_secs(1), async move { receiver.recv().await })
                 .await
-                .expect("maximum-sized payload was not delivered")
+                .expect("message over a link with a long name was not delivered")
                 .unwrap();
-            assert_eq!(origin, sender_pk);
-            assert_eq!(received, message.as_slice());
+            assert_eq!(origin, sender_name);
+            assert_eq!(received, [7u8].as_slice());
 
             drop(oracle);
             drop(sender);
@@ -1845,30 +1602,22 @@ mod tests {
 
             // Each set contains two identities. Their combined union may be larger than either
             // individual set.
-            assert!(
-                network
-                    .register_tracked_peer_set(
-                        None,
-                        0,
-                        TrackedPeers::new(
-                            Set::try_from([peer_1]).unwrap(),
-                            Set::try_from([peer_2.clone()]).unwrap(),
-                        ),
-                    )
-                    .await
-            );
-            assert!(
-                network
-                    .register_tracked_peer_set(
-                        None,
-                        1,
-                        TrackedPeers::new(
-                            Set::try_from([peer_2]).unwrap(),
-                            Set::try_from([peer_3]).unwrap(),
-                        ),
-                    )
-                    .await
-            );
+            assert!(network.register_tracked_peer_set(
+                None,
+                0,
+                TrackedPeers::new(
+                    Set::try_from([peer_1]).unwrap(),
+                    Set::try_from([peer_2.clone()]).unwrap(),
+                ),
+            ));
+            assert!(network.register_tracked_peer_set(
+                None,
+                1,
+                TrackedPeers::new(
+                    Set::try_from([peer_2]).unwrap(),
+                    Set::try_from([peer_3]).unwrap(),
+                ),
+            ));
             assert_eq!(network.network_tracker.counts.len(), 3);
         });
     }
@@ -1889,16 +1638,14 @@ mod tests {
             let peer_2 = ed25519::PrivateKey::from_seed(2).public_key();
             let peer_3 = ed25519::PrivateKey::from_seed(3).public_key();
 
-            network
-                .register_tracked_peer_set(
-                    None,
-                    0,
-                    TrackedPeers::new(
-                        Set::try_from([peer_1, peer_2.clone()]).unwrap(),
-                        Set::try_from([peer_2, peer_3]).unwrap(),
-                    ),
-                )
-                .await;
+            network.register_tracked_peer_set(
+                None,
+                0,
+                TrackedPeers::new(
+                    Set::try_from([peer_1, peer_2.clone()]).unwrap(),
+                    Set::try_from([peer_2, peer_3]).unwrap(),
+                ),
+            );
         });
     }
 
@@ -1919,18 +1666,14 @@ mod tests {
             let peer_2 = ed25519::PrivateKey::from_seed(2).public_key();
 
             // The owner and one other peer fill the limit, so the set is accepted
-            assert!(
-                network
-                    .register_tracked_peer_set(
-                        Some(&peer_1),
-                        0,
-                        TrackedPeers::new(
-                            Set::try_from([peer_1.clone(), peer_2]).unwrap(),
-                            Set::default(),
-                        ),
-                    )
-                    .await
-            );
+            assert!(network.register_tracked_peer_set(
+                Some(&peer_1),
+                0,
+                TrackedPeers::new(
+                    Set::try_from([peer_1.clone(), peer_2]).unwrap(),
+                    Set::default(),
+                ),
+            ));
         });
     }
 
@@ -1953,13 +1696,11 @@ mod tests {
             let peer_3 = ed25519::PrivateKey::from_seed(3).public_key();
 
             // Two other peers and the omitted owner exceed the limit
-            network
-                .register_tracked_peer_set(
-                    Some(&peer_1),
-                    0,
-                    TrackedPeers::new(Set::try_from([peer_2, peer_3]).unwrap(), Set::default()),
-                )
-                .await;
+            network.register_tracked_peer_set(
+                Some(&peer_1),
+                0,
+                TrackedPeers::new(Set::try_from([peer_2, peer_3]).unwrap(), Set::default()),
+            );
         });
     }
 
@@ -1979,30 +1720,22 @@ mod tests {
 
             // Within a set, a primary identity is not also counted as secondary. Across retained
             // sets, each identity may still hold one reference in each role.
-            assert!(
-                network
-                    .register_tracked_peer_set(
-                        None,
-                        0,
-                        TrackedPeers::new(
-                            Set::try_from([peer_1.clone()]).unwrap(),
-                            Set::try_from([peer_1.clone(), peer_2.clone()]).unwrap(),
-                        ),
-                    )
-                    .await
-            );
-            assert!(
-                network
-                    .register_tracked_peer_set(
-                        None,
-                        1,
-                        TrackedPeers::new(
-                            Set::try_from([peer_2.clone()]).unwrap(),
-                            Set::try_from([peer_1.clone()]).unwrap(),
-                        ),
-                    )
-                    .await
-            );
+            assert!(network.register_tracked_peer_set(
+                None,
+                0,
+                TrackedPeers::new(
+                    Set::try_from([peer_1.clone()]).unwrap(),
+                    Set::try_from([peer_1.clone(), peer_2.clone()]).unwrap(),
+                ),
+            ));
+            assert!(network.register_tracked_peer_set(
+                None,
+                1,
+                TrackedPeers::new(
+                    Set::try_from([peer_2.clone()]).unwrap(),
+                    Set::try_from([peer_1.clone()]).unwrap(),
+                ),
+            ));
 
             assert_eq!(network.network_tracker.counts.len(), 2);
             let peer_1_counts = network.network_tracker.counts.get(&peer_1).unwrap();
@@ -2063,11 +1796,10 @@ mod tests {
                 .register(0, TEST_QUOTA)
                 .await
                 .unwrap();
-            let peer_a_for_router = peer_a.clone();
             let peer_b_for_router = peer_b.clone();
             let (mut twin_primary_sender, mut twin_secondary_sender) =
                 twin_sender.split_with(move |origin, _, _| match origin {
-                    SplitOrigin::Primary => Some(Recipients::One(peer_a_for_router.clone())),
+                    SplitOrigin::Primary => Some(Recipients::AllBut(peer_b_for_router.clone())),
                     SplitOrigin::Secondary => Some(Recipients::One(peer_b_for_router.clone())),
                 });
             let peer_a_for_recv = peer_a.clone();
@@ -2386,43 +2118,6 @@ mod tests {
                 "aggregate secondary must omit peers who have any primary membership"
             );
             assert!(update.all.secondary.position(&pk_sec).is_some());
-        });
-    }
-
-    /// [`Network::get_next_socket`] hands out the current address then advances port, wrapping IPv4 and port at boundaries.
-    #[test]
-    fn test_get_next_socket() {
-        let cfg = Config {
-            max_size: MAX_MESSAGE_SIZE,
-            max_peers_per_set: NZUsize!(1),
-            disconnect_on_block: true,
-            tracked_peer_sets: NZUsize!(1),
-        };
-        let runner = deterministic::Runner::default();
-
-        runner.start(|context| async move {
-            type PublicKey = ed25519::PublicKey;
-            let (mut network, _) =
-                Network::<deterministic::Context, PublicKey>::new(context.child("network"), cfg);
-
-            // Test that the next socket address is incremented correctly
-            let mut original = network.next_addr;
-            let next = network.get_next_socket();
-            assert_eq!(next, original);
-            let next = network.get_next_socket();
-            original.set_port(1);
-            assert_eq!(next, original);
-
-            // Test that the port number overflows correctly
-            let max_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(255, 0, 255, 255)), 65535);
-            network.next_addr = max_addr;
-            let next = network.get_next_socket();
-            assert_eq!(next, max_addr);
-            let next = network.get_next_socket();
-            assert_eq!(
-                next,
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(255, 1, 0, 0)), 0)
-            );
         });
     }
 
@@ -2869,6 +2564,89 @@ mod tests {
                 .send(msg_2.clone(), true);
             assert!(receiver_0.recv().now_or_never().is_none());
             assert_eq!(receiver_1.recv().await.unwrap().1, msg_2.as_slice());
+        });
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/pull/2508.
+    /// Both halves of a split sender share the same allowance for each recipient.
+    #[rstest]
+    // Forward the original broadcast unchanged.
+    #[case::pass_through(false)]
+    // A split partition includes peers outside the checked list.
+    #[case::partition(true)]
+    fn pr_2508_regression(#[case] partition: bool) {
+        deterministic::Runner::timed(Duration::from_secs(1)).start(|context| async move {
+            // Connect one sender to three peers with one send each before refill.
+            let (network, oracle) = Network::new(
+                context.child("network"),
+                Config {
+                    max_size: MAX_MESSAGE_SIZE,
+                    max_peers_per_set: NZUsize!(4),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+            );
+            network.start();
+            let peers = [1, 2, 3, 4].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
+            oracle
+                .manager()
+                .track(0, Set::try_from(peers.clone()).unwrap());
+            let [a, b, c, d] = peers;
+            let (sender, _rx) = oracle
+                .control(a.clone())
+                .register(0, Quota::per_second(NZU32!(1)))
+                .await
+                .unwrap();
+            let (mut first, mut second) = sender.split_with(move |_, peers, _| {
+                if partition && matches!(peers, Recipients::AllBut(_)) {
+                    Some(Recipients::All)
+                } else {
+                    Some(peers.clone())
+                }
+            });
+            let mut receivers = Vec::new();
+            for peer in [&b, &c, &d] {
+                let (_, rx) = oracle
+                    .control(peer.clone())
+                    .register(0, TEST_QUOTA)
+                    .await
+                    .unwrap();
+                receivers.push(rx);
+                oracle
+                    .add_link(
+                        a.clone(),
+                        peer.clone(),
+                        ingress::Link {
+                            latency: Duration::ZERO,
+                            jitter: Duration::ZERO,
+                            success_rate: probability!(1.0),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // Spend A's allowance for B. Excluding D leaves only C for the broadcast.
+            assert_eq!(first.send(Recipients::One(b.clone()), b"first", false), [b]);
+            assert_eq!(
+                second.send(Recipients::AllBut(d.clone()), b"second", false),
+                [c]
+            );
+            assert_eq!(first.send(Recipients::One(d.clone()), b"third", false), [d]);
+
+            // Once D receives the last message, all three sends have been processed.
+            for (rx, expected) in
+                receivers
+                    .iter_mut()
+                    .zip([b"first".as_slice(), b"second", b"third"])
+            {
+                let (from, data) = rx.recv().await.unwrap();
+                assert_eq!(from, a);
+                assert_eq!(data.as_ref(), expected);
+            }
+            for rx in &mut receivers {
+                assert!(rx.recv().now_or_never().is_none());
+            }
         });
     }
 }

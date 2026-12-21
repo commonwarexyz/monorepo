@@ -11,22 +11,23 @@ use crate::{
         metrics::{HandoffAbandonedReason, Leader, Timeout, TimeoutReason},
         scheme::Scheme,
         types::{
-            Artifact, Certificate, Context, Finalization, Finalize, Notarization, Notarize,
-            Nullification, Nullify, Proposal,
+            Artifact, Context, Finalization, Finalize, Kind as CertificateKind, Notarization,
+            Notarize, Nullification, Nullify, Proposal, Vote,
         },
     },
     types::{Epoch, Participant, Round as Rnd, TermLength, View, ViewDelta},
 };
-use commonware_cryptography::{Digest, PublicKey, certificate};
+use commonware_cryptography::{Digest, certificate};
 use commonware_runtime::{
     Clock, Metrics,
     telemetry::metrics::{Counter, CounterFamily, Gauge, GaugeExt, MetricsExt as _},
 };
-use commonware_utils::futures::Aborter;
+use commonware_utils::{Array, futures::Aborter};
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem::{replace, take},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 use tracing::{Span, debug, warn};
@@ -87,36 +88,36 @@ impl ParentPayloadError {
 }
 
 /// A proposal opportunity selected by the consensus state machine.
-pub(super) enum ProposalRequest<D: Digest, P: PublicKey> {
+pub(super) enum ProposalRequest<D: Digest, N: Array> {
     /// A term-start proposal on the outgoing term's uncertified final view, requested through
     /// `prepare`.
-    Prepare(Context<D, P>),
+    Prepare(Context<D, N>),
     /// A proposal on certified or intra-term ancestry, requested through `propose`.
-    Propose(Context<D, P>),
+    Propose(Context<D, N>),
 }
 
-impl<D: Digest, P: PublicKey> ProposalRequest<D, P> {
+impl<D: Digest, N: Array> ProposalRequest<D, N> {
     /// Returns whether this request prepares a pipelined handoff.
     pub(super) const fn is_handoff(&self) -> bool {
         matches!(self, Self::Prepare(_))
     }
 
     /// Returns the proposal context.
-    pub(super) const fn context(&self) -> &Context<D, P> {
+    pub(super) const fn context(&self) -> &Context<D, N> {
         match self {
             Self::Prepare(context) | Self::Propose(context) => context,
         }
     }
 
     /// Consumes the request and returns its proposal context.
-    pub(super) fn into_context(self) -> Context<D, P> {
+    pub(super) fn into_context(self) -> Context<D, N> {
         match self {
             Self::Prepare(context) | Self::Propose(context) => context,
         }
     }
 }
 
-impl<D: Digest, P: PublicKey> Viewable for ProposalRequest<D, P> {
+impl<D: Digest, N: Array> Viewable for ProposalRequest<D, N> {
     fn view(&self) -> View {
         self.context().view()
     }
@@ -124,12 +125,12 @@ impl<D: Digest, P: PublicKey> Viewable for ProposalRequest<D, P> {
 
 /// Outcome of [State::try_verify].
 pub enum Verify<S: Scheme<D>, D: Digest> {
-    Ready(Context<D, S::PublicKey>, Proposal<D>),
+    Ready(Context<D, S::Name>, Proposal<D>),
     Resolve {
         proposal: View,
         view: View,
         kind: Kind,
-        target: S::PublicKey,
+        target: S::Name,
     },
     Wait,
 }
@@ -157,11 +158,12 @@ pub struct Config<S: certificate::Scheme, L: Elector<S>> {
 
 /// Per-[Epoch] state machine.
 ///
-/// Tracks proposals and certificates for each view. Vote aggregation and verification
-/// is handled by the [crate::simplex::actors::batcher].
+/// Tracks proposals, local votes and certificate status for each view.
+/// The [crate::simplex::actors::batcher] aggregates and verifies votes.
 pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> {
     context: E,
-    scheme: S,
+    // Individual signature schemes own the committee keys. Share one roster across all views.
+    scheme: Arc<S>,
     elector: L,
     epoch: Epoch,
 
@@ -180,6 +182,10 @@ pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D:
     /// Monotone cursor for the oldest entered, unfinalized view (the anchor of
     /// the stall timeout). See [`Self::next_stall_timeout`].
     stall_anchor: View,
+
+    /// Only the current view can retry a timeout. Replay restores the signed
+    /// vote so a retry never spends a second signing slot.
+    nullify_vote: Option<Box<Nullify<S>>>,
 
     /// Views for which we have voted to nullify.
     ///
@@ -205,7 +211,7 @@ pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D:
     tracked_views: Gauge,
     issuance_window_probes: Counter,
     timeouts: CounterFamily<Timeout>,
-    nullifications: CounterFamily<Leader<S::PublicKey>>,
+    nullifications: CounterFamily<Leader<S::Name>>,
 }
 
 impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> State<E, S, L, D> {
@@ -267,7 +273,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         let lookahead = Lookahead::new(&cfg.elector.terms());
         Self {
             context,
-            scheme: cfg.scheme,
+            scheme: Arc::new(cfg.scheme),
             elector: cfg.elector,
             epoch: cfg.epoch,
             lookahead,
@@ -281,6 +287,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             genesis: None,
             views: BTreeMap::new(),
             stall_anchor: GENESIS_VIEW,
+            nullify_vote: None,
             nullify_views: BTreeSet::new(),
             nullification_views: BTreeSet::new(),
             failed_certifications: BTreeSet::new(),
@@ -309,11 +316,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                 None
             }
             Floor::Finalized(finalization) => {
-                // The caller reports the floor finalization, so take it as
-                // broadcast before a later certificate at its view repeats it.
-                let view = finalization.view();
-                self.add_finalization(finalization);
-                self.broadcast_finalization(view)
+                self.add_finalization(&finalization);
+                Some(finalization)
             }
         }
     }
@@ -395,6 +399,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         round.open_span();
         round.set_deadlines(leader_deadline, certification_deadline, stall_deadline);
         self.view = view;
+        self.nullify_vote = None;
 
         // Update metrics
         let _ = self.current_view.try_set(view.get());
@@ -440,7 +445,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     fn create_round(&mut self, view: View) -> &mut Round<S, D> {
         self.views
             .entry(view)
-            .or_insert_with(|| Round::new(self.scheme.clone(), Rnd::new(self.epoch, view)))
+            .or_insert_with(|| Round::new(Arc::clone(&self.scheme), Rnd::new(self.epoch, view)))
     }
 
     /// Returns the root span for `view`, or `MISSING_SPAN` if the view is not
@@ -533,15 +538,12 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         Some(deadline)
     }
 
-    /// Constructs a nullify vote for the current view, if eligible.
+    /// Returns `(is_retry, nullify)` for the current view. A different view, a finalize decision or
+    /// an inability to sign yields `None`.
     ///
-    /// `reason` labels why the view timed out (as returned by
-    /// [`Self::next_timeout`]) and is only used for metrics. Retries are not
-    /// counted because the timeout metric tracks timed-out views, not rebroadcasts.
-    ///
-    /// Returns `Some((is_retry, nullify))` where `is_retry` is true when this is not the first
-    /// nullify emission for `view`. Returns `None` if `view` is not the current view or if we
-    /// have already broadcast a finalize vote for this view.
+    /// When the leader is known, the first signed nullify vote increments the timeout counter for
+    /// that leader and the `reason` from [`Self::next_timeout`]. Retries leave the counter
+    /// unchanged.
     pub fn construct_nullify(
         &mut self,
         view: View,
@@ -550,18 +552,21 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if view != self.view {
             return None;
         }
-        let (is_retry, leader) = {
-            let round = self.create_round(view);
-            (round.construct_nullify()?, round.leader().cloned())
-        };
-        let nullify = Nullify::sign::<D>(&self.scheme, Rnd::new(self.epoch, view))?;
+        let round = self.views.get_mut(&view).expect("current round must exist");
+        if round.reserve_nullify()? {
+            return Some((true, self.nullify_vote.as_deref()?.clone()));
+        }
+
+        // Signing can fail after the timeout has reserved the decision.
+        let vote = Nullify::sign::<D>(self.scheme.as_ref(), Rnd::new(self.epoch, view))?;
+        self.nullify_vote = Some(Box::new(vote.clone()));
         self.nullify_views.insert(view);
-        if !is_retry && let Some(leader) = leader {
+        if let Some(leader) = round.leader() {
             self.timeouts
                 .get_or_create(&Timeout::new(&leader.key, reason))
                 .inc();
         }
-        Some((is_retry, nullify))
+        Some((false, vote))
     }
 
     /// Returns the best certificate to help peers enter the current view.
@@ -573,7 +578,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// The nullification is what proves the skipped views were abandoned, which
     /// is the evidence peers need to align on the same fork and enter the new
     /// term without timing out again while searching for skipped-view evidence.
-    pub fn get_best_certificate(&self) -> Option<Certificate<S, D>> {
+    pub fn get_best_certificate(&self) -> Option<(View, CertificateKind)> {
         let prev = self
             .view
             .previous()
@@ -585,23 +590,20 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         }
 
         // Check if there was a finalization in the previous view
-        if let Some(finalization) = self.finalization(prev).cloned() {
-            return Some(Certificate::Finalization(finalization));
+        if self.views.get(&prev).is_some_and(Round::finalized) {
+            return Some((prev, CertificateKind::Finalization));
         }
 
         // At a term boundary, prefer the highest nullification from the previous
         // term because it proves the skipped views were abandoned.
         if self.view.is_term_start(self.term_length())
-            && let Some(nullification) = self
-                .highest_nullification_in_term(prev)
-                .and_then(|v| self.nullification(v).cloned())
+            && let Some(view) = self.highest_nullification_in_term(prev)
         {
-            return Some(Certificate::Nullification(nullification));
+            return Some((view, CertificateKind::Nullification));
         }
 
-        // Check if there was a notarization in the previous view
-        if let Some(notarization) = self.notarization(prev).cloned() {
-            return Some(Certificate::Notarization(notarization));
+        if self.has_notarization(prev) {
+            return Some((prev, CertificateKind::Notarization));
         }
 
         warn!(%prev, "entry certificate not found");
@@ -614,8 +616,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// Adds to certification candidates if successful.
     pub fn add_notarization(
         &mut self,
-        notarization: Notarization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+        notarization: &Notarization<S, D>,
+    ) -> (bool, Option<S::Name>) {
         let view = notarization.view();
         self.set_leader(view.next(), Some(&notarization.certificate));
         let result = self.create_round(view).add_notarization(notarization);
@@ -636,7 +638,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// yet and stopping here could halt the network (stability relies on coming to a shared understanding
     /// of what can be considered a valid parent, otherwise two regions of the network could build on ancestries
     /// the other considers invalid with no way to resolve the conflict).
-    pub fn add_nullification(&mut self, nullification: Nullification<S>) -> bool {
+    pub fn add_nullification(&mut self, nullification: &Nullification<S>) -> bool {
         let view = nullification.view();
 
         // Skip to the start of the next term. This needs no finalization
@@ -648,23 +650,21 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         self.enter_view(next_view);
         self.set_leader(next_view, Some(&nullification.certificate));
 
-        // Track nullification metric per leader (if we know who the leader was)
-        let round = self.create_round(view);
-        let added = round.add_nullification(nullification);
-        let leader = added.then(|| round.leader().cloned()).flatten();
-        self.nullification_views.insert(view);
-        if let Some(leader) = leader {
+        // Count each leader's nullification once, including during replay.
+        if !self.nullification_views.insert(view) {
+            return false;
+        }
+        if let Some(leader) = self.views.get(&view).and_then(Round::leader) {
             self.nullifications.get_or_create_by(&leader.key).inc();
         }
-
-        added
+        true
     }
 
     /// Inserts a finalization certificate, updates the finalized height, and advances the view.
     pub fn add_finalization(
         &mut self,
-        finalization: Finalization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+        finalization: &Finalization<S, D>,
+    ) -> (bool, Option<S::Name>) {
         let view = finalization.view();
         if view > self.last_finalized {
             self.last_finalized = view;
@@ -749,9 +749,9 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             .and_then(|round| round.construct_notarize().cloned())?;
         self.prepare_optimistic_successor(view);
 
-        // Signing can only fail if we are a verifier, so we don't need to worry about
-        // unwinding our broadcast toggle.
-        Notarize::sign(&self.scheme, candidate)
+        // The round has reserved this vote. A verifier or exhausted signer cannot issue it on a
+        // later attempt either.
+        Notarize::sign(self.scheme.as_ref(), candidate)
     }
 
     /// Construct a finalize vote if the round provides a candidate and it is safe to do so.
@@ -798,33 +798,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         }
         let candidate = self.views.get_mut(&view)?.construct_finalize()?.clone();
 
-        // Signing can only fail if we are a verifier, so we don't need to worry about
-        // unwinding our broadcast toggle.
-        Finalize::sign(&self.scheme, candidate)
-    }
-
-    /// Construct a notarization certificate once the round has quorum.
-    pub fn broadcast_notarization(&mut self, view: View) -> Option<Notarization<S, D>> {
-        self.views
-            .get_mut(&view)
-            .and_then(|round| round.broadcast_notarization())
-    }
-
-    /// Return a notarization certificate, if one exists.
-    pub fn notarization(&self, view: View) -> Option<&Notarization<S, D>> {
-        self.views.get(&view).and_then(|round| round.notarization())
-    }
-
-    /// Return a nullification certificate, if one exists.
-    pub fn nullification(&self, view: View) -> Option<&Nullification<S>> {
-        self.views
-            .get(&view)
-            .and_then(|round| round.nullification())
-    }
-
-    /// Return a finalization certificate, if one exists.
-    pub fn finalization(&self, view: View) -> Option<&Finalization<S, D>> {
-        self.views.get(&view).and_then(|round| round.finalization())
+        // The finalize decision stands even if a verifier or exhausted signer cannot sign.
+        Finalize::sign(self.scheme.as_ref(), candidate)
     }
 
     /// Returns the proposal for `view` if it is eligible for forwarding
@@ -833,41 +808,47 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         self.views.get(&view)?.forwardable_proposal().cloned()
     }
 
-    /// Construct a nullification certificate once the round has quorum.
-    pub fn broadcast_nullification(&mut self, view: View) -> Option<Nullification<S>> {
-        self.views
-            .get_mut(&view)
-            .and_then(|round| round.broadcast_nullification())
+    /// Recovers the slot spent by a local vote. Certificates need no separate recovery because the
+    /// voter syncs its own vote before publishing it.
+    pub fn recover_artifact(&self, artifact: &Artifact<S, D>) -> Option<u64> {
+        let attestation = match artifact {
+            Artifact::Notarize(n) => &n.attestation,
+            Artifact::Nullify(n) => &n.attestation,
+            Artifact::Finalize(f) => &f.attestation,
+            _ => return None,
+        };
+
+        // Check ownership even below the replay floor. A listener that opens a signer's partition
+        // could otherwise prune the vote needed for recovery.
+        assert!(
+            self.is_me(attestation.signer),
+            "journaled votes must belong to the local signer"
+        );
+        if !self.scheme.is_stateful() {
+            // Stateless schemes can leave the journaled signature undecoded.
+            return None;
+        }
+
+        // A missing slot would let the signer reuse a one-time key.
+        let signature = attestation
+            .signature
+            .get()
+            .expect("the journaled signature must decode");
+        Some(
+            self.scheme
+                .recover_signature(signature)
+                .expect("a stateful signer must recover the slot from its own signature"),
+        )
     }
 
-    /// Construct a finalization certificate once the round has quorum.
-    pub fn broadcast_finalization(&mut self, view: View) -> Option<Finalization<S, D>> {
-        self.views
-            .get_mut(&view)
-            .and_then(|round| round.broadcast_finalization())
-    }
-
-    /// Replays a journaled artifact into the appropriate round during recovery.
-    ///
-    /// Restores round-level broadcast flags (via [`Round::replay`]) and
-    /// tracking sets (`nullify_views`, `nullification_views`, and
-    /// `failed_certifications`) so that term-safety and ancestry checks work
-    /// correctly after a restart. Replaying a local notarize vote also restores
-    /// the optimistic successor prepared by live vote construction. Unlike
-    /// [`Self::add_nullification`] (which the actor's replay loop also calls,
-    /// making the `nullification_views` insert idempotent on that path), this
-    /// never advances the view.
-    pub fn replay(&mut self, artifact: &Artifact<S, D>) {
-        if let Artifact::Nullify(n) = artifact {
+    /// Restores a local decision and any binding to the parent's payload.
+    pub fn replay(&mut self, vote: &Vote<S, D>) {
+        if let Vote::Nullify(n) = vote {
+            // A lower view's nullification can skip this vote's view during replay.
             self.nullify_views.insert(n.view());
-        }
-        if let Artifact::Nullification(n) = artifact {
-            self.nullification_views.insert(n.view());
-        }
-        if matches!(artifact, Artifact::Certification(_, false))
-            && artifact.view() > self.last_finalized
-        {
-            self.failed_certifications.insert(artifact.view());
+            if n.view() == self.view {
+                self.nullify_vote = Some(Box::new(n.clone()));
+            }
         }
 
         // Replay visits parents before children. A parent round without a direct certificate still
@@ -878,7 +859,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         // so it is not checked against the local vote, and that certificate does not cancel a
         // handoff build that rests on the child. The build stops only once a nullification in its
         // term invalidates the ancestry or this node votes to nullify the view it waits in.
-        let binding = if let Artifact::Notarize(notarize) = artifact {
+        let binding = if let Vote::Notarize(notarize) = vote {
             self.views
                 .get(&notarize.proposal.parent)
                 .filter(|parent| !parent.is_directly_notarized())
@@ -887,13 +868,13 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         } else {
             None
         };
-        let round = self.create_round(artifact.view());
-        round.replay(artifact);
+        let round = self.create_round(vote.view());
+        round.replay(vote);
         if let Some((proposal, parent_payload)) = binding {
             round.set_verifying(proposal, parent_payload);
         }
-        if matches!(artifact, Artifact::Notarize(_)) {
-            self.prepare_optimistic_successor(artifact.view());
+        if matches!(vote, Vote::Notarize(_)) {
+            self.prepare_optimistic_successor(vote.view());
         }
     }
 
@@ -959,7 +940,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
     /// Returns a proposal request for the lowest admissible tracked view ready to propose.
     /// The request identifies a pipelined handoff when applicable.
-    pub(super) fn try_propose(&mut self) -> Option<ProposalRequest<D, S::PublicKey>> {
+    pub(super) fn try_propose(&mut self) -> Option<ProposalRequest<D, S::Name>> {
         // Nothing above the next term start is admissible (see
         // [`Self::admits_outbound`]), so bound the scan rather than walking every
         // tracked future round (certificates can land arbitrarily far ahead).
@@ -1049,7 +1030,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// and may proceed as an ordinary request. A candidate already held for its vote is kept.
     pub(super) fn pending_handoff_abandonment(
         &self,
-        context: &Context<D, S::PublicKey>,
+        context: &Context<D, S::Name>,
     ) -> Option<HandoffAbandonedReason> {
         if self.parent_certified(context.parent) {
             return None;
@@ -1067,7 +1048,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// Proposal construction is asynchronous, so parent evidence may change while the automaton
     /// runs. The captured parent is accepted if it remains preferred for the view or is still valid
     /// ancestry for the completed proposal. Conflicting or invalidated ancestry is rejected.
-    pub fn proposed(&mut self, context: &Context<D, S::PublicKey>, payload: D) -> bool {
+    pub fn proposed(&mut self, context: &Context<D, S::Name>, payload: D) -> bool {
         if !self.captured_parent_valid(context, self.find_parent(context.view())) {
             return false;
         }
@@ -1090,7 +1071,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// Releases a request's build latch when its captured parent is no longer
     /// valid and a replacement parent is selectable. Returns whether the caller
     /// should drop the pending request.
-    pub fn supersede_proposal_request(&mut self, context: &Context<D, S::PublicKey>) -> bool {
+    pub fn supersede_proposal_request(&mut self, context: &Context<D, S::Name>) -> bool {
         let preferred = self.find_parent(context.view());
         if preferred.is_err() || self.captured_parent_valid(context, preferred) {
             return false;
@@ -1112,7 +1093,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// view, or if it is still valid ancestry for the view.
     fn captured_parent_valid(
         &self,
-        context: &Context<D, S::PublicKey>,
+        context: &Context<D, S::Name>,
         preferred: Result<(View, D), View>,
     ) -> bool {
         preferred == Ok(context.parent)
@@ -1136,13 +1117,16 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         self.create_round(view).set_proposal(proposal)
     }
 
+    fn has_notarization(&self, view: View) -> bool {
+        self.views.get(&view).is_some_and(Round::notarized)
+    }
+
     /// Returns the ancestry fetch a verification error justifies, if any.
     ///
-    /// An uncertified parent inside the optimistic issuance window is pending,
-    /// not missing: its certificate is still forming from live vote traffic,
-    /// so there is nothing to fetch yet. If we fall behind, our issuance
-    /// anchor freezes and newer proposals leave the window (see
-    /// [`Self::in_issuance_window`]), so the fetch resumes.
+    /// A parent with a local notarization awaits certification. Inside the
+    /// optimistic issuance window its votes may still be arriving. If we fall
+    /// behind, the issuance anchor freezes and newer proposals leave the window
+    /// (see [`Self::in_issuance_window`]), so missing parents are fetched again.
     fn resolve_ancestry(&self, err: &ParentPayloadError) -> Option<(View, Kind)> {
         match err {
             ParentPayloadError::MissingNullification { missing_view, .. } => {
@@ -1152,7 +1136,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                 proposal_view,
                 parent_view,
             } => {
-                if self.in_issuance_window(*proposal_view) {
+                // Verification can run before the resolver hears about the parent.
+                if self.has_notarization(*parent_view) || self.in_issuance_window(*proposal_view) {
                     return None;
                 }
                 Some((*parent_view, Kind::Notarization))
@@ -1335,9 +1320,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         let Some(proposal) = round.proposal() else {
             return;
         };
-        if round.notarization().is_none()
-            || self.required_certification_parent(proposal) != Some(parent)
-        {
+        if !round.notarized() || self.required_certification_parent(proposal) != Some(parent) {
             return;
         }
         self.certification_candidates.insert(child);
@@ -1407,7 +1390,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         else {
             return None;
         };
-        if self.notarization(*parent_view).is_some() {
+        if self.has_notarization(*parent_view) {
             return None;
         }
 
@@ -1422,19 +1405,18 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         })
     }
 
-    /// Marks proposal certification as complete and returns the notarization.
-    ///
-    /// Returns `None` if the view was already pruned. Otherwise returns the notarization
-    /// regardless of success/failure.
-    pub fn certified(&mut self, view: View, is_success: bool) -> Option<Notarization<S, D>> {
-        let round = self.views.get_mut(&view)?;
+    /// Records the application's verdict for a notarized proposal.
+    pub fn certified(&mut self, view: View, is_success: bool) {
+        // Finalization aborts outstanding certifications before pruning their rounds.
+        let round = self
+            .views
+            .get_mut(&view)
+            .expect("certifying an unknown view");
+        assert!(
+            round.notarized(),
+            "notarization must exist for certified view"
+        );
         round.certified(is_success);
-
-        // Get notarization before advancing state
-        let notarization = round
-            .notarization()
-            .cloned()
-            .expect("notarization must exist for certified view");
 
         // Remove from outstanding since certification is complete
         self.outstanding_certifications.remove(&view);
@@ -1451,8 +1433,6 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         } else {
             self.trigger_timeout(view, TimeoutReason::FailedCertification);
         }
-
-        Some(notarization)
     }
 
     /// Drops tracked rounds below the activity horizon and stale safety-evidence indexes.
@@ -1576,9 +1556,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
         let round = self.views.get(&view)?;
 
-        // Serve directly-certified ancestry from the stored certificate so it
-        // is always payload the certificate actually supports, independent of
-        // the slot's proposal bookkeeping.
+        // The certificate selects the proposal even if the leader equivocated.
         if round.is_directly_notarized() {
             if self.has_failed_optimistic_ancestry(view) {
                 return None;
@@ -1940,7 +1918,7 @@ mod tests {
         simplex::{
             elector::{Config as _, Dynamic, RoundRobin, RoundRobinElector, Terms},
             mocks,
-            scheme::ed25519,
+            scheme::{ed25519, wots_c},
             types::{
                 Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
             },
@@ -1949,14 +1927,19 @@ mod tests {
     use commonware_codec::Encode as _;
     use commonware_cryptography::{
         Hasher as _,
-        certificate::{Scheme as _, mocks::Fixture},
+        certificate::{Roster as _, mocks::Fixture},
+        ed25519::PublicKey,
         sha256::{Digest as Sha256Digest, Sha256},
     };
+    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
     use commonware_macros::test_traced;
     use commonware_p2p::Recipients;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_utils::{NZU32, futures::AbortablePool, non_empty};
+    use commonware_utils::{
+        NZDuration, NZU32, NonZeroDuration, TestRng, futures::AbortablePool, non_empty,
+    };
+    use rstest::rstest;
     use std::{marker::PhantomData, sync::Arc, time::Duration};
 
     fn round_robin<S: certificate::Scheme>(scheme: &S) -> RoundRobinElector<S> {
@@ -1966,7 +1949,7 @@ mod tests {
     fn round_robin_with_term<S: certificate::Scheme>(
         scheme: &S,
         term_length: TermLength,
-        stall_timeout: Duration,
+        stall_timeout: NonZeroDuration,
         optimistic_views: ViewDelta,
     ) -> RoundRobinElector<S> {
         <RoundRobin>::default()
@@ -1990,23 +1973,23 @@ mod tests {
     /// Notarizes and certifies view 1 so later views have certified ancestry.
     fn certify_first_view(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) {
         let proposal = fetch_proposal(1, 0, 101);
         let notarization = build_notarization(verifier, schemes, &proposal);
-        assert!(state.add_notarization(notarization).0);
+        assert!(state.add_notarization(&notarization).0);
         let (ready, fetches) = state.certify_candidates();
         assert_eq!(ready.len(), 1);
         assert!(fetches.is_empty());
-        assert!(state.certified(View::new(1), true).is_some());
+        state.certified(View::new(1), true);
     }
 
     fn build_notarization(
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         proposal: &Proposal<Sha256Digest>,
-    ) -> Notarization<ed25519::Scheme, Sha256Digest> {
+    ) -> Notarization<ed25519::Scheme<PublicKey>, Sha256Digest> {
         let votes: Vec<_> = schemes
             .iter()
             .map(|scheme| Notarize::sign(scheme, proposal.clone()).expect("notarize"))
@@ -2016,10 +1999,10 @@ mod tests {
     }
 
     fn build_nullification(
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         round: Rnd,
-    ) -> Nullification<ed25519::Scheme> {
+    ) -> Nullification<ed25519::Scheme<PublicKey>> {
         let votes: Vec<_> = schemes
             .iter()
             .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).expect("nullify"))
@@ -2029,10 +2012,10 @@ mod tests {
     }
 
     fn build_finalization(
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         proposal: &Proposal<Sha256Digest>,
-    ) -> Finalization<ed25519::Scheme, Sha256Digest> {
+    ) -> Finalization<ed25519::Scheme<PublicKey>, Sha256Digest> {
         let votes: Vec<_> = schemes
             .iter()
             .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("finalize"))
@@ -2071,7 +2054,7 @@ mod tests {
             let proposal =
                 Proposal::new(finalize_round, GENESIS_VIEW, Sha256Digest::from([7u8; 32]));
             let finalization = build_finalization(&verifier, &schemes, &proposal);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
             assert_eq!(state.last_finalized(), finalize_view);
 
             // Finalizing does not close entered spans on its own; follow-up work
@@ -2093,8 +2076,8 @@ mod tests {
 
     type TestState = State<
         deterministic::Context,
-        ed25519::Scheme,
-        RoundRobinElector<ed25519::Scheme>,
+        ed25519::Scheme<PublicKey>,
+        RoundRobinElector<ed25519::Scheme<PublicKey>>,
         Sha256Digest,
     >;
 
@@ -2105,7 +2088,7 @@ mod tests {
         view_retention: u64,
         term_length: u32,
         skip_budget: u64,
-    ) -> (Fixture<ed25519::Scheme>, TestState) {
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
         let namespace = b"ns".to_vec();
         let fixture = ed25519::fixture(
             context,
@@ -2117,7 +2100,7 @@ mod tests {
             _ => round_robin_with_term(
                 &fixture.verifier,
                 TermLength::new(NZU32!(term_length)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(0),
             ),
         };
@@ -2151,7 +2134,7 @@ mod tests {
         term_length: TermLength,
         optimistic_views: ViewDelta,
         skip_budget: u64,
-    ) -> (Fixture<ed25519::Scheme>, TestState) {
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
         let namespace = b"ns".to_vec();
         let fixture = ed25519::fixture(
             context,
@@ -2174,7 +2157,7 @@ mod tests {
     /// can rebuild that validator's state.
     fn build_state(
         context: deterministic::Context,
-        scheme: ed25519::Scheme,
+        scheme: ed25519::Scheme<PublicKey>,
         epoch: u64,
         view_retention: u64,
         term_length: TermLength,
@@ -2187,7 +2170,7 @@ mod tests {
             round_robin_with_term(
                 &scheme,
                 term_length,
-                Duration::from_secs(4),
+                NZDuration!(Duration::from_secs(4)),
                 optimistic_views,
             )
         };
@@ -2235,7 +2218,11 @@ mod tests {
         type Mode = Dynamic;
 
         fn terms(&self) -> Terms {
-            Terms::stable(self.term_length, Duration::from_secs(30), ViewDelta::new(1))
+            Terms::stable(
+                self.term_length,
+                NZDuration!(Duration::from_secs(30)),
+                ViewDelta::new(1),
+            )
         }
 
         fn elect(&self, round: Rnd, certificate: Option<&S::Certificate>) -> Participant {
@@ -2248,7 +2235,7 @@ mod tests {
     }
 
     #[test]
-    fn certificate_candidates_respect_force_flag() {
+    fn certificate_insertion_suppresses_duplicates() {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
             let namespace = b"ns".to_vec();
@@ -2276,23 +2263,15 @@ mod tests {
             let notarize_proposal =
                 Proposal::new(notarize_round, GENESIS_VIEW, Sha256Digest::from([50u8; 32]));
             let notarization = build_notarization(&verifier, &schemes, &notarize_proposal);
-            state.add_notarization(notarization);
-
-            // Produce candidate once
-            assert!(state.broadcast_notarization(notarize_view).is_some());
-            assert!(state.broadcast_notarization(notarize_view).is_none());
-            assert!(state.notarization(notarize_view).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            assert!(!state.add_notarization(&notarization).0);
 
             // Add nullification
             let nullify_view = View::new(4);
             let nullify_round = Rnd::new(Epoch::new(11), nullify_view);
             let nullification = build_nullification(&verifier, &schemes, nullify_round);
-            state.add_nullification(nullification);
-
-            // Produce candidate once
-            assert!(state.broadcast_nullification(nullify_view).is_some());
-            assert!(state.broadcast_nullification(nullify_view).is_none());
-            assert!(state.nullification(nullify_view).is_some());
+            assert!(state.add_nullification(&nullification));
+            assert!(!state.add_nullification(&nullification));
 
             // Add finalization
             let finalize_view = View::new(5);
@@ -2300,12 +2279,8 @@ mod tests {
             let finalize_proposal =
                 Proposal::new(finalize_round, GENESIS_VIEW, Sha256Digest::from([51u8; 32]));
             let finalization = build_finalization(&verifier, &schemes, &finalize_proposal);
-            state.add_finalization(finalization);
-
-            // Produce candidate once
-            assert!(state.broadcast_finalization(finalize_view).is_some());
-            assert!(state.broadcast_finalization(finalize_view).is_none());
-            assert!(state.finalization(finalize_view).is_some());
+            assert!(state.add_finalization(&finalization).0);
+            assert!(!state.add_finalization(&finalization).0);
         });
     }
 
@@ -2535,7 +2510,7 @@ mod tests {
 
             // Receiving a notarization should not clear the certification timeout while certification is pending.
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            let (added, equivocator) = state.add_notarization(notarization);
+            let (added, equivocator) = state.add_notarization(&notarization);
             assert!(added);
             assert!(equivocator.is_none());
             assert_eq!(
@@ -2566,7 +2541,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(33),
@@ -2581,8 +2556,8 @@ mod tests {
             let oldest_deadline = context.current() + Duration::from_secs(4);
 
             let certify_view = |state: &mut TestState,
-                                schemes: &[ed25519::Scheme],
-                                verifier: &ed25519::Scheme,
+                                schemes: &[ed25519::Scheme<PublicKey>],
+                                verifier: &ed25519::Scheme<PublicKey>,
                                 view: View,
                                 parent: View,
                                 payload: [u8; 32]| {
@@ -2595,7 +2570,7 @@ mod tests {
                 assert!(matches!(state.try_verify(), Verify::Ready(..)));
                 assert!(state.verified(view));
                 let notarization = build_notarization(verifier, schemes, &proposal);
-                assert!(state.add_notarization(notarization).0);
+                assert!(state.add_notarization(&notarization).0);
             };
 
             certify_view(
@@ -2607,7 +2582,7 @@ mod tests {
                 [1u8; 32],
             );
             context.sleep(Duration::from_secs(1)).await;
-            assert!(state.certified(View::new(1), true).is_some());
+            state.certified(View::new(1), true);
             assert_eq!(state.current_view(), View::new(2));
 
             certify_view(
@@ -2619,7 +2594,7 @@ mod tests {
                 [2u8; 32],
             );
             context.sleep(Duration::from_millis(1500)).await;
-            assert!(state.certified(View::new(2), true).is_some());
+            state.certified(View::new(2), true);
             assert_eq!(state.current_view(), View::new(3));
             let v3_certification_deadline = context.current() + Duration::from_secs(2);
 
@@ -2664,7 +2639,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(34),
@@ -2681,7 +2656,7 @@ mod tests {
 
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(34), View::new(1)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(4));
             let leader_deadline = context.current() + Duration::from_secs(10);
 
@@ -2711,7 +2686,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    same_term_timeout,
+                    NZDuration!(same_term_timeout),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(35),
@@ -2734,10 +2709,10 @@ mod tests {
                 Sha256Digest::from([35u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             context.sleep(Duration::from_millis(25)).await;
-            assert!(state.certified(view_1, true).is_some());
+            state.certified(view_1, true);
             assert_eq!(state.current_view(), View::new(2));
 
             context.sleep(Duration::from_millis(5)).await;
@@ -2774,7 +2749,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    same_term_timeout,
+                    NZDuration!(same_term_timeout),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(36),
@@ -2805,10 +2780,10 @@ mod tests {
                 Sha256Digest::from([36u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             context.sleep(same_term_timeout).await;
-            assert!(state.certified(view_1, true).is_some());
+            state.certified(view_1, true);
             assert_eq!(state.current_view(), View::new(2));
             assert_eq!(
                 state.next_timeout(),
@@ -2832,7 +2807,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    stall_timeout,
+                    NZDuration!(stall_timeout),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(7),
@@ -2855,9 +2830,9 @@ mod tests {
                 Sha256Digest::from([7u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
             let entered = context.current();
-            assert!(state.certified(View::new(7), true).is_some());
+            state.certified(View::new(7), true);
             assert_eq!(state.current_view(), View::new(8));
 
             // The stall timeout must anchor on the oldest entered,
@@ -2915,7 +2890,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(9),
@@ -2974,7 +2949,7 @@ mod tests {
             let view_1 = View::new(1);
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(state.epoch(), view_1));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(2));
 
             let deadline_v2 = state.next_timeout();
@@ -3000,7 +2975,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[1],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(20),
+                        NZDuration!(Duration::from_secs(20)),
                         ViewDelta::new(1),
                     ),
                     epoch: Epoch::new(15),
@@ -3016,7 +2991,7 @@ mod tests {
             let parent = propose_and_notarize_view1(&mut state, 118);
 
             let finalization = build_finalization(&verifier, &schemes, &parent);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert_eq!(state.current_view(), View::new(2));
 
             // A buffered, unverified proposal is enough to suppress the hint.
@@ -3067,7 +3042,7 @@ mod tests {
 
             let parent = propose_and_notarize_view1(&mut state, 120);
             let finalization = build_finalization(&verifier, &schemes, &parent);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert_eq!(state.current_view(), View::new(2));
 
             let child = |payload: u8| {
@@ -3135,7 +3110,7 @@ mod tests {
             // the expired/retrying state from the previous view.
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(state.epoch(), view_1));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
 
             let view_2 = state.current_view();
             assert_eq!(view_2, View::new(2));
@@ -3188,7 +3163,7 @@ mod tests {
                 );
                 let nullification =
                     build_nullification(&verifier, &schemes, Rnd::new(state.epoch(), view));
-                assert!(state.add_nullification(nullification));
+                assert!(state.add_nullification(&nullification));
             }
 
             assert_eq!(state.leader_index(View::new(3)), first_leader);
@@ -3232,7 +3207,7 @@ mod tests {
                 );
                 let nullification =
                     build_nullification(&verifier, &schemes, Rnd::new(state.epoch(), view));
-                assert!(state.add_nullification(nullification));
+                assert!(state.add_nullification(&nullification));
             }
 
             let view = View::new(11);
@@ -3259,9 +3234,9 @@ mod tests {
                 Sha256Digest::from([123u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
             assert_eq!(state.certify_candidates().0, vec![proposal.clone()]);
-            assert!(state.certified(View::new(1), true).is_some());
+            state.certified(View::new(1), true);
             assert_eq!(state.current_view(), View::new(2));
 
             let now = context.current();
@@ -3272,7 +3247,7 @@ mod tests {
             );
 
             let finalization = build_finalization(&verifier, &schemes, &proposal);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert_eq!(state.current_view(), View::new(2));
             assert_eq!(state.next_timeout(), (now, TimeoutReason::Inactivity));
         });
@@ -3412,11 +3387,23 @@ mod tests {
                     .is_none()
             );
 
-            // Observe a nullification for current view, which advances us to the next view.
+            // A timeout keeps its vote until the view changes.
+            let (retry, vote) = state
+                .construct_nullify(current, TimeoutReason::LeaderTimeout)
+                .unwrap();
+            assert!(!retry);
+            assert_eq!(
+                state.construct_nullify(current, TimeoutReason::Retry),
+                Some((true, vote))
+            );
+
+            // The vote remains journaled, but only the decision is needed in the old round.
             let current_round = Rnd::new(Epoch::new(4), current);
             let current_nullification = build_nullification(&verifier, &schemes, current_round);
-            assert!(state.add_nullification(current_nullification));
+            assert!(state.add_nullification(&current_nullification));
             assert_eq!(state.current_view(), next);
+            assert!(state.nullify_vote.is_none());
+            assert!(state.nullify_views.contains(&current));
 
             // Past views remain ineligible even if they have a nullification certificate.
             assert!(
@@ -3470,7 +3457,7 @@ mod tests {
                 Sha256Digest::from([1u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &proposal_a);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
 
             // Update last finalize to be in the future
             let removed = state.prune();
@@ -3535,7 +3522,7 @@ mod tests {
 
             // Add notarization certificate
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            state.add_notarization(notarization);
+            state.add_notarization(&notarization);
 
             // The parent is still not certified.
             assert_eq!(
@@ -3574,7 +3561,7 @@ mod tests {
                 Sha256Digest::from([2u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            state.add_notarization(notarization);
+            state.add_notarization(&notarization);
             state.create_round(View::new(2));
 
             // Attempt to get parent payload
@@ -3613,13 +3600,13 @@ mod tests {
                 parent_payload,
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            state.add_notarization(notarization);
-            assert!(state.certified(parent_view, true).is_some());
+            state.add_notarization(&notarization);
+            state.certified(parent_view, true);
 
             for v in [View::new(4), View::new(6)] {
                 let nullification =
                     build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), v));
-                assert!(state.add_nullification(nullification));
+                assert!(state.add_nullification(&nullification));
             }
 
             // View 11 is the start of term 3, so the intra-term skip check does not apply.
@@ -3651,15 +3638,15 @@ mod tests {
                 parent_payload,
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            state.add_notarization(notarization);
-            assert!(state.certified(parent_view, true).is_some());
+            state.add_notarization(&notarization);
+            state.certified(parent_view, true);
 
             // Anchor the rest of term 1 (view 4) and both fully-skipped terms
             // 2 (views 6-10) and 3 (views 11-15) with one nullification each.
             for v in [View::new(4), View::new(6), View::new(11)] {
                 let nullification =
                     build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), v));
-                assert!(state.add_nullification(nullification));
+                assert!(state.add_nullification(&nullification));
             }
 
             // View 16 is the start of term 4, two whole terms past the parent's.
@@ -3691,15 +3678,15 @@ mod tests {
                 parent_payload,
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            state.add_notarization(notarization);
-            assert!(state.certified(parent_view, true).is_some());
+            state.add_notarization(&notarization);
+            state.certified(parent_view, true);
 
             // The parent view itself carries a nullification (covering the rest
             // of term 1) and term 2 is anchored at view 6.
             for v in [parent_view, View::new(6)] {
                 let nullification =
                     build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), v));
-                assert!(state.add_nullification(nullification));
+                assert!(state.add_nullification(&nullification));
             }
 
             // View 11 is the start of term 3; the certified parent remains
@@ -3731,14 +3718,14 @@ mod tests {
                 Sha256Digest::from([9u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            state.add_notarization(notarization);
-            assert!(state.certified(parent_view, true).is_some());
+            state.add_notarization(&notarization);
+            state.certified(parent_view, true);
 
             {
                 let v = View::new(4);
                 let nullification =
                     build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), v));
-                assert!(state.add_nullification(nullification));
+                assert!(state.add_nullification(&nullification));
             }
 
             // View 11 is a term start so the intra-term skip check does not apply,
@@ -3782,7 +3769,7 @@ mod tests {
             let parent = propose_and_notarize_view1(&mut state, 93);
 
             let parent_notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(parent_notarization).0);
+            assert!(state.add_notarization(&parent_notarization).0);
 
             let child = Proposal::new(
                 Rnd::new(Epoch::new(9), View::new(2)),
@@ -3790,21 +3777,18 @@ mod tests {
                 Sha256Digest::from([94u8; 32]),
             );
             assert!(state.set_proposal(View::new(2), &child));
-            // With the lookahead disabled, no view is inside the issuance
-            // window, so verification requests the uncertified parent's
-            // notarization from the leader.
-            assert!(matches!(
-                state.try_verify(),
-                Verify::Resolve { view, kind: Kind::Notarization, .. } if view == View::new(1)
-            ));
+
+            // The parent is already here. Without lookahead, verification waits for
+            // certification even before the resolver learns of the notarization.
+            assert!(matches!(state.try_verify(), Verify::Wait));
 
             let child_notarization = build_notarization(&verifier, &schemes, &child);
-            assert!(state.add_notarization(child_notarization).0);
+            assert!(state.add_notarization(&child_notarization).0);
             let candidates = state.certify_candidates().0;
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].round.view(), View::new(1));
 
-            assert!(state.certified(View::new(1), true).is_some());
+            state.certified(View::new(1), true);
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
         });
     }
@@ -3836,7 +3820,7 @@ mod tests {
             // covers the rest of its term and sets the next term's leader.
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(9), View::new(3)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(6));
 
             // An older term-start parent requires a certificate at the proposer,
@@ -3872,8 +3856,8 @@ mod tests {
                 Sha256Digest::from([43u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(2), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(2), true);
             let Verify::Ready(ctx, proposal) = state.try_verify() else {
                 panic!("proposal should verify once the parent certifies");
             };
@@ -3912,7 +3896,7 @@ mod tests {
             // start certifies without its parent, so its certification is requested.
             let child = fetch_proposal(6, 2, 44);
             let notarization = build_notarization(&verifier, &schemes, &child);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
             let (ready, fetches) = state.certify_candidates();
             assert_eq!(ready, vec![child.clone()]);
             assert!(fetches.is_empty());
@@ -3923,7 +3907,7 @@ mod tests {
             // is requested from that leader.
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(9), View::new(3)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(6));
             let leader =
                 participants[usize::from(state.leader_index(View::new(6)).unwrap())].clone();
@@ -3943,8 +3927,8 @@ mod tests {
             // Certifying the parent resolves the ancestry.
             let parent = fetch_proposal(2, 1, 43);
             let notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(2), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(2), true);
             assert_eq!(state.parent_payload(&child), Ok(parent.payload));
 
             // The leader proposes view 7 on the notarized view 6.
@@ -3985,7 +3969,7 @@ mod tests {
             let parent = propose_and_notarize_view1(&mut state, 101);
 
             let parent_notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(parent_notarization).0);
+            assert!(state.add_notarization(&parent_notarization).0);
 
             let child = Proposal::new(
                 Rnd::new(Epoch::new(9), View::new(2)),
@@ -3997,7 +3981,7 @@ mod tests {
             assert!(state.verified(View::new(2)));
 
             let child_notarization = build_notarization(&verifier, &schemes, &child);
-            assert!(state.add_notarization(child_notarization).0);
+            assert!(state.add_notarization(&child_notarization).0);
 
             let candidates = state.certify_candidates().0;
             assert_eq!(candidates.len(), 1);
@@ -4007,11 +3991,11 @@ mod tests {
                     .any(|proposal| proposal.round.view() == View::new(1))
             );
 
-            assert!(state.certified(View::new(1), false).is_some());
+            state.certified(View::new(1), false);
 
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(9), View::new(1)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
 
             assert_eq!(
                 state.find_parent(View::new(6)),
@@ -4081,7 +4065,7 @@ mod tests {
             // parent. This widens the in-flight resolver fetch.
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &p3))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &p3))
                     .0
             );
             let (ready, fetches) = state.certify_candidates();
@@ -4101,14 +4085,14 @@ mod tests {
             let p2 = fetch_proposal(2, 1, 102);
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &p2))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &p2))
                     .0
             );
             let (ready, fetches) = state.certify_candidates();
             assert_eq!(ready.len(), 1);
             assert_eq!(ready[0].round.view(), View::new(2));
             assert!(fetches.is_empty());
-            assert!(state.certified(View::new(2), true).is_some());
+            state.certified(View::new(2), true);
 
             let (ready, fetches) = state.certify_candidates();
             assert_eq!(ready.len(), 1);
@@ -4150,7 +4134,7 @@ mod tests {
             let p6 = fetch_proposal(6, 5, 106);
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &p6))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &p6))
                     .0
             );
             // Precondition: the candidate's and parent's rounds are leaderless.
@@ -4169,7 +4153,7 @@ mod tests {
             let p5 = fetch_proposal(5, 4, 105);
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &p5))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &p5))
                     .0
             );
             let (ready, fetches) = state.certify_candidates();
@@ -4213,7 +4197,7 @@ mod tests {
             let p10 = fetch_proposal(10, 9, 110);
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &p10))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &p10))
                     .0
             );
             let (ready, fetches) = state.certify_candidates();
@@ -4255,7 +4239,7 @@ mod tests {
             let term_start = fetch_proposal(6, 1, 61);
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &term_start))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &term_start))
                     .0
             );
             let (ready, fetches) = state.certify_candidates();
@@ -4292,14 +4276,14 @@ mod tests {
             let bad_parent = fetch_proposal(2, 2, 60);
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &bad_parent))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &bad_parent))
                     .0
             );
             // An intra-term proposal that skips views 2 and 3.
             let skip = fetch_proposal(4, 1, 61);
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &skip))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &skip))
                     .0
             );
 
@@ -4440,7 +4424,7 @@ mod tests {
                 Sha256Digest::from([111u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &parent);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert_eq!(state.current_view(), View::new(2));
 
             let child = Proposal::new(
@@ -4485,8 +4469,8 @@ mod tests {
                 Sha256Digest::from([113u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(1), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(1), true);
             assert_eq!(state.current_view(), View::new(2));
 
             let child = Proposal::new(
@@ -4525,23 +4509,23 @@ mod tests {
 
             // Notarized: forwardable.
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
             assert!(state.forwardable_proposal(view).is_some());
 
             // Our certification rejected it: not forwardable.
-            assert!(state.certified(view, false).is_some());
+            state.certified(view, false);
             assert!(state.forwardable_proposal(view).is_none());
 
             // A subsequent nullification changes nothing.
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(13), view));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(2));
             assert!(state.forwardable_proposal(view).is_none());
 
             // A finalization overrides the local rejection.
             let finalization = build_finalization(&verifier, &schemes, &proposal);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert!(state.forwardable_proposal(view).is_some());
         });
     }
@@ -4608,7 +4592,7 @@ mod tests {
             );
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &q1))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &q1))
                     .0
             );
             assert!(state.parent_payload(&d3).is_err());
@@ -4618,7 +4602,7 @@ mod tests {
             // counts.
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &c2))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &c2))
                     .0
             );
             assert_eq!(state.parent_payload(&d3), Ok(c2.payload));
@@ -4656,7 +4640,7 @@ mod tests {
 
             // P1 is notarized while its verification is in flight. The request stands.
             let notarization = build_notarization(&verifier, &schemes, &p1);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
             assert!(!state.verification_superseded(View::new(1)));
 
             // The verdict still counts.
@@ -4713,7 +4697,7 @@ mod tests {
                 Sha256Digest::from([119u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_b);
-            let (added, equivocator) = state.add_notarization(notarization);
+            let (added, equivocator) = state.add_notarization(&notarization);
             assert!(added);
             assert!(equivocator.is_some());
             assert_eq!(state.parent_payload(&child), Ok(parent_b.payload));
@@ -4776,14 +4760,14 @@ mod tests {
                 Sha256Digest::from([122u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_b);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
             assert_eq!(state.parent_payload(&child), Ok(parent_b.payload));
 
             // The automaton then rejects the child it verified against
             // parent_a. That verdict says nothing about parent_b.
             state.verification_failed(View::new(2), TimeoutReason::InvalidProposal);
 
-            assert!(state.certified(View::new(1), true).is_some());
+            state.certified(View::new(1), true);
             assert_eq!(state.current_view(), View::new(2));
             assert!(!matches!(
                 state.next_timeout(),
@@ -4823,7 +4807,7 @@ mod tests {
             // B, a conflicting proposal on the same parent, is notarized at view 1.
             let b = fetch_proposal(1, 0, 128);
             let notarization = build_notarization(&verifier, &schemes, &b);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             // The automaton then rejects A. That verdict says nothing about B.
             state.verification_failed(View::new(1), TimeoutReason::InvalidProposal);
@@ -4883,7 +4867,7 @@ mod tests {
                 Sha256Digest::from([122u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &parent_b);
-            let (added, equivocator) = state.add_finalization(finalization);
+            let (added, equivocator) = state.add_finalization(&finalization);
             assert!(added);
             assert!(equivocator.is_some());
             assert_eq!(state.parent_payload(&child), Ok(parent_b.payload));
@@ -4922,7 +4906,7 @@ mod tests {
             assert!(state.construct_notarize(View::new(1)).is_some());
 
             let notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             let child = Proposal::new(
                 Rnd::new(Epoch::new(9), View::new(2)),
@@ -4935,7 +4919,7 @@ mod tests {
 
             // Local certification rejects the parent and we nullify it. The
             // optimistic child must no longer be signable.
-            assert!(state.certified(View::new(1), false).is_some());
+            state.certified(View::new(1), false);
             assert!(
                 state
                     .construct_nullify(View::new(1), TimeoutReason::FailedCertification)
@@ -4947,13 +4931,13 @@ mod tests {
             );
             // The notarized child must also remain ineligible for certification.
             let child_notarization = build_notarization(&verifier, &schemes, &child);
-            assert!(state.add_notarization(child_notarization).0);
+            assert!(state.add_notarization(&child_notarization).0);
             assert!(state.certify_candidates().0.is_empty());
 
             // A finalization certificate for the parent overrides the local
             // rejection and restores it as usable ancestry.
             let finalization = build_finalization(&verifier, &schemes, &parent);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert!(state.construct_notarize(View::new(2)).is_some());
             assert_eq!(state.certify_candidates().0, vec![child]);
         });
@@ -4984,12 +4968,12 @@ mod tests {
             let descendant = fetch_proposal(2, 1, 117);
             for proposal in [&ancestor, &descendant] {
                 let notarization = build_notarization(&verifier, &schemes, proposal);
-                assert!(state.add_notarization(notarization).0);
+                assert!(state.add_notarization(&notarization).0);
             }
 
             // Restore a rejected certification for the ancestor. It must veto
             // the descendant's otherwise certificate-backed ancestry.
-            state.replay(&Artifact::Certification(ancestor.round, false));
+            state.certified(ancestor.view(), false);
             assert!(
                 state
                     .optimistic_ancestry_payload(descendant.view())
@@ -4999,7 +4983,7 @@ mod tests {
             // A descendant finalization covers the rejection and makes that
             // certificate usable again.
             let finalization = build_finalization(&verifier, &schemes, &descendant);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert_eq!(
                 state
                     .optimistic_ancestry_payload(descendant.view())
@@ -5038,8 +5022,8 @@ mod tests {
             assert_eq!(child_context.parent, (View::new(1), parent.payload));
 
             let notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(1), false).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(1), false);
             assert!(
                 state
                     .construct_nullify(View::new(1), TimeoutReason::FailedCertification)
@@ -5132,7 +5116,7 @@ mod tests {
                 Sha256Digest::from([98u8; 32]),
             );
             let parent_notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(parent_notarization).0);
+            assert!(state.add_notarization(&parent_notarization).0);
 
             let child = Proposal::new(
                 Rnd::new(Epoch::new(9), View::new(2)),
@@ -5140,13 +5124,13 @@ mod tests {
                 Sha256Digest::from([99u8; 32]),
             );
             let child_notarization = build_notarization(&verifier, &schemes, &child);
-            assert!(state.add_notarization(child_notarization).0);
+            assert!(state.add_notarization(&child_notarization).0);
 
             let candidates = state.certify_candidates().0;
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].round.view(), View::new(1));
 
-            assert!(state.certified(View::new(1), true).is_some());
+            state.certified(View::new(1), true);
             let candidates = state.certify_candidates().0;
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].round.view(), View::new(2));
@@ -5185,7 +5169,7 @@ mod tests {
             ];
             for proposal in proposals.iter().rev() {
                 let notarization = build_notarization(&verifier, &schemes, proposal);
-                assert!(state.add_notarization(notarization).0);
+                assert!(state.add_notarization(&notarization).0);
             }
 
             // Each successful certification wakes only its immediate child.
@@ -5198,7 +5182,7 @@ mod tests {
                     state.certification_candidates.is_empty(),
                     "parent-blocked descendants must remain dormant"
                 );
-                assert!(state.certified(proposal.view(), true).is_some());
+                state.certified(proposal.view(), true);
             }
         });
     }
@@ -5229,7 +5213,7 @@ mod tests {
             let child = fetch_proposal(3, 2, 103);
             for proposal in [&parent, &child] {
                 let notarization = build_notarization(&verifier, &schemes, proposal);
-                assert!(state.add_notarization(notarization).0);
+                assert!(state.add_notarization(&notarization).0);
             }
 
             let (ready, fetches) = state.certify_candidates();
@@ -5237,11 +5221,11 @@ mod tests {
             assert!(fetches.is_empty());
             assert!(state.certification_candidates.is_empty());
 
-            assert!(state.certified(parent.view(), false).is_some());
+            state.certified(parent.view(), false);
             assert!(state.certify_candidates().0.is_empty());
 
             let finalization = build_finalization(&verifier, &schemes, &parent);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert_eq!(state.certify_candidates().0, vec![child]);
         });
     }
@@ -5284,7 +5268,7 @@ mod tests {
             );
 
             let notarization = build_notarization(&verifier, &schemes, &proposal_v2);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             assert!(
                 state.views.contains_key(&View::new(4)),
@@ -5338,7 +5322,7 @@ mod tests {
                 .expect("proposal must be tracked");
             let notarization = build_notarization(&verifier, &schemes, &proposal);
             let probes = state.issuance_window_probes.get();
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             // The anchor reaches every remaining in-term view and stops at the
             // next term start.
@@ -5387,7 +5371,7 @@ mod tests {
                 Sha256Digest::from([96u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal_v10);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             // A notarization for view 1 must still open its own window.
             let proposal_v1 = Proposal::new(
@@ -5396,7 +5380,7 @@ mod tests {
                 Sha256Digest::from([97u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal_v1);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             for view in 2..=4u64 {
                 assert!(
@@ -5438,7 +5422,7 @@ mod tests {
             assert!(state.verified(View::new(2)));
 
             let notarization = build_notarization(&verifier, &schemes, &descendant);
-            let (added, equivocator) = state.add_notarization(notarization);
+            let (added, equivocator) = state.add_notarization(&notarization);
             assert!(added);
             assert!(equivocator.is_none());
             assert_eq!(
@@ -5455,11 +5439,11 @@ mod tests {
             // A direct notarization is still not enough: certification is the
             // remaining requirement.
             let notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
             assert!(state.construct_finalize(View::new(1)).is_none());
 
             // Certification completes the requirement.
-            assert!(state.certified(View::new(1), true).is_some());
+            state.certified(View::new(1), true);
             assert!(state.construct_finalize(View::new(1)).is_some());
         });
     }
@@ -5509,7 +5493,7 @@ mod tests {
             assert!(state.set_proposal(View::new(3), &view3));
             assert!(state.verified(View::new(3)));
             let notarization = build_notarization(&verifier, &schemes, &view3);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             assert!(state.optimistic_ancestry_payload(View::new(2)).is_none());
         });
@@ -5583,7 +5567,7 @@ mod tests {
                 Sha256Digest::from([120u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes[1..], &proposal_v1);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             // The optimistic child of the notarized view is immediately votable.
             let proposal_v2 = Proposal::new(
@@ -5625,8 +5609,8 @@ mod tests {
                 Sha256Digest::from([122u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes[1..], &proposal_v1);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(1), false).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(1), false);
 
             let proposal_v2 = Proposal::new(
                 Rnd::new(Epoch::new(11), View::new(2)),
@@ -5669,8 +5653,8 @@ mod tests {
                 Sha256Digest::from([130u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &proposal_v1);
-            assert!(state.add_finalization(finalization).0);
-            assert!(state.notarization(View::new(1)).is_none());
+            assert!(state.add_finalization(&finalization).0);
+            assert!(!state.views.get(&View::new(1)).is_some_and(Round::notarized));
 
             let proposal_v2 = Proposal::new(
                 Rnd::new(Epoch::new(11), View::new(2)),
@@ -5727,7 +5711,7 @@ mod tests {
                     Sha256Digest::from([payload; 32]),
                 );
                 let notarization = build_notarization(&verifier, &schemes, &proposal);
-                assert!(state.add_notarization(notarization).0);
+                assert!(state.add_notarization(&notarization).0);
             }
 
             // View 4's window spans views 1..4, so the notarization at view 2
@@ -5740,7 +5724,7 @@ mod tests {
                 Sha256Digest::from([142u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &proposal_v4);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
 
             // Retention of 1 puts the activity floor at view 3.
             let removed = state.prune();
@@ -5786,7 +5770,7 @@ mod tests {
                 Sha256Digest::from([124u8; 32]),
             );
             let notarization_v1 = build_notarization(&verifier, &schemes[1..], &proposal_v1);
-            assert!(state.add_notarization(notarization_v1).0);
+            assert!(state.add_notarization(&notarization_v1).0);
 
             // The optimistic child is votable and reaches a notarization.
             let proposal_v2 = Proposal::new(
@@ -5798,17 +5782,17 @@ mod tests {
             assert!(state.verified(View::new(2)));
             assert!(state.construct_notarize(View::new(2)).is_some());
             let notarization_v2 = build_notarization(&verifier, &schemes, &proposal_v2);
-            assert!(state.add_notarization(notarization_v2).0);
+            assert!(state.add_notarization(&notarization_v2).0);
 
             // A certified child alone does not authorize a finalize vote.
-            assert!(state.certified(View::new(2), true).is_some());
+            state.certified(View::new(2), true);
             assert!(
                 state.construct_finalize(View::new(2)).is_none(),
                 "finalize must wait for the parent's explicit certification"
             );
 
             // Certifying the parent releases the gate.
-            assert!(state.certified(View::new(1), true).is_some());
+            state.certified(View::new(1), true);
             assert!(state.construct_finalize(View::new(2)).is_some());
         });
     }
@@ -5840,10 +5824,10 @@ mod tests {
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal);
 
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
             assert_eq!(state.current_view(), View::new(1));
 
-            assert!(state.certified(View::new(1), false).is_some());
+            state.certified(View::new(1), false);
 
             let (is_retry, nullify) = state
                 .construct_nullify(View::new(1), TimeoutReason::FailedCertification)
@@ -5872,15 +5856,11 @@ mod tests {
             let view = View::new(1);
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), view));
-            assert!(state.add_nullification(nullification.clone()));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(6));
-            let entry = state.get_best_certificate();
-            assert!(
-                matches!(
-                    entry,
-                    Some(Certificate::Nullification(ref cert)) if cert == &nullification
-                ),
-                "expected nullification entry certificate"
+            assert_eq!(
+                state.get_best_certificate(),
+                Some((view, CertificateKind::Nullification))
             );
         });
     }
@@ -5904,27 +5884,27 @@ mod tests {
             );
 
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            state.add_notarization(notarization.clone());
-            assert!(state.certified(view, true).is_some());
-            assert!(matches!(
+            state.add_notarization(&notarization);
+            state.certified(view, true);
+            assert_eq!(
                 state.get_best_certificate(),
-                Some(Certificate::Notarization(ref n)) if n == &notarization
-            ));
+                Some((view, CertificateKind::Notarization))
+            );
 
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), view));
-            assert!(state.add_nullification(nullification.clone()));
-            assert!(matches!(
+            assert!(state.add_nullification(&nullification));
+            assert_eq!(
                 state.get_best_certificate(),
-                Some(Certificate::Nullification(ref n)) if n == &nullification
-            ));
+                Some((view, CertificateKind::Nullification))
+            );
 
             let finalization = build_finalization(&verifier, &schemes, &proposal);
-            let _ = state.add_finalization(finalization.clone());
-            assert!(matches!(
+            let _ = state.add_finalization(&finalization);
+            assert_eq!(
                 state.get_best_certificate(),
-                Some(Certificate::Finalization(ref f)) if f == &finalization
-            ));
+                Some((view, CertificateKind::Finalization))
+            );
         });
     }
 
@@ -5942,7 +5922,7 @@ mod tests {
             // Add nullification certificate for view 1
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(1)));
-            state.add_nullification(nullification);
+            state.add_nullification(&nullification);
 
             // Get genesis payload
             let proposal = Proposal::new(
@@ -5973,7 +5953,7 @@ mod tests {
                 Sha256Digest::from([1u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &proposal_a);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
 
             // Attempt to verify before finalized
             let proposal = Proposal::new(
@@ -6011,7 +5991,7 @@ mod tests {
                 Sha256Digest::from([1u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            state.add_notarization(notarization);
+            state.add_notarization(&notarization);
             state.certified(parent_view, true);
 
             // Propose at view 3 with parent view 1. Both are within the same term
@@ -6048,7 +6028,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &verifier,
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(2),
                     ),
                     epoch,
@@ -6068,7 +6048,7 @@ mod tests {
                 Sha256Digest::from([1u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &notarization_proposal);
-            state.add_notarization(notarization);
+            state.add_notarization(&notarization);
             assert!(state.leader_index(View::new(3)).is_some());
 
             // Inject a proposal at view 3 whose parent is view 1. Both are
@@ -6127,7 +6107,7 @@ mod tests {
                 Sha256Digest::from([1u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &finalized_proposal);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
 
             // Inject a proposal whose parent is below the finalized floor.
             let view = state.current_view();
@@ -6233,13 +6213,13 @@ mod tests {
                 Sha256Digest::from([41u8; 32]),
             );
             let parent_notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(parent_notarization).0);
-            assert!(state.certified(View::new(1), true).is_some());
+            assert!(state.add_notarization(&parent_notarization).0);
+            state.certified(View::new(1), true);
             let _ = state.certify_candidates();
             assert_eq!(state.leader_index(view), Some(Participant::new(0)));
 
             // Replay our own notarize vote.
-            state.replay(&Artifact::Notarize(local_vote));
+            state.replay(&Vote::Notarize(local_vote));
 
             // Proposal should be restored in the round.
             let round = state.views.get(&view).expect("replayed round must exist");
@@ -6255,7 +6235,7 @@ mod tests {
             assert!(!matches!(state.try_verify(), Verify::Ready(..)));
 
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
 
             let candidates = state.certify_candidates().0;
@@ -6276,7 +6256,7 @@ mod tests {
             let elector = round_robin_with_term(
                 &verifier,
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(4),
+                NZDuration!(Duration::from_secs(4)),
                 ViewDelta::new(2),
             );
             // Use a non-leader so its local vote is the event that opens the
@@ -6284,7 +6264,7 @@ mod tests {
             let leader_idx = usize::from(elector.elect(Rnd::new(epoch, View::new(1)), ()));
             let local_idx = (leader_idx + 1) % schemes.len();
 
-            let config = |scheme: ed25519::Scheme, elector| {
+            let config = |scheme: ed25519::Scheme<PublicKey>, elector| {
                 let skip_budget = scheme.participants().len() as u64;
                 Config {
                     scheme,
@@ -6333,7 +6313,7 @@ mod tests {
                 config(schemes[local_idx].clone(), elector),
             );
             restarted.set_genesis(test_genesis());
-            restarted.replay(&Artifact::Notarize(local_vote));
+            restarted.replay(&Vote::Notarize(local_vote));
             assert!(restarted.set_proposal(View::new(2), &child));
 
             // Replay must restore the ancestry gate that admitted the child on
@@ -6381,7 +6361,7 @@ mod tests {
             assert_eq!(state.leader_index(view), Some(Participant::new(0)));
 
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            let (added, equivocator) = state.add_notarization(notarization);
+            let (added, equivocator) = state.add_notarization(&notarization);
             assert!(added);
             assert!(equivocator.is_none());
 
@@ -6391,70 +6371,44 @@ mod tests {
         });
     }
 
-    #[test]
-    fn replay_restores_conflict_state() {
-        let runtime = deterministic::Runner::default();
-        runtime.start(|mut context| async move {
-            let namespace = b"ns".to_vec();
-            let Fixture {
-                schemes, verifier, ..
-            } = ed25519::fixture(&mut context, &namespace, 4);
-            let mut scheme_iter = schemes.into_iter();
-            let local_scheme = scheme_iter.next().unwrap();
-            let other_schemes: Vec<_> = scheme_iter.collect();
-            let epoch: Epoch = Epoch::new(3);
-            let mut state = State::new(
-                context.child("state"),
-                Config {
-                    scheme: local_scheme.clone(),
-                    elector: round_robin(&local_scheme),
-                    epoch: Epoch::new(1),
-                    view_retention: ViewDelta::new(5),
-                    leader_timeout: Duration::from_secs(1),
-                    certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(3),
-                    skip_budget: local_scheme.participants().len() as u64,
-                },
+    /// Replay must preserve a conflict between the local vote and the notarized proposal.
+    #[rstest]
+    // A matching vote leaves the certified proposal eligible for finalization.
+    #[case::matching_vote(false)]
+    // Certification cannot clear evidence of leader equivocation.
+    #[case::conflicting_vote(true)]
+    fn replay_restores_conflict_state(#[case] conflicts: bool) {
+        deterministic::Runner::default().start(move |mut context| async move {
+            // The other three validators can notarize without our vote.
+            let (fixture, mut state) = setup_state_with(
+                &mut context,
+                4,
+                0,
+                1,
+                5,
+                TermLength::ONE,
+                ViewDelta::new(0),
+                4,
             );
-            state.set_genesis(test_genesis());
-            let view = View::new(4);
-            let round = Rnd::new(epoch, view);
-            let proposal_a = Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([21u8; 32]));
-            let proposal_b = Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([22u8; 32]));
-            let local_vote = Notarize::sign(&local_scheme, proposal_a).unwrap();
+            let view = state.current_view();
+            let round = Rnd::new(Epoch::new(1), view);
+            let proposal = Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([22u8; 32]));
+            let proof = build_notarization(&fixture.verifier, &fixture.schemes[1..], &proposal);
 
-            // Replay local notarize vote
-            state.replay(&Artifact::Notarize(local_vote.clone()));
+            // Replay the local vote before certifying the notarized proposal.
+            let local = if conflicts {
+                Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([21u8; 32]))
+            } else {
+                proposal.clone()
+            };
+            let vote = Notarize::sign(&fixture.schemes[0], local).unwrap();
+            state.replay(&Vote::Notarize(vote));
+            assert!(state.add_notarization(&proof).0);
+            state.certified(view, true);
 
-            // Add conflicting notarization certificate and replay
-            let conflicting = build_notarization(&verifier, &other_schemes[..3], &proposal_b);
-            state.add_notarization(conflicting.clone());
-            state.replay(&Artifact::Notarization(conflicting.clone()));
-
-            // Shouldn't finalize the certificate's proposal (proposal_b)
-            assert!(state.construct_finalize(view).is_none());
-
-            // Restart state and replay
-            let mut restarted = State::new(
-                context.child("state_restarted"),
-                Config {
-                    scheme: local_scheme.clone(),
-                    elector: round_robin(&local_scheme),
-                    epoch: Epoch::new(1),
-                    view_retention: ViewDelta::new(5),
-                    leader_timeout: Duration::from_secs(1),
-                    certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(3),
-                    skip_budget: local_scheme.participants().len() as u64,
-                },
-            );
-            restarted.set_genesis(test_genesis());
-            restarted.replay(&Artifact::Notarize(local_vote));
-            restarted.add_notarization(conflicting.clone());
-            restarted.replay(&Artifact::Notarization(conflicting));
-
-            // Shouldn't finalize the certificate's proposal (proposal_b)
-            assert!(restarted.construct_finalize(view).is_none());
+            // Check which proposal, if any, the voter signs.
+            let finalized = state.construct_finalize(view).map(|vote| vote.proposal);
+            assert_eq!(finalized, (!conflicts).then_some(proposal));
         });
     }
 
@@ -6501,7 +6455,7 @@ mod tests {
                 Sha256Digest::from([1u8; 32]),
             );
             let local_vote = Notarize::sign(&schemes[1], proposal_x).unwrap();
-            state.replay(&Artifact::Notarize(local_vote));
+            state.replay(&Vote::Notarize(local_vote));
 
             // The rebuilt batcher re-forwards the leader's notarize, now
             // carrying the conflicting proposal.
@@ -6516,7 +6470,7 @@ mod tests {
             // participants) finalized the conflicting proposal.
             let others = [schemes[0].clone(), schemes[2].clone(), schemes[3].clone()];
             let finalization = build_finalization(&verifier, &others, &proposal_y);
-            let (added, equivocator) = state.add_finalization(finalization);
+            let (added, equivocator) = state.add_finalization(&finalization);
             assert!(added);
             assert_eq!(equivocator.unwrap(), participants[2]);
 
@@ -6561,7 +6515,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &local_scheme,
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(2),
                     ),
                     epoch: Epoch::new(12),
@@ -6581,7 +6535,7 @@ mod tests {
             assert!(state.set_proposal(View::new(2), &descendant));
             assert!(state.verified(View::new(2)));
             let notarization = build_notarization(&verifier, &schemes, &descendant);
-            assert!(state.add_notarization(notarization.clone()).0);
+            assert!(state.add_notarization(&notarization).0);
             assert_eq!(
                 state.optimistic_ancestry_payload(View::new(1)).copied(),
                 Some(Sha256Digest::from([121u8; 32]))
@@ -6594,7 +6548,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &local_scheme,
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(2),
                     ),
                     epoch: Epoch::new(12),
@@ -6608,8 +6562,7 @@ mod tests {
             restarted.set_genesis(test_genesis());
             assert!(restarted.set_proposal(View::new(2), &descendant));
             assert!(restarted.verified(View::new(2)));
-            restarted.add_notarization(notarization.clone());
-            restarted.replay(&Artifact::Notarization(notarization));
+            restarted.add_notarization(&notarization);
 
             // The descendant certificate alone does not restore the ancestor:
             // optimistic ancestry needs our own replayed notarize vote.
@@ -6619,7 +6572,7 @@ mod tests {
                     .is_none()
             );
 
-            restarted.replay(&Artifact::Notarize(local_vote));
+            restarted.replay(&Vote::Notarize(local_vote));
             assert_eq!(
                 restarted.optimistic_ancestry_payload(View::new(1)).copied(),
                 Some(Sha256Digest::from([121u8; 32]))
@@ -6673,8 +6626,8 @@ mod tests {
             // verification request was consumed, so without the latch the view
             // would stall until certification timeout.
             let notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(1), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(1), true);
             assert_eq!(state.current_view(), View::new(2));
             assert_eq!(
                 state.next_timeout(),
@@ -6742,8 +6695,8 @@ mod tests {
 
             // Entering view 2 finds the latch already armed.
             let notarization = build_notarization(&verifier, &schemes, &parent);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(1), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(1), true);
             assert_eq!(state.current_view(), View::new(2));
             assert_eq!(
                 state.next_timeout(),
@@ -6797,7 +6750,7 @@ mod tests {
 
             // Add notarizations for views 3-8
             for i in 3..=8u64 {
-                state.add_notarization(make_notarization(View::new(i)));
+                state.add_notarization(&make_notarization(View::new(i)));
             }
 
             // All 6 views should be candidates
@@ -6814,14 +6767,13 @@ mod tests {
             assert!(state.certify_candidates().0.is_empty());
 
             // Complete certification for view 7 (success)
-            let notarization = state.certified(View::new(7), true);
-            assert!(notarization.is_some());
+            state.certified(View::new(7), true);
 
             // View 7 should not be aborted (it was certified successfully)
             assert!(!state.is_certify_aborted(View::new(7)));
 
             // Finalizing view 5 aborts the handles for views 3, 4, and 5.
-            state.add_finalization(make_finalization(View::new(5)));
+            state.add_finalization(&make_finalization(View::new(5)));
 
             // Verify views 3, 4, 5 had their certification aborted
             assert!(state.is_certify_aborted(View::new(3)));
@@ -6839,7 +6791,7 @@ mod tests {
             assert!(state.certify_candidates().0.is_empty());
 
             // Add view 9, should be returned as candidate
-            state.add_notarization(make_notarization(View::new(9)));
+            state.add_notarization(&make_notarization(View::new(9)));
             let candidates = state.certify_candidates().0;
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].round.view(), View::new(9));
@@ -6847,7 +6799,7 @@ mod tests {
             // Set handle for view 9, add view 10
             let handle9 = pool.push(futures::future::pending());
             state.set_certify_handle(View::new(9), handle9);
-            state.add_notarization(make_notarization(View::new(10)));
+            state.add_notarization(&make_notarization(View::new(10)));
 
             // View 10 returned (view 9 has handle)
             let candidates = state.certify_candidates().0;
@@ -6855,11 +6807,11 @@ mod tests {
             assert_eq!(candidates[0].round.view(), View::new(10));
 
             // Finalizing view 9 aborts its handle.
-            state.add_finalization(make_finalization(View::new(9)));
+            state.add_finalization(&make_finalization(View::new(9)));
             assert!(state.is_certify_aborted(View::new(9)));
 
             // Add view 11, should be returned
-            state.add_notarization(make_notarization(View::new(11)));
+            state.add_notarization(&make_notarization(View::new(11)));
             let candidates = state.certify_candidates().0;
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].round.view(), View::new(11));
@@ -6909,9 +6861,9 @@ mod tests {
             let stale_view = View::new(2);
             let live_view = View::new(3);
 
-            state.add_notarization(make_notarization(stale_view));
-            state.add_notarization(make_notarization(live_view));
-            state.add_finalization(make_finalization(stale_view));
+            state.add_notarization(&make_notarization(stale_view));
+            state.add_notarization(&make_notarization(live_view));
+            state.add_finalization(&make_finalization(stale_view));
 
             // Reinsert a stale candidate to exercise the defensive finalized-view guard.
             state.certification_candidates.insert(stale_view);
@@ -6953,12 +6905,12 @@ mod tests {
             );
 
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
 
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), view));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
 
             let candidates = state.certify_candidates().0;
             assert_eq!(candidates.len(), 1);
@@ -6985,7 +6937,7 @@ mod tests {
             );
 
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
 
             let candidates = state.certify_candidates().0;
@@ -6998,11 +6950,11 @@ mod tests {
 
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), view));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert!(!state.is_certify_aborted(view));
 
             // Late certification completion is still accepted until the view is finalized.
-            assert!(state.certified(view, true).is_some());
+            state.certified(view, true);
             assert!(state.explicit_ancestry_payload(view).is_some());
         });
     }
@@ -7043,8 +6995,8 @@ mod tests {
             );
             let certified_notarization =
                 build_notarization(&verifier, &schemes, &certified_proposal);
-            assert!(state.add_notarization(certified_notarization).0);
-            assert!(state.certified(certified_view, true).is_some());
+            assert!(state.add_notarization(&certified_notarization).0);
+            state.certified(certified_view, true);
 
             // Start certification for view 2, then nullify it before completion.
             let nullified_view = View::new(2);
@@ -7056,14 +7008,14 @@ mod tests {
             );
             let nullified_notarization =
                 build_notarization(&verifier, &schemes, &nullified_proposal);
-            assert!(state.add_notarization(nullified_notarization).0);
+            assert!(state.add_notarization(&nullified_notarization).0);
             assert_eq!(state.certify_candidates().0, vec![nullified_proposal]);
             let mut pool = AbortablePool::<()>::default();
             let handle = pool.push(futures::future::pending());
             state.set_certify_handle(nullified_view, handle);
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), nullified_view));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
 
             // The view-3 leader signs a header that reuses the honest block's
             // payload but declares the older certified parent.
@@ -7110,7 +7062,7 @@ mod tests {
                 &Sequential,
             )
             .expect("notarization");
-            let (added, equivocator) = state.add_notarization(good_notarization);
+            let (added, equivocator) = state.add_notarization(&good_notarization);
             assert!(added);
             assert!(equivocator.is_some());
             assert_eq!(state.certify_candidates().0, vec![good_proposal]);
@@ -7147,12 +7099,12 @@ mod tests {
                 Proposal::new(Rnd::new(Epoch::new(1), parent_view), GENESIS_VIEW, payload);
 
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
 
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), parent_view));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
 
             // With RoundRobin and 4 participants, epoch=1 implies view=3 leader is index 0 (our signer).
             assert_eq!(state.leader_index(child_view), Some(Participant::new(0)));
@@ -7162,7 +7114,7 @@ mod tests {
             assert!(state.try_propose().is_none());
 
             // Late certification after nullification is still recorded.
-            assert!(state.certified(parent_view, true).is_some());
+            state.certified(parent_view, true);
 
             // Child proposal selection should build on the now-certified parent view.
             let propose_context = state
@@ -7208,12 +7160,12 @@ mod tests {
             );
 
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
 
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), parent_view));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), child_view);
             assert_eq!(state.leader_index(child_view), Some(Participant::new(0)));
 
@@ -7229,7 +7181,7 @@ mod tests {
             assert!(!matches!(state.try_verify(), Verify::Ready(..)));
 
             // Late certification after nullification should unblock parent check for verification.
-            assert!(state.certified(parent_view, true).is_some());
+            state.certified(parent_view, true);
             let Verify::Ready(ctx, proposal) = state.try_verify() else {
                 panic!("verify context should exist");
             };
@@ -7255,7 +7207,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[2],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -7275,13 +7227,12 @@ mod tests {
                 Sha256Digest::from([93u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
-            assert!(state.certified(parent_view, true).is_some());
+            state.certified(parent_view, true);
 
-            let nullification =
-                build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(2)));
-            state.replay(&Artifact::Nullification(nullification));
+            // Exercise the parent rule inside the term, before the term jump.
+            state.nullification_views.insert(View::new(2));
 
             assert!(state.enter_view(View::new(3)));
             state.set_leader(View::new(3), None);
@@ -7306,7 +7257,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[3],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -7327,13 +7278,13 @@ mod tests {
                 parent_payload,
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
-            assert!(state.certified(parent_view, true).is_some());
+            state.certified(parent_view, true);
 
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(4)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
 
             assert_eq!(state.current_view(), View::new(6));
             state.set_leader(View::new(6), None);
@@ -7355,8 +7306,8 @@ mod tests {
     /// view-4 and view-5 proposals.
     fn prepare_term_boundary(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) -> (Proposal<Sha256Digest>, Proposal<Sha256Digest>) {
         let certified = certify_view_4(state, verifier, schemes);
         assert_eq!(state.current_view(), View::new(5));
@@ -7377,13 +7328,13 @@ mod tests {
     /// later would request a parent fetch.
     fn certify_view_4(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) -> Proposal<Sha256Digest> {
         let certified = fetch_proposal(4, 3, 64);
         let notarization = build_notarization(verifier, schemes, &certified);
-        assert!(state.add_notarization(notarization).0);
-        assert!(state.certified(View::new(4), true).is_some());
+        assert!(state.add_notarization(&notarization).0);
+        state.certified(View::new(4), true);
         let _ = state.certify_candidates();
         certified
     }
@@ -7392,8 +7343,8 @@ mod tests {
     /// at view 5 and the child built on it at view 6 before the tip certifies.
     fn notarize_single_participant_handoff(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) -> (Proposal<Sha256Digest>, Proposal<Sha256Digest>) {
         certify_view_4(state, verifier, schemes);
 
@@ -7414,9 +7365,9 @@ mod tests {
         assert!(state.construct_notarize(View::new(6)).is_some());
 
         let tip_notarization = build_notarization(verifier, schemes, &tip);
-        assert!(state.add_notarization(tip_notarization).0);
+        assert!(state.add_notarization(&tip_notarization).0);
         let child_notarization = build_notarization(verifier, schemes, &child);
-        assert!(state.add_notarization(child_notarization).0);
+        assert!(state.add_notarization(&child_notarization).0);
         (tip, child)
     }
 
@@ -7424,7 +7375,7 @@ mod tests {
     fn journaled_vote(
         state: &mut TestState,
         proposal: &Proposal<Sha256Digest>,
-    ) -> Artifact<ed25519::Scheme, Sha256Digest> {
+    ) -> Artifact<ed25519::Scheme<PublicKey>, Sha256Digest> {
         assert!(state.set_proposal(proposal.view(), proposal));
         assert!(matches!(state.try_verify(), Verify::Ready(..)));
         assert!(state.verified(proposal.view()));
@@ -7439,17 +7390,17 @@ mod tests {
     /// the journal entries for each view's vote, notarization, and certification.
     fn certified_chain(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         tip: u64,
-    ) -> Vec<Artifact<ed25519::Scheme, Sha256Digest>> {
+    ) -> Vec<Artifact<ed25519::Scheme<PublicKey>, Sha256Digest>> {
         let mut journal = Vec::new();
         for view in 1..=tip {
             let proposal = fetch_proposal(view, view - 1, view as u8);
             journal.push(journaled_vote(state, &proposal));
             let notarization = build_notarization(verifier, schemes, &proposal);
-            assert!(state.add_notarization(notarization.clone()).0);
-            assert!(state.certified(proposal.view(), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(proposal.view(), true);
             journal.push(Artifact::Notarization(notarization));
             journal.push(Artifact::Certification(proposal.round, true));
         }
@@ -7461,8 +7412,8 @@ mod tests {
     /// also applies each journaled notarization and certification.
     fn replayed_state(
         context: deterministic::Context,
-        scheme: ed25519::Scheme,
-        journal: &[Artifact<ed25519::Scheme, Sha256Digest>],
+        scheme: ed25519::Scheme<PublicKey>,
+        journal: &[Artifact<ed25519::Scheme<PublicKey>, Sha256Digest>],
     ) -> TestState {
         let mut state = build_state(
             context,
@@ -7474,13 +7425,13 @@ mod tests {
             4,
         );
         for artifact in journal {
-            state.replay(artifact);
             match artifact {
+                Artifact::Notarize(vote) => state.replay(&Vote::Notarize(vote.clone())),
                 Artifact::Notarization(notarization) => {
-                    assert!(state.add_notarization(notarization.clone()).0);
+                    assert!(state.add_notarization(notarization).0);
                 }
                 Artifact::Certification(round, success) => {
-                    assert!(state.certified(round.view(), *success).is_some());
+                    state.certified(round.view(), *success);
                 }
                 _ => {}
             }
@@ -7539,7 +7490,7 @@ mod tests {
             assert!(restarted.construct_notarize(View::new(6)).is_none());
 
             // Once the replacement certifies, the view is an ordinary proposal on it.
-            assert!(restarted.certified(replacement.view(), true).is_some());
+            restarted.certified(replacement.view(), true);
             let request = restarted
                 .try_propose()
                 .expect("ordinary request on the replacement");
@@ -7588,7 +7539,7 @@ mod tests {
             let a5_vote = journaled_vote(&mut live, &a5);
             let b4 = fetch_proposal(4, 3, 24);
             let b4_notarization = build_notarization(&verifier, &schemes[..3], &b4);
-            assert!(live.add_notarization(b4_notarization.clone()).0);
+            assert!(live.add_notarization(&b4_notarization).0);
             assert_eq!(live.optimistic_ancestry_payload(a5.view()), None);
 
             // The journal records the a5 vote after b4 certifies. Replay restores that vote
@@ -7635,8 +7586,8 @@ mod tests {
             // second vote for the view.
             let b5 = fetch_proposal(5, 4, 25);
             let b5_notarization = build_notarization(&verifier, &schemes[..3], &b5);
-            assert!(restarted.add_notarization(b5_notarization.clone()).0);
-            assert!(restarted.certified(b5.view(), true).is_some());
+            assert!(restarted.add_notarization(&b5_notarization).0);
+            restarted.certified(b5.view(), true);
             assert_eq!(
                 restarted.explicit_ancestry_payload(a5.view()),
                 Some(&b5.payload)
@@ -7752,16 +7703,16 @@ mod tests {
             // The handoff completes once the tip certifies and the pipelined
             // proposal notarizes.
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
-            assert!(state.add_notarization(tip_notarization).0);
-            assert!(state.certified(View::new(5), true).is_some());
+            assert!(state.add_notarization(&tip_notarization).0);
+            state.certified(View::new(5), true);
             assert_eq!(state.current_view(), View::new(6));
 
             let ours_notarization = build_notarization(&verifier, &schemes, &ours);
-            assert!(state.add_notarization(ours_notarization).0);
+            assert!(state.add_notarization(&ours_notarization).0);
             let (ready, fetches) = state.certify_candidates();
             assert!(fetches.is_empty());
             assert!(ready.iter().any(|p| p.round.view() == View::new(6)));
-            assert!(state.certified(View::new(6), true).is_some());
+            state.certified(View::new(6), true);
             assert_eq!(state.current_view(), View::new(7));
         });
     }
@@ -7801,10 +7752,10 @@ mod tests {
             // The parent certifies, which enters the request's view, and we vote to nullify it.
             assert!(
                 state
-                    .add_notarization(build_notarization(&verifier, &schemes, &parent))
+                    .add_notarization(&build_notarization(&verifier, &schemes, &parent))
                     .0
             );
-            assert!(state.certified(parent.view(), true).is_some());
+            state.certified(parent.view(), true);
             assert_eq!(state.current_view(), request.view());
             assert!(
                 state
@@ -7854,7 +7805,7 @@ mod tests {
                     // A nullification of the request's view skips to the next term start.
                     0 => {
                         let certificate = build_nullification(&verifier, peers, request.round);
-                        assert!(state.add_nullification(certificate));
+                        assert!(state.add_nullification(&certificate));
                         assert_eq!(state.current_view(), View::new(11));
                     }
                     // A finalization in a later term.
@@ -7862,7 +7813,7 @@ mod tests {
                         let proposal = fetch_proposal(11, 10, 91);
                         assert!(
                             state
-                                .add_finalization(build_finalization(&verifier, peers, &proposal))
+                                .add_finalization(&build_finalization(&verifier, peers, &proposal))
                                 .0
                         );
                         assert_eq!(state.current_view(), View::new(12));
@@ -7872,14 +7823,14 @@ mod tests {
                         let proposal = fetch_proposal(11, 10, 91);
                         assert!(
                             state
-                                .add_notarization(build_notarization(&verifier, peers, &proposal))
+                                .add_notarization(&build_notarization(&verifier, peers, &proposal))
                                 .0
                         );
                         assert_eq!(state.current_view(), View::new(5));
                         let (ready, fetches) = state.certify_candidates();
                         assert!(ready.iter().any(|candidate| candidate == &proposal));
                         assert!(fetches.is_empty());
-                        assert!(state.certified(proposal.view(), true).is_some());
+                        state.certified(proposal.view(), true);
                         assert_eq!(state.current_view(), View::new(12));
                     }
                     _ => unreachable!(),
@@ -7920,7 +7871,7 @@ mod tests {
             assert!(fetches.is_empty());
             assert_eq!(ready, vec![tip]);
 
-            assert!(state.certified(View::new(5), true).is_some());
+            state.certified(View::new(5), true);
 
             // Completing the cross-term parent wakes the blocked child.
             let (ready, fetches) = state.certify_candidates();
@@ -7953,22 +7904,22 @@ mod tests {
             // The journal holds an early vote issued before the restart.
             let tip = fetch_proposal(5, 4, 65);
             let tip_vote = Notarize::sign(&schemes[0], tip.clone()).expect("tip vote");
-            state.replay(&Artifact::Notarize(tip_vote));
+            state.replay(&Vote::Notarize(tip_vote));
             let child = fetch_proposal(6, 5, 66);
             let child_vote = Notarize::sign(&schemes[0], child.clone()).expect("child vote");
-            state.replay(&Artifact::Notarize(child_vote));
+            state.replay(&Vote::Notarize(child_vote));
 
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
-            assert!(state.add_notarization(tip_notarization).0);
+            assert!(state.add_notarization(&tip_notarization).0);
             let child_notarization = build_notarization(&verifier, &schemes, &child);
-            assert!(state.add_notarization(child_notarization).0);
+            assert!(state.add_notarization(&child_notarization).0);
 
             // The replayed early vote retains the certification barrier: only
             // the parent may cross it first.
             let (ready, fetches) = state.certify_candidates();
             assert!(fetches.is_empty());
             assert_eq!(ready, vec![tip]);
-            assert!(state.certified(View::new(5), true).is_some());
+            state.certified(View::new(5), true);
 
             // Completing the cross-term parent wakes the blocked child.
             let (ready, fetches) = state.certify_candidates();
@@ -8006,13 +7957,12 @@ mod tests {
             // the child vote replays on a notarized but uncertified tip.
             let tip = fetch_proposal(5, 4, 65);
             let tip_vote = Notarize::sign(&schemes[0], tip.clone()).expect("tip vote");
-            state.replay(&Artifact::Notarize(tip_vote));
+            state.replay(&Vote::Notarize(tip_vote));
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
-            state.replay(&Artifact::Notarization(tip_notarization.clone()));
-            assert!(state.add_notarization(tip_notarization).0);
+            assert!(state.add_notarization(&tip_notarization).0);
             let child = fetch_proposal(6, 5, 66);
             let child_vote = Notarize::sign(&schemes[0], child.clone()).expect("child vote");
-            state.replay(&Artifact::Notarize(child_vote));
+            state.replay(&Vote::Notarize(child_vote));
             assert!(
                 state
                     .views
@@ -8022,8 +7972,7 @@ mod tests {
                     .is_none()
             );
             let child_notarization = build_notarization(&verifier, &schemes, &child);
-            state.replay(&Artifact::Notarization(child_notarization.clone()));
-            assert!(state.add_notarization(child_notarization).0);
+            assert!(state.add_notarization(&child_notarization).0);
 
             // Only the tip may cross the certification barrier first, and the child cannot
             // finalize before it does.
@@ -8033,7 +7982,7 @@ mod tests {
             assert!(state.construct_finalize(child.view()).is_none());
 
             // Certifying the tip wakes the child.
-            assert!(state.certified(tip.view(), true).is_some());
+            state.certified(tip.view(), true);
             let (ready, fetches) = state.certify_candidates();
             assert!(fetches.is_empty());
             assert_eq!(ready, vec![child]);
@@ -8048,18 +7997,18 @@ mod tests {
     /// That certificate includes a vote from an honest validator that certified view 5, so
     /// a validator that is not the incoming leader must certify it without first fetching
     /// and certifying view 5.
-    fn certify_conflicting_term_start<L: Elector<ed25519::Scheme>>(
-        state: &mut State<deterministic::Context, ed25519::Scheme, L, Sha256Digest>,
+    fn certify_conflicting_term_start<L: Elector<ed25519::Scheme<PublicKey>>>(
+        state: &mut State<deterministic::Context, ed25519::Scheme<PublicKey>, L, Sha256Digest>,
         signer: usize,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) {
         let nullification =
             build_nullification(verifier, schemes, Rnd::new(Epoch::new(9), View::new(5)));
-        assert!(state.add_nullification(nullification));
+        assert!(state.add_nullification(&nullification));
         let ours = fetch_proposal(6, 4, 61);
         let vote = Notarize::sign(&schemes[signer], ours).expect("local notarize vote");
-        state.replay(&Artifact::Notarize(vote));
+        state.replay(&Vote::Notarize(vote));
 
         let conflicting = fetch_proposal(6, 5, 62);
         let others: Vec<_> = schemes
@@ -8069,7 +8018,7 @@ mod tests {
             .map(|(_, scheme)| scheme.clone())
             .collect();
         let notarization = build_notarization(verifier, &others, &conflicting);
-        assert!(state.add_notarization(notarization).0);
+        assert!(state.add_notarization(&notarization).0);
         let (ready, fetches) = state.certify_candidates();
         assert_eq!(ready, vec![conflicting]);
         assert!(fetches.is_empty());
@@ -8159,10 +8108,10 @@ mod tests {
 
             // A finalize vote requires the certified parent even when the
             // child is already certified.
-            assert!(state.certified(View::new(6), true).is_some());
+            state.certified(View::new(6), true);
             assert!(state.construct_finalize(View::new(6)).is_none());
 
-            assert!(state.certified(View::new(5), true).is_some());
+            state.certified(View::new(5), true);
             assert!(state.construct_finalize(View::new(6)).is_some());
         });
     }
@@ -8200,7 +8149,7 @@ mod tests {
 
             // Replaying the vote must restore both the early leader and
             // the outgoing tip as usable handoff ancestry.
-            state.replay(&Artifact::Notarize(local_vote));
+            state.replay(&Vote::Notarize(local_vote));
             assert_eq!(state.leader_index(View::new(6)), Some(Participant::new(3)));
             let ctx = state
                 .try_propose()
@@ -8246,11 +8195,11 @@ mod tests {
             let certified = certify_view_4(&mut state, &verifier, &schemes);
             let tip = fetch_proposal(5, 4, 65);
             let tip_vote = Notarize::sign(&schemes[3], tip).expect("tip vote");
-            state.replay(&Artifact::Notarize(tip_vote));
+            state.replay(&Vote::Notarize(tip_vote));
 
             let child = fetch_proposal(6, 5, 66);
             let child_vote = Notarize::sign(&schemes[3], child.clone()).expect("child vote");
-            state.replay(&Artifact::Notarize(child_vote));
+            state.replay(&Vote::Notarize(child_vote));
 
             assert!(state.try_propose().is_none());
             assert!(state.construct_notarize(View::new(6)).is_none());
@@ -8262,7 +8211,7 @@ mod tests {
                 &schemes[..3],
                 Rnd::new(Epoch::new(9), View::new(5)),
             );
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(
                 state.parent_payload_for(View::new(6), View::new(4)),
                 Ok(certified.payload)
@@ -8320,8 +8269,8 @@ mod tests {
             // The outgoing leader equivocated, and a conflicting tip notarizes and certifies.
             let conflict = fetch_proposal(5, 4, 75);
             let notarization = build_notarization(&verifier, &schemes[..3], &conflict);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(5), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(5), true);
             assert_eq!(state.current_view(), View::new(6));
 
             // Our view-6 proposal binds the displaced tip, so it is dead ancestry.
@@ -8379,8 +8328,8 @@ mod tests {
             // Certify view 4 and vote for the outgoing leader's view-5 tip.
             let anchor = fetch_proposal(4, 3, 64);
             let notarization = build_notarization(&verifier, &schemes, &anchor);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(4), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(4), true);
             let _ = state.certify_candidates();
             assert_eq!(state.current_view(), View::new(5));
             let tip = fetch_proposal(5, 4, 65);
@@ -8402,8 +8351,8 @@ mod tests {
             // The outgoing leader equivocated, and a conflicting tip notarizes and certifies.
             let conflict = fetch_proposal(5, 4, 75);
             let notarization = build_notarization(&verifier, &schemes[..3], &conflict);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(5), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(5), true);
             assert_eq!(state.current_view(), View::new(6));
 
             // View 6 is dead. A view-7 request on it would forfeit view 7, whereas
@@ -8420,7 +8369,7 @@ mod tests {
                 &schemes[..3],
                 Rnd::new(Epoch::new(9), View::new(6)),
             );
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             let request = state.try_propose().map(|r| (r.view(), r.context().parent));
             assert_eq!(
                 request,
@@ -8452,14 +8401,14 @@ mod tests {
             // Enter the outgoing term without reconstructing any of its rounds.
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(state.epoch(), View::new(5)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(6));
 
             // A bare notarization for the outgoing tip elects the incoming
             // leader, but does not reveal the outgoing leader.
             let tip = fetch_proposal(10, 9, 110);
             let notarization = build_notarization(&verifier, &schemes, &tip);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
             assert_eq!(state.leader_index(View::new(10)), None);
             assert_eq!(state.leader_index(View::new(11)), Some(Participant::new(0)));
 
@@ -8495,11 +8444,11 @@ mod tests {
             let (certified, tip) = prepare_term_boundary(&mut state, &verifier, &schemes);
 
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
-            assert!(state.add_notarization(tip_notarization).0);
+            assert!(state.add_notarization(&tip_notarization).0);
 
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(9), View::new(5)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(6));
 
             let request = state
@@ -8511,7 +8460,7 @@ mod tests {
 
             // Late certification makes the outgoing tip preferred, but the
             // captured fallback remains valid under the formed nullification.
-            assert!(state.certified(View::new(5), true).is_some());
+            state.certified(View::new(5), true);
             let ours = fetch_proposal(6, 4, 66);
             assert!(!state.supersede_proposal_request(&ctx));
             assert!(state.proposed(&ctx, ours.payload));
@@ -8557,7 +8506,7 @@ mod tests {
             // the incoming view to rebuild on certified ancestry.
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(9), View::new(5)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert!(state.supersede_proposal_request(&initial));
 
             // Re-resolving ancestry for the same incoming view selects the
@@ -8610,7 +8559,7 @@ mod tests {
             let certified = certify_view_4(&mut state, &verifier, &schemes);
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(9), View::new(5)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(6));
             let start = state
                 .try_propose()
@@ -8621,7 +8570,7 @@ mod tests {
             assert!(state.proposed(&start, term_start.payload));
             assert!(state.construct_notarize(View::new(6)).is_some());
             let notarization = build_notarization(&verifier, &schemes[..3], &term_start);
-            assert!(state.add_notarization(notarization).0);
+            assert!(state.add_notarization(&notarization).0);
 
             // The next view in the term is requested on the notarized term start.
             let request = state
@@ -8634,7 +8583,7 @@ mod tests {
 
             // Local certification rejects the parent while the automaton is building, so the
             // build is neither superseded nor recorded.
-            assert!(state.certified(View::new(6), false).is_some());
+            state.certified(View::new(6), false);
             let child = fetch_proposal(7, 6, 67);
             assert!(!state.supersede_proposal_request(&ctx));
             assert!(!state.proposed(&ctx, child.payload));
@@ -8642,7 +8591,7 @@ mod tests {
             // Finalizing the parent restores it as ancestry, but the view's request stays
             // claimed.
             let finalization = build_finalization(&verifier, &schemes, &term_start);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert!(state.try_propose().is_none());
         });
     }
@@ -8676,8 +8625,8 @@ mod tests {
 
             // Local certification rejects the tip while the application is building.
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
-            assert!(state.add_notarization(tip_notarization).0);
-            assert!(state.certified(View::new(5), false).is_some());
+            assert!(state.add_notarization(&tip_notarization).0);
+            state.certified(View::new(5), false);
             assert!(!state.proposed(&ctx, ours.payload));
             assert!(state.construct_notarize(View::new(6)).is_none());
         });
@@ -8748,7 +8697,7 @@ mod tests {
             // while our application is still building on the original payload.
             let conflicting = fetch_proposal(5, 4, 99);
             let notarization = build_notarization(&verifier, &schemes[..3], &conflicting);
-            let (added, equivocator) = state.add_notarization(notarization);
+            let (added, equivocator) = state.add_notarization(&notarization);
             assert!(added);
             assert!(equivocator.is_some());
             assert_eq!(state.current_view(), View::new(5));
@@ -8773,10 +8722,7 @@ mod tests {
         runtime.start(|mut context| async move {
             let (
                 Fixture {
-                    participants,
-                    schemes,
-                    verifier,
-                    ..
+                    schemes, verifier, ..
                 },
                 mut state,
             ) = setup_state_with(
@@ -8796,38 +8742,26 @@ mod tests {
             assert_eq!(state.leader_index(View::new(6)), None);
             assert!(state.try_propose().is_none());
 
-            // The validator learns the incoming leader from the tip's notarization, so a
-            // proposal that arrives first waits for it. Either way, the validator then
-            // requests the tip's certificate from the incoming leader before verifying.
+            // The tip's notarization identifies the incoming leader. A proposal
+            // that arrives first must wait for it.
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
             let child = fetch_proposal(6, 5, 66);
             match arrival {
                 Arrival::Proposal => {
                     assert!(state.set_proposal(View::new(6), &child));
                     assert!(matches!(state.try_verify(), Verify::Wait));
-                    assert!(state.add_notarization(tip_notarization).0);
+                    assert!(state.add_notarization(&tip_notarization).0);
                 }
                 Arrival::Notarization => {
-                    assert!(state.add_notarization(tip_notarization).0);
+                    assert!(state.add_notarization(&tip_notarization).0);
                     assert!(state.set_proposal(View::new(6), &child));
                 }
             }
-            let leader =
-                participants[usize::from(state.leader_index(View::new(6)).unwrap())].clone();
-            assert!(matches!(
-                state.try_verify(),
-                Verify::Resolve {
-                    proposal,
-                    view,
-                    kind: Kind::Notarization,
-                    target,
-                }
-                    if proposal == View::new(6)
-                        && view == View::new(5)
-                        && target == leader
-            ));
 
-            assert!(state.certified(View::new(5), true).is_some());
+            // The local notarization rules out a fetch in either order.
+            assert!(matches!(state.try_verify(), Verify::Wait));
+
+            state.certified(View::new(5), true);
             let Verify::Ready(ctx, proposal) = state.try_verify() else {
                 panic!("proposal should verify once the tip certifies");
             };
@@ -8916,8 +8850,8 @@ mod tests {
             let proposal_v1 =
                 Proposal::new(Rnd::new(epoch, View::new(1)), GENESIS_VIEW, payload_v1);
             let notarization_v1 = build_notarization(&verifier, others, &proposal_v1);
-            assert!(state.add_notarization(notarization_v1).0);
-            assert!(state.certified(View::new(1), true).is_some());
+            assert!(state.add_notarization(&notarization_v1).0);
+            state.certified(View::new(1), true);
 
             // Views 3 and 4 notarize optimistically; view 2's certificate
             // never forms, so certification of the whole chain is blocked.
@@ -8936,7 +8870,7 @@ mod tests {
             );
             for proposal in [&proposal_v3, &proposal_v4] {
                 let notarization = build_notarization(&verifier, others, proposal);
-                assert!(state.add_notarization(notarization).0);
+                assert!(state.add_notarization(&notarization).0);
             }
             assert!(state.certify_candidates().0.is_empty());
 
@@ -8945,7 +8879,7 @@ mod tests {
             // on certified view 1, around the blocked chain.
             let nullification =
                 build_nullification(&verifier, others, Rnd::new(epoch, View::new(2)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(6));
             assert_eq!(state.leader_index(View::new(6)), Some(Participant::new(3)));
             let proposal = state
@@ -8957,18 +8891,18 @@ mod tests {
             // View 2's notarization finally arrives, and certification
             // cascades parent-first across the recovered chain.
             let notarization_v2 = build_notarization(&verifier, others, &proposal_v2);
-            assert!(state.add_notarization(notarization_v2).0);
+            assert!(state.add_notarization(&notarization_v2).0);
             for view in [View::new(2), View::new(3)] {
                 let candidates = state.certify_candidates().0;
                 assert_eq!(candidates.len(), 1);
                 assert_eq!(candidates[0].round.view(), view);
-                assert!(state.certified(view, true).is_some());
+                state.certified(view, true);
             }
 
             // A finalization for the chain tip settles view 4 without waiting
             // for its pending certification.
             let finalization = build_finalization(&verifier, others, &proposal_v4);
-            assert!(state.add_finalization(finalization).0);
+            assert!(state.add_finalization(&finalization).0);
             assert!(state.certify_candidates().0.is_empty());
             assert_eq!(state.current_view(), View::new(6));
         });
@@ -9010,9 +8944,9 @@ mod tests {
 
             // Certify the parent view, but leave the intermediate view missing its nullification.
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
-            assert!(state.certified(parent_view, true).is_some());
+            state.certified(parent_view, true);
 
             // Move into the child view as a follower and inject a proposal that depends on view 1.
             assert!(state.enter_view(child_view));
@@ -9036,7 +8970,7 @@ mod tests {
             // Once the intermediate nullification arrives, the same proposal should become verifiable.
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), blocked_view));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
 
             let Verify::Ready(ctx, proposal) = state.try_verify() else {
                 panic!("verify context should exist");
@@ -9051,7 +8985,7 @@ mod tests {
     /// index 0, so signer index 1 follows) for ancestry-resolution tests.
     fn setup_follower_state(
         context: &mut deterministic::Context,
-    ) -> (Fixture<ed25519::Scheme>, TestState) {
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
         let namespace = b"ns".to_vec();
         let fixture = ed25519::fixture(context, &namespace, 4);
         let local_scheme = fixture.schemes[1].clone();
@@ -9086,9 +9020,9 @@ mod tests {
                 Sha256Digest::from([88u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &skipped_proposal);
-            let (added, _) = state.add_notarization(notarization.clone());
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
-            assert!(state.certified(skipped_view, true).is_some());
+            state.certified(skipped_view, true);
             let child_view = View::new(3);
             state.set_leader(child_view, None);
             assert_eq!(state.current_view(), child_view);
@@ -9118,7 +9052,7 @@ mod tests {
             // not provide the nullification this proposal needs. It must
             // neither permit a vote nor create a request loop in the same
             // round.
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(!added);
             assert!(matches!(state.try_verify(), Verify::Wait));
         });
@@ -9135,10 +9069,10 @@ mod tests {
             let parent_view = View::new(1);
             let nullification_1 =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), parent_view));
-            assert!(state.add_nullification(nullification_1.clone()));
+            assert!(state.add_nullification(&nullification_1));
             let nullification_2 =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(2)));
-            assert!(state.add_nullification(nullification_2));
+            assert!(state.add_nullification(&nullification_2));
             let child_view = View::new(3);
             assert_eq!(state.current_view(), child_view);
 
@@ -9164,7 +9098,7 @@ mod tests {
             // The leader's preferred covering nullification does not certify
             // the named parent, so it must neither permit a vote nor create a
             // same-round request loop.
-            assert!(!state.add_nullification(nullification_1));
+            assert!(!state.add_nullification(&nullification_1));
             assert!(matches!(state.try_verify(), Verify::Wait));
         });
     }
@@ -9184,7 +9118,7 @@ mod tests {
                 Sha256Digest::from([91u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &finalized_proposal);
-            let (added, _) = state.add_finalization(finalization);
+            let (added, _) = state.add_finalization(&finalization);
             assert!(added);
             let child_view = View::new(3);
             assert_eq!(state.current_view(), child_view);
@@ -9222,12 +9156,12 @@ mod tests {
                 Sha256Digest::from([95u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &displaced_proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
-            assert!(state.certified(displaced_view, true).is_some());
+            state.certified(displaced_view, true);
             let nullification_4 =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(4)));
-            assert!(state.add_nullification(nullification_4));
+            assert!(state.add_nullification(&nullification_4));
             let child_view = View::new(5);
             assert_eq!(state.current_view(), child_view);
 
@@ -9268,9 +9202,9 @@ mod tests {
                 Sha256Digest::from([97u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &skipped_proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
-            assert!(state.certified(skipped_view, true).is_some());
+            state.certified(skipped_view, true);
             state.set_leader(View::new(3), None);
             let child_proposal = Proposal::new(
                 Rnd::new(Epoch::new(1), View::new(3)),
@@ -9296,7 +9230,7 @@ mod tests {
                     &schemes,
                     Rnd::new(Epoch::new(1), View::new(view)),
                 );
-                assert!(state.add_nullification(nullification));
+                assert!(state.add_nullification(&nullification));
             }
             let retry_view = View::new(5);
             assert_eq!(state.current_view(), retry_view);
@@ -9335,7 +9269,7 @@ mod tests {
                 Sha256Digest::from([100u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &skipped_proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
             let child_view = View::new(3);
             assert!(state.enter_view(child_view));
@@ -9362,7 +9296,7 @@ mod tests {
             ));
 
             // Certification does not duplicate the still-active request.
-            assert!(state.certified(skipped_view, true).is_some());
+            state.certified(skipped_view, true);
             assert!(matches!(state.try_verify(), Verify::Wait));
         });
     }
@@ -9381,7 +9315,7 @@ mod tests {
             // the next term start (view 4).
             let nullification_1 =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(1)));
-            assert!(state.add_nullification(nullification_1));
+            assert!(state.add_nullification(&nullification_1));
             let child_view = View::new(4);
             assert_eq!(state.current_view(), child_view);
 
@@ -9422,9 +9356,9 @@ mod tests {
                 Sha256Digest::from([93u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &parent_proposal);
-            let (added, _) = state.add_notarization(notarization);
+            let (added, _) = state.add_notarization(&notarization);
             assert!(added);
-            assert!(state.certified(parent_view, true).is_some());
+            state.certified(parent_view, true);
             let child_view = View::new(3);
             assert!(state.enter_view(child_view));
             state.set_leader(child_view, None);
@@ -9507,7 +9441,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9526,7 +9460,7 @@ mod tests {
             // Nullify view 1: should skip to view 6 (start of next term [6,10]).
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(1)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(
                 state.current_view(),
                 View::new(6),
@@ -9548,7 +9482,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9568,7 +9502,7 @@ mod tests {
                 Sha256Digest::from([10u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &proposal_v1);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
             assert_eq!(state.current_view(), View::new(2));
 
             let proposal_v2 = Proposal::new(
@@ -9577,13 +9511,13 @@ mod tests {
                 Sha256Digest::from([11u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &proposal_v2);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
             assert_eq!(state.current_view(), View::new(3));
 
             // Nullify view 3 (last view of term [1,3]). Should go to view 4 (start of [4,6]).
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(3)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(
                 state.current_view(),
                 View::new(4),
@@ -9618,7 +9552,7 @@ mod tests {
             // With term_length=1, nullification should advance by exactly 1.
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(1)));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(
                 state.current_view(),
                 View::new(2),
@@ -9640,7 +9574,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9671,8 +9605,8 @@ mod tests {
                 Sha256Digest::from([42u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal_v1);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(view, true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(view, true);
             assert_eq!(state.current_view(), View::new(2));
 
             // View 2 is certified in the same term. Without an observed
@@ -9689,8 +9623,8 @@ mod tests {
             assert!(state.verified(view));
 
             let notarization = build_notarization(&verifier, &schemes, &proposal_v2);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(view, true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(view, true);
 
             assert!(
                 state.construct_finalize(view).is_none(),
@@ -9700,7 +9634,7 @@ mod tests {
             // The finalization for view 1 arrives late (e.g., selectively
             // withheld). Observing it unblocks the finalize vote for view 2.
             let finalization = build_finalization(&verifier, &schemes, &proposal_v1);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
             assert!(
                 state.construct_finalize(view).is_some(),
                 "late-arriving finalization at the nullified view should unblock the finalize vote"
@@ -9721,7 +9655,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9749,8 +9683,8 @@ mod tests {
                 Sha256Digest::from([42u8; 32]),
             );
             let notarization = build_notarization(&verifier, &schemes, &proposal_v1);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(view, true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(view, true);
             assert_eq!(state.current_view(), View::new(2));
 
             let proposal_v2 = Proposal::new(
@@ -9798,8 +9732,8 @@ mod tests {
             assert!(state.set_proposal(View::new(2), &proposal_v2));
 
             let notarization = build_notarization(&verifier, &schemes, &proposal_v2);
-            assert!(state.add_notarization(notarization).0);
-            assert!(state.certified(View::new(2), true).is_some());
+            assert!(state.add_notarization(&notarization).0);
+            state.certified(View::new(2), true);
 
             assert!(state.construct_finalize(View::new(2)).is_none());
 
@@ -9809,7 +9743,7 @@ mod tests {
                 Sha256Digest::from([45u8; 32]),
             );
             let finalization_v1 = build_finalization(&verifier, &schemes, &proposal_v1);
-            state.add_finalization(finalization_v1);
+            state.add_finalization(&finalization_v1);
 
             assert!(state.construct_finalize(View::new(2)).is_some());
         });
@@ -9845,7 +9779,7 @@ mod tests {
                 Sha256Digest::from([50u8; 32]),
             );
             let notarization_v1 = build_notarization(&verifier, &schemes, &proposal_v1);
-            assert!(state.add_notarization(notarization_v1).0);
+            assert!(state.add_notarization(&notarization_v1).0);
 
             // Replay the child's certification directly, without the parent
             // precheck that guards the production dispatch path.
@@ -9856,11 +9790,8 @@ mod tests {
             );
             assert!(state.set_proposal(View::new(2), &proposal_v2));
             let notarization_v2 = build_notarization(&verifier, &schemes, &proposal_v2);
-            assert!(state.add_notarization(notarization_v2).0);
-            state.replay(&Artifact::Certification(
-                Rnd::new(Epoch::new(1), View::new(2)),
-                true,
-            ));
+            assert!(state.add_notarization(&notarization_v2).0);
+            state.certified(View::new(2), true);
 
             assert!(
                 state.construct_finalize(View::new(2)).is_none(),
@@ -9868,7 +9799,7 @@ mod tests {
             );
 
             // Supplying the missing parent anchor restores the valid state.
-            assert!(state.certified(View::new(1), true).is_some());
+            state.certified(View::new(1), true);
             assert!(
                 state.construct_finalize(View::new(2)).is_some(),
                 "finalize should proceed once the parent is explicitly certified"
@@ -9889,7 +9820,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9912,8 +9843,8 @@ mod tests {
                 assert!(matches!(state.try_verify(), Verify::Ready(..)));
                 assert!(state.verified(View::new(1)));
                 let notarization_v1 = build_notarization(&verifier, &schemes, &proposal_v1);
-                assert!(state.add_notarization(notarization_v1).0);
-                assert!(state.certified(View::new(1), true).is_some());
+                assert!(state.add_notarization(&notarization_v1).0);
+                state.certified(View::new(1), true);
                 assert!(state.construct_finalize(View::new(1)).is_some());
 
                 let proposal = Proposal::new(
@@ -9924,8 +9855,8 @@ mod tests {
                 assert!(state.set_proposal(View::new(2), &proposal));
 
                 let notarization = build_notarization(&verifier, &schemes, &proposal);
-                assert!(state.add_notarization(notarization).0);
-                assert!(state.certified(View::new(2), true).is_some());
+                assert!(state.add_notarization(&notarization).0);
+                state.certified(View::new(2), true);
             };
 
             // Baseline: without replayed nullify, finalization is allowed at view 2.
@@ -9946,7 +9877,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[0],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -9961,7 +9892,7 @@ mod tests {
             let nullify =
                 Nullify::sign::<Sha256Digest>(&schemes[0], Rnd::new(Epoch::new(1), View::new(1)))
                     .expect("nullify");
-            restarted.replay(&Artifact::Nullify(nullify));
+            restarted.replay(&Vote::Nullify(nullify));
 
             let proposal_v1 = Proposal::new(
                 Rnd::new(Epoch::new(1), View::new(1)),
@@ -9970,10 +9901,10 @@ mod tests {
             );
             let local_notarize_v1 =
                 Notarize::sign(&schemes[0], proposal_v1.clone()).expect("local notarize");
-            restarted.replay(&Artifact::Notarize(local_notarize_v1));
+            restarted.replay(&Vote::Notarize(local_notarize_v1));
             let notarization_v1 = build_notarization(&verifier, &schemes, &proposal_v1);
-            assert!(restarted.add_notarization(notarization_v1).0);
-            assert!(restarted.certified(View::new(1), true).is_some());
+            assert!(restarted.add_notarization(&notarization_v1).0);
+            restarted.certified(View::new(1), true);
 
             let proposal_v2 = Proposal::new(
                 Rnd::new(Epoch::new(1), View::new(2)),
@@ -9982,8 +9913,8 @@ mod tests {
             );
             assert!(restarted.set_proposal(View::new(2), &proposal_v2));
             let notarization_v2 = build_notarization(&verifier, &schemes, &proposal_v2);
-            assert!(restarted.add_notarization(notarization_v2).0);
-            assert!(restarted.certified(View::new(2), true).is_some());
+            assert!(restarted.add_notarization(&notarization_v2).0);
+            restarted.certified(View::new(2), true);
 
             assert!(
                 restarted.construct_finalize(View::new(2)).is_none(),
@@ -10005,7 +9936,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(20)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -10022,7 +9953,7 @@ mod tests {
                 .construct_nullify(View::new(1), TimeoutReason::LeaderTimeout)
                 .expect("timeout nullify should exist");
             assert!(!was_retry);
-            let nullify_artifact = Artifact::Nullify(nullify);
+            let nullify_artifact = Vote::Nullify(nullify);
 
             let finalized_view = View::new(10);
             let finalized_proposal = Proposal::new(
@@ -10031,8 +9962,7 @@ mod tests {
                 Sha256Digest::from([10u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &finalized_proposal);
-            let finalization_artifact = Artifact::Finalization(finalization.clone());
-            state.add_finalization(finalization.clone());
+            state.add_finalization(&finalization);
             assert_eq!(state.last_finalized(), finalized_view);
             assert_eq!(state.min_active(), View::new(8));
 
@@ -10051,8 +9981,8 @@ mod tests {
                 assert!(state.verified(view));
 
                 let notarization = build_notarization(&verifier, &schemes, &proposal);
-                assert!(state.add_notarization(notarization).0);
-                assert!(state.certified(view, true).is_some());
+                assert!(state.add_notarization(&notarization).0);
+                state.certified(view, true);
                 view
             };
 
@@ -10075,7 +10005,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[0],
                         TermLength::new(NZU32!(20)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -10088,8 +10018,7 @@ mod tests {
             );
             restarted.set_genesis(test_genesis());
             restarted.replay(&nullify_artifact);
-            restarted.replay(&finalization_artifact);
-            restarted.add_finalization(finalization);
+            restarted.add_finalization(&finalization);
             assert_eq!(restarted.last_finalized(), finalized_view);
 
             let view = certify_view(&mut restarted);
@@ -10113,7 +10042,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -10136,7 +10065,7 @@ mod tests {
             // Receive nullification certificate for view 1 and skip to next term start (view 4).
             let nullification =
                 build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), view1));
-            assert!(state.add_nullification(nullification));
+            assert!(state.add_nullification(&nullification));
             assert_eq!(state.current_view(), View::new(4));
 
             // Build, verify, notarize, and certify view 4 (term [4,6]).
@@ -10151,8 +10080,8 @@ mod tests {
             assert!(state.verified(view4));
 
             let notarization = build_notarization(&verifier, &schemes, &proposal_v4);
-            state.add_notarization(notarization);
-            assert!(state.certified(view4, true).is_some());
+            state.add_notarization(&notarization);
+            state.certified(view4, true);
 
             // Finalization in a different term should not be blocked by the lock.
             assert!(
@@ -10175,7 +10104,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -10198,7 +10127,7 @@ mod tests {
                 Sha256Digest::from([10u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &proposal);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
             assert_eq!(state.current_view(), View::new(2));
 
             let leader_v2 = state.leader_index(View::new(2)).unwrap();
@@ -10214,7 +10143,7 @@ mod tests {
                 Sha256Digest::from([11u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &proposal);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
             assert_eq!(state.current_view(), View::new(3));
 
             let leader_v3 = state.leader_index(View::new(3)).unwrap();
@@ -10230,12 +10159,125 @@ mod tests {
                 Sha256Digest::from([12u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &proposal);
-            state.add_finalization(finalization);
+            state.add_finalization(&finalization);
             assert_eq!(state.current_view(), View::new(4));
 
             // Leader of view 4 may differ since it's a new term (depends on election).
             // Just verify the leader is set.
             assert!(state.leader_index(View::new(4)).is_some());
+        });
+    }
+
+    #[test]
+    fn post_restart_nullify_retry_reuses_replayed_signature_without_burning_slot() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|context| async move {
+            // Give each validator a fresh signing tree.
+            let namespace = b"ns".to_vec();
+            let mut rng_before = TestRng::new(42);
+            let Fixture {
+                schemes: schemes_before,
+                ..
+            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(
+                &mut rng_before,
+                &namespace,
+                4,
+            );
+
+            // Recreate the same validator keys with the signing slot reset to zero.
+            let mut rng_after = TestRng::new(42);
+            let Fixture {
+                schemes: schemes_after,
+                ..
+            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng_after, &namespace, 4);
+
+            // Keep the epoch and timeout schedule fixed across the restart.
+            let make_cfg = |scheme: wots_c::Scheme<_, WotsCBlake3W16, Epoch2p4Roots2>| Config {
+                elector: round_robin(&scheme),
+                skip_budget: scheme.participants().len() as u64,
+                scheme,
+                epoch: Epoch::new(1),
+                view_retention: ViewDelta::new(20),
+                leader_timeout: Duration::from_secs(1),
+                certification_timeout: Duration::from_secs(2),
+                timeout_retry: Duration::from_secs(3),
+            };
+
+            // Start validator 0 at genesis so the same view can be replayed.
+            let mut before = State::<_, _, _, Sha256Digest>::new(
+                context.child("before"),
+                make_cfg(schemes_before[0].clone()),
+            );
+            before.set_genesis(test_genesis());
+
+            // The first timeout spends slot 0.
+            let view = before.current_view();
+            let (is_retry, first_nullify) = before
+                .construct_nullify(view, TimeoutReason::LeaderTimeout)
+                .expect("the first timeout must produce a nullify vote");
+            assert!(!is_retry);
+            assert_eq!(schemes_before[0].next_slot(), Some(1));
+
+            // Restore both the next signing slot and the signed vote from the same artifact.
+            let mut after = State::<_, _, _, Sha256Digest>::new(
+                context.child("after"),
+                make_cfg(schemes_after[0].clone()),
+            );
+            after.set_genesis(test_genesis());
+            let artifact = Artifact::Nullify(first_nullify.clone());
+            assert_eq!(after.recover_artifact(&artifact), Some(0));
+            after.replay(&Vote::Nullify(first_nullify.clone()));
+            assert_eq!(schemes_after[0].next_slot(), Some(1));
+
+            // The first retry after replay must reuse the vote without spending slot 1.
+            let (is_retry_after, retry_nullify) = after
+                .construct_nullify(view, TimeoutReason::Retry)
+                .expect("the retry must return the replayed nullify vote");
+            assert!(is_retry_after);
+            assert_eq!(retry_nullify, first_nullify);
+            assert_eq!(schemes_after[0].next_slot(), Some(1));
+        });
+    }
+
+    #[test]
+    fn verifier_timeout_advances_to_retry_deadline() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|context| async move {
+            // A verifier knows the committee roots but has no signing key.
+            let namespace = b"ns".to_vec();
+            let mut rng = TestRng::new(43);
+            let Fixture { verifier, .. } =
+                wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng, &namespace, 4);
+
+            // Give the leader timeout and retry interval distinct lengths.
+            let mut state = State::<_, _, _, Sha256Digest>::new(
+                context.child("verifier"),
+                Config {
+                    elector: round_robin(&verifier),
+                    skip_budget: verifier.participants().len() as u64,
+                    scheme: verifier,
+                    epoch: Epoch::new(1),
+                    view_retention: ViewDelta::new(20),
+                    leader_timeout: Duration::from_secs(1),
+                    certification_timeout: Duration::from_secs(2),
+                    timeout_retry: Duration::from_secs(3),
+                },
+            );
+            state.set_genesis(test_genesis());
+
+            // Use the leader deadline as the reference for the retry delay.
+            let view = state.current_view();
+            let (first_deadline, first_reason) = state.next_timeout();
+            assert_eq!(first_reason, TimeoutReason::LeaderTimeout);
+
+            // At the deadline the verifier has no nullify vote to send.
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(state.construct_nullify(view, first_reason).is_none());
+
+            // Even without a signature, the next poll must wait a full retry interval.
+            let (retry_deadline, retry_reason) = state.next_timeout();
+            assert_eq!(retry_reason, TimeoutReason::Retry);
+            assert_eq!(retry_deadline, first_deadline + Duration::from_secs(3));
         });
     }
 }

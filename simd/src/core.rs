@@ -6,10 +6,11 @@
 /// selects this backend's operation path without repeating runtime backend selection.
 ///
 /// Each implementation chooses its vector representations and nonzero [`Self::U8_LANES`],
-/// [`Self::U32_LANES`], and [`Self::U64_LANES`] counts. Algorithms must use the
-/// corresponding count rather than assume a particular width. The three vector types have
-/// the same width in bits, so `U8_LANES == 4 * U32_LANES == 8 * U64_LANES`, and the
-/// same-width casts such as [`Self::u8_as_u32`] rely on this.
+/// [`Self::U16_LANES`], [`Self::U32_LANES`], and [`Self::U64_LANES`] counts. Algorithms must
+/// use the corresponding count rather than assume a particular width. The four vector types
+/// have the same width in bits, so
+/// `U8_LANES == 2 * U16_LANES == 4 * U32_LANES == 8 * U64_LANES`, and the same-width casts such
+/// as [`Self::u8_as_u32`] rely on this.
 ///
 /// # Instruction notation
 ///
@@ -53,6 +54,31 @@
 /// }
 /// ```
 pub trait Simd: Copy + Send + Sync + 'static {
+    /// Returns the full carry-less product `P(a) * P(b)` in 128 bits.
+    ///
+    /// Runs without secret-dependent branches or table lookups on both hardware and emulated
+    /// backends.
+    fn clmul_u64(self, a: u64, b: u64) -> u128;
+
+    /// Returns the full carry-less product `P(a) * P(b)` in 64 bits.
+    #[inline]
+    fn clmul_u32(self, a: u32, b: u32) -> u64 {
+        self.clmul_u64(u64::from(a), u64::from(b)) as u64
+    }
+
+    /// Updates the raw CRC-32C register with `byte`, low bit first.
+    /// The caller applies the initial and final XOR masks.
+    fn crc32c_u8(self, crc: u32, byte: u8) -> u32;
+
+    /// Feeds the two bytes of `word` to [`Self::crc32c_u8`], low byte first.
+    fn crc32c_u16(self, crc: u32, word: u16) -> u32;
+
+    /// Feeds the four bytes of `word` to [`Self::crc32c_u8`], low byte first.
+    fn crc32c_u32(self, crc: u32, word: u32) -> u32;
+
+    /// Feeds the eight bytes of `word` to [`Self::crc32c_u8`], low byte first.
+    fn crc32c_u64(self, crc: u32, word: u64) -> u32;
+
     /// Four unsigned 32-bit lanes, independent of [`Self::U32_LANES`].
     type U32x4: Copy + Send + Sync;
 
@@ -124,11 +150,71 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// - **Immediate:** `0 <= MASK < 16`; invalid values may be rejected at compile time or panic.
     fn u32x4_blend<const MASK: i32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
 
+    /// Loads four little-endian words: `r[i] = sum_{j=0..3} input[4*i+j] * 2^(8*j)`.
+    ///
+    /// - **Alignment:** `align_of::<u8>()`.
+    /// - **Reads:** `input[0..16]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input.len() < 16`.
+    fn u32x4_load_le(self, input: &[u8]) -> Self::U32x4;
+
+    /// Stores four little-endian words: `output[4*i+j] = (value[i] >> (8*j)) mod 256`.
+    ///
+    /// - **Alignment:** `align_of::<u8>()`.
+    /// - **Writes:** `output[0..16]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics before writing if `output.len() < 16`.
+    fn u32x4_store_le(self, value: Self::U32x4, output: &mut [u8]);
+
+    /// `r[i] = a[i] ^ b[i]`.
+    fn u32x4_xor(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// `r[i] = rotr_32(value[i], N)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N >= 32`.
+    fn u32x4_rotate_right<const N: u32>(self, value: Self::U32x4) -> Self::U32x4;
+
+    /// Interleaves the low two 32-bit words of `a` and `b`: `[a[0], b[0], a[1], b[1]]`.
+    fn u32x4_zip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Interleaves the high two 32-bit words of `a` and `b`: `[a[2], b[2], a[3], b[3]]`.
+    fn u32x4_zip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Interleaves the low 64-bit halves of `a` and `b`: `[a[0], a[1], b[0], b[1]]`.
+    fn u32x4_zip64_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Interleaves the high 64-bit halves of `a` and `b`: `[a[2], a[3], b[2], b[3]]`.
+    fn u32x4_zip64_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Extracts the even 32-bit words of `a` followed by the even 32-bit words of `b`:
+    /// `[a[0], a[2], b[0], b[2]]`.
+    fn u32x4_unzip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Extracts the odd 32-bit words of `a` followed by the odd 32-bit words of `b`:
+    /// `[a[1], a[3], b[1], b[3]]`.
+    fn u32x4_unzip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Hints that the start of `data` will be read soon. An empty slice has no effect.
+    #[inline]
+    fn prefetch_read(self, _data: &[u8]) {}
+
     /// Vector of [`Self::U8_LANES`] unsigned 8-bit lanes.
     type U8: Copy + Send + Sync;
 
-    /// Number of lanes in [`Self::U8`]. Must be positive and equal `4 * Self::U32_LANES`.
+    /// Number of lanes in [`Self::U8`]. Must be positive and equal `2 * Self::U16_LANES`.
     const U8_LANES: usize;
+
+    /// Vector of [`Self::U16_LANES`] unsigned 16-bit lanes.
+    type U16: Copy + Send + Sync;
+
+    /// Number of lanes in [`Self::U16`]. Must be positive and equal `2 * Self::U32_LANES`.
+    const U16_LANES: usize;
 
     /// Vector of [`Self::U32_LANES`] unsigned 32-bit lanes.
     type U32: Copy + Send + Sync;
@@ -277,6 +363,70 @@ pub trait Simd: Copy + Send + Sync + 'static {
 
     /// `r[i] = input[i]`.
     ///
+    /// - **Alignment:** `align_of::<u16>()`.
+    /// - **Reads:** `input[0..Self::U16_LANES]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input.len() < Self::U16_LANES`.
+    fn u16_load(self, input: &[u16]) -> Self::U16;
+
+    /// `output[i] = value[i]`.
+    ///
+    /// - **Alignment:** `align_of::<u16>()`.
+    /// - **Writes:** `output[0..Self::U16_LANES]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics before writing if `output.len() < Self::U16_LANES`.
+    fn u16_store(self, value: Self::U16, output: &mut [u16]);
+
+    /// `r[i] = value`.
+    fn u16_splat(self, value: u16) -> Self::U16;
+
+    /// `r[i] = (a[i] + b[i]) mod 2^16`.
+    fn u16_add(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = (a[i] - b[i]) mod 2^16`.
+    fn u16_sub(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = (a[i] * b[i]) mod 2^16`.
+    fn u16_mul(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = (a[i] * b[i]) / 2^16` (the high half of the 32-bit product).
+    fn u16_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// Let `s(x) = x` if `x < 2^15`, otherwise `x - 2^16` (the lane as a two's complement
+    /// integer). `r[i] = (s(a[2*i]) * s(b[2*i]) + s(a[2*i+1]) * s(b[2*i+1])) mod 2^32`.
+    ///
+    /// For lanes below `2^15`, `r[i] = a[2*i] * b[2*i] + a[2*i+1] * b[2*i+1]`.
+    fn u16_mul_add_pairs(self, a: Self::U16, b: Self::U16) -> Self::U32;
+
+    /// `r[i] = min(a[i], b[i])`.
+    fn u16_min(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = a[i] & b[i]`.
+    fn u16_and(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = a[i] ^ b[i]`.
+    fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = (value[i] << N) mod 2^16`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N >= 16`.
+    fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16;
+
+    /// `r[i] = value[i] >> N`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N >= 16`.
+    fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16;
+
+    /// `r[i] = input[i]`.
+    ///
     /// - **Alignment:** `align_of::<u32>()`.
     /// - **Reads:** `input[0..Self::U32_LANES]`.
     ///
@@ -294,6 +444,28 @@ pub trait Simd: Copy + Send + Sync + 'static {
     ///
     /// Panics before writing if `output.len() < Self::U32_LANES`.
     fn u32_store(self, value: Self::U32, output: &mut [u32]);
+
+    /// Loads `Self::U32_LANES` little-endian words:
+    /// `r[i] = sum_{j=0..3} input[4*i+j] * 2^(8*j)`.
+    ///
+    /// - **Alignment:** `align_of::<u8>()`.
+    /// - **Reads:** `input[0..Self::U8_LANES]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input.len() < Self::U8_LANES`.
+    fn u32_load_le(self, input: &[u8]) -> Self::U32;
+
+    /// Stores `Self::U32_LANES` little-endian words:
+    /// `output[4*i+j] = (value[i] >> (8*j)) mod 256`.
+    ///
+    /// - **Alignment:** `align_of::<u8>()`.
+    /// - **Writes:** `output[0..Self::U8_LANES]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics before writing if `output.len() < Self::U8_LANES`.
+    fn u32_store_le(self, value: Self::U32, output: &mut [u8]);
 
     /// `r[i] = value`.
     fn u32_splat(self, value: u32) -> Self::U32;
@@ -336,6 +508,21 @@ pub trait Simd: Copy + Send + Sync + 'static {
 
     /// `r[i] = (mask[i] & a[i]) | (!mask[i] & b[i])` (bitwise selection).
     fn u32_select(self, mask: Self::U32, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = (a[i] * b[i]) mod 2^32`.
+    fn u32_mul(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = a[2*i] * b[2*i]` (full 64-bit product of the even lanes).
+    fn u32_mul_even(self, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// `r[i] = a[2*i+1] * b[2*i+1]` (full 64-bit product of the odd lanes).
+    fn u32_mul_odd(self, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// `r[i] = min(a[i], b[i])`.
+    fn u32_min(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = max(a[i], b[i])`.
+    fn u32_max(self, a: Self::U32, b: Self::U32) -> Self::U32;
 
     /// `r[i] = value[indices[i] mod Self::U32_LANES]`.
     ///
@@ -390,6 +577,12 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// Panics if `N >= 64`.
     fn u64_shr<const N: u32>(self, value: Self::U64) -> Self::U64;
 
+    /// `r[i] = (value[i] << shift[i]) mod 2^64` if `shift[i] < 64`, otherwise `0`.
+    fn u64_shl_var(self, value: Self::U64, shift: Self::U64) -> Self::U64;
+
+    /// `r[i] = value[i] >> shift[i]` if `shift[i] < 64`, otherwise `0`.
+    fn u64_shr_var(self, value: Self::U64, shift: Self::U64) -> Self::U64;
+
     /// `r[i] = a[i] & b[i]`.
     fn u64_and(self, a: Self::U64, b: Self::U64) -> Self::U64;
 
@@ -438,6 +631,27 @@ pub trait Simd: Copy + Send + Sync + 'static {
     ///
     /// Panics if `N >= Self::U64_LANES`.
     fn u64_insert<const N: usize>(self, value: Self::U64, lane: u64) -> Self::U64;
+
+    /// Reinterprets bytes as 16-bit lanes: `r[i] = value[2*i] + value[2*i+1] * 2^8`.
+    ///
+    /// Bytes within each 16-bit lane are little-endian on every backend.
+    fn u8_as_u16(self, value: Self::U8) -> Self::U16;
+
+    /// Reinterprets 16-bit lanes as bytes: `r[2*i+j] = (value[i] >> (8*j)) mod 2^8`.
+    ///
+    /// Inverse of [`Self::u8_as_u16`].
+    fn u16_as_u8(self, value: Self::U16) -> Self::U8;
+
+    /// Reinterprets 16-bit lanes as words: `r[i] = value[2*i] + value[2*i+1] * 2^16`.
+    ///
+    /// The even 16-bit lane of each pair is the low half.
+    fn u16_as_u32(self, value: Self::U16) -> Self::U32;
+
+    /// Reinterprets words as 16-bit lanes: `r[2*i] = value[i] mod 2^16` and
+    /// `r[2*i+1] = value[i] >> 16`.
+    ///
+    /// Inverse of [`Self::u16_as_u32`].
+    fn u32_as_u16(self, value: Self::U32) -> Self::U16;
 
     /// Reinterprets bytes as words: `r[i] = sum_{j=0..3} value[4*i+j] * 2^(8*j)`.
     ///
@@ -500,17 +714,31 @@ pub trait Simd: Copy + Send + Sync + 'static {
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output;
 }
 
-/// x86v4c instruction profile implemented by native and emulated backend tokens.
+/// Carry-less multiplication on pairs of 64-bit lanes. Each vector must have an even
+/// number of lanes.
+pub trait ClMul: Simd {
+    /// Multiplies lane `A` of each pair in `a` by lane `B` of the corresponding pair in `b`.
+    /// Lane 0 is the first word and lane 1 is the second.
+    ///
+    /// ```text
+    /// x = a[2*i + A]
+    /// y = b[2*i + B]
+    /// product = P(x) * P(y)
+    /// r[2*i..2*i+2] = [low 64 bits of product, high 64 bits of product]
+    /// ```
+    ///
+    /// **Immediate:** `A < 2` and `B < 2`. Invalid indices may fail to compile or panic.
+    fn u64_clmul<const A: usize, const B: usize>(self, a: Self::U64, b: Self::U64) -> Self::U64;
+}
+
+/// The x86v4c profile uses 512-bit vectors with 64 byte lanes, 32 `u16` lanes, 16 `u32` lanes,
+/// or eight `u64` lanes.
 ///
-/// x86v4c is x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI, and
-/// SHA-NI). It targets Intel Ice Lake and AMD Zen 4 and later CPUs with AVX-512.
-/// This profile models 512-bit vectors with 64 unsigned byte lanes, 16 unsigned
-/// 32-bit lanes, and eight unsigned 64-bit lanes. Native implementations currently
-/// require only AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and SHA-NI, but may require
-/// other instructions available on the targeted generations in the future.
+/// Native execution requires SSE4.2, BMI2, AVX-512F, AVX-512CD, AVX-512BW, AVX-512VL, GFNI,
+/// AVX-512IFMA, SHA-NI, PCLMULQDQ, VAES, and VPCLMULQDQ.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
-pub trait X86V4C: Simd {
+pub trait X86V4C: ClMul {
     /// `r[i] = sum_{j=0..3} input[4*i+j] * 2^(8*(3-j))` for `0 <= i < 16`.
     ///
     /// - **Alignment:** `align_of::<u8>()`.
@@ -546,6 +774,12 @@ pub trait X86V4C: Simd {
     /// where `sigma1(x) = rotr_32(x, 17) ^ rotr_32(x, 19) ^ (x >> 10)` (SHA256MSG2).
     fn sha256_msg2(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
 
+    /// `bit(r, i) = 1` if `a[i] == b[i]` and `0` otherwise, for `0 <= i < 16`.
+    fn u32_eq_mask(self, a: Self::U32, b: Self::U32) -> u16;
+
+    /// `bit(r, i) = 1` if `a[i] == b[i]` and `0` otherwise, for `0 <= i < 8`.
+    fn u64_eq_mask(self, a: Self::U64, b: Self::U64) -> u8;
+
     /// `bit(r[i], j) = bit(MASK, 4*bit(a[i], j) + 2*bit(b[i], j) + bit(c[i], j))`
     /// for `0 <= j < 32` (VPTERNLOGD).
     ///
@@ -574,6 +808,14 @@ pub trait X86V4C: Simd {
     /// `P(r[i]) = (P(a[i]) * P(b[i])) mod (X^8 + X^4 + X^3 + X + 1)`
     /// in `GF(2)[X]` (AES modulus `0x11b`).
     fn u8_gf_mul(self, a: Self::U8, b: Self::U8) -> Self::U8;
+
+    /// Applies one 8 by 8 binary matrix per eight bytes (VGF2P8AFFINEQB).
+    /// Let `row = matrix[i / 8].to_be_bytes()[j]`. For `0 <= j < 8`,
+    /// `bit(r[i], j) = parity(value[i] & row) XOR bit(XOR, j)`.
+    ///
+    /// - **Immediate:** `0 <= XOR < 256`. Invalid values may fail to compile or panic.
+    #[commonware_macros::stability(ALPHA)]
+    fn u8_gf_affine<const XOR: i32>(self, value: Self::U8, matrix: Self::U64) -> Self::U8;
 
     /// Let `p = (a[i] mod 2^52) * (b[i] mod 2^52)`.
     /// `r[i] = (acc[i] + (p mod 2^52)) mod 2^64`.
@@ -611,23 +853,71 @@ pub trait X86V4C: Simd {
 
     /// `r[4*g..4*g+4] = [a[4*g], a[4*g+1], b[4*g], b[4*g+1]]` for `0 <= g < 4`.
     fn u32_unpacklo64(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// Let `k_0 < k_1 < ... < k_(n-1)` be the indices `i` with `bit(mask[i], 31) = 1`.
+    /// `r[j] = value[k_j]` for `j < n`, and `r[j] = 0` for `n <= j < 16` (VPCOMPRESSD).
+    fn u32_compress(self, value: Self::U32, mask: Self::U32) -> Self::U32;
+
+    /// `r[i] = value[i mod 4]` for `0 <= i < 16`.
+    fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32;
+
+    /// Applies VAESENC independently to four 16-byte AES states. Each round performs `ShiftRows`,
+    /// `SubBytes`, `MixColumns` and `AddRoundKey`. In each state, byte `4*c + r` holds row `r` of
+    /// column `c`.
+    fn aes_enc_round(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
+
+    /// Applies VAESENCLAST independently to four 16-byte AES states in the same column order as
+    /// `aes_enc_round`. The final round omits `MixColumns`.
+    fn aes_enc_last(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
+
+    /// `r[i] = leading_zeros_64(value[i])` in `0..=64` (VPLZCNTQ).
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64;
 }
 
-/// Armv9-A with SVE2 instruction profile implemented by native and emulated backend tokens.
-///
-/// Requires NEON, SHA2, SVE, and SVE2 explicitly; an Armv9 architecture label
-/// alone does not establish their availability. Logical vectors retain NEON's 128-bit
-/// shape. Native providers use the low 128 bits of SVE registers, independently of
-/// the thread's full SVE vector length. Optional SVE2 extensions require separate checks.
+/// The Armv9 profile requires the NEON profile plus SHA3, SVE and SVE2. Vectors retain
+/// NEON's 128-bit width. Optional SVE2 extensions require separate checks.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
 pub trait ArmV9: Neon {
+    /// Two SHA-512 rounds, with the later round in the low lane (SHA512H).
+    /// `T1` adds the choice and Sigma1 terms to the word from `v`, modulo 2^64.
+    ///
+    /// ```text
+    ///   v = [G + K1 + W1, H + K0 + W0]
+    ///   t = sha512_h(v, [F, G], [D, E])   -> [T1_1, T1_0]
+    ///   sha512_h2(t, [C, D], [A, B])     -> [A'', A']
+    ///   t + [C, D]                       -> [E'', E']
+    /// ```
+    #[commonware_macros::stability(ALPHA)]
+    fn sha512_h(self, v: Self::U64, fg: Self::U64, de: Self::U64) -> Self::U64;
+
+    /// Adds the majority and Sigma0 terms to [Self::sha512_h]'s two sums (SHA512H2).
+    #[commonware_macros::stability(ALPHA)]
+    fn sha512_h2(self, t: Self::U64, cd: Self::U64, ab: Self::U64) -> Self::U64;
+
+    /// Adds sigma0 of `[a[1], b[0]]` to `a` modulo 2^64 (SHA512SU0).
+    /// `sigma0(x) = rotr_64(x,1) ^ rotr_64(x,8) ^ (x >> 7)`.
+    #[commonware_macros::stability(ALPHA)]
+    fn sha512_su0(self, a: Self::U64, b: Self::U64) -> Self::U64;
+
+    /// Returns `a + sigma1(b) + c` modulo 2^64 (SHA512SU1).
+    /// `sigma1(x) = rotr_64(x,19) ^ rotr_64(x,61) ^ (x >> 6)`.
+    #[commonware_macros::stability(ALPHA)]
+    fn sha512_su1(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64;
+
     /// `r[i] = rotr_32(a[i] ^ b[i], N)` (SVE2 XAR).
     ///
     /// # Panics
     ///
     /// Panics if `N >= 32`.
     fn u32_xor_rotate_right<const N: u32>(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = rotr_32(a[i] ^ b[i], N)` on fixed four-word vectors (SVE2 XAR).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N >= 32`.
+    fn u32x4_xor_rotate_right<const N: u32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
 
     /// `r[i] = rotr_64(a[i] ^ b[i], N)` (SVE2 XAR).
     ///
@@ -638,17 +928,24 @@ pub trait ArmV9: Neon {
 
     /// `r[i] = a[i] ^ (b[i] & !c[i])` (SVE2 BCAX).
     fn u64_bcax(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64;
+
+    /// `r[i] = leading_zeros_64(value[i])` in `0..=64` (SVE CLZ).
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64;
 }
 
-/// AArch64 NEON with SHA2 instruction profile implemented by native and emulated backend tokens.
+/// The AArch64 NEON profile uses 128-bit vectors with 16 byte lanes, eight `u16` lanes,
+/// four `u32` lanes, or two `u64` lanes. Native execution requires NEON, SHA2, CRC, and AES
+/// with PMULL.
 ///
-/// Requires NEON and SHA2. This profile models 128-bit vectors with 16 unsigned byte
-/// lanes, four unsigned 32-bit lanes, and two unsigned 64-bit lanes. SHA states use
-/// `[A, B, C, D]` and `[E, F, G, H]` lane order. Its narrowing and widening primitives
-/// use a separate half-width vector with two unsigned 32-bit lanes.
+/// SHA states use the lane order `[A, B, C, D]` and `[E, F, G, H]`. Narrowing and widening
+/// operations also use a half-width vector with two `u32` lanes.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
-pub trait Neon: Simd {
+pub trait Neon: ClMul {
+    /// `r = [a[1], b[0]]` (EXT at byte offset eight).
+    #[commonware_macros::stability(ALPHA)]
+    fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64;
+
     /// Four SHA-256 rounds, returning `[A, B, C, D]` (SHA256H).
     ///
     /// For each `wk[t]`, compute `T1 = H + Sigma1(E) + Ch(E,F,G) + wk[t]` and
@@ -674,9 +971,6 @@ pub trait Neon: Simd {
     /// `sigma1(x) = rotr_32(x,17) ^ rotr_32(x,19) ^ (x >> 10)`.
     fn sha256_su1(self, a: Self::U32x4, b: Self::U32x4, c: Self::U32x4) -> Self::U32x4;
 
-    /// Eight unsigned 16-bit lanes corresponding to one half of a byte vector.
-    type U16: Copy + Send + Sync;
-
     /// `r[j] = table[j]` for `0 <= j < 16`.
     ///
     /// Converts a computed byte vector into a table for [`Simd::u8_table_lookup`]
@@ -691,26 +985,28 @@ pub trait Neon: Simd {
     /// for `0 <= i < 8`; the 16-bit polynomial product is unreduced.
     fn u8_clmul_hi(self, a: Self::U8, b: Self::U8) -> Self::U16;
 
-    /// `r[i] = a[i] ^ b[i]`.
-    fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16;
-
-    /// `r[i] = (value[i] << N) mod 2^16`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `N >= 16`.
-    fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16;
-
-    /// `r[i] = value[i] >> N`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `N >= 16`.
-    fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16;
-
     /// `r[i] = low[i] mod 2^8` for `i < 8`;
     /// `r[i] = high[i-8] mod 2^8` for `8 <= i < 16`.
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8;
+
+    /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^32` for `0 <= i < 4` (UMLAL).
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32;
+
+    /// `r[i] = (acc[i] + a[i + 4] * b[i + 4]) mod 2^32` for `0 <= i < 4` (UMLAL2).
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32;
+
+    /// Let `s(x) = x` if `x < 2^15`, otherwise `x - 2^16` (the lane as a two's complement
+    /// integer). `r[i] = floor(2 * s(a[i]) * s(b[i]) / 2^16) mod 2^16`, except that
+    /// `r[i] = 2^15 - 1` if `a[i] = b[i] = 2^15` (SQDMULH).
+    ///
+    /// For `a[i], b[i] < 2^15`, `r[i] = floor(a[i] * b[i] / 2^15)`.
+    fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = 2^32 - 1` if `a[i] == b[i]`, otherwise `r[i] = 0` (CMEQ).
+    fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = 2^64 - 1` if `a[i] == b[i]`, otherwise `r[i] = 0` (CMEQ).
+    fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64;
 
     /// Vector of two unsigned 32-bit lanes, matching this profile's two
     /// [`Simd::U64`] lanes in order. This is half the width of the common
@@ -738,6 +1034,27 @@ pub trait Neon: Simd {
 
     /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^64` for `0 <= i < 2`.
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64;
+
+    /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^64` for `0 <= i < 2` (UMLAL).
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// `r[i] = (acc[i] + a[i + 2] * b[i + 2]) mod 2^64` for `0 <= i < 2` (UMLAL2).
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// Let `s(x) = x` if `x < 2^31`, otherwise `x - 2^32` (the lane as a two's complement
+    /// integer). `r[i] = floor(2 * s(a[i]) * s(b[i]) / 2^32) mod 2^32`, except that
+    /// `r[i] = 2^31 - 1` if `a[i] = b[i] = 2^31` (SQDMULH).
+    ///
+    /// For `a[i], b[i] < 2^31`, `r[i] = floor(a[i] * b[i] / 2^31)`.
+    fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// Applies `SubBytes(ShiftRows(state ^ round_key))` to one AES state (AESE). Byte `4*c + r`
+    /// holds row `r` of column `c`.
+    fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
+
+    /// Applies AES MixColumns to the four columns of a 128-bit state (AESMC).
+    /// Byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8;
 }
 
 /// Equivalent algorithm paths selected by a concrete backend token.
@@ -752,11 +1069,12 @@ pub trait Neon: Simd {
 /// implement `FnOnce` are excluded. Use `simd.execute(#[inline(always)] |simd: S| ...)`
 /// to enter a whole kernel: a substantial SIMD computation that keeps intermediates in
 /// registers. Ordinary generic functions can compose leaves and return results directly.
-/// The closure body and hot shared SIMD helpers must inline
-/// into the kernel's target-feature scope, so annotate both with `#[inline(always)]`.
-/// Inlining the closure adapter alone does not force the body to inline. Passing a token to an
-/// ordinary function alone does not establish that scope. Scalar helpers and other
-/// independently scoped kernels may remain calls.
+/// Hot shared SIMD helpers, child `Operation` methods, and closures passed to
+/// `core::array::from_fn`, `[T; N]::map`, or iterators inside a kernel must inline
+/// into the kernel's target-feature scope, so use explicit loops or annotate them with
+/// `#[inline(always)]`. Inlining the closure adapter alone does not force the body to
+/// inline. Passing a token to an ordinary function alone does not establish that scope.
+/// Scalar helpers and other independently scoped kernels may remain calls.
 ///
 /// # Examples
 ///
@@ -771,10 +1089,12 @@ pub trait Neon: Simd {
 ///     impl<S: Simd> Operation<S> for Foo<S> {
 ///         type Output = S::U32;
 ///
+///         #[inline(always)]
 ///         fn portable(self, simd: S) -> S::U32 {
 ///             simd.u32_xor(self.0, simd.u32_splat(1))
 ///         }
 ///
+///         #[inline(always)]
 ///         fn x86_v4c(self, simd: S) -> S::U32
 ///         where
 ///             S: X86V4C,
@@ -876,8 +1196,10 @@ impl<S: Simd, R, F: FnMut(S) -> R> Operation<S> for F {
 pub(crate) const fn assert_lane_relation<S: Simd>() {
     assert!(S::U64_LANES > 0, "U64_LANES must be positive");
     assert!(
-        S::U32_LANES == 2 * S::U64_LANES && S::U8_LANES == 4 * S::U32_LANES,
-        "vector widths must agree: U8_LANES == 4 * U32_LANES == 8 * U64_LANES"
+        S::U32_LANES == 2 * S::U64_LANES
+            && S::U16_LANES == 2 * S::U32_LANES
+            && S::U8_LANES == 2 * S::U16_LANES,
+        "vector widths must agree: U8_LANES == 2 * U16_LANES == 4 * U32_LANES == 8 * U64_LANES"
     );
     assert!(
         S::U8_LANES <= 64,

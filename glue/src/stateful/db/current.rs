@@ -4,17 +4,20 @@
 //! write, and return a `StaleRead` error once the database is at no state of that chain.
 
 use crate::stateful::db::{
-    Shared,
-    qmdb::{Merkleized, Qmdb, Unmerkleized},
+    Reader,
+    qmdb::{BatchError, Merkleized, Qmdb, Unmerkleized, floor_candidates},
 };
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
-use commonware_runtime::Handle;
+use commonware_runtime::{Error as RuntimeError, Handle};
 use commonware_storage::{
     Context,
     index::{Ordered as OrderedIndex, Unordered as UnorderedIndex},
-    journal::contiguous::{Contiguous, Mutable},
+    journal::{
+        authenticated,
+        contiguous::{Contiguous, Mutable, Snapshottable},
+    },
     merkle::{Graftable, Location},
     qmdb::{
         Error,
@@ -36,9 +39,9 @@ use std::{ops::Range, sync::Arc};
 
 /// A staged batch returned by [`Unmerkleized::stage`].
 ///
-/// Like any speculative batch, this handle reads the shared database only while the database is
-/// at a state of the batch's chain, and its reads return [`Error::StaleRead`] once the database
-/// is at any other state (see [`MerkleizedBatch`]'s "Batch validity" docs).
+/// Reads return [`BatchError::Closed`] if the database is closed. If its state falls outside the
+/// batch's chain, reads return [`Error::StaleRead`] wrapped in [`BatchError::Database`]. See the
+/// batch validity rules on [`MerkleizedBatch`].
 pub struct CurrentStaged<F, E, C, I, H, U, const N: usize, S>
 where
     F: Graftable,
@@ -51,7 +54,7 @@ where
     Operation<F, U>: Codec,
 {
     staged: Staged<F, H, U, N, S>,
-    db: Shared<Db<F, E, C, I, H, U, N, S>>,
+    db: Reader<Db<F, E, C, I, H, U, N, S>>,
 }
 
 impl<F, E, C, I, H, U, const N: usize, S> Unmerkleized<Db<F, E, C, I, H, U, N, S>>
@@ -76,9 +79,9 @@ where
     }
 
     /// Reads a value by key, falling back to applied state.
-    pub async fn get(&self, key: &U::Key) -> Result<Option<U::Value>, Error<F>> {
-        let db = self.db.read().await;
-        self.batch.get(key, &db).await
+    pub async fn get(&self, key: &U::Key) -> Result<Option<U::Value>, BatchError<F>> {
+        let db = self.db.read().await?;
+        Ok(self.batch.get(key, &db).await?)
     }
 
     /// Reads multiple values by key, falling back to applied state.
@@ -87,9 +90,9 @@ where
     pub async fn get_many(
         &self,
         keys: &[impl Borrow<U::Key> + Sync],
-    ) -> Result<Vec<Option<U::Value>>, Error<F>> {
-        let db = self.db.read().await;
-        self.batch.get_many(keys, &db).await
+    ) -> Result<Vec<Option<U::Value>>, BatchError<F>> {
+        let db = self.db.read().await?;
+        Ok(self.batch.get_many(keys, &db).await?)
     }
 
     /// Reads multiple values and returns `(staged, values)` for the same keys.
@@ -98,10 +101,10 @@ where
     pub async fn stage(
         self,
         keys: &[impl Borrow<U::Key> + Sync],
-    ) -> Result<(CurrentStaged<F, E, C, I, H, U, N, S>, Vec<Option<U::Value>>), Error<F>> {
+    ) -> Result<(CurrentStaged<F, E, C, I, H, U, N, S>, Vec<Option<U::Value>>), BatchError<F>> {
         let Self { batch, db } = self;
         let (staged, values) = {
-            let guard = db.read().await;
+            let guard = db.read().await?;
             batch.stage(keys, &guard).await?
         };
         Ok((CurrentStaged { staged, db }, values))
@@ -153,10 +156,10 @@ where
     pub async fn expand(
         self,
         keys: &[impl Borrow<U::Key> + Sync],
-    ) -> Result<(Self, Range<usize>, Vec<Option<U::Value>>), Error<F>> {
+    ) -> Result<(Self, Range<usize>, Vec<Option<U::Value>>), BatchError<F>> {
         let Self { staged, db } = self;
         let (staged, range, values) = {
-            let guard = db.read().await;
+            let guard = db.read().await?;
             staged.expand(keys, &guard).await?
         };
         Ok((Self { staged, db }, range, values))
@@ -167,7 +170,7 @@ impl<F, E, C, I, H, K, V, const N: usize, S>
     CurrentStaged<F, E, C, I, H, unordered::Update<K, V>, N, S>
 where
     Db<F, E, C, I, H, unordered::Update<K, V>, N, S>:
-        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H::Digest, unordered::Update<K, V>, N, S>>,
+        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, unordered::Update<K, V>, N, S>>,
     F: Graftable,
     E: Context,
     K: Key,
@@ -192,10 +195,10 @@ where
         self,
         slots: Vec<Slot<V::Value>>,
         unstaged: Vec<(K, Option<V::Value>)>,
-    ) -> Result<Merkleized<Db<F, E, C, I, H, unordered::Update<K, V>, N, S>>, Error<F>> {
+    ) -> Result<Merkleized<Db<F, E, C, I, H, unordered::Update<K, V>, N, S>>, BatchError<F>> {
         let Self { staged, db } = self;
         let inner = {
-            let guard = db.read().await;
+            let guard = db.read().await?;
             staged.merkleize(slots, unstaged, &guard).await?
         };
         Ok(Merkleized { inner, db })
@@ -206,7 +209,7 @@ impl<F, E, C, I, H, K, V, const N: usize, S>
     CurrentStaged<F, E, C, I, H, ordered::Update<K, V>, N, S>
 where
     Db<F, E, C, I, H, ordered::Update<K, V>, N, S>:
-        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H::Digest, ordered::Update<K, V>, N, S>>,
+        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, ordered::Update<K, V>, N, S>>,
     F: Graftable,
     E: Context,
     K: Key,
@@ -231,10 +234,10 @@ where
         self,
         slots: Vec<Slot<V::Value>>,
         unstaged: Vec<(K, Option<V::Value>)>,
-    ) -> Result<Merkleized<Db<F, E, C, I, H, ordered::Update<K, V>, N, S>>, Error<F>> {
+    ) -> Result<Merkleized<Db<F, E, C, I, H, ordered::Update<K, V>, N, S>>, BatchError<F>> {
         let Self { staged, db } = self;
         let inner = {
-            let guard = db.read().await;
+            let guard = db.read().await?;
             staged.merkleize(slots, unstaged, &guard).await?
         };
         Ok(Merkleized { inner, db })
@@ -243,7 +246,7 @@ where
 
 impl<F, E, C, I, H, U, const N: usize, S> Merkleized<Db<F, E, C, I, H, U, N, S>>
 where
-    Db<F, E, C, I, H, U, N, S>: Qmdb<MerkleizedBatch = MerkleizedBatch<F, H::Digest, U, N, S>>,
+    Db<F, E, C, I, H, U, N, S>: Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, U, N, S>>,
     F: Graftable,
     E: Context,
     U: Update,
@@ -254,9 +257,9 @@ where
     Operation<F, U>: Codec,
 {
     /// Reads a value by key, falling back to applied state.
-    pub async fn get(&self, key: &U::Key) -> Result<Option<U::Value>, Error<F>> {
-        let db = self.db.read().await;
-        self.inner.get(key, &db).await
+    pub async fn get(&self, key: &U::Key) -> Result<Option<U::Value>, BatchError<F>> {
+        let db = self.db.read().await?;
+        Ok(self.inner.get(key, &db).await?)
     }
 
     /// Reads multiple values by key, falling back to applied state.
@@ -265,9 +268,9 @@ where
     pub async fn get_many(
         &self,
         keys: &[impl Borrow<U::Key> + Sync],
-    ) -> Result<Vec<Option<U::Value>>, Error<F>> {
-        let db = self.db.read().await;
-        self.inner.get_many(keys, &db).await
+    ) -> Result<Vec<Option<U::Value>>, BatchError<F>> {
+        let db = self.db.read().await?;
+        Ok(self.inner.get_many(keys, &db).await?)
     }
 }
 
@@ -279,21 +282,22 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, unordered::Update<K, V>>>,
+    C: Mutable<Item = Operation<F, unordered::Update<K, V>>> + Snapshottable,
     I: UnorderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
     Operation<F, unordered::Update<K, V>>: Codec,
 {
     type Batch = UnmerkleizedBatch<F, H, unordered::Update<K, V>, N, S>;
-    type MerkleizedBatch = MerkleizedBatch<F, H::Digest, unordered::Update<K, V>, N, S>;
+    type MerkleizedBatch = MerkleizedBatch<F, H, unordered::Update<K, V>, N, S>;
+    type Snapshot = Arc<authenticated::Snapshot<F, C::Reader, H, S>>;
 
     fn new_batch(&self) -> Self::Batch {
         self.new_batch()
     }
 
     fn new_child(parent: &Arc<Self::MerkleizedBatch>) -> Self::Batch {
-        parent.new_batch::<H>()
+        parent.new_batch()
     }
 
     async fn merkleize(&self, batch: Self::Batch) -> Result<Arc<Self::MerkleizedBatch>, Error<F>> {
@@ -306,6 +310,23 @@ where
 
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error<F>> {
         self.start_sync().await
+    }
+
+    async fn snapshot(self) -> Result<(Self, Self::Snapshot), Error<F>> {
+        let (db, snapshot) = self.snapshot().await?;
+        Ok((db, Arc::new(snapshot)))
+    }
+
+    fn prefetch_floor(
+        &self,
+        batch: &Arc<Self::MerkleizedBatch>,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        let bounds = batch.bounds();
+        Self::prefetch_floor(
+            self,
+            bounds.inactivity_floor,
+            floor_candidates(bounds, Self::bounds(self).end),
+        )
     }
 }
 
@@ -316,21 +337,22 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, ordered::Update<K, V>>>,
+    C: Mutable<Item = Operation<F, ordered::Update<K, V>>> + Snapshottable,
     I: OrderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
     Operation<F, ordered::Update<K, V>>: Codec,
 {
     type Batch = UnmerkleizedBatch<F, H, ordered::Update<K, V>, N, S>;
-    type MerkleizedBatch = MerkleizedBatch<F, H::Digest, ordered::Update<K, V>, N, S>;
+    type MerkleizedBatch = MerkleizedBatch<F, H, ordered::Update<K, V>, N, S>;
+    type Snapshot = Arc<authenticated::Snapshot<F, C::Reader, H, S>>;
 
     fn new_batch(&self) -> Self::Batch {
         self.new_batch()
     }
 
     fn new_child(parent: &Arc<Self::MerkleizedBatch>) -> Self::Batch {
-        parent.new_batch::<H>()
+        parent.new_batch()
     }
 
     async fn merkleize(&self, batch: Self::Batch) -> Result<Arc<Self::MerkleizedBatch>, Error<F>> {
@@ -344,15 +366,37 @@ where
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error<F>> {
         self.start_sync().await
     }
+
+    async fn snapshot(self) -> Result<(Self, Self::Snapshot), Error<F>> {
+        let (db, snapshot) = self.snapshot().await?;
+        Ok((db, Arc::new(snapshot)))
+    }
+
+    fn prefetch_floor(
+        &self,
+        batch: &Arc<Self::MerkleizedBatch>,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        let bounds = batch.bounds();
+        Self::prefetch_floor(
+            self,
+            bounds.inactivity_floor,
+            floor_candidates(bounds, Self::bounds(self).end),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::{DatabaseSet, InitError, ManagedDb, StateSyncDb, Unmerkleized};
+    use crate::stateful::{
+        db::{
+            DatabaseSet, InitError, ManagedDb, Reader, Single, StateSyncDb, Unmerkleized,
+            cell::tests::split,
+        },
+        tests::mocks::apply_durably,
+    };
     use commonware_codec::FixedSize;
     use commonware_cryptography::{Sha256, sha256::Digest};
-    use commonware_macros::boxed;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Runner as _, Supervisor as _,
@@ -382,17 +426,6 @@ mod tests {
     use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range, probability};
     use rstest::rstest;
     use std::num::{NonZeroU16, NonZeroUsize};
-
-    #[boxed]
-    async fn apply_and_finalize<D: ManagedDb<deterministic::Context>>(
-        db: D,
-        batch: D::Merkleized,
-    ) -> D {
-        let db = D::apply(db, batch).await.unwrap();
-        let (db, sync) = D::finalize(db).await.unwrap();
-        sync.await.expect("database sync failed");
-        db
-    }
 
     type FixedDb = fixed::Db<
         mmr::Family,
@@ -458,7 +491,6 @@ mod tests {
             },
             grafted_metadata_partition: format!("stateful-current-grafted-{suffix}"),
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(2),
         }
@@ -486,7 +518,6 @@ mod tests {
             },
             grafted_metadata_partition: format!("stateful-current-grafted-{suffix}"),
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(2),
         }
@@ -508,15 +539,15 @@ mod tests {
         assert_managed_db::<OrderedVariableDb>();
         assert_state_sync_db::<OrderedFixedDb, Arc<OrderedFixedDb>>();
         assert_state_sync_db::<OrderedVariableDb, Arc<OrderedVariableDb>>();
-        assert_database_set::<Shared<OrderedFixedDb>>();
-        assert_database_set::<Shared<OrderedVariableDb>>();
+        assert_database_set::<Single<OrderedFixedDb>>();
+        assert_database_set::<Single<OrderedVariableDb>>();
     }
 
     #[test]
     fn variable_current_db_trait_impls_compile() {
         assert_managed_db::<VariableDb>();
         assert_state_sync_db::<VariableDb, Arc<VariableDb>>();
-        assert_database_set::<Shared<VariableDb>>();
+        assert_database_set::<Single<VariableDb>>();
     }
 
     #[test]
@@ -526,15 +557,15 @@ mod tests {
             let db = <OrderedFixedDb as ManagedDb<_>>::init(context.child("db"), config, None)
                 .await
                 .unwrap();
-            let db = Shared::new("test", db);
+            let (writer, reader) = split(db);
             let key = Sha256::hash(&[b"key"]);
             let value = Sha256::hash(&[b"value"]);
             let metadata = Sha256::hash(&[b"metadata"]);
             let missing = Sha256::hash(&[b"missing"]);
 
-            let batch = db
-                .new_batch_for_test::<_>()
+            let batch = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .write(key, Some(value))
                 .with_metadata(metadata);
             let merkleized = crate::stateful::db::Unmerkleized::merkleize(batch)
@@ -542,12 +573,9 @@ mod tests {
                 .unwrap();
             let expected_root = merkleized.root();
 
-            {
-                let (slot, database) = db.write().await;
-                slot.put(apply_and_finalize::<OrderedFixedDb>(database, merkleized).await);
-            }
+            let _writer = apply_durably(writer, merkleized).await;
 
-            let guard = db.read().await;
+            let guard = reader.read().await.unwrap();
             assert_eq!(guard.root(), expected_root);
             assert_eq!(guard.get(&key).await.unwrap(), Some(value));
 
@@ -568,24 +596,21 @@ mod tests {
             let db = <OrderedFixedDb as ManagedDb<_>>::init(context.child("db"), config, None)
                 .await
                 .unwrap();
-            let db = Shared::new("test", db);
+            let (writer, reader) = split(db);
 
             let key = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
             let val = |i: u64| Sha256::hash(&[&(i + 10_000).to_be_bytes()]);
             let metadata = Sha256::hash(&[b"metadata"]);
 
             // Seed keys 0..50 and persist them.
-            let mut seed = db.new_batch_for_test::<_>().await;
+            let mut seed = ManagedDb::new_batch(reader.clone()).await.unwrap();
             for i in 0..50u64 {
                 seed = seed.write(key(i), Some(val(i)));
             }
             let merkleized = crate::stateful::db::Unmerkleized::merkleize(seed)
                 .await
                 .unwrap();
-            {
-                let (slot, database) = db.write().await;
-                slot.put(apply_and_finalize::<OrderedFixedDb>(database, merkleized).await);
-            }
+            let _writer = apply_durably(writer, merkleized).await;
 
             // Read set: key(1) updated, key(2) deleted, key(999) missing -> created.
             let keys = [key(1), key(2), key(999)];
@@ -593,7 +618,7 @@ mod tests {
             let unstaged = vec![(key(3), Some(val(1_002)))];
 
             // Explicit path.
-            let mut explicit = db.new_batch_for_test::<_>().await;
+            let mut explicit = ManagedDb::new_batch(reader.clone()).await.unwrap();
             let explicit_values = explicit.get_many(&keys).await.unwrap();
             for (key, slot) in keys.iter().zip(&slots) {
                 let value = match slot {
@@ -613,7 +638,7 @@ mod tests {
                     .root();
 
             // Staged path, with metadata set on the staged handle.
-            let staged_batch = db.new_batch_for_test::<_>().await;
+            let staged_batch = ManagedDb::new_batch(reader.clone()).await.unwrap();
             let split = 2;
             let (staged, mut staged_values) = staged_batch.stage(&keys[..split]).await.unwrap();
             let (staged, range, suffix_values) = staged.expand(&keys[split..]).await.unwrap();
@@ -632,7 +657,10 @@ mod tests {
             assert_eq!(explicit_root, staged_root);
 
             // Metadata set before staging must be carried through to staged merkleize.
-            let carried_batch = db.new_batch_for_test::<_>().await.with_metadata(metadata);
+            let carried_batch = ManagedDb::new_batch(reader.clone())
+                .await
+                .unwrap()
+                .with_metadata(metadata);
             let (staged, carried_values) = carried_batch.stage(&keys.each_ref()).await.unwrap();
             let carried_root = staged
                 .merkleize(slots.clone(), unstaged.clone())
@@ -651,15 +679,15 @@ mod tests {
             let db = <OrderedVariableDb as ManagedDb<_>>::init(context.child("db"), config, None)
                 .await
                 .unwrap();
-            let db = Shared::new("test", db);
+            let (writer, reader) = split(db);
             let key = Sha256::hash(&[b"key"]);
             let value = Sha256::hash(&[b"value"]);
             let metadata = Sha256::hash(&[b"metadata"]);
             let missing = Sha256::hash(&[b"missing"]);
 
-            let batch = db
-                .new_batch_for_test::<_>()
+            let batch = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .write(key, Some(value))
                 .with_metadata(metadata);
             let merkleized = crate::stateful::db::Unmerkleized::merkleize(batch)
@@ -667,12 +695,9 @@ mod tests {
                 .unwrap();
             let expected_root = merkleized.root();
 
-            {
-                let (slot, database) = db.write().await;
-                slot.put(apply_and_finalize::<OrderedVariableDb>(database, merkleized).await);
-            }
+            let _writer = apply_durably(writer, merkleized).await;
 
-            let guard = db.read().await;
+            let guard = reader.read().await.unwrap();
             assert_eq!(guard.root(), expected_root);
             assert_eq!(guard.get(&key).await.unwrap(), Some(value));
 
@@ -689,15 +714,15 @@ mod tests {
                 <OrderedFixedDb as ManagedDb<_>>::init(context.child("db"), config.clone(), None)
                     .await
                     .unwrap();
-            let db = Shared::new("test", db);
+            let (_writer, reader) = split(db);
 
             let key = Sha256::hash(&[b"key"]);
             let value = Sha256::hash(&[b"value"]);
             let metadata = Sha256::hash(&[b"metadata"]);
 
-            let batch = db
-                .new_batch_for_test::<_>()
+            let batch = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .write(key, Some(value))
                 .with_metadata(metadata);
             let merkleized = crate::stateful::db::Unmerkleized::merkleize(batch)
@@ -749,46 +774,40 @@ mod tests {
                 <OrderedFixedDb as ManagedDb<_>>::init(context.child("db"), config.clone(), None)
                     .await
                     .unwrap();
-            let db = Shared::new("test", db);
+            let (mut writer, reader) = split(db);
 
             let key1 = Sha256::hash(&[b"key1"]);
             let value1 = Sha256::hash(&[b"value1"]);
             let metadata1 = Sha256::hash(&[b"metadata1"]);
-            let batch1 = db
-                .new_batch_for_test::<_>()
+            let batch1 = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .write(key1, Some(value1))
                 .with_metadata(metadata1);
             let merkleized1 = crate::stateful::db::Unmerkleized::merkleize(batch1)
                 .await
                 .unwrap();
-            {
-                let (slot, database) = db.write().await;
-                slot.put(apply_and_finalize::<OrderedFixedDb>(database, merkleized1).await);
-            }
+            writer = apply_durably(writer, merkleized1).await;
             let target_after_first = {
-                let guard = db.read().await;
+                let guard = reader.read().await.unwrap();
                 <OrderedFixedDb as ManagedDb<_>>::sync_target(&guard)
             };
 
             let key2 = Sha256::hash(&[b"key2"]);
             let value2 = Sha256::hash(&[b"value2"]);
             let metadata2 = Sha256::hash(&[b"metadata2"]);
-            let batch2 = db
-                .new_batch_for_test::<_>()
+            let batch2 = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .write(key2, Some(value2))
                 .with_metadata(metadata2);
             let merkleized2 = crate::stateful::db::Unmerkleized::merkleize(batch2)
                 .await
                 .unwrap();
-            {
-                let (slot, database) = db.write().await;
-                slot.put(apply_and_finalize::<OrderedFixedDb>(database, merkleized2).await);
-            }
+            let writer = apply_durably(writer, merkleized2).await;
 
             // Reopen at the first checkpoint and verify the complete recovered target.
-            drop(db);
+            drop((writer, reader));
             let db = <OrderedFixedDb as ManagedDb<_>>::init(
                 context.child("cap"),
                 config.clone(),
@@ -842,15 +861,15 @@ mod tests {
             let db = FixedDb::init(context.child("db"), config.clone(), None)
                 .await
                 .unwrap();
-            let db = Shared::new("test", db);
+            let (_writer, reader) = split(db);
 
             let key = Sha256::hash(&[b"key"]);
             let value = Sha256::hash(&[b"value"]);
             let metadata = Sha256::hash(&[b"metadata"]);
 
-            let batch = db
-                .new_batch_for_test::<_>()
+            let batch = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .write(key, Some(value))
                 .with_metadata(metadata);
             let merkleized = crate::stateful::db::Unmerkleized::merkleize(batch)
@@ -927,11 +946,11 @@ mod tests {
 
         // Batch `id` writes `writes` keys and metadata that no other batch uses.
         async fn batch(
-            db: &Shared<FixedDb>,
+            reader: &Reader<FixedDb>,
             id: u8,
             writes: u8,
         ) -> <FixedDb as ManagedDb<deterministic::Context>>::Merkleized {
-            let mut batch = db.new_batch_for_test::<_>().await;
+            let mut batch = ManagedDb::new_batch(reader.clone()).await.unwrap();
             for i in 0..writes {
                 batch = batch.write(
                     Sha256::hash(&[b"key", &[id, i]]),
@@ -955,22 +974,21 @@ mod tests {
                 let db = FixedDb::init(context.child("db"), config(), None)
                     .await
                     .unwrap();
-                let db = Shared::new("test", db);
+                let (mut writer, reader) = split(db);
 
                 // Finalize two targets. The second writes one more key than the applied batch
                 // below, so the applied batch cannot cover all of its operations.
                 let mut targets = Vec::new();
                 for (id, count) in [(1, 1), (2, writes + 1)] {
-                    let merkleized = batch(&db, id, count).await;
-                    let (slot, database) = db.write().await;
-                    slot.put(apply_and_finalize::<FixedDb>(database, merkleized).await);
-                    let guard = db.read().await;
+                    let merkleized = batch(&reader, id, count).await;
+                    writer = apply_durably(writer, merkleized).await;
+                    let guard = reader.read().await.unwrap();
                     targets.push(<FixedDb as ManagedDb<_>>::sync_target(&guard));
                 }
                 let second = targets.pop().unwrap();
                 let first = targets.pop().unwrap();
                 assert_ne!(first, second);
-                drop(db);
+                drop((writer, reader));
 
                 // Reopen at the first target, discarding the second. Initialization syncs the
                 // truncated journal before returning.
@@ -982,23 +1000,26 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(<FixedDb as ManagedDb<_>>::sync_target(&db), first);
-                let db = Shared::new("test", db);
+                let (writer, reader) = split(db);
 
                 // Apply over the discarded target's bytes, then crash without finalizing. The
                 // batch is one journal append of its updates, floor walk moves, and commit: three
                 // operations for one key and six for four keys. Only the written case exceeds
                 // `CAPACITY`.
-                let merkleized = batch(&db, 3, writes).await;
-                let (slot, database) = db.write().await;
-                let database = <FixedDb as ManagedDb<_>>::apply(database, merkleized)
-                    .await
-                    .unwrap();
-                let applied = <FixedDb as ManagedDb<_>>::sync_target(&database);
+                let merkleized = batch(&reader, 3, writes).await;
+                let (_writer, applied) = writer
+                    .mutate(|database| async move {
+                        let database = <FixedDb as ManagedDb<_>>::apply(database, merkleized)
+                            .await
+                            .unwrap();
+                        let applied = <FixedDb as ManagedDb<_>>::sync_target(&database);
+                        (database, applied)
+                    })
+                    .await;
                 assert_ne!(applied, first);
                 assert!(applied.range.end() < second.range.end());
                 let ops = *(applied.range.end() - first.range.end());
                 assert_eq!(ops > CAPACITY, written);
-                slot.put(database);
                 (first, second, applied)
             });
 
@@ -1059,16 +1080,16 @@ mod tests {
     #[test]
     fn database_set_current_prune_keeps_recovery_targets_initializable() {
         deterministic::Runner::default().start(|context| async move {
-            type DbSet = Shared<FixedDb>;
+            type DbSet = Single<FixedDb>;
             let config = fixed_config("current-prune-recovery-window");
-            let databases =
+            let mut databases =
                 <DbSet as DatabaseSet<_>>::init(context.child("db"), config.clone(), None).await;
 
             // Four generations rewrite the same keys. H1 through H3 are durable, and H4 is
             // applied without a barrier of its own when the prune to H2 runs.
             let mut targets = Vec::new();
             for generation in 0..4u64 {
-                let mut batch = databases.new_batch_for_test::<_>().await;
+                let mut batch = ManagedDb::new_batch(databases.reader()).await.unwrap();
                 for i in 0..384u64 {
                     batch = batch.write(
                         Sha256::hash(&[&i.to_be_bytes()]),
@@ -1076,19 +1097,16 @@ mod tests {
                     );
                 }
                 let batch = Unmerkleized::merkleize(batch).await.unwrap();
-                <DbSet as DatabaseSet<_>>::apply(&databases, batch).await;
+                databases = <DbSet as DatabaseSet<_>>::apply(databases, batch).await;
                 if generation < 3 {
-                    assert!(
-                        <DbSet as DatabaseSet<_>>::finalize(&databases)
-                            .await
-                            .durable()
-                            .await
-                    );
+                    let barrier;
+                    (databases, _, barrier) = <DbSet as DatabaseSet<_>>::finalize(databases).await;
+                    assert!(barrier.durable().await);
                 }
                 targets.push(<DbSet as DatabaseSet<_>>::committed_targets(&databases).await);
             }
             assert!(*targets[1].range.start() > Location::<mmr::Family>::new(0));
-            <DbSet as DatabaseSet<_>>::prune(&databases, &targets[1]).await;
+            let databases = <DbSet as DatabaseSet<_>>::prune(databases, &targets[1]).await;
             drop(databases);
 
             // An unbounded reopen recovers H4, which the prune committed.

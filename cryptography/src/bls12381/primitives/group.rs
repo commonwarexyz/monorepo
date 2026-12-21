@@ -2401,7 +2401,6 @@ mod tests {
     fn test_msm_parallel_impl<G>(points: Vec<G>, scalars: Vec<Scalar>)
     where
         G: Space<Scalar> + Space<SmallScalar> + Copy,
-        for<'a> G: Mul<&'a Scalar, Output = G>,
     {
         // Planning more workers than the pool has threads runs more tasks than threads. These
         // point counts are cut as whole rows, so threads that finish early claim pending rows.
@@ -2591,7 +2590,6 @@ mod tests {
         idx: usize,
     ) where
         G: Space<Scalar> + Copy,
-        for<'a> G: Mul<&'a Scalar, Output = G>,
     {
         let par = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8))).unwrap();
         let n = points.len();

@@ -138,9 +138,9 @@ pub struct Config<S, L, B, D, A, R, F, T>
 where
     S: Scheme,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,
@@ -148,16 +148,16 @@ where
     /// Signing scheme for the consensus engine.
     ///
     /// Consensus messages can be signed with a cryptosystem that differs from the static
-    /// participant identity keys exposed in `participants`. For example, we can authenticate peers
+    /// participant names exposed in `participants`. For example, we can authenticate peers
     /// on the network with [commonware_cryptography::ed25519] keys while signing votes with shares distributed
     /// via [commonware_cryptography::bls12381::dkg] (which change each epoch). The scheme implementation is
     /// responsible for reusing the exact participant ordering carried by `participants` so that signer indices
     /// remain stable across both key spaces; if the order diverges, validators will reject votes as coming from
     /// the wrong validator.
     ///
-    /// Schemes must provide deterministic signatures (a participant must produce the same
-    /// signature encoding every time it signs the same subject) because Simplex compares
-    /// encoded votes when detecting equivocation.
+    /// Simplex compares encoded votes to detect equivocation. Retransmissions must preserve the
+    /// signature bytes. Stateless schemes sign deterministically. The voter caches signed nullify
+    /// votes and restores them on replay.
     pub scheme: S,
 
     /// Leader election configuration.
@@ -181,10 +181,10 @@ where
 
     /// Reporter for the consensus engine.
     ///
-    /// Activity is exported for every tracked view, including votes that arrive up to
-    /// `view_retention` views below the highest finalized view; votes below that window
-    /// are dropped without being reported. Reported votes are not guaranteed to be
-    /// verified (see [`crate::simplex::types::Activity`]). Consider wrapping with
+    /// Activity is exported for every tracked view. Incoming votes up to `view_retention`
+    /// views below the highest finalized view are reported. Older incoming votes are
+    /// dropped. Reported votes may be unverified (see [`crate::simplex::types::Activity`]).
+    /// Consider wrapping with
     /// [`crate::simplex::scheme::reporter::AttributableReporter`] to automatically filter
     /// and verify activities based on scheme attributability.
     ///
@@ -205,10 +205,10 @@ where
     /// Strategy for parallel operations.
     pub strategy: T,
 
-    /// Partition for the consensus engine.
+    /// Journal partition for this node and epoch. Give each listener its own partition too.
     ///
-    /// The partition must be unique per epoch, since journal artifacts written under
-    /// another epoch are not valid state for this engine.
+    /// A stateful signer must retain exclusive use of its journal for the lifetime of the signing
+    /// tree. Losing the journal can cause one-time key reuse.
     pub partition: String,
 
     /// Maximum number of messages held in the ready queue of each mailbox inside the
@@ -222,6 +222,13 @@ where
     /// Certified root for the consensus engine.
     pub floor: Floor<S, D>,
 
+    /// Number of views per [voter journal file](crate::simplex#persistence).
+    ///
+    /// Keep this value fixed for the life of a batched [partition](Self::partition).
+    /// Startup rejects records whose section does not match `view / views_per_section`.
+    /// Existing per-view journals keep one file per view regardless of this setting.
+    pub views_per_section: NonZeroU64,
+
     /// Number of bytes to buffer when replaying during startup.
     pub replay_buffer: NonZeroUsize,
 
@@ -233,7 +240,7 @@ where
 
     /// Amount of time to wait for a leader to propose a payload
     /// in a view.
-    pub leader_timeout: Duration,
+    pub leader_timeout: NonZeroDuration,
 
     /// Amount of time to wait for certification progress in a view
     /// before attempting to skip the view.
@@ -243,10 +250,13 @@ where
 
     /// Amount of time to wait before retrying a nullify broadcast if
     /// stuck in a view.
-    pub timeout_retry: Duration,
+    pub timeout_retry: NonZeroDuration,
 
-    /// Number of views behind the finalized tip to track (in memory and in the
-    /// journal) for recent activity.
+    /// Number of views behind the finalized tip to track for recent activity.
+    ///
+    /// The [journal](crate::simplex#persistence) keeps the section containing the oldest active
+    /// view and all later sections. A stateful signer also retains the prefix back to the vote that
+    /// spent its highest slot if that vote is older.
     pub view_retention: ViewDelta,
 
     /// Policy governing whether `nullify(v)` may be broadcast before the normal round deadlines.
@@ -266,9 +276,9 @@ where
 impl<
     S: Scheme,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,
@@ -288,14 +298,10 @@ impl<
         );
 
         // Vote-to-nullify timeouts.
-        // certification_timeout > leader_timeout > 0.
+        // certification_timeout > leader_timeout.
         // skip timeout > certification_timeout and timeout_retry, when enabled.
         assert!(
-            self.leader_timeout > Duration::default(),
-            "leader timeout must be greater than zero"
-        );
-        assert!(
-            self.certification_timeout > self.leader_timeout,
+            self.certification_timeout > self.leader_timeout.get(),
             "certification timeout must be greater than leader timeout"
         );
 
@@ -305,14 +311,10 @@ impl<
                 "skip timeout must be greater than certification timeout"
             );
             assert!(
-                timeout > self.timeout_retry,
+                timeout > self.timeout_retry.get(),
                 "skip timeout must be greater than timeout retry"
             );
         }
-        assert!(
-            self.timeout_retry > Duration::default(),
-            "timeout retry broadcast must be greater than zero"
-        );
         assert!(
             !self.view_retention.is_zero(),
             "view retention timeout must be greater than zero"

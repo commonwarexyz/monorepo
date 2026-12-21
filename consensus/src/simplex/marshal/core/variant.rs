@@ -12,12 +12,18 @@
 //! mechanisms, though it is required that the digest can be extracted from the commitment
 //! for lookup purposes.
 
-use crate::{Block, simplex::scheme::Scheme, types::Round};
+use crate::{
+    Block,
+    types::{Epoch, Round},
+};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{Digest, Digested, Digestible, PublicKey};
+use commonware_cryptography::{
+    Digest, Digested, Digestible,
+    certificate::{Provider, Scoped, Verifier},
+};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use std::{future::Future, marker::PhantomData};
 
 /// A block commitment and the evidence available when decoding it.
@@ -86,11 +92,6 @@ pub trait Variant: Clone + Send + Sync + 'static {
     /// not restore each block's identity.
     fn stored_parent_commitment(block: &Self::StoredBlock) -> Self::Commitment;
 
-    /// Validates a certificate payload against the active consensus scheme.
-    fn check_payload<S>(scheme: &S, payload: Self::Commitment) -> bool
-    where
-        S: Scheme<Self::Commitment>;
-
     /// Decodes a [`Self::Block`] received over the wire, failing unless [`Self::commitment`] of
     /// the result equals the commitment in `expected`.
     fn decode_block(
@@ -135,19 +136,96 @@ pub trait Variant: Clone + Send + Sync + 'static {
     fn max_buffer_payload_size(participants: u32, application: usize) -> usize;
 }
 
+/// A [`Variant`] that checks the payload of a certificate with a verifier of type `S`.
+///
+/// Each variant obtains the scope it needs from the provider.
+///
+/// ```text
+///   variant    provider lookup   payload check
+///   standard   scoped(epoch)     the block digest needs no committee information
+///   coding     verifier(epoch)   the coding config must match the roster size
+/// ```
+///
+/// A standard marshal runs on a provider of values that only verify. A coding marshal
+/// also needs a roster.
+///
+/// ```
+/// # use commonware_consensus::{
+/// #     Block, CertifiableBlock,
+/// #     simplex::{
+/// #         marshal::{coding::Coding, core::CheckPayload, standard::Standard},
+/// #         scheme::ed25519::Scheme,
+/// #         types::Context,
+/// #     },
+/// #     types::coding::Commitment,
+/// # };
+/// # use commonware_codec::Codec;
+/// # use commonware_coding::ReedSolomon;
+/// # use commonware_cryptography::{Sha256, certificate::{Scoped, Verifier}, ed25519::PublicKey};
+/// # type Coded<B> = Coding<B, ReedSolomon<Sha256>, Sha256, PublicKey>;
+/// # type Payload<B> = Commitment<B, ReedSolomon<Sha256>, Sha256>;
+/// fn checks<V: CheckPayload<S>, S: Verifier>() {}
+///
+/// // A scope verifies and hides its roster.
+/// fn standard<B: Block + Codec>() {
+///     checks::<Standard<B>, Scoped<Scheme<PublicKey>>>();
+/// }
+///
+/// // A scheme has a roster.
+/// fn coding<B: CertifiableBlock<Context = Context<Payload<B>, PublicKey>> + Codec>() {
+///     checks::<Coded<B>, Scheme<PublicKey>>();
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use commonware_consensus::{
+/// #     CertifiableBlock,
+/// #     simplex::{
+/// #         marshal::{coding::Coding, core::CheckPayload},
+/// #         scheme::ed25519::Scheme,
+/// #         types::Context,
+/// #     },
+/// #     types::coding::Commitment,
+/// # };
+/// # use commonware_codec::Codec;
+/// # use commonware_coding::ReedSolomon;
+/// # use commonware_cryptography::{Sha256, certificate::{Scoped, Verifier}, ed25519::PublicKey};
+/// # type Coded<B> = Coding<B, ReedSolomon<Sha256>, Sha256, PublicKey>;
+/// # type Payload<B> = Commitment<B, ReedSolomon<Sha256>, Sha256>;
+/// fn checks<V: CheckPayload<S>, S: Verifier>() {}
+///
+/// fn coding<B: CertifiableBlock<Context = Context<Payload<B>, PublicKey>> + Codec>() {
+///     checks::<Coded<B>, Scoped<Scheme<PublicKey>>>();
+/// }
+/// ```
+pub trait CheckPayload<S: Verifier>: Variant {
+    /// Epoch data needed to check a notarized payload.
+    type PayloadConfig;
+
+    /// Returns the verifier and payload configuration from the same epoch lookup.
+    /// Returns `None` if the provider lacks the state needed to judge the response.
+    fn payload_config(
+        provider: &impl Provider<Scope = Epoch, Verifier = S>,
+        epoch: Epoch,
+    ) -> Option<(Scoped<S>, Self::PayloadConfig)>;
+
+    /// Checks the payload against the configuration for its epoch.
+    fn check_payload(config: Self::PayloadConfig, payload: Self::Commitment) -> bool;
+}
+
 /// A buffer for block storage and retrieval, abstracting over different
 /// dissemination strategies.
 ///
-/// The trait is generic over a [`Variant`] which provides the block, commitment,
-/// and recipient types.
+/// The trait is generic over a [`Variant`], which provides the block and commitment types. The
+/// buffer names the peers it sends to with [`Buffer::Name`].
 ///
 /// Lookup operations come in two forms:
 /// - By digest: Simple lookup using only the block hash
 /// - By commitment: Lookup using the full consensus commitment, which may enable
 ///   additional retrieval mechanisms depending on the variant
 pub trait Buffer<V: Variant>: Clone + Send + Sync + 'static {
-    /// The public key type used to identify peers.
-    type PublicKey: PublicKey;
+    /// The name type used to identify peers.
+    type Name: Array;
 
     /// Attempt to find a block by its digest.
     ///
@@ -207,36 +285,34 @@ pub trait Buffer<V: Variant>: Clone + Send + Sync + 'static {
     ) -> Option<oneshot::Receiver<V::Block>>;
 
     /// Send a block to peers.
-    fn send(&self, round: Round, block: V::Block, recipients: Recipients<Self::PublicKey>);
+    fn send(&self, round: Round, block: V::Block, recipients: Recipients<Self::Name>);
 }
 
 /// A buffer implementation that never stores, subscribes, or sends blocks.
-pub(super) struct NoBuffer<P> {
-    _public_key: PhantomData<fn() -> P>,
+pub(super) struct NoBuffer<N> {
+    _name: PhantomData<fn() -> N>,
 }
 
-impl<P> NoBuffer<P> {
+impl<N> NoBuffer<N> {
     pub(super) const fn new() -> Self {
-        Self {
-            _public_key: PhantomData,
-        }
+        Self { _name: PhantomData }
     }
 }
 
-impl<P> Clone for NoBuffer<P> {
+impl<N> Clone for NoBuffer<N> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<P> Copy for NoBuffer<P> {}
+impl<N> Copy for NoBuffer<N> {}
 
-impl<V, P> Buffer<V> for NoBuffer<P>
+impl<V, N> Buffer<V> for NoBuffer<N>
 where
     V: Variant,
-    P: PublicKey,
+    N: Array,
 {
-    type PublicKey = P;
+    type Name = N;
 
     async fn find_by_digest(&self, _: <V::Block as Digestible>::Digest) -> Option<V::Block> {
         None
@@ -257,5 +333,5 @@ where
         None
     }
 
-    fn send(&self, _: Round, _: V::Block, _: Recipients<Self::PublicKey>) {}
+    fn send(&self, _: Round, _: V::Block, _: Recipients<Self::Name>) {}
 }

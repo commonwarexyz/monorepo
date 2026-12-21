@@ -110,12 +110,12 @@ impl<C: Digest> ResolverTrait for RecordingResolver<C> {
 }
 
 impl<C: Digest> TargetedResolver for RecordingResolver<C> {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
     fn fetch_targeted(
         &mut self,
         fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-        targets: NonEmptyVec<Self::PublicKey>,
+        targets: NonEmptyVec<Self::Name>,
     ) -> Feedback {
         self.targeted.lock().push((fetch.into(), targets));
         Feedback::Ok
@@ -123,7 +123,7 @@ impl<C: Digest> TargetedResolver for RecordingResolver<C> {
 
     fn fetch_all_targeted<F>(
         &mut self,
-        fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+        fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
     ) -> Feedback
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,

@@ -1,6 +1,6 @@
 use super::Variant;
 use crate::simplex::{
-    scheme::Scheme,
+    scheme::CertificateVerifier,
     types::{Finalization, Notarization},
 };
 use bytes::Bytes;
@@ -14,7 +14,7 @@ use commonware_utils::channel::oneshot;
 /// depend on the provider still serving that epoch.
 pub(super) enum PendingVerification<S, V: Variant>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
 {
     Notarized {
         scoped: Scoped<S>,
@@ -32,7 +32,7 @@ where
 
 impl<S, V: Variant> PendingVerification<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
 {
     /// Returns the scope the delivery was admitted under.
     pub(super) const fn scoped(&self) -> &Scoped<S> {

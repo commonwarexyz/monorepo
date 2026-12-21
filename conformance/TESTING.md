@@ -1,6 +1,6 @@
 # Conformance testing
 
-Conformance tests protect wire and storage formats by hashing deterministic output and comparing it with `conformance.toml` fixtures.
+Conformance tests protect wire and storage formats by hashing deterministic output and comparing it with `conformance.toml` fixtures. Workloads that run on `commonware_runtime::deterministic` must configure `FaultConfig::in_call_order()` so default storage reordering and reopen flushing do not perturb hashed storage state.
 
 ## Commands
 

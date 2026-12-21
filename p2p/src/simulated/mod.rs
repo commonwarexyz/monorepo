@@ -1,19 +1,19 @@
-//! Simulate networking between peers with configurable link behavior (i.e. drops, latency, corruption, etc.).
+//! Test peer membership, blocking and channel routing over simulated links.
 //!
-//! Both peer and link modification can be performed dynamically over the lifetime of the simulated network. This
-//! can be used to mimic transient network partitions, offline nodes (that later connect), and/or degrading link
-//! quality. Messages on a link are delivered in order, and optional per-peer bandwidth limits account for
-//! transmission delay and queueing.
+//! [commonware_runtime::network::simulated::delivery] models latency, loss, priority and bandwidth.
+//! The network uses the caller's clock and random source and needs no socket implementation.
+//! With [commonware_runtime::deterministic], the same seed reproduces the delivery sequence.
 //!
-//! # Determinism
-//!
-//! `commonware-p2p::simulated` can be run deterministically when paired with `commonware-runtime::deterministic`.
-//! This makes it possible to reproduce an arbitrary order of delivered/dropped messages with a given seed.
+//! ```text
+//! send -> membership and block checks -> runtime links -> peer channel
+//! ```
 //!
 //! # Peer Sets
 //!
 //! Two peers exchange messages only while each tracks the other, as on an authenticated network.
-//! Every peer keeps peer sets of its own and tracks the peers they list:
+//! When either stops tracking the other, their connection ends and the messages still to arrive
+//! over their links are discarded.
+//! Each peer tracks the names in its own peer sets.
 //!
 //! ```text
 //!          Oracle::manager()
@@ -42,51 +42,25 @@
 //! that has moved ahead on its own skips the network-wide sets it has passed.
 //! [Control::reset_peer_sets] empties a peer's sets, as a restart does.
 //!
-//! # Bandwidth Simulation
+//! # Links
 //!
-//! The simulator provides a realistic model of bandwidth contention where network
-//! capacity is a shared, finite resource. Bandwidth is allocated via progressive
-//! filling to provide max-min fairness.
+//! A [Link] connects one ordered pair of peers. [Oracle::update_link] changes settings for
+//! subsequent sends. [Oracle::remove_link] cuts the link and discards traffic due after the
+//! cut. Adding it again starts with an empty queue. A block with [Config::disconnect_on_block]
+//! cuts both directions and keeps their settings.
 //!
-//! _If no bandwidth constraints are provided (default behavior), progressive filling and bandwidth
-//! tracking are not performed (avoiding unnecessary overhead for minimal p2p testing common in CI)._
+//! One message transmits at a time on each link. Priority applies only to messages waiting
+//! for that link. [Oracle::limit_backlog] caps each waiting queue separately. The message
+//! being sent occupies neither queue.
 //!
-//! ## Core Model
+//! [Oracle::limit_bandwidth] sets each peer's sending and receiving rates. The runtime
+//! shares these rates fairly across active links. A lost message uses sender bandwidth
+//! alone. Propagation starts after transmission and preserves order even with jitter.
 //!
-//! Whenever a transfer starts or finishes, or a bandwidth limit is updated, we execute a scheduling tick:
-//!
-//! 1. **Collect Active Flows:** Gather every active transfer that still has
-//!    bytes to send. A flow is bound to one sender and to one receiver (if the message will be delivered).
-//! 2. **Compute Progressive Filling:** Run progressive filling to raise the rate of
-//!    every active flow in lock-step until some sender's egress or receiver's ingress
-//!    limit saturates (at which point the flow is frozen and the process repeats with what remains).
-//! 3. **Wait for the Next Event:** Using those rates, determine which flow will
-//!    finish first by computing how long it needs to transmit its remaining
-//!    bytes. Advance simulated time directly to that completion instant (advancing all other flows
-//!    by the bytes transferred over the interval).
-//! 4. **Deliver Message:** Remove the completed flow and pass the message to the receiver. Repeat from step 1
-//!    until all flows are processed.
-//!
-//! _Messages between the same pair of peers remain strictly ordered. When one
-//! message finishes, the next message on that link may begin sending at
-//! `arrival_time - new_latency` so that its first byte arrives immediately after
-//! the previous one is fully received._
-//!
-//! ## Latency vs. Transmission Delay
-//!
-//! The simulation correctly distinguishes between two key components of message delivery:
-//!
-//! - **Transmission Delay:** The time it takes to send all bytes of a message over
-//!   the link. This is determined by the message size and the available bandwidth
-//!   (e.g., a 10KB message on a 10KB/s link has a 1-second transmission delay).
-//! - **Network Latency:** The time it takes for a byte to travel from the sender
-//!   to the receiver, independent of bandwidth. This is configured via the `Link`
-//!   properties.
-//!
-//! The final delivery time of a message is the sum of when its transmission completes
-//! plus the simulated network latency. This model ensures that large messages correctly
-//! occupy the network link for longer periods, affecting other concurrent transfers,
-//! while still accounting for the physical travel time of the data.
+//! ```text
+//!                 transmit             propagate
+//! 10 KB at 10 KB/s |---- 1 second ----|--- latency ---> receive
+//! ```
 //!
 //! # Example
 //!
@@ -150,11 +124,7 @@
 //!     // ... Use sender and receiver ...
 //!
 //!     // Update link
-//!     oracle.remove_link(
-//!         peers[0].clone(),
-//!         peers[1].clone(),
-//!     ).await.unwrap();
-//!     oracle.add_link(
+//!     oracle.update_link(
 //!         peers[0].clone(),
 //!         peers[1].clone(),
 //!         Link {
@@ -171,11 +141,9 @@
 //! });
 //! ```
 
-mod bandwidth;
 mod ingress;
 mod metrics;
 mod network;
-mod transmitter;
 
 use thiserror::Error;
 
@@ -194,16 +162,16 @@ pub enum Error {
 
 pub use ingress::{Control, Link, Manager, Oracle, SocketManager};
 pub use network::{
-    Config, ConnectedPeerProvider, MAX_SIZE, Network, Receiver, Sender, SplitForwarder,
-    SplitOrigin, SplitRouter, SplitSender, SplitTarget, UnlimitedSender,
+    Config, MAX_SIZE, Network, Receiver, Sender, SplitForwarder, SplitOrigin, SplitRouter,
+    SplitSender, SplitTarget, UnlimitedSender,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, AddressableTrackedPeers, Blocker as _, CheckedSender as _,
-        Ingress, LimitedSender as _, Manager, Provider, Receiver, Recipients, Sender, TrackedPeers,
+        Address, AddressableManager, Blocker as _, CheckedSender as _, Ingress, LimitedSender as _,
+        Manager, Provider, Receiver, Recipients, Sender, TrackedPeers,
     };
     use commonware_cryptography::{
         Signer as _,
@@ -211,22 +179,33 @@ mod tests {
     };
     use commonware_macros::{select, test_group};
     use commonware_runtime::{
-        Clock, IoBuf, Quota, Runner, Spawner, Supervisor as _, deterministic, reschedule,
-        telemetry::metrics::count_running_tasks,
+        Clock, IoBuf, Metrics as _, Quota, Runner, Spawner, Supervisor as _, deterministic,
+        reschedule,
+        telemetry::metrics::{count_running_tasks, metric_sum},
     };
     use commonware_utils::{
         NZU32, NZUsize,
-        channel::mpsc,
+        channel::{mpsc, oneshot},
         hostname, ordered,
         ordered::{Map, Set},
         probability,
+        sync::Mutex,
     };
-    use futures::StreamExt;
+    use futures::{
+        FutureExt as _, StreamExt,
+        future::BoxFuture,
+        task::{ArcWake, waker, waker_ref},
+    };
     use rand::RngExt as _;
     use std::{
         collections::{BTreeMap, HashMap, HashSet},
         net::SocketAddr,
         num::NonZeroU32,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::Context as TaskContext,
         time::Duration,
     };
 
@@ -256,7 +235,9 @@ mod tests {
         }
     }
 
-    fn simulate_messages(seed: u64, size: usize) -> (String, Vec<usize>) {
+    type Inbox = (usize, Vec<crate::Message<PublicKey>>);
+
+    fn simulate_messages(seed: u64, size: usize) -> (String, Vec<Inbox>) {
         let executor = deterministic::Runner::seeded(seed);
         executor.start(|context| async move {
             // Create simulated network
@@ -286,12 +267,14 @@ mod tests {
                 agents.insert(pk, sender);
                 let agent_sender = seen_sender.clone();
                 context.child("agent_receiver").spawn(move |_| async move {
+                    // Mailbox delivery bypasses the socket audit. Record the messages in order.
+                    let mut messages = Vec::with_capacity(size);
                     for _ in 0..size {
-                        receiver.recv().await.unwrap();
+                        messages.push(receiver.recv().await.unwrap());
                     }
-                    agent_sender.send(i).await.unwrap();
 
-                    // Exiting early here tests the case where the recipient end of an agent is dropped
+                    // Drop this receiver as soon as it reports its share of the traffic.
+                    agent_sender.send((i, messages)).await.unwrap();
                 });
             }
             track_peers(&oracle, agents.keys().cloned()).await;
@@ -329,11 +312,11 @@ mod tests {
                     // BTreeMap iteration gives deterministic sender selection.
                     let keys = agents.keys().cloned().collect::<Vec<_>>();
 
-                    loop {
+                    // Distinguish repeated broadcasts from the same sender.
+                    for sequence in 0u64.. {
                         let index = context.random_range(0..keys.len());
                         let sender = &keys[index];
-                        let msg = format!("hello from {sender:?}");
-                        let msg = IoBuf::from(msg.into_bytes());
+                        let msg = IoBuf::from(sequence.to_be_bytes().to_vec());
                         let message_sender = agents.get_mut(sender).unwrap();
                         let sent = message_sender.send(Recipients::All, msg, false);
                         assert_eq!(sent.len(), keys.len() - 1);
@@ -341,8 +324,8 @@ mod tests {
                     }
                 });
 
-            // Wait for all recipients
-            let mut results = Vec::new();
+            // Preserve both completion order and delivery order within each inbox.
+            let mut results = Vec::with_capacity(size);
             for _ in 0..size {
                 results.push(seen_receiver.recv().await.unwrap());
             }
@@ -489,7 +472,70 @@ mod tests {
     }
 
     #[test]
+    fn test_registration_feedback_yields_to_the_clock() {
+        struct Driver(Mutex<Option<BoxFuture<'static, ()>>>);
+        impl ArcWake for Driver {
+            fn wake_by_ref(this: &Arc<Self>) {
+                let wake = waker_ref(this);
+                let mut cx = TaskContext::from_waker(&wake);
+                let mut future = this.0.lock();
+                if future
+                    .as_mut()
+                    .is_some_and(|f| f.as_mut().poll(&mut cx).is_ready())
+                {
+                    *future = None;
+                }
+            }
+        }
+
+        deterministic::Runner::default().start(|ctx| async move {
+            let (network, oracle) = Network::new(
+                ctx.child("network"),
+                Config {
+                    max_size: 1024,
+                    max_peers_per_set: NZUsize!(1),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+            );
+            network.start();
+            let control = oracle.control(PrivateKey::from_seed(0).public_key());
+
+            // Each reply immediately submits one more request. Only one is outstanding.
+            let (done, finished) = oneshot::channel();
+            let deadline = ctx.current() + Duration::from_millis(5);
+            let driver = async move {
+                for _ in 0..100 {
+                    let _ = control.register(0, TEST_QUOTA).await.unwrap();
+                    if ctx.current() >= deadline {
+                        let _ = done.send(());
+                        return;
+                    }
+                }
+                panic!("registration replies prevented the clock from advancing");
+            };
+            let driver = Arc::new(Driver(Mutex::new(Some(driver.boxed()))));
+            Driver::wake_by_ref(&driver);
+            finished.await.unwrap();
+        });
+    }
+
+    #[test]
     fn test_duplicate_channel() {
+        struct OnClose {
+            sender: super::Sender<PublicKey, deterministic::Context>,
+            recipient: PublicKey,
+            fired: AtomicBool,
+        }
+
+        impl ArcWake for OnClose {
+            fn wake_by_ref(this: &Arc<Self>) {
+                this.fired.store(true, Ordering::Relaxed);
+                let peer = Recipients::One(this.recipient.clone());
+                assert!(this.sender.clone().send(peer, b"stale", false).is_empty());
+            }
+        }
+
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Create simulated network
@@ -560,12 +606,28 @@ mod tests {
             assert_eq!(from, other_pk);
             assert_eq!(message, msg);
 
-            // Update channel
+            // Closing the old inbox can synchronously wake code that uses the old sender.
+            let observer = Arc::new(OnClose {
+                sender: my_sender.clone(),
+                recipient: other_pk.clone(),
+                fired: AtomicBool::new(false),
+            });
+            let wake = waker(observer.clone());
+            let mut waiting = Box::pin(my_receiver.recv());
+            assert!(
+                waiting
+                    .poll_unpin(&mut TaskContext::from_waker(&wake))
+                    .is_pending()
+            );
+
+            // Update the channel while the old receiver is waiting.
             let (mut my_sender_2, mut my_receiver_2) = oracle
                 .control(my_pk.clone())
                 .register(0, TEST_QUOTA)
                 .await
                 .unwrap();
+            assert!(observer.fired.load(Ordering::Relaxed));
+            assert!(matches!(waiting.await, Err(Error::NetworkClosed)));
 
             // Send message
             let msg = IoBuf::from(b"hello again");
@@ -579,15 +641,6 @@ mod tests {
             let (from, message) = my_receiver_2.recv().await.unwrap();
             assert_eq!(from, other_pk);
             assert_eq!(message, msg.clone());
-
-            // Listen on original
-            assert!(matches!(
-                my_receiver.recv().await,
-                Err(Error::NetworkClosed)
-            ));
-
-            // Send on original gracefully handles a closed channel.
-            my_sender.send(Recipients::One(other_pk.clone()), msg, false);
         });
     }
 
@@ -1376,6 +1429,671 @@ mod tests {
         })
     }
 
+    /// Register two mutually tracked peers before configuring the directed link.
+    async fn tracked_pair(
+        context: &deterministic::Context,
+    ) -> (
+        Oracle<PublicKey, deterministic::Context>,
+        PublicKey,
+        PublicKey,
+        impl Sender<Name = PublicKey>,
+        impl Receiver<Name = PublicKey>,
+    ) {
+        let (network, oracle) = Network::new(
+            context.child("network"),
+            Config {
+                max_size: 1024 * 1024,
+                max_peers_per_set: NZUsize!(2),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(1),
+            },
+        );
+        network.start();
+
+        // Register agents
+        let pk1 = PrivateKey::from_seed(1).public_key();
+        let pk2 = PrivateKey::from_seed(2).public_key();
+        let (sender, _) = oracle
+            .control(pk1.clone())
+            .register(0, TEST_QUOTA)
+            .await
+            .unwrap();
+        let (_, receiver) = oracle
+            .control(pk2.clone())
+            .register(0, TEST_QUOTA)
+            .await
+            .unwrap();
+        track_peers(&oracle, [pk1.clone(), pk2.clone()]).await;
+        (oracle, pk1, pk2, sender, receiver)
+    }
+
+    /// Link the two peers with zero latency and a 1,000 byte/s egress limit.
+    async fn limited_link(
+        context: &deterministic::Context,
+    ) -> (
+        Oracle<PublicKey, deterministic::Context>,
+        PublicKey,
+        impl Sender<Name = PublicKey>,
+        impl Receiver<Name = PublicKey>,
+    ) {
+        let (oracle, pk1, pk2, sender, receiver) = tracked_pair(context).await;
+
+        // Limit sender bandwidth and link agents
+        oracle
+            .limit_bandwidth(pk1.clone(), Some(1_000), None)
+            .await
+            .unwrap();
+        oracle
+            .add_link(
+                pk1.clone(),
+                pk2.clone(),
+                Link {
+                    latency: Duration::ZERO,
+                    jitter: Duration::ZERO,
+                    success_rate: probability!(1.0),
+                },
+            )
+            .await
+            .unwrap();
+        (oracle, pk2, sender, receiver)
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6072
+    ///
+    /// A priority message is sent ahead of the non-priority messages already waiting for
+    /// bandwidth. Here it arrives second, behind only the message that was being sent.
+    #[test]
+    fn issue_6072_regression() {
+        deterministic::Runner::default().start(|context| async move {
+            let (_oracle, pk2, mut sender, mut receiver) = limited_link(&context).await;
+
+            // Five messages take 1s each to send
+            for i in 0..5u8 {
+                let message = IoBuf::from(vec![i; 1_000]);
+                sender.send(Recipients::One(pk2.clone()), message, false);
+            }
+
+            // A small priority message follows while the first is being sent
+            context.sleep(Duration::from_millis(100)).await;
+            sender.send(
+                Recipients::One(pk2.clone()),
+                IoBuf::from(vec![9u8; 10]),
+                true,
+            );
+
+            // The priority message arrives ahead of the four that waited
+            let mut order = Vec::new();
+            for _ in 0..6 {
+                let (_, message) = receiver.recv().await.unwrap();
+                order.push(message.as_ref()[0]);
+            }
+            assert_eq!(order, [0, 9, 1, 2, 3, 4]);
+        });
+    }
+
+    #[test]
+    fn priority_applies_only_to_waiting_messages() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let (oracle, pk2, mut sender, mut receiver) = limited_link(&context).await;
+            let pk1 = PrivateKey::from_seed(1).public_key();
+            oracle.limit_backlog(pk1, Some(NZUsize!(1))).await.unwrap();
+
+            // Submit one burst. The idle link starts the first send immediately.
+            for (byte, priority) in [(1, false), (2, false), (3, true)] {
+                sender.send(
+                    Recipients::One(pk2.clone()),
+                    IoBuf::from(vec![byte; 1_000]),
+                    priority,
+                );
+            }
+
+            // Both waiting slots are available, one in each priority class.
+            for expected in [1, 3, 2] {
+                assert_eq!(receiver.recv().await.unwrap().1.as_ref()[0], expected);
+            }
+        });
+    }
+
+    /// A sender limited to one waiting message per recipient and priority drops any excess. Here
+    /// the first message is being sent, the second waits, and the last two are dropped and never
+    /// count as sent.
+    #[test]
+    fn full_backlog_drops_messages() {
+        deterministic::Runner::default().start(|context| async move {
+            let (oracle, pk2, mut sender, mut receiver) = limited_link(&context).await;
+            let pk1 = PrivateKey::from_seed(1).public_key();
+            oracle.limit_backlog(pk1, Some(NZUsize!(1))).await.unwrap();
+
+            // Send four messages that need 1s each
+            for i in 0..4u8 {
+                let message = IoBuf::from(vec![i; 1_000]);
+                sender.send(Recipients::One(pk2.clone()), message, false);
+            }
+
+            // Only the first two arrive
+            for i in 0..2u8 {
+                let (_, message) = receiver.recv().await.unwrap();
+                assert_eq!(message.as_ref()[0], i);
+            }
+            select! {
+                _ = receiver.recv() => panic!("a dropped message must not arrive"),
+                _ = context.sleep(Duration::from_secs(10)) => {},
+            }
+
+            // Only the two that were sent count as sent
+            let metrics = context.encode();
+            let sent = metrics
+                .lines()
+                .find(|line| line.contains("messages_sent") && !line.starts_with('#'))
+                .expect("sent messages must be counted");
+            assert!(
+                sent.ends_with(" 2"),
+                "two messages must count as sent: {sent}"
+            );
+        });
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6070
+    ///
+    /// Changing a link's settings preserves arrival order for messages already in flight. Here
+    /// the first message is still in flight when its link's latency drops to zero, so the second
+    /// is held until the first arrives and both are due at the same instant.
+    #[test]
+    fn issue_6070_regression() {
+        deterministic::Runner::default().start(|context| async move {
+            let (oracle, pk1, pk2, mut sender, mut receiver) = tracked_pair(&context).await;
+
+            // Send one message over a slow link and one after its latency drops to zero
+            let link = |latency| Link {
+                latency: Duration::from_secs(latency),
+                jitter: Duration::ZERO,
+                success_rate: probability!(1.0),
+            };
+            oracle
+                .add_link(pk1.clone(), pk2.clone(), link(10))
+                .await
+                .unwrap();
+            let start = context.current();
+            sender.send(Recipients::One(pk2.clone()), IoBuf::from(vec![0u8]), false);
+            context.sleep(Duration::from_secs(1)).await;
+            oracle
+                .update_link(pk1.clone(), pk2.clone(), link(0))
+                .await
+                .unwrap();
+            sender.send(Recipients::One(pk2.clone()), IoBuf::from(vec![1u8]), false);
+
+            // Receive both in the order sent, when the first is due
+            for message in [0u8, 1u8] {
+                let (_, received) = receiver.recv().await.unwrap();
+                assert_eq!(received.as_ref(), &[message]);
+            }
+            let elapsed = context.current().duration_since(start).unwrap();
+            assert!(
+                elapsed.abs_diff(Duration::from_secs(10)) <= Duration::from_millis(100),
+                "both messages must arrive after 10s (elapsed = {elapsed:?})"
+            );
+        });
+    }
+
+    /// A link that is updated, or removed and added again, uses its new latency and success rate.
+    #[test]
+    fn changed_link_uses_new_settings() {
+        for update in [false, true] {
+            deterministic::Runner::default().start(|context| async move {
+                let (oracle, pk1, pk2, mut sender, mut receiver) = tracked_pair(&context).await;
+
+                // Only an existing link can be updated
+                let settings = [
+                    (Duration::ZERO, probability!(1.0)),
+                    (Duration::from_secs(2), probability!(1.0)),
+                    (Duration::ZERO, probability!(0.0)),
+                ];
+                let link = |(latency, success_rate)| Link {
+                    latency,
+                    jitter: Duration::ZERO,
+                    success_rate,
+                };
+                assert!(matches!(
+                    oracle
+                        .update_link(pk1.clone(), pk2.clone(), link(settings[0]))
+                        .await,
+                    Err(Error::LinkMissing)
+                ));
+
+                // Send one message under each of three settings in turn
+                let tolerance = Duration::from_millis(10);
+                for (i, (latency, success_rate)) in settings.into_iter().enumerate() {
+                    let link = link((latency, success_rate));
+                    if update && i > 0 {
+                        oracle
+                            .update_link(pk1.clone(), pk2.clone(), link)
+                            .await
+                            .unwrap();
+                    } else {
+                        oracle
+                            .add_link(pk1.clone(), pk2.clone(), link)
+                            .await
+                            .unwrap();
+                    }
+                    let start = context.current();
+                    sender.send(Recipients::One(pk2.clone()), IoBuf::from(b"x"), false);
+
+                    // The message arrives after the link's latency, or never over the lossy link
+                    select! {
+                        _ = receiver.recv() => {
+                            let elapsed = context.current().duration_since(start).unwrap();
+                            assert!(
+                                success_rate == probability!(1.0)
+                                    && elapsed.abs_diff(latency) <= tolerance,
+                                "message must arrive after {latency:?} (elapsed = {elapsed:?})"
+                            );
+                        },
+                        _ = context.sleep(Duration::from_secs(5)) => {
+                            assert!(
+                                success_rate == probability!(0.0),
+                                "message must arrive over a link that delivers"
+                            );
+                        },
+                    }
+                    if !update {
+                        oracle.remove_link(pk1.clone(), pk2.clone()).await.unwrap();
+                    }
+                }
+            });
+        }
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6071
+    ///
+    /// Removing a link discards the messages still to arrive over it, and they do not hold back a
+    /// link added later. Here the first message is in flight, or still being sent under a
+    /// bandwidth limit, when its link is removed. It never arrives, and a follow-up sent over a
+    /// link added later arrives on that link's own schedule.
+    #[test]
+    fn issue_6071_regression() {
+        for limited in [false, true] {
+            deterministic::Runner::default().start(|context| async move {
+                let (oracle, pk1, pk2, mut sender, mut receiver) = tracked_pair(&context).await;
+
+                // With the limit the first message takes 1s to send
+                if limited {
+                    oracle
+                        .limit_bandwidth(pk1.clone(), Some(1_000), None)
+                        .await
+                        .unwrap();
+                }
+
+                // Remove the link half a second after sending over it
+                let link = |latency| Link {
+                    latency,
+                    jitter: Duration::ZERO,
+                    success_rate: probability!(1.0),
+                };
+                oracle
+                    .add_link(pk1.clone(), pk2.clone(), link(Duration::from_secs(5)))
+                    .await
+                    .unwrap();
+                let start = context.current();
+                let first = IoBuf::from(vec![0u8; 1_000]);
+                sender.send(Recipients::One(pk2.clone()), first, false);
+                context.sleep(Duration::from_millis(500)).await;
+                oracle.remove_link(pk1.clone(), pk2.clone()).await.unwrap();
+
+                // Send again over a fast link added at 2s
+                context.sleep(Duration::from_millis(1_500)).await;
+                oracle
+                    .add_link(pk1.clone(), pk2.clone(), link(Duration::from_millis(1)))
+                    .await
+                    .unwrap();
+                let second = IoBuf::from(vec![1u8; 100]);
+                sender.send(Recipients::One(pk2.clone()), second.clone(), false);
+
+                // The second message takes 100ms to send under the limit and 1ms to arrive
+                let (_, received) = receiver.recv().await.unwrap();
+                assert_eq!(received, second);
+                let elapsed = context.current().duration_since(start).unwrap();
+                let expected = Duration::from_millis(if limited { 2_101 } else { 2_001 });
+                assert!(
+                    elapsed.abs_diff(expected) <= Duration::from_millis(10),
+                    "second message must arrive after {expected:?} (elapsed = {elapsed:?})"
+                );
+
+                // The first message never arrives
+                select! {
+                    _ = receiver.recv() => panic!("a discarded message must not arrive"),
+                    _ = context.sleep(Duration::from_secs(10)) => {},
+                }
+            });
+        }
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6078
+    ///
+    /// A block or a peer-set change that ends a pair's connection discards the messages still
+    /// to arrive over the pair's links, in both directions, and leaves other links alone. Here
+    /// A and B have a message in flight each way, and A has one in flight to C, when B blocks A
+    /// or one of them stops tracking the other. A block without `disconnect_on_block` discards
+    /// nothing.
+    #[test]
+    fn issue_6078_regression() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Event {
+            Block,
+            BlockWithoutDisconnect,
+            Track,
+            Reset,
+        }
+        for event in [
+            Event::Block,
+            Event::BlockWithoutDisconnect,
+            Event::Track,
+            Event::Reset,
+        ] {
+            deterministic::Runner::default().start(|context| async move {
+                let (network, oracle) = Network::new(
+                    context.child("network"),
+                    Config {
+                        max_size: 1024 * 1024,
+                        max_peers_per_set: NZUsize!(3),
+                        disconnect_on_block: event != Event::BlockWithoutDisconnect,
+                        tracked_peer_sets: NZUsize!(1),
+                    },
+                );
+                network.start();
+
+                // Register agents
+                let [a, b, c] = [1, 2, 3].map(|seed| PrivateKey::from_seed(seed).public_key());
+                let (mut sender_a, mut receiver_a) = oracle
+                    .control(a.clone())
+                    .register(0, TEST_QUOTA)
+                    .await
+                    .unwrap();
+                let (mut sender_b, mut receiver_b) = oracle
+                    .control(b.clone())
+                    .register(0, TEST_QUOTA)
+                    .await
+                    .unwrap();
+                let (_, mut receiver_c) = oracle
+                    .control(c.clone())
+                    .register(0, TEST_QUOTA)
+                    .await
+                    .unwrap();
+                track_peers(&oracle, [a.clone(), b.clone(), c.clone()]).await;
+
+                // Send messages that take 5s to arrive
+                let link = Link {
+                    latency: Duration::from_secs(5),
+                    jitter: Duration::ZERO,
+                    success_rate: probability!(1.0),
+                };
+                for (from, to) in [(&a, &b), (&b, &a), (&a, &c)] {
+                    oracle
+                        .add_link(from.clone(), to.clone(), link.clone())
+                        .await
+                        .unwrap();
+                }
+                sender_a.send(Recipients::One(b.clone()), IoBuf::from(b"x"), false);
+                sender_b.send(Recipients::One(a.clone()), IoBuf::from(b"x"), false);
+                sender_a.send(Recipients::One(c.clone()), IoBuf::from(b"x"), false);
+
+                // End the connection between A and B after 1s
+                context.sleep(Duration::from_secs(1)).await;
+                match event {
+                    Event::Block | Event::BlockWithoutDisconnect => {
+                        crate::block_peer(&mut oracle.control(b.clone()), a.clone());
+                    }
+                    Event::Track => {
+                        let mut manager = oracle.manager();
+                        manager.track(1, Set::from_iter_dedup([a.clone(), c.clone()]));
+                        assert!(manager.peer_set(1).await.is_some());
+                    }
+                    Event::Reset => oracle.control(b.clone()).reset_peer_sets(),
+                }
+
+                // Only the message to C arrives, unless the block keeps the connection
+                context.sleep(Duration::from_secs(10)).await;
+                let kept = event == Event::BlockWithoutDisconnect;
+                for (receiver, origin, expected) in [
+                    (&mut receiver_b, &a, kept),
+                    (&mut receiver_a, &b, kept),
+                    (&mut receiver_c, &a, true),
+                ] {
+                    let message = select! {
+                        message = receiver.recv() => Some(message.unwrap()),
+                        _ = context.sleep(Duration::from_millis(1)) => None,
+                    };
+                    assert_eq!(
+                        message,
+                        expected.then(|| (origin.clone(), IoBuf::from(b"x")))
+                    );
+                }
+
+                // Once the block is lifted, the link delivers again with its latency
+                if event == Event::Block {
+                    oracle.unblock(b.clone(), a.clone()).await.unwrap();
+                    let start = context.current();
+                    sender_a.send(Recipients::One(b.clone()), IoBuf::from(b"x"), false);
+                    receiver_b.recv().await.unwrap();
+                    let elapsed = context.current().duration_since(start).unwrap();
+                    assert!(
+                        elapsed.abs_diff(Duration::from_secs(5)) <= Duration::from_millis(10),
+                        "message must arrive after 5s (elapsed = {elapsed:?})"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn closing_channels_replays_in_the_same_order() {
+        let run = || {
+            deterministic::Runner::seeded(17).start(|context| async move {
+                let peer = PrivateKey::from_seed(1).public_key();
+                let cfg = Config {
+                    max_size: 1024,
+                    max_peers_per_set: NZUsize!(1),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                };
+                let (network, oracle) =
+                    Network::new_with_peers(context.child("network"), cfg, [peer.clone()]).await;
+                let handle = network.start();
+                let control = oracle.control(peer);
+
+                // Park a different reader on each channel before shutting down the network.
+                let mut readers = Vec::new();
+                for channel in 0..8 {
+                    let (_, mut inbox) = control.register(channel, TEST_QUOTA).await.unwrap();
+                    readers.push(context.child("reader").spawn(move |_| async move {
+                        assert!(inbox.recv().await.is_err());
+                    }));
+                }
+                reschedule().await;
+                reschedule().await;
+                handle.abort();
+                for reader in readers {
+                    reader.await.unwrap();
+                }
+                context.auditor().state()
+            })
+        };
+        assert_eq!(run(), run());
+    }
+
+    fn router_polls(context: &deterministic::Context) -> f64 {
+        metric_sum(
+            &context.encode(),
+            "task_polls_total",
+            &[("name", "network")],
+        )
+    }
+
+    #[test]
+    fn queued_bandwidth_change_skips_obsolete_timer() {
+        deterministic::Runner::timed(Duration::from_secs(20)).start(|context| async move {
+            // A bandwidth change already in the mailbox makes the whole transmission immediate.
+            let (oracle, a, b, mut sender, mut receiver) = tracked_pair(&context).await;
+            oracle
+                .add_link(
+                    a.clone(),
+                    b.clone(),
+                    Link {
+                        latency: Duration::ZERO,
+                        jitter: Duration::ZERO,
+                        success_rate: probability!(1.0),
+                    },
+                )
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                oracle
+                    .limit_bandwidth(a.clone(), Some(1), None)
+                    .await
+                    .unwrap();
+                sender.send(
+                    Recipients::One(b.clone()),
+                    IoBuf::from(b"0123456789"),
+                    false,
+                );
+                oracle.limit_bandwidth(a.clone(), None, None).await.unwrap();
+                assert_eq!(receiver.recv().await.unwrap().1.as_ref(), b"0123456789");
+            }
+
+            // No traffic remains when the superseded transmission deadlines expire.
+            let before = router_polls(&context);
+            assert!(before > 0.0);
+            context.sleep(Duration::from_secs(11)).await;
+            assert_eq!(router_polls(&context) - before, 0.0);
+        });
+    }
+
+    #[test]
+    fn displaced_delivery_reuses_its_alarm() {
+        deterministic::Runner::timed(Duration::from_secs(20)).start(|context| async move {
+            // Keep a slow delivery pending while the reverse link delivers short messages.
+            let (oracle, a, b, mut sender, mut slow) = tracked_pair(&context).await;
+            let (mut reverse, _) = oracle
+                .control(b.clone())
+                .register(1, TEST_QUOTA)
+                .await
+                .unwrap();
+            let (_, mut fast) = oracle
+                .control(a.clone())
+                .register(1, TEST_QUOTA)
+                .await
+                .unwrap();
+            let link = |latency| Link {
+                latency,
+                jitter: Duration::ZERO,
+                success_rate: probability!(1.0),
+            };
+            oracle
+                .add_link(a.clone(), b.clone(), link(Duration::from_secs(10)))
+                .await
+                .unwrap();
+            sender.send(Recipients::One(b.clone()), IoBuf::from(b"slow"), false);
+
+            // Keep the slow delivery pending while the reverse link is active.
+            oracle
+                .add_link(b, a.clone(), link(Duration::from_millis(10)))
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                reverse.send(Recipients::One(a.clone()), IoBuf::from(b"fast"), false);
+                assert_eq!(fast.recv().await.unwrap().1.as_ref(), b"fast");
+            }
+
+            // Each alarm still registered at the long deadline would poll the router again.
+            let before = router_polls(&context);
+            assert!(before > 0.0);
+            assert_eq!(slow.recv().await.unwrap().1.as_ref(), b"slow");
+            assert_eq!(router_polls(&context) - before, 1.0);
+        });
+    }
+
+    #[test]
+    fn disconnect_discards_long_delays_without_link_tasks() {
+        deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+            let (oracle, pk1, pk2, mut sender, mut receiver) = tracked_pair(&context).await;
+
+            // Verify the route before introducing delays.
+            let fast_link = Link {
+                latency: Duration::ZERO,
+                jitter: Duration::ZERO,
+                success_rate: probability!(1.0),
+            };
+            let long_link = Link {
+                latency: Duration::from_secs(86_400),
+                jitter: Duration::ZERO,
+                success_rate: probability!(1.0),
+            };
+            oracle
+                .add_link(pk1.clone(), pk2.clone(), fast_link.clone())
+                .await
+                .unwrap();
+            sender.send(Recipients::One(pk2.clone()), IoBuf::from(b"open"), false);
+            let (_, got) = receiver.recv().await.unwrap();
+            assert_eq!(got.as_ref(), b"open");
+            assert_eq!(count_running_tasks(&context, "network"), 1);
+
+            oracle
+                .update_link(pk1.clone(), pk2.clone(), long_link)
+                .await
+                .unwrap();
+
+            // Repeatedly send a 1-day message and cut the link via block/unblock.
+            for _ in 0..8 {
+                sender.send(Recipients::One(pk2.clone()), IoBuf::from(b"x"), false);
+                context.sleep(Duration::from_secs(1)).await;
+                crate::block_peer(&mut oracle.control(pk2.clone()), pk1.clone());
+                oracle.unblock(pk2.clone(), pk1.clone()).await.unwrap();
+            }
+
+            // Updating preserves the queue. Any surviving day-long message would hold up "fresh".
+            oracle
+                .update_link(pk1, pk2.clone(), fast_link)
+                .await
+                .unwrap();
+            sender.send(Recipients::One(pk2), IoBuf::from(b"fresh"), false);
+            assert_eq!(receiver.recv().await.unwrap().1.as_ref(), b"fresh");
+            assert_eq!(count_running_tasks(&context, "network"), 1);
+        });
+    }
+
+    /// A zero-delay send reaches the mailbox before the next command acknowledges removal.
+    #[test]
+    fn immediate_delivery_precedes_link_removal_ack() {
+        deterministic::Runner::default().start(|context| async move {
+            let (oracle, pk1, pk2, mut sender, mut receiver) = tracked_pair(&context).await;
+
+            // Establish the route and drain the first message.
+            oracle
+                .add_link(
+                    pk1.clone(),
+                    pk2.clone(),
+                    Link {
+                        latency: Duration::ZERO,
+                        jitter: Duration::ZERO,
+                        success_rate: probability!(1.0),
+                    },
+                )
+                .await
+                .unwrap();
+            sender.send(Recipients::One(pk2.clone()), IoBuf::from(b"a"), false);
+            assert_eq!(receiver.recv().await.unwrap().1.as_ref(), b"a");
+
+            // Queue both commands before reading the mailbox.
+            sender.send(Recipients::One(pk2.clone()), IoBuf::from(b"b"), false);
+            oracle.remove_link(pk1.clone(), pk2.clone()).await.unwrap();
+            let (_, message) = receiver
+                .recv()
+                .now_or_never()
+                .expect("message ready when removal returns")
+                .unwrap();
+            assert_eq!(message.as_ref(), b"b");
+        });
+    }
+
     #[test]
     fn test_high_latency_message_blocks_followup() {
         let executor = deterministic::Runner::default();
@@ -1428,9 +2146,8 @@ mod tests {
                 .send(Recipients::One(pk2.clone()), slow.clone(), true);
 
             // Update link
-            oracle.remove_link(pk1.clone(), pk2.clone()).await.unwrap();
             oracle
-                .add_link(
+                .update_link(
                     pk1.clone(),
                     pk2.clone(),
                     Link {
@@ -1474,9 +2191,8 @@ mod tests {
                 .checked_sub(first_elapsed)
                 .expect("timestamps ordered");
             assert!(
-                arrival_gap >= egress_time.saturating_sub(tolerance)
-                    && arrival_gap <= egress_time + tolerance,
-                "next arrival deviated from transmit duration (gap = {arrival_gap:?}, expected {egress_time:?} ± {tolerance:?})"
+                arrival_gap <= tolerance,
+                "fast message must arrive with the slow one (gap = {arrival_gap:?})"
             );
         })
     }
@@ -2121,8 +2837,7 @@ mod tests {
 
     #[test]
     fn test_dynamic_bandwidth_affects_new_transfers() {
-        // This test verifies that bandwidth changes affect NEW transfers,
-        // not transfers already in progress (which have their reservations locked in)
+        // This test verifies that a transfer started after a bandwidth change uses the new limit
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (network, oracle) = Network::new(
@@ -2370,6 +3085,130 @@ mod tests {
         });
     }
 
+    /// Sends 600 messages 100ms apart over a link with 500ms latency and 500ms jitter. Returns
+    /// how many arrive within 60s of the last send and the mean delay of the last tenth.
+    ///
+    /// `limit` names a peer by seed and the bandwidth limit set on it in both directions before
+    /// the first send. With `lift`, that limit is removed after the tenth send.
+    fn jittered_link_tail_delay(
+        limit: Option<(u64, Option<usize>)>,
+        lift: bool,
+    ) -> (usize, Duration) {
+        deterministic::Runner::seeded(0).start(|context| async move {
+            let (network, oracle) = Network::new(
+                context.child("network"),
+                Config {
+                    max_size: 1024 * 1024,
+                    max_peers_per_set: NZUsize!(2),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+            );
+            network.start();
+
+            // Link the sender (seed 1) to the recipient (seed 2)
+            let pk_sender = PrivateKey::from_seed(1).public_key();
+            let pk_receiver = PrivateKey::from_seed(2).public_key();
+            let (mut sender_tx, _) = oracle
+                .control(pk_sender.clone())
+                .register(0, TEST_QUOTA)
+                .await
+                .unwrap();
+            let (_, mut receiver_rx) = oracle
+                .control(pk_receiver.clone())
+                .register(0, TEST_QUOTA)
+                .await
+                .unwrap();
+            track_peers(&oracle, [pk_sender.clone(), pk_receiver.clone()]).await;
+            oracle
+                .add_link(
+                    pk_sender,
+                    pk_receiver.clone(),
+                    Link {
+                        latency: Duration::from_millis(500),
+                        jitter: Duration::from_millis(500),
+                        success_rate: probability!(1.0),
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Set the bandwidth limit
+            let limit = limit.map(|(seed, bps)| (PrivateKey::from_seed(seed).public_key(), bps));
+            if let Some((peer, bps)) = limit.clone() {
+                oracle.limit_bandwidth(peer, bps, bps).await.unwrap();
+            }
+
+            // Send the messages, each carrying its index
+            let start = context.current();
+            let gap = Duration::from_millis(100);
+            context.child("sender").spawn(move |context| async move {
+                for i in 0..600u32 {
+                    context.sleep_until(start + gap * i).await;
+                    if lift && i == 10 {
+                        let (peer, _) = limit.clone().unwrap();
+                        oracle.limit_bandwidth(peer, None, None).await.unwrap();
+                    }
+                    let msg = IoBuf::copy_from_slice(&i.to_be_bytes());
+                    sender_tx.send(Recipients::One(pk_receiver.clone()), msg, false);
+                }
+            });
+
+            // Record how long each message takes to arrive
+            let deadline = start + gap * 599 + Duration::from_secs(60);
+            let mut delays = Vec::new();
+            while delays.len() < 600 {
+                select! {
+                    received = receiver_rx.recv() => {
+                        let (_, msg) = received.unwrap();
+                        let i = u32::from_be_bytes(msg.as_ref().try_into().unwrap());
+                        delays.push(context.current().duration_since(start + gap * i).unwrap());
+                    },
+                    _ = context.sleep_until(deadline) => break,
+                }
+            }
+            let tail = &delays[delays.len() * 9 / 10..];
+            (
+                delays.len(),
+                tail.iter().sum::<Duration>() / tail.len().max(1) as u32,
+            )
+        })
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6061
+    ///
+    /// A busy link does not fall behind when a bandwidth limit is set on another peer, set to
+    /// `None`, lifted, or set far above the link's traffic.
+    #[test]
+    fn issue_6061_regression() {
+        let (arrived, baseline) = jittered_link_tail_delay(None, false);
+        assert_eq!(arrived, 600);
+
+        for (limit, lift) in [
+            // Another peer, without a limit
+            (Some((3, None)), false),
+            // Another peer, with a limit
+            (Some((3, Some(1_000))), false),
+            // The sender, with a lifted limit
+            (Some((1, Some(1))), true),
+            // The sender, with a limit far above its traffic
+            (Some((1, Some(1_000_000_000))), false),
+        ] {
+            let (arrived, delay) = jittered_link_tail_delay(limit, lift);
+            assert_eq!(
+                arrived, 600,
+                "{limit:?}: all messages must arrive (tail delay {delay:?} vs {baseline:?})"
+            );
+
+            // A limit on the sender changes when the network wakes, and with it the latencies
+            // drawn, so the delays agree only roughly.
+            assert!(
+                delay.abs_diff(baseline) < Duration::from_secs(2),
+                "{limit:?}: tail delay {delay:?} must stay near baseline {baseline:?}"
+            );
+        }
+    }
+
     #[test]
     fn register_peer_set() {
         let executor = deterministic::Runner::default();
@@ -2568,7 +3407,7 @@ mod tests {
 
             manager.track(
                 7,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, Address>::try_from([(pk1.clone(), addr1)]).unwrap(),
                     Map::<_, Address>::try_from([(pk2, addr2)]).unwrap(),
                 ),
@@ -2608,7 +3447,7 @@ mod tests {
 
             manager.track(
                 11,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, Address>::try_from([(pk.clone(), addr_primary.clone())]).unwrap(),
                     Map::<_, Address>::try_from([(pk.clone(), addr_secondary)]).unwrap(),
                 ),
@@ -2942,8 +3781,8 @@ mod tests {
     /// Sends one message from `sender` to `to` and reports whether `receiver` gets it.
     async fn delivered(
         context: &deterministic::Context,
-        sender: &mut impl Sender<PublicKey = PublicKey>,
-        receiver: &mut impl Receiver<PublicKey = PublicKey>,
+        sender: &mut impl Sender<Name = PublicKey>,
+        receiver: &mut impl Receiver<Name = PublicKey>,
         to: &PublicKey,
     ) -> bool {
         sender.send(Recipients::One(to.clone()), IoBuf::from(b"ping"), false);
@@ -2954,9 +3793,7 @@ mod tests {
     }
 
     /// Returns the peers `sender` would reach with [`Recipients::All`].
-    fn all_recipients(
-        sender: &mut impl crate::LimitedSender<PublicKey = PublicKey>,
-    ) -> Vec<PublicKey> {
+    fn all_recipients(sender: &mut impl crate::LimitedSender<Name = PublicKey>) -> Vec<PublicKey> {
         sender.check(Recipients::All).unwrap().recipients()
     }
 
@@ -3167,7 +4004,7 @@ mod tests {
             let mut socket = oracle.control(pk2).socket_manager();
             socket.track(
                 9,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, Address>::try_from([(pk1.clone(), addr)]).unwrap(),
                     Map::default(),
                 ),

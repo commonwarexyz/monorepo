@@ -4,7 +4,7 @@ use alloc::{vec, vec::Vec};
 use commonware_codec::{Buf, EncodeSize, RangeCfg, Read, Write};
 use commonware_utils::bitmap::BitMap;
 use core::{
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     ops::{Index, IndexMut},
 };
 use rand_core::CryptoRng;
@@ -790,8 +790,8 @@ impl<F: Additive> Matrix<F> {
     ///
     /// This will return `None` if `min_coefficients < self.rows`, which would mean
     /// discarding data, instead of padding it.
-    pub fn as_polynomials(&self, min_coefficients: usize) -> Option<PolynomialVector<F>> {
-        if min_coefficients < self.rows {
+    pub fn as_polynomials(&self, min_coefficients: NonZeroUsize) -> Option<PolynomialVector<F>> {
+        if min_coefficients.get() < self.rows {
             return None;
         }
         Some(PolynomialVector::new(
@@ -931,9 +931,8 @@ impl<F: Additive> PolynomialVector<F> {
     /// ...
     ///
     /// Any coefficients not supplied are treated as being equal to 0.
-    fn new(rows: usize, cols: usize, mut coefficients: impl Iterator<Item = F>) -> Self {
-        assert!(rows > 0);
-        let rows = rows.next_power_of_two();
+    fn new(rows: NonZeroUsize, cols: usize, mut coefficients: impl Iterator<Item = F>) -> Self {
+        let rows = rows.get().next_power_of_two();
         let lg_rows = rows.ilog2();
         let mut data = Matrix::zero(rows, cols);
         'outer: for i in 0..rows {
@@ -1292,6 +1291,7 @@ pub mod fuzz {
     use super::*;
     use crate::{algebra::Ring, fields::goldilocks::F};
     use arbitrary::{Arbitrary, Unstructured};
+    use commonware_utils::NZUsize;
 
     fn arb_polynomial_vector(
         u: &mut Unstructured<'_>,
@@ -1304,7 +1304,11 @@ pub mod fuzz {
         let coefficients: Vec<F> = (0..rows * cols)
             .map(|_| Ok(F::from(u.arbitrary::<u64>()?)))
             .collect::<arbitrary::Result<_>>()?;
-        Ok(PolynomialVector::new(rows, cols, coefficients.into_iter()))
+        Ok(PolynomialVector::new(
+            NZUsize!(rows),
+            cols,
+            coefficients.into_iter(),
+        ))
     }
 
     fn arb_bit_vec_not_all_0(
@@ -1385,7 +1389,8 @@ pub mod fuzz {
         }
 
         pub fn test(self) {
-            let data = PolynomialVector::new(self.n + self.k, self.cols, self.data.into_iter());
+            let data =
+                PolynomialVector::new(NZUsize!(self.n + self.k), self.cols, self.data.into_iter());
             let mut encoded = data.clone().evaluate();
             for (i, b_i) in self.present.iter_bits_in_order().enumerate() {
                 if !b_i {

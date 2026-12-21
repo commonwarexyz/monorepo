@@ -140,8 +140,8 @@ struct Args {
     page: u32,
     cache: usize,
     blob: u64,
-    workers: usize,
-    blocking: usize,
+    workers: NonZeroUsize,
+    blocking: NonZeroUsize,
     exec: u64,
     mode: String,
     disk: String,
@@ -178,8 +178,8 @@ impl Args {
             page: 4096,
             cache: 65_536,
             blob: 10_000_000,
-            workers: 8,
-            blocking: 512,
+            workers: NZUsize!(8),
+            blocking: NZUsize!(512),
             exec: 0,
             mode: String::new(),
             disk: "nvme1n1".into(),
@@ -329,7 +329,6 @@ fn config<E: Strategizer>(ctx: &E, args: &Args) -> AnyConfig<EightCap, Rayon> {
             replay_buffer: REPLAY_BUFFER,
         },
         translator: EightCap,
-        init_cache: Some(NZUsize!(1 << 20)),
         init_buffer: NZUsize!(1 << 22),
         init_concurrency: NZUsize!(args.threads),
     }
@@ -524,10 +523,15 @@ async fn read_phase<E: Ctx + Spawner>(ctx: &E, mut db: AnyDb<E>, args: &Args) ->
                             .entries
                             + updates
                     };
-                    let floor = db.prefetch_floor(span(keys.len()) + span(next_keys.len()));
+                    let floor = db.prefetch_floor(
+                        db.inactivity_floor(),
+                        span(keys.len()) + span(next_keys.len()),
+                    );
                     let keys = db.prefetch(next_keys);
                     async move {
-                        join!(keys, floor);
+                        let (keys, floor) = join!(keys, floor);
+                        keys.unwrap();
+                        floor.unwrap();
                     }
                 });
                 let warm = ctx.child("warm").spawn(move |_| async move {

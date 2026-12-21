@@ -13,7 +13,7 @@ use crate::stateful::{
         processor::{Processor, Pruning},
         syncer::{self, Artifact, SyncPlan},
     },
-    db::{AttachableResolverSet, DatabaseSet, StateSyncSet, SyncEngineConfig},
+    db::{DatabaseSet, Publisher, SnapshotsOf, StateSyncSet, SyncEngineConfig},
 };
 use commonware_actor::mailbox::{self as actor_mailbox};
 use commonware_consensus::simplex::{
@@ -23,13 +23,17 @@ use commonware_consensus::simplex::{
     },
     types::Finalization,
 };
+use commonware_cryptography::certificate::Roster;
+use commonware_macros::{boxed, select};
 use commonware_parallel::Strategy;
-use commonware_runtime::{ContextCell, Handle, Spawner, spawn_cell, telemetry::metrics::GaugeExt};
+use commonware_runtime::{
+    ContextCell, Error as RuntimeError, Handle, Spawner, spawn_cell, telemetry::metrics::GaugeExt,
+};
 use commonware_storage::Context;
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use futures::join;
 use rand_core::Rng;
-use std::num::NonZeroUsize;
+use std::{future::Future, num::NonZeroUsize};
 
 mod mailbox;
 pub use mailbox::Mailbox;
@@ -38,6 +42,15 @@ pub(super) use mailbox::Proposal;
 mod processing;
 mod syncing;
 mod verifications;
+
+/// Awaits `operation` unless `context` stops first, in which case it returns [`None`] and drops
+/// the operation.
+async fn until_stopped<T>(context: &impl Spawner, operation: impl Future<Output = T>) -> Option<T> {
+    select! {
+        _ = context.stopped() => None,
+        output = operation => Some(output),
+    }
+}
 
 /// Periodic pruning configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,13 +68,19 @@ pub struct PruneConfig {
     /// node may fail to recover due to peers being unable to serve the blocks it needs to catch up.
     pub retained_marshal_blocks: usize,
 
-    /// Finalized blocks' worth of operations to retain in QMDB beyond marshal's
-    /// acknowledgement window plus one.
+    /// Extra blocks of QMDB history to keep for joining peers.
     ///
-    /// This value is generally safe to set to 0, as QMDB operations below the active range are only
-    /// needed to serve state sync requests for lagging peers. Some network topologies may benefit from
-    /// a non-zero value here to provide a larger buffer for serving state sync requests during periods
-    /// of instability.
+    /// Start with the last `max_pending_acks + 1` finalized blocks and include this many
+    /// older blocks. QMDB prunes to the sync target of the oldest block in that window.
+    ///
+    /// ```text
+    /// max_pending_acks = 2        finalized heights
+    /// retained_qmdb_blocks = 0          [98 99 100] -> prune to block 98's target
+    /// retained_qmdb_blocks = 2    [96 97 98 99 100] -> prune to block 96's target
+    /// ```
+    ///
+    /// Increase this if peers are still fetching operations when this node prunes them.
+    /// Keep [`Self::retained_marshal_blocks`] at least as large.
     pub retained_qmdb_blocks: usize,
 }
 
@@ -80,11 +99,15 @@ impl PruneConfig {
 }
 
 /// Configuration for constructing a [`Stateful`] application.
-pub struct Config<E, A, V, R, T>
+///
+/// `N` is the peer type of the marshal mailbox in [`Config::marshal`]. It defaults to the
+/// participant name of a roster and is stated as on that [mailbox](MarshalMailbox).
+pub struct Config<E, A, V, R, T, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     E: Context,
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// The inner application that drives state transitions.
     pub application: A,
@@ -96,7 +119,7 @@ where
     pub provider: A::Provider,
 
     /// Marshal mailbox and the durable floor returned with it during initialization.
-    pub marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    pub marshal: (MarshalMailbox<A::Verifier, V, N>, Floor),
 
     /// Capacity of the actor's mailbox.
     pub mailbox_size: NonZeroUsize,
@@ -105,10 +128,18 @@ where
     /// selected).
     ///
     /// Marshal must start from [`SyncPlan::marshal_start`] of the same plan.
-    pub plan: SyncPlan<E, A::SigningScheme, V>,
+    pub plan: SyncPlan<E, A::Verifier, V>,
 
-    /// Resolvers that fetch state sync data from peers and serve the local databases to them.
+    /// Resolvers that fetch state sync data from peers.
     pub resolvers: R,
+
+    /// Publishes the latest snapshots for serving peers.
+    ///
+    /// Create it with [`Publisher::new`] and hand the returned
+    /// [`Subscriber`](crate::stateful::db::Subscriber), or for a set of several databases each of
+    /// its [members](crate::stateful::db::Subscriber::members), to the
+    /// [`p2p::Actor`](crate::stateful::db::p2p::Actor) that serves that database.
+    pub snapshot_publisher: Publisher<SnapshotsOf<A::Databases, E>>,
 
     /// Sync engine tuning knobs.
     pub sync_config: SyncEngineConfig,
@@ -129,11 +160,14 @@ where
 ///
 /// Consensus and marshal reach it through its [`Mailbox`]. See the [module docs](crate::stateful)
 /// for the protocol.
-pub struct Stateful<E, A, V, R, T>
+///
+/// `N` is the peer type of the marshal mailbox it holds (see [`Config`]).
+pub struct Stateful<E, A, V, R, T, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     E: Context,
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     context: ContextCell<E>,
@@ -144,13 +178,15 @@ where
     /// Provider cloned into each proposal.
     provider: A::Provider,
     /// Marshal mailbox and the durable floor returned during initialization.
-    marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    marshal: (MarshalMailbox<A::Verifier, V, N>, Floor),
     /// Configuration used to initialize the database set at startup.
     db_config: <A::Databases as DatabaseSet<E>>::Config,
     /// Startup plan carrying the metadata handle and floor decision.
-    plan: SyncPlan<E, A::SigningScheme, V>,
-    /// Resolvers for state sync fetches and post-bootstrap serving.
+    plan: SyncPlan<E, A::Verifier, V>,
+    /// Resolvers for state sync fetches.
     resolvers: R,
+    /// Publishes the latest snapshots.
+    snapshot_publisher: Publisher<SnapshotsOf<A::Databases, E>>,
     /// Sync engine settings.
     sync_config: SyncEngineConfig,
     /// Pruning schedule from [`Config::prune_config`], with a random phase.
@@ -159,15 +195,16 @@ where
     strategy: T,
 }
 
-impl<E, A, V, R, T> Stateful<E, A, V, R, T>
+impl<E, A, V, R, T, N> Stateful<E, A, V, R, T, N>
 where
     E: Rng + Spawner + Context,
     A: Application<E>,
     A::Databases: StateSyncSet<E, R>,
     V: Variant<ApplicationBlock = A::Block>,
-    R: AttachableResolverSet<A::Databases>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    R: Send + 'static,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
+    N: Array,
 {
     /// Creates a [`Stateful`] actor and its [`Mailbox`].
     ///
@@ -176,7 +213,7 @@ where
     /// # Panics
     ///
     /// Panics if [`Config::prune_config`] fails [`PruneConfig::assert_valid`].
-    pub fn new(mut context: E, config: Config<E, A, V, R, T>) -> (Self, Mailbox<E, A>) {
+    pub fn new(mut context: E, config: Config<E, A, V, R, T, N>) -> (Self, Mailbox<E, A>) {
         let pruning = config.prune_config.map(|prune_config| {
             Pruning::random(
                 prune_config,
@@ -196,6 +233,7 @@ where
                 db_config: config.db_config,
                 plan: config.plan,
                 resolvers: config.resolvers,
+                snapshot_publisher: config.snapshot_publisher,
                 sync_config: config.sync_config,
                 pruning,
                 strategy: config.strategy,
@@ -206,9 +244,12 @@ where
 
     /// Spawns the actor and returns its handle.
     ///
-    /// With a persisted floor, the actor runs state sync first: proposals decline and
-    /// verifications wait until it completes. Otherwise it recovers from marshal before handling
-    /// any message. See [Startup](crate::stateful#startup).
+    /// With a persisted floor, the actor declines proposals and defers verifications until state
+    /// sync completes. Otherwise it recovers from marshal before handling messages. See
+    /// [Startup](crate::stateful#startup).
+    ///
+    /// Before reopening the databases, finish outstanding reads and release all snapshots and read
+    /// guards, including any held by proposal tasks that outlive the actor.
     pub fn start(mut self) -> Handle<()> {
         spawn_cell!(self.context, self.run())
     }
@@ -222,15 +263,23 @@ where
     }
 
     /// Runs state sync toward `finalization`, then processing.
-    async fn sync(self, finalization: Finalization<A::SigningScheme, V::Commitment>) {
+    #[boxed]
+    async fn sync(self, finalization: Finalization<A::Verifier, V::Commitment>) {
         let (marshal, floor) = self.marshal;
         let metrics = StatefulMetrics::new(self.context.as_present());
         let (sender, receiver) = oneshot::channel();
+
+        // The databases can keep running workers after the syncer exits.
+        //
+        // Stateful
+        // |-- syncer       ends at handoff
+        // `-- databases    live through processing
+        let databases = self.context.child("databases");
         let (syncer, syncer_mailbox) = syncer::Syncer::new(syncer::Config {
             context: self.context.child("syncer"),
             db_config: self.db_config,
             sync_config: self.sync_config,
-            resolvers: self.resolvers.clone(),
+            resolvers: self.resolvers,
             finalization,
             marshal: (marshal.clone(), floor),
             completion: sender,
@@ -245,45 +294,73 @@ where
             syncer: syncer_mailbox,
             deferred_verifications: Vec::new(),
             database_subscribers: Vec::new(),
-            resolvers: self.resolvers,
+            snapshot_publisher: self.snapshot_publisher,
             completion: receiver,
             pending_finalizations: Default::default(),
             pruning: self.pruning,
             metrics,
             strategy: self.strategy,
         };
-        let _ = join!(syncer.start(), syncing.run());
+
+        // A closed completion channel can mean a cleanly interrupted floor.
+        // Only the task handle distinguishes that exit from a caught panic.
+        let (result, _) = join!(syncer.start(databases), syncing.run());
+        assert!(
+            !matches!(result, Err(RuntimeError::Exited)),
+            "state sync task must exit without panicking"
+        );
     }
 
     /// Opens the database set from marshal, records completion, then runs processing.
+    #[boxed]
     async fn recover(self) {
         let (marshal, _) = self.marshal;
-        let Artifact { databases, anchor } = syncer::open::<E, A, V>(
-            self.context.child("databases"),
-            &marshal,
-            self.db_config,
-            self.plan.completed(),
+        let Some(Artifact { databases, anchor }) = until_stopped(
+            self.context.as_present(),
+            syncer::open::<E, A, V, N>(
+                self.context.child("databases"),
+                &marshal,
+                self.db_config,
+                self.plan.completed(),
+            ),
         )
-        .await;
-
-        self.plan.set_completed(anchor.height).await;
-
-        self.resolvers.attach_databases(databases.clone()).await;
+        .await
+        else {
+            return;
+        };
+        let Some(_) = until_stopped(
+            self.context.as_present(),
+            self.plan.set_completed(anchor.height),
+        )
+        .await
+        else {
+            return;
+        };
 
         let metrics = StatefulMetrics::new(self.context.as_present());
         let _ = metrics.sync_done.try_set(1);
-        let processor = Processor::new(
+        let mut processor = Processor::new(
             self.application,
             databases,
             anchor,
             metrics,
             self.pruning,
-            self.strategy,
+            self.snapshot_publisher,
         );
+
+        // The recovered state alone must publish before the loop starts, so
+        // serving begins before the next finalization.
+        if until_stopped(self.context.as_present(), processor.publish_snapshot())
+            .await
+            .is_none()
+        {
+            return;
+        }
         Processing {
             context: self.context,
             mailbox: self.mailbox,
             provider: self.provider,
+            strategy: self.strategy,
             marshal,
             processor,
             deferred_verifications: Vec::new(),
@@ -298,7 +375,7 @@ mod tests {
     use super::{Config, Mailbox, Stateful};
     use crate::stateful::{
         actor::syncer::SyncPlan,
-        db::{AttachableResolver, Shared, StateSyncDb, SyncEngineConfig},
+        db::{Publisher, StateSyncDb, SyncEngineConfig},
         tests::{
             fixtures,
             mocks::{TestApp, TestBlock, TestDb, digested},
@@ -314,70 +391,24 @@ mod tests {
     use commonware_cryptography::{Digestible as _, sha256::Digest as Sha256Digest};
     use commonware_macros::select;
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Clock, Handle, Runner as _, Supervisor as _, deterministic};
+    use commonware_runtime::{
+        Clock, Handle, Runner as _, Supervisor as _, deterministic, reschedule,
+    };
     use commonware_utils::{
         Acknowledgement as _, NZU64, NZUsize,
         acknowledgement::Exact,
-        channel::{mpsc, oneshot, ring},
-        sync::Mutex,
+        channel::{mpsc, ring},
     };
     use futures::poll;
     use std::{convert::Infallible, sync::Arc, time::Duration};
 
-    /// Blocks startup before the actor begins polling its mailbox.
-    struct StartupGate {
-        started: oneshot::Sender<()>,
-        release: oneshot::Receiver<()>,
-    }
-
-    /// Resolver that can pause database attachment during startup.
-    #[derive(Clone, Default)]
-    struct NoopResolver {
-        startup_gate: Arc<Mutex<Option<StartupGate>>>,
-    }
-
-    impl NoopResolver {
-        /// Creates a resolver with handles to observe and release its next database attachment.
-        fn gated() -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
-            let (started, started_rx) = oneshot::channel();
-            let (release, release_rx) = oneshot::channel();
-            (
-                Self {
-                    startup_gate: Arc::new(Mutex::new(Some(StartupGate {
-                        started,
-                        release: release_rx,
-                    }))),
-                },
-                started_rx,
-                release,
-            )
-        }
-    }
-
-    impl AttachableResolver<TestDb> for NoopResolver {
-        async fn attach_database(&self, _db: Shared<TestDb>) {
-            // Consume the single-use gate before waiting so the wait does not hold the gate lock.
-            let Some(StartupGate {
-                started,
-                mut release,
-            }) = self.startup_gate.lock().take()
-            else {
-                return;
-            };
-            started
-                .send(())
-                .expect("test should await the startup gate");
-            let _ = (&mut release).await;
-        }
-    }
-
-    impl StateSyncDb<deterministic::Context, NoopResolver> for TestDb {
+    impl<S: Send> StateSyncDb<deterministic::Context, S> for TestDb {
         type SyncError = Infallible;
 
         async fn sync_db(
             _context: deterministic::Context,
             _config: Self::Config,
-            _resolver: NoopResolver,
+            _source: S,
             _target: Self::SyncTarget,
             _tip_updates: ring::Receiver<Self::SyncTarget>,
             _finish: Option<mpsc::Receiver<()>>,
@@ -409,7 +440,8 @@ mod tests {
             true,
         )
         .await;
-        let plan = SyncPlan::init(context.child("plan"), "stateful-handoff-stateful").await;
+        let plan = SyncPlan::init(context.child("plan"), "stateful-handoff-stateful", ()).await;
+        let publication_context = context.child("publication");
         let (stateful, mailbox) = Stateful::new(
             context.child("stateful"),
             Config {
@@ -419,7 +451,8 @@ mod tests {
                 marshal: (marshal.mailbox.clone(), marshal.floor),
                 mailbox_size: NZUsize!(8),
                 plan,
-                resolvers: NoopResolver::default(),
+                resolvers: (),
+                snapshot_publisher: Publisher::new(&publication_context).0,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
                     apply_batch_size: NZU64!(1),
@@ -486,6 +519,61 @@ mod tests {
     }
 
     #[test]
+    fn startup_serves_recovered_state_before_any_block() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let mut signing_context = context.child("signing");
+            let fixture = scheme_mocks::fixture(&mut signing_context, b"startup-serve", 1);
+            let marshal = fixtures::marshal_fixture(
+                context.child("marshal_fixture"),
+                "startup-serve",
+                fixture.schemes[0].clone(),
+                None,
+                NZUsize!(1),
+                true,
+            )
+            .await;
+
+            let plan = SyncPlan::init(
+                context.child("plan"),
+                "startup-serve-stateful".to_string(),
+                (),
+            )
+            .await;
+            let publication_context = context.child("publication");
+            let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&publication_context);
+            let (stateful, _mailbox) = Stateful::new(
+                context.child("stateful"),
+                Config {
+                    application: TestApp::default(),
+                    db_config: (),
+                    provider: (),
+                    marshal: (marshal.mailbox, marshal.floor),
+                    mailbox_size: NZUsize!(8),
+                    plan,
+                    resolvers: (),
+                    snapshot_publisher,
+                    sync_config: SyncEngineConfig {
+                        fetch_batch_size: NZU64!(1),
+                        apply_batch_size: NZU64!(1),
+                        max_outstanding_requests: NZUsize!(1),
+                    },
+                    prune_config: None,
+                    strategy: Sequential,
+                },
+            );
+            let handle = stateful.start();
+
+            // No block is ever reported, so the recovered state alone must
+            // publish and begin serving.
+            while snapshot_subscriber.latest() != Some((0, None)) {
+                reschedule().await;
+            }
+
+            handle.abort();
+        });
+    }
+
+    #[test]
     fn mailbox_rejects_propose_while_floor_resolution_waits() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let mut signing_context = context.child("signing");
@@ -501,8 +589,13 @@ mod tests {
             )
             .await;
 
-            let plan =
-                SyncPlan::init(context.child("plan"), "pending-floor-stateful".to_string()).await;
+            let plan = SyncPlan::init(
+                context.child("plan"),
+                "pending-floor-stateful".to_string(),
+                (),
+            )
+            .await;
+            let publication_context = context.child("publication");
             let (stateful, mut mailbox) = Stateful::new(
                 context.child("stateful"),
                 Config {
@@ -512,7 +605,8 @@ mod tests {
                     marshal: (marshal.mailbox, marshal.floor),
                     mailbox_size: NZUsize!(8),
                     plan: plan.set_floor(finalization).await,
-                    resolvers: NoopResolver::default(),
+                    resolvers: (),
+                    snapshot_publisher: Publisher::new(&publication_context).0,
                     sync_config: SyncEngineConfig {
                         fetch_batch_size: NZU64!(1),
                         apply_batch_size: NZU64!(1),
@@ -559,8 +653,10 @@ mod tests {
             )
             .await;
 
-            let (resolver, startup_started, startup_release) = NoopResolver::gated();
-            let plan = SyncPlan::init(context.child("plan"), format!("{prefix}-stateful")).await;
+            let (startup_started, startup_release) = TestDb::gate_next_snapshot();
+            let plan =
+                SyncPlan::init(context.child("plan"), format!("{prefix}-stateful"), ()).await;
+            let publication_context = context.child("publication");
             let (stateful, mut mailbox) = Stateful::new(
                 context.child("stateful"),
                 Config {
@@ -570,7 +666,8 @@ mod tests {
                     marshal: (marshal.mailbox.clone(), marshal.floor),
                     mailbox_size: NZUsize!(1),
                     plan,
-                    resolvers: resolver,
+                    resolvers: (),
+                    snapshot_publisher: Publisher::new(&publication_context).0,
                     sync_config: SyncEngineConfig {
                         fetch_batch_size: NZU64!(1),
                         apply_batch_size: NZU64!(1),
@@ -583,7 +680,7 @@ mod tests {
             let actor = stateful.start();
             startup_started
                 .await
-                .expect("startup should reach resolver attachment before processing");
+                .expect("startup must start snapshot capture before processing");
 
             // Fill the single ready slot and reliable overflow with independently owned ancestries.
             let owners = [
@@ -625,7 +722,6 @@ mod tests {
             drop(second);
             drop(third);
             drop(owners);
-            context.sleep(Duration::from_millis(10)).await;
 
             // Startup remains blocked while cancellation releases every ancestry block.
             assert!(poll!(&mut acknowledgement_waiter).is_pending());
@@ -640,14 +736,9 @@ mod tests {
             startup_release
                 .send(())
                 .expect("startup should remain gated");
-            select! {
-                result = acknowledgement_waiter => {
-                    result.expect("finalized block should be acknowledged after startup");
-                },
-                _ = context.sleep(Duration::from_millis(100)) => {
-                    panic!("finalized acknowledgement stalled after startup");
-                },
-            }
+            acknowledgement_waiter
+                .await
+                .expect("finalized block should be acknowledged after startup");
 
             actor.abort();
             drop(marshal.guards);

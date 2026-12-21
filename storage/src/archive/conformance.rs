@@ -10,7 +10,7 @@ use commonware_runtime::{
     buffer::paged::CacheRef,
     conformance::{StorageConformance, StorageWorkload},
 };
-use commonware_utils::{NZU16, NZU64, NZUsize, sequence::FixedBytes};
+use commonware_utils::{NZU8, NZU16, NZU32, NZU64, NZUsize, sequence::FixedBytes};
 use core::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use rand::RngExt as _;
 
@@ -72,8 +72,8 @@ impl StorageWorkload for ArchiveImmutableWorkload {
             metadata_partition: format!("archive-immutable-metadata-{seed}"),
             freezer_table_partition: format!("archive-immutable-freezer-table-{seed}"),
             freezer_table_initial_size: 64,
-            freezer_table_resize_frequency: 2,
-            freezer_table_resize_chunk_size: 32,
+            freezer_table_resize_frequency: NZU8!(2),
+            freezer_table_resize_chunk_size: NZU32!(32),
             freezer_key_partition: format!("archive-immutable-freezer-key-{seed}"),
             freezer_key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             freezer_value_partition: format!("archive-immutable-freezer-value-{seed}"),

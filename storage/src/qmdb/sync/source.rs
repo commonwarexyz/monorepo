@@ -601,7 +601,6 @@ where
 }
 
 /// Serves the journal as it was at capture, exactly as [authenticated::Journal] serves it.
-#[commonware_macros::stability(ALPHA)]
 impl<F, C, H, S> Source for authenticated::Snapshot<F, C, H, S>
 where
     F: Family,
@@ -654,6 +653,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::{
+        journal::Error as JournalError,
         merkle::mmr,
         qmdb::any::ordered::fixed::test as ordered_fixed,
         translator::{OneCap, TwoCap},
@@ -713,6 +713,26 @@ pub(crate) mod tests {
             responses.push(response.encode());
         }
         responses
+    }
+
+    /// Pruned requests report the missing position. The retained proof stays unchanged.
+    pub(crate) async fn assert_serves_after_prune<F: Family, S>(
+        source: &S,
+        pruned: &[Request<F>],
+        retained: Request<F>,
+        expected: &bytes::Bytes,
+    ) where
+        S: Source<Family = F, Op: Encode, Error = qmdb::Error<F>>,
+    {
+        for &request in pruned {
+            let result = source.serve(request).await.map(|_| ());
+            let Err(qmdb::Error::Journal(JournalError::ItemPruned(pos))) = result else {
+                panic!("{request:?} returned {result:?}");
+            };
+            assert_eq!(pos, *request.start());
+        }
+
+        assert_eq!(&source.serve(retained).await.unwrap().0.encode(), expected);
     }
 
     /// Check that `snapshot`, captured at the commit of size `latest`, serves `expected` for

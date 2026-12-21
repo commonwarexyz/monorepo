@@ -16,7 +16,7 @@
 //! publish a new checkpoint.
 
 use arbitrary::Arbitrary;
-use commonware_cryptography::Crc32;
+use commonware_cryptography_crc::Crc32;
 use commonware_runtime::{
     Runner, Supervisor as _,
     buffer::paged::CacheRef,
@@ -24,7 +24,7 @@ use commonware_runtime::{
 };
 use commonware_storage::freezer::{Config, Freezer, Identifier};
 use commonware_storage_fuzz::faulted_recovery;
-use commonware_utils::{Entropy, NZU16, NZUsize, Probability, sequence::FixedBytes};
+use commonware_utils::{Entropy, NZU8, NZU16, NZU32, NZUsize, Probability, sequence::FixedBytes};
 use libfuzzer_sys::fuzz_target;
 
 type Key = FixedBytes<32>;
@@ -77,8 +77,8 @@ fn config() -> Config<()> {
         value_target_size: 64,
         table_partition: "freezer-recovery-table".into(),
         table_initial_size: TABLE_SIZE,
-        table_resize_frequency: 1,
-        table_resize_chunk_size: 1,
+        table_resize_frequency: NZU8!(1),
+        table_resize_chunk_size: NZU32!(1),
         table_replay_buffer: NZUsize!(512),
         codec_config: (),
     }
@@ -205,17 +205,18 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
                 CrashKind::FailedWrite => None,
                 CrashKind::UnsyncedWrite => Some(Probability::new(1, 1).unwrap()),
             };
-            let fault_config = context.storage_fault_config();
-            *fault_config.write() = deterministic::FaultConfig {
-                write_rate: Some(WriteConfig {
-                    failure_rate,
-                    retention_rate: Probability::new(u64::from(phase_input.retention % 101), 100)
-                        .unwrap(),
-                    mode,
-                }),
+            let write = WriteConfig {
+                failure_rate,
+                retention_rate: Probability::new(u64::from(phase_input.retention % 101), 100)
+                    .unwrap(),
+                mode,
+            };
+            let oracle = context.storage();
+            oracle.set_config(deterministic::FaultConfig {
+                write_rate: Some(write),
                 sync_rate,
                 ..Default::default()
-            };
+            });
 
             let candidate_cursors = match phase_input.path {
                 WritePath::Put => {
@@ -232,12 +233,10 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
                         }
                     };
                     if fail_second {
-                        fault_config
-                            .write()
-                            .write_rate
-                            .as_mut()
-                            .expect("write faults configured")
-                            .failure_rate = Probability::new(1, 1).unwrap();
+                        oracle.set_write_faults(Some(WriteConfig {
+                            failure_rate: Probability::new(1, 1).unwrap(),
+                            ..write
+                        }));
                     }
                     let inserted = freezer.put(candidate_key(), &901).await;
                     let (freezer, inserted_cursor) = match inserted {
@@ -277,7 +276,9 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
     });
 
     deterministic::Runner::from(runtime_checkpoint).start(move |context| async move {
-        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        context
+            .storage()
+            .set_config(deterministic::FaultConfig::default());
 
         // A supplied checkpoint is the Freezer authority: recovery trims the oversized journal,
         // table epochs, and an interrupted resize back to exactly the checkpointed logical state.

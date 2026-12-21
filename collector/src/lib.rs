@@ -12,9 +12,9 @@
 commonware_macros::stability_scope!(BETA {
     use commonware_actor::Feedback;
     use commonware_codec::Codec;
-    use commonware_cryptography::{Committable, PublicKey};
+    use commonware_cryptography::Committable;
     use commonware_p2p::Recipients;
-    use commonware_utils::channel::oneshot;
+    use commonware_utils::{Array, channel::oneshot};
 
     pub mod p2p;
 
@@ -23,8 +23,8 @@ commonware_macros::stability_scope!(BETA {
     /// Requests with the same commitment join one collection, and a [Monitor] receives the
     /// responses collected for it.
     pub trait Originator: Clone + Send + 'static {
-        /// The [PublicKey] of a recipient.
-        type PublicKey: PublicKey;
+        /// The name of a recipient.
+        type Name: Array;
 
         /// The type of request to send.
         type Request: Committable + Codec;
@@ -34,7 +34,7 @@ commonware_macros::stability_scope!(BETA {
         /// accepted for processing, not whether any recipient received it.
         fn send(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
             request: Self::Request,
         ) -> Feedback;
 
@@ -47,8 +47,8 @@ commonware_macros::stability_scope!(BETA {
 
     /// A [Handler] receives requests and may send responses.
     pub trait Handler: Clone + Send + 'static {
-        /// The [PublicKey] of the [Originator].
-        type PublicKey: PublicKey;
+        /// The name of the [Originator].
+        type Name: Array;
 
         /// The type of request received.
         type Request: Committable + Codec;
@@ -64,15 +64,15 @@ commonware_macros::stability_scope!(BETA {
         /// later, and a handler that declines the request drops the sender.
         fn process(
             &mut self,
-            origin: Self::PublicKey,
+            origin: Self::Name,
             request: Self::Request,
         ) -> oneshot::Receiver<Self::Response>;
     }
 
     /// A [Monitor] receives the responses collected from [Handler]s.
     pub trait Monitor: Clone + Send + 'static {
-        /// The [PublicKey] of the [Handler].
-        type PublicKey: PublicKey;
+        /// The name of the [Handler].
+        type Name: Array;
 
         /// The type of response collected.
         type Response: Committable + Codec;
@@ -80,6 +80,6 @@ commonware_macros::stability_scope!(BETA {
         /// Receives a `response` collected from `handler`. A collection yields at most one response
         /// per `handler`, and `count` is the number of handlers that have responded in the
         /// collection, whether or not their responses are valid. `collected` must return promptly.
-        fn collected(&mut self, handler: Self::PublicKey, response: Self::Response, count: usize);
+        fn collected(&mut self, handler: Self::Name, response: Self::Response, count: usize);
     }
 });

@@ -10,7 +10,7 @@ use crate::{
     },
     translator::Translator,
 };
-use commonware_codec::{Encode, EncodeShared};
+use commonware_codec::Encode;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_utils::{non_empty_range, range::NonEmptyRange};
@@ -68,7 +68,7 @@ impl<C: Clone + Send + Sync + 'static, S: Strategy> Config for crate::qmdb::comp
     private_bounds,
     reason = "the Hooks supertrait is private so only the sync engine can call its methods"
 )]
-pub trait Database: Hooks<Self> + Sized {
+pub trait Database: Hooks<Self> {
     /// The Merkle family of the operations log.
     type Family: Family;
 
@@ -198,8 +198,7 @@ pub trait MerkleizedBatch {
     fn target(&self) -> Target<Self::Family, Self::Digest>;
 }
 
-/// Whether a completed sync journal's `bounds` cover `range`: retained data reaches back to
-/// `range.start()` and ends exactly at `range.end()`.
+/// A completed sync journal must be readable from `range.start()` and end at `range.end()`.
 fn journal_covers_range<F: Family>(
     bounds: std::ops::Range<u64>,
     range: &NonEmptyRange<Location<F>>,
@@ -211,13 +210,13 @@ fn journal_covers_range<F: Family>(
 /// journal. Genesis needs no pins, and an incomplete journal cannot supply them. Otherwise,
 /// returns the pinned nodes at `target.range.start()`, rebuilt by replaying `journal`
 /// from the boundary of the frontier read from `config` through its end. Returns `None`
-/// if that boundary lies after the target start, `journal` does not hold the operations from the
-/// boundary through the target start, or the rebuilt root differs from the target root.
+/// if that boundary lies after the target start, `journal` cannot replay from that boundary,
+/// or the rebuilt root differs from the target root.
 pub(crate) async fn local_pinned_nodes<F, E, H, S>(
     context: E,
     config: &authenticated::Config<S>,
     target: &Target<F, H::Digest>,
-    journal: &impl Contiguous<Item: EncodeShared + Committable<F>>,
+    journal: &impl Contiguous<Item: Committable<F>>,
 ) -> Result<Option<Vec<H::Digest>>, Error<F>>
 where
     F: Family,
@@ -257,7 +256,7 @@ mod tests {
             keyless::{self, fixed::Operation},
             sync::{
                 self, Request, Source, Target,
-                engine::Config,
+                engine::{Config, NextStep},
                 source::{
                     self,
                     tests::{FailSource, SequenceSource},
@@ -268,7 +267,8 @@ mod tests {
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+        Metrics as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+        mocks::RecordingContext,
     };
     use commonware_utils::{
         NZU16, NZU64, NZUsize, channel::ring, non_empty_range, range::NonEmptyRange, sequence::U64,
@@ -298,7 +298,8 @@ mod tests {
         }
     }
 
-    type KeylessDb = keyless::fixed::Db<MmrFamily, deterministic::Context, U64, Sha256, Sequential>;
+    type KeylessDb<E = deterministic::Context> =
+        keyless::fixed::Db<MmrFamily, E, U64, Sha256, Sequential>;
 
     /// A keyless config whose partitions end with `suffix`.
     fn keyless_config(suffix: &str) -> keyless::fixed::Config<Sequential> {
@@ -388,12 +389,91 @@ mod tests {
             let db = sync_to("local", 51).await.unwrap();
             assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
             assert_eq!(db.root(), root);
+
+            // The log keeps the blob holding location 30, which starts at 28.
+            let metrics = context.encode();
+            assert!(
+                metrics.contains("\nlocal_pruning_boundary 30\n"),
+                "{metrics}"
+            );
+            assert!(metrics.contains("\nlocal_retained 23\n"), "{metrics}");
+
             drop(db);
             let db = KeylessDb::init(context.child("reopen"), config, None)
                 .await
                 .unwrap();
             assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
             assert_eq!(db.root(), root);
+        });
+    }
+
+    #[rstest]
+    #[case::small_batches(4096, &[4096, 4096, 3])]
+    #[case::whole_prefix(u64::MAX, &[8195])]
+    fn advancing_pins_shares_one_read_across_batches(
+        #[case] limit: u64,
+        #[case] expected: &'static [u64],
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // Keep the retired prefix and a few surviving operations in one blob.
+            let mut config = keyless_config("-pin-batches");
+            config.log.items_per_blob = NZU64!(1 << 15);
+            config.log.replay_buffer = NZUsize!(2 << 20);
+            config.log.page_cache = CacheRef::new(NZU16!(4096), NZUsize!(5));
+            let start = Location::new(8195);
+            let values: Vec<_> = (0..*start + 3).collect();
+            let db = keyless_db(context.child("seed"), config.clone(), 0, &[&values]).await;
+            let target = sync::Database::target(&db);
+
+            // Supply only the new commit. The client must derive the boundary pins locally.
+            let pins = db.pinned_nodes_at(start).await.unwrap();
+            let batch = db
+                .new_batch()
+                .with_inactivity_floor(start)
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(batch).await.unwrap();
+            let next = sync::Database::target(&db);
+            let (reply, _) = db
+                .serve(Request::Operations {
+                    size: next.range.end(),
+                    start: target.range.end(),
+                    max_ops: NZU64!(1),
+                })
+                .await
+                .unwrap();
+            drop(db);
+
+            // Resume at the old commit and measure only the boundary advance.
+            let (context, recordings) = RecordingContext::new(context.child("client"));
+            let (tx, rx) = ring::channel(NZUsize!(1));
+            let engine = sync::Engine::<KeylessDb<_>, _>::new(Config {
+                context,
+                db_config: config,
+                target,
+                source: SequenceSource::new(vec![reply]),
+                max_outstanding_requests: NZUsize!(1),
+                fetch_batch_size: NZU64!(1),
+                apply_batch_size: NZU64!(limit),
+                update_rx: Some(rx),
+                finish_rx: None,
+                reached_target_tx: None,
+            })
+            .await
+            .unwrap();
+            assert!(tx.send_lossy(next.clone()));
+            recordings.clear();
+            let NextStep::Continue(engine) = engine.step().await.unwrap() else {
+                panic!("the new commit is still missing");
+            };
+            assert_eq!(engine.pin_batch_sizes, expected);
+            assert_eq!(recordings.snapshot().reads.len(), 1);
+
+            // Splitting the prefix must preserve the authenticated boundary.
+            let synced = engine.sync().await.unwrap();
+            assert_eq!(sync::Database::target(&synced), next);
+            assert_eq!(synced.pinned_nodes_at(start).await.unwrap(), pins);
         });
     }
 
@@ -821,7 +901,7 @@ mod tests {
     }
 
     /// Local pins come from replaying the sync journal from the frontier's boundary, and are
-    /// unavailable once the sync journal no longer holds the operations from that boundary.
+    /// unavailable once the sync journal can no longer read from that boundary.
     #[test]
     fn local_pinned_nodes_replay_from_the_frontier() {
         deterministic::Runner::default().start(|context| async move {
@@ -847,14 +927,15 @@ mod tests {
                 .await
                 .unwrap();
             let (log, boundary) = log.prune(Location::new(30)).await.unwrap();
-            assert_eq!(boundary, Location::new(28));
+            assert_eq!(boundary, Location::new(30));
+            assert_eq!(log.frontier.boundary().0, Location::new(28));
             let root = log.root(0).unwrap();
             let expected = log.pinned_nodes_at(Location::new(30)).await.unwrap();
             drop(log.sync().await.unwrap());
 
-            // A sync journal pruned to 30 still holds operations from boundary 28, so replay
-            // rebuilds the target root and its pins. A sync journal pruned to 35 lacks them.
-            for (start, pins) in [(30, Some(expected)), (35, None)] {
+            // A sync journal that reads from boundary 28 replays its operations to rebuild the
+            // target root and its pins. A sync journal pruned to 30 or to 35 no longer reads them.
+            for (start, prune, pins) in [(30, 28, Some(expected)), (30, 30, None), (35, 35, None)] {
                 let target = Target {
                     root,
                     range: non_empty_range!(Location::new(start), Location::new(50)),
@@ -866,7 +947,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let (journal, _) = journal.prune(start).await.unwrap();
+                let (journal, _) = journal.prune(prune).await.unwrap();
                 let local = local_pinned_nodes::<MmrFamily, _, Sha256, _>(
                     context.child("local_pins"),
                     &merkle_config(),
@@ -875,7 +956,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(local, pins, "target start {start}");
+                assert_eq!(local, pins, "target start {start} pruned to {prune}");
                 drop(journal);
             }
         });

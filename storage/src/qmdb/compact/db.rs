@@ -5,7 +5,7 @@ use super::{
     witness::{self, Rebuilt, StoredWitness, VerifiedWitness, Witness},
 };
 use crate::{
-    Context, SyncCompletion,
+    Context,
     journal::{
         authenticated::BackingRecovery as _,
         contiguous::{Contiguous, variable},
@@ -17,17 +17,16 @@ use crate::{
         sync::{Request, Response, Source, Target, source},
     },
 };
-use commonware_cryptography::{Digest, DigestOf, Hasher};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Error as RError, Handle};
-use futures::FutureExt as _;
+use commonware_runtime::{Error as RError, Handle, SyncCompletion};
 use std::sync::{Arc, Weak};
 
-type MerkleizedParent<F, H, O, S> = Arc<MerkleizedBatch<F, DigestOf<H>, O, S>>;
+type MerkleizedParent<F, H, O, S> = Arc<MerkleizedBatch<F, H, O, S>>;
 
 /// Result of merkleizing a batch.
-type MerkleizeResult<F, D, O, S> = Result<Arc<MerkleizedBatch<F, D, O, S>>, Error<F>>;
+type MerkleizeResult<F, H, O, S> = Result<Arc<MerkleizedBatch<F, H, O, S>>, Error<F>>;
 
 /// The journaled tip's durability.
 #[derive(PartialEq, Eq)]
@@ -87,9 +86,6 @@ where
         let Some(pending) = &self.pending_sync else {
             return Ok(());
         };
-        if let Some(result) = pending.peek() {
-            return result.clone();
-        }
         pending.clone().await
     }
 }
@@ -400,7 +396,7 @@ where
     }
 
     /// Create an owned merkleized batch representing the current applied state.
-    pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H::Digest, O, S>> {
+    pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H, O, S>> {
         Arc::new(MerkleizedBatch {
             merkle_batch: self.merkle.to_batch(),
             operations: Arc::new(Vec::new()),
@@ -414,10 +410,7 @@ where
     ///
     /// [`Self::apply_batch`] runs the same validation but consumes the database when it
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
-    pub fn validate_batch(
-        &self,
-        batch: &MerkleizedBatch<F, H::Digest, O, S>,
-    ) -> Result<(), Error<F>> {
+    pub fn validate_batch(&self, batch: &MerkleizedBatch<F, H, O, S>) -> Result<(), Error<F>> {
         batch.bounds.validate_apply_to(self.commitment())
     }
 
@@ -440,7 +433,7 @@ where
     )]
     pub async fn apply_batch(
         mut self,
-        batch: Arc<MerkleizedBatch<F, H::Digest, O, S>>,
+        batch: Arc<MerkleizedBatch<F, H, O, S>>,
     ) -> Result<Self, Error<F>> {
         self.validate_batch(&batch)?;
 
@@ -505,11 +498,12 @@ where
         // dropped handle's failure observable by the next durability operation.
         let handle;
         (open.journal, handle) = open.journal.start_sync().await?;
-        let completion: SyncCompletion = handle.boxed().shared();
+        let completion = handle.share_sync();
         open.tip_state = TipState::Committed;
-        open.pending_sync = Some(completion.clone());
+        let handle = completion.handle();
+        open.pending_sync = Some(completion);
         self.storage = Storage::Open(open);
-        Ok((self, Handle::from_future(completion)))
+        Ok((self, handle))
     }
 
     /// Durably persist the current db state to disk. This is faster than [`Self::sync`] but
@@ -548,12 +542,12 @@ where
         Ok(self)
     }
 
-    /// Drop witnesses for commits with fewer than `prune_loc` operations. Some witness below the
-    /// boundary may survive.
+    /// Hide witnesses for commits with fewer than `prune_loc` operations from compact sync.
+    /// The current commit's witness always survives.
     ///
-    /// Bounded initialization and compact sync can only use witnesses that survive. The current
-    /// commit's witness always survives. A pending compact-sync import is journaled first. The
-    /// prune is made durable before this method returns.
+    /// A pending compact-sync import is journaled first. Appended witnesses and whole-section
+    /// removals are durable on return. A reopen can use earlier witnesses in the oldest retained
+    /// section for bounded initialization and compact sync.
     #[tracing::instrument(
         name = "qmdb.compact.db.prune",
         level = "info",
@@ -597,7 +591,6 @@ where
     /// # Errors
     ///
     /// Returns an error if the capture fails, which consumes the db.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn snapshot(mut self) -> Result<(Self, Snapshot<F, E, O, H, S>), Error<F>> {
         let journal = match self.storage {
             Storage::Open(mut open) => {
@@ -776,10 +769,7 @@ where
         skip_all,
         fields(kind = O::NAME)
     )]
-    pub async fn merkleize<E>(
-        mut self,
-        db: &Db<F, E, O, H, S>,
-    ) -> MerkleizeResult<F, H::Digest, O, S>
+    pub async fn merkleize<E>(mut self, db: &Db<F, E, O, H, S>) -> MerkleizeResult<F, H, O, S>
     where
         E: Context,
     {
@@ -845,31 +835,41 @@ where
 }
 
 /// A speculative batch whose root digest has been computed.
-#[derive(Clone)]
-pub struct MerkleizedBatch<F: Family, D: Digest, O: Operation<F>, S: Strategy> {
-    merkle_batch: Arc<batch::MerkleizedBatch<F, D, S>>,
+pub struct MerkleizedBatch<F: Family, H: Hasher, O: Operation<F>, S: Strategy> {
+    merkle_batch: Arc<batch::MerkleizedBatch<F, H::Digest, S>>,
     operations: Arc<Vec<O>>,
     parent: Option<Weak<Self>>,
-    bounds: Bounds<F, D>,
+    bounds: Bounds<F, H::Digest>,
 }
 
-impl<F: Family, D: Digest, O: Operation<F>, S: Strategy> MerkleizedBatch<F, D, O, S> {
-    fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, O, S> {
+impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> Clone for MerkleizedBatch<F, H, O, S> {
+    fn clone(&self) -> Self {
+        Self {
+            merkle_batch: Arc::clone(&self.merkle_batch),
+            operations: Arc::clone(&self.operations),
+            parent: self.parent.clone(),
+            bounds: self.bounds.clone(),
+        }
+    }
+}
+
+impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> MerkleizedBatch<F, H, O, S> {
+    fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, H, O, S> {
         chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
-    const fn commitment(&self) -> Commitment<F, D> {
+    const fn commitment(&self) -> Commitment<F, H::Digest> {
         self.bounds.tip
     }
 
     /// Return the root digest after this batch is applied.
-    pub const fn root(&self) -> D {
+    pub const fn root(&self) -> H::Digest {
         self.bounds.tip.root
     }
 
     /// Return the [`Bounds`] of the batch.
-    pub const fn bounds(&self) -> &Bounds<F, D> {
+    pub const fn bounds(&self) -> &Bounds<F, H::Digest> {
         &self.bounds
     }
 
@@ -894,10 +894,9 @@ impl<F: Family, D: Digest, O: Operation<F>, S: Strategy> MerkleizedBatch<F, D, O
     /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned, and
     /// [`crate::merkle::Error::Empty`] if the batch has no operations (such as a batch from
     /// [`Db::to_batch`]).
-    pub fn proof<E, H>(&self, db: &Db<F, E, O, H, S>) -> Result<Proof<F, D>, Error<F>>
+    pub fn proof<E>(&self, db: &Db<F, E, O, H, S>) -> Result<Proof<F, H::Digest>, Error<F>>
     where
         E: Context,
-        H: Hasher<Digest = D>,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         let inactive_peaks = F::inactive_peaks(self.bounds.tip.size, self.bounds.inactivity_floor);
@@ -926,10 +925,9 @@ impl<F: Family, D: Digest, O: Operation<F>, S: Strategy> MerkleizedBatch<F, D, O
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain, and
     /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned.
-    pub fn pinned_nodes<E, H>(&self, db: &Db<F, E, O, H, S>) -> Result<Vec<D>, Error<F>>
+    pub fn pinned_nodes<E>(&self, db: &Db<F, E, O, H, S>) -> Result<Vec<H::Digest>, Error<F>>
     where
         E: Context,
-        H: Hasher<Digest = D>,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         self.merkle_batch
@@ -941,10 +939,7 @@ impl<F: Family, D: Digest, O: Operation<F>, S: Strategy> MerkleizedBatch<F, D, O
     ///
     /// Every unapplied ancestor in the chain must be held until the child (or any descendant) is
     /// merkleized. Otherwise, `merkleize` returns [`Error::StaleBatch`].
-    pub fn new_batch<H>(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, O, S>
-    where
-        H: Hasher<Digest = D>,
-    {
+    pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, O, S> {
         UnmerkleizedBatch {
             merkle_batch: compact_merkle::UnmerkleizedBatch::wrap(self.merkle_batch.new_batch()),
             mutations: O::Mutations::default(),
@@ -1005,7 +1000,6 @@ where
 /// It serves the db's state at capture and every older state the witness journal retained then,
 /// while the db keeps applying and pruning. A snapshot captured while a compact-sync import is
 /// pending serves only the imported state.
-#[commonware_macros::stability(ALPHA)]
 pub struct Snapshot<F, E, O, H, S: Strategy>
 where
     F: Family,
@@ -1026,7 +1020,6 @@ where
     codec_cfg: O::Cfg,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, O, H, S> Source for Snapshot<F, E, O, H, S>
 where
     F: Family,
@@ -1053,18 +1046,18 @@ where
     }
 }
 
-impl<F: Family, D: Digest, O: Operation<F>, S: Strategy> crate::qmdb::sync::MerkleizedBatch
-    for MerkleizedBatch<F, D, O, S>
+impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> crate::qmdb::sync::MerkleizedBatch
+    for MerkleizedBatch<F, H, O, S>
 {
     type Family = F;
-    type Digest = D;
+    type Digest = H::Digest;
 
-    fn root(&self) -> D {
+    fn root(&self) -> H::Digest {
         self.root()
     }
 
     /// The range covers only the last commit, the one operation a compact db holds.
-    fn target(&self) -> Target<F, D> {
+    fn target(&self) -> Target<F, H::Digest> {
         let size = self.bounds.tip.size;
         Target {
             root: self.root(),
@@ -1079,7 +1072,11 @@ pub(crate) mod tests {
     use crate::{
         journal::contiguous::{fixed, variable::Config as JournalConfig},
         metadata::{Config as MetadataConfig, Metadata},
-        qmdb::{ProofExt as _, compact::witness},
+        qmdb::{
+            ProofExt as _,
+            compact::witness,
+            sync::source::tests::{assert_serves_after_prune, serve_encoded},
+        },
     };
     use commonware_codec::Encode as _;
     use commonware_cryptography::{Sha256, sha256::Digest};
@@ -1093,6 +1090,7 @@ pub(crate) mod tests {
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, Probability, probability, sequence::VecU64};
     use core::future::Future;
+    use futures::FutureExt as _;
     use std::num::{NonZeroU16, NonZeroUsize};
 
     fn assert_send<T: Send>(_: T) {}
@@ -1104,7 +1102,7 @@ pub(crate) mod tests {
         db: Db<F, E, O, H, S>,
         context: E,
         cfg: Config<O::Cfg, S>,
-        batch: Arc<MerkleizedBatch<F, H::Digest, O, S>>,
+        batch: Arc<MerkleizedBatch<F, H, O, S>>,
     ) where
         F: Family,
         E: Context,
@@ -1385,29 +1383,26 @@ pub(crate) mod tests {
             let (db, applied) = apply_seed::<O>(db, 2).await;
 
             let requests = [boundary_for(durable.size), boundary_for(applied.size)];
-            let mut expected = Vec::new();
-            for request in requests {
-                expected.push(db.serve(request).await.unwrap().0.encode());
-            }
+            let expected = serve_encoded(&db, &requests).await;
             let (db, snapshot) = db.snapshot().await.unwrap();
 
             // Apply a third state and prune every witness below it.
             let (db, advanced) = apply_seed::<O>(db, 3).await;
+            let retained = boundary_for(advanced.size);
+            let proof = db.serve(retained).await.unwrap().0.encode();
             let db = db.prune(advanced.size).await.unwrap();
-            assert!(matches!(
-                db.serve(boundary_for(durable.size)).await,
-                Err(Error::Journal(crate::journal::Error::ItemPruned(_)))
-            ));
+            let (db, fresh) = db.snapshot().await.unwrap();
+            assert_serves_after_prune(&db, &requests, retained, &proof).await;
+            assert_serves_after_prune(&fresh, &requests, retained, &proof).await;
 
-            for (request, expected) in requests.into_iter().zip(expected) {
-                let (served, _) = snapshot.serve(request).await.unwrap();
-                assert_eq!(served.encode(), expected);
-            }
+            // The earlier snapshot still serves both old witnesses and predates the third.
+            assert_eq!(serve_encoded(&snapshot, &requests).await, expected);
             assert!(matches!(
-                snapshot.serve(boundary_for(advanced.size)).await,
+                snapshot.serve(retained).await,
                 Err(Error::Merkle(merkle::Error::RangeOutOfBounds(_)))
             ));
 
+            drop(fresh);
             drop(snapshot);
             db.destroy().await.unwrap();
         });
@@ -1913,13 +1908,8 @@ pub(crate) mod tests {
             let db = open_db::<O>(context.child("db"), "compact-delayed-child").await;
 
             let a = db.new_batch().mutate(1).merkleize(&db).await.unwrap();
-            let b = a
-                .new_batch::<Sha256>()
-                .mutate(2)
-                .merkleize(&db)
-                .await
-                .unwrap();
-            let c = b.new_batch::<Sha256>().mutate(3);
+            let b = a.new_batch().mutate(2).merkleize(&db).await.unwrap();
+            let c = b.new_batch().mutate(3);
 
             let db = db.apply_batch(a).await.unwrap();
             let c = c.merkleize(&db).await.unwrap();
@@ -2028,14 +2018,14 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let sibling_a = common_parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(11)
                 .with_metadata(Some(O::value(111)))
                 .merkleize(&db)
                 .await
                 .unwrap();
             let sibling_b = common_parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(12)
                 .with_metadata(Some(O::value(112)))
                 .merkleize(&db)
@@ -2062,7 +2052,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let child_b = parent_b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(3)
                 .with_metadata(Some(O::value(33)))
                 .merkleize(&db)
@@ -2090,7 +2080,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(2)
                 .with_metadata(Some(O::value(22)))
                 .merkleize(&db)
@@ -2117,7 +2107,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(2)
                 .with_metadata(Some(O::value(22)))
                 .merkleize(&db)
@@ -2180,7 +2170,7 @@ pub(crate) mod tests {
                 .unwrap();
             // child: one op + commit at loc 4 with floor=1 (regressed from parent's floor=2).
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(2)
                 .with_inactivity_floor(Location::new(1))
                 .merkleize(&db)
@@ -2741,17 +2731,17 @@ pub(crate) mod tests {
                             retention_rate: Probability::new(percent, 100).unwrap(),
                             mode: deterministic::PartialWriteMode::Prefix,
                         });
-                        *context.storage_fault_config().write() = deterministic::FaultConfig {
+                        context.storage().set_config(deterministic::FaultConfig {
                             write_rate,
                             ..Default::default()
-                        };
+                        });
                         let (db, tip) = apply_seed::<O>(db, 3).await;
                         applied = Some(tip);
-                        *context.storage_fault_config().write() = deterministic::FaultConfig {
+                        context.storage().set_config(deterministic::FaultConfig {
                             sync_rate: Some(probability!(1.0)),
                             write_rate,
                             ..Default::default()
-                        };
+                        });
                         assert!(db.commit().await.is_err());
                     }
                     ImportCrash::AfterDurability => drop(db.commit().await.unwrap()),
@@ -2760,7 +2750,9 @@ pub(crate) mod tests {
             });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let reopened = match TestDb::<O>::init(
                 context.child("reopen"),
                 Config {
@@ -3097,7 +3089,7 @@ pub(crate) mod tests {
             ));
 
             let parent = db.new_batch().mutate(33).merkleize(&db).await.unwrap();
-            let child = parent.new_batch::<Sha256>().mutate(44);
+            let child = parent.new_batch().mutate(44);
             assert!(matches!(
                 child.merkleize(&foreign).await,
                 Err(Error::StaleBatch)
@@ -3122,7 +3114,7 @@ pub(crate) mod tests {
             ));
 
             let parent = db.new_batch().mutate(33).merkleize(&db).await.unwrap();
-            let child = parent.new_batch::<Sha256>().mutate(44);
+            let child = parent.new_batch().mutate(44);
             let sibling = db.new_batch().mutate(55).merkleize(&db).await.unwrap();
             let db = db.apply_batch(sibling).await.unwrap();
             assert!(matches!(child.merkleize(&db).await, Err(Error::StaleBatch)));
@@ -3138,38 +3130,23 @@ pub(crate) mod tests {
 
             let grandparent = db.new_batch().mutate(1).merkleize(&db).await.unwrap();
             let parent = grandparent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(2)
                 .merkleize(&db)
                 .await
                 .unwrap();
-            let pending = parent
-                .new_batch::<Sha256>()
-                .mutate(3)
-                .merkleize(&db)
-                .await
-                .unwrap();
+            let pending = parent.new_batch().mutate(3).merkleize(&db).await.unwrap();
 
             let db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
-            let applied = parent
-                .new_batch::<Sha256>()
-                .mutate(3)
-                .merkleize(&db)
-                .await
-                .unwrap();
+            let applied = parent.new_batch().mutate(3).merkleize(&db).await.unwrap();
             assert_eq!(pending.root(), applied.root());
 
             drop(grandparent);
-            let retired = parent
-                .new_batch::<Sha256>()
-                .mutate(3)
-                .merkleize(&db)
-                .await
-                .unwrap();
+            let retired = parent.new_batch().mutate(3).merkleize(&db).await.unwrap();
             assert_eq!(retired.bounds().db, db.commitment());
             assert_eq!(pending.root(), retired.root());
 
-            let child = parent.new_batch::<Sha256>().mutate(3);
+            let child = parent.new_batch().mutate(3);
             let db = db.apply_batch(parent).await.unwrap();
             let child = child.merkleize(&db).await.unwrap();
             assert_eq!(pending.root(), child.root());
@@ -3853,8 +3830,7 @@ pub(crate) mod tests {
 
     pub(crate) fn test_compact_prune_then_bounded_initialization<O: TestOperation>() {
         deterministic::Runner::default().start(|context| async move {
-            // One entry per section so pruning takes effect at entry granularity (pruning is
-            // section-aligned and never drops a partial section).
+            // One entry per section makes each pruned witness unavailable after a reopen.
             let mut witness_cfg = witness_config::<O>("compact-prune-bounded");
             witness_cfg.items_per_section = NZU64!(1);
             let cfg = Config {
@@ -4109,7 +4085,7 @@ pub(crate) mod tests {
 
             // child: one op + commit at loc 4, floor=5 (one past its commit).
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(2)
                 .with_inactivity_floor(Location::new(5))
                 .merkleize(&db)
@@ -4164,7 +4140,7 @@ pub(crate) mod tests {
             let db = db.apply_batch(other).await.unwrap();
             assert_eq!(db.size(), start);
             assert!(matches!(
-                batch.new_batch::<Sha256>().merkleize(&db).await,
+                batch.new_batch().merkleize(&db).await,
                 Err(Error::StaleBatch)
             ));
 
@@ -4222,7 +4198,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(14)
                 .with_metadata(Some(O::value(15)))
                 .with_inactivity_floor(floor)
@@ -4337,7 +4313,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let late = late_parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .mutate(19)
                 .with_metadata(Some(O::value(20)))
                 .with_inactivity_floor(db.size())

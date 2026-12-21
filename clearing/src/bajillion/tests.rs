@@ -41,7 +41,8 @@ pub(crate) type TestQueue = Queue<PublicKey, u64>;
 pub(crate) type TestCheckpoint = Checkpoint<PublicKey, Sha256, u64>;
 type TestChecked = Checked<PublicKey, Sha256, u64>;
 pub(crate) type TestProposal = Proposal<PublicKey, Sha256, Sequential, u64>;
-type TestCertificate = <scheme::Scheme as certificate::Verifier>::Certificate;
+type TestScheme = scheme::Scheme<PublicKey>;
+type TestCertificate = <TestScheme as certificate::Verifier>::Certificate;
 
 /// A balances database over the unordered index `I`.
 pub(crate) type TestDb<I> = Balances<deterministic::Context, PublicKey, Sha256, I, Sequential, u64>;
@@ -234,7 +235,6 @@ pub(crate) fn config<T: Translator>(name: &str, translator: T) -> fixed::Config<
         log,
         grafted_metadata_partition: format!("{name}-grafted-metadata"),
         translator,
-        init_cache: None,
         init_buffer: NZUsize!(1024),
         init_concurrency: NZUsize!(2),
     }
@@ -311,7 +311,7 @@ pub(crate) async fn post<I: Unordered<Value = Location<mmb::Family>> + 'static>(
 }
 
 /// Certifies `summary` with every scheme's signature.
-pub(crate) fn certify(schemes: &[scheme::Scheme], summary: &Summary<Sha256>) -> TestCertificate {
+pub(crate) fn certify(schemes: &[TestScheme], summary: &Summary<Sha256>) -> TestCertificate {
     let attestations: Vec<_> = schemes
         .iter()
         .map(|scheme| scheme.sign::<Digest>(summary).unwrap())

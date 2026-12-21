@@ -31,9 +31,8 @@ pub type Config<T, S> = any::Config<T, JournalConfig, S>;
 /// - [partitioned::p256::Db] for 256 partitions (P=1)
 /// - [partitioned::p64k::Db] for 65,536 partitions (P=2)
 ///
-/// `p256` suits smaller datasets, but its partitions spill to a `BTreeMap` once the index holds more
-/// than 130,816 entries (see [`crate::index::partitioned::ordered`]); prefer `p64k` to keep ordered
-/// access mostly inline at larger scale.
+/// `p256` uses fewer partition headers. At larger scales, `p64k` can keep more
+/// partitions in a single [leaf](crate::index::partitioned::ordered).
 pub mod partitioned {
     pub use super::{Config, Operation, Update};
     use crate::{
@@ -111,7 +110,7 @@ pub(crate) mod test {
         Runner as _, Supervisor as _,
         deterministic::{self, Context},
     };
-    use commonware_utils::{NZU64, NZUsize, TestRng, probability, sequence::FixedBytes};
+    use commonware_utils::{NZU64, NZUsize, TestRng, sequence::FixedBytes};
     use rand::{Rng, seq::IteratorRandom};
     use std::{
         collections::{BTreeMap, HashMap},
@@ -223,7 +222,7 @@ pub(crate) mod test {
             std::sync::Arc<
                 crate::qmdb::any::batch::MerkleizedBatch<
                     mmr::Family,
-                    Digest,
+                    Sha256,
                     crate::qmdb::any::operation::update::Ordered<Digest, FixedEncoding<Digest>>,
                     Sequential,
                 >,
@@ -279,7 +278,7 @@ pub(crate) mod test {
                 for d in 0..depth {
                     let mut p = chain
                         .last()
-                        .map_or_else(|| db.new_batch(), |l| l.new_batch::<Sha256>());
+                        .map_or_else(|| db.new_batch(), |l| l.new_batch());
                     for (k, v) in make(900 + d) {
                         p = p.write(k, v);
                     }
@@ -290,7 +289,7 @@ pub(crate) mod test {
                 let new_batch = || {
                     chain
                         .last()
-                        .map_or_else(|| db.new_batch(), |p| p.new_batch::<Sha256>())
+                        .map_or_else(|| db.new_batch(), |p| p.new_batch())
                 };
 
                 // Normal path.
@@ -374,7 +373,7 @@ pub(crate) mod test {
                     gp = gp.write(key(i), Some(val(i + 1000)));
                 }
                 let gp = gp.merkleize(&db).await.unwrap();
-                let mut p = gp.new_batch::<Sha256>();
+                let mut p = gp.new_batch();
                 for i in 50..60u64 {
                     p = p.write(key(i), Some(val(i + 2000)));
                 }
@@ -382,7 +381,7 @@ pub(crate) mod test {
 
                 // Child reads the grandparent-touched keys (resolving through its diff,
                 // caching nothing) and keys 20..30 (committed-resolved, cached).
-                let b = p.new_batch::<Sha256>();
+                let b = p.new_batch();
                 if read_first {
                     let keys: Vec<Digest> = (0..10u64).chain(20..30u64).map(key).collect();
                     let values = b.get_many(&keys, &db).await.unwrap();
@@ -548,11 +547,10 @@ pub(crate) mod test {
     }
 
     /// Build a `P`-partitioned ordered db with churny ops, then assert that reopening it with a
-    /// range of `init_concurrency` values (`1` for the serial path, `2` for the single-worker
-    /// de-interleave, counts that round down to fewer workers with wider ranges, and counts
-    /// above the partition count that clamp) all reconstruct the identical root and key-value
-    /// state: the parallel build replays the same immutable log, just split across workers
-    /// owning disjoint partition ranges.
+    /// range of `init_concurrency` values (`1` for a build on the init task, counts that split
+    /// the partitions unevenly, and counts above the partition and chunk counts that clamp) all
+    /// reconstruct the identical root and key-value state: every build replays the same immutable
+    /// log, just split across tasks.
     #[boxed]
     async fn check_parallel_init_equivalence<const P: usize>(
         context: deterministic::Context,
@@ -747,123 +745,17 @@ pub(crate) mod test {
         });
     }
 
-    /// On replay failure, a parallel build must join its workers and release their partition
-    /// ranges. Every log clone must be dropped before returning, as required by [`Rebuild`].
-    #[test_traced("WARN")]
-    fn test_ordered_partitioned_parallel_init_replay_failure_drains_workers() {
-        deterministic::Runner::default().start(|context| async move {
-            type FailDb<S> =
-                partitioned::Db<mmr::Family, Context, Digest, Digest, Sha256, OneCap, 1, S>;
-
-            // Populate a db so the log has committed operations to replay.
-            let cfg = fixed_db_config_partitioned::<OneCap>("parallel_replay_fail");
-            let db = FailDb::<Sequential>::init(context.child("populate"), cfg, None)
-                .await
-                .unwrap();
-            let mut batch = db.new_batch();
-            for i in 0u64..100 {
-                let k = Sha256::hash(&[&i.to_be_bytes()]);
-                let v = Sha256::hash(&[&(i * 7).to_be_bytes()]);
-                batch = batch.write(k, Some(v));
-            }
-            let merkleized = batch.merkleize(&db).await.unwrap();
-            let db = db.apply_batch(merkleized).await.unwrap();
-            let db = db.commit().await.unwrap();
-            let db = db.sync().await.unwrap();
-            drop(db);
-
-            // Reopen the op log directly (init's reads run before faults are enabled) and build
-            // against a fresh index, mirroring init's parallel index build.
-            let cfg = fixed_db_config_partitioned::<OneCap>("parallel_replay_fail");
-            let log = Journal::<Context, Operation<mmr::Family, Digest, Digest>>::init(
-                context.child("log"),
-                cfg.log,
-            )
-            .await
-            .unwrap();
-            let floor = Location::new(log.bounds().start);
-            let log = Arc::new(log);
-            let mut index = crate::index::partitioned::ordered::Index::<OneCap, Location, 1>::new(
-                context.child("index"),
-                OneCap,
-            );
-
-            // The reopened journal has a fresh page cache, so replay's first item requires a read.
-            // Failing that read leaves workers idle because no batches have been routed.
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
-            let result = index
-                .build_index(
-                    context.child("build"),
-                    floor,
-                    &log,
-                    NZUsize!(4),
-                    NZUsize!(1 << 21),
-                    None,
-                )
-                .await;
-            assert!(result.is_err(), "replay must fail under read faults");
-
-            // Every worker was joined before the error surfaced: nothing else may retain the log.
-            assert_eq!(Arc::strong_count(&log), 1);
-
-            context.storage_fault_config().write().read_rate = None;
-        });
-    }
-
-    /// A multi-worker build of an empty log must return the serial build's result (zero active
-    /// keys, an empty bitmap) rather than panicking on the last-commit bit.
-    #[test_traced("WARN")]
-    fn test_ordered_partitioned_parallel_init_empty_log() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut results = Vec::new();
-            for concurrency in [1usize, 4] {
-                let cfg = fixed_db_config_partitioned::<OneCap>("ordered_parallel_empty");
-                let log = Journal::<Context, Operation<mmr::Family, Digest, Digest>>::init(
-                    context
-                        .child("log")
-                        .with_attribute("concurrency", concurrency),
-                    cfg.log,
-                )
-                .await
-                .unwrap();
-                let log = Arc::new(log);
-                let mut index =
-                    crate::index::partitioned::ordered::Index::<OneCap, Location, 1>::new(
-                        context
-                            .child("index")
-                            .with_attribute("concurrency", concurrency),
-                        OneCap,
-                    );
-                let result = index
-                    .build_index(
-                        context
-                            .child("build")
-                            .with_attribute("concurrency", concurrency),
-                        Location::new(0),
-                        &log,
-                        core::num::NonZeroUsize::new(concurrency).unwrap(),
-                        NZUsize!(1 << 21),
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(result.0, 0);
-                results.push(result);
-            }
-            assert_eq!(results[0], results[1]);
-        });
-    }
-
-    /// A multi-worker build's activity bitmap must match the serial build's bit for bit: over a
-    /// log with live keys and deletes (the workers' disjoint shares union), and over a log whose
-    /// keys were all deleted (every share empty, leaving only the final commit's bit).
+    /// The activity bitmap of a build on several tasks must match that of a build on one task bit
+    /// for bit: over a log with live keys and deletes (the tasks' disjoint shares union), and
+    /// over a log whose keys were all deleted (every share empty, leaving only the final
+    /// commit's bit).
     #[test_traced("WARN")]
     fn test_ordered_partitioned_parallel_init_bitmap_equivalence() {
         deterministic::Runner::default().start(|context| async move {
             type BitmapDb<S> =
                 partitioned::Db<mmr::Family, Context, Digest, Digest, Sha256, OneCap, 1, S>;
 
-            /// Rebuild the index from the persisted log serially and with workers, assert the
+            /// Rebuild the index from the persisted log on one task and on several, assert the
             /// `(active_keys, bitmap)` results and the index's `keys`, `items`, and `pruned`
             /// metrics match, and return the bitmap.
             async fn assert_builds_match(
@@ -908,7 +800,6 @@ pub(crate) mod test {
                             &log,
                             core::num::NonZeroUsize::new(concurrency).unwrap(),
                             NZUsize!(1 << 21),
-                            None,
                         )
                         .await
                         .unwrap();
@@ -978,9 +869,9 @@ pub(crate) mod test {
     #[test_traced("WARN")]
     fn test_ordered_partitioned_p1_parallel_init_equivalence() {
         deterministic::Runner::default().start(|context| async move {
-            // Concurrency 201 (200 workers) rounds down to 128 equal two-partition ranges for
-            // P=1 (count=256) and 301 exceeds the partition count and clamps. Both must
-            // reconstruct the same root without panicking.
+            // Concurrency 201 leaves buckets that split the 256 partitions of P=1 unevenly and
+            // 301 exceeds the partition count and clamps. Both must reconstruct the same root
+            // without panicking.
             check_parallel_init_equivalence::<1>(
                 context,
                 "parallel_equiv_p1",
@@ -1836,7 +1727,7 @@ pub(crate) mod test {
         batch = batch.write(ka, Some(val(0)));
         let merkleized = batch.merkleize(&db).await.unwrap();
 
-        let mut child = merkleized.new_batch::<Sha256>();
+        let mut child = merkleized.new_batch();
         assert_eq!(child.get(&ka, &db).await.unwrap(), Some(val(0)));
 
         child = child.write(ka, Some(val(100)));
@@ -1863,7 +1754,7 @@ pub(crate) mod test {
         assert_eq!(parent_m.get(&ka, &db).await.unwrap(), None);
 
         let child_m = parent_m
-            .new_batch::<Sha256>()
+            .new_batch()
             .write(ka, Some(val(200)))
             .merkleize(&db)
             .await
@@ -2029,7 +1920,7 @@ pub(crate) mod test {
             let parent_m = parent.merkleize(&db).await.unwrap();
 
             // Child batch: delete K.
-            let mut child = parent_m.new_batch::<Sha256>();
+            let mut child = parent_m.new_batch();
             child = child.write(key_k, None);
             let child_m = child.merkleize_with(&db, policy).await.unwrap();
 

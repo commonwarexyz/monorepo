@@ -8,8 +8,7 @@
 //! signatures as they arrive. A certificate carries one signature per signer, 3309 bytes each with
 //! ML-DSA-65.
 //!
-//! Simplex requires a scheme to produce the same signature encoding every time it signs the same
-//! subject, and ML-DSA does so by using the deterministic variant of FIPS 204.
+//! The deterministic mode of FIPS 204 produces the same signature for a given key and subject.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_ml_dsa::impl_certificate_ml_dsa;

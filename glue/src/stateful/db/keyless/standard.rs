@@ -4,14 +4,17 @@
 //! key. Batch reads consult the database at the time of the read for locations their batch chain
 //! does not hold, and return a `StaleRead` error once the database is at no state of that chain.
 
-use crate::stateful::db::qmdb::{Merkleized, Qmdb, Unmerkleized};
+use crate::stateful::db::qmdb::{BatchError, Merkleized, Qmdb, Unmerkleized};
 use commonware_codec::EncodeShared;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_runtime::Handle;
 use commonware_storage::{
     Context,
-    journal::contiguous::Mutable,
+    journal::{
+        authenticated,
+        contiguous::{Mutable, Snapshottable},
+    },
     merkle::{Family, Location},
     qmdb::{
         Error,
@@ -55,13 +58,15 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns [`Error::StaleRead`] if the database is at no state of this batch's chain.
-    /// - Returns [`Error::LocationOutOfBounds`] if `location` is at or past the batch's end.
-    /// - Returns [`Error::BelowInactivityFloor`] if `location` is below the inactivity floor
-    ///   this batch builds on.
-    pub async fn get(&self, location: Location<F>) -> Result<Option<V::Value>, Error<F>> {
-        let db = self.db.read().await;
-        self.batch.get(location, &db).await
+    /// - Returns [`BatchError::Closed`] if the database is closed.
+    /// - The following errors are wrapped in [`BatchError::Database`].
+    ///   - [`Error::StaleRead`] if the database is at no state of this batch's chain.
+    ///   - [`Error::LocationOutOfBounds`] if `location` is at or past the batch's end.
+    ///   - [`Error::BelowInactivityFloor`] if `location` is below the inactivity floor this
+    ///     batch builds on.
+    pub async fn get(&self, location: Location<F>) -> Result<Option<V::Value>, BatchError<F>> {
+        let db = self.db.read().await?;
+        Ok(self.batch.get(location, &db).await?)
     }
 
     /// Reads multiple values by location, falling back to applied state.
@@ -71,17 +76,19 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns [`Error::StaleRead`] if the database is at no state of this batch's chain.
-    /// - Returns [`Error::LocationOutOfOrder`] if the locations are not strictly increasing.
-    /// - Returns [`Error::LocationOutOfBounds`] if any location is at or past the batch's end.
-    /// - Returns [`Error::BelowInactivityFloor`] if any location is below the inactivity floor
-    ///   this batch builds on.
+    /// - Returns [`BatchError::Closed`] if the database is closed.
+    /// - The following errors are wrapped in [`BatchError::Database`].
+    ///   - [`Error::StaleRead`] if the database is at no state of this batch's chain.
+    ///   - [`Error::LocationOutOfOrder`] if the locations are not strictly increasing.
+    ///   - [`Error::LocationOutOfBounds`] if any location is at or past the batch's end.
+    ///   - [`Error::BelowInactivityFloor`] if any location is below the inactivity floor this
+    ///     batch builds on.
     pub async fn get_many(
         &self,
         locations: &[Location<F>],
-    ) -> Result<Vec<Option<V::Value>>, Error<F>> {
-        let db = self.db.read().await;
-        self.batch.get_many(locations, &db).await
+    ) -> Result<Vec<Option<V::Value>>, BatchError<F>> {
+        let db = self.db.read().await?;
+        Ok(self.batch.get_many(locations, &db).await?)
     }
 
     /// Appends `value` to the batch.
@@ -93,7 +100,7 @@ where
 
 impl<F, E, V, C, H, S> Merkleized<Db<F, E, V, C, H, S>>
 where
-    Db<F, E, V, C, H, S>: Qmdb<MerkleizedBatch = MerkleizedBatch<F, H::Digest, V, S>>,
+    Db<F, E, V, C, H, S>: Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, V, S>>,
     F: Family,
     E: Context,
     V: ValueEncoding,
@@ -106,13 +113,15 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns [`Error::StaleRead`] if the database is at no state of this batch's chain.
-    /// - Returns [`Error::LocationOutOfBounds`] if `location` is at or past the batch's end.
-    /// - Returns [`Error::BelowInactivityFloor`] if `location` is below this batch's
-    ///   inactivity floor.
-    pub async fn get(&self, location: Location<F>) -> Result<Option<V::Value>, Error<F>> {
-        let db = self.db.read().await;
-        self.inner.get(location, &db).await
+    /// - Returns [`BatchError::Closed`] if the database is closed.
+    /// - The following errors are wrapped in [`BatchError::Database`].
+    ///   - [`Error::StaleRead`] if the database is at no state of this batch's chain.
+    ///   - [`Error::LocationOutOfBounds`] if `location` is at or past the batch's end.
+    ///   - [`Error::BelowInactivityFloor`] if `location` is below this batch's inactivity
+    ///     floor.
+    pub async fn get(&self, location: Location<F>) -> Result<Option<V::Value>, BatchError<F>> {
+        let db = self.db.read().await?;
+        Ok(self.inner.get(location, &db).await?)
     }
 
     /// Reads multiple values by location, falling back to applied state.
@@ -122,17 +131,19 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns [`Error::StaleRead`] if the database is at no state of this batch's chain.
-    /// - Returns [`Error::LocationOutOfOrder`] if the locations are not strictly increasing.
-    /// - Returns [`Error::LocationOutOfBounds`] if any location is at or past the batch's end.
-    /// - Returns [`Error::BelowInactivityFloor`] if any location is below this batch's
-    ///   inactivity floor.
+    /// - Returns [`BatchError::Closed`] if the database is closed.
+    /// - The following errors are wrapped in [`BatchError::Database`].
+    ///   - [`Error::StaleRead`] if the database is at no state of this batch's chain.
+    ///   - [`Error::LocationOutOfOrder`] if the locations are not strictly increasing.
+    ///   - [`Error::LocationOutOfBounds`] if any location is at or past the batch's end.
+    ///   - [`Error::BelowInactivityFloor`] if any location is below this batch's inactivity
+    ///     floor.
     pub async fn get_many(
         &self,
         locations: &[Location<F>],
-    ) -> Result<Vec<Option<V::Value>>, Error<F>> {
-        let db = self.db.read().await;
-        self.inner.get_many(locations, &db).await
+    ) -> Result<Vec<Option<V::Value>>, BatchError<F>> {
+        let db = self.db.read().await?;
+        Ok(self.inner.get_many(locations, &db).await?)
     }
 }
 
@@ -142,20 +153,21 @@ where
     F: Family,
     E: Context,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, V>>,
+    C: Mutable<Item = Operation<F, V>> + Snapshottable,
     H: Hasher,
     S: Strategy,
     Operation<F, V>: EncodeShared,
 {
     type Batch = UnmerkleizedBatch<F, H, V, S>;
-    type MerkleizedBatch = MerkleizedBatch<F, H::Digest, V, S>;
+    type MerkleizedBatch = MerkleizedBatch<F, H, V, S>;
+    type Snapshot = Arc<authenticated::Snapshot<F, C::Reader, H, S>>;
 
     fn new_batch(&self) -> Self::Batch {
         self.new_batch()
     }
 
     fn new_child(parent: &Arc<Self::MerkleizedBatch>) -> Self::Batch {
-        parent.new_batch::<H>()
+        parent.new_batch()
     }
 
     async fn merkleize(&self, batch: Self::Batch) -> Result<Arc<Self::MerkleizedBatch>, Error<F>> {
@@ -169,12 +181,20 @@ where
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error<F>> {
         self.start_sync().await
     }
+
+    async fn snapshot(self) -> Result<(Self, Self::Snapshot), Error<F>> {
+        let (db, snapshot) = self.snapshot().await?;
+        Ok((db, Arc::new(snapshot)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::{ManagedDb, Merkleized as MerkleizedTrait, Shared, StateSyncDb};
+    use crate::stateful::{
+        db::{ManagedDb, Merkleized as MerkleizedTrait, StateSyncDb, cell::tests::split},
+        tests::mocks::{apply_batch, apply_durably},
+    };
     use commonware_cryptography::Sha256;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -235,11 +255,11 @@ mod tests {
             let db = FixedDb::init(context.child("db"), config, None)
                 .await
                 .unwrap();
-            let db = Shared::new("test", db);
+            let (_writer, reader) = split(db);
 
-            let parent = db
-                .new_batch_for_test::<_>()
+            let parent = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .append(U64::new(7))
                 .with_inactivity_floor(mmr::Location::new(1));
             let parent = crate::stateful::db::Unmerkleized::merkleize(parent)
@@ -260,35 +280,31 @@ mod tests {
             let db = FixedDb::init(context.child("db"), config, None)
                 .await
                 .unwrap();
-            let db = Shared::new("test", db);
+            let (writer, reader) = split(db);
 
-            let first = db
-                .new_batch_for_test::<_>()
+            let first = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .append(U64::new(7))
                 .with_inactivity_floor(mmr::Location::new(1));
             let first = crate::stateful::db::Unmerkleized::merkleize(first)
                 .await
                 .unwrap();
-            {
-                let (slot, database) = db.write().await;
-                let database = <FixedDb as ManagedDb<_>>::apply(database, first)
-                    .await
-                    .unwrap();
-                slot.put(database);
-            }
+            let writer = apply_batch(writer, first).await;
 
-            let next = db.new_batch_for_test::<_>().await.append(U64::new(9));
+            let next = ManagedDb::new_batch(reader.clone())
+                .await
+                .unwrap()
+                .append(U64::new(9));
             let next = crate::stateful::db::Unmerkleized::merkleize(next)
                 .await
                 .unwrap();
             assert_eq!(next.bounds().inactivity_floor, mmr::Location::new(1));
-            let (slot, database) = db.write().await;
-            let database = <FixedDb as ManagedDb<_>>::apply(database, next)
-                .await
-                .unwrap();
-            assert_eq!(database.inactivity_floor(), mmr::Location::new(1));
-            slot.put(database);
+            let _writer = apply_batch(writer, next).await;
+            assert_eq!(
+                reader.read().await.unwrap().inactivity_floor(),
+                mmr::Location::new(1)
+            );
         });
     }
 
@@ -307,11 +323,11 @@ mod tests {
             let db = FixedDb::init(context.child("db"), config, None)
                 .await
                 .unwrap();
-            let db = Shared::new("test", db);
+            let (writer, reader) = split(db);
 
-            let batch = db
-                .new_batch_for_test::<_>()
+            let batch = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .append(U64::new(7))
                 .with_inactivity_floor(mmr::Location::new(1))
                 .with_metadata(U64::new(9));
@@ -319,17 +335,9 @@ mod tests {
                 .await
                 .unwrap();
 
-            {
-                let (slot, database) = db.write().await;
-                let database = <FixedDb as ManagedDb<_>>::apply(database, merkleized)
-                    .await
-                    .unwrap();
-                let (database, sync) = <FixedDb as ManagedDb<_>>::finalize(database).await.unwrap();
-                slot.put(database);
-                sync.await.expect("database sync failed");
-            }
+            let _writer = apply_durably(writer, merkleized).await;
 
-            let guard = db.read().await;
+            let guard = reader.read().await.unwrap();
             assert_eq!(
                 guard.get(mmr::Location::new(1)).await.unwrap(),
                 Some(U64::new(7))
@@ -350,11 +358,11 @@ mod tests {
             let db = FixedDb::init(context.child("db"), config, None)
                 .await
                 .unwrap();
-            let db = Shared::new("test", db);
+            let (_writer, reader) = split(db);
 
-            let batch = db
-                .new_batch_for_test::<_>()
+            let batch = ManagedDb::new_batch(reader.clone())
                 .await
+                .unwrap()
                 .append(U64::new(7))
                 .with_inactivity_floor(mmr::Location::new(1))
                 .with_metadata(U64::new(9));

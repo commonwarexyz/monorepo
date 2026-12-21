@@ -1,6 +1,6 @@
 use crate::Channel;
-use commonware_cryptography::PublicKey;
 use commonware_runtime::telemetry::metrics::EncodeLabelSet;
+use commonware_utils::Array;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct Message {
@@ -10,7 +10,7 @@ pub struct Message {
 }
 
 impl Message {
-    pub fn new<P: PublicKey>(origin: &P, recipient: &P, channel: Channel) -> Self {
+    pub fn new<N: Array>(origin: &N, recipient: &N, channel: Channel) -> Self {
         Self {
             origin: origin.to_string(),
             recipient: recipient.to_string(),

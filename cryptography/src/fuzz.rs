@@ -304,10 +304,4 @@ mod tests {
     fn test_fuzz_blake3() {
         test_fuzz::<Blake3>();
     }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn test_fuzz_crc32() {
-        test_fuzz::<crate::Crc32>();
-    }
 }

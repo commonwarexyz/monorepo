@@ -17,6 +17,7 @@
 import { McpAgent } from "agents/mcp";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { fetchText } from "./download.ts";
 import type { Env } from "./env.d.ts";
 import {
   buildFileTree,
@@ -423,11 +424,7 @@ export class CommonwareMCP extends McpAgent<Env, {}, {}> {
   // Helper: Fetch file from commonware.xyz
   private async fetchFile(version: string, path: string): Promise<string | null> {
     const url = `${this.env.BASE_URL}/code/${version}/${path}`;
-    const response = await fetch(url);
-    if (!response.ok) {
-      return null;
-    }
-    return response.text();
+    return (await fetchText(url)).text;
   }
 
   // Helper: Get indexed versions from D1 (sorted descending)
@@ -668,11 +665,10 @@ async function reindexVersions(
 ): Promise<{ indexed: string | null; pruned: string | null }> {
   // Fetch sitemap to get available versions
   const sitemapUrl = `${env.BASE_URL}/sitemap.xml`;
-  const response = await fetch(sitemapUrl);
-  if (!response.ok) {
-    throw new Error("Failed to fetch sitemap");
+  const { text: xml, status } = await fetchText(sitemapUrl);
+  if (xml === null) {
+    throw new Error(`Failed to fetch sitemap: ${status}`);
   }
-  const xml = await response.text();
   const { versions: sitemapVersions, files } = parseSitemap(xml);
   const sitemapSet = new Set(sitemapVersions);
 
@@ -713,11 +709,10 @@ async function reindexVersions(
       const results = await Promise.all(
         batch.map(async (file) => {
           const fileUrl = `${env.BASE_URL}/code/${version}/${file}`;
-          const res = await fetch(fileUrl);
-          if (!res.ok) {
-            throw new Error(`Failed to fetch ${file} for ${version}: ${res.status}`);
+          const { text: content, status } = await fetchText(fileUrl);
+          if (content === null) {
+            throw new Error(`Failed to fetch ${file} for ${version}: ${status}`);
           }
-          const content = await res.text();
           return { file, content };
         })
       );

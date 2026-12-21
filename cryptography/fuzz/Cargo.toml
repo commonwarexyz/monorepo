@@ -18,10 +18,10 @@ blake3.workspace = true
 blst = { workspace = true, features = ["no-threads"] }
 commonware-codec = { workspace = true, features = ["std"] }
 commonware-cryptography = { workspace = true, features = ["std", "arbitrary", "fuzz"] }
+commonware-cryptography-crc = { workspace = true, features = ["fuzz"] }
 commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = ["std", "test-utils"] }
 commonware-utils = { workspace = true, features = ["std"] }
-crc.workspace = true
 ed25519-consensus.workspace = true
 libfuzzer-sys.workspace = true
 num-rational.workspace = true

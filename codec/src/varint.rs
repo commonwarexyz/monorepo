@@ -163,7 +163,6 @@ mod sealed {
     /// A trait for unsigned integers that can be varint encoded.
     pub trait UPrim:
         Copy
-        + Sized
         + FixedSize
         + ShrAssign<usize>
         + Shl<usize, Output = Self>
@@ -244,7 +243,7 @@ mod sealed {
     /// When converted to unsigned integers, the encoding is done using ZigZag encoding, which moves the
     /// sign bit to the least significant bit (shifting all other bits to the left by one). This allows
     /// for more efficient encoding of numbers that are close to zero, even if they are negative.
-    pub trait SPrim: Copy + Sized + FixedSize + PartialOrd + Debug {
+    pub trait SPrim: Copy + FixedSize + PartialOrd + Debug {
         /// The unsigned equivalent type of the signed integer.
         /// This type must be the same size as the signed integer type.
         type UnsignedEquivalent: UPrim;
@@ -258,7 +257,7 @@ mod sealed {
 
     /// Asserts that two types are the same size at compile time.
     #[inline(always)]
-    const fn assert_equal_size<T: Sized, U: Sized>() {
+    const fn assert_equal_size<T, U>() {
         assert!(
             size_of::<T>() == size_of::<U>(),
             "Unsigned integer must be the same size as the signed integer"

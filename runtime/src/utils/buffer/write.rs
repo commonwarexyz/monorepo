@@ -1,12 +1,8 @@
-#[commonware_macros::stability(ALPHA)]
-use crate::IoBufsMut;
 use crate::{
-    Blob, Buf, Error, Handle, IoBufs, ReadOptions, WriteOptions,
+    Blob, Buf, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     buffer::{SyncState, tip::Buffer},
 };
-use std::num::NonZeroUsize;
-#[commonware_macros::stability(ALPHA)]
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 /// A writer that buffers the raw content of a [Blob] to optimize the performance of appending or
 /// updating data.
@@ -74,7 +70,6 @@ pub struct Write<B: Blob> {
     sync_state: SyncState,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<B: Blob> Write<Arc<B>> {
     /// Captures a [Snapshot] of the logical bytes without writing to the blob.
     ///
@@ -92,13 +87,11 @@ impl<B: Blob> Write<Arc<B>> {
 ///
 /// Reads past the prefix fail, whatever the blob holds beyond it. The view keeps the blob open
 /// until every clone drops.
-#[commonware_macros::stability(ALPHA)]
 pub struct Snapshot<B: Blob> {
     blob: Arc<B>,
     size: u64,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<B: Blob> Clone for Snapshot<B> {
     fn clone(&self) -> Self {
         Self {
@@ -108,11 +101,11 @@ impl<B: Blob> Clone for Snapshot<B> {
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<B: Blob> Snapshot<B> {
     /// Creates a view of the first `size` bytes of `blob`.
     ///
     /// The caller keeps those bytes unchanged while the view reads them.
+    #[commonware_macros::stability(ALPHA)]
     pub const fn new(blob: Arc<B>, size: u64) -> Self {
         Self { blob, size }
     }

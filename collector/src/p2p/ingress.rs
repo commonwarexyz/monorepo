@@ -4,24 +4,25 @@ use commonware_actor::{
     mailbox::{self, Policy},
 };
 use commonware_codec::Codec;
-use commonware_cryptography::{Committable, PublicKey};
+use commonware_cryptography::Committable;
 use commonware_p2p::Recipients;
+use commonware_utils::Array;
 use std::collections::VecDeque;
 
 /// Messages that can be sent to a [Mailbox].
-pub(crate) enum Message<P: PublicKey, R: Committable + Codec> {
+pub(crate) enum Message<N: Array, R: Committable + Codec> {
     /// Sends `request` to `recipients`. `commitment` is computed when the request is enqueued so
     /// the overflow policy can skip recomputing the commitments of queued requests.
     Send {
         commitment: R::Commitment,
         request: R,
-        recipients: Recipients<P>,
+        recipients: Recipients<N>,
     },
     /// Cancels the collection for `commitment`.
     Cancel { commitment: R::Commitment },
 }
 
-impl<P: PublicKey, R: Committable + Codec> Policy for Message<P, R> {
+impl<N: Array, R: Committable + Codec> Policy for Message<N, R> {
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
@@ -55,22 +56,22 @@ impl<P: PublicKey, R: Committable + Codec> Policy for Message<P, R> {
 
 /// Enqueues requests and cancellations for an [Engine](super::Engine).
 #[derive(Clone)]
-pub struct Mailbox<P: PublicKey, R: Committable + Codec> {
-    sender: mailbox::Sender<Message<P, R>>,
+pub struct Mailbox<N: Array, R: Committable + Codec> {
+    sender: mailbox::Sender<Message<N, R>>,
 }
 
-impl<P: PublicKey, R: Committable + Codec> Mailbox<P, R> {
+impl<N: Array, R: Committable + Codec> Mailbox<N, R> {
     /// Creates a new [Mailbox] with the given [mailbox::Sender].
-    pub(super) const fn new(sender: mailbox::Sender<Message<P, R>>) -> Self {
+    pub(super) const fn new(sender: mailbox::Sender<Message<N, R>>) -> Self {
         Self { sender }
     }
 }
 
-impl<P: PublicKey, R: Committable + Codec> Originator for Mailbox<P, R> {
+impl<N: Array, R: Committable + Codec> Originator for Mailbox<N, R> {
     type Request = R;
-    type PublicKey = P;
+    type Name = N;
 
-    fn send(&mut self, recipients: Recipients<P>, request: R) -> Feedback {
+    fn send(&mut self, recipients: Recipients<N>, request: R) -> Feedback {
         self.sender.enqueue(Message::Send {
             commitment: request.commitment(),
             request,
