@@ -430,7 +430,7 @@ mod tests {
                         tracker::Message::Acceptable { responder, .. } => {
                             let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let _ = responder.send(Decision {
@@ -603,7 +603,7 @@ mod tests {
                         tracker::Message::Acceptable { responder, .. } => {
                             let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let _ = responder.send(Decision {
@@ -697,7 +697,7 @@ mod tests {
                         tracker::Message::Acceptable { responder, .. } => {
                             let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let _ = responder.send(Decision {
@@ -796,7 +796,7 @@ mod tests {
                         tracker::Message::Acceptable { responder, .. } => {
                             let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let _ = responder.send(Decision {

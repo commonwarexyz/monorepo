@@ -11,13 +11,13 @@ use crate::{
         contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
-    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics},
+    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics, operation::KeyConfig},
 };
 use commonware_codec::{Codec, CodecShared};
 use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, Spawner};
+use commonware_runtime::{Error as RuntimeError, Handle, Spawner};
 use commonware_utils::bitmap;
 use core::{
     borrow::Borrow,
@@ -408,7 +408,7 @@ where
     /// the inactivity floor.
     ///
     /// The future does not borrow the database, so it can run alongside any database operation,
-    /// and it can be dropped at any point. Prefetching is best effort. Failures are logged.
+    /// and it can be dropped at any point. The first read error ends the prefetch.
     /// A prefetch may hold backing blobs open before it is first polled. Finish or drop
     /// outstanding prefetches before reopening the same database.
     ///
@@ -425,7 +425,8 @@ where
     pub fn prefetch<Q: Borrow<U::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S, Q>
+    {
         let mut positions = Vec::with_capacity(keys.len());
         self.index
             .get_many(keys.iter().map(Borrow::borrow), |_, &loc| {
@@ -457,7 +458,8 @@ where
         &self,
         floor: Location<F>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S>
+    {
         let candidates = candidates.min(self.active_keys);
         let mut positions = Vec::with_capacity(candidates);
         fill_from(
@@ -673,6 +675,7 @@ where
         E: Spawner,
         I: crate::qmdb::IndexBuild<F>,
         C: 'static,
+        Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
     {
         // Share the log so the index build can hand it to each of its tasks. Sole ownership
         // is recovered (`Arc::into_inner`) once the build has dropped every task's clone.
