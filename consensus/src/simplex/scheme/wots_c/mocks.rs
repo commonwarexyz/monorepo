@@ -1,9 +1,6 @@
 //! Reproducible WOTS+C committees for Simplex simulations.
 
-use super::{
-    Scheme,
-    fallback::{Policy, Scheme as WithFallback},
-};
+use super::{Scheme, fallback::Scheme as WithFallback};
 use crate::types::Epoch;
 use commonware_cryptography::{
     Signer,
@@ -82,7 +79,6 @@ pub fn fallback<V: Variant, E: EpochConfig, K: Signer + Debug, R: CryptoRng>(
     rng: &mut R,
     namespace: &[u8],
     epoch: Epoch,
-    policy: Policy,
     n: u32,
 ) -> Fixture<WithFallback<PublicKey, V, E, K>> {
     let Committee {
@@ -106,23 +102,15 @@ pub fn fallback<V: Variant, E: EpochConfig, K: Signer + Debug, R: CryptoRng>(
         .into_iter()
         .zip(secrets)
         .map(|(tree, key)| {
-            WithFallback::signer(
-                namespace,
-                epoch,
-                policy,
-                roots.clone(),
-                keys.clone(),
-                tree,
-                key,
-            )
-            .expect("registered keys")
+            WithFallback::signer(namespace, epoch, roots.clone(), keys.clone(), tree, key)
+                .expect("registered keys")
         })
         .collect();
     Fixture {
         participants: roots.keys().iter().cloned().collect(),
         private_keys: identities,
         schemes,
-        verifier: WithFallback::verifier(namespace, epoch, policy, roots, keys)
+        verifier: WithFallback::verifier(namespace, epoch, roots, keys)
             .expect("matching committee"),
     }
 }

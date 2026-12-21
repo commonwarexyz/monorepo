@@ -586,15 +586,13 @@
 //!
 //! [scheme::wots_c::Scheme] spends the next slot on each signing attempt. Skipped
 //! views cost no keys, but an exhausted signer cannot vote. [scheme::wots_c::fallback]
-//! permits a stateless key after the last two-vote view. Counter signers can
-//! spend spare keys on later votes once finalization covers that view.
-//! Assigned slots switch the entire committee together.
+//! assigns two slots to each view. Skipped views leave their slots unused.
+//! The signed view determines the key type for every validator.
 //!
 //! ```text
-//! signed view v      1          2           ...     SLOTS / 2     later
-//! Assigned Notarize  0          2                   SLOTS - 2     fallback
-//! Assigned other     1          3                   SLOTS - 1     fallback
-//! Counter            next slot throughout the window              either key
+//! signed view      1       2      ...    SLOTS / 2     later
+//! Notarize         0       2             SLOTS - 2     fallback
+//! Finalize/Nullify 1       3             SLOTS - 1     fallback
 //! ```
 //!
 //! ### [scheme::bls12381_threshold]

@@ -1,7 +1,7 @@
 //! A checkpoint authenticates the WOTS+C tree and the fallback keys in the same order.
 //! Only a fallback certificate carries the fallback roster.
 
-use super::{Certificate, Part, Policy, Route, Scheme, key_commitment, namespace};
+use super::{Certificate, Proof, Route, Scheme, key_commitment, namespace};
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
     types::Epoch,
@@ -81,7 +81,7 @@ where
 type LightCertificate<P, V, E, F> =
     Certificate<consensus::LightCertificate<P, V, E>, FallbackProof<P, F>>;
 
-/// Produces light proofs for both parts of the same epoch.
+/// Produces light proofs for any signed view in the epoch.
 pub struct Prover<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> {
     wots: EpochSuperTree<P, V, E>,
     keys: BiMap<P, F>,
@@ -98,7 +98,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
 }
 
 impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> {
-    /// Authenticate both commitments with the epoch, allocation policy, suites and participant count.
+    /// Authenticate both commitments with the epoch, suites and participant count.
     pub fn roots(&self) -> (EpochSuperRoot, [u8; 32]) {
         (self.wots.root(), key_commitment(&self.keys))
     }
@@ -132,7 +132,6 @@ pub struct LightVerifier<
     F: PublicKey = SlhDsaPublicKey<SlhDsaSha2_128s>,
 > {
     epoch: Epoch,
-    policy: Policy,
     wots: super::super::LightVerifier<P, V, E>,
     keys: [u8; 32],
     fallback_ns: Namespace,
@@ -149,14 +148,13 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
             && key_commitment(&proof.keys) == self.keys
             && proof
                 .certificate
-                .verify::<Part, _>(&proof.keys, &self.fallback_ns, subject)
+                .verify::<N3f1, _>(&proof.keys, &self.fallback_ns, subject)
     }
 
     /// Opens a trusted checkpoint produced by [Prover::roots].
     pub fn new(
         base: &[u8],
         epoch: Epoch,
-        policy: Policy,
         roots: (EpochSuperRoot, [u8; 32]),
         participants: u32,
     ) -> Option<Self> {
@@ -164,10 +162,9 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
             return None;
         }
         let (root, keys) = roots;
-        let ns = namespace::<V, E>(base, epoch, policy, &keys);
+        let ns = namespace::<V, E>(base, epoch, &keys);
         Some(Self {
             epoch,
-            policy,
             wots: super::super::LightVerifier::new(&ns, root, participants)?,
             keys,
             fallback_ns: Namespace::new(&union_unique(&ns, b"fallback")),
@@ -193,38 +190,21 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Verifier
 
     fn verify_certificate<R: CryptoRng, D: Digest>(
         &self,
-        _rng: &mut R,
+        rng: &mut R,
         subject: Subject<'_, D>,
         certificate: &Self::Certificate,
         strategy: &impl Strategy,
     ) -> bool {
-        let Some(route) = Route::new::<E, _>(self.policy, self.epoch, subject) else {
-            return false;
-        };
-        let wots = certificate.wots.as_ref();
-        let fallback = certificate.fallback.as_ref();
-        if !route.accepts_certificate(
-            self.certificate_codec_config(),
-            wots.map(|c| &c.certificate),
-            fallback.map(|f| f.certificate.signers()),
-        ) {
-            return false;
+        let route = Route::new::<E, _>(self.epoch, subject);
+        match (route, certificate.proof()) {
+            (Some(Route::Wots(slot)), Some(Proof::Wots(c)))
+                if c.certificate.signatures.iter().all(|s| s.slot == slot) =>
+            {
+                self.wots.verify_certificate(rng, subject, c, strategy)
+            }
+            (Some(Route::Fallback), Some(Proof::Fallback(p))) => self.verify_fallback(subject, p),
+            _ => false,
         }
-
-        // The trusted checkpoint fixes both committees in the same identity order.
-        if let Some(proof) = fallback
-            && !self.verify_fallback(subject, proof)
-        {
-            return false;
-        }
-        wots.is_none_or(|c| {
-            self.wots.generic.verify_certificate::<Part>(
-                subject,
-                &c.certificate,
-                &c.proof,
-                strategy,
-            )
-        })
     }
 
     fn max_certificate_size(participants: u32) -> usize {

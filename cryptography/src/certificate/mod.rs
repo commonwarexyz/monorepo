@@ -424,17 +424,6 @@ pub trait Scheme: Roster {
     /// Signs a subject. Returns `None` if there is no signing key available.
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
 
-    /// Signs with the caller's last finalized position, or zero if none is known.
-    /// This local bound lets a signer reserve keys for outstanding votes.
-    /// Wrappers must forward it. Verifiers use only the signed subject.
-    fn sign_after<D: Digest>(
-        &self,
-        subject: Self::Subject<'_, D>,
-        _finalized: u64,
-    ) -> Option<Attestation<Self>> {
-        self.sign(subject)
-    }
-
     /// Verifies a single attestation against the participant material managed by the scheme.
     fn verify_attestation<R, D>(
         &self,
@@ -2307,14 +2296,6 @@ mod tests {
     #[cfg(feature = "bls12381")]
     impl<S: Scheme> Scheme for Recording<S> {
         type Signature = S::Signature;
-
-        fn sign_after<D: Digest>(
-            &self,
-            subject: Self::Subject<'_, D>,
-            finalized: u64,
-        ) -> Option<Attestation<Self>> {
-            self.inner.sign_after(subject, finalized).map(Self::outer)
-        }
 
         fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
             self.inner.sign(subject).map(Self::outer)
