@@ -77,18 +77,37 @@ mod tests {
             signature: attestation.signature.clone(),
         };
 
-        // Sign with every participant.
-        let notarizes: Vec<_> = schemes
-            .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+        // Assembly checks signer bounds and decoding without verifying signatures, so replicating
+        // one real signature per vote type across every participant tests the full certificate size.
+        let notarize = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+        let nullify = Nullify::sign::<Sha256Digest>(&schemes[0], round).unwrap();
+        let finalize = Finalize::sign(&schemes[0], proposal.clone()).unwrap();
+        let notarizes: Vec<_> = (0..participants)
+            .map(|signer| Notarize {
+                proposal: notarize.proposal.clone(),
+                attestation: Attestation {
+                    signer: Participant::new(signer),
+                    signature: notarize.attestation.signature.clone(),
+                },
+            })
             .collect();
-        let nullifies: Vec<_> = schemes
-            .iter()
-            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).unwrap())
+        let nullifies: Vec<_> = (0..participants)
+            .map(|signer| Nullify {
+                round: nullify.round,
+                attestation: Attestation {
+                    signer: Participant::new(signer),
+                    signature: nullify.attestation.signature.clone(),
+                },
+            })
             .collect();
-        let finalizes: Vec<_> = schemes
-            .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+        let finalizes: Vec<_> = (0..participants)
+            .map(|signer| Finalize {
+                proposal: finalize.proposal.clone(),
+                attestation: Attestation {
+                    signer: Participant::new(signer),
+                    signature: finalize.attestation.signature.clone(),
+                },
+            })
             .collect();
 
         // The largest vote has the widest signer.

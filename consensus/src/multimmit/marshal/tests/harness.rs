@@ -33,7 +33,7 @@ use commonware_runtime::{
     Clock as _, Handle, Spawner as _, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
-    mocks::{DelayedOpenContext, Gates},
+    mocks::{DelayedOpenContext, DelayedReadContext, Gates},
 };
 use commonware_utils::{
     Acknowledgement as _, NZDuration, NZU16, NZU64, NZUsize, acknowledgement::Exact,
@@ -322,6 +322,8 @@ pub(super) struct Node<C: Fixture> {
     pub(super) buffer: buffered::Mailbox<ed25519::PublicKey, TestBlock>,
     pub(super) marshal: ServiceHandle,
     pub(super) opens: Gates,
+    #[cfg(test)]
+    pub(super) reads: Gates,
     resolver: Handle<()>,
     pub(super) broadcast: Handle<()>,
     pub(super) verifier: VerificationGate,
@@ -801,9 +803,13 @@ impl<C: Fixture> Harness<C> {
         )
         .with_limits(self.limits);
         let opens = Gates::default();
+        let reads = Gates::default();
         let (service, bridge) = open::<_, Sha256, C, TestBody, ed25519::PublicKey>(
             DelayedOpenContext {
-                inner: context.child("marshal"),
+                inner: DelayedReadContext {
+                    inner: context.child("marshal"),
+                    pending: reads.clone(),
+                },
                 pending: opens.clone(),
             },
             config,
@@ -840,6 +846,8 @@ impl<C: Fixture> Harness<C> {
             bridge,
             verifier,
             opens,
+            #[cfg(test)]
+            reads,
             mailbox,
             #[cfg(test)]
             buffer,

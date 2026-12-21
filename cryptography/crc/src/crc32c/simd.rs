@@ -607,12 +607,12 @@ fn words<S: Simd>(simd: S, mut crc: u32, data: &[u8]) -> u32 {
 #[cfg(all(test, not(commonware_stability_BETA)))]
 mod tests {
     use super::*;
-    use commonware_simd::{check_consistent, test_dispatch};
+    use commonware_simd::check_consistent;
 
     fn check(seed: u32, data: &[u8]) {
         let op = seeded(!seed, data);
-        check_consistent(|| op);
-        assert_eq!(dispatch(op), test_dispatch(op));
+        let expected = check_consistent(|| op);
+        assert_eq!(dispatch(op), expected);
     }
 
     #[test]
@@ -662,8 +662,8 @@ mod tests {
 
         // All backends must agree with a single pass over the concatenated bytes.
         let op = Parts(&parts);
-        check_consistent(|| op);
-        assert_eq!(dispatch(op), test_dispatch(op));
+        let expected = check_consistent(|| op);
+        assert_eq!(dispatch(op), expected);
         let expected = !portable(u32::MAX, &data);
         assert_eq!(crate::checksum_parts(&parts), expected);
         assert_eq!(crate::checksum_parts(&[&data]), expected);

@@ -55,7 +55,7 @@ jobs:
         rm -rf utils/fuzz
     - name: Remove fuzz targets from Cargo.toml
       run: |
-        sed -i.bak '/fuzz/d' Cargo.toml
+        sed -i.bak '/\/fuzz"/d' Cargo.toml
     - name: Install coverage tooling
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
@@ -119,7 +119,7 @@ jobs:
         rm -rf utils/fuzz
     - name: Remove fuzz targets from Cargo.toml
       run: |
-        sed -i.bak '/fuzz/d' Cargo.toml
+        sed -i.bak '/\/fuzz"/d' Cargo.toml
     - name: Install coverage tooling
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:

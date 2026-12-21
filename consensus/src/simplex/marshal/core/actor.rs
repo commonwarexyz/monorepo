@@ -517,7 +517,7 @@ where
         self.start(application, NoBuffer::<N>::new(), resolver)
     }
 
-    /// Process events until shutdown, a sync interruption or a dropped acknowledgement.
+    /// Stop on shutdown, reader exit, an interrupted sync or a dropped acknowledgement.
     async fn run<R, Buf>(
         mut self: Box<Self>,
         mut application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -529,7 +529,8 @@ where
         Buf: Buffer<V, Name = N>,
     {
         // Start the reader before recovery can block on storage.
-        self.reader_task
+        let mut reader_task = self
+            .reader_task
             .take()
             .expect("reader task must start exactly once")
             .start();
@@ -620,7 +621,14 @@ where
                     self = self.release_finalized(seq, &mut application).await;
                 }
             },
-            // Handle waiter completions first
+
+            // Finalized peer requests need the reader, which can stop before the runtime does.
+            _ = &mut reader_task => {
+                debug!("reader stopped, stopping marshal");
+                break;
+            },
+
+            // Handle waiter completions before acknowledgements and incoming messages.
             Ok(completion) = waiters.next_completed() else continue => match completion {
                 Ok(block) => {
                     (self, _) = self
@@ -1286,7 +1294,7 @@ where
             Key::Notarized { round } => {
                 if let Some(read) = self.cache.prepare_notarized_read(round, buffer).await {
                     self.forward_read(response, async move {
-                        Ok(read.await?.map(|pair| pair.encode()))
+                        Ok(reader::prepared(read.await)?.map(|pair| pair.encode()))
                     });
                     return;
                 }
@@ -1328,7 +1336,7 @@ where
     fn forward_read(
         &self,
         response: oneshot::Sender<Bytes>,
-        read: impl Future<Output = Result<Option<Bytes>, BoxedError>> + Send + 'static,
+        read: impl Future<Output = Result<Option<Bytes>, Interrupted>> + Send + 'static,
     ) {
         let _ = self.reader.enqueue(reader::Message::ServePrepared {
             span: Span::current(),
@@ -1342,7 +1350,7 @@ where
     fn prepare_block_read(
         &self,
         commitment: V::Commitment,
-    ) -> Lookup<impl Future<Output = Result<Option<V::Block>, BoxedError>> + Send + 'static> {
+    ) -> Lookup<impl Future<Output = Result<Option<V::Block>, Interrupted>> + Send + 'static> {
         // If the store needs a live lookup, skip the cache scan here. The live lookup
         // searches the cache first.
         let digest = V::commitment_to_inner(commitment);
@@ -1364,12 +1372,12 @@ where
                 (V::commitment(&block) == commitment).then_some(block)
             };
             if let Lookup::Read(read) = cached
-                && let Some(block) = read.await?.and_then(restore)
+                && let Some(block) = reader::prepared(read.await)?.and_then(restore)
             {
                 return Ok(Some(block));
             }
             if let Lookup::Read(read) = finalized {
-                return Ok(read.await?.and_then(restore));
+                return Ok(reader::prepared(read.await)?.and_then(restore));
             }
             Ok(None)
         })
