@@ -61,8 +61,8 @@ fn assigned_slots_allow_late_votes_and_exclude_conflicts() {
 
     // Replay restores the spent slot without pinning a counter in the journal.
     let restarted = committee().schemes.remove(0);
-    assert_eq!(restarted.recover_signature(&vote.signature), None);
-    assert_eq!(restarted.recover_signature(&vote.signature), None);
+    assert_eq!(restarted.apply_signature(&vote.signature), None);
+    assert_eq!(restarted.apply_signature(&vote.signature), None);
     assert!(restarted.sign(timeout(8)).is_none());
     assert!(restarted.sign(finalize).is_none());
     let mut other = last.clone();

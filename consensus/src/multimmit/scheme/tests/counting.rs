@@ -232,8 +232,8 @@ impl<R: certificate::Scheme> certificate::Scheme for Counted<R> {
         )
     }
 
-    fn recover_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
-        self.inner.recover_signature(signature)
+    fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
+        self.inner.apply_signature(signature)
     }
 
     fn is_attributable() -> bool {

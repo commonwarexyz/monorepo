@@ -191,7 +191,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> CertificateSch
 {
     type Signature = Proof<VoteSignature<V, E>, K::Signature>;
 
-    fn recover_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
+    fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
         // Retired views cannot request their slots again, so no journal section needs pinning.
         let signer = self.assigned.as_ref()?;
         if let Proof::Wots(vote) = signature

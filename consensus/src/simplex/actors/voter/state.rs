@@ -824,7 +824,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             self.is_me(attestation.signer),
             "journaled votes must belong to the local signer"
         );
-        self.scheme.recover_signature(&attestation.signature)
+        self.scheme.apply_signature(&attestation.signature)
     }
 
     /// Restores a local decision and any binding to the parent's payload.

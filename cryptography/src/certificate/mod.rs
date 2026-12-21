@@ -495,16 +495,19 @@ pub trait Scheme: Roster {
     where
         I: Iterator<Item = Attestation<Self>>;
 
-    /// Restores signing state from a local signature. Clones must share that state.
-    /// Repeated or out-of-order replay must never free a spent slot.
+    /// Applies a local signature to the signing state shared by all clones.
+    /// Repeated or out-of-order replay must never undo earlier updates.
     ///
-    /// Returns the counter slot to retain across pruning, or `None` if no counter
-    /// was used. Stateless schemes skip decoding. Wrappers forward recovery.
+    /// Returns an optional recovery sequence number. Retain the signature
+    /// with the highest sequence number until a higher one is durable.
+    /// Returning `None` leaves any existing retention requirement unchanged.
+    ///
+    /// Stateless schemes skip decoding. Wrappers must forward this call.
     ///
     /// # Panics
     ///
     /// A signer that needs the signature must stop if it cannot decode it.
-    fn recover_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64>;
+    fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64>;
 
     /// Returns whether per-participant fault evidence can be safely exposed.
     ///
@@ -2363,8 +2366,8 @@ mod tests {
             )
         }
 
-        fn recover_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
-            self.inner.recover_signature(signature)
+        fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
+            self.inner.apply_signature(signature)
         }
 
         fn is_attributable() -> bool {
