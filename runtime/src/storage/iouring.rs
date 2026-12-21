@@ -955,6 +955,237 @@ mod tests {
     /// Distinguish temporary directories created within one test process.
     static NEXT_STORAGE_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
+    /// A single file worker lets a test pause the entire queue.
+    fn single_threaded_storage() -> (Storage, PathBuf) {
+        test_storage(|| Pool::start(1, Duration::from_secs(10)))
+    }
+
+    /// Build a fresh storage instance rooted in a unique temporary directory.
+    fn create_test_storage() -> (Storage, PathBuf) {
+        test_storage(Pool::new)
+    }
+
+    fn test_storage(pool: impl FnOnce() -> Arc<Pool>) -> (Storage, PathBuf) {
+        let storage_directory = create_test_directory();
+
+        let storage = Storage::with_pool(
+            Config {
+                storage_directory: storage_directory.clone(),
+                blob_layouts: Layout::ALL,
+            },
+            pool,
+        );
+        (storage, storage_directory)
+    }
+
+    /// Build a fresh temporary directory without constructing storage.
+    fn create_test_directory() -> PathBuf {
+        let storage_directory = env::temp_dir().join(format!(
+            "commonware_iouring_storage_{}_{}",
+            std::process::id(),
+            NEXT_STORAGE_TEST_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&storage_directory);
+        std::fs::create_dir_all(&storage_directory).unwrap();
+        storage_directory
+    }
+
+    /// Count this process's descriptors on the removed file at `path`.
+    fn removed_descriptors(path: &std::path::Path) -> usize {
+        let removed = format!("{} (deleted)", path.display());
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| target.to_string_lossy() == removed)
+            .count()
+    }
+
+    /// Return the bytes of each range of `data`.
+    fn expected(data: &[u8], ranges: &[(u64, usize)]) -> Vec<Vec<u8>> {
+        ranges
+            .iter()
+            .map(|&(offset, len)| {
+                let offset = usize::try_from(offset).unwrap();
+                data[offset..offset + len].to_vec()
+            })
+            .collect()
+    }
+
+    /// Read `ranges` through [crate::Blob::read_many], checking that every index is yielded once,
+    /// and return the bytes in range order.
+    async fn collect_many(
+        blob: &impl crate::Blob,
+        ranges: &[(u64, usize)],
+        options: ReadOptions,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let mut bufs: Vec<(usize, IoBufsMut)> =
+            blob.read_many(ranges, options).try_collect().await?;
+        bufs.sort_by_key(|(index, _)| *index);
+        assert!(bufs.iter().map(|(index, _)| *index).eq(0..ranges.len()));
+        Ok(bufs
+            .into_iter()
+            .map(|(_, bufs)| bufs.coalesce().as_ref().to_vec())
+            .collect())
+    }
+
+    /// Read `ranges` through [crate::Blob::start_read_many] and return the bytes in range order.
+    async fn collect_started(
+        blob: &impl crate::Blob,
+        ranges: &[(u64, usize)],
+        options: ReadOptions,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let bufs = blob.start_read_many(ranges, options).await.await?;
+        assert_eq!(bufs.len(), ranges.len());
+        Ok(bufs
+            .into_iter()
+            .map(|bufs| bufs.coalesce().as_ref().to_vec())
+            .collect())
+    }
+
+    /// Check that `bufs` hold `ranges` of `data`, in range order.
+    fn check(data: &[u8], ranges: &[(u64, usize)], bufs: Vec<IoBufsMut>) {
+        let bufs: Vec<Vec<u8>> = bufs
+            .into_iter()
+            .map(|bufs| bufs.coalesce().as_ref().to_vec())
+            .collect();
+        assert_eq!(bufs, expected(data, ranges));
+    }
+
+    /// Check that a read_many stream yields `ranges` of `data`, each once.
+    fn check_indexed(data: &[u8], ranges: &[(u64, usize)], mut bufs: Vec<(usize, IoBufsMut)>) {
+        bufs.sort_by_key(|(index, _)| *index);
+        assert!(bufs.iter().map(|(index, _)| *index).eq(0..ranges.len()));
+        check(
+            data,
+            ranges,
+            bufs.into_iter().map(|(_, bufs)| bufs).collect(),
+        );
+    }
+
+    /// Ranges of the lifecycle tests, over a blob of three blocks.
+    static LIFECYCLE_RANGES: [(u64, usize); 4] = [(0, 4096), (100, 5000), (4096, 0), (8000, 4288)];
+
+    /// Open `name` holding three blocks of patterned bytes, returning the blob and its bytes.
+    async fn lifecycle_blob(storage: &Storage, name: &[u8]) -> (Blob, Vec<u8>) {
+        let (blob, _) = storage.open("partition", name).await.unwrap();
+        let data: Vec<u8> = (0..3 * 4096).map(|i| (i % 251) as u8).collect();
+        blob.write_at(0, data.clone(), WriteOptions::default())
+            .await
+            .unwrap();
+        (blob, data)
+    }
+
+    /// A blob over a regular file opened read-only, whose truncation the kernel rejects with
+    /// `EINVAL` while its data syncs succeed.
+    fn read_only_blob(directory: &std::path::Path, pending: &Arc<Pending>) -> Blob {
+        let path = directory.join("read_only");
+        fs::write(&path, [0; 16]).unwrap();
+        Blob::new(
+            File::open(path).unwrap(),
+            Hold::acquire(directory).unwrap(),
+            Layout::V0.data_offset(),
+            pending.admit("partition", b"blob", false).unwrap().0,
+            Pool::new(),
+        )
+    }
+
+    /// A blob that holds back the results of its first batch read until a gate opens, after that
+    /// read's first poll has registered its reads. Later batch reads pass through, and every
+    /// batch read's range count is recorded.
+    struct GatedBatchBlob {
+        inner: Blob,
+        gate: Mutex<Option<oneshot::Receiver<()>>>,
+        batches: Mutex<Vec<usize>>,
+    }
+
+    impl crate::Blob for GatedBatchBlob {
+        async fn read_at_buf(
+            &self,
+            offset: u64,
+            len: usize,
+            bufs: impl Into<IoBufsMut> + Send,
+            options: ReadOptions,
+        ) -> Result<IoBufsMut, Error> {
+            self.inner.read_at_buf(offset, len, bufs, options).await
+        }
+
+        async fn read_at(
+            &self,
+            offset: u64,
+            len: usize,
+            options: ReadOptions,
+        ) -> Result<IoBufsMut, Error> {
+            self.inner.read_at(offset, len, options).await
+        }
+
+        fn read_many(
+            &self,
+            ranges: &[(u64, usize)],
+            options: ReadOptions,
+        ) -> impl Stream<Item = Result<(usize, IoBufsMut), Error>> + Send {
+            // Record the batch. Only the first batch read takes the gate, so later ones pass
+            // through.
+            self.batches.lock().push(ranges.len());
+            let count = ranges.len();
+            let mut reads = Box::pin(self.inner.read_many(ranges, options));
+            let mut gate = self.gate.lock().take();
+            let mut held = VecDeque::new();
+            let mut started = false;
+            stream::poll_fn(move |cx| {
+                // Gate only a batch whose requests have reached the driver.
+                if !started {
+                    started = true;
+                    let before = admitted();
+                    while let Poll::Ready(Some(read)) = reads.as_mut().poll_next(cx) {
+                        held.push_back(read);
+                    }
+                    if gate.is_some() {
+                        assert_eq!(admitted() - before + held.len(), count);
+                    }
+                }
+
+                // Nothing is delivered until the gate opens. Held results go out first.
+                if let Some(open) = gate.as_mut() {
+                    let _ = std::task::ready!(open.poll_unpin(cx));
+                    gate = None;
+                }
+                held.pop_front().map_or_else(
+                    || reads.as_mut().poll_next(cx),
+                    |read| Poll::Ready(Some(read)),
+                )
+            })
+        }
+
+        async fn start_read_many(
+            &self,
+            ranges: &[(u64, usize)],
+            options: ReadOptions,
+        ) -> Handle<Vec<IoBufsMut>> {
+            self.inner.start_read_many(ranges, options).await
+        }
+
+        async fn write_at(
+            &self,
+            offset: u64,
+            bufs: impl Into<IoBufs> + Send,
+            options: WriteOptions,
+        ) -> Result<(), Error> {
+            self.inner.write_at(offset, bufs, options).await
+        }
+
+        async fn resize(&self, len: u64) -> Result<(), Error> {
+            self.inner.resize(len).await
+        }
+
+        async fn sync(&self) -> Result<(), Error> {
+            self.inner.sync().await
+        }
+
+        async fn start_sync(&self) -> Handle<()> {
+            self.inner.start_sync().await
+        }
+    }
+
     /// Waking a directory caller may immediately submit another operation.
     /// Check the turn inside the waker, before the worker can return.
     #[test]
@@ -1331,237 +1562,6 @@ mod tests {
         });
         storage.shutdown();
         fs::remove_dir_all(directory).unwrap();
-    }
-
-    /// A single file worker lets a test pause the entire queue.
-    fn single_threaded_storage() -> (Storage, PathBuf) {
-        test_storage(|| Pool::start(1, Duration::from_secs(10)))
-    }
-
-    /// Build a fresh storage instance rooted in a unique temporary directory.
-    fn create_test_storage() -> (Storage, PathBuf) {
-        test_storage(Pool::new)
-    }
-
-    fn test_storage(pool: impl FnOnce() -> Arc<Pool>) -> (Storage, PathBuf) {
-        let storage_directory = create_test_directory();
-
-        let storage = Storage::with_pool(
-            Config {
-                storage_directory: storage_directory.clone(),
-                blob_layouts: Layout::ALL,
-            },
-            pool,
-        );
-        (storage, storage_directory)
-    }
-
-    /// Build a fresh temporary directory without constructing storage.
-    fn create_test_directory() -> PathBuf {
-        let storage_directory = env::temp_dir().join(format!(
-            "commonware_iouring_storage_{}_{}",
-            std::process::id(),
-            NEXT_STORAGE_TEST_DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&storage_directory);
-        std::fs::create_dir_all(&storage_directory).unwrap();
-        storage_directory
-    }
-
-    /// Count this process's descriptors on the removed file at `path`.
-    fn removed_descriptors(path: &std::path::Path) -> usize {
-        let removed = format!("{} (deleted)", path.display());
-        fs::read_dir("/proc/self/fd")
-            .unwrap()
-            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-            .filter(|target| target.to_string_lossy() == removed)
-            .count()
-    }
-
-    /// Return the bytes of each range of `data`.
-    fn expected(data: &[u8], ranges: &[(u64, usize)]) -> Vec<Vec<u8>> {
-        ranges
-            .iter()
-            .map(|&(offset, len)| {
-                let offset = usize::try_from(offset).unwrap();
-                data[offset..offset + len].to_vec()
-            })
-            .collect()
-    }
-
-    /// Read `ranges` through [crate::Blob::read_many], checking that every index is yielded once,
-    /// and return the bytes in range order.
-    async fn collect_many(
-        blob: &impl crate::Blob,
-        ranges: &[(u64, usize)],
-        options: ReadOptions,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        let mut bufs: Vec<(usize, IoBufsMut)> =
-            blob.read_many(ranges, options).try_collect().await?;
-        bufs.sort_by_key(|(index, _)| *index);
-        assert!(bufs.iter().map(|(index, _)| *index).eq(0..ranges.len()));
-        Ok(bufs
-            .into_iter()
-            .map(|(_, bufs)| bufs.coalesce().as_ref().to_vec())
-            .collect())
-    }
-
-    /// Read `ranges` through [crate::Blob::start_read_many] and return the bytes in range order.
-    async fn collect_started(
-        blob: &impl crate::Blob,
-        ranges: &[(u64, usize)],
-        options: ReadOptions,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        let bufs = blob.start_read_many(ranges, options).await.await?;
-        assert_eq!(bufs.len(), ranges.len());
-        Ok(bufs
-            .into_iter()
-            .map(|bufs| bufs.coalesce().as_ref().to_vec())
-            .collect())
-    }
-
-    /// Check that `bufs` hold `ranges` of `data`, in range order.
-    fn check(data: &[u8], ranges: &[(u64, usize)], bufs: Vec<IoBufsMut>) {
-        let bufs: Vec<Vec<u8>> = bufs
-            .into_iter()
-            .map(|bufs| bufs.coalesce().as_ref().to_vec())
-            .collect();
-        assert_eq!(bufs, expected(data, ranges));
-    }
-
-    /// Check that a read_many stream yields `ranges` of `data`, each once.
-    fn check_indexed(data: &[u8], ranges: &[(u64, usize)], mut bufs: Vec<(usize, IoBufsMut)>) {
-        bufs.sort_by_key(|(index, _)| *index);
-        assert!(bufs.iter().map(|(index, _)| *index).eq(0..ranges.len()));
-        check(
-            data,
-            ranges,
-            bufs.into_iter().map(|(_, bufs)| bufs).collect(),
-        );
-    }
-
-    /// Ranges of the lifecycle tests, over a blob of three blocks.
-    static LIFECYCLE_RANGES: [(u64, usize); 4] = [(0, 4096), (100, 5000), (4096, 0), (8000, 4288)];
-
-    /// Open `name` holding three blocks of patterned bytes, returning the blob and its bytes.
-    async fn lifecycle_blob(storage: &Storage, name: &[u8]) -> (Blob, Vec<u8>) {
-        let (blob, _) = storage.open("partition", name).await.unwrap();
-        let data: Vec<u8> = (0..3 * 4096).map(|i| (i % 251) as u8).collect();
-        blob.write_at(0, data.clone(), WriteOptions::default())
-            .await
-            .unwrap();
-        (blob, data)
-    }
-
-    /// A blob over a regular file opened read-only, whose truncation the kernel rejects with
-    /// `EINVAL` while its data syncs succeed.
-    fn read_only_blob(directory: &std::path::Path, pending: &Arc<Pending>) -> Blob {
-        let path = directory.join("read_only");
-        fs::write(&path, [0; 16]).unwrap();
-        Blob::new(
-            File::open(path).unwrap(),
-            Hold::acquire(directory).unwrap(),
-            Layout::V0.data_offset(),
-            pending.admit("partition", b"blob", false).unwrap().0,
-            Pool::new(),
-        )
-    }
-
-    /// A blob that holds back the results of its first batch read until a gate opens, after that
-    /// read's first poll has registered its reads. Later batch reads pass through, and every
-    /// batch read's range count is recorded.
-    struct GatedBatchBlob {
-        inner: Blob,
-        gate: Mutex<Option<oneshot::Receiver<()>>>,
-        batches: Mutex<Vec<usize>>,
-    }
-
-    impl crate::Blob for GatedBatchBlob {
-        async fn read_at_buf(
-            &self,
-            offset: u64,
-            len: usize,
-            bufs: impl Into<IoBufsMut> + Send,
-            options: ReadOptions,
-        ) -> Result<IoBufsMut, Error> {
-            self.inner.read_at_buf(offset, len, bufs, options).await
-        }
-
-        async fn read_at(
-            &self,
-            offset: u64,
-            len: usize,
-            options: ReadOptions,
-        ) -> Result<IoBufsMut, Error> {
-            self.inner.read_at(offset, len, options).await
-        }
-
-        fn read_many(
-            &self,
-            ranges: &[(u64, usize)],
-            options: ReadOptions,
-        ) -> impl Stream<Item = Result<(usize, IoBufsMut), Error>> + Send {
-            // Record the batch. Only the first batch read takes the gate, so later ones pass
-            // through.
-            self.batches.lock().push(ranges.len());
-            let count = ranges.len();
-            let mut reads = Box::pin(self.inner.read_many(ranges, options));
-            let mut gate = self.gate.lock().take();
-            let mut held = VecDeque::new();
-            let mut started = false;
-            stream::poll_fn(move |cx| {
-                // Gate only a batch whose requests have reached the driver.
-                if !started {
-                    started = true;
-                    let before = admitted();
-                    while let Poll::Ready(Some(read)) = reads.as_mut().poll_next(cx) {
-                        held.push_back(read);
-                    }
-                    if gate.is_some() {
-                        assert_eq!(admitted() - before + held.len(), count);
-                    }
-                }
-
-                // Nothing is delivered until the gate opens. Held results go out first.
-                if let Some(open) = gate.as_mut() {
-                    let _ = std::task::ready!(open.poll_unpin(cx));
-                    gate = None;
-                }
-                held.pop_front().map_or_else(
-                    || reads.as_mut().poll_next(cx),
-                    |read| Poll::Ready(Some(read)),
-                )
-            })
-        }
-
-        async fn start_read_many(
-            &self,
-            ranges: &[(u64, usize)],
-            options: ReadOptions,
-        ) -> Handle<Vec<IoBufsMut>> {
-            self.inner.start_read_many(ranges, options).await
-        }
-
-        async fn write_at(
-            &self,
-            offset: u64,
-            bufs: impl Into<IoBufs> + Send,
-            options: WriteOptions,
-        ) -> Result<(), Error> {
-            self.inner.write_at(offset, bufs, options).await
-        }
-
-        async fn resize(&self, len: u64) -> Result<(), Error> {
-            self.inner.resize(len).await
-        }
-
-        async fn sync(&self) -> Result<(), Error> {
-            self.inner.sync().await
-        }
-
-        async fn start_sync(&self) -> Handle<()> {
-            self.inner.start_sync().await
-        }
     }
 
     #[test]
