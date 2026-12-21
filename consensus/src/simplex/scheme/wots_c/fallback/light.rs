@@ -1,15 +1,18 @@
 //! A checkpoint authenticates the WOTS+C tree and the fallback keys in the same order.
 //! Only a fallback certificate carries the fallback roster.
 
-use super::{Certificate, Fallback, Part, Policy, Route, Scheme, key_commitment, namespace};
-use crate::{simplex::types::Subject, types::Epoch};
+use super::{Certificate, Part, Policy, Route, Scheme, key_commitment, namespace};
+use crate::{
+    simplex::{scheme::Namespace, types::Subject},
+    types::Epoch,
+};
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, Write};
+use commonware_codec::{Buf, EncodeSize, Error, Read, Write};
 use commonware_cryptography::{
     Digest, PublicKey, Signer,
     certificate::{UnboundedCodec, Verifier, individual},
 };
-use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128s};
+use commonware_cryptography_slh_dsa::{PublicKey as SlhDsaPublicKey, SlhDsaSha2_128s};
 use commonware_cryptography_wots_c::{
     Variant,
     consensus::{self, EpochConfig, EpochSuperRoot, EpochSuperTree},
@@ -28,6 +31,13 @@ use std::{fmt::Debug, marker::PhantomData};
 pub struct FallbackProof<P: PublicKey, F: PublicKey> {
     keys: BiMap<P, F>,
     certificate: individual::Certificate<F::Signature>,
+}
+
+impl<P: PublicKey, F: PublicKey> FallbackProof<P, F> {
+    fn max_encode_size(participants: u32) -> usize {
+        Map::<P, F>::max_encode_size(participants as usize, F::SIZE)
+            + individual::Certificate::<F::Signature>::max_encode_size(participants)
+    }
 }
 
 impl<P: PublicKey, F: PublicKey> Write for FallbackProof<P, F> {
@@ -119,17 +129,29 @@ pub struct LightVerifier<
     P: PublicKey,
     V: Variant,
     E: EpochConfig,
-    K: Signer + Debug = PrivateKey<SlhDsaSha2_128s>,
+    F: PublicKey = SlhDsaPublicKey<SlhDsaSha2_128s>,
 > {
     epoch: Epoch,
     policy: Policy,
     wots: super::super::LightVerifier<P, V, E>,
     keys: [u8; 32],
-    fallback_ns: Vec<u8>,
-    _key: PhantomData<K>,
+    fallback_ns: Namespace,
+    _key: PhantomData<F>,
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> LightVerifier<P, V, E, K> {
+impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V, E, F> {
+    fn verify_fallback<D: Digest>(
+        &self,
+        subject: Subject<'_, D>,
+        proof: &FallbackProof<P, F>,
+    ) -> bool {
+        proof.keys.len() == self.certificate_codec_config()
+            && key_commitment(&proof.keys) == self.keys
+            && proof
+                .certificate
+                .verify::<Part, _>(&proof.keys, &self.fallback_ns, subject)
+    }
+
     /// Opens a trusted checkpoint produced by [Prover::roots].
     pub fn new(
         base: &[u8],
@@ -148,30 +170,30 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> LightVerifier<
             policy,
             wots: super::super::LightVerifier::new(&ns, root, participants)?,
             keys,
-            fallback_ns: union_unique(&ns, b"fallback"),
+            fallback_ns: Namespace::new(&union_unique(&ns, b"fallback")),
             _key: PhantomData,
         })
     }
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> UnboundedCodec
-    for LightVerifier<P, V, E, K>
+impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> UnboundedCodec
+    for LightVerifier<P, V, E, F>
 {
     fn certificate_codec_config_unbounded() -> usize {
         u32::MAX as usize
     }
 }
 
-impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Verifier
-    for LightVerifier<P, V, E, K>
+impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Verifier
+    for LightVerifier<P, V, E, F>
 {
     type Subject<'a, D: Digest> = Subject<'a, D>;
     type Faults = N3f1;
-    type Certificate = LightCertificate<P, V, E, K::PublicKey>;
+    type Certificate = LightCertificate<P, V, E, F>;
 
     fn verify_certificate<R: CryptoRng, D: Digest>(
         &self,
-        rng: &mut R,
+        _rng: &mut R,
         subject: Subject<'_, D>,
         certificate: &Self::Certificate,
         strategy: &impl Strategy,
@@ -191,10 +213,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Verifier
 
         // The trusted checkpoint fixes both committees in the same identity order.
         if let Some(proof) = fallback
-            && (proof.keys.len() != self.certificate_codec_config()
-                || key_commitment(&proof.keys) != self.keys
-                || !Fallback::<P, K>::verifier(&self.fallback_ns, proof.keys.clone())
-                    .verify_certificate(rng, subject, &proof.certificate, strategy))
+            && !self.verify_fallback(subject, proof)
         {
             return false;
         }
@@ -210,9 +229,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Verifier
 
     fn max_certificate_size(participants: u32) -> usize {
         let wots = super::super::LightVerifier::<P, V, E>::max_certificate_size(participants);
-        let keys =
-            Map::<P, K::PublicKey>::max_encode_size(participants as usize, K::PublicKey::SIZE);
-        2 + wots + keys + Fallback::<P, K>::max_certificate_size(participants)
+        2 + wots + FallbackProof::<P, F>::max_encode_size(participants)
     }
 
     fn certificate_codec_config(&self) -> usize {

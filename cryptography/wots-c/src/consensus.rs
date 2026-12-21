@@ -1158,13 +1158,13 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         }
     }
 
-    fn sign_digest(&self, msg_digest: &[u8; 32]) -> Option<VoteSignature<V, E>> {
-        self.sign_at(None, msg_digest)
-    }
-
-    // Only SlotSigner supplies an explicit slot. A counter signer reserves its
-    // next slot here, under the same lock that protects the subtree cache.
-    fn sign_at(&self, requested: Option<u32>, digest: &[u8; 32]) -> Option<VoteSignature<V, E>> {
+    /// `None` reserves the next counter slot here. Only [`SlotSigner`] passes
+    /// `Some(slot)`, after marking that slot spent to prevent reuse.
+    fn sign_digest(
+        &self,
+        requested: Option<u32>,
+        digest: &[u8; 32],
+    ) -> Option<VoteSignature<V, E>> {
         let per_root = slots_per_root::<E>();
         #[cfg(feature = "std")]
         let (slot, path) = {
@@ -1338,7 +1338,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> SlotSigner<
             &subject.message(),
             &self.identity,
         );
-        self.signer.sign_at(Some(slot), &digest)
+        self.signer.sign_digest(Some(slot), &digest)
     }
 }
 
@@ -1439,7 +1439,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         let ns = subject.namespace(&self.namespace);
         let msg = subject.message();
         let msg_digest = vote_message_digest::<P, V, E>(ns, &msg, signer_pk);
-        let vote = signer.sign_digest(&msg_digest)?;
+        let vote = signer.sign_digest(None, &msg_digest)?;
         Some(Attestation {
             signer: signer.index,
             signature: vote.into(),
@@ -4129,15 +4129,15 @@ mod tests {
         // All eight slots in subtree 0 remain usable.
         for expected_slot in 0..8u32 {
             let sig = signer
-                .sign_digest(&digest)
+                .sign_digest(None, &digest)
                 .expect("each slot in the first subtree must sign");
             assert_eq!(sig.slot, expected_slot);
         }
 
         // The first attempt in subtree 1 detects the mismatch and disables further signing.
-        assert!(signer.sign_digest(&digest).is_none());
+        assert!(signer.sign_digest(None, &digest).is_none());
         assert_eq!(signer.next_slot(), 16);
-        assert!(signer.sign_digest(&digest).is_none());
+        assert!(signer.sign_digest(None, &digest).is_none());
         assert_eq!(signer.next_slot(), 16);
     }
 

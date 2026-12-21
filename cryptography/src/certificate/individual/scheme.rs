@@ -11,7 +11,7 @@ use crate::{
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, vec::Vec};
 use bytes::Bytes;
-use commonware_codec::{FixedSize, Read, types::lazy::Lazy};
+use commonware_codec::{Read, types::lazy::Lazy};
 use commonware_parallel::Strategy;
 use commonware_utils::{
     Array, Faults, Participant,
@@ -212,19 +212,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         S: Verifier,
         R: CryptoRng,
     {
-        // Check the signer count and quorum before decoding signatures.
-        let Some(bundle) = certificate.bundle_for::<S::Faults>(self.participants()) else {
-            return false;
-        };
-
-        // Prepare the shared subject once for the whole bundle.
-        let namespace = subject.namespace(&self.namespace);
-        let message = subject.message();
-        bundle.verify_each(certificate.signers().iter(), |signer, signature| {
-            self.participants
-                .value(signer.into())
-                .is_some_and(|key| key.verify(namespace, &message, signature))
-        })
+        certificate.verify::<S::Faults, _>(&self.participants, &self.namespace, subject)
     }
 
     /// Lists signatures in the order supplied by the caller.
@@ -293,10 +281,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Returns an upper bound on the encoded certificate size for at most `participants`
     /// participants.
     pub fn max_certificate_size(participants: u32) -> usize {
-        crate::certificate::max_individual_certificate_size(
-            participants,
-            <K::Signature as FixedSize>::SIZE,
-        )
+        Certificate::<K::Signature>::max_encode_size(participants)
     }
 
     /// Encoding configuration for bounded-size certificate decoding used in network payloads.
