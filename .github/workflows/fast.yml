@@ -431,10 +431,22 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
+    # Hash the build inputs before setup normalizes +sha and -sha to the same string.
+    # Emulator settings only affect how the tests run.
+    - name: Hash subset build inputs
+      id: subset-key
+      shell: bash
+      env:
+        PACKAGE: ${{ matrix.package }}
+        FLAGS: ${{ matrix.flags }}
+        RUSTFLAGS: ${{ matrix.rustflags }}
+      run: |
+        hash=$(printf '%s\0' "$PACKAGE" "$FLAGS" "$RUSTFLAGS" | shasum -a 256 | cut -c1-32)
+        echo "hash=$hash" >> "$GITHUB_OUTPUT"
     - name: Run setup
       uses: ./.github/actions/setup
       with:
-        additional-cache-key: ${{ matrix.flags || 'default' }}${{ matrix.rustflags }}
+        additional-cache-key: ${{ matrix.package }}-${{ steps.subset-key.outputs.hash }}
         kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
