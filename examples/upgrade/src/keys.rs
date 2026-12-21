@@ -23,13 +23,16 @@ use commonware_cryptography::{
 };
 use commonware_cryptography_ml_kem::MlKem1024;
 use commonware_math::algebra::Random as _;
-use commonware_p2p::{Address, AddressedPeerSet};
+use commonware_p2p::{Address, AddressedPeerSet, TrackedPeers};
 use commonware_stream::{
     Entry as _, SakeCups, SakeCupsSuite,
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use commonware_utils::ordered::{BiMap, Map};
+use commonware_utils::{
+    TryFromIterator as _,
+    ordered::{BiMap, Map},
+};
 use rand::{SeedableRng as _, rngs::StdRng};
 use std::{hash::Hash, net::SocketAddr, sync::Arc};
 
@@ -233,6 +236,10 @@ pub struct Network {
 
     /// Nodes that follow the chain without voting.
     pub observers: Vec<Peer>,
+
+    /// Accept connections from observers without dialing them.
+    #[cfg(test)]
+    pub(crate) secondary_observers: bool,
 }
 
 impl Network {
@@ -257,6 +264,8 @@ impl Network {
             plan,
             validators: (0..validators).map(peer).collect(),
             observers: (validators..validators + observers).map(peer).collect(),
+            #[cfg(test)]
+            secondary_observers: false,
         }
     }
 
@@ -275,8 +284,8 @@ impl Network {
     /// Returns the peer set of `era`: the address of every node and the suite to connect to
     /// it under.
     ///
-    /// Every node is a primary peer, so every node dials every other. A validator therefore
-    /// reaches an observer that is behind the network.
+    /// By default every node is a primary peer, so a validator can dial an observer that
+    /// is behind the network.
     pub fn peer_set(&self, era: Era, entries: &Entries) -> AddressedPeerSet<PublicKey, Suite> {
         let address = |peer: &Peer| Address::Symmetric(peer.address);
         match era {
@@ -301,12 +310,20 @@ impl Network {
     }
 
     /// Returns the name of every node with what `value` gives it.
-    fn map<V>(&self, value: impl Fn(&Peer) -> V) -> Map<PublicKey, V> {
-        let peers: Vec<_> = self
-            .peers()
-            .map(|peer| (peer.identity.name.clone(), value(peer)))
-            .collect();
-        Map::try_from(peers).expect("every node must have a distinct name")
+    fn map<V>(&self, value: impl Fn(&Peer) -> V) -> TrackedPeers<Map<PublicKey, V>> {
+        let member = |peer: &Peer| (peer.identity.name.clone(), value(peer));
+        #[cfg(test)]
+        if self.secondary_observers {
+            let group = |peers: &[Peer]| {
+                Map::try_from_iter(peers.iter().map(member))
+                    .expect("every node must have a distinct name")
+            };
+            return TrackedPeers::new(group(&self.validators), group(&self.observers));
+        }
+        TrackedPeers::primary(
+            Map::try_from_iter(self.peers().map(member))
+                .expect("every node must have a distinct name"),
+        )
     }
 
     /// Returns the schemes `keys` votes with. A node whose keys are not those of a validator
@@ -396,8 +413,7 @@ mod tests {
     use crate::handshake::{Completed, Connections, Observed, Role};
     use commonware_cryptography::{Committable as _, Digest as _, certificate::Roster as _};
     use commonware_p2p::{
-        AddressableManager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,
-        authenticated::lookup,
+        AddressableManager as _, Receiver as _, Recipients, Sender as _, authenticated::lookup,
     };
     use commonware_runtime::{Clock as _, Quota, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZU32, NZU64, NZUsize};
