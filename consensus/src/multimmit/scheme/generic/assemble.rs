@@ -308,7 +308,7 @@ impl<S: Scheme> Generic<S> {
                         if vote.body().round() != leader.round() {
                             return Err(Error::Transcript);
                         }
-                        signed.push((OrdinarySubject::vote(vote.body()), vote.attestation()));
+                        signed.push((message, vote.attestation()));
                         if vote.body().leader() == digested.digest() {
                             if !vote.body().valid_for(digested)
                                 || !self.check_reports::<H>(rng, vote.body(), strategy, &mut verified)
@@ -328,7 +328,7 @@ impl<S: Scheme> Generic<S> {
                         if novote.round() != leader.round() {
                             return Err(Error::Transcript);
                         }
-                        signed.push((OrdinarySubject::novote(novote.round()), novote.attestation()));
+                        signed.push((message, novote.attestation()));
                         novoters.push(novote.signer());
                     }
                 }
@@ -337,7 +337,16 @@ impl<S: Scheme> Generic<S> {
                 return Err(Error::Quorum);
             }
 
-            let bundle = self.bundle(rng, signed, verification, strategy)?;
+            let bundle = self.bundle(
+                rng,
+                signed,
+                verification,
+                |message| match message {
+                    ViewMessage::Vote(vote) => OrdinarySubject::vote(vote.body()),
+                    ViewMessage::NoVote(novote) => OrdinarySubject::novote(novote.round()),
+                },
+                strategy,
+            )?;
             conflicting.sort_by_key(ConflictingVote::signer);
             novoters.sort_unstable();
             let tally = Tally::from_votes(digested, target, codec)?;
@@ -396,30 +405,34 @@ impl<S: Scheme> Generic<S> {
                     return Err(Error::Transcript);
                 }
                 tally_votes.push((vote.signer(), vote.body().clone()));
-                signed.push((OrdinarySubject::vote(vote.body()), vote.attestation()));
+                signed.push((vote.body(), vote.attestation()));
             }
 
-            let bundle = self.bundle(rng, signed, verification, strategy)?;
+            let bundle =
+                self.bundle(rng, signed, verification, OrdinarySubject::vote, strategy)?;
             let tally = Tally::from_votes(digested, tally_votes, codec)?;
             Ok(Lqc::new(leader, tally, bundle, codec)?)
         }
     }
 
     /// Bundles attestations in the signer order reconstructed by the certificate transcript.
-    fn bundle<R: CryptoRng>(
+    fn bundle<R: CryptoRng, T>(
         &self,
         rng: &mut R,
-        mut signed: Vec<(OrdinarySubject, &Attestation<S::Ordinary>)>,
+        mut signed: Vec<(&T, &Attestation<S::Ordinary>)>,
         verification: SignatureVerification,
+        subject: impl Fn(&T) -> OrdinarySubject,
         strategy: &impl Strategy,
     ) -> Result<BundleOf<S>, Error> {
         signed.sort_by_key(|(_, attestation)| attestation.signer);
+
+        // Only signature verification needs the encoded vote bodies.
         if verification == SignatureVerification::Checked {
             let claims = signed
                 .iter()
-                .map(|(subject, attestation)| Claim::Attestation {
-                    subject: subject.clone(),
-                    attestation: *attestation,
+                .map(|&(message, attestation)| Claim::Attestation {
+                    subject: subject(message),
+                    attestation,
                 })
                 .collect::<Vec<_>>();
             if !self
@@ -431,6 +444,8 @@ impl<S: Scheme> Generic<S> {
                 return Err(Error::Signature);
             }
         }
+
+        // Both modes bundle the same ordered attestations.
         let attestations = NonEmpty::try_new(signed.iter().map(|(_, attestation)| *attestation))
             .ok_or(Error::Quorum)?;
         self.ordinary.bundle(attestations).map_err(assembly_error)
