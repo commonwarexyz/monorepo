@@ -9,7 +9,6 @@ use commonware_codec::{
 use core::{
     fmt,
     hash::Hash,
-    num::NonZeroU32,
     ops::{Deref, Index, Range},
 };
 use hashbrown::HashSet;
@@ -34,7 +33,7 @@ pub enum Error {
     DuplicateValue,
 }
 
-use crate::{Faults, Participant, TryFromIterator};
+use crate::{Faults, NZU32, Participant, TryFromIterator};
 
 /// An ordered, deduplicated collection of items.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -66,10 +65,6 @@ impl<T: Ord> Set<T> {
 }
 
 impl<T> Set<T> {
-    fn committee_size(&self) -> NonZeroU32 {
-        crate::NZU32!(self.len().try_into().expect("too many participants"))
-    }
-
     /// Returns the size of the ordered collection.
     pub const fn len(&self) -> usize {
         self.0.len()
@@ -289,11 +284,13 @@ impl<T: Ord> Quorum for Set<T> {
     type Item = T;
 
     fn quorum<M: Faults>(&self) -> u32 {
-        M::quorum(self.committee_size())
+        let n = self.len().try_into().expect("too many participants");
+        M::quorum(NZU32!(n))
     }
 
     fn max_faults<M: Faults>(&self) -> u32 {
-        M::max_faults(self.committee_size())
+        let n = self.len().try_into().expect("too many participants");
+        M::max_faults(NZU32!(n))
     }
 
     fn key(&self, index: Participant) -> Option<&Self::Item> {
