@@ -104,7 +104,7 @@
 //!   Ranges](https://github.com/opentimestamps/opentimestamps-server/blob/master/doc/merkle-mountain-range.md)
 
 use crate::{
-    Context,
+    Context, Error as StorageError,
     index::{Cursor, Unordered as Index},
     journal::{
         Error as JournalError,
@@ -461,6 +461,18 @@ pub enum Error<F: Family> {
     /// The payload is the requested or selected operation count, not its inactivity floor.
     #[error("historical floor pruned for size: {0}")]
     HistoricalFloorPruned(Location<F>),
+}
+
+impl<F: Family> StorageError for Error<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Merkle(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
 }
 
 impl<F: Family> From<authenticated::Error<F>> for Error<F> {

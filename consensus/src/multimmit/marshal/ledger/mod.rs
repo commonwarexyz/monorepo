@@ -62,7 +62,7 @@ use commonware_cryptography::Hasher;
 use commonware_macros::select;
 use commonware_resolver::{Outcome, Resolver};
 use commonware_runtime::Spawner;
-use commonware_storage::{Context, StorageError as _};
+use commonware_storage::{Context, Error as _};
 use commonware_utils::{
     Array,
     channel::{mpsc, oneshot},

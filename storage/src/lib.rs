@@ -22,7 +22,7 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     mod error;
     mod view;
     pub use crate::bitmap::{BitMap as AuthenticatedBitMap, MerkleizedBitMap, UnmerkleizedBitMap};
-    pub use crate::error::StorageError;
+    pub use crate::error::Error;
     pub mod freezer;
     pub mod index;
     pub mod journal;

@@ -154,7 +154,7 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::certificate::{ScopeCfg, Verifier};
-use commonware_storage::{StorageError as _, merkle::Family, qmdb};
+use commonware_storage::{Error as _, merkle::Family, qmdb};
 use commonware_utils::BoxedError;
 use db::DatabaseSet;
 use std::future::Future;

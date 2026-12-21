@@ -6,6 +6,7 @@
 //! to be retrieved). The same key may be stored at multiple indices in either case, and a key lookup may
 //! return any of the associated values.
 
+use crate::Error as StorageError;
 use commonware_codec::CodecShared;
 use commonware_runtime::Handle;
 use commonware_utils::Array;
@@ -47,6 +48,18 @@ pub enum Error {
     Freezer(#[from] crate::freezer::Error),
     #[error("record corrupted")]
     RecordCorrupted,
+}
+
+impl StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Ordinal(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Freezer(err) => err.is_closed_or_aborted(),
+            Self::RecordCorrupted => false,
+        }
+    }
 }
 
 // Preserve the archive's error classification for journal-owned metadata operations.

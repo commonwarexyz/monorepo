@@ -26,7 +26,7 @@ use commonware_cryptography::{
 };
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
 use commonware_storage::{
-    StorageError,
+    Error as StorageError,
     archive::{self, Archive, Identifier, Lookup, immutable, prunable},
     translator::Translator,
 };

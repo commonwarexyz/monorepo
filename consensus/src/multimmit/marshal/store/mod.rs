@@ -14,7 +14,7 @@ pub(super) mod proofs;
 pub(super) mod record;
 
 use commonware_runtime::buffer::paged::CacheRef;
-use commonware_storage::{StorageError, journal, metadata};
+use commonware_storage::{Error as StorageError, journal, metadata};
 use std::num::NonZeroUsize;
 
 /// A marshal storage operation failed.

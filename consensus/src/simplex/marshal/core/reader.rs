@@ -85,7 +85,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{
     ContextCell, Handle, Spawner, spawn_cell, telemetry::traces::TracedExt as _,
 };
-use commonware_storage::StorageError;
+use commonware_storage::Error as StorageError;
 use commonware_utils::{
     channel::{fallible::OneshotExt as _, oneshot},
     futures::Pool,

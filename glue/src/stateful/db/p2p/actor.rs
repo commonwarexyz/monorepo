@@ -11,7 +11,7 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::metrics::status,
 };
 use commonware_storage::{
-    StorageError as _,
+    Error as _,
     journal::Error as JournalError,
     merkle::{Error as MerkleError, Family},
     qmdb::{

@@ -8,7 +8,7 @@ use crate::{
 };
 use commonware_cryptography::Digestible;
 use commonware_runtime::{Clock as _, Handle, deterministic};
-use commonware_storage::{StorageError, archive::Identifier};
+use commonware_storage::{Error as StorageError, archive::Identifier};
 use commonware_utils::{channel::oneshot, sync::Mutex};
 use std::{
     sync::{
