@@ -210,7 +210,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Verifier
             return false;
         }
 
-        // The trusted checkpoint fixes both committees in the same identity order.
+        // Check each part against the same committee and signed subject.
         if let Some(proof) = fallback
             && !self.verify_fallback(subject, proof)
         {

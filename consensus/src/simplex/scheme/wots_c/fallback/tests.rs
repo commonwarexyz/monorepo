@@ -400,8 +400,8 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     let prover = verifier.prover(&Sequential).unwrap();
     let light = Light::new(NS, EPOCH, Policy::Counter, prover.checkpoint()).unwrap();
 
-    // Three voters sign the same proposal. Only the third still needs
-    // a key for an earlier view. Neither signature type alone has a quorum.
+    // The third voter has yet to finalize view 8. Its fallback signature completes
+    // the quorum for view 9 alongside two WOTS+C signatures.
     //
     // signer       0         1          2           3
     // finalized    8         8          7
@@ -420,10 +420,12 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     assert!(matches!(a.signature.get(), Some(Proof::Wots(s)) if s.slot == 2));
     assert!(matches!(b.signature.get(), Some(Proof::Wots(s)) if s.slot == 0));
     assert!(matches!(c.signature.get(), Some(Proof::Fallback(_))));
+
+    // Both full and light verifiers must accept the same mixed quorum.
     let votes = [c.clone(), b.clone(), a.clone()];
     let mixed = verifier
         .optimistic_assemble(&mut rng, late, votes, [], &Sequential)
-        .unwrap_or_else(|_| panic!("valid mixed quorum rejected"));
+        .unwrap_or_else(|_| panic!("a valid mixed quorum must assemble"));
     assert!(verifier.verify_certificate(&mut rng, late, &mixed, &Sequential));
     let wire = mixed.encode();
     assert!(wire.len() <= TestScheme::max_certificate_size(4));
@@ -452,7 +454,7 @@ fn counter_counts_each_identity_once_across_both_schemes() {
         Err(AssemblyError::InsufficientAttestations(3, 2))
     ));
 
-    // Bypass assembly. Both constituent proofs are authentic, including the overlap.
+    // Bypass assembly to check overlapping signers, a missing vote and invalid signatures.
     let mut overlap = mixed.clone();
     overlap.fallback = Some(
         verifier
@@ -486,7 +488,7 @@ fn counter_counts_each_identity_once_across_both_schemes() {
         assert!(!light.verify_certificate(&mut rng, late, &proof, &Sequential));
     }
 
-    // A valid post-window WOTS+C proof cannot cross the epoch's allocation rule.
+    // Both signatures bind the counter policy, even when the assigned policy allows fallback.
     let fixed = committee(Policy::Assigned);
     assert!(
         !fixed
@@ -531,11 +533,9 @@ fn counter_rejects_authentic_fallback_before_the_public_cutoff() {
     ));
 }
 
-/// Both policies require a full tree and a fallback key for the same participant.
+/// Assigned needs every slot. Counter needs two keys per view through the cutoff.
 #[rstest]
-// The fixed signer must be able to use every assigned slot.
 #[case::assigned(Policy::Assigned)]
-// The counter signer must have enough keys for the entire window.
 #[case::counter(Policy::Counter)]
 fn registration_requires_a_matching_full_tree_and_fallback_key(#[case] policy: Policy) {
     let names = [

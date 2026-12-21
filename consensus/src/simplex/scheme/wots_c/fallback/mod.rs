@@ -1,17 +1,17 @@
-//! Gate a stateless fallback by the signed view and choose how to spend WOTS+C keys.
+//! Use WOTS+C for the first `SLOTS / 2` views and allow a stateless fallback after that.
+//! Peers check the view in the signed vote. They can verify it before reaching that view.
 //!
 //! ```text
-//! TreeLayout<2, 3>     view 1      ...    view 8       view 9 and later
-//! Assigned Notarize    slot 0             slot 14      fallback
-//!          other vote  slot 1             slot 15      fallback
-//! Counter  any vote    next slot          next slot    next slot or fallback
+//! TreeLayout<2, 3>             view 1     ...    view 8      view 9 and later
+//! Assigned   Notarize          slot 0            slot 14     fallback
+//! Assigned   Finalize/Nullify  slot 1            slot 15     fallback
+//! Counter    any vote          next slot         next slot   WOTS+C or fallback
 //! ```
 //!
-//! [Policy::Assigned] fixes the key for each vote. [Policy::Counter] saves
-//! keys across skipped views. Once fallback is eligible, a counter quorum can
-//! contain both kinds of signature. Until finalization covers the last
-//! WOTS+C-only view, counter signers use fallback for later views. This
-//! reserves keys for timeouts and delayed certifications in the window.
+//! [Policy::Assigned] fixes each vote's slot. [Policy::Counter] saves keys across skipped
+//! views. Beyond the cutoff, a counter signer uses fallback until a finalization covers
+//! the last WOTS+C-only view. This leaves keys for earlier timeouts and delayed
+//! certifications. A quorum can include both kinds of signature.
 //!
 //! Register the WOTS+C roots and one fallback public key per identity before the epoch.
 //! Use a fresh tree and voter partition each epoch. The application namespace identifies
@@ -37,18 +37,16 @@
 //! with the same tree and replay the journal. Direct callers must recover retained
 //! signatures before signing.
 //!
-//! The voter passes its last finalized view to
-//! [`sign_after`](commonware_cryptography::certificate::StatefulSigner::sign_after)
-//! to spend saved counter keys beyond the window. Calling `Notarize::sign`,
-//! `Nullify::sign` or `Finalize::sign` directly assumes no finalization, so
-//! those calls always use fallback beyond the window.
+//! The voter passes its last finalized view to [`sign_after`] so it can spend saved counter
+//! keys beyond the cutoff. Direct calls to `Notarize::sign`, `Nullify::sign` and `Finalize::sign`
+//! assume no finalization and use fallback beyond the cutoff.
+//!
+//! [`sign_after`]: commonware_cryptography::certificate::StatefulSigner::sign_after
 //!
 //! # Counter votes across a stable leader change
 //!
-//! Suppose each leader serves eight views and each signer has 16 keys
-//! (`TreeLayout<2, 3>`). A nullification certificate for view 1 skips views
-//! 2 through 8. Peers now accept fallback in view 9 even though this signer
-//! has cast just one vote.
+//! With eight views per leader, a nullification in view 1 skips views 2 through 8. A signer
+//! with 16 keys (`TreeLayout<2, 3>`) can cross the cutoff after just one vote.
 //!
 //! ```text
 //!              Nullification(1)               Finalization(9)
@@ -57,15 +55,13 @@
 //! 15 keys left                  15 keys left                    14 keys left
 //! ```
 //!
-//! The signer uses fallback in view 9 and resumes spending one-time keys
-//! after seeing `Finalization(9)`. Peers can check the signed view, but
-//! cannot tell how many keys the signer has left or which finalizations it
-//! has seen. A Byzantine signer can keep choosing fallback from view 9 onward.
+//! The signer uses fallback in view 9 and resumes spending one-time keys after seeing
+//! `Finalization(9)`. Peers cannot tell how many keys it has left or which finalizations
+//! it has seen. A Byzantine signer can keep choosing fallback from view 9 onward.
 //!
-//! Excluding certificate framing, a W512 vote with this tree takes 292 bytes
-//! (4 for the slot, 240 for the signature and 48 for the path). For example,
-//! an SLH-DSA-SHA2-128s signature takes 7,856 bytes. Even one fallback vote
-//! adds the full fallback key roster to a light proof.
+//! With this tree, each W512 vote signature occupies 292 bytes (4 for the slot, 240 for the
+//! signature and 48 for the path). An SLH-DSA-SHA2-128s fallback signature occupies 7,856 bytes.
+//! A single fallback vote also adds the entire fallback roster to a light proof.
 
 mod light;
 mod proof;
@@ -156,10 +152,11 @@ fn namespaces<V: Variant, E: EpochConfig>(
 pub enum Policy {
     /// The protocol assigns two slots per view. Skipped views leave their keys unused.
     Assigned = 0,
-    /// Spend a key per vote. After the window, accept either key type.
+    /// Spend one-time keys in signing order. Beyond the cutoff, peers accept either key type.
     Counter = 1,
 }
 
+/// The signed view fixes fallback eligibility and the slot for an assigned vote.
 #[derive(Clone, Copy)]
 struct Route {
     policy: Policy,

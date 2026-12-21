@@ -189,7 +189,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Verifier for Scheme<P,
         certificates: &[(Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
     ) -> Vec<bool> {
-        // Authenticate one quorum across the two sets before checking either part.
+        // Check the schedule and count distinct signers before verifying signatures.
         let mut valid = vec![false; certificates.len()];
         let mut indices = Vec::new();
         let mut batch = Vec::new();
@@ -247,7 +247,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> StatefulSigner for Sch
     ) -> Option<Attestation<Self>> {
         let route = Route::new::<E, _>(self.policy, self.epoch, subject)?;
 
-        // A spent fixed slot rules out a second signature for either decision.
+        // Finalize and Nullify share one slot, so signing either excludes the other.
         if self.policy == Policy::Assigned
             && let Some(slot) = route.assigned
         {
@@ -261,10 +261,10 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> StatefulSigner for Sch
         // A jump can leave earlier certifications pending. Only finalization
         // retires every vote that still requires a one-time key.
         //
-        //   16 slots    last finalized    vote           key
-        //                    7            Nullify(10)    fallback
-        //                    7            Finalize(8)    WOTS+C
-        //                    8            Nullify(10)    either
+        //   16 slots, last finalized    vote           signing key
+        //              7                Nullify(10)    fallback
+        //              7                Finalize(8)    WOTS+C
+        //              8                Nullify(10)    WOTS+C if available, else fallback
         if self.policy == Policy::Counter
             && (!route.accepts_fallback() || finalized >= (E::SLOTS / 2) as u64)
             && let Some(att) = self.wots.sign_after(subject, finalized)

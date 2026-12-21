@@ -89,8 +89,8 @@ impl<'a, W: arbitrary::Arbitrary<'a>, F: arbitrary::Arbitrary<'a>> arbitrary::Ar
     }
 }
 
-/// A single quorum, grouped by signature type in ascending signer order.
-/// Each present part has its own signer bitmap. The two sets must be disjoint.
+/// One quorum grouped by signature type. Each part lists signatures in ascending
+/// signer order. The two signer bitmaps must be disjoint.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Certificate<W, F> {

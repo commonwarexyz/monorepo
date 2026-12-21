@@ -586,18 +586,19 @@
 //! epoch tree. Verification can batch work across signatures. Certificates carry a signature and a
 //! Merkle path for each signer.
 //!
-//! [scheme::wots_c::Scheme] spends the next slot on each signing attempt. Skipped
-//! views cost no keys, but an exhausted signer cannot vote. [scheme::wots_c::fallback]
-//! permits a stateless key after the last two-vote view. Counter signers can
-//! spend spare keys on later votes once finalization covers that view.
-//! Assigned slots switch the entire committee together.
+//! [scheme::wots_c::Scheme] spends one key per signing attempt. Skipped views cost no keys.
+//! An exhausted signer cannot vote. With [scheme::wots_c::fallback], peers accept a stateless
+//! signature once the signed view exceeds `SLOTS / 2`. Peers may be in different views.
 //!
 //! ```text
-//! signed view v      1          2           ...     SLOTS / 2     later
-//! Assigned Notarize  0          2                   SLOTS - 2     fallback
-//! Assigned other     1          3                   SLOTS - 1     fallback
-//! Counter            next slot throughout the window              either key
+//! Accepted signatures       view 1   view 2   ...   view SLOTS / 2   later
+//! Assigned Notarize         slot 0   slot 2         slot SLOTS - 2   fallback
+//! Assigned Finalize/Nullify slot 1   slot 3         slot SLOTS - 1   fallback
+//! Counter                   any WOTS+C slot in the tree              either key
 //! ```
+//!
+//! Counter signers save keys across skipped views. They can use those keys beyond the
+//! cutoff once a finalization covers the last view that requires WOTS+C.
 //!
 //! ### [scheme::bls12381_threshold]
 //!

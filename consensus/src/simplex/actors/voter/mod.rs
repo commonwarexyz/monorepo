@@ -15040,7 +15040,7 @@ mod tests {
 
             // Two peers vote to finalize while the leader's certification is pending.
             let Vote::Notarize(first) = next_wots_vote(&mut batcher).await else {
-                panic!("expected the leader's notarize vote");
+                panic!("the leader must notarize its proposal");
             };
             assert_eq!(first.view(), View::new(1));
             assert_eq!(schemes[2].next_slot(), Some(1));
@@ -15062,7 +15062,7 @@ mod tests {
                 TimeoutReason::LeaderNullify,
             );
             let Vote::Nullify(timeout) = next_wots_vote(&mut batcher).await else {
-                panic!("expected a timeout in view 3");
+                panic!("the voter must time out in view 3");
             };
             assert_eq!(timeout.view(), View::new(3));
             assert!(timeout.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
@@ -15074,7 +15074,7 @@ mod tests {
             // The fourth validator withholds its vote, so the delayed vote decides the quorum.
             certify.send(true).unwrap();
             let Vote::Finalize(last) = next_wots_vote(&mut batcher).await else {
-                panic!("expected the delayed finalize vote");
+                panic!("certification must release the delayed finalize vote");
             };
             assert_eq!(last.proposal, first.proposal);
             assert!(matches!(
@@ -15123,7 +15123,7 @@ mod tests {
 
             // The voter can spend a saved key where a direct caller uses fallback.
             let Vote::Notarize(first) = next_wots_vote(&mut batcher).await else {
-                panic!("expected the leader's notarize vote");
+                panic!("the leader must notarize its proposal");
             };
             assert_eq!(first.view(), view);
             assert!(first.verify(&mut context, &verifier, &Sequential));
@@ -15138,7 +15138,7 @@ mod tests {
             // Certification of the same proposal spends the next saved key.
             mailbox.recovered(Certificate::Notarization(notarization));
             let Vote::Finalize(last) = next_wots_vote(&mut batcher).await else {
-                panic!("expected the certified proposal's finalize vote");
+                panic!("the voter must vote to finalize the certified proposal");
             };
             assert_eq!(last.proposal, first.proposal);
             assert!(last.verify(&mut context, &verifier, &Sequential));
@@ -15435,7 +15435,9 @@ mod tests {
             WithFallback::next_slot,
             |s| match s {
                 wots_c::fallback::Proof::Wots(vote) => vote.slot,
-                wots_c::fallback::Proof::Fallback(_) => panic!("unspent counter keys"),
+                wots_c::fallback::Proof::Fallback(_) => {
+                    panic!("the signer must spend a saved counter key")
+                }
             },
         );
     }
