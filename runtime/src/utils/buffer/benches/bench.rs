@@ -3,6 +3,7 @@
 //! Includes both deterministic in-memory runs to isolate buffer/page-cache work
 //! and Tokio-backed runs to exercise real storage I/O paths.
 
+use commonware_allocator::mimalloc;
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Storage,
     buffer::paged::{CacheRef, Writer, page_size},
@@ -11,8 +12,13 @@ use criterion::{criterion_group, criterion_main};
 use std::num::NonZeroU16;
 
 mod append;
+mod evict;
 mod read;
+mod read_many;
 mod sync;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
 
 const PAGE_SIZE: NonZeroU16 = page_size(BLOB_PAGE_SIZE);
 const PAGE_SIZE_USIZE: usize = PAGE_SIZE.get() as usize;
@@ -32,6 +38,13 @@ async fn destroy_append<C: Storage>(ctx: &C, append: Writer<C::Blob>, name: &[u8
     ctx.remove("bench_partition", Some(name)).await.unwrap();
 }
 
-criterion_group!(benches, append::bench, read::bench, sync::bench);
+criterion_group!(
+    benches,
+    append::bench,
+    evict::bench,
+    read::bench,
+    read_many::bench,
+    sync::bench
+);
 
 criterion_main!(benches);

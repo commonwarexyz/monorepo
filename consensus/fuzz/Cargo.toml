@@ -3,31 +3,31 @@ name = "commonware-consensus-fuzz"
 version.workspace = true
 publish = false
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [package.metadata]
 cargo-fuzz = true
 
+[lints.cargo]
+unused_dependencies = "allow"
+
 [dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
 commonware-codec.workspace = true
-commonware-consensus = { workspace = true, features = ["mocks", "arbitrary"] }
+commonware-consensus = { workspace = true, features = ["arbitrary", "fuzz"] }
 commonware-cryptography.workspace = true
-commonware-macros.workspace = true
+commonware-cryptography-fn-dsa.workspace = true
 commonware-math.workspace = true
-commonware-p2p = { workspace = true, features = ["mocks"] }
-commonware-parallel.workspace = true
-commonware-runtime.workspace = true
-commonware-utils = { workspace = true, features = ["arbitrary"] }
-futures.workspace = true
+commonware-utils.workspace = true
 libfuzzer-sys.workspace = true
-rand.workspace = true
-rand_core.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
 
-[dev-dependencies]
-proptest.workspace = true
+[[bin]]
+name = "consensus"
+path = "fuzz_targets/consensus.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "simplex_elector"
@@ -46,6 +46,97 @@ bench = false
 [[bin]]
 name = "attributable_map"
 path = "fuzz_targets/attributable_map.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_machine"
+path = "fuzz_targets/multimmit_machine.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_wire"
+path = "fuzz_targets/multimmit_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_twins"
+path = "fuzz_targets/multimmit_twins.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_delivery"
+path = "fuzz_targets/multimmit_delivery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_marshal_live"
+path = "fuzz_targets/multimmit_marshal_live.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_epochs"
+path = "fuzz_targets/multimmit_epochs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_epochs_live"
+path = "fuzz_targets/multimmit_epochs_live.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_artifacts"
+path = "fuzz_targets/multimmit_artifacts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_algebra"
+path = "fuzz_targets/multimmit_algebra.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_marshal"
+path = "fuzz_targets/multimmit_marshal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_marshal_wire"
+path = "fuzz_targets/multimmit_marshal_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_engine_fn_dsa_512"
+path = "fuzz_targets/multimmit_engine_fn_dsa_512.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_engine_fn_dsa_1024"
+path = "fuzz_targets/multimmit_engine_fn_dsa_1024.rs"
 test = false
 doc = false
 bench = false

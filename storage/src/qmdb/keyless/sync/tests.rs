@@ -5,14 +5,14 @@
 //! modules the shared macro generates.
 
 use crate::{
-    journal::contiguous::Contiguous,
-    merkle::{Family, Location, Proof, full::Config as MerkleConfig, mmb, mmr},
+    journal::{authenticated::Config as MerkleConfig, contiguous::Contiguous},
+    merkle::{Family, Location, Proof, mmb, mmr},
     qmdb::{
-        self,
+        self, ProofExt as _,
         keyless::{self, Operation, fixed, variable},
         sync::{
-            self, Engine, Target,
-            engine::{Config, NextStep},
+            self, Config, Engine, Target,
+            engine::NextStep,
             harness::{
                 CompactConfigOf, CompactOpOf, CompactSyncTestHarness, ConfigOf, DbOf, JournalOf,
                 OpOf, PAGE_CACHE_SIZE, PAGE_SIZE, SyncTestHarness, compact_engine_config,
@@ -23,7 +23,9 @@ use crate::{
             },
         },
     },
+    utils::codec::ReplayValue,
 };
+use commonware_codec::FixedSize;
 use commonware_cryptography::{Sha256, sha256};
 use commonware_macros::{boxed, select};
 use commonware_runtime::{Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic};
@@ -35,7 +37,16 @@ use commonware_utils::{
 };
 use harnesses::VariableMmrHarness as H;
 use rand::Rng as _;
-use std::{collections::BTreeSet, future::Future, num::NonZeroU64, pin::pin, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    num::{NonZeroU64, NonZeroUsize},
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 /// Keyless-specific harness methods used by the keyless-only sync tests.
 pub(crate) trait KeylessSyncTestHarness: SyncTestHarness {
@@ -55,6 +66,13 @@ pub(crate) trait KeylessCompactSyncTestHarness: CompactSyncTestHarness {
         full: &Self::Full,
         inactive_peaks: usize,
     ) -> impl Future<Output = (Proof<Self::Family, sha256::Digest>, sha256::Digest)> + Send;
+
+    /// Returns `config` with commit metadata limited to `max_len` bytes, or `None` if the
+    /// metadata has no length to limit.
+    fn with_metadata_limit(
+        config: CompactConfigOf<Self>,
+        max_len: usize,
+    ) -> Option<CompactConfigOf<Self>>;
 }
 
 /// Invalid candidates are retried within the same source call while more candidates remain.
@@ -95,7 +113,7 @@ where
         let target_db = H::init_db(context.child("target")).await;
         let target_db = H::apply_ops(target_db, H::create_ops(5), Some(H::sample_metadata())).await;
         let bounds = H::bounds(&target_db);
-        let target_root = H::db_root(&target_db);
+        let target_root = H::ops_root(&target_db);
         let target_db = Arc::new(target_db);
         let (size, start) = (bounds.end, bounds.start);
         // The arm mapping below assumes every request is an Operations request, which
@@ -111,7 +129,7 @@ where
             .await
             .unwrap()
             .0;
-        let target = Target {
+        let target = sync::Target {
             root: target_root,
             range: non_empty_range!(start, size),
         };
@@ -148,7 +166,7 @@ where
         .await
         .unwrap();
         assert_eq!(source.take_verdicts().await, vec![false, true]);
-        assert_eq!(H::db_root(&synced), target_root);
+        assert_eq!(H::ops_root(&synced), target_root);
         H::destroy(synced).await;
 
         // An empty batch is invalid regardless of its proof.
@@ -234,9 +252,9 @@ where
         let source_db =
             H::apply_ops_raising_floor(source_db, ops.clone(), Some(H::sample_metadata())).await;
         let bounds = H::bounds(&source_db);
-        let floor = H::inactivity_floor_loc(&source_db);
+        let floor = H::inactivity_floor(&source_db);
         assert_eq!(floor, bounds.end.checked_sub(1).unwrap());
-        let root = H::db_root(&source_db);
+        let root = H::ops_root(&source_db);
 
         // Sync a fresh client over the full range.
         let source_db = Arc::new(source_db);
@@ -258,8 +276,8 @@ where
         let synced: DbOf<H> = sync::sync(config).await.unwrap();
 
         assert_eq!(H::bounds(&synced), bounds);
-        assert_eq!(H::inactivity_floor_loc(&synced), floor);
-        assert_eq!(H::db_root(&synced), root);
+        assert_eq!(H::inactivity_floor(&synced), floor);
+        assert_eq!(H::ops_root(&synced), root);
         H::assert_ops_applied(&synced, start, &ops).await;
 
         H::destroy(synced).await;
@@ -267,69 +285,81 @@ where
     });
 }
 
-/// A source wrapper that holds the first boundary response until released and panics on a
-/// second boundary request.
-struct DelayedBoundary<S> {
+/// Hold the first proof across a target update. After release, only operation
+/// requests should remain, including the one scheduled at the journal tip.
+struct DelayedProof<S: Source> {
     source: S,
     gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    pending: sync::Request<S::Family>,
 }
 
-impl<S: Source<Op: Send>> Source for DelayedBoundary<S> {
+impl<S: Source<Op: Send>> Source for DelayedProof<S> {
     type Family = S::Family;
     type Digest = S::Digest;
     type Op = S::Op;
     type Error = S::Error;
 
     async fn serve(&self, request: sync::Request<Self::Family>) -> sync::source::Result<Self> {
+        if request.start() == self.pending.start() {
+            assert_eq!(
+                request, self.pending,
+                "the request at the journal tip was replaced"
+            );
+        }
+
         let response = self.source.serve(request).await?;
-        if matches!(request, sync::Request::Boundary { .. }) {
-            let (requested, release) = self
-                .gate
-                .lock()
-                .take()
-                .expect("the unchanged boundary must not be fetched again");
+        let gate = self.gate.lock().take();
+        if let Some((requested, release)) = gate {
             requested.send(()).unwrap();
             release.await.unwrap();
+        } else {
+            assert!(
+                matches!(request, sync::Request::Operations { .. }),
+                "the journal already covers the new boundary"
+            );
         }
         Ok(response)
     }
 }
 
-/// A boundary response requested before a target update with an unchanged lower bound is
-/// applied without a second boundary request, and sync completes at a later target.
-pub(crate) fn test_target_updates_preserve_delayed_boundary<H: KeylessSyncTestHarness>()
-where
+/// A delayed proof verifies against its original root. The journal then
+/// supplies the prefix needed to advance the boundary without another boundary request.
+pub(crate) fn test_target_updates_preserve_delayed_boundary<H: KeylessSyncTestHarness>(
+    start: u64,
+    new_start: u64,
+) where
     OpOf<H>: Clone,
     Arc<DbOf<H>>: sync::SourceFor<DbOf<H>>,
     JournalOf<H>: Contiguous,
 {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
-        // Build three targets that share a lower bound above zero while their commit floors
-        // advance.
+        // The first two targets share a boundary. The third can advance it.
         let target_db = H::init_db(context.child("target")).await;
         let target_db = H::apply_ops_raising_floor(target_db, H::create_ops(20), None).await;
-        let target_db = H::prune(target_db, Location::new(5)).await;
-        let start = H::bounds(&target_db).start;
-        assert!(*start > 0);
-        let initial_target = Target {
-            root: H::db_root(&target_db),
+        let start = Location::new(start);
+        let target_db = H::prune(target_db, start).await;
+        assert_eq!(H::bounds(&target_db).start, start);
+        let initial_target = sync::Target {
+            root: H::ops_root(&target_db),
             range: non_empty_range!(start, H::bounds(&target_db).end),
         };
         let target_db =
             H::apply_ops_raising_floor(target_db, H::create_ops_seeded(10, 1), None).await;
-        let next_target = Target {
-            root: H::db_root(&target_db),
+        let next_target = sync::Target {
+            root: H::ops_root(&target_db),
             range: non_empty_range!(start, H::bounds(&target_db).end),
         };
         let target_db =
             H::apply_ops_raising_floor(target_db, H::create_ops_seeded(10, 2), None).await;
-        let final_target = Target {
-            root: H::db_root(&target_db),
-            range: non_empty_range!(start, H::bounds(&target_db).end),
+        let final_target = sync::Target {
+            root: H::ops_root(&target_db),
+            range: non_empty_range!(Location::new(new_start), H::bounds(&target_db).end),
         };
 
-        // Start sync with a source that holds the boundary response.
+        // Genesis starts with a full operation batch. A boundary proof carries one operation.
+        let first_end = start + if *start == 0 { 4 } else { 1 };
+        let tip = first_end + 4;
         let target_db = Arc::new(target_db);
         let (requested_tx, requested_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
@@ -338,9 +368,14 @@ where
             context: context.child("client"),
             db_config: H::config("delayed_boundary"),
             target: initial_target,
-            source: DelayedBoundary {
+            source: DelayedProof {
                 source: target_db.clone(),
                 gate: Mutex::new(Some((requested_tx, release_rx))),
+                pending: sync::Request::Operations {
+                    size: next_target.range.end(),
+                    start: tip,
+                    max_ops: NZU64!(4),
+                },
             },
             fetch_batch_size: NZU64!(4),
             max_outstanding_requests: NZUsize!(1),
@@ -351,12 +386,12 @@ where
         };
         let client: Engine<DbOf<H>, _> = Engine::new(config).await.unwrap();
 
-        // Hold a real boundary proof until the engine has processed the first update.
+        // Hold the first response until the engine has processed the first update.
         let client = {
             let mut step = pin!(client.step());
             select! {
                 requested = requested_rx => requested.unwrap(),
-                _ = step.as_mut() => panic!("the boundary response must remain pending"),
+                _ = step.as_mut() => panic!("the first response must remain pending"),
             }
             assert!(update_tx.send_lossy(next_target));
             match step.await.unwrap() {
@@ -365,7 +400,7 @@ where
             }
         };
 
-        // Release the boundary response requested against the first root.
+        // Release the proof requested against the first root.
         release_tx.send(()).unwrap();
         let client = match client.step().await.unwrap() {
             NextStep::Continue(client) => client,
@@ -373,16 +408,29 @@ where
         };
         assert_eq!(
             Contiguous::bounds(client.journal()).end,
-            *start + 1,
-            "the retained boundary response must apply"
+            *first_end,
+            "the retained response must apply"
         );
 
-        // The boundary is now verified and applied. Move to a later target before finishing.
+        // Fetch one batch and leave the next request outstanding.
+        //
+        // start      first reply    next batch    pending
+        //     5          [5, 6)        [6, 10)    [10, 14)
+        //     0          [0, 4)        [4,  8)    [ 8, 12)
+        let NextStep::Continue(client) = client.step().await.unwrap() else {
+            panic!("operations must remain for the final target update");
+        };
+        assert_eq!(Contiguous::bounds(client.journal()).end, *tip);
+
+        // Finish at the new root without replacing the pending request.
         assert!(update_tx.send_lossy(final_target.clone()));
         drop(update_tx);
         let synced = client.sync().await.unwrap();
-        assert_eq!(H::db_root(&synced), final_target.root);
-        assert_eq!(H::bounds(&synced), start..final_target.range.end());
+        assert_eq!(H::ops_root(&synced), final_target.root);
+        assert_eq!(
+            H::bounds(&synced),
+            final_target.range.start()..final_target.range.end()
+        );
         H::destroy(synced).await;
         H::destroy(Arc::try_unwrap(target_db).unwrap_or_else(|_| panic!("single source"))).await;
     });
@@ -440,15 +488,15 @@ where
         let target_db = H::prune(target_db, Location::new(5)).await;
         let floor = H::bounds(&target_db).start;
         assert!(*floor > 0);
-        let initial_target = Target {
-            root: H::db_root(&target_db),
+        let initial_target = sync::Target {
+            root: H::ops_root(&target_db),
             range: non_empty_range!(floor, H::bounds(&target_db).end),
         };
         let target_db =
             H::apply_ops_raising_floor(target_db, H::create_ops_seeded(10, 1), None).await;
         let next_floor = floor.checked_add(2).unwrap();
-        let next_target = Target {
-            root: H::db_root(&target_db),
+        let next_target = sync::Target {
+            root: H::ops_root(&target_db),
             range: non_empty_range!(next_floor, H::bounds(&target_db).end),
         };
 
@@ -485,7 +533,7 @@ where
         assert!(update_tx.send_lossy(next_target.clone()));
         drop(update_tx);
         let synced = client.sync().await.unwrap();
-        assert_eq!(H::db_root(&synced), next_target.root);
+        assert_eq!(H::ops_root(&synced), next_target.root);
         H::destroy(synced).await;
         H::destroy(Arc::try_unwrap(target_db).unwrap_or_else(|_| panic!("single source"))).await;
     });
@@ -500,7 +548,6 @@ pub(crate) fn test_replay_sync_single_op_range<F: Family>() {
         let fine_config = |sfx: &str| {
             let mut config = harnesses::VariableHarness::<F>::config(sfx);
             config.log.items_per_section = NZU64!(1);
-            config.merkle.items_per_blob = NZU64!(1);
             config
         };
         let source = DbOf::<harnesses::VariableHarness<F>>::init(
@@ -516,7 +563,7 @@ pub(crate) fn test_replay_sync_single_op_range<F: Family>() {
             .new_batch()
             .append(vec![1, 2, 3])
             .append(vec![4, 5, 6])
-            .merkleize(&source, None, Location::new(0))
+            .merkleize(&source)
             .await
             .unwrap();
         let source = source.apply_batch(batch).await.unwrap();
@@ -528,7 +575,9 @@ pub(crate) fn test_replay_sync_single_op_range<F: Family>() {
         let floor = source.bounds().end;
         let batch = source
             .new_batch()
-            .merkleize(&source, Some(metadata.clone()), floor)
+            .with_metadata(Some(metadata.clone()))
+            .with_inactivity_floor(floor)
+            .merkleize(&source)
             .await
             .unwrap();
         let source = source.apply_batch(batch).await.unwrap();
@@ -541,7 +590,7 @@ pub(crate) fn test_replay_sync_single_op_range<F: Family>() {
         let source = Arc::new(source);
 
         // The sync range holds only the floor commit, so one boundary response supplies all of it.
-        let client: DbOf<harnesses::VariableHarness<F>> = sync::sync(sync::engine::Config {
+        let client: DbOf<harnesses::VariableHarness<F>> = sync::sync(sync::Config {
             context: context.child("client"),
             db_config: fine_config(&format!("{suffix}-client")),
             fetch_batch_size: NZU64!(2),
@@ -576,14 +625,21 @@ pub(crate) fn test_compact_sync_root_mismatch_preserves_existing_state<
     deterministic::Runner::default().start(|mut context| async move {
         let suffix = format!("compact-keyless-root-mismatch-{}", context.next_u64());
 
-        // Seed the destination partition with durable state that a failed import must not
-        // replace.
+        // Seed the destination partition with two durable commits. When the harness can tighten
+        // the metadata limit, the client's limit rejects their metadata. A failed import must
+        // neither decode nor replace them.
         let client_cfg = H::config(&suffix);
-        let seeded = H::init(context.child("seed"), client_cfg.clone(), None).await;
-        let seeded = H::apply(seeded, &[H::value(1)], Some(H::value(1)), Location::new(0)).await;
-        let seeded = H::sync(seeded).await;
-        let original_target = H::target(&seeded);
+        let mut seeded = H::init(context.child("seed"), client_cfg.clone(), None).await;
+        let mut seeded_targets = Vec::new();
+        for i in 1u8..=2 {
+            let floor = H::inactivity_floor(&seeded);
+            seeded = H::apply(seeded, &[H::value(i)], Some(H::value(i)), floor).await;
+            seeded = H::sync(seeded).await;
+            seeded_targets.push(H::target(&seeded));
+        }
         drop(seeded);
+        let sync_cfg =
+            H::with_metadata_limit(client_cfg.clone(), 2).unwrap_or_else(|| client_cfg.clone());
 
         // Build a compact boundary response from a valid source state.
         let source = H::init_full(context.child("source"), &suffix).await;
@@ -591,9 +647,9 @@ pub(crate) fn test_compact_sync_root_mismatch_preserves_existing_state<
         let source = H::apply_full(source, &values, Some(H::value(9)), Location::new(0)).await;
         let source = H::commit_full(source).await;
         let size = H::full_bounds(&source).end;
-        let canonical_target = sync::CompactTarget {
+        let canonical_target = sync::Target {
             root: H::full_root(&source),
-            size,
+            range: non_empty_range!(size - 1, size),
         };
         let source = Arc::new(source);
         let response = fetch_compact_state(&source, canonical_target)
@@ -620,11 +676,11 @@ pub(crate) fn test_compact_sync_root_mismatch_preserves_existing_state<
                 op,
                 pinned_nodes,
             }]),
-            sync::CompactTarget {
+            sync::Target {
                 root: noncanonical_root,
-                size,
+                range: non_empty_range!(size - 1, size),
             },
-            client_cfg.clone(),
+            sync_cfg,
         ))
         .await;
         assert!(matches!(
@@ -632,9 +688,18 @@ pub(crate) fn test_compact_sync_root_mismatch_preserves_existing_state<
             Err(sync::Error::Engine(sync::EngineError::RootMismatch { .. }))
         ));
 
-        // Reopening the destination must recover the original durable state.
-        let reopened = H::init(context.child("reopen"), client_cfg, None).await;
-        assert_eq!(H::target(&reopened), original_target);
+        // Reopening the destination with its original config recovers the original durable
+        // state and the history below it.
+        let reopened = H::init(context.child("reopen"), client_cfg.clone(), None).await;
+        assert_eq!(H::target(&reopened), seeded_targets[1]);
+        drop(reopened);
+        let reopened = H::init(
+            context.child("reopen_history"),
+            client_cfg,
+            Some(seeded_targets[0].range.end()),
+        )
+        .await;
+        assert_eq!(H::target(&reopened), seeded_targets[0]);
 
         H::destroy(reopened).await;
         let source = Arc::try_unwrap(source).unwrap_or_else(|_| panic!("single source ref"));
@@ -642,41 +707,98 @@ pub(crate) fn test_compact_sync_root_mismatch_preserves_existing_state<
     });
 }
 
+/// Compact sync replaces a destination whose witnesses no longer decode under the client's
+/// codec config, here a tightened metadata limit.
+pub(crate) fn test_compact_sync_replaces_undecodable_witnesses<F: Family>() {
+    type H<G> = harnesses::CompactVariableHarness<G>;
+    deterministic::Runner::default().start(|mut context| async move {
+        let suffix = format!("compact-keyless-undecodable-{}", context.next_u64());
+
+        // Persist metadata at the original limit, then tighten it below that length.
+        let client_cfg = H::<F>::config(&suffix);
+        let seeded = H::<F>::init(context.child("seed"), client_cfg.clone(), None).await;
+        let seeded = H::<F>::apply(seeded, &[vec![1]], Some(vec![1, 2, 3]), Location::new(0)).await;
+        drop(H::<F>::sync(seeded).await);
+        let restrictive_cfg = H::<F>::with_metadata_limit(client_cfg, 2).unwrap();
+        assert!(matches!(
+            <H<F> as CompactSyncTestHarness>::Db::init(
+                context.child("reject"),
+                restrictive_cfg.clone(),
+                None
+            )
+            .await,
+            Err(qmdb::Error::Journal(crate::journal::Error::Codec(
+                commonware_codec::Error::InvalidLength(3)
+            )))
+        ));
+
+        let source = H::<F>::init_full(context.child("source"), &suffix).await;
+        let source = H::<F>::apply_full(source, &[vec![9]], Some(vec![9]), Location::new(0)).await;
+        let source = H::<F>::commit_full(source).await;
+        let target = sync::Target {
+            root: H::<F>::full_root(&source),
+            range: non_empty_range!(
+                H::<F>::full_bounds(&source).end - 1,
+                H::<F>::full_bounds(&source).end
+            ),
+        };
+        let synced: <H<F> as CompactSyncTestHarness>::Db = sync::sync(compact_engine_config(
+            context.child("client"),
+            Arc::new(source),
+            target.clone(),
+            restrictive_cfg.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(H::<F>::target(&synced), target);
+        drop(synced);
+
+        let reopened = H::<F>::init(context.child("reopen"), restrictive_cfg, None).await;
+        assert_eq!(H::<F>::target(&reopened), target);
+        H::<F>::destroy(reopened).await;
+    });
+}
+
 pub(crate) mod harnesses {
     use super::*;
-    use crate::{journal::contiguous::Mutable, qmdb::any::value::ValueEncoding};
-    use commonware_codec::{EncodeShared, Read};
+    use crate::{journal::contiguous::Mutable, qmdb::value::ValueEncoding};
+    use commonware_codec::{CodecShared, EncodeShared, Read};
     use commonware_parallel::Sequential;
     use commonware_utils::sequence::U64;
 
     type VariableDb<F> = variable::Db<F, deterministic::Context, Vec<u8>, Sha256, Sequential>;
-    type VariableOp<F> = Operation<F, crate::qmdb::any::value::VariableEncoding<Vec<u8>>>;
+    type VariableOp<F> = Operation<F, crate::qmdb::value::VariableEncoding<Vec<u8>>>;
 
     fn variable_config(
         suffix: &str,
     ) -> variable::Config<(commonware_codec::RangeCfg<usize>, ()), Sequential> {
+        variable_config_with_codec(suffix, ((0..=10000).into(), ()))
+    }
+
+    pub(super) fn variable_config_with_codec<C>(
+        suffix: &str,
+        codec_config: C,
+    ) -> variable::Config<C, Sequential> {
         const ITEMS_PER_SECTION: NonZeroU64 = NZU64!(5);
 
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         keyless::Config {
             merkle: MerkleConfig {
-                journal_partition: format!("journal-{suffix}"),
-                metadata_partition: format!("metadata-{suffix}"),
-                items_per_blob: NZU64!(11),
-                write_buffer: NZUsize!(1024),
+                partition: format!("metadata-{suffix}"),
                 replay_buffer: NZUsize!(1024),
                 strategy: Sequential,
-                page_cache: page_cache.clone(),
+                resident_height: crate::journal::authenticated::low_resident_height(),
             },
             log: crate::journal::contiguous::variable::Config {
                 partition: format!("log-{suffix}"),
                 items_per_section: ITEMS_PER_SECTION,
                 compression: None,
-                codec_config: ((0..=10000).into(), ()),
+                codec_config,
                 page_cache,
                 write_buffer: NZUsize!(1024),
                 replay_buffer: NZUsize!(1024),
             },
+            init_concurrency: NZUsize!(2),
         }
     }
 
@@ -710,7 +832,8 @@ pub(crate) mod harnesses {
                 }
             }
         }
-        let merkleized = batch.merkleize(&db, metadata, floor).await.unwrap();
+        let batch = batch.with_metadata(metadata).with_inactivity_floor(floor);
+        let merkleized = batch.merkleize(&db).await.unwrap();
         db.apply_batch(merkleized).await.unwrap()
     }
 
@@ -755,6 +878,11 @@ pub(crate) mod harnesses {
             db.destroy().await.unwrap();
         }
 
+        #[boxed]
+        async fn try_destroy(db: Self::Db) -> Result<(), qmdb::Error<Self::Family>> {
+            db.destroy().await
+        }
+
         async fn db_sync(db: Self::Db) -> Self::Db {
             db.sync().await.unwrap()
         }
@@ -764,17 +892,18 @@ pub(crate) mod harnesses {
             ops: Vec<OpOf<Self>>,
             metadata: Option<Self::Metadata>,
         ) -> Self::Db {
-            let floor = db.inactivity_floor_loc();
+            let floor = db.inactivity_floor();
             variable_apply_ops::<F>(db, ops, metadata, floor).await
         }
 
         async fn prune(db: Self::Db, loc: Location<Self::Family>) -> Self::Db {
             // Prune requires the floor to be at or beyond the prune target, so commit `loc` as
             // the floor unless the floor already exceeds it.
-            let db = if db.inactivity_floor_loc() > loc {
+            let db = if db.inactivity_floor() > loc {
                 db
             } else {
-                let merkleized = db.new_batch().merkleize(&db, None, loc).await.unwrap();
+                let batch = db.new_batch().with_inactivity_floor(loc);
+                let merkleized = batch.merkleize(&db).await.unwrap();
                 let db = db.apply_batch(merkleized).await.unwrap();
                 db.commit().await.unwrap()
             };
@@ -789,11 +918,11 @@ pub(crate) mod harnesses {
             db.sync_boundary()
         }
 
-        fn inactivity_floor_loc(db: &Self::Db) -> Location<Self::Family> {
-            db.inactivity_floor_loc()
+        fn inactivity_floor(db: &Self::Db) -> Location<Self::Family> {
+            db.inactivity_floor()
         }
 
-        fn db_root(db: &Self::Db) -> sha256::Digest {
+        fn ops_root(db: &Self::Db) -> sha256::Digest {
             db.root()
         }
 
@@ -806,11 +935,12 @@ pub(crate) mod harnesses {
             start: Location<Self::Family>,
             ops: &[OpOf<Self>],
         ) {
+            // Read the log itself, since the floor may have retired these locations from reads.
             for (loc, op) in (*start..).zip(ops) {
                 let Operation::Append(value) = op else {
                     panic!("apply_ops does not apply commit operations");
                 };
-                let got = db.get(Location::new(loc)).await.unwrap();
+                let got = db.journal.read(loc).await.unwrap().into_value();
                 assert_eq!(got.as_ref(), Some(value), "wrong value at location {loc}");
             }
         }
@@ -818,7 +948,7 @@ pub(crate) mod harnesses {
         async fn assert_ops_absent(db: &Self::Db, ops: &[OpOf<Self>]) {
             let bounds = db.bounds();
             for loc in *bounds.start..*bounds.end {
-                if let Some(value) = db.get(Location::new(loc)).await.unwrap() {
+                if let Some(value) = db.journal.read(loc).await.unwrap().into_value() {
                     assert!(
                         !ops.iter()
                             .any(|op| matches!(op, Operation::Append(v) if *v == value)),
@@ -847,20 +977,17 @@ pub(crate) mod harnesses {
         variable::CompactDb<F, deterministic::Context, Vec<u8>, Sha256, Sequential>;
     type FixedDb<F> = fixed::Db<F, deterministic::Context, U64, Sha256, Sequential>;
     type CompactFixedDb<F> = fixed::CompactDb<F, deterministic::Context, U64, Sha256, Sequential>;
-    type FullDb<F, V, C> = keyless::Keyless<F, deterministic::Context, V, C, Sha256, Sequential>;
+    type FullDb<F, V, C> = keyless::Db<F, deterministic::Context, V, C, Sha256, Sequential>;
     type CompactDb<F, V> = keyless::CompactDb<F, deterministic::Context, V, Sha256, Sequential>;
 
     fn fixed_config(suffix: &str) -> fixed::Config<Sequential> {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         keyless::Config {
             merkle: MerkleConfig {
-                journal_partition: format!("journal-{suffix}"),
-                metadata_partition: format!("metadata-{suffix}"),
-                items_per_blob: NZU64!(11),
-                write_buffer: NZUsize!(1024),
+                partition: format!("metadata-{suffix}"),
                 replay_buffer: NZUsize!(1024),
                 strategy: Sequential,
-                page_cache: page_cache.clone(),
+                resident_height: crate::journal::authenticated::low_resident_height(),
             },
             log: crate::journal::contiguous::fixed::Config {
                 partition: format!("log-{suffix}"),
@@ -869,25 +996,22 @@ pub(crate) mod harnesses {
                 write_buffer: NZUsize!(1024),
                 replay_buffer: NZUsize!(1024),
             },
+            init_concurrency: NZUsize!(2),
         }
     }
 
-    fn compact_config<C>(
-        suffix: &str,
-        commit_codec_config: C,
-    ) -> keyless::CompactConfig<C, Sequential> {
+    fn compact_config<C>(suffix: &str, codec_config: C) -> keyless::CompactConfig<C, Sequential> {
         keyless::CompactConfig {
             strategy: Sequential,
             witness: crate::journal::contiguous::variable::Config {
                 partition: format!("compact-{suffix}-witness"),
                 items_per_section: NZU64!(64),
                 compression: None,
-                codec_config: (),
+                codec_config,
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 write_buffer: NZUsize!(1024),
                 replay_buffer: NZUsize!(1024),
             },
-            commit_codec_config,
         }
     }
 
@@ -900,13 +1024,14 @@ pub(crate) mod harnesses {
     where
         F: Family,
         V: ValueEncoding,
-        Operation<F, V>: EncodeShared + Read,
+        Operation<F, V>: CodecShared,
     {
         let mut batch = db.new_batch();
         for value in values {
             batch = batch.append(value.clone());
         }
-        let batch = batch.merkleize(&db, metadata, floor).await.unwrap();
+        let batch = batch.with_metadata(metadata).with_inactivity_floor(floor);
+        let batch = batch.merkleize(&db).await.unwrap();
         db.apply_batch(batch).await.unwrap()
     }
 
@@ -926,11 +1051,12 @@ pub(crate) mod harnesses {
         for value in values {
             batch = batch.append(value.clone());
         }
-        let batch = batch.merkleize(&db, metadata, floor).await.unwrap();
+        let batch = batch.with_metadata(metadata).with_inactivity_floor(floor);
+        let batch = batch.merkleize(&db).await.unwrap();
         db.apply_batch(batch).await.unwrap()
     }
 
-    async fn compact_import<F, V>(
+    fn compact_import<F, V>(
         ctx: deterministic::Context,
         config: &keyless::CompactConfig<<Operation<F, V> as Read>::Cfg, Sequential>,
         last_commit_loc: Location<F>,
@@ -940,19 +1066,9 @@ pub(crate) mod harnesses {
     where
         F: Family,
         V: ValueEncoding,
-        Operation<F, V>: EncodeShared + Read,
+        Operation<F, V>: CodecShared,
     {
-        let journal =
-            crate::journal::contiguous::variable::Journal::init(ctx, config.witness.clone())
-                .await?;
-        CompactDb::init_from_sync(
-            config.strategy.clone(),
-            journal,
-            config.commit_codec_config.clone(),
-            last_commit_loc,
-            pinned_nodes,
-            op,
-        )
+        CompactDb::init_from_sync(ctx, config.clone(), last_commit_loc, pinned_nodes, op)
     }
 
     async fn full_last_commit_proof<F, V, C>(
@@ -967,10 +1083,9 @@ pub(crate) mod harnesses {
     {
         let hasher = qmdb::hasher::<Sha256>();
         let size = db.bounds().end;
-        let proof = db
+        let (proof, _) = db
             .journal
-            .merkle
-            .historical_proof(&hasher, size, size - 1, inactive_peaks)
+            .historical_proof(size, size - 1, NZU64!(1), inactive_peaks)
             .await
             .unwrap();
         let root = db.journal.merkle.root(&hasher, inactive_peaks).unwrap();
@@ -1031,7 +1146,7 @@ pub(crate) mod harnesses {
             pinned_nodes: Vec<sha256::Digest>,
             op: CompactOpOf<Self>,
         ) -> Result<Self::Db, qmdb::Error<F>> {
-            compact_import(ctx, config, last_commit_loc, pinned_nodes, op).await
+            compact_import(ctx, config, last_commit_loc, pinned_nodes, op)
         }
 
         async fn destroy(db: Self::Db) {
@@ -1076,7 +1191,7 @@ pub(crate) mod harnesses {
             db.root()
         }
 
-        fn target(db: &Self::Db) -> sync::CompactTarget<F, sha256::Digest> {
+        fn target(db: &Self::Db) -> sync::Target<F, sha256::Digest> {
             db.target()
         }
 
@@ -1084,8 +1199,8 @@ pub(crate) mod harnesses {
             db.size()
         }
 
-        fn inactivity_floor_loc(db: &Self::Db) -> Location<F> {
-            db.inactivity_floor_loc()
+        fn inactivity_floor(db: &Self::Db) -> Location<F> {
+            db.inactivity_floor()
         }
 
         fn metadata(db: &Self::Db) -> Option<Self::Value> {
@@ -1111,6 +1226,14 @@ pub(crate) mod harnesses {
             inactive_peaks: usize,
         ) -> (Proof<F, sha256::Digest>, sha256::Digest) {
             full_last_commit_proof(full, inactive_peaks).await
+        }
+
+        fn with_metadata_limit(
+            mut config: CompactConfigOf<Self>,
+            max_len: usize,
+        ) -> Option<CompactConfigOf<Self>> {
+            config.witness.codec_config = ((0..=max_len).into(), ());
+            Some(config)
         }
     }
 
@@ -1158,7 +1281,7 @@ pub(crate) mod harnesses {
             pinned_nodes: Vec<sha256::Digest>,
             op: CompactOpOf<Self>,
         ) -> Result<Self::Db, qmdb::Error<F>> {
-            compact_import(ctx, config, last_commit_loc, pinned_nodes, op).await
+            compact_import(ctx, config, last_commit_loc, pinned_nodes, op)
         }
 
         async fn destroy(db: Self::Db) {
@@ -1203,7 +1326,7 @@ pub(crate) mod harnesses {
             db.root()
         }
 
-        fn target(db: &Self::Db) -> sync::CompactTarget<F, sha256::Digest> {
+        fn target(db: &Self::Db) -> sync::Target<F, sha256::Digest> {
             db.target()
         }
 
@@ -1211,8 +1334,8 @@ pub(crate) mod harnesses {
             db.size()
         }
 
-        fn inactivity_floor_loc(db: &Self::Db) -> Location<F> {
-            db.inactivity_floor_loc()
+        fn inactivity_floor(db: &Self::Db) -> Location<F> {
+            db.inactivity_floor()
         }
 
         fn metadata(db: &Self::Db) -> Option<Self::Value> {
@@ -1239,6 +1362,13 @@ pub(crate) mod harnesses {
         ) -> (Proof<F, sha256::Digest>, sha256::Digest) {
             full_last_commit_proof(full, inactive_peaks).await
         }
+
+        fn with_metadata_limit(
+            _config: CompactConfigOf<Self>,
+            _max_len: usize,
+        ) -> Option<CompactConfigOf<Self>> {
+            None
+        }
     }
 
     pub(crate) type CompactVariableMmrHarness = CompactVariableHarness<mmr::Family>;
@@ -1260,9 +1390,17 @@ macro_rules! keyless_sync_tests {
             super::test_sync_full_range_with_floor_at_last_commit::<$harness>();
         }
 
+        #[rstest]
+        #[case::unchanged(5, 5)]
+        #[case::inside_journal(5, 8)]
+        #[case::at_journal_tip(5, 10)]
+        #[case::from_genesis(0, 8)]
         #[test_traced("WARN")]
-        fn test_target_updates_preserve_delayed_boundary() {
-            super::test_target_updates_preserve_delayed_boundary::<$harness>();
+        fn test_target_updates_preserve_delayed_boundary(
+            #[case] start: u64,
+            #[case] new_start: u64,
+        ) {
+            super::test_target_updates_preserve_delayed_boundary::<$harness>(start, new_start);
         }
 
         #[test_traced("WARN")]
@@ -1287,6 +1425,21 @@ macro_rules! keyless_compact_sync_tests {
     };
 }
 
+/// Emits the keyless-specific compact sync tests for `$harness`, plus those that need variable
+/// metadata.
+macro_rules! keyless_variable_compact_sync_tests {
+    ($harness:ty) => {
+        keyless_compact_sync_tests!($harness);
+
+        #[test_traced("WARN")]
+        fn test_compact_sync_replaces_undecodable_witnesses() {
+            super::test_compact_sync_replaces_undecodable_witnesses::<
+                <$harness as CompactSyncTestHarness>::Family,
+            >();
+        }
+    };
+}
+
 crate::qmdb::sync::harness::sync_tests!(
     harnesses::VariableMmrHarness,
     variable_mmr,
@@ -1300,12 +1453,12 @@ crate::qmdb::sync::harness::sync_tests!(
 crate::qmdb::sync::harness::compact_sync_tests!(
     harnesses::CompactVariableMmrHarness,
     compact_variable_mmr,
-    keyless_compact_sync_tests
+    keyless_variable_compact_sync_tests
 );
 crate::qmdb::sync::harness::compact_sync_tests!(
     harnesses::CompactVariableMmbHarness,
     compact_variable_mmb,
-    keyless_compact_sync_tests
+    keyless_variable_compact_sync_tests
 );
 crate::qmdb::sync::harness::compact_sync_tests!(
     harnesses::CompactFixedMmrHarness,
@@ -1341,27 +1494,28 @@ fn test_keyless_local_pinned_nodes_rejects_target_before_local_lower_bound() {
         let db = H::db_sync(db).await;
 
         let bounds = H::bounds(&db);
-        let local_start = bounds.start;
         let local_end = bounds.end;
-        assert!(local_start > Location::new(0));
-        let sync_root = H::db_root(&db);
+        let sync_root = H::ops_root(&db);
 
-        // Reopen the operation journal independently to probe the persisted Merkle boundary.
+        // Reopen the operation journal independently to probe the persisted Merkle boundary. It
+        // sits where the reopened journal starts, at or below the pruning boundary.
         drop(db);
         let journal = <JournalOf<H> as qmdb::sync::Journal<_>>::new(
             context.child("journal"),
             qmdb::sync::DatabaseConfig::journal_config(&config),
-            non_empty_range!(local_start, local_end),
+            non_empty_range!(bounds.start, local_end),
         )
         .await
         .unwrap();
+        let local_start = Location::new(Contiguous::bounds(&journal).start);
+        assert!(local_start > Location::new(0) && local_start <= bounds.start);
 
-        let stale_target = Target {
+        let stale_target = sync::Target {
             root: sync_root,
             range: non_empty_range!(local_start.checked_sub(1).unwrap(), local_end),
         };
         assert!(
-            <DbOf<H> as qmdb::sync::Database>::local_pinned_nodes(
+            <DbOf<H> as qmdb::sync::Hooks<_>>::local_pinned_nodes(
                 context.child("probe_stale"),
                 &config,
                 &stale_target,
@@ -1372,12 +1526,12 @@ fn test_keyless_local_pinned_nodes_rejects_target_before_local_lower_bound() {
             .is_none()
         );
 
-        let matching_target = Target {
+        let matching_target = sync::Target {
             root: sync_root,
             range: non_empty_range!(local_start, local_end),
         };
         assert!(
-            <DbOf<H> as qmdb::sync::Database>::local_pinned_nodes(
+            <DbOf<H> as qmdb::sync::Hooks<_>>::local_pinned_nodes(
                 context.child("probe_matching"),
                 &config,
                 &matching_target,
@@ -1388,5 +1542,136 @@ fn test_keyless_local_pinned_nodes_rejects_target_before_local_lower_bound() {
             .is_some()
         );
         drop(journal);
+    });
+}
+
+type ReplayDb = variable::Db<
+    mmr::Family,
+    deterministic::Context,
+    ReplayValue,
+    Sha256,
+    commonware_parallel::Sequential,
+>;
+
+async fn seed_replay(
+    context: deterministic::Context,
+    cfg: &variable::Config<Arc<AtomicUsize>, commonware_parallel::Sequential>,
+) -> ReplayDb {
+    // Retain a whole subtree and a partial chunk with no commit metadata.
+    let db = ReplayDb::init(context, cfg.clone(), None).await.unwrap();
+    let mut batch = db.new_batch();
+    for tag in 0..16 {
+        batch = batch.append(ReplayValue(tag));
+    }
+    let batch = batch.merkleize(&db).await.unwrap();
+    db.apply_batch(batch).await.unwrap().sync().await.unwrap()
+}
+
+#[rstest::rstest]
+#[commonware_macros::test_traced]
+fn restart_hashes_compressed_operations_without_decoding_values(
+    #[values(NZUsize!(1), NZUsize!(2))] tasks: NonZeroUsize,
+) {
+    deterministic::Runner::default().start(|context| async move {
+        // Start from a synced commit, so recovery has no unacknowledged values to scan.
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut cfg = harnesses::variable_config_with_codec("restart", decodes.clone());
+        cfg.log.compression = Some(1);
+        let db = seed_replay(context.child("seed"), &cfg).await;
+        let root = db.root();
+        drop(db);
+
+        // Reading a value after restart proves that the decoder is counting.
+        cfg.init_concurrency = tasks;
+        decodes.store(0, Ordering::Relaxed);
+        let db = ReplayDb::init(context.child("reopen"), cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(db.root(), root);
+        assert_eq!(decodes.load(Ordering::Relaxed), 0);
+        assert_eq!(db.get(Location::new(16)).await.unwrap().unwrap().0, 15);
+        assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[rstest::rstest]
+#[commonware_macros::test_traced]
+fn proof_decodes_only_the_requested_value(#[values(None, Some(1))] compression: Option<u8>) {
+    deterministic::Runner::default().start(|context| async move {
+        // A one-item proof at location five needs siblings from both sides of a blob boundary.
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut cfg = harnesses::variable_config_with_codec("proof", decodes.clone());
+        cfg.log.compression = compression;
+        let db = seed_replay(context.child("seed"), &cfg).await;
+        let start = Location::new(5);
+
+        // Start with an empty cache, then repeat with the pages the first proof retained.
+        cfg.log.page_cache.clear();
+        for _ in 0..2 {
+            decodes.store(0, Ordering::Relaxed);
+            let (proof, ops) = db.proof(start, NZU64!(1)).await.unwrap();
+            assert_eq!(decodes.load(Ordering::Relaxed), 1);
+            assert!(proof.verify::<Sha256, _>(start, &ops, &db.root()));
+        }
+    });
+}
+
+#[rstest::rstest]
+#[case::plain(None)]
+#[case::compressed(Some(1))]
+#[commonware_macros::test_traced]
+fn advancing_pins_hashes_the_retained_prefix_without_decoding_values(
+    #[case] compression: Option<u8>,
+) {
+    deterministic::Runner::default().start(|context| async move {
+        // One value fills the buffer before compression. The prefix crosses multiple blobs.
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut config = harnesses::variable_config_with_codec("prefix", decodes.clone());
+        config.log.replay_buffer = NZUsize!(ReplayValue::SIZE);
+        config.log.compression = compression;
+        let db = seed_replay(context.child("seed"), &config).await;
+        let target = sync::Database::target(&db);
+
+        // The next commit retires the entire prefix. Supply only its operation proof.
+        let start = target.range.end();
+        let batch = db
+            .new_batch()
+            .with_inactivity_floor(start)
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let db = db.apply_batch(batch).await.unwrap();
+        let next = sync::Database::target(&db);
+        let (reply, _) = db
+            .serve(sync::Request::Operations {
+                size: next.range.end(),
+                start,
+                max_ops: NZU64!(1),
+            })
+            .await
+            .unwrap();
+        drop(db);
+
+        // Resume at the old target and advance before completing it.
+        let (tx, rx) = ring::channel(NZUsize!(1));
+        let engine = Engine::<ReplayDb, _>::new(Config {
+            context: context.child("client"),
+            db_config: config,
+            target,
+            source: SequenceSource::new(vec![reply]),
+            fetch_batch_size: NZU64!(1),
+            max_outstanding_requests: NZUsize!(1),
+            apply_batch_size: NonZeroU64::MAX,
+            update_rx: Some(rx),
+            finish_rx: None,
+            reached_target_tx: None,
+        })
+        .await
+        .unwrap();
+        decodes.store(0, Ordering::Relaxed);
+        assert!(tx.send_lossy(next.clone()));
+        let synced = engine.sync().await.unwrap();
+        assert_eq!(sync::Database::target(&synced), next);
+        assert_eq!(decodes.load(Ordering::Relaxed), 0);
     });
 }

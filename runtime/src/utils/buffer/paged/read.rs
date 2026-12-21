@@ -58,10 +58,8 @@ impl Inflight {
 /// buffer, each rounded up to whole pages, so they exceed it by less than one page each.
 ///
 /// The decoder's position advances only after a batch passes checksum validation, so a corrupt
-/// page fails the fill that reaches it and no later page is yielded. When the batch at that
-/// position is missing from the queue or its read failed, the queue is discarded and the batch
-/// is read on demand. A failed or dropped fill therefore costs the reads ahead of it and nothing
-/// else.
+/// page or a failed read fails the fill that reaches it. If the worker that started a read
+/// closes, the decoder requests that batch again on its current worker.
 pub(super) struct PageReader<B: Blob> {
     /// The underlying blob to read from.
     blob: Arc<B>,
@@ -73,6 +71,11 @@ pub(super) struct PageReader<B: Blob> {
     physical_blob_size: u64,
     /// The size of the blob.
     logical_blob_size: u64,
+    /// The logical offset the replay ends at. No byte at or past it is yielded.
+    logical_end: u64,
+    /// The physical offset reads stop at: the end of the stored page that holds the last byte
+    /// before `logical_end`, or of the last stored page when `logical_end` lies past them.
+    physical_end: u64,
     /// Immutable logical bytes of the final partial page.
     partial_page: Option<Bytes>,
     /// Next page index to hand to the decoder.
@@ -133,6 +136,8 @@ impl<B: Blob> PageReader<B> {
             page_size,
             physical_blob_size,
             logical_blob_size,
+            logical_end: logical_blob_size,
+            physical_end: physical_blob_size,
             partial_page: partial_page.map(Bytes::from),
             blob_page: 0,
             batch_pages: buffer_pages.div_ceil(MAX_READ_AHEAD + 1),
@@ -141,14 +146,22 @@ impl<B: Blob> PageReader<B> {
         }
     }
 
-    /// Position the reader at `page`, discarding the batches read ahead.
-    fn seek_to_page(&mut self, page: u64) {
+    /// Position the reader at `page` and end the replay at the logical offset `end`, discarding
+    /// the batches read ahead.
+    fn seek_to_page(&mut self, page: u64, end: u64) {
+        let page_size: u64 = Widen::widen(self.page_size);
+        let physical_page_size: u64 = Widen::widen(self.physical_page_size);
         self.blob_page = page;
+        self.logical_end = end;
+        self.physical_end = end
+            .div_ceil(page_size)
+            .saturating_mul(physical_page_size)
+            .min(self.physical_blob_size);
         self.inflight.clear();
     }
 
     /// Start batches after the queued ones, or after `consumed_end` when none is queued, until
-    /// [`MAX_READ_AHEAD`] are in flight or the blob ends.
+    /// [`MAX_READ_AHEAD`] are in flight or the replay ends.
     async fn top_up(&mut self, consumed_end: u64) -> Result<(), Error> {
         let mut next = self.inflight.back().map_or(consumed_end, Inflight::end);
         while self.inflight.len() < MAX_READ_AHEAD {
@@ -162,16 +175,16 @@ impl<B: Blob> PageReader<B> {
     }
 
     /// Start a read of up to `batch_pages` consecutive physical pages from `first_page`, or
-    /// `None` when no stored page remains there.
+    /// `None` when no stored page of the replay remains there.
     async fn start_batch(&self, first_page: u64) -> Result<Option<Inflight>, Error> {
         let physical_page_size: u64 = Widen::widen(self.physical_page_size);
         let start = first_page
             .checked_mul(physical_page_size)
             .ok_or(Error::OffsetOverflow)?;
-        if start >= self.physical_blob_size {
+        if start >= self.physical_end {
             return Ok(None);
         }
-        let pages = ((self.physical_blob_size - start) / physical_page_size)
+        let pages = ((self.physical_end - start) / physical_page_size)
             .min(Widen::widen(self.batch_pages)) as usize;
         let len = pages * self.physical_page_size;
 
@@ -205,13 +218,9 @@ impl<B: Blob> PageReader<B> {
         self.page_size
     }
 
-    /// Read the batch at the decoder's position, taking the one read ahead for it when its read
-    /// lands and reading on demand otherwise.
-    ///
-    /// A batch read ahead whose read failed, or a queue that does not start at the decoder's
-    /// position, is discarded before the demand read is started and the queue topped up again.
-    /// The read ahead may have failed because whoever started it is gone, and nothing queued may
-    /// stand between the decoder and the bytes it needs.
+    /// Read the batch at the decoder's position. A speculative read can outlive its worker
+    /// when a replay moves between tasks. Replace only that read so later results, including
+    /// failures, still reach the decoder in order.
     async fn read_batch(&mut self) -> Result<(usize, IoBufsMut), Error> {
         if let Some(batch) = self
             .inflight
@@ -219,12 +228,16 @@ impl<B: Blob> PageReader<B> {
         {
             let pages = batch.pages;
             self.top_up(batch.end()).await?;
-            if let Ok(bufs) = batch.wait().await {
-                return Ok((pages, bufs));
+            match batch.wait().await {
+                Ok(bufs) => return Ok((pages, bufs)),
+                Err(error) if !error.is_closed_or_aborted() => return Err(error),
+                Err(_) => {}
             }
+        } else {
+            // A dropped or failed fill left a gap. Release its successors before restarting.
+            self.inflight.clear();
         }
 
-        self.inflight.clear();
         let batch = self
             .start_batch(self.blob_page)
             .await?
@@ -244,11 +257,16 @@ impl<B: Blob> PageReader<B> {
             Some(o) => o,
             None => return Err(Error::OffsetOverflow),
         };
+        // The frozen partial page follows the stored pages. It holds bytes of the replay only
+        // when the replay ends past them.
+        let page_size: u64 = Widen::widen(self.page_size);
+        let stored = self.blob_page.saturating_mul(page_size);
         if start_offset == self.physical_blob_size
+            && self.logical_end > stored
             && let Some(partial_page) = &self.partial_page
         {
             self.blob_page += 1;
-            let len = partial_page.len();
+            let len = partial_page.len().min((self.logical_end - stored) as usize);
             return Ok(Some((
                 BufferState {
                     buffer: partial_page.clone(),
@@ -258,7 +276,7 @@ impl<B: Blob> PageReader<B> {
                 len,
             )));
         }
-        if start_offset >= self.physical_blob_size {
+        if start_offset >= self.physical_end {
             return Ok(None); // No more data
         }
 
@@ -292,6 +310,14 @@ impl<B: Blob> PageReader<B> {
             last_len = self.page_size;
         }
         self.blob_page += Widen::widen(pages_to_read);
+
+        // A replay that ends inside the batch's last page yields only the bytes before its end.
+        let past_end = self
+            .blob_page
+            .saturating_mul(page_size)
+            .saturating_sub(self.logical_end) as usize;
+        total_logical -= past_end;
+        last_len -= past_end;
 
         let state = BufferState {
             buffer: physical_buf,
@@ -483,7 +509,7 @@ pub struct Replay<B: Blob> {
     reader: PageReader<B>,
     /// Sync buffering component.
     buffer: ReplayBuf,
-    /// Whether the blob has been fully read.
+    /// Whether the replay has read up to its end.
     exhausted: bool,
 }
 
@@ -504,7 +530,8 @@ impl<B: Blob> Replay<B> {
         self.reader.blob_size()
     }
 
-    /// Returns true if the reader has been exhausted (no more pages to read).
+    /// Returns true if the replay has read up to its end: the end of the blob, or of the range
+    /// given to [Self::seek_to_range].
     ///
     /// When exhausted, the buffer may still contain data that hasn't been consumed.
     /// Callers should check `remaining()` to see if there's data left to process.
@@ -516,7 +543,7 @@ impl<B: Blob> Replay<B> {
     ///
     /// This method fills the buffer from the blob until either:
     /// - At least `n` bytes are available (returns `Ok(true)`)
-    /// - The blob is exhausted with fewer than `n` bytes (returns `Ok(false)`)
+    /// - The replay is exhausted with fewer than `n` bytes (returns `Ok(false)`)
     /// - A read error occurs (returns `Err`)
     ///
     /// When `Ok(false)` is returned, callers should still attempt to process
@@ -536,20 +563,34 @@ impl<B: Blob> Replay<B> {
         Ok(self.buffer.remaining >= n)
     }
 
-    /// Seeks to `offset` in the blob, returning `Err(BlobInsufficientLength)` if `offset` exceeds
-    /// the blob size.
+    /// Seeks to `offset` in the blob and replays from there to the end of the blob, returning
+    /// `Err(BlobInsufficientLength)` if `offset` exceeds the blob size.
     pub fn seek_to(&mut self, offset: u64) -> Result<(), Error> {
-        if offset > self.reader.blob_size() {
+        self.seek_to_range(offset..self.reader.blob_size())
+    }
+
+    /// Seeks to `range.start` and ends the replay at `range.end`.
+    ///
+    /// No byte at or past the end is yielded, and no page past the one that holds the last byte
+    /// before it is read. Reads are of whole pages, so a replay of part of a blob reads the pages
+    /// that hold that part and none after them. An empty range, including one whose start is past
+    /// its end, yields nothing and reads nothing.
+    ///
+    /// Returns `Err(BlobInsufficientLength)` if the range extends past the blob.
+    pub fn seek_to_range(&mut self, range: Range<u64>) -> Result<(), Error> {
+        let blob_size = self.reader.blob_size();
+        if range.start > blob_size || range.end > blob_size {
             return Err(Error::BlobInsufficientLength);
         }
 
+        // An empty range has nothing to read, not even the page its position falls in.
         self.buffer.clear();
-        self.exhausted = false;
+        self.exhausted = range.start >= range.end;
 
         let page_size = self.reader.page_size as u64;
-        self.reader.seek_to_page(offset / page_size);
+        self.reader.seek_to_page(range.start / page_size, range.end);
         self.buffer.current_page = 0;
-        self.buffer.offset_in_page = (offset % page_size) as usize;
+        self.buffer.offset_in_page = (range.start % page_size) as usize;
 
         Ok(())
     }
@@ -593,6 +634,7 @@ mod tests {
     use commonware_utils::{NZU16, NZUsize, channel::oneshot, sync::Mutex};
     use futures::task::noop_waker_ref;
     use std::{
+        collections::BTreeMap,
         sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll},
     };
@@ -615,8 +657,8 @@ mod tests {
         /// Serve started reads only while holding one of these permits, in request order, and
         /// fail the first read at offset 0. The counter records the attempts at that offset.
         admission: Option<(Arc<tokio::sync::Semaphore>, Arc<AtomicUsize>)>,
-        /// Fail the first read at this offset only. The counter records the attempts there.
-        fail_once: Option<(u64, Arc<AtomicUsize>)>,
+        /// Error to return on the first read at each listed offset.
+        fail_once: Mutex<BTreeMap<u64, Error>>,
     }
 
     /// The offset of a read held by a [GroupingBlob] and the release that completes it.
@@ -668,15 +710,8 @@ mod tests {
 
         fn record(&self, many: bool, ranges: &[(u64, usize)]) -> Result<(), Error> {
             self.calls.lock().push((many, ranges.to_vec()));
-            if self
-                .reads
-                .fail_once
-                .as_ref()
-                .is_some_and(|(offset, attempts)| {
-                    ranges[0].0 == *offset && attempts.fetch_add(1, Ordering::SeqCst) == 0
-                })
-            {
-                return Err(Error::ReadFailed);
+            if let Some(error) = self.reads.fail_once.lock().remove(&ranges[0].0) {
+                return Err(error);
             }
             if self
                 .reads
@@ -881,12 +916,16 @@ mod tests {
         assert_sync::<Replay<<deterministic::Context as crate::Storage>::Blob>>();
     }
 
-    /// A read ahead that fails is read again on demand, so the replay sees every byte.
-    #[test]
-    fn test_failed_read_ahead_is_read_again_on_demand() {
+    /// If the worker stopped, the current fill retries the batch. A read failure reaches
+    /// the caller first, so only the next fill retries it.
+    #[rstest::rstest]
+    #[case::failed(Error::ReadFailed, true)]
+    #[case::closed(Error::Closed, false)]
+    #[case::aborted(Error::Aborted, false)]
+    fn test_failed_read_ahead(#[case] error: Error, #[case] fails: bool) {
         deterministic::Runner::default().start(|context| async move {
             let reads = Reads {
-                fail_once: Some((PIPE_BATCH_BYTES as u64, Arc::new(AtomicUsize::new(0)))),
+                fail_once: Mutex::new([(PIPE_BATCH_BYTES as u64, error)].into()),
                 ..Reads::default()
             };
             let (sealed, calls, data, _) =
@@ -895,6 +934,10 @@ mod tests {
                 .replay(NZUsize!(PIPE_BUFFER_BYTES), ReadOptions::default())
                 .unwrap();
             take(&mut replay, &data[..PIPE_BATCH_LOGICAL]).await;
+            if fails {
+                let result = replay.ensure(1).await;
+                assert!(matches!(result, Err(Error::ReadFailed)), "{result:?}");
+            }
             take(&mut replay, &data[PIPE_BATCH_LOGICAL..]).await;
             assert!(!replay.ensure(1).await.unwrap());
             assert_eq!(
@@ -905,6 +948,29 @@ mod tests {
                     .count(),
                 2
             );
+        });
+    }
+
+    /// A closed read ahead must not discard a failure already returned for the next batch.
+    #[test]
+    fn test_closed_read_ahead_keeps_later_failure() {
+        deterministic::Runner::default().start(|context| async move {
+            let batch = PIPE_BATCH_BYTES as u64;
+            let reads = Reads {
+                fail_once: Mutex::new(
+                    [(batch, Error::Closed), (2 * batch, Error::ReadFailed)].into(),
+                ),
+                ..Reads::default()
+            };
+            let (sealed, _, data, _) = piped_blob(&context, b"closed-before-failure", reads).await;
+            let mut replay = sealed
+                .replay(NZUsize!(PIPE_BUFFER_BYTES), ReadOptions::default())
+                .unwrap();
+
+            // Both reads have finished. A fresh read of either range would succeed.
+            take(&mut replay, &data[..PIPE_BATCH_LOGICAL]).await;
+            let result = replay.ensure(PIPE_BATCH_LOGICAL + 1).await;
+            assert!(matches!(result, Err(Error::ReadFailed)), "{result:?}");
         });
     }
 
@@ -1084,6 +1150,136 @@ mod tests {
     }
 
     #[test_traced]
+    fn test_ranged_seek_reads_no_page_past_its_end() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (sealed, calls, data, _) = piped_blob(&context, b"range", Reads::default()).await;
+            let mut replay = sealed
+                .replay(NZUsize!(PIPE_BUFFER_BYTES), ReadOptions::default())
+                .unwrap();
+            let page = |index: usize| (index * PIPE_PHYSICAL_PAGE) as u64;
+
+            // A range from inside the second page to inside the first page of the next batch
+            // reads one batch and that one page. A replay to the end of the blob would have
+            // started every batch the buffer holds.
+            let (start, end) = (64 + 36, PIPE_BATCH_LOGICAL + 64 + 6);
+            replay.seek_to_range(start as u64..end as u64).unwrap();
+            take(&mut replay, &data[start..end]).await;
+            assert!(!replay.ensure(1).await.unwrap());
+            assert!(replay.is_exhausted());
+            assert_eq!(
+                *calls.lock(),
+                vec![
+                    (true, vec![(page(1), PIPE_BATCH_BYTES)]),
+                    (true, vec![(page(1 + PIPE_BATCH_PAGES), PIPE_PHYSICAL_PAGE)]),
+                ]
+            );
+
+            // A range of exactly one page reads that page.
+            calls.lock().clear();
+            replay.seek_to_range(64..128).unwrap();
+            take(&mut replay, &data[64..128]).await;
+            assert!(!replay.ensure(1).await.unwrap());
+            assert_eq!(
+                *calls.lock(),
+                vec![(true, vec![(page(1), PIPE_PHYSICAL_PAGE)])]
+            );
+
+            // A range that ends inside the frozen partial page reads the last stored page and
+            // yields only the bytes of the partial page before its end.
+            calls.lock().clear();
+            let stored = PIPE_BLOB_BATCHES * PIPE_BATCH_PAGES;
+            let (start, end) = (PIPE_BLOB_BYTES - 30, PIPE_BLOB_BYTES - 4);
+            replay.seek_to_range(start as u64..end as u64).unwrap();
+            take(&mut replay, &data[start..end]).await;
+            assert!(!replay.ensure(1).await.unwrap());
+            assert_eq!(
+                *calls.lock(),
+                vec![(true, vec![(page(stored - 1), PIPE_PHYSICAL_PAGE)])]
+            );
+
+            // An empty range reads and yields nothing.
+            calls.lock().clear();
+            replay.seek_to_range(200..200).unwrap();
+            assert!(!replay.ensure(1).await.unwrap());
+            assert_eq!(replay.remaining(), 0);
+            assert!(calls.lock().is_empty());
+
+            // A range may not extend past the blob.
+            let size = PIPE_BLOB_BYTES as u64;
+            assert!(matches!(
+                replay.seek_to_range(0..size + 1),
+                Err(Error::BlobInsufficientLength)
+            ));
+            assert!(matches!(
+                replay.seek_to_range(size + 1..size + 1),
+                Err(Error::BlobInsufficientLength)
+            ));
+
+            // A plain seek replays to the end of the blob again.
+            let offset = PIPE_BLOB_BYTES - PIPE_BATCH_LOGICAL - 3;
+            replay.seek_to(offset as u64).unwrap();
+            take(&mut replay, &data[offset..]).await;
+            assert!(!replay.ensure(1).await.unwrap());
+        });
+    }
+
+    /// Every range of a blob that ends in a partial page yields exactly its bytes, reads each
+    /// stored page that holds them once and no other page, and then reports the replay
+    /// exhausted. This covers ranges that end inside or at the end of the last stored page,
+    /// where the partial page that follows holds none of the range.
+    #[test_traced]
+    fn test_every_ranged_seek_of_a_small_blob() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Pages of 16 bytes and batches of two of them, over four stored pages and a partial
+            // page of 5 bytes held in memory.
+            const PAGE: usize = 16;
+            const PHYSICAL: usize = PAGE + Checksum::SIZE;
+            const STORED: usize = 4 * PAGE;
+            const LEN: usize = STORED + 5;
+            let (sealed, calls, data, _) = recorded_blob(
+                &context,
+                b"every-range",
+                NZU16!(16),
+                8 * PHYSICAL,
+                LEN,
+                Reads::default(),
+            )
+            .await;
+            let mut replay = sealed
+                .replay(NZUsize!(8 * PHYSICAL), ReadOptions::default())
+                .unwrap();
+
+            for start in 0..=LEN {
+                for end in start..=LEN {
+                    calls.lock().clear();
+                    replay.seek_to_range(start as u64..end as u64).unwrap();
+                    take(&mut replay, &data[start..end]).await;
+                    assert!(!replay.ensure(1).await.unwrap(), "range {start}..{end}");
+                    assert!(replay.is_exhausted(), "range {start}..{end}");
+
+                    let read: Vec<usize> = calls
+                        .lock()
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.clone())
+                        .flat_map(|(offset, len)| {
+                            let first = offset as usize / PHYSICAL;
+                            first..first + len / PHYSICAL
+                        })
+                        .collect();
+                    let expected: Vec<usize> = if start < end {
+                        (start / PAGE..end.min(STORED).div_ceil(PAGE)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(read, expected, "range {start}..{end}");
+                }
+            }
+        });
+    }
+
+    #[test_traced]
     fn test_failed_fill_reads_the_same_batch_again() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1098,14 +1294,12 @@ mod tests {
                 .unwrap();
             take(&mut replay, &data[..PIPE_BATCH_LOGICAL]).await;
 
-            // A failed speculative read is reissued on demand. Persistent errors leave the
-            // decoder's position unchanged for a subsequent fill.
+            // Neither failure advances the decoder past the unread batch.
             for _ in 0..2 {
                 assert!(matches!(replay.ensure(1).await, Err(Error::ReadFailed)));
             }
             let ahead = MAX_READ_AHEAD;
             let mut expected = piped_calls(0..ahead + 2);
-            expected.extend(piped_calls(1..ahead + 2));
             expected.extend(piped_calls(1..ahead + 2));
             assert_eq!(*calls.lock(), expected);
         });

@@ -4,12 +4,14 @@ use super::mocks::{TestBlock, TestScheme, TestVariant, digested};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Heightable as _, Reporter,
-    marshal::{
-        self, Update,
-        core::{Actor as MarshalActor, Floor, Mailbox as MarshalMailbox},
-        resolver::handler,
+    simplex::{
+        marshal::{
+            self, Update,
+            core::{Actor as MarshalActor, Floor, Mailbox as MarshalMailbox},
+            resolver::handler,
+        },
+        types::{Finalization, Finalize, Proposal},
     },
-    simplex::types::{Finalization, Finalize, Proposal},
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{
@@ -20,18 +22,22 @@ use commonware_cryptography::{
 };
 use commonware_parallel::Sequential;
 use commonware_resolver::{Fetch, Resolver, TargetedResolver};
-use commonware_runtime::{Handle, Supervisor as _, buffer::paged::CacheRef, deterministic};
+use commonware_runtime::{
+    Clock, Handle, Metrics, Spawner, Storage, Supervisor as _, buffer::paged::CacheRef,
+    deterministic,
+};
 use commonware_storage::{
     archive::{Archive as _, immutable, prunable},
     translator::TwoCap,
 };
 use commonware_utils::{
-    NZU16, NZU64, NZUsize,
+    NZU8, NZU16, NZU32, NZU64, NZUsize,
     acknowledgement::{Acknowledgement as _, Exact},
     non_empty,
     sync::Mutex,
     vec::NonEmptyVec,
 };
+use rand_core::CryptoRng;
 use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc};
 
 /// Acknowledges reports immediately or retains their receipts for ordered release.
@@ -103,7 +109,7 @@ impl Resolver for IgnoreResolver {
         Feedback::Ok
     }
 
-    fn fetch_all<F>(&mut self, _keys: Vec<F>) -> Feedback
+    fn fetch_all<F>(&mut self, _keys: impl IntoIterator<Item = F>) -> Feedback
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
     {
@@ -119,17 +125,20 @@ impl Resolver for IgnoreResolver {
 }
 
 impl TargetedResolver for IgnoreResolver {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
 
     fn fetch_targeted(
         &mut self,
         _fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-        _targets: NonEmptyVec<Self::PublicKey>,
+        _targets: NonEmptyVec<Self::Name>,
     ) -> Feedback {
         Feedback::Ok
     }
 
-    fn fetch_all_targeted<F>(&mut self, _keys: Vec<(F, NonEmptyVec<Self::PublicKey>)>) -> Feedback
+    fn fetch_all_targeted<F>(
+        &mut self,
+        _keys: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
+    ) -> Feedback
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
     {
@@ -166,8 +175,8 @@ fn archive_config(page_cache: CacheRef, partition: &str) -> immutable::Config<()
         metadata_partition: format!("{partition}-metadata"),
         freezer_table_partition: format!("{partition}-freezer-table"),
         freezer_table_initial_size: 4,
-        freezer_table_resize_frequency: 2,
-        freezer_table_resize_chunk_size: 2,
+        freezer_table_resize_frequency: NZU8!(2),
+        freezer_table_resize_chunk_size: NZU32!(2),
         freezer_key_partition: format!("{partition}-freezer-key"),
         freezer_key_page_cache: page_cache,
         freezer_value_partition: format!("{partition}-freezer-value"),
@@ -209,7 +218,7 @@ pub(crate) struct MarshalFixture {
 }
 
 impl MarshalFixture {
-    /// Aborts a started fixture and waits for it to release its durable storage.
+    /// Aborts and joins the fixture's marshal actor.
     pub(crate) async fn abort(self) {
         let guards = self
             .guards
@@ -227,14 +236,17 @@ impl MarshalFixture {
 /// block and a resolver that ignores every fetch, so `get_finalization` serves the seeded
 /// finalization without any peer fetching. Otherwise the actor is returned unstarted
 /// inside [`MarshalFixture::guards`].
-pub(crate) async fn marshal_fixture(
-    context: deterministic::Context,
+pub(crate) async fn marshal_fixture<E>(
+    context: E,
     prefix: &str,
     scheme: TestScheme,
     seed: Option<(&TestBlock, Finalization<TestScheme, Sha256Digest>)>,
     max_pending_acks: NonZeroUsize,
     start: bool,
-) -> MarshalFixture {
+) -> MarshalFixture
+where
+    E: CryptoRng + Spawner + Metrics + Clock + Storage,
+{
     marshal_fixture_inner(
         context,
         prefix,
@@ -269,6 +281,33 @@ pub(crate) async fn marshal_fixture_with_finalized_block(
             floor: None,
             max_pending_acks,
             reporter: start.then(|| FixtureReporter::new(true)),
+        },
+    )
+    .await
+}
+
+/// Initializes a started marshal actor whose finalized-block archive is pre-seeded with `block`
+/// and whose finalization archive holds only `finalization`, stored under `successor`. Neither
+/// archive holds `successor` itself, so marshal delivers `block` under a higher finalization
+/// without one of its own.
+pub(crate) async fn marshal_fixture_with_covered_block(
+    context: deterministic::Context,
+    prefix: &str,
+    scheme: TestScheme,
+    block: &TestBlock,
+    (successor, finalization): (&TestBlock, Finalization<TestScheme, Sha256Digest>),
+    max_pending_acks: NonZeroUsize,
+) -> MarshalFixture {
+    marshal_fixture_inner(
+        context,
+        prefix,
+        scheme,
+        Options {
+            seed: Some((successor, finalization)),
+            block: Some(block),
+            floor: None,
+            max_pending_acks,
+            reporter: Some(FixtureReporter::new(true)),
         },
     )
     .await
@@ -338,22 +377,74 @@ pub(crate) async fn prunable_marshal_fixture(
     max_pending_acks: NonZeroUsize,
     acknowledge: bool,
 ) -> MarshalFixture {
+    prunable_marshal_fixture_with_reporter(
+        context,
+        prefix,
+        scheme,
+        block,
+        floor,
+        max_pending_acks,
+        FixtureReporter::new(acknowledge),
+    )
+    .await
+}
+
+/// Starts a prunable marshal whose acknowledgements the caller can release in order.
+pub(crate) async fn prunable_marshal_fixture_with_reporter(
+    context: deterministic::Context,
+    prefix: &str,
+    scheme: TestScheme,
+    block: Option<&TestBlock>,
+    floor: Option<Finalization<TestScheme, Sha256Digest>>,
+    max_pending_acks: NonZeroUsize,
+    reporter: FixtureReporter,
+) -> MarshalFixture {
     let options = Options {
         seed: None,
         block,
         floor,
         max_pending_acks,
-        reporter: Some(FixtureReporter::new(acknowledge)),
+        reporter: Some(reporter),
     };
+    let storage = context.child("archives");
+    prunable_fixture(context, storage, prefix, scheme, options).await
+}
+
+/// Starts a fresh floor with a separate worker for its two finalized stores.
+pub(crate) async fn pending_floor_fixture(
+    context: deterministic::Context,
+    storage: impl commonware_storage::Context,
+    prefix: &str,
+    scheme: TestScheme,
+    floor: Finalization<TestScheme, Sha256Digest>,
+) -> MarshalFixture {
+    let options = Options {
+        seed: None,
+        block: None,
+        floor: Some(floor),
+        max_pending_acks: NZUsize!(1),
+        reporter: Some(FixtureReporter::new(false)),
+    };
+    prunable_fixture(context, storage, prefix, scheme, options).await
+}
+
+/// Opens both archives on `storage` while marshal keeps its own runtime.
+async fn prunable_fixture(
+    context: deterministic::Context,
+    storage: impl commonware_storage::Context,
+    prefix: &str,
+    scheme: TestScheme,
+    options: Options<'_, FixtureReporter>,
+) -> MarshalFixture {
     let page_cache = CacheRef::new(NZU16!(1024), NZUsize!(8));
     let finalizations_by_height = prunable::Archive::init(
-        context.child("finalizations_by_height"),
+        storage.child("finalizations_by_height"),
         prunable_archive_config(page_cache.clone(), &format!("{prefix}-finalizations")),
     )
     .await
     .expect("failed to initialize finalizations archive");
     let mut finalized_blocks = prunable::Archive::init(
-        context.child("finalized_blocks"),
+        storage.child("finalized_blocks"),
         prunable_archive_config(page_cache.clone(), &format!("{prefix}-blocks")),
     )
     .await
@@ -384,13 +475,14 @@ pub(crate) async fn prunable_marshal_fixture(
     .await
 }
 
-async fn marshal_fixture_inner<R>(
-    context: deterministic::Context,
+async fn marshal_fixture_inner<E, R>(
+    context: E,
     prefix: &str,
     scheme: TestScheme,
     mut options: Options<'_, R>,
 ) -> MarshalFixture
 where
+    E: CryptoRng + Spawner + Metrics + Clock + Storage,
     R: Reporter<Activity = Update<TestBlock>>,
 {
     let page_cache = CacheRef::new(NZU16!(1024), NZUsize!(8));
@@ -441,8 +533,8 @@ where
     .await
 }
 
-async fn start_marshal_fixture<FC, FB, R>(
-    context: deterministic::Context,
+async fn start_marshal_fixture<E, FC, FB, R>(
+    context: E,
     prefix: &str,
     scheme: TestScheme,
     options: Options<'_, R>,
@@ -451,10 +543,11 @@ async fn start_marshal_fixture<FC, FB, R>(
     finalized_blocks: FB,
 ) -> MarshalFixture
 where
+    E: CryptoRng + Spawner + Metrics + Clock + Storage,
     FC: marshal::store::Certificates<
             BlockDigest = Sha256Digest,
             Commitment = Sha256Digest,
-            Scheme = TestScheme,
+            Verifier = TestScheme,
         >,
     FB: marshal::store::Blocks<Block = Arc<TestBlock>>,
     R: Reporter<Activity = Update<TestBlock>>,

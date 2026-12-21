@@ -1,6 +1,10 @@
 use super::common::MockValidatorState;
-use crate::simulate::{processed::ProcessedHeight, property::Property, tracker::ProgressTracker};
-use commonware_consensus::marshal::core::Variant;
+use crate::simulate::{
+    exit::{ExitCondition, ProcessedHeightAtLeast},
+    property::Property,
+    tracker::ProgressTracker,
+};
+use commonware_consensus::simplex::marshal::core::Variant;
 use commonware_cryptography::{Digestible, ed25519, sha256};
 use std::{future::Future, pin::Pin};
 
@@ -11,8 +15,34 @@ pub(crate) struct BlockAgreementAtHeight {
 }
 
 impl BlockAgreementAtHeight {
-    pub fn new(height: u64) -> Self {
+    pub const fn new(height: u64) -> Self {
         Self { height }
+    }
+
+    /// A missing block can become available as validators catch up. A conflict is final.
+    async fn agrees<V>(&self, states: &[&MockValidatorState<V>]) -> Result<bool, String>
+    where
+        V: Variant,
+        V::ApplicationBlock: Digestible<Digest = sha256::Digest>,
+    {
+        let mut expected = None;
+        let mut complete = true;
+        for state in states {
+            let Some(digest) = state.digest_at_height(self.height).await else {
+                complete = false;
+                continue;
+            };
+            if let Some(previous) = expected
+                && digest != previous
+            {
+                return Err(format!(
+                    "digest disagreement at finalized height {}",
+                    self.height
+                ));
+            }
+            expected = Some(digest);
+        }
+        Ok(complete)
     }
 }
 
@@ -32,26 +62,12 @@ where
         states: &'a [&'a MockValidatorState<V>],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let mut expected = None;
-            for state in states {
-                let Some(digest) = state.digest_at_height(self.height).await else {
-                    return Err(format!(
-                        "missing finalized digest at height {} on at least one validator",
-                        self.height
-                    ));
-                };
-                if let Some(previous) = expected {
-                    if digest != previous {
-                        return Err(format!(
-                            "digest disagreement at finalized height {}",
-                            self.height
-                        ));
-                    }
-                } else {
-                    expected = Some(digest);
-                }
+            if !self.agrees(states).await? {
+                return Err(format!(
+                    "missing finalized digest at height {} on at least one validator",
+                    self.height
+                ));
             }
-
             Ok(())
         })
     }
@@ -114,13 +130,10 @@ where
     }
 }
 
-/// Post-run property: every active validator pruned QMDB operation history.
+/// Check how far each active validator advanced its live QMDB pruning boundary.
 ///
-/// Asserts that each validator's database set no longer retains operations from
-/// the start of the log (its oldest retained location advanced past
-/// `min_oldest_retained`). This proves pruning actually ran through the live
-/// actor (the deferred `Step::Prune` path discards durable operations), not
-/// merely that it was configured.
+/// Round down to the start of the containing blob. An advance within the first blob
+/// alone cannot satisfy a positive `min_oldest_retained`.
 #[derive(Clone, Copy)]
 pub(crate) struct QmdbPruned {
     min_oldest_retained: u64,
@@ -151,11 +164,13 @@ where
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             for (index, state) in states.iter().enumerate() {
-                let oldest_retained = state.oldest_retained().await;
+                let Some(oldest_retained) = state.oldest_retained() else {
+                    return Err(format!("validator {index} has published no snapshots"));
+                };
                 if oldest_retained < self.min_oldest_retained {
                     return Err(format!(
-                        "validator {index} retains operations from location {oldest_retained}; \
-                         expected pruning past {}",
+                        "validator {index} has a rounded prune boundary of {oldest_retained}, \
+                         expected at least {}",
                         self.min_oldest_retained
                     ));
                 }
@@ -166,11 +181,12 @@ where
     }
 }
 
-/// Post-run property: at least one node used state sync and then advanced further.
+/// Wait for every validator to process the minimum height and agree on a block
+/// the joiner applied at or above it after database handoff.
 #[derive(Clone, Copy)]
-pub(crate) struct LateJoinerStateSyncHandoff;
+pub(super) struct LateJoinerStateSyncHandoff(pub(super) u64);
 
-impl<V> Property<ed25519::PublicKey, MockValidatorState<V>> for LateJoinerStateSyncHandoff
+impl<V> ExitCondition<ed25519::PublicKey, MockValidatorState<V>> for LateJoinerStateSyncHandoff
 where
     V: Variant,
     V::ApplicationBlock: Digestible<Digest = sha256::Digest>,
@@ -180,26 +196,34 @@ where
         "late_joiner_state_sync_handoff"
     }
 
-    fn check<'a>(
+    fn requires_polling(&self) -> bool {
+        true
+    }
+
+    fn reached<'a>(
         &'a self,
-        _tracker: &'a ProgressTracker<ed25519::PublicKey>,
+        tracker: &'a ProgressTracker<ed25519::PublicKey>,
         states: &'a [&'a MockValidatorState<V>],
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        target_count: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
         Box::pin(async move {
-            for state in states {
-                let Some(sync_height) = state.state_sync_height() else {
-                    continue;
-                };
-                let processed_height = state.processed_height().await;
-                if processed_height > sync_height {
-                    return Ok(());
-                }
+            // Marshal can acknowledge a recorded target before the databases reach it.
+            if !ProcessedHeightAtLeast::new(self.0)
+                .reached(tracker, states, target_count)
+                .await?
+            {
+                return Ok(false);
             }
 
-            Err(
-                "no validator both used state sync and advanced beyond the synced height"
-                    .to_string(),
-            )
+            // Peers may have pruned the minimum height by the time the joiner is ready.
+            let Some(height) = states
+                .iter()
+                .filter_map(|state| state.applied_after_sync())
+                .find(|height| *height >= self.0)
+            else {
+                return Ok(false);
+            };
+            BlockAgreementAtHeight::new(height).agrees(states).await
         })
     }
 }
@@ -226,30 +250,17 @@ where
         states: &'a [&'a MockValidatorState<V>],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let mut observed = Vec::new();
-            for state in states {
-                let processed_height = state.processed_height().await;
-                observed.push(format!(
-                    "resumed={} sync_height={:?} processed_height={processed_height}",
-                    state.state_sync_resumed(),
-                    state.state_sync_height(),
-                ));
-
-                let Some(sync_height) = state.state_sync_height() else {
-                    continue;
-                };
-                if !state.state_sync_resumed() {
-                    continue;
-                }
-                if processed_height > sync_height {
-                    return Ok(());
-                }
+            if states
+                .iter()
+                .any(|state| state.state_sync_resumed() && state.applied_after_sync().is_some())
+            {
+                return Ok(());
             }
 
-            Err(format!(
-                "no validator re-entered state sync after a crash and then advanced beyond the synced height (observed [{}])",
-                observed.join(", "),
-            ))
+            Err(
+                "no joiner resumed state sync and applied a block after database handoff"
+                    .to_string(),
+            )
         })
     }
 }

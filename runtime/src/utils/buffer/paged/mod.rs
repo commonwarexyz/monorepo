@@ -38,15 +38,21 @@
 //! the one with the larger `len` is considered authoritative. Partial-page shrink first makes
 //! the shorter checksum durable in the alternate slot, then invalidates the old longer checksum.
 //!
+//! A torn write can leave part of a checksum in the slot it targeted, beside the bytes that
+//! checksum covered. The next rewrite of the page targets the same slot, so a second torn write
+//! could complete that checksum and revalidate bytes past the page's valid length. Opening a blob
+//! for writing therefore zeroes that slot on a partial last page when it is neither zero nor the
+//! checksum of a prefix of the page's valid bytes.
+//!
 //! A _full_ page is one whose crc stores a len equal to the logical page size. Otherwise the page
 //! is called _partial_. All pages in a blob are full except for the very last page, which can be
 //! full or partial. A partial page's durable prefix remains recoverable while it is rewritten.
 
-use crate::{Blob, BufMut, Error, IoBuf, IoBufMut, ReadOptions};
+use crate::{Blob, BufMut, Error, IoBuf, ReadOptions};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::{Storage, WriteOptions};
 use commonware_codec::{Buf, Copying, EncodeFixed, FixedSize, Read as CodecRead, ReadExt, Write};
-use commonware_cryptography::{Crc32, crc32};
+use commonware_cryptography_crc::{self as crc32, Crc32};
 use std::num::NonZeroU16;
 
 mod cache;
@@ -59,6 +65,17 @@ mod writer;
 pub use cache::CacheRef;
 pub use read::Replay;
 pub use sealed::Sealed;
+
+/// A failed [Sealed::warm] and the progress it made before returning.
+#[derive(Debug, thiserror::Error)]
+#[error("page cache warm failed after reading {pages_read} pages")]
+pub struct WarmError {
+    /// Valid pages read by this warm's own batch, excluding joined reads.
+    pub pages_read: usize,
+    /// The error reported by the warm.
+    pub source: Error,
+}
+
 use tracing::{debug, error};
 pub use writer::{Append, Recovering, Recovery, Writer};
 
@@ -181,7 +198,8 @@ pub async fn corrupt_page(
     blob.sync().await.unwrap();
 }
 
-/// Ensure every requested range lies within the blob's size.
+/// Ensure every requested range lies within the blob's size. An empty range lies within it at
+/// every offset.
 ///
 /// # Panics
 ///
@@ -207,7 +225,7 @@ fn validate_read_ranges(
                 "ranges must be sorted and non-overlapping"
             );
         }
-        if end > size {
+        if len != 0 && end > size {
             return Err(Error::BlobInsufficientLength);
         }
         previous_end = Some(end);
@@ -233,11 +251,11 @@ fn physical_page(page_num: u64, page_size: u64) -> Result<(u64, usize), Error> {
 }
 
 /// Validate a physical page read from a blob and return its logical bytes and validated checksum.
-fn validate_physical_page(page: IoBufMut) -> Result<(IoBuf, ActiveChecksum), Error> {
+fn validate_physical_page(page: IoBuf) -> Result<(IoBuf, ActiveChecksum), Error> {
     let Some(checksum) = Checksum::validate_page(page.as_ref()) else {
         return Err(Error::InvalidChecksum);
     };
-    Ok((page.freeze().slice(..usize::from(checksum.len)), checksum))
+    Ok((page.slice(..usize::from(checksum.len)), checksum))
 }
 
 /// Read the designated page and return both its logical bytes and validated checksum.
@@ -249,7 +267,7 @@ async fn get_page_with_checksum_from_blob(
 ) -> Result<(IoBuf, ActiveChecksum), Error> {
     let (start, len) = physical_page(page_num, page_size)?;
     let page = blob.read_at(start, len, read_options).await?.coalesce();
-    validate_physical_page(page)
+    validate_physical_page(page.freeze())
 }
 
 /// One of a page footer's two CRC slots, laid out back to back after the page data.
@@ -387,6 +405,20 @@ impl Checksum {
         Some(ActiveChecksum::new(slot, len, crc))
     }
 
+    /// Whether the slot of physical page `buf` not holding `active` is zeroed or holds the
+    /// checksum of a prefix of the bytes `active` covers. Other content may be part of a checksum
+    /// over later bytes of the page, and a torn write to the slot could complete it.
+    fn other_slot_is_inert(buf: &[u8], active: &ActiveChecksum) -> bool {
+        let crc_start_idx = buf.len() - Self::SIZE;
+        let mut crc_bytes = Copying(&buf[crc_start_idx..]);
+        let crc_record = Self::read(&mut crc_bytes).expect("CRC record must decode");
+        let slot = active.slot.other();
+        crc_record.get_slot(slot) == (0, 0)
+            || crc_record
+                .validate_slot(slot, buf, crc_start_idx)
+                .is_some_and(|checksum| checksum.len <= active.len)
+    }
+
     /// Return one checksum slot without considering authority.
     const fn get_slot(&self, slot: Slot) -> (u16, u32) {
         match slot {
@@ -403,7 +435,7 @@ impl Checksum {
     /// Encode a whole checksum slot (`[len: u16][crc: u32]`) in its storage representation.
     ///
     /// A page footer holds two slots; recovery treats the one with the larger `len` as
-    /// authoritative. A `len` of 0 is never authoritative.
+    /// authoritative. A `len` of 0 is never valid.
     fn slot_bytes(len: u16, crc: u32) -> [u8; CHECKSUM_SLOT_SIZE] {
         let mut bytes = [0; CHECKSUM_SLOT_SIZE];
         let mut buf = bytes.as_mut_slice();

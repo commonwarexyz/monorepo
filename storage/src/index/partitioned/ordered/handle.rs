@@ -1,7 +1,7 @@
 //! Metric handles that an [`Index`](super::Index) updates as it changes.
 //!
 //! A full index counts on its registered metrics directly. The index inside a parallel
-//! snapshot-build worker counts on [`Batched`] handles that publish to the full index's metrics in
+//! index-build worker counts on [`Batched`] handles that publish to the full index's metrics in
 //! batches. Both implement these traits, so one implementation of the index serves either.
 
 use commonware_runtime::telemetry::metrics::{Batched, Counter, Gauge, GaugeValue, raw};
@@ -10,6 +10,9 @@ use commonware_runtime::telemetry::metrics::{Batched, Counter, Gauge, GaugeValue
 pub trait GaugeHandle: Send + Sync {
     /// Increase the gauge by one.
     fn inc(&mut self);
+
+    /// Increase the gauge by `value`.
+    fn inc_by(&mut self, value: GaugeValue);
 
     /// Decrease the gauge by one.
     fn dec(&mut self);
@@ -21,7 +24,7 @@ pub trait GaugeHandle: Send + Sync {
     fn get(&self) -> GaugeValue;
 }
 
-/// A counter that an index raises as it prunes values or spills partitions.
+/// A counter that an index raises as it prunes values or splits leaves.
 pub trait CounterHandle: Send + Sync {
     /// Increase the counter by one.
     fn inc(&mut self);
@@ -36,6 +39,10 @@ pub trait CounterHandle: Send + Sync {
 impl GaugeHandle for Gauge {
     fn inc(&mut self) {
         self.metric().inc();
+    }
+
+    fn inc_by(&mut self, value: GaugeValue) {
+        self.metric().inc_by(value);
     }
 
     fn dec(&mut self) {
@@ -68,6 +75,10 @@ impl CounterHandle for Counter {
 impl GaugeHandle for Batched<raw::Gauge> {
     fn inc(&mut self) {
         Self::inc(self);
+    }
+
+    fn inc_by(&mut self, value: GaugeValue) {
+        Self::inc_by(self, value);
     }
 
     fn dec(&mut self) {

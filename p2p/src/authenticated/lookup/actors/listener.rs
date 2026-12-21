@@ -1,20 +1,21 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox as SpawnerMailbox,
+    Mailbox as SpawnerMailbox, Suite, connection,
     lookup::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
 use commonware_actor::Feedback;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, KeyedRateLimiter, Listener, Metrics, Network, Quota, SinkOf,
     Spawner, StreamOf, spawn_cell,
     telemetry::metrics::{Counter, MetricsExt as _},
 };
-use commonware_stream::Upgrader;
-use commonware_utils::{IpAddrExt, NZUsize, channel::ring, concurrency::Limiter, net::SubnetMask};
+use commonware_stream::{Admission, Upgrader};
+use commonware_utils::{
+    Array, IpAddrExt, NZUsize, channel::ring, concurrency::Limiter, net::SubnetMask,
+};
 use rand_core::CryptoRng;
 use std::{
     collections::HashSet,
@@ -88,7 +89,8 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::PublicKey: PublicKey,
+    U::Name: Array,
+    U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>, updates: Updates) -> Self {
         // Create metrics
@@ -135,54 +137,81 @@ where
         stream: Arc<StreamConfig<U>>,
         sink: SinkOf<E>,
         raw_stream: StreamOf<E>,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         mut supervisor: SpawnerMailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
-                U::PublicKey,
+                U::Name,
+                U::Suite,
             >,
         >,
     ) {
-        // Perform handshake
+        // Perform handshake under one of the pairs the tracker admits for the claimed peer. The
+        // tracker keeps nothing for a claim, so this task keeps its decision and hands it back
+        // with the reservation.
         let source_ip = address.ip();
+        let mut claimed = None;
         let connection = stream
             .listen(
                 context,
-                |peer| tracker.acceptable(peer, source_ip),
+                |peer| {
+                    let acceptable = tracker.acceptable(peer.clone(), source_ip);
+                    let claimed = &mut claimed;
+                    async move {
+                        let decision = acceptable.await;
+                        let admission = Admission::new(decision.pairs.clone());
+                        *claimed = Some((peer, decision));
+                        admission
+                    }
+                },
                 raw_stream,
                 sink,
             )
             .await;
-        let (peer, send, recv) = match connection {
+        let (peer, suite, own, send, recv) = match connection {
             Ok(connection) => connection,
             Err(err) => {
-                debug!(?err, ?address, "failed to upgrade connection");
+                let (peer, decision) = claimed.unzip();
+                debug!(
+                    ?err,
+                    ?address,
+                    ?peer,
+                    ?decision,
+                    "failed to upgrade connection"
+                );
                 return;
             }
         };
-        debug!(?peer, ?address, "completed handshake");
+        debug!(?peer, ?address, ?suite, ?own, "completed handshake");
 
-        // Attempt to claim the connection
-        let Some(reservation) = tracker.listen(peer.clone(), source_ip).await else {
+        // Attempt to claim the connection under the decision of this handshake. The tracker
+        // refuses a suite that no tracked peer set registers for the peer now, and a replacement
+        // if the peer no longer has the connection the decision was taken for.
+        let (_, decision) = claimed.expect("a completed handshake asked the bouncer");
+        let Some(reservation) = tracker
+            .listen(peer.clone(), source_ip, suite, own.clone(), decision)
+            .await
+        else {
             debug!(?peer, ?address, "unable to reserve connection to peer");
             return;
         };
         debug!(?peer, ?address, "reserved connection");
 
         // Start peer to handle messages
-        let _ = supervisor.spawn((send, recv), reservation);
+        let _ = supervisor.spawn((send, recv), reservation, own);
     }
 
     #[allow(clippy::type_complexity)]
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: SpawnerMailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
-                U::PublicKey,
+                U::Name,
+                U::Suite,
             >,
         >,
     ) -> Handle<()> {
@@ -192,31 +221,31 @@ where
     #[allow(clippy::type_complexity)]
     async fn run(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: SpawnerMailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
-                U::PublicKey,
+                U::Name,
+                U::Suite,
             >,
         >,
     ) {
         // Setup the rate limiters
-        let ip_rate_limiter = KeyedRateLimiter::hashmap_with_clock(
+        let mut ip_rate_limiter = KeyedRateLimiter::new(
             self.allowed_handshake_rate_per_ip,
             self.context.child("ip_rate_limiter"),
         );
-        let subnet_rate_limiter = KeyedRateLimiter::hashmap_with_clock(
+        let mut subnet_rate_limiter = KeyedRateLimiter::new(
             self.allowed_handshake_rate_per_subnet,
             self.context.child("subnet_rate_limiter"),
         );
 
         // Start listening for incoming connections
-        let mut listener = self
-            .context
-            .bind(self.address)
-            .await
-            .expect("failed to bind listener");
+        let Some(mut listener) = connection::bind(self.context.as_present(), self.address).await
+        else {
+            return;
+        };
 
         // Loop over incoming connections
         let mut accepted = 0;
@@ -318,21 +347,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authenticated::{dialing::Decision, stream::test_upgrader};
     use commonware_actor::mailbox;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer as _,
+        Blake3, Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Error as RuntimeError, Runner as _, Stream, Supervisor as _, deterministic,
     };
-    use commonware_stream::{
-        cups::{self, Cups},
-        sake::{self, Sake},
-        utils::Timeout,
-    };
-    use commonware_utils::{NZU32, NZUsize};
+    use commonware_stream::{SakeCupsSuite, cups, sake, utils::Timeout};
+    use commonware_utils::{NZDuration, NZU32, NZUsize};
     use std::{
         net::{IpAddr, Ipv4Addr},
         time::Duration,
@@ -365,14 +391,10 @@ mod tests {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
-            let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: PrivateKey::from_seed(1),
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+            let handshake = test_upgrader(
+                PrivateKey::from_seed(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
             );
 
             let (updates_tx, updates_rx) = Mailbox::new();
@@ -381,7 +403,7 @@ mod tests {
                 Config {
                     address,
                     stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, Duration::from_millis(5)),
+                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
                         b"test-rate-limit",
                         1024,
                     )),
@@ -398,7 +420,7 @@ mod tests {
             allowed.insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
             assert_eq!(updates_tx.set(allowed), Feedback::Ok);
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -406,7 +428,15 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
+                                sake::X25519,
+                                sake::KeyedVersion::V1,
+                                cups::Version::V1,
+                            );
+                            let _ = responder.send(Decision {
+                                live: None,
+                                pairs: vec![(suite, None)],
+                            });
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -538,14 +568,10 @@ mod tests {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
-            let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: PrivateKey::from_seed(1),
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+            let handshake = test_upgrader(
+                PrivateKey::from_seed(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
             );
 
             let (_updates_tx, updates_rx) = Mailbox::new();
@@ -554,7 +580,7 @@ mod tests {
                 Config {
                     address,
                     stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, Duration::from_millis(5)),
+                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
                         b"test-rate-limit",
                         1024,
                     )),
@@ -567,7 +593,7 @@ mod tests {
                 updates_rx,
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -575,7 +601,15 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
+                                sake::X25519,
+                                sake::KeyedVersion::V1,
+                                cups::Version::V1,
+                            );
+                            let _ = responder.send(Decision {
+                                live: None,
+                                pairs: vec![(suite, None)],
+                            });
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -628,14 +662,10 @@ mod tests {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
-            let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: PrivateKey::from_seed(1),
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+            let handshake = test_upgrader(
+                PrivateKey::from_seed(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
             );
 
             let (_updates_tx, updates_rx) = Mailbox::new();
@@ -644,7 +674,7 @@ mod tests {
                 Config {
                     address,
                     stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, Duration::from_millis(5)),
+                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
                         b"test-rate-limit",
                         1024,
                     )),
@@ -657,7 +687,7 @@ mod tests {
                 updates_rx,
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -665,7 +695,15 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
+                                sake::X25519,
+                                sake::KeyedVersion::V1,
+                                cups::Version::V1,
+                            );
+                            let _ = responder.send(Decision {
+                                live: None,
+                                pairs: vec![(suite, None)],
+                            });
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -718,14 +756,10 @@ mod tests {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
-            let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: PrivateKey::from_seed(1),
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+            let handshake = test_upgrader(
+                PrivateKey::from_seed(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
             );
 
             let (updates_tx, updates_rx) = Mailbox::new();
@@ -734,7 +768,7 @@ mod tests {
                 Config {
                     address,
                     stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, Duration::from_millis(5)),
+                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
                         b"test-private-ips",
                         1024,
                     )),
@@ -752,7 +786,7 @@ mod tests {
             allowed.insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
             assert_eq!(updates_tx.set(allowed), Feedback::Ok);
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -760,7 +794,15 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
+                                sake::X25519,
+                                sake::KeyedVersion::V1,
+                                cups::Version::V1,
+                            );
+                            let _ = responder.send(Decision {
+                                live: None,
+                                pairs: vec![(suite, None)],
+                            });
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

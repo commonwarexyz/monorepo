@@ -1,5 +1,5 @@
 use super::{
-    App, Block, NoopQmdbResolver, SingleDatabaseSet, build_chain,
+    App, Block, NoopQmdbResolver, build_chain,
     common::{EPOCH_LENGTH, IO_BUFFER_SIZE, PAGE_CACHE_SIZE, PAGE_SIZE, archive_config},
     fixtures,
     mocks::digested,
@@ -7,18 +7,21 @@ use super::{
 };
 use crate::stateful::{
     Application, Config, Stateful, SyncPlan,
-    db::{DatabaseSet, SyncEngineConfig},
+    db::{ManagedDb, Publisher, SyncEngineConfig},
 };
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Reporter,
-    marshal::{
-        self,
-        core::{Actor as MarshalActor, Processed},
-        resolver::handler,
-        standard::Standard,
+    simplex::{
+        marshal::{
+            self,
+            core::{Actor as MarshalActor, Processed},
+            resolver::handler,
+            standard::Standard,
+        },
+        mocks::scheme as scheme_mocks,
+        types::Activity,
     },
-    simplex::{mocks::scheme as scheme_mocks, types::Activity},
     types::{FixedEpocher, Height, ViewDelta},
 };
 use commonware_cryptography::{Digestible as _, certificate::ConstantProvider};
@@ -113,7 +116,7 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                     .unwrap();
 
             // Every boot recovers from marshal. No state sync floor is configured.
-            let plan = SyncPlan::init(context.child("plan"), "floor-stateful").await;
+            let plan = SyncPlan::init(context.child("plan"), "floor-stateful", ()).await;
             if boot > 0 {
                 assert!(!plan.should_sync(true));
             }
@@ -142,6 +145,7 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                     },
                 )
                 .await;
+            let publication_context = context.child("publication");
             let (stateful, mut application) = Stateful::new(
                 context.child("stateful"),
                 Config {
@@ -152,6 +156,7 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                     mailbox_size: NZUsize!(8),
                     plan,
                     resolvers: NoopQmdbResolver,
+                    snapshot_publisher: Publisher::new(&publication_context).0,
                     sync_config: SyncEngineConfig {
                         fetch_batch_size: NZU64!(1),
                         apply_batch_size: NZU64!(1),
@@ -206,8 +211,7 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                     Some(Processed::Block(predecessor))
                 );
                 assert_eq!(
-                    SingleDatabaseSet::<deterministic::Context>::committed_targets(&databases)
-                        .await,
+                    ManagedDb::sync_target(&*databases.read().await.unwrap()),
                     predecessor_target,
                 );
                 if boot == 0 {
@@ -237,8 +241,7 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                     Some(Processed::Block(floor_height))
                 );
                 assert_eq!(
-                    SingleDatabaseSet::<deterministic::Context>::committed_targets(&databases)
-                        .await,
+                    ManagedDb::sync_target(&*databases.read().await.unwrap()),
                     floor_target,
                 );
             }

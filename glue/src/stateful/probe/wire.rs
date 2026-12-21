@@ -1,7 +1,10 @@
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, Write};
-use commonware_consensus::{marshal::core::Variant, simplex::types::Finalization};
-use commonware_cryptography::certificate::Scheme;
+use commonware_consensus::{
+    simplex::{marshal::core::Variant, types::Finalization},
+    types::Epoch,
+};
+use commonware_cryptography::certificate::{ScopeCfg, Verifier};
 
 /// The first byte of a probe wire message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,7 +44,7 @@ impl Read for Tag {
 /// A message exchanged with peers over the probe p2p channel.
 pub(crate) enum Message<S, V>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
 {
     /// Request the receiver's latest [`Finalization`].
@@ -52,7 +55,7 @@ where
 
 impl<S, V> Write for Message<S, V>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
 {
     fn write(&self, writer: &mut impl BufMut) {
@@ -70,20 +73,34 @@ where
 
 impl<S, V> EncodeSize for Message<S, V>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
 {
     fn encode_size(&self) -> usize {
-        1 + match self {
-            Self::Request => 0,
-            Self::Response(finalization) => finalization.encode_size(),
-        }
+        Tag::SIZE
+            + match self {
+                Self::Request => 0,
+                Self::Response(finalization) => finalization.encode_size(),
+            }
+    }
+}
+
+impl<S, V> Message<S, V>
+where
+    S: Verifier,
+    V: Variant,
+{
+    /// Returns an upper bound on the encoded size of a message for committees of at most
+    /// `participants`.
+    pub fn max_encode_size(participants: u32) -> usize {
+        // After its tag, a request carries nothing and a response carries a finalization.
+        Tag::SIZE + Finalization::<S, V::Commitment>::max_encode_size(participants)
     }
 }
 
 impl<S, V> Read for Message<S, V>
 where
-    S: Scheme,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     V: Variant,
 {
     type Cfg = <S::Certificate as Read>::Cfg;
@@ -99,7 +116,7 @@ where
 #[cfg(feature = "arbitrary")]
 impl<S, V> arbitrary::Arbitrary<'_> for Message<S, V>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
     V::Commitment: for<'a> arbitrary::Arbitrary<'a>,

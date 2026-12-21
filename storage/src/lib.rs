@@ -10,35 +10,23 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-commonware_macros::stability_scope!(ALPHA {
-    extern crate alloc;
-
-    pub mod bmt;
-    pub mod merkle;
-    pub use merkle::{mmb, mmr};
-});
 commonware_macros::stability_scope!(ALPHA, cfg(feature = "std") {
-    mod bitmap;
-    pub mod qmdb;
-    pub use crate::bitmap::{BitMap as AuthenticatedBitMap, MerkleizedBitMap, UnmerkleizedBitMap};
     pub mod cache;
     pub mod queue;
     #[cfg(any(test, feature = "test-utils"))]
     pub mod utils;
 });
 commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
-    /// A shared in-flight sync result. Detached observers of the same completion: dropping one
-    /// neither cancels the sync nor consumes its result.
-    pub(crate) type SyncCompletion = futures::future::Shared<
-        futures::future::BoxFuture<'static, Result<(), commonware_runtime::Error>>,
-    >;
-
     pub mod archive;
+    mod bitmap;
+    mod view;
+    pub use crate::bitmap::{BitMap as AuthenticatedBitMap, MerkleizedBitMap, UnmerkleizedBitMap};
     pub mod freezer;
     pub mod index;
     pub mod journal;
     pub mod metadata;
     pub mod ordinal;
+    pub mod qmdb;
     pub mod rmap;
 
     /// Section selector for storage operations that act on one or more sections.
@@ -121,6 +109,10 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     ///
     /// This is a convenience alias for the trait bound `Storage + Clock + Metrics`
     /// that appears on nearly every type in this crate.
+    ///
+    /// A context and its descendants must share one logical storage namespace.
+    /// A storage primitive may scan a partition through the parent, open a blob
+    /// through one child, and remove it through another.
     pub trait Context:
         commonware_runtime::Storage
         + commonware_runtime::Clock
@@ -136,5 +128,10 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     }
 });
 commonware_macros::stability_scope!(BETA {
+    extern crate alloc;
+
+    pub mod bmt;
+    pub mod merkle;
+    pub use merkle::{mmb, mmr};
     pub mod translator;
 });

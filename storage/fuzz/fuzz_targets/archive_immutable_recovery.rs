@@ -22,7 +22,9 @@ use commonware_storage::{
     rmap::RMap,
 };
 use commonware_storage_fuzz::faulted_recovery;
-use commonware_utils::{Entropy, NZU16, NZU64, NZUsize, Probability, sequence::FixedBytes};
+use commonware_utils::{
+    Entropy, NZU8, NZU16, NZU32, NZU64, NZUsize, Probability, sequence::FixedBytes,
+};
 use libfuzzer_sys::fuzz_target;
 
 type Key = FixedBytes<16>;
@@ -80,8 +82,8 @@ fn config() -> Config<()> {
         metadata_partition: "immutable-recovery-metadata".into(),
         freezer_table_partition: "immutable-recovery-table".into(),
         freezer_table_initial_size: 4,
-        freezer_table_resize_frequency: 1,
-        freezer_table_resize_chunk_size: 1,
+        freezer_table_resize_frequency: NZU8!(1),
+        freezer_table_resize_chunk_size: NZU32!(1),
         freezer_key_partition: "immutable-recovery-keys".into(),
         // A page size that no key-record size divides, so terminal boundary entries straddle
         // pages and restore exercises the multi-page tail read.
@@ -262,7 +264,7 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
         let mut archive = if phase_input.virgin {
             // Faults precede the first init, so blob creation and the first-ever metadata
             // publish can tear and recovery must land on the empty commit record.
-            *context.storage_fault_config().write() = faults;
+            context.storage().set_config(faults);
             match Archive::<_, Key, Value>::init(context.child("archive"), config()).await {
                 Ok(archive) => archive,
                 Err(_) => return Outcome::InitFailed,
@@ -280,7 +282,7 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
                     .expect("baseline put failed");
             }
             archive = archive.sync().await.expect("baseline sync failed");
-            *context.storage_fault_config().write() = faults;
+            context.storage().set_config(faults);
             archive
         };
 
@@ -312,7 +314,9 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
     });
 
     deterministic::Runner::from(checkpoint).start(move |context| async move {
-        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        context
+            .storage()
+            .set_config(deterministic::FaultConfig::default());
 
         // Immutable metadata publishes the Freezer checkpoint and Ordinal bitmap as one CRC-valid
         // snapshot after both lower stores sync. Recovery therefore exposes the committed floor or

@@ -75,6 +75,9 @@ impl<K: Read + Ord + Hash, V: Read> Read for HashMap<K, V> {
     fn read_cfg(buf: &mut impl Buf, (range, (k_cfg, v_cfg)): &Self::Cfg) -> Result<Self, Error> {
         // Read and validate the length prefix
         let len = usize::read_cfg(buf, range)?;
+
+        // `len` counts entries and `remaining` counts bytes. Entries of at least one byte
+        // cannot outnumber the bytes left, so a truncated payload reserves no more than that.
         let mut map = Self::with_capacity(len.min(buf.remaining()));
 
         // Read items in ascending order

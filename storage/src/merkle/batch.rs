@@ -38,21 +38,28 @@
 //! [`Mem::apply_batch`] to replay uncommitted ancestors without requiring the
 //! ancestor batches to still be alive.
 //!
-//! A `Weak` pointer to the parent is kept for [`MerkleizedBatch::get_node`] lookups
-//! (used during a child's merkleize) and for walking the chain to collect ancestor
-//! batch data. Committed-and-dropped ancestors truncate the `Weak` walk, leaving their
-//! data in the committed [`Mem`]. Each retained record carries the size and peaks before
-//! and after its changes, so [`Mem::apply_batch`] can find the structure's state in the
-//! chain and replay only the records that follow it.
+//! [`MerkleizedBatch::get_node`] reads from the retained ancestor data. A batch takes that
+//! data from its parent at merkleize: the parent's own record and every record the parent
+//! retains, except the oldest ones that are both committed to the base [`Mem`] and no longer
+//! reachable through the parent's `Weak` parent pointers. A dropped batch ends that walk, so
+//! the ancestors past it are unreachable even while another handle holds them. The record of
+//! an uncommitted ancestor is retained whether or not it is reachable.
 //!
-//! During [`UnmerkleizedBatch::merkleize`], the parent is held as a strong `Arc`
-//! (keeping it alive for the walk), and the `Weak` chain is walked to collect
-//! ancestor data. After merkleize, the parent is downgraded to `Weak`.
+//! Each retained record carries the size and peaks before and after its changes.
+//! [`Mem::apply_batch`] compares the structure with them to replay only the records that follow
+//! its state, and merkleize compares the base with them to find the records it has committed.
+//! Merkleize assumes the chain passes through each size and peaks once. A chain whose
+//! overwrites return it to an earlier state reaches the same size and peaks twice, and a batch
+//! merkleized on it may then leave out a record its base has not committed.
+//!
+//! During [`UnmerkleizedBatch::merkleize`], the parent is held as a strong `Arc`. After
+//! merkleize, the parent is downgraded to `Weak`.
 //!
 //! In a pipelining pattern (build next batch from prev, apply prev, repeat), each batch
 //! holds at most one ancestor batch (its immediate parent's data, as an `Arc` ref).
 //! When that batch is applied and dropped, the ancestor data is freed. Memory per
-//! batch is O(batch size), never growing with chain depth.
+//! batch is O(batch size), never growing with chain depth. A chain that is never applied
+//! retains one record per ancestor.
 //!
 //! [`MerkleizedBatch::get_node`] resolves positions stored in the batch chain only.
 //! For positions in the committed structure, callers fall through to [`Mem::get_node`]
@@ -60,16 +67,31 @@
 //!
 //! # Batch invalidation
 //!
-//! A batch becomes _invalid_ when an unapplied ancestor is dropped, or a sibling fork has been
-//! applied. Invalid batches must not be used, because their methods may return incorrect data or
-//! panic. [`Mem::apply_batch`] is the exception. It returns an error unless the structure is at
-//! a state the chain reached before the batch: the base of its oldest retained ancestor or the
-//! tip of one of them.
+//! A batch retains the data needed for node reads and application of every ancestor its base
+//! had not applied when it was merkleized, even after those ancestors are dropped. It does not
+//! retain an ancestor that the base had applied and that was no longer reachable, so it cannot
+//! be applied to a structure that lacks that ancestor. Applying a sibling fork to the base
+//! invalidates the chain. Applying a descendant can invalidate a batch's proofs by overwriting
+//! nodes those proofs read from the base. [`Mem::apply_batch`] returns an error unless the
+//! structure is at a state the chain reached before the batch: the base of its oldest retained
+//! ancestor or the tip of one of them.
 //!
 //! Pruning the base after a batch has been merkleized does not invalidate it: prune and apply
 //! commute (see [`Mem::apply_batch`]). An unmerkleized batch still reads sibling digests from the
 //! base while merkleizing, so it must be merkleized before the base is pruned past any leaf it
 //! updates.
+//!
+//! # Parallel appends
+//!
+//! With `std`, `UnmerkleizedBatch::add_many` splits its leaves into contiguous ranges, up to one
+//! per worker. Each range owns the positions from its first leaf to the next range's first leaf,
+//! or to the end of the batch, which hold its leaves and the internal nodes they create. A worker
+//! appends its leaves in order and hashes each node they create whose leaves all lie in the range.
+//! It leaves the others, which also cover earlier leaves, for [`UnmerkleizedBatch::merkleize`].
+//! An MMR range has at most one such node per height, covering its first leaf and earlier ones.
+//! An MMB range can have a second that covers only earlier leaves, since an MMB delays creating a
+//! node of height `h` until `2^(h-1) - 1` leaves after its last leaf. If a leaf is updated after
+//! `add_many` hashed its ancestors, `merkleize` hashes them again.
 //!
 //! # Example (MMR)
 //!
@@ -89,22 +111,41 @@
 //! mmr.apply_batch(&a1).unwrap();
 //! ```
 
+#[cfg(feature = "std")]
+use crate::merkle::hasher::POSITION_LEN;
 use crate::merkle::{
-    Error, Family, Location, Position, Readable, hasher::Hasher, mem::Mem, proof::Proof,
+    Error, Family, Location, MAX_PINNED_NODES, Position, Readable, hasher::Hasher, mem::Mem,
+    proof::Proof,
 };
 use ahash::RandomState;
 use alloc::{
     sync::{Arc, Weak},
+    vec,
     vec::Vec,
 };
 #[cfg(feature = "std")]
 use commonware_codec::Write;
 use commonware_cryptography::Digest;
+#[cfg(feature = "std")]
+use commonware_cryptography::StridedLayout;
 use commonware_parallel::{Sequential, Strategy};
-use core::{iter::Peekable, ops::Range};
+use commonware_utils::bitmap::BitMap;
+use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
 
 /// Overwritten node digests keyed by position.
 pub(crate) type Overwrites<F, D> = hashbrown::HashMap<Position<F>, D, RandomState>;
+
+/// Collect peak digests into a shared slice. A structure has at most [`MAX_PINNED_NODES`] peaks,
+/// so they are gathered on the stack and the slice is the only allocation.
+fn shared_peaks<D: Digest>(peaks: impl Iterator<Item = D>) -> Arc<[D]> {
+    let mut digests = [D::EMPTY; MAX_PINNED_NODES];
+    let mut count = 0;
+    for digest in peaks {
+        digests[count] = digest;
+        count += 1;
+    }
+    Arc::from(&digests[..count])
+}
 
 /// Push a node position into the list for its height, growing the outer Vec as needed.
 fn push_node<F: Family>(levels: &mut Vec<Vec<Position<F>>>, height: u32, pos: Position<F>) {
@@ -117,44 +158,79 @@ fn push_node<F: Family>(levels: &mut Vec<Vec<Position<F>>>, height: u32, pos: Po
 
 /// Return every internal node that needs hashing, once each, grouped by height.
 ///
-/// `overwritten_leaves` lists overwritten leaves from the parent batch; `new_internal_nodes`
-/// lists new internal nodes by height. Neither input may contain duplicates.
-/// Ancestors above the parent's peaks are new nodes already recorded in `new_internal_nodes`.
+/// `unhashed` lists new internal nodes that still need hashing, ascending within each height.
+/// `updated_leaves` lists each updated leaf once. Their ancestors need hashing too, unless
+/// `unhashed` already lists them.
 fn plan_hashes<F: Family>(
+    size: Position<F>,
     parent_size: Position<F>,
-    mut overwritten_leaves: Vec<Location<F>>,
-    new_internal_nodes: Vec<Vec<Position<F>>>,
+    mut updated_leaves: Vec<Location<F>>,
+    mut unhashed: Vec<Vec<Position<F>>>,
 ) -> Vec<Vec<Position<F>>> {
-    let mut levels = new_internal_nodes;
-    if overwritten_leaves.is_empty() {
-        return levels;
+    if updated_leaves.is_empty() {
+        return unhashed;
     }
-    overwritten_leaves.sort_unstable();
-    let mut leaves = overwritten_leaves.into_iter().peekable();
+    updated_leaves.sort_unstable();
+    debug_assert!(updated_leaves.is_sorted_by(|a, b| a < b));
+    debug_assert!(
+        unhashed
+            .iter()
+            .all(|nodes| nodes.is_sorted_by(|a, b| a < b))
+    );
+
+    // Only new nodes can be unhashed, so skip the search for the parent's nodes.
+    let is_unhashed = |pos: Position<F>, height: u32| {
+        pos >= parent_size
+            && unhashed
+                .get(height as usize)
+                .is_some_and(|nodes| nodes.binary_search(&pos).is_ok())
+    };
+    let mut dirty = Vec::new();
+    let mut leaves = updated_leaves.into_iter().peekable();
     let mut first_leaf = Location::new(0);
-    for (pos, height) in F::peaks(parent_size) {
+    for (pos, height) in F::peaks(size) {
         let Some(&next) = leaves.peek() else {
             break;
         };
         let end = first_leaf + (1u64 << height);
         if next < end {
-            mark_dirty_subtree(&mut levels, pos, height, first_leaf, &mut leaves);
+            mark_dirty_subtree(
+                &mut dirty,
+                &is_unhashed,
+                pos,
+                height,
+                first_leaf,
+                &mut leaves,
+            );
         }
         first_leaf = end;
     }
-    assert!(
-        leaves.peek().is_none(),
-        "updated leaf outside parent forest"
-    );
-    levels
+    assert!(leaves.peek().is_none(), "updated leaf outside the batch");
+
+    if unhashed.is_empty() {
+        return dirty;
+    }
+    if unhashed.len() < dirty.len() {
+        unhashed.resize_with(dirty.len(), Vec::new);
+    }
+    for (nodes, dirty) in unhashed.iter_mut().zip(dirty) {
+        // A level with nothing unhashed takes the dirty list whole.
+        if nodes.is_empty() {
+            *nodes = dirty;
+        } else {
+            nodes.extend(dirty);
+        }
+    }
+    unhashed
 }
 
-/// Record the overwritten leaves' ancestors within this subtree, once each.
-/// Advance `leaves` past those leaves.
+/// Push the updated leaves' ancestors within this subtree onto `dirty`, once each, skipping those
+/// `is_unhashed` reports. Advance `leaves` past those leaves.
 ///
-/// `leaves` must be sorted, with its next leaf inside the subtree.
+/// `leaves` must be sorted and distinct, with its next leaf inside the subtree.
 fn mark_dirty_subtree<F: Family>(
-    levels: &mut Vec<Vec<Position<F>>>,
+    dirty: &mut Vec<Vec<Position<F>>>,
+    is_unhashed: &impl Fn(Position<F>, u32) -> bool,
     pos: Position<F>,
     height: u32,
     first_leaf: Location<F>,
@@ -164,16 +240,313 @@ fn mark_dirty_subtree<F: Family>(
         leaves.next();
         return;
     }
-    push_node(levels, height, pos);
+    if !is_unhashed(pos, height) {
+        push_node(dirty, height, pos);
+    }
     let (left, right) = F::children(pos, height);
     let mid = first_leaf + (1u64 << (height - 1));
     if leaves.peek().is_some_and(|loc| *loc < mid) {
-        mark_dirty_subtree(levels, left, height - 1, first_leaf, leaves);
+        mark_dirty_subtree(dirty, is_unhashed, left, height - 1, first_leaf, leaves);
     }
     let end = first_leaf + (1u64 << height);
     if leaves.peek().is_some_and(|loc| *loc < end) {
-        mark_dirty_subtree(levels, right, height - 1, mid, leaves);
+        mark_dirty_subtree(dirty, is_unhashed, right, height - 1, mid, leaves);
     }
+}
+
+/// Maximum internal nodes gathered on the stack before falling back to a heap scratch buffer.
+const STACK_NODES: usize = 16;
+
+/// Maximum leaf element byte length buffered in strided slots for batched leaf hashing.
+/// Larger leaves hash directly via [`Hasher::leaf_digest`] to avoid copying large payloads.
+#[cfg(feature = "std")]
+const MAX_BATCH_LEAF_LEN: usize = 1024;
+
+/// Maximum number of distinct small leaf lengths buffered concurrently in [`LeafBuffer`].
+#[cfg(feature = "std")]
+const MAX_LEAF_BUCKETS: usize = 4;
+
+/// Strided slot buffer for leaves of one encoded length.
+#[cfg(feature = "std")]
+struct LeafBucket<F: Family> {
+    len: usize,
+    layout: StridedLayout,
+    /// Contiguous slots of `layout.stride()` bytes (up to `layout.width()` slots).
+    buffer: Vec<u8>,
+    /// Leaf position of each buffered slot and the output index of its digest, in slot order.
+    leaves: Vec<(Position<F>, usize)>,
+}
+
+/// Reusable strided slot buckets for small leaves. Each leaf's digest goes to the output index it
+/// was pushed with.
+///
+/// Leaves of the same encoded length up to [`MAX_BATCH_LEAF_LEN`] accumulate in a shared bucket so
+/// alternating or multimodal small-leaf streams still fill wide SIMD batches. Uniform batches
+/// allocate a single bucket. Once [`MAX_LEAF_BUCKETS`] distinct lengths are active, leaves of any
+/// additional length hash directly via [`Hasher::leaf_digest`] without evicting active buckets.
+#[cfg(feature = "std")]
+pub(crate) struct LeafBuffer<F: Family, D: Digest> {
+    buckets: Vec<LeafBucket<F>>,
+    /// Scratch space for leaf group digests, which [`Self::finish`] returns for reuse.
+    digests: Vec<D>,
+}
+
+#[cfg(feature = "std")]
+impl<F: Family, D: Digest> LeafBuffer<F, D> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            digests: Vec::new(),
+        }
+    }
+
+    fn flush_bucket(
+        bucket: &mut LeafBucket<F>,
+        digests: &mut Vec<D>,
+        hasher: &impl Hasher<F, Digest = D>,
+        out: &mut [D],
+    ) {
+        let filled = bucket.leaves.len();
+        if filled == 0 {
+            return;
+        }
+        let stride = bucket.layout.stride();
+        if digests.len() < filled {
+            digests.resize(filled, D::EMPTY);
+        }
+        let leaves = &bucket.leaves;
+        hasher.leaf_digests(
+            &mut bucket.buffer[..filled * stride],
+            stride,
+            bucket.len,
+            &mut digests[..filled],
+            |i| leaves[i].0,
+        );
+        for (&(_, index), &digest) in bucket.leaves.iter().zip(&digests[..filled]) {
+            out[index] = digest;
+        }
+        bucket.leaves.clear();
+    }
+
+    /// Hash the leaf `element` at `pos` into `out[index]`, now or once its bucket flushes.
+    #[inline(always)]
+    pub(crate) fn push(
+        &mut self,
+        hasher: &impl Hasher<F, Digest = D>,
+        pos: Position<F>,
+        element: &[u8],
+        out: &mut [D],
+        index: usize,
+    ) {
+        let len = element.len();
+        if len > MAX_BATCH_LEAF_LEN {
+            out[index] = hasher.leaf_digest(pos, element);
+            return;
+        }
+        let bucket = if let Some(bucket) = self.buckets.iter_mut().find(|b| b.len == len) {
+            bucket
+        } else if self.buckets.len() < MAX_LEAF_BUCKETS {
+            let Some(layout) = hasher.leaf_layout(len) else {
+                out[index] = hasher.leaf_digest(pos, element);
+                return;
+            };
+            let group_bytes = layout.width().get() * layout.stride();
+            self.buckets.push(LeafBucket {
+                len,
+                layout,
+                buffer: vec![0; group_bytes],
+                leaves: Vec::with_capacity(layout.width().get()),
+            });
+            self.buckets.last_mut().expect("bucket just pushed")
+        } else {
+            out[index] = hasher.leaf_digest(pos, element);
+            return;
+        };
+
+        let start = bucket.leaves.len() * bucket.layout.stride() + POSITION_LEN;
+        bucket.buffer[start..start + len].copy_from_slice(element);
+        bucket.leaves.push((pos, index));
+        if bucket.leaves.len() == bucket.layout.width().get() {
+            Self::flush_bucket(bucket, &mut self.digests, hasher, out);
+        }
+    }
+
+    /// Hash the leaves still waiting in their buckets.
+    pub(crate) fn finish(mut self, hasher: &impl Hasher<F, Digest = D>, out: &mut [D]) -> Vec<D> {
+        for bucket in &mut self.buckets {
+            Self::flush_bucket(bucket, &mut self.digests, hasher, out);
+        }
+        self.digests
+    }
+}
+
+/// Hash the leaves `items`, from leaf `first` on, and each internal node in `nodes` (the batch's
+/// slice at the range's positions) whose leaves all lie in the range. Return the other internal
+/// nodes as `(height, position)` pairs in position order.
+#[cfg(feature = "std")]
+fn build_range<F: Family, D: Digest, Item: Write>(
+    hasher: &impl Hasher<F, Digest = D>,
+    first: Location<F>,
+    items: &[Item],
+    nodes: &mut [D],
+) -> Vec<(u32, Position<F>)> {
+    let first_pos = F::location_to_position(first);
+    let index = |pos: Position<F>| (*pos - *first_pos) as usize;
+    let child_digests = |nodes: &[D], pos: Position<F>, height: u32| {
+        let (left, right) = F::children(pos, height);
+        (nodes[index(left)], nodes[index(right)])
+    };
+
+    // Probe the empty element before encoding. A hasher that batches only specific
+    // nonempty lengths can still stream when it has no layout for internal nodes.
+    let mut unhashed = Vec::new();
+    let node_layout = hasher.node_layout();
+    let batch_leaves = hasher
+        .leaf_layout(0)
+        .is_some_and(|layout| items.len() >= layout.min_width().get());
+    let batch_nodes = node_layout.is_some_and(|layout| items.len() / 2 >= layout.min_width().get());
+    if !batch_leaves && !batch_nodes {
+        // Append the leaves one at a time, visiting the nodes each one creates in position order.
+        // Each height can have one left child waiting for a sibling. The pair is ready
+        // before the parent needs either digest.
+        let mut buf = Vec::new();
+        let mut waiting: [Option<Position<F>>; 64] = [None; 64];
+        let mut pos = first_pos;
+        for (loc, item) in (*first..).zip(items) {
+            buf.clear();
+            item.write(&mut buf);
+            nodes[index(pos)] = hasher.leaf_digest(pos, &buf);
+            for height in F::parent_heights(Location::new(loc)) {
+                pos += 1;
+                // The count is now `loc + 1`, `birth_offset` past this node's leftmost leaf.
+                let leftmost = loc + 1 - F::birth_offset(height);
+                if leftmost < *first {
+                    unhashed.push((height, pos));
+                    continue;
+                }
+                let h = height as usize;
+                let is_left_child = (leftmost >> height).is_multiple_of(2);
+                if is_left_child {
+                    // At each height, the right sibling takes the slot before the next left child.
+                    debug_assert!(waiting[h].is_none());
+                    waiting[h] = Some(pos);
+                    continue;
+                }
+                let (rl, rr) = child_digests(nodes, pos, height);
+                match waiting[h].take() {
+                    Some(left) => {
+                        let (ll, lr) = child_digests(nodes, left, height);
+                        let (left_digest, right_digest) =
+                            hasher.node_digest_pair([(left, &ll, &lr), (pos, &rl, &rr)]);
+                        nodes[index(left)] = left_digest;
+                        nodes[index(pos)] = right_digest;
+                    }
+                    None => nodes[index(pos)] = hasher.node_digest(pos, &rl, &rr),
+                }
+            }
+            pos += 1;
+        }
+
+        // Hash each remaining left child on its own. Its sibling falls outside this range.
+        for (height, left) in (0u32..).zip(waiting) {
+            if let Some(left) = left {
+                let (ll, lr) = child_digests(nodes, left, height);
+                nodes[index(left)] = hasher.node_digest(left, &ll, &lr);
+            }
+        }
+        return unhashed;
+    }
+
+    // Group leaves by encoded length and keep one position per internal node.
+    //
+    //   leaves          -> buckets by length -> child digests
+    //   local parents   -> levels by height  -> hash from the leaves up
+    //   shared parents  -> unhashed          -> caller joins the ranges
+    let mut local_levels: Vec<Vec<Position<F>>> = Vec::new();
+    let mut leaves = LeafBuffer::new();
+    let mut encoded = Vec::new();
+    let mut pos = first_pos;
+    for (loc, item) in (*first..).zip(items) {
+        encoded.clear();
+        item.write(&mut encoded);
+        leaves.push(hasher, pos, &encoded, nodes, index(pos));
+        for height in F::parent_heights(Location::new(loc)) {
+            pos += 1;
+            // The count is now `loc + 1`, `birth_offset` past this node's leftmost leaf.
+            let leftmost = loc + 1 - F::birth_offset(height);
+            if leftmost < *first {
+                unhashed.push((height, pos));
+                continue;
+            }
+            push_node(&mut local_levels, height, pos);
+        }
+        pos += 1;
+    }
+    let mut node_out = leaves.finish(hasher, nodes);
+
+    // Finish each level before its parents. Short groups read child pairs directly.
+    let max_level_len = local_levels.iter().map(Vec::len).max().unwrap_or(0);
+    if max_level_len == 0 {
+        return unhashed;
+    }
+    let hash_nodes_in_pairs = |nodes: &mut [D], positions: &[Position<F>], height: u32| {
+        let (pairs, rem) = positions.as_chunks::<2>();
+        for &[a, b] in pairs {
+            let ((al, ar), (bl, br)) = (F::children(a, height), F::children(b, height));
+            let (da, db) = hasher.node_digest_pair([
+                (a, &nodes[index(al)], &nodes[index(ar)]),
+                (b, &nodes[index(bl)], &nodes[index(br)]),
+            ]);
+            nodes[index(a)] = da;
+            nodes[index(b)] = db;
+        }
+        if let [a] = rem {
+            let (l, r) = F::children(*a, height);
+            nodes[index(*a)] = hasher.node_digest(*a, &nodes[index(l)], &nodes[index(r)]);
+        }
+    };
+    let Some(layout) = node_layout.filter(|l| max_level_len >= l.min_width().get()) else {
+        for (h, level) in local_levels.iter().enumerate() {
+            hash_nodes_in_pairs(nodes, level, h as u32);
+        }
+        return unhashed;
+    };
+    let chunk_len = layout.width().get();
+    let min_width = layout.min_width().get();
+    let scratch_len = chunk_len.min(max_level_len);
+    let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
+    let mut heap_req;
+    let node_req: &mut [(Position<F>, D, D)] = if scratch_len <= STACK_NODES {
+        &mut stack_req[..scratch_len]
+    } else {
+        heap_req = vec![(Position::new(0), D::EMPTY, D::EMPTY); scratch_len];
+        &mut heap_req
+    };
+    if node_out.len() < scratch_len {
+        node_out.resize(scratch_len, D::EMPTY);
+    }
+    for (h, level) in local_levels.iter().enumerate() {
+        if level.is_empty() {
+            continue;
+        }
+        let height = h as u32;
+        for chunk in level.chunks(chunk_len) {
+            let n = chunk.len();
+            if n < min_width {
+                hash_nodes_in_pairs(nodes, chunk, height);
+                continue;
+            }
+            for (slot, &npos) in node_req[..n].iter_mut().zip(chunk) {
+                let (l, r) = child_digests(nodes, npos, height);
+                *slot = (npos, l, r);
+            }
+            hasher.node_digest_many(&node_req[..n], &mut node_out[..n]);
+            for (&npos, &digest) in chunk.iter().zip(&node_out[..n]) {
+                nodes[index(npos)] = digest;
+            }
+        }
+    }
+    unhashed
 }
 
 /// A speculative batch whose root digest has not yet been computed,
@@ -185,8 +558,13 @@ pub struct UnmerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     /// or above it are in `appended`. Until [`Self::merkleize`] hashes internal nodes, the map
     /// holds only overwritten parent leaves.
     overwrites: Overwrites<F, D>,
-    /// Internal nodes created by this batch, recorded once each and grouped by height.
-    new_internal_nodes: Vec<Vec<Position<F>>>,
+    /// New internal nodes not yet hashed, grouped by height and ascending within each.
+    unhashed_nodes: Vec<Vec<Position<F>>>,
+    /// The first leaf `add_many` added to this batch. Only new leaves from here on can have
+    /// ancestors this batch has already hashed.
+    add_many_start: Option<Location<F>>,
+    /// Bit `i` is set if leaf `add_many_start + i` was updated.
+    updated_new_leaves: BitMap,
 }
 
 impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
@@ -196,7 +574,9 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
             parent,
             appended: Vec::new(),
             overwrites: Overwrites::default(),
-            new_internal_nodes: Vec::new(),
+            unhashed_nodes: Vec::new(),
+            add_many_start: None,
+            updated_new_leaves: BitMap::new(),
         }
     }
 
@@ -205,13 +585,14 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         &self.parent.strategy
     }
 
-    /// Retain the live parent chain up to the first dropped weak link.
+    /// Retain the live ancestors past the parent, up to the first dropped weak link.
     ///
-    /// Nodes beyond that link are read from committed state.
+    /// The batch holds its parent itself. Holding these keeps the records of committed ancestors
+    /// with the merkleized batch. Uncommitted ancestors' records stay with it regardless.
     #[cfg(feature = "std")]
     pub(crate) fn retain_ancestors(&self) -> Vec<Arc<MerkleizedBatch<F, D, S>>> {
         let mut ancestors = Vec::new();
-        let mut current = Some(Arc::clone(&self.parent));
+        let mut current = self.parent.parent.as_ref().and_then(Weak::upgrade);
         while let Some(batch) = current {
             current = batch.parent.as_ref().and_then(Weak::upgrade);
             ancestors.push(batch);
@@ -264,19 +645,36 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         }
     }
 
+    /// Store an updated leaf digest. If `add_many` may have hashed the leaf's ancestors, record it
+    /// so `merkleize` rehashes them.
+    fn store_leaf(&mut self, loc: Location<F>, pos: Position<F>, digest: D) {
+        self.store_node(pos, digest);
+        if let Some(start) = self.add_many_start
+            && loc >= start
+        {
+            let bit = *loc - *start;
+            self.updated_new_leaves.extend_to(bit + 1);
+            self.updated_new_leaves.set(bit, true);
+        }
+    }
+
     /// Return every internal node this batch must hash, once each, grouped by height.
     fn hash_plan(&mut self) -> Vec<Vec<Position<F>>> {
-        let overwritten_leaves = self
+        let mut updated_leaves: Vec<_> = self
             .overwrites
             .keys()
             .map(|&pos| {
                 Location::try_from(pos).expect("only leaves are overwritten before merkleize")
             })
             .collect();
+        if let Some(start) = self.add_many_start {
+            updated_leaves.extend(self.updated_new_leaves.ones_iter().map(|bit| start + bit));
+        }
         plan_hashes(
+            self.size(),
             self.parent.size(),
-            overwritten_leaves,
-            core::mem::take(&mut self.new_internal_nodes),
+            updated_leaves,
+            core::mem::take(&mut self.unhashed_nodes),
         )
     }
 
@@ -301,7 +699,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
 
         for height in F::parent_heights(leaves) {
             self.appended.push(D::EMPTY);
-            push_node(&mut self.new_internal_nodes, height, size);
+            push_node(&mut self.unhashed_nodes, height, size);
             size += 1;
         }
 
@@ -333,25 +731,72 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         self.add_leaf_digest(digest)
     }
 
-    /// Encode and hash `items` across the strategy, adding their leaf digests in order.
+    /// Add `items` as leaves in order, encoding and hashing them across the strategy.
+    ///
+    /// The strategy splits the leaves before each worker groups equal-length messages.
+    /// Small ranges can fall below the hasher's batching threshold. Parents that span
+    /// ranges are grouped by level during [Self::merkleize].
+    ///
+    /// Matches calling [`add`](Self::add) on each item's encoding, which for `Bytes` includes a
+    /// length prefix, provided [`merkleize`](Self::merkleize) uses the same `hasher`. Otherwise the
+    /// root is unspecified.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the leaf count would exceed [`Family::MAX_LEAVES`].
     #[cfg(feature = "std")]
-    pub(crate) fn add_many<Item: Write + Send + Sync>(
-        self,
+    pub fn add_many<Item: Write + Sync>(
+        mut self,
         hasher: &impl Hasher<F, Digest = D>,
         items: &[Item],
     ) -> Self {
+        if items.is_empty() {
+            return self;
+        }
         let first = self.leaves();
-        let digests = self.strategy().map_init_collect_vec(
-            items.iter().enumerate(),
-            Vec::new,
-            |buf, (i, item)| {
-                let pos = Position::try_from(first + i as u64).expect("valid leaf location");
-                buf.clear();
-                item.write(buf);
-                hasher.leaf_digest(pos, buf.as_slice())
-            },
-        );
-        self.add_leaf_digests(digests)
+        self.add_many_start.get_or_insert(first);
+        let end = first
+            .checked_add(items.len() as u64)
+            .expect("leaf count overflow");
+        let new_len = (*F::location_to_position(end) - *self.parent.size()) as usize;
+        let old_len = self.appended.len();
+        let strategy = &self.parent.strategy;
+        let appended = &mut self.appended;
+        let unhashed_nodes = &mut self.unhashed_nodes;
+
+        strategy.run_batches(items.len(), NonZeroUsize::MIN, 1, |batches| {
+            appended.resize(new_len, D::EMPTY);
+            let nodes = &mut appended[old_len..];
+            let unhashed = batches.map_collect_vec(
+                |ranges| {
+                    // Each range takes its nodes off the front of `rest`, so the ranges must
+                    // cover `items` in order.
+                    let mut jobs = Vec::with_capacity(ranges.len());
+                    let mut rest = nodes;
+                    let mut covered = 0;
+                    for range in ranges {
+                        assert_eq!(range.start, covered, "ranges must cover the items in order");
+                        covered = range.end;
+                        let range_first = first + range.start as u64;
+                        let node_count = *F::location_to_position(first + range.end as u64)
+                            - *F::location_to_position(range_first);
+                        let range_nodes = rest
+                            .split_off_mut(..node_count as usize)
+                            .expect("range ends within the batch");
+                        jobs.push((range_first, &items[range], range_nodes));
+                    }
+                    assert!(rest.is_empty(), "ranges must cover the items in order");
+                    jobs
+                },
+                |(range_first, range_items, range_nodes)| {
+                    build_range(hasher, range_first, range_items, range_nodes)
+                },
+            );
+            for (height, pos) in unhashed.into_iter().flatten() {
+                push_node(unhashed_nodes, height, pos);
+            }
+        });
+        self
     }
 
     /// Validate that `loc` refers to an in-bounds, non-pruned leaf and return its position.
@@ -384,7 +829,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     ) -> Result<Self, Error<F>> {
         let pos = self.validate_loc(loc)?;
         let digest = hasher.leaf_digest(pos, element);
-        self.store_node(pos, digest);
+        self.store_leaf(loc, pos, digest);
         Ok(self)
     }
 
@@ -392,7 +837,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     #[cfg(any(feature = "std", test))]
     pub fn update_leaf_digest(mut self, loc: Location<F>, digest: D) -> Result<Self, Error<F>> {
         let pos = self.validate_loc(loc)?;
-        self.store_node(pos, digest);
+        self.store_leaf(loc, pos, digest);
         Ok(self)
     }
 
@@ -405,7 +850,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         }
         for (loc, digest) in updates {
             let pos = Position::try_from(*loc).expect("validated above");
-            self.store_node(pos, *digest);
+            self.store_leaf(*loc, pos, *digest);
         }
         Ok(self)
     }
@@ -413,12 +858,19 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     /// Consume this batch and produce an immutable [`MerkleizedBatch`] with computed dirty nodes.
     /// `base` provides committed node data as fallback during hash computation.
     ///
+    /// `base` must be the structure this batch's chain was forked from, at a state the chain
+    /// reached that includes the changes of every ancestor whose record the parent does not
+    /// retain. An earlier state still holds the old digests of the nodes those ancestors
+    /// overwrote and supplies them without error. Against any other base the nodes read from it
+    /// may not be the chain's, so the computed digests are unspecified.
+    ///
     /// # Panics
     ///
-    /// Panics if a node it reads is in neither the batch chain nor `base`. This happens when an
-    /// unapplied ancestor that appended the node has been dropped, or when `base` has been pruned
-    /// past a leaf this batch updates. The [module docs](crate::merkle::batch) describe both cases
-    /// under "Batch invalidation".
+    /// Panics if a node it reads is in neither the batch chain nor `base`. That happens when `base`
+    /// has been pruned past a leaf this batch updates, or when `base` lacks an ancestor that was
+    /// committed and dropped before the parent was merkleized and that appended a node this
+    /// batch reads, such as a peak of its tip. The [module docs](crate::merkle::batch) describe
+    /// which ancestors a batch retains under "Batch invalidation".
     pub fn merkleize(
         mut self,
         base: &Mem<F, D>,
@@ -434,11 +886,17 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
             .map(|level| level.iter().filter(|pos| **pos < parent_size).count())
             .sum();
         self.overwrites.reserve(overwritten);
+
+        // Every level computes its digests into the front of the same buffer, sized for the
+        // longest level.
+        let longest = levels.iter().map(Vec::len).max().unwrap_or(0);
+        let mut digests = vec![D::EMPTY; longest];
         for (height, positions) in levels.iter().enumerate() {
             if positions.is_empty() {
                 continue;
             }
-            self.merkleize_level(base, hasher, positions, height as u32);
+            let digests = &mut digests[..positions.len()];
+            self.merkleize_level(base, hasher, positions, height as u32, digests);
         }
 
         // Record the peaks of the state this batch represents. A batch without changes shares
@@ -446,16 +904,13 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         let tip_peaks: Arc<[D]> = if self.appended.is_empty() && self.overwrites.is_empty() {
             Arc::clone(&self.parent.data.tip_peaks)
         } else {
-            F::peaks(self.size())
-                .map(|(pos, _)| {
-                    self.get_node(base, pos)
-                        .expect("peak must be in the batch chain or base")
-                })
-                .collect()
+            shared_peaks(F::peaks(self.size()).map(|(pos, _)| {
+                self.get_node(base, pos)
+                    .expect("peak must be in the batch chain or base")
+            }))
         };
 
-        // Collect ancestor data by walking the parent chain (strong Arc + Weak walk).
-        let ancestors = collect_ancestor_batches(&self.parent);
+        let ancestors = collect_ancestor_batches(&self.parent, base);
 
         Arc::new(MerkleizedBatch {
             parent: Some(Arc::downgrade(&self.parent)),
@@ -481,64 +936,100 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         (left, right)
     }
 
-    /// Compute the digests of `positions` two at a time so the hasher can make progress on both
-    /// concurrently, appending `(position, digest)` results to `output`.
+    /// Compute the digests of `positions`, using [`Hasher::node_digest_many`] when the hasher
+    /// reports a wide node layout and enough nodes are present, and [`Hasher::node_digest_pair`]
+    /// otherwise. Writes each digest to its position's place in `digests`.
     fn zip_nodes(
         &self,
         base: &Mem<F, D>,
         hasher: &impl Hasher<F, Digest = D>,
         positions: &[Position<F>],
         height: u32,
-        output: &mut Vec<(Position<F>, D)>,
+        digests: &mut [D],
     ) {
-        let (pairs, remainder) = positions.as_chunks::<2>();
-        for pair in pairs {
-            let (left, right) = (pair[0], pair[1]);
-            let (ll, lr) = self.child_digests(base, left, height);
-            let (rl, rr) = self.child_digests(base, right, height);
-            let (left_digest, right_digest) =
-                hasher.node_digest_pair([(left, &ll, &lr), (right, &rl, &rr)]);
-            output.push((left, left_digest));
-            output.push((right, right_digest));
-        }
-        if let [pos] = remainder {
-            let (left, right) = self.child_digests(base, *pos, height);
-            output.push((*pos, hasher.node_digest(*pos, &left, &right)));
+        let Some(layout) = hasher
+            .node_layout()
+            .filter(|layout| positions.len() >= layout.min_width().get())
+        else {
+            let (pairs, remainder) = positions.as_chunks::<2>();
+            let (pair_digests, remainder_digest) = digests.as_chunks_mut::<2>();
+            for (pair, digests) in pairs.iter().zip(pair_digests) {
+                let (left, right) = (pair[0], pair[1]);
+                let (ll, lr) = self.child_digests(base, left, height);
+                let (rl, rr) = self.child_digests(base, right, height);
+                let (left_digest, right_digest) =
+                    hasher.node_digest_pair([(left, &ll, &lr), (right, &rl, &rr)]);
+                *digests = [left_digest, right_digest];
+            }
+            if let ([pos], [digest]) = (remainder, remainder_digest) {
+                let (left, right) = self.child_digests(base, *pos, height);
+                *digest = hasher.node_digest(*pos, &left, &right);
+            }
+            return;
+        };
+
+        let chunk_len = layout.width().get();
+        let scratch_len = chunk_len.min(positions.len());
+        let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
+        let mut heap_req;
+        let req: &mut [(Position<F>, D, D)] = if scratch_len <= STACK_NODES {
+            &mut stack_req[..scratch_len]
+        } else {
+            heap_req = vec![(Position::new(0), D::EMPTY, D::EMPTY); scratch_len];
+            &mut heap_req
+        };
+        for (pos_chunk, out_chunk) in positions
+            .chunks(chunk_len)
+            .zip(digests.chunks_mut(chunk_len))
+        {
+            for (slot, &pos) in req.iter_mut().zip(pos_chunk) {
+                let (l, r) = self.child_digests(base, pos, height);
+                *slot = (pos, l, r);
+            }
+            hasher.node_digest_many(&req[..pos_chunk.len()], out_chunk);
         }
     }
 
-    /// Compute digests for one height's dirty nodes via the configured strategy.
+    /// Compute digests for one height's dirty nodes via the configured strategy, overwriting
+    /// `digests`, which holds one slot per position, with each position's digest.
     ///
-    /// Positions are split evenly across the strategy's workers so each worker can pair
-    /// adjacent nodes for [`Hasher::node_digest_pair`]. The chunk size is rounded up to
-    /// even so no pair straddles a chunk boundary.
+    /// The strategy splits the positions into whole batches of the hasher's node batch width (or
+    /// adjacent pairs when the hasher has no wide layout), so every batch reaches
+    /// [`Hasher::node_digest_many`] or [`Hasher::node_digest_pair`] filled and only the last batch
+    /// can be partial.
     fn merkleize_level(
         &mut self,
         base: &Mem<F, D>,
         hasher: &impl Hasher<F, Digest = D>,
         positions: &[Position<F>],
         height: u32,
+        digests: &mut [D],
     ) {
-        let chunk = positions
-            .len()
-            .div_ceil(self.parent.strategy.manual().parallelism())
-            .max(1)
-            .next_multiple_of(2);
-        let computed: Vec<Vec<(Position<F>, D)>> =
-            self.parent.strategy.map_init_collect_vec_with_multiplier(
-                positions.chunks(chunk),
-                chunk,
-                || hasher.clone(),
-                |hasher, positions| {
-                    let mut computed = Vec::with_capacity(positions.len());
-                    self.zip_nodes(base, &*hasher, positions, height, &mut computed);
-                    computed
-                },
-            );
-        for nodes in computed {
-            for (pos, digest) in nodes {
-                self.store_node(pos, digest);
-            }
+        let unit = hasher
+            .node_layout()
+            .map_or(2, |layout| layout.width().get());
+        let units = positions.len().div_ceil(unit);
+        self.parent
+            .strategy
+            .run_batches(units, NonZeroUsize::MIN, unit, |batches| {
+                // The ranges cover the units in order, so each takes its digests off the front.
+                let mut rest = &mut *digests;
+                batches.map_collect_vec(
+                    |ranges| {
+                        ranges.into_iter().map(move |range| {
+                            let positions = &positions
+                                [unit * range.start..positions.len().min(unit * range.end)];
+                            let digests = rest
+                                .split_off_mut(..positions.len())
+                                .expect("range ends within the level");
+                            (positions, digests)
+                        })
+                    },
+                    |(positions, digests)| self.zip_nodes(base, hasher, positions, height, digests),
+                );
+            });
+        for (pos, digest) in positions.iter().zip(digests.iter()) {
+            self.store_node(*pos, *digest);
         }
     }
 }
@@ -570,29 +1061,42 @@ impl<F: Family, D: Digest> BatchData<F, D> {
     }
 }
 
-/// Collect the records of `parent` and the ancestors still reachable through its `Weak` chain,
-/// in root-to-tip order. Skips empty records (e.g. root batches from `from_mem`).
+/// Collect the records a child of `parent` retains, in root-to-tip order: the records `parent`
+/// retains, then `parent`'s own. Skips empty records (e.g. root batches from `from_mem`).
+///
+/// Of the records `parent` retains, the child leaves out the oldest ones that `base` has applied
+/// and whose batches are no longer reachable through `parent`'s `Weak` chain. A record `base` has
+/// not applied is retained whether or not its batch is reachable. What `base` has applied is
+/// read from its size and peaks, as the [module docs](crate::merkle::batch) describe.
 fn collect_ancestor_batches<F: Family, D: Digest, S: Strategy>(
     parent: &Arc<MerkleizedBatch<F, D, S>>,
+    base: &Mem<F, D>,
 ) -> Vec<Arc<BatchData<F, D>>> {
-    let mut ancestors = Vec::new();
-
-    // Parent is alive (strong Arc held by UnmerkleizedBatch).
-    if !parent.data.is_empty() {
-        ancestors.push(Arc::clone(&parent.data));
-    }
-
-    // Walk Weak chain for grandparents+.
+    // The reachable ancestors are the nearest ones, so their records are the newest that
+    // `parent` retains.
+    let mut reachable = 0;
     let mut current = parent.parent.as_ref().and_then(Weak::upgrade);
     while let Some(batch) = current {
         if !batch.data.is_empty() {
-            ancestors.push(Arc::clone(&batch.data));
+            reachable += 1;
         }
         current = batch.parent.as_ref().and_then(Weak::upgrade);
     }
+    let unreachable = parent.ancestors.len().saturating_sub(reachable);
 
-    ancestors.reverse();
-    ancestors
+    // Only unreachable records need a state check. At the parent's tip all have been applied.
+    let discard = if unreachable == 0 || base.is_at(parent.size(), &parent.data.tip_peaks) {
+        unreachable
+    } else {
+        unreachable.min(base.applied_ancestors(parent).unwrap_or(0))
+    };
+
+    let own = (!parent.data.is_empty()).then_some(&parent.data);
+    parent.ancestors[discard..]
+        .iter()
+        .chain(own)
+        .cloned()
+        .collect()
 }
 
 /// A speculative batch whose dirty Merkle nodes have been computed, in contrast to
@@ -613,8 +1117,9 @@ pub struct MerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     /// unchanged by all descendants, like `base_size`.
     pruning_boundary: Location<F>,
 
-    /// Records of the non-empty ancestors still alive at merkleize, in root-to-tip order. Each
-    /// record holds only that ancestor's own changes.
+    /// Records of the non-empty ancestors retained at merkleize, in root-to-tip order: every one
+    /// the base had not applied, and every one whose batch was still reachable. Each record holds
+    /// only that ancestor's own changes.
     pub(super) ancestors: Vec<Arc<BatchData<F, D>>>,
 
     pub(crate) strategy: S,
@@ -632,7 +1137,7 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
     /// Create a root batch representing the committed state of `mem`, using `strategy`
     /// for merkleization.
     pub fn from_mem_with_strategy(mem: &Mem<F, D>, strategy: S) -> Arc<Self> {
-        let peaks: Arc<[D]> = mem.peaks().collect();
+        let peaks = shared_peaks(mem.peaks());
         Arc::new(Self {
             parent: None,
             data: Arc::new(BatchData {
@@ -660,37 +1165,67 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
         self.ancestors.len()
     }
 
-    /// Resolve a node: own data -> Weak parent chain.
+    /// Resolve a node from this batch and its retained ancestor data, newest first.
     ///
-    /// Returns `None` for positions that only exist in the committed [`Mem`].
-    /// Callers that need committed data should fall back to [`Mem::get_node`]
-    /// (or use a layered adapter such as the one in `qmdb::current::batch`).
+    /// Returns `None` for positions that exist only in the committed [`Mem`]. Read those
+    /// positions with [`Mem::get_node`] or a reader that combines the batch and base.
     pub fn get_node(&self, pos: Position<F>) -> Option<D> {
         if pos >= self.size() {
             return None;
         }
 
-        // A batch's overwrites only hold positions below its parent's size.
-        if pos >= self.data.parent_size {
-            let i = (*pos - *self.data.parent_size) as usize;
-            return self.data.appended.get(i).copied();
-        }
-        if let Some(d) = self.data.overwrites.get(&pos) {
-            return Some(*d);
-        }
-        // Walk Weak parent chain.
-        let mut current = self.parent.as_ref().and_then(Weak::upgrade);
-        while let Some(batch) = current {
-            if pos >= batch.data.parent_size {
-                let i = (*pos - *batch.data.parent_size) as usize;
-                return batch.data.appended.get(i).copied();
+        // A record's overwrites only hold positions below its parent's size.
+        for data in core::iter::once(&self.data).chain(self.ancestors.iter().rev()) {
+            if pos >= data.parent_size {
+                let i = (*pos - *data.parent_size) as usize;
+                return data.appended.get(i).copied();
             }
-            if let Some(d) = batch.data.overwrites.get(&pos) {
+            if let Some(d) = data.overwrites.get(&pos) {
                 return Some(*d);
             }
-            current = batch.parent.as_ref().and_then(Weak::upgrade);
         }
         None
+    }
+
+    /// The digests of the nodes [`Family::nodes_to_pin`] names for `start`, in its order, each
+    /// resolved from this batch or else from `base`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ElementPruned`] if a node is in neither.
+    #[cfg(feature = "std")]
+    pub(crate) fn pinned_nodes_at(
+        &self,
+        base: &Mem<F, D>,
+        start: Location<F>,
+    ) -> Result<Vec<D>, Error<F>> {
+        let mut nodes = Vec::with_capacity(F::nodes_to_pin(start).count());
+        for pos in F::nodes_to_pin(start) {
+            let node = self
+                .get_node(pos)
+                .or_else(|| base.get_node(pos))
+                .ok_or(Error::ElementPruned(pos))?;
+            nodes.push(node);
+        }
+        Ok(nodes)
+    }
+
+    /// Iterate the nodes this batch appended or overwrote relative to its parent batch.
+    #[cfg(feature = "std")]
+    pub(crate) fn local_nodes(&self) -> impl Iterator<Item = (Position<F>, D)> + '_ {
+        self.data
+            .overwrites
+            .iter()
+            .map(|(&pos, &digest)| (pos, digest))
+            .chain(
+                self.data
+                    .appended
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &digest)| {
+                        (Position::new(*self.data.parent_size + index as u64), digest)
+                    }),
+            )
     }
 
     /// Compute the root digest after this batch's mutations using `inactive_peaks` and the bagging
@@ -748,8 +1283,7 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
 
     /// Create a child batch on top of this merkleized batch.
     ///
-    /// The batch becomes invalid if any ancestor is dropped before being applied, or a sibling
-    /// fork has been applied.
+    /// Applying a sibling fork to the base invalidates it.
     pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, D, S> {
         UnmerkleizedBatch::new(Arc::clone(self))
     }
@@ -757,6 +1291,30 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
     /// Number of nodes in the committed Mem when the batch chain was forked.
     pub const fn base_size(&self) -> Position<F> {
         self.base_size
+    }
+
+    /// The appended nodes of this batch and its retained ancestors that `mem` has not applied,
+    /// in root-to-tip order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Mem::validate_batch`], and [`Error::DataCorrupted`] if any of
+    /// those records overwrites a node.
+    #[cfg(feature = "std")]
+    pub(crate) fn unapplied<'a>(
+        &'a self,
+        mem: &Mem<F, D>,
+    ) -> Result<impl Iterator<Item = &'a [D]> + use<'a, F, D, S>, Error<F>> {
+        let start = mem.validate_batch(self)?;
+        let records = || {
+            self.ancestors[start..]
+                .iter()
+                .chain(core::iter::once(&self.data))
+        };
+        if records().any(|data| !data.overwrites.is_empty()) {
+            return Err(Error::DataCorrupted("batch overwrites nodes"));
+        }
+        Ok(records().map(|data| data.appended.as_slice()))
     }
 
     /// Return a reference to the batch's strategy.
@@ -781,10 +1339,29 @@ impl<F: Family, D: Digest, S: Strategy> Readable for MerkleizedBatch<F, D, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::merkle::{Bagging::ForwardFold, hasher::Standard, mem::Mem, path};
+    #[cfg(feature = "std")]
+    use crate::merkle::Graftable;
+    use crate::merkle::{
+        Bagging::ForwardFold,
+        hasher::{HINTED_SLOTS, Hinted, Standard, Unbatched, Usable},
+        mem::Mem,
+        path,
+    };
     use alloc::collections::BTreeSet;
     use commonware_cryptography::{Sha256, sha256};
-    use commonware_runtime::{Runner as _, deterministic};
+    use commonware_parallel::mocks::explore;
+    #[cfg(feature = "std")]
+    use commonware_parallel::{
+        Rayon,
+        mocks::{self, Explorer},
+        rayon::ThreadPoolBuilder,
+    };
+    #[cfg(feature = "std")]
+    use commonware_utils::NZUsize;
+    #[cfg(feature = "std")]
+    #[commonware_macros::stability(ALPHA)]
+    use core::marker::PhantomData;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     type D = sha256::Digest;
     type H = Standard<Sha256>;
@@ -815,503 +1392,726 @@ mod tests {
     }
 
     fn consistency_with_reference<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            for &n in &[1u64, 2, 10, 100, 199] {
-                let reference = build_reference::<F>(&hasher, n);
-                let base = Mem::<F, D>::new();
-                let mut batch = base.new_batch();
-                for i in 0..n {
-                    let element = hasher.digest(&i.to_be_bytes());
-                    batch = batch.add(&hasher, &element);
-                }
-                let merkleized = batch.merkleize(&base, &hasher);
-                let mut result = Mem::<F, D>::new();
-                result.apply_batch(&merkleized).unwrap();
-                assert_eq!(
-                    mem_root(&result, &hasher),
-                    mem_root(&reference, &hasher),
-                    "root mismatch for n={n}"
-                );
+        let hasher: H = Standard::new(ForwardFold);
+        for &n in &[1u64, 2, 10, 100, 199] {
+            let reference = build_reference::<F>(&hasher, n);
+            let base = Mem::<F, D>::new();
+            let mut batch = base.new_batch();
+            for i in 0..n {
+                let element = hasher.digest(&i.to_be_bytes());
+                batch = batch.add(&hasher, &element);
             }
-        });
+            let merkleized = batch.merkleize(&base, &hasher);
+            let mut result = Mem::<F, D>::new();
+            result.apply_batch(&merkleized).unwrap();
+            assert_eq!(
+                mem_root(&result, &hasher),
+                mem_root(&reference, &hasher),
+                "root mismatch for n={n}"
+            );
+        }
     }
 
     fn lifecycle<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let base_root = mem_root(&base, &hasher);
-            let mut batch = base.new_batch();
-            for i in 50u64..60 {
-                let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
-            }
-            let merkleized = batch.merkleize(&base, &hasher);
-            assert_ne!(batch_root(&merkleized, &hasher), base_root);
-            assert_eq!(mem_root(&base, &hasher), base_root);
-            // Apply and verify proof from the resulting Mem.
-            let mut applied = base;
-            applied.apply_batch(&merkleized).unwrap();
-            let loc = Location::<F>::new(55);
-            let element = hasher.digest(&55u64.to_be_bytes());
-            let proof = applied.proof(&hasher, loc, 0).unwrap();
-            assert!(proof.verify_element_inclusion(
-                &hasher,
-                &element,
-                loc,
-                &batch_root(&merkleized, &hasher)
-            ));
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let base_root = mem_root(&base, &hasher);
+        let mut batch = base.new_batch();
+        for i in 50u64..60 {
+            let element = hasher.digest(&i.to_be_bytes());
+            batch = batch.add(&hasher, &element);
+        }
+        let merkleized = batch.merkleize(&base, &hasher);
+        assert_ne!(batch_root(&merkleized, &hasher), base_root);
+        assert_eq!(mem_root(&base, &hasher), base_root);
+        // Apply and verify proof from the resulting Mem.
+        let mut applied = base;
+        applied.apply_batch(&merkleized).unwrap();
+        let loc = Location::<F>::new(55);
+        let element = hasher.digest(&55u64.to_be_bytes());
+        let proof = applied.proof(&hasher, loc, 0).unwrap();
+        assert!(proof.verify_element_inclusion(
+            &hasher,
+            loc,
+            &element,
+            &batch_root(&merkleized, &hasher)
+        ));
     }
 
     fn apply_batch<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mut base = build_reference::<F>(&hasher, 50);
-            let mut batch = base.new_batch();
-            for i in 50u64..75 {
-                let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
-            }
-            let merkleized = batch.merkleize(&base, &hasher);
-            let new_root = batch_root(&merkleized, &hasher);
-            base.apply_batch(&merkleized).unwrap();
-            assert_eq!(mem_root(&base, &hasher), new_root);
-            let reference = build_reference::<F>(&hasher, 75);
-            assert_eq!(mem_root(&base, &hasher), mem_root(&reference, &hasher));
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mut base = build_reference::<F>(&hasher, 50);
+        let mut batch = base.new_batch();
+        for i in 50u64..75 {
+            let element = hasher.digest(&i.to_be_bytes());
+            batch = batch.add(&hasher, &element);
+        }
+        let merkleized = batch.merkleize(&base, &hasher);
+        let new_root = batch_root(&merkleized, &hasher);
+        base.apply_batch(&merkleized).unwrap();
+        assert_eq!(mem_root(&base, &hasher), new_root);
+        let reference = build_reference::<F>(&hasher, 75);
+        assert_eq!(mem_root(&base, &hasher), mem_root(&reference, &hasher));
     }
 
     fn multiple_forks<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let base_root = mem_root(&base, &hasher);
-            let mut ba = base.new_batch();
-            for i in 50u64..60 {
-                let element = hasher.digest(&i.to_be_bytes());
-                ba = ba.add(&hasher, &element);
-            }
-            let ma = ba.merkleize(&base, &hasher);
-            let mut bb = base.new_batch();
-            for i in 100u64..105 {
-                let element = hasher.digest(&i.to_be_bytes());
-                bb = bb.add(&hasher, &element);
-            }
-            let mb = bb.merkleize(&base, &hasher);
-            assert_ne!(batch_root(&ma, &hasher), batch_root(&mb, &hasher));
-            assert_ne!(batch_root(&ma, &hasher), base_root);
-            assert_eq!(mem_root(&base, &hasher), base_root);
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let base_root = mem_root(&base, &hasher);
+        let mut ba = base.new_batch();
+        for i in 50u64..60 {
+            let element = hasher.digest(&i.to_be_bytes());
+            ba = ba.add(&hasher, &element);
+        }
+        let ma = ba.merkleize(&base, &hasher);
+        let mut bb = base.new_batch();
+        for i in 100u64..105 {
+            let element = hasher.digest(&i.to_be_bytes());
+            bb = bb.add(&hasher, &element);
+        }
+        let mb = bb.merkleize(&base, &hasher);
+        assert_ne!(batch_root(&ma, &hasher), batch_root(&mb, &hasher));
+        assert_ne!(batch_root(&ma, &hasher), base_root);
+        assert_eq!(mem_root(&base, &hasher), base_root);
     }
 
     fn fork_of_fork_reads<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let mut ba = base.new_batch();
-            for i in 50u64..60 {
-                let element = hasher.digest(&i.to_be_bytes());
-                ba = ba.add(&hasher, &element);
-            }
-            let ma = ba.merkleize(&base, &hasher);
-            let mut bb = ma.new_batch();
-            for i in 60u64..70 {
-                let element = hasher.digest(&i.to_be_bytes());
-                bb = bb.add(&hasher, &element);
-            }
-            let mb = bb.merkleize(&base, &hasher);
-            let reference = build_reference::<F>(&hasher, 70);
-            assert_eq!(batch_root(&mb, &hasher), mem_root(&reference, &hasher));
-            // Apply both batches and verify proofs from the resulting Mem.
-            let mut applied = base;
-            applied.apply_batch(&ma).unwrap();
-            applied.apply_batch(&mb).unwrap();
-            for i in [0u64, 25, 55, 65, 69] {
-                let loc = Location::<F>::new(i);
-                let element = hasher.digest(&i.to_be_bytes());
-                let proof = applied.proof(&hasher, loc, 0).unwrap();
-                assert!(proof.verify_element_inclusion(
-                    &hasher,
-                    &element,
-                    loc,
-                    &batch_root(&mb, &hasher)
-                ));
-            }
-        });
-    }
-
-    fn update_leaf_digest_roundtrip<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 100);
-            let base_root = mem_root(&base, &hasher);
-            let updated = Sha256::fill(0xFF);
-            let m = base
-                .new_batch()
-                .update_leaf_digest(Location::new(5), updated)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            assert_ne!(batch_root(&m, &hasher), base_root);
-            let pos5 = Position::<F>::try_from(Location::new(5)).unwrap();
-            let original = base.get_node(pos5).unwrap();
-            let m2 = base
-                .new_batch()
-                .update_leaf_digest(Location::new(5), original)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            assert_eq!(batch_root(&m2, &hasher), base_root);
-        });
-    }
-
-    fn update_and_add<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let base_root = mem_root(&base, &hasher);
-            let updated = Sha256::fill(0xAA);
-            let mut batch = base
-                .new_batch()
-                .update_leaf_digest(Location::new(10), updated)
-                .unwrap();
-            for i in 50u64..55 {
-                let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
-            }
-            let m = batch.merkleize(&base, &hasher);
-            assert_ne!(batch_root(&m, &hasher), base_root);
-            let pos10 = Position::<F>::try_from(Location::new(10)).unwrap();
-            assert_eq!(m.get_node(pos10), Some(updated));
-        });
-    }
-
-    fn update_leaf_batched_roundtrip<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 100);
-            let base_root = mem_root(&base, &hasher);
-            let updated = Sha256::fill(0xBB);
-            let locs = [0u64, 10, 50, 99];
-            let updates: Vec<(Location<F>, D)> =
-                locs.iter().map(|&i| (Location::new(i), updated)).collect();
-            let m = base
-                .new_batch()
-                .update_leaf_batched(&updates)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            assert_ne!(batch_root(&m, &hasher), base_root);
-            let restore: Vec<(Location<F>, D)> = locs
-                .iter()
-                .map(|&l| {
-                    let pos = Position::<F>::try_from(Location::new(l)).unwrap();
-                    (Location::new(l), base.get_node(pos).unwrap())
-                })
-                .collect();
-            let m2 = base
-                .new_batch()
-                .update_leaf_batched(&restore)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            assert_eq!(batch_root(&m2, &hasher), base_root);
-        });
-    }
-
-    fn proof_verification<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let mut batch = base.new_batch();
-            for i in 50u64..60 {
-                let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
-            }
-            let m = batch.merkleize(&base, &hasher);
-            // Apply and verify proofs from the resulting Mem.
-            let mut applied = base;
-            applied.apply_batch(&m).unwrap();
-            let loc = Location::<F>::new(55);
-            let element = hasher.digest(&55u64.to_be_bytes());
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let mut ba = base.new_batch();
+        for i in 50u64..60 {
+            let element = hasher.digest(&i.to_be_bytes());
+            ba = ba.add(&hasher, &element);
+        }
+        let ma = ba.merkleize(&base, &hasher);
+        let mut bb = ma.new_batch();
+        for i in 60u64..70 {
+            let element = hasher.digest(&i.to_be_bytes());
+            bb = bb.add(&hasher, &element);
+        }
+        let mb = bb.merkleize(&base, &hasher);
+        let reference = build_reference::<F>(&hasher, 70);
+        assert_eq!(batch_root(&mb, &hasher), mem_root(&reference, &hasher));
+        // Apply both batches and verify proofs from the resulting Mem.
+        let mut applied = base;
+        applied.apply_batch(&ma).unwrap();
+        applied.apply_batch(&mb).unwrap();
+        for i in [0u64, 25, 55, 65, 69] {
+            let loc = Location::<F>::new(i);
+            let element = hasher.digest(&i.to_be_bytes());
             let proof = applied.proof(&hasher, loc, 0).unwrap();
             assert!(proof.verify_element_inclusion(
                 &hasher,
-                &element,
                 loc,
-                &batch_root(&m, &hasher)
+                &element,
+                &batch_root(&mb, &hasher)
             ));
-            let range = Location::<F>::new(50)..Location::new(55);
-            let rp = applied.range_proof(&hasher, range.clone(), 0).unwrap();
-            let elements: Vec<D> = (50u64..55)
-                .map(|i| hasher.digest(&i.to_be_bytes()))
-                .collect();
-            assert!(rp.verify_range_inclusion(
-                &hasher,
-                &elements,
-                range.start,
-                &batch_root(&m, &hasher)
-            ));
-        });
+        }
+    }
+
+    fn update_leaf_digest_roundtrip<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 100);
+        let base_root = mem_root(&base, &hasher);
+        let updated = Sha256::fill(0xFF);
+        let m = base
+            .new_batch()
+            .update_leaf_digest(Location::new(5), updated)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        assert_ne!(batch_root(&m, &hasher), base_root);
+        let pos5 = Position::<F>::try_from(Location::new(5)).unwrap();
+        let original = base.get_node(pos5).unwrap();
+        let m2 = base
+            .new_batch()
+            .update_leaf_digest(Location::new(5), original)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        assert_eq!(batch_root(&m2, &hasher), base_root);
+    }
+
+    fn update_and_add<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let base_root = mem_root(&base, &hasher);
+        let updated = Sha256::fill(0xAA);
+        let mut batch = base
+            .new_batch()
+            .update_leaf_digest(Location::new(10), updated)
+            .unwrap();
+        for i in 50u64..55 {
+            let element = hasher.digest(&i.to_be_bytes());
+            batch = batch.add(&hasher, &element);
+        }
+        let m = batch.merkleize(&base, &hasher);
+        assert_ne!(batch_root(&m, &hasher), base_root);
+        let pos10 = Position::<F>::try_from(Location::new(10)).unwrap();
+        assert_eq!(m.get_node(pos10), Some(updated));
+    }
+
+    fn update_leaf_batched_roundtrip<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 100);
+        let base_root = mem_root(&base, &hasher);
+        let updated = Sha256::fill(0xBB);
+        let locs = [0u64, 10, 50, 99];
+        let updates: Vec<(Location<F>, D)> =
+            locs.iter().map(|&i| (Location::new(i), updated)).collect();
+        let m = base
+            .new_batch()
+            .update_leaf_batched(&updates)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        assert_ne!(batch_root(&m, &hasher), base_root);
+        let restore: Vec<(Location<F>, D)> = locs
+            .iter()
+            .map(|&l| {
+                let pos = Position::<F>::try_from(Location::new(l)).unwrap();
+                (Location::new(l), base.get_node(pos).unwrap())
+            })
+            .collect();
+        let m2 = base
+            .new_batch()
+            .update_leaf_batched(&restore)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        assert_eq!(batch_root(&m2, &hasher), base_root);
+    }
+
+    fn proof_verification<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let mut batch = base.new_batch();
+        for i in 50u64..60 {
+            let element = hasher.digest(&i.to_be_bytes());
+            batch = batch.add(&hasher, &element);
+        }
+        let m = batch.merkleize(&base, &hasher);
+        // Apply and verify proofs from the resulting Mem.
+        let mut applied = base;
+        applied.apply_batch(&m).unwrap();
+        let loc = Location::<F>::new(55);
+        let element = hasher.digest(&55u64.to_be_bytes());
+        let proof = applied.proof(&hasher, loc, 0).unwrap();
+        assert!(proof.verify_element_inclusion(&hasher, loc, &element, &batch_root(&m, &hasher)));
+        let range = Location::<F>::new(50)..Location::new(55);
+        let rp = applied.range_proof(&hasher, range.clone(), 0).unwrap();
+        let elements: Vec<D> = (50u64..55)
+            .map(|i| hasher.digest(&i.to_be_bytes()))
+            .collect();
+        assert!(rp.verify_range_inclusion(
+            &hasher,
+            range.start,
+            &elements,
+            &batch_root(&m, &hasher)
+        ));
     }
 
     /// A proof requested directly from a speculative [`MerkleizedBatch`], before it is applied to
     /// `base`, must succeed even when the Merkle path needs nodes that only exist in `base`. The
     /// batch chain alone does not contain nodes committed before the fork.
     fn speculative_proof_uses_base_fallback<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let mut batch = base.new_batch();
-            for i in 50u64..55 {
-                let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
-            }
-            let m = batch.merkleize(&base, &hasher);
-            let expected_root = batch_root(&m, &hasher);
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let mut batch = base.new_batch();
+        for i in 50u64..55 {
+            let element = hasher.digest(&i.to_be_bytes());
+            batch = batch.add(&hasher, &element);
+        }
+        let m = batch.merkleize(&base, &hasher);
+        let expected_root = batch_root(&m, &hasher);
 
-            // A newly appended leaf: the path needs the committed peaks.
-            let loc = Location::<F>::new(52);
-            let element = hasher.digest(&52u64.to_be_bytes());
-            let proof = m.proof(&base, &hasher, loc, 0).unwrap();
-            assert!(proof.verify_element_inclusion(&hasher, &element, loc, &expected_root));
+        // A newly appended leaf: the path needs the committed peaks.
+        let loc = Location::<F>::new(52);
+        let element = hasher.digest(&52u64.to_be_bytes());
+        let proof = m.proof(&base, &hasher, loc, 0).unwrap();
+        assert!(proof.verify_element_inclusion(&hasher, loc, &element, &expected_root));
 
-            // A committed leaf: the path needs committed siblings as well as committed peaks.
-            let loc = Location::<F>::new(49);
-            let element = hasher.digest(&49u64.to_be_bytes());
-            let proof = m.proof(&base, &hasher, loc, 0).unwrap();
-            assert!(proof.verify_element_inclusion(&hasher, &element, loc, &expected_root));
+        // A committed leaf: the path needs committed siblings as well as committed peaks.
+        let loc = Location::<F>::new(49);
+        let element = hasher.digest(&49u64.to_be_bytes());
+        let proof = m.proof(&base, &hasher, loc, 0).unwrap();
+        assert!(proof.verify_element_inclusion(&hasher, loc, &element, &expected_root));
 
-            // A range of new leaves and a range spanning the fork boundary.
-            for range in [
-                Location::<F>::new(50)..Location::<F>::new(55),
-                Location::<F>::new(45)..Location::<F>::new(55),
-            ] {
-                let elements: Vec<D> = (*range.start..*range.end)
-                    .map(|i| hasher.digest(&i.to_be_bytes()))
-                    .collect();
-                let rp = m.range_proof(&base, &hasher, range.clone(), 0).unwrap();
-                assert!(rp.verify_range_inclusion(&hasher, &elements, range.start, &expected_root));
-            }
-        });
+        // A range of new leaves and a range spanning the fork boundary.
+        for range in [
+            Location::<F>::new(50)..Location::<F>::new(55),
+            Location::<F>::new(45)..Location::<F>::new(55),
+        ] {
+            let elements: Vec<D> = (*range.start..*range.end)
+                .map(|i| hasher.digest(&i.to_be_bytes()))
+                .collect();
+            let rp = m.range_proof(&base, &hasher, range.clone(), 0).unwrap();
+            assert!(rp.verify_range_inclusion(&hasher, range.start, &elements, &expected_root));
+        }
     }
 
     fn empty_batch<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mut base = build_reference::<F>(&hasher, 50);
-            let base_root = mem_root(&base, &hasher);
-            let m = base.new_batch().merkleize(&base, &hasher);
-            assert_eq!(batch_root(&m, &hasher), base_root);
-            let child = m.new_batch().merkleize(&base, &hasher);
-            base.apply_batch(&child).unwrap();
-            assert_eq!(mem_root(&base, &hasher), base_root);
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mut base = build_reference::<F>(&hasher, 50);
+        let base_root = mem_root(&base, &hasher);
+        let m = base.new_batch().merkleize(&base, &hasher);
+        assert_eq!(batch_root(&m, &hasher), base_root);
+        let child = m.new_batch().merkleize(&base, &hasher);
+        base.apply_batch(&child).unwrap();
+        assert_eq!(mem_root(&base, &hasher), base_root);
     }
 
     fn batch_roundtrip<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let mut batch = base.new_batch();
-            for i in 50u64..55 {
-                let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
-            }
-            let merkleized = batch.merkleize(&base, &hasher);
-            let mut batch_again = merkleized.new_batch();
-            for i in 55u64..60 {
-                let element = hasher.digest(&i.to_be_bytes());
-                batch_again = batch_again.add(&hasher, &element);
-            }
-            let reference = build_reference::<F>(&hasher, 60);
-            assert_eq!(
-                batch_root(&batch_again.merkleize(&base, &hasher), &hasher),
-                mem_root(&reference, &hasher)
-            );
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let mut batch = base.new_batch();
+        for i in 50u64..55 {
+            let element = hasher.digest(&i.to_be_bytes());
+            batch = batch.add(&hasher, &element);
+        }
+        let merkleized = batch.merkleize(&base, &hasher);
+        let mut batch_again = merkleized.new_batch();
+        for i in 55u64..60 {
+            let element = hasher.digest(&i.to_be_bytes());
+            batch_again = batch_again.add(&hasher, &element);
+        }
+        let reference = build_reference::<F>(&hasher, 60);
+        assert_eq!(
+            batch_root(&batch_again.merkleize(&base, &hasher), &hasher),
+            mem_root(&reference, &hasher)
+        );
     }
 
     fn sequential_apply_batch<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mut base = build_reference::<F>(&hasher, 50);
-            let mut b1 = base.new_batch();
-            for i in 50u64..60 {
-                let element = hasher.digest(&i.to_be_bytes());
-                b1 = b1.add(&hasher, &element);
-            }
-            let m1 = b1.merkleize(&base, &hasher);
-            base.apply_batch(&m1).unwrap();
-            let mut b2 = base.new_batch();
-            for i in 60u64..70 {
-                let element = hasher.digest(&i.to_be_bytes());
-                b2 = b2.add(&hasher, &element);
-            }
-            let m2 = b2.merkleize(&base, &hasher);
-            base.apply_batch(&m2).unwrap();
-            let reference = build_reference::<F>(&hasher, 70);
-            assert_eq!(mem_root(&base, &hasher), mem_root(&reference, &hasher));
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mut base = build_reference::<F>(&hasher, 50);
+        let mut b1 = base.new_batch();
+        for i in 50u64..60 {
+            let element = hasher.digest(&i.to_be_bytes());
+            b1 = b1.add(&hasher, &element);
+        }
+        let m1 = b1.merkleize(&base, &hasher);
+        base.apply_batch(&m1).unwrap();
+        let mut b2 = base.new_batch();
+        for i in 60u64..70 {
+            let element = hasher.digest(&i.to_be_bytes());
+            b2 = b2.add(&hasher, &element);
+        }
+        let m2 = b2.merkleize(&base, &hasher);
+        base.apply_batch(&m2).unwrap();
+        let reference = build_reference::<F>(&hasher, 70);
+        assert_eq!(mem_root(&base, &hasher), mem_root(&reference, &hasher));
     }
 
     fn batch_on_pruned_base<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mut base = build_reference::<F>(&hasher, 100);
-            base.prune(Location::new(27)).unwrap();
-            let mut batch = base.new_batch();
-            for i in 100u64..110 {
-                let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
-            }
-            let m = batch.merkleize(&base, &hasher);
-            let expected_root = batch_root(&m, &hasher);
-            // Apply and verify proofs from the resulting Mem.
-            let mut applied = base;
-            applied.apply_batch(&m).unwrap();
-            let loc = Location::<F>::new(80);
-            let element = hasher.digest(&80u64.to_be_bytes());
-            let proof = applied.proof(&hasher, loc, 0).unwrap();
-            assert!(proof.verify_element_inclusion(&hasher, &element, loc, &expected_root));
-            assert!(matches!(
-                applied.proof(&hasher, Location::new(0), 0),
-                Err(Error::ElementPruned(_))
-            ));
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mut base = build_reference::<F>(&hasher, 100);
+        base.prune(Location::new(27)).unwrap();
+        let mut batch = base.new_batch();
+        for i in 100u64..110 {
+            let element = hasher.digest(&i.to_be_bytes());
+            batch = batch.add(&hasher, &element);
+        }
+        let m = batch.merkleize(&base, &hasher);
+        let expected_root = batch_root(&m, &hasher);
+        // Apply and verify proofs from the resulting Mem.
+        let mut applied = base;
+        applied.apply_batch(&m).unwrap();
+        let loc = Location::<F>::new(80);
+        let element = hasher.digest(&80u64.to_be_bytes());
+        let proof = applied.proof(&hasher, loc, 0).unwrap();
+        assert!(proof.verify_element_inclusion(&hasher, loc, &element, &expected_root));
+        assert!(matches!(
+            applied.proof(&hasher, Location::new(0), 0),
+            Err(Error::ElementPruned(_))
+        ));
     }
 
     fn three_deep_stacking<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mut base = build_reference::<F>(&hasher, 100);
-            let da = Sha256::fill(0xDD);
-            let db = Sha256::fill(0xEE);
-            let ma = base
-                .new_batch()
-                .update_leaf_digest(Location::new(5), da)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            let mb = ma
-                .new_batch()
-                .update_leaf_digest(Location::new(10), db)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            let mut bc = mb.new_batch();
-            for i in 300u64..310 {
-                let element = hasher.digest(&i.to_be_bytes());
-                bc = bc.add(&hasher, &element);
-            }
-            let mc = bc.merkleize(&base, &hasher);
-            let c_root = batch_root(&mc, &hasher);
-            base.apply_batch(&mc).unwrap();
-            assert_eq!(mem_root(&base, &hasher), c_root);
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mut base = build_reference::<F>(&hasher, 100);
+        let da = Sha256::fill(0xDD);
+        let db = Sha256::fill(0xEE);
+        let ma = base
+            .new_batch()
+            .update_leaf_digest(Location::new(5), da)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        let mb = ma
+            .new_batch()
+            .update_leaf_digest(Location::new(10), db)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        let mut bc = mb.new_batch();
+        for i in 300u64..310 {
+            let element = hasher.digest(&i.to_be_bytes());
+            bc = bc.add(&hasher, &element);
+        }
+        let mc = bc.merkleize(&base, &hasher);
+        let c_root = batch_root(&mc, &hasher);
+        base.apply_batch(&mc).unwrap();
+        assert_eq!(mem_root(&base, &hasher), c_root);
     }
 
     fn overwrite_collision<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mut base = build_reference::<F>(&hasher, 100);
-            let dx = Sha256::fill(0xAA);
-            let dy = Sha256::fill(0xBB);
-            let ma = base
-                .new_batch()
-                .update_leaf_digest(Location::new(5), dx)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            let mb = ma
-                .new_batch()
-                .update_leaf_digest(Location::new(5), dy)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            let b_root = batch_root(&mb, &hasher);
-            base.apply_batch(&mb).unwrap();
-            assert_eq!(mem_root(&base, &hasher), b_root);
-            let pos5 = Position::<F>::try_from(Location::new(5)).unwrap();
-            assert_eq!(base.get_node(pos5), Some(dy));
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mut base = build_reference::<F>(&hasher, 100);
+        let dx = Sha256::fill(0xAA);
+        let dy = Sha256::fill(0xBB);
+        let ma = base
+            .new_batch()
+            .update_leaf_digest(Location::new(5), dx)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        let mb = ma
+            .new_batch()
+            .update_leaf_digest(Location::new(5), dy)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        let b_root = batch_root(&mb, &hasher);
+        base.apply_batch(&mb).unwrap();
+        assert_eq!(mem_root(&base, &hasher), b_root);
+        let pos5 = Position::<F>::try_from(Location::new(5)).unwrap();
+        assert_eq!(base.get_node(pos5), Some(dy));
     }
 
     fn update_appended_leaf<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let mut batch = base.new_batch();
-            for i in 50u64..60 {
-                let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
-            }
-            let updated = Sha256::fill(0xEE);
-            let m = batch
-                .update_leaf_digest(Location::new(52), updated)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            let pos52 = Position::<F>::try_from(Location::new(52)).unwrap();
-            assert_eq!(m.get_node(pos52), Some(updated));
-            let mut reference = build_reference::<F>(&hasher, 60);
-            let batch = reference
-                .new_batch()
-                .update_leaf_digest(Location::new(52), updated)
-                .unwrap()
-                .merkleize(&reference, &hasher);
-            reference.apply_batch(&batch).unwrap();
-            assert_eq!(batch_root(&m, &hasher), mem_root(&reference, &hasher));
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let mut batch = base.new_batch();
+        for i in 50u64..60 {
+            let element = hasher.digest(&i.to_be_bytes());
+            batch = batch.add(&hasher, &element);
+        }
+        let updated = Sha256::fill(0xEE);
+        let m = batch
+            .update_leaf_digest(Location::new(52), updated)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        let pos52 = Position::<F>::try_from(Location::new(52)).unwrap();
+        assert_eq!(m.get_node(pos52), Some(updated));
+        let mut reference = build_reference::<F>(&hasher, 60);
+        let batch = reference
+            .new_batch()
+            .update_leaf_digest(Location::new(52), updated)
+            .unwrap()
+            .merkleize(&reference, &hasher);
+        reference.apply_batch(&batch).unwrap();
+        assert_eq!(batch_root(&m, &hasher), mem_root(&reference, &hasher));
     }
 
     fn update_leaf_element<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let base_root = mem_root(&base, &hasher);
-            let element = b"updated-element";
-            let m = base
-                .new_batch()
-                .update_leaf(&hasher, Location::new(5), element)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            assert_ne!(batch_root(&m, &hasher), base_root);
-            let mut base = base;
-            let batch = base
-                .new_batch()
-                .update_leaf(&hasher, Location::new(5), element)
-                .unwrap()
-                .merkleize(&base, &hasher);
-            base.apply_batch(&batch).unwrap();
-            assert_eq!(batch_root(&m, &hasher), mem_root(&base, &hasher));
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let base_root = mem_root(&base, &hasher);
+        let element = b"updated-element";
+        let m = base
+            .new_batch()
+            .update_leaf(&hasher, Location::new(5), element)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        assert_ne!(batch_root(&m, &hasher), base_root);
+        let mut base = base;
+        let batch = base
+            .new_batch()
+            .update_leaf(&hasher, Location::new(5), element)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        base.apply_batch(&batch).unwrap();
+        assert_eq!(batch_root(&m, &hasher), mem_root(&base, &hasher));
     }
 
     fn update_out_of_bounds<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let base = build_reference::<F>(&hasher, 50);
-            let r1 = base
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 50);
+        let r1 = base
+            .new_batch()
+            .update_leaf_digest(Location::new(50), Sha256::fill(0xFF));
+        assert!(matches!(r1, Err(Error::LeafOutOfBounds(_))));
+        let updates = [(Location::<F>::new(50), Sha256::fill(0xFF))];
+        let r2 = base.new_batch().update_leaf_batched(&updates);
+        assert!(matches!(r2, Err(Error::LeafOutOfBounds(_))));
+    }
+
+    /// A strategy that splits work into up to `parallelism` batches, run on one thread.
+    #[cfg(feature = "std")]
+    fn split_strategy(parallelism: usize) -> Explorer {
+        Explorer::parallel(&mocks::inline(NZUsize!(parallelism)))
+    }
+
+    /// `add_many` up to `MAX_LEAVES` matches `add`, including the leaf that creates the family's
+    /// tallest node.
+    #[cfg(feature = "std")]
+    fn add_many_at_limit<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let tallest = (1..63)
+            .take_while(|&h| F::birth_offset(h) <= *F::MAX_LEAVES)
+            .last()
+            .unwrap();
+        // Add the leaf that creates the tallest node, then fill up to `MAX_LEAVES` from 7 and
+        // from 300 leaves short. Each batch splits into up to three ranges.
+        for (first, count) in [
+            (F::birth_offset(tallest) - 1, 1u64),
+            (*F::MAX_LEAVES - 7, 7),
+            (*F::MAX_LEAVES - 300, 300),
+        ] {
+            let first = Location::new(first);
+            // Distinct pins, so reading the wrong one changes the root.
+            let pinned = F::nodes_to_pin(first)
+                .enumerate()
+                .map(|(i, _)| Sha256::fill(i as u8))
+                .collect();
+            let base = Mem::<F, D>::from_components(Vec::new(), first, pinned).unwrap();
+            let items: Vec<u64> = (0..count).collect();
+
+            let batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(3))
                 .new_batch()
-                .update_leaf_digest(Location::new(50), Sha256::fill(0xFF));
-            assert!(matches!(r1, Err(Error::LeafOutOfBounds(_))));
-            let updates = [(Location::<F>::new(50), Sha256::fill(0xFF))];
-            let r2 = base.new_batch().update_leaf_batched(&updates);
-            assert!(matches!(r2, Err(Error::LeafOutOfBounds(_))));
-        });
+                .add_many(&hasher, &items)
+                .merkleize(&base, &hasher);
+            let mut expected = base.new_batch();
+            for item in &items {
+                expected = expected.add(&hasher, &item.to_be_bytes());
+            }
+            let expected = expected.merkleize(&base, &hasher);
+
+            assert_eq!(batch.data.appended, expected.data.appended, "first={first}");
+            assert_eq!(
+                batch.root(&hasher, 0).unwrap(),
+                expected.root(&hasher, 0).unwrap(),
+                "first={first}"
+            );
+        }
+    }
+
+    /// Repeated `add_many` calls on real worker threads, interleaved with `add` and `update_leaf`
+    /// on a pruned base, match the same operations one leaf at a time in a child of a merkleized
+    /// parent batch.
+    #[cfg(feature = "std")]
+    fn add_many_mixed_operations<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        for parallelism in [1, 2, 3, 8] {
+            let strategy =
+                Explorer::parallel(&mocks::pooled(NZUsize!(parallelism), NZUsize!(parallelism)));
+            let mut base = build_reference::<F>(&hasher, 63);
+            base.prune_all();
+            let parent = base
+                .new_batch()
+                .add(&hasher, b"parent")
+                .merkleize(&base, &hasher);
+
+            let mut actual = MerkleizedBatch::from_mem_with_strategy(&base, strategy)
+                .new_batch()
+                .add(&hasher, b"parent");
+            let mut expected = parent.new_batch();
+            for count in [0, 1, 2, 63, 64, 127, 128, 129, 256, 511, 1000] {
+                actual = actual.add(&hasher, b"prefix");
+                expected = expected.add(&hasher, b"prefix");
+                let items: Vec<u64> = (0..count).collect();
+                actual = actual.add_many(&hasher, &items);
+                for item in &items {
+                    expected = expected.add(&hasher, &item.to_be_bytes());
+                }
+                // Leaf 63 is new in `actual` but a parent leaf in `expected`.
+                for loc in [63, *actual.leaves() / 2 + 32, *actual.leaves() - 1] {
+                    let loc = Location::new(loc);
+                    actual = actual.update_leaf(&hasher, loc, b"update").unwrap();
+                    expected = expected.update_leaf(&hasher, loc, b"update").unwrap();
+                }
+            }
+            let actual = actual.merkleize(&base, &hasher);
+            let expected = expected.merkleize(&base, &hasher);
+
+            assert_eq!(
+                actual.root(&hasher, 0).unwrap(),
+                expected.root(&hasher, 0).unwrap(),
+                "workers={parallelism}"
+            );
+            for pos in *parent.size()..*actual.size() {
+                let pos = Position::new(pos);
+                assert_eq!(
+                    actual.get_node(pos),
+                    expected.get_node(pos),
+                    "workers={parallelism} pos={pos}"
+                );
+            }
+        }
+    }
+
+    /// `add_many` split across workers matches adding the same items one at a time, on top of
+    /// committed leaves and an unapplied parent batch.
+    #[cfg(feature = "std")]
+    fn add_many_matches_add<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        for parallelism in [2, 3, 8] {
+            let strategy = split_strategy(parallelism);
+            // Includes sizes one and two short of a power of two.
+            for committed in [0u64, 1, 2, 3, 6, 7, 14, 30, 62, 63, 100] {
+                let base = build_reference::<F>(&hasher, committed);
+                for (parent_count, count) in [
+                    (0, 1),
+                    (0, 127),
+                    (0, 128),
+                    (0, 129),
+                    (0, 300),
+                    (0, 1000),
+                    // Eight workers split this parent into one-leaf ranges.
+                    (5, 200),
+                    (130, 777),
+                ] {
+                    let items: Vec<u64> = (0..(parent_count + count) as u64).collect();
+                    let (parent_items, child_items) = items.split_at(parent_count);
+
+                    let parent = MerkleizedBatch::from_mem_with_strategy(&base, strategy.clone())
+                        .new_batch()
+                        .add_many(&hasher, parent_items)
+                        .merkleize(&base, &hasher);
+                    let child = parent
+                        .new_batch()
+                        .add_many(&hasher, child_items)
+                        .merkleize(&base, &hasher);
+
+                    let mut expected_parent = base.new_batch();
+                    for item in parent_items {
+                        expected_parent = expected_parent.add(&hasher, &item.to_be_bytes());
+                    }
+                    let expected_parent = expected_parent.merkleize(&base, &hasher);
+                    let mut expected_child = expected_parent.new_batch();
+                    for item in child_items {
+                        expected_child = expected_child.add(&hasher, &item.to_be_bytes());
+                    }
+                    let expected_child = expected_child.merkleize(&base, &hasher);
+
+                    let case =
+                        format!("workers={parallelism} leaves={committed}+{parent_count}+{count}");
+                    assert_eq!(
+                        parent.data.appended, expected_parent.data.appended,
+                        "{case}"
+                    );
+                    assert_eq!(child.data.appended, expected_child.data.appended, "{case}");
+                    assert_eq!(
+                        child.root(&hasher, 0).unwrap(),
+                        expected_child.root(&hasher, 0).unwrap(),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Updates to committed and new leaves, then an append, after `add_many` match the same
+    /// operations after `add`.
+    #[cfg(feature = "std")]
+    fn add_many_then_mutate<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 30);
+        let items: Vec<u64> = (0..600).collect();
+
+        let mut batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(4))
+            .new_batch()
+            .add_many(&hasher, &items);
+        let mut expected = base.new_batch();
+        for item in &items {
+            expected = expected.add(&hasher, &item.to_be_bytes());
+        }
+        for loc in [3, 47, 629] {
+            batch = batch
+                .update_leaf(&hasher, Location::new(loc), b"updated")
+                .unwrap();
+            expected = expected
+                .update_leaf(&hasher, Location::new(loc), b"updated")
+                .unwrap();
+        }
+        let batch = batch.add(&hasher, b"extra").merkleize(&base, &hasher);
+        let expected = expected.add(&hasher, b"extra").merkleize(&base, &hasher);
+
+        assert_eq!(batch.data.appended, expected.data.appended);
+        assert_eq!(batch.data.overwrites, expected.data.overwrites);
+        assert_eq!(
+            batch.root(&hasher, 0).unwrap(),
+            expected.root(&hasher, 0).unwrap()
+        );
+    }
+
+    /// `add_many` on one range hashes every new node whose leaves all lie in the range.
+    #[cfg(feature = "std")]
+    fn add_many_hashes_nodes_in_range<F: Graftable>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let items: Vec<u64> = (0..64).collect();
+        for committed in 0..70 {
+            let base = build_reference::<F>(&hasher, committed);
+            let batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(1))
+                .new_batch()
+                .add_many(&hasher, &items);
+            for (pos, digest) in (*base.size()..).zip(&batch.appended) {
+                let pos = Position::<F>::new(pos);
+                if Location::try_from(pos).is_ok() {
+                    continue;
+                }
+                let leftmost = *F::leftmost_leaf(pos, F::pos_to_height(pos));
+                assert_eq!(
+                    *digest == D::EMPTY,
+                    leftmost < committed,
+                    "committed={committed} pos={pos}"
+                );
+            }
+        }
+    }
+
+    /// `add_many` past `MAX_LEAVES` panics.
+    #[cfg(feature = "std")]
+    fn add_many_past_limit<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let first = Location::new(*F::MAX_LEAVES - 1);
+        let pinned = F::nodes_to_pin(first).map(|_| D::EMPTY).collect();
+        let base = Mem::<F, D>::from_components(Vec::new(), first, pinned).unwrap();
+        let _ = base.new_batch().add_many(&hasher, &[0u64, 1]);
+    }
+
+    /// Updates are recorded once per leaf, and only from the first leaf `add_many` added, since
+    /// earlier leaves have no ancestors that `add_many` hashed.
+    #[cfg(feature = "std")]
+    fn add_many_records_updates_once<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 31);
+
+        // Without `add_many`, no update is recorded.
+        let mut batch = base
+            .new_batch()
+            .add_leaf_digests((0..64u8).map(Sha256::fill));
+        let updates: Vec<u64> = (31..95).collect();
+        for &loc in &updates {
+            batch = batch
+                .update_leaf_digest(Location::new(loc), Sha256::fill(0xAA))
+                .unwrap();
+        }
+        assert!(batch.updated_new_leaves.is_empty());
+        assert_plan_is_exact(batch, &updates);
+
+        let items: Vec<u64> = (0..100).collect();
+        let mut batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(3))
+            .new_batch()
+            .add(&hasher, b"before")
+            // Starts at leaf 32, so its first leaf has ancestors `add_many` hashes.
+            .add_many(&hasher, &items)
+            .add(&hasher, b"after");
+        let updates = [31, 32, 80, 131, 132, 80];
+        for &loc in &updates {
+            batch = batch
+                .update_leaf_digest(Location::new(loc), Sha256::fill(0xAA))
+                .unwrap();
+        }
+        assert_plan_is_exact(batch, &updates);
+
+        // Alternating updates to two leaves record each once.
+        let mut batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(2))
+            .new_batch()
+            .add(&hasher, b"before")
+            .add_many(&hasher, &items[..2]);
+        for i in 0..1000u16 {
+            let loc = Location::new(32 + u64::from(i % 2));
+            batch = batch
+                .update_leaf_digest(loc, Sha256::fill(i as u8))
+                .unwrap();
+        }
+        assert_eq!(batch.updated_new_leaves.len(), 2);
+        assert_eq!(batch.updated_new_leaves.count_ones(), 2);
+        assert_plan_is_exact(batch, &[32, 33]);
     }
 
     /// Compare roots with a tree built only by appending.
@@ -1408,38 +2208,156 @@ mod tests {
                 batch = batch.add_leaf_digest(Sha256::fill(0xBB + i));
             }
 
-            // Build the expected set from new internal nodes, then walk each overwritten
-            // leaf's ancestors separately.
-            let mut expected = BTreeSet::new();
-            for pos in *base.size()..*batch.size() {
-                let pos = Position::<F>::new(pos);
-                if Location::try_from(pos).is_err() {
-                    expected.insert((F::pos_to_height(pos), pos));
-                }
-            }
-            for &loc in updates {
-                let loc = Location::new(loc);
-                let mut first_leaf = Location::new(0);
-                for (peak, height) in F::peaks(batch.size()) {
-                    let end = first_leaf + (1u64 << height);
-                    if loc < end {
-                        for (parent, _, h) in path::Iterator::new(peak, height, first_leaf, loc) {
-                            expected.insert((h, parent));
-                        }
-                        break;
-                    }
-                    first_leaf = end;
-                }
-            }
+            assert_plan_is_exact(batch, updates);
+        }
+    }
 
-            let levels = batch.hash_plan();
-            let actual: Vec<_> = levels
-                .iter()
-                .enumerate()
-                .flat_map(|(h, positions)| positions.iter().map(move |&pos| (h as u32, pos)))
-                .collect();
-            assert_eq!(actual.len(), expected.len(), "updates={updates:?}");
-            assert_eq!(actual.into_iter().collect::<BTreeSet<_>>(), expected);
+    /// Check that after `add_many`, the plan holds the nodes it left unhashed and the ancestors of
+    /// leaves updated before or after it, once each.
+    #[cfg(feature = "std")]
+    fn add_many_hash_plan_is_exact<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_reference::<F>(&hasher, 37);
+        let items: Vec<u64> = (0..300).collect();
+        let cases: [&[u64]; 5] = [
+            &[],
+            &[40],
+            // A parent leaf, a new leaf updated twice, and the last leaf.
+            &[36, 37, 337, 37],
+            &[0, 100, 101, 200, 336],
+            // Leaves under nodes left for `merkleize` and under nodes `add_many` hashed.
+            &[5, 50, 150, 237, 238, 250, 300],
+        ];
+        for parallelism in [1, 2, 3, 8] {
+            for updates in cases {
+                // Update a parent leaf first, so `add_many` runs on a batch with overwrites.
+                let mut batch =
+                    MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(parallelism))
+                        .new_batch()
+                        .update_leaf_digest(Location::new(20), Sha256::fill(0xBB))
+                        .unwrap()
+                        .add_many(&hasher, &items[..200])
+                        .add(&hasher, b"between")
+                        .add_many(&hasher, &items[200..]);
+                for &loc in updates {
+                    batch = batch
+                        .update_leaf_digest(Location::new(loc), Sha256::fill(0xAA))
+                        .unwrap();
+                }
+                let updates: Vec<u64> = updates.iter().copied().chain([20]).collect();
+                assert_plan_is_exact(batch, &updates);
+            }
+        }
+    }
+
+    /// Check that the plan holds every new internal node not yet hashed and every ancestor of the
+    /// `updates` leaves, once each.
+    fn assert_plan_is_exact<F: Family, S: Strategy>(
+        mut batch: UnmerkleizedBatch<F, D, S>,
+        updates: &[u64],
+    ) {
+        // New internal nodes hold placeholders until they are hashed.
+        let mut expected = BTreeSet::new();
+        for (pos, digest) in (*batch.parent.size()..).zip(&batch.appended) {
+            let pos = Position::<F>::new(pos);
+            if Location::try_from(pos).is_err() && *digest == D::EMPTY {
+                expected.insert((F::pos_to_height(pos), pos));
+            }
+        }
+        for &loc in updates {
+            let loc = Location::new(loc);
+            let mut first_leaf = Location::new(0);
+            for (peak, height) in F::peaks(batch.size()) {
+                let end = first_leaf + (1u64 << height);
+                if loc < end {
+                    for (parent, _, h) in path::Iterator::new(peak, height, first_leaf, loc) {
+                        expected.insert((h, parent));
+                    }
+                    break;
+                }
+                first_leaf = end;
+            }
+        }
+
+        let levels = batch.hash_plan();
+        let actual: Vec<_> = levels
+            .iter()
+            .enumerate()
+            .flat_map(|(h, positions)| positions.iter().map(move |&pos| (h as u32, pos)))
+            .collect();
+        assert_eq!(actual.len(), expected.len(), "updates={updates:?}");
+        assert_eq!(
+            actual.into_iter().collect::<BTreeSet<_>>(),
+            expected,
+            "updates={updates:?}"
+        );
+    }
+
+    /// Counts the paired and lone node hashes a merkleization performs.
+    #[derive(Clone)]
+    struct CountingHasher<'a> {
+        inner: H,
+        pairs: &'a AtomicUsize,
+        singles: &'a AtomicUsize,
+    }
+
+    impl<F: Family> Hasher<F> for CountingHasher<'_> {
+        type Digest = D;
+
+        fn hash(&self, parts: &[&[u8]]) -> D {
+            <H as Hasher<F>>::hash(&self.inner, parts)
+        }
+
+        fn root_bagging(&self) -> crate::merkle::Bagging {
+            <H as Hasher<F>>::root_bagging(&self.inner)
+        }
+
+        fn node_digest(&self, pos: Position<F>, left: &D, right: &D) -> D {
+            self.singles.fetch_add(1, Ordering::Relaxed);
+            <H as Hasher<F>>::node_digest(&self.inner, pos, left, right)
+        }
+
+        fn node_digest_pair(&self, nodes: [(Position<F>, &D, &D); 2]) -> (D, D) {
+            self.pairs.fetch_add(1, Ordering::Relaxed);
+            <H as Hasher<F>>::node_digest_pair(&self.inner, nodes)
+        }
+    }
+
+    /// Merkleizes `n` appends on `strategy` and returns the root with the number of paired and
+    /// lone node hashes it took.
+    fn merkleize_counting<F: Family>(n: u64, strategy: impl Strategy) -> (D, usize, usize) {
+        let (pairs, singles) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let hasher = CountingHasher {
+            inner: Standard::new(ForwardFold),
+            pairs: &pairs,
+            singles: &singles,
+        };
+        let base = Mem::<F, D>::new();
+        let mut batch = base.new_batch_with_strategy(strategy);
+        for i in 0..n {
+            let element = Hasher::<F>::digest(&hasher, &i.to_be_bytes());
+            batch = batch.add(&hasher, &element);
+        }
+        let root = batch.merkleize(&base, &hasher).root(&hasher, 0).unwrap();
+        (
+            root,
+            pairs.load(Ordering::Relaxed),
+            singles.load(Ordering::Relaxed),
+        )
+    }
+
+    /// A split level hashes the same node pairs as a serial one. Batches hold whole adjacent
+    /// pairs, so splitting changes neither the root nor the counts of paired and lone node hashes.
+    fn level_batches_keep_pairs<F: Family>() {
+        for n in [1u64, 2, 3, 10, 100, 199] {
+            let serial = merkleize_counting::<F>(n, commonware_parallel::Sequential);
+            explore(|strategy| {
+                let result = merkleize_counting::<F>(n, strategy.clone());
+                assert_eq!(
+                    result, serial,
+                    "merkleizing {n} leaves must match the serial root and hash counts"
+                );
+            });
         }
     }
 
@@ -1447,6 +2365,7 @@ mod tests {
     /// locates its appended nodes from its own parent size. Nodes that exist only in the committed
     /// base read as `None`.
     fn get_node_resolves_from_writing_batch<F: Family>() {
+        // Use distinct digests to identify which batch supplies each node above a committed base.
         let hasher: H = Standard::new(ForwardFold);
         let base = build_reference::<F>(&hasher, 10);
         let (x, y, z, w) = (
@@ -1490,11 +2409,11 @@ mod tests {
                 assert_eq!(batch.get_node(batch.size()), None);
             };
 
-        // An empty batch holds no nodes of its own, so every read walks its ancestors.
+        // An empty batch holds no nodes of its own, so every read uses retained ancestor records.
         let empty = b.new_batch().merkleize(&base, &hasher);
         check_ancestor_nodes(&empty);
 
-        // C returns its own leaf 9 and leaf 11 and reads other nodes through `empty`.
+        // C returns its own leaf 9 and leaf 11 and reads older nodes from retained records.
         let c = empty
             .new_batch()
             .update_leaf_digest(Location::new(9), z)
@@ -1505,11 +2424,75 @@ mod tests {
         assert_eq!(c.get_node(leaf_9), Some(z));
         assert_eq!(c.get_node(leaf_11), Some(w));
         check_ancestor_nodes(&c);
+
+        // Overwrite leaf 0 again, then give the last batch no nodes of its own.
+        let d = c
+            .new_batch()
+            .update_leaf_digest(Location::new(0), w)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        let e = d.new_batch().merkleize(&base, &hasher);
+
+        // Drop every ancestor handle. The empty tip must retain the latest values from the chain.
+        drop((a, b, empty, c, d));
+        assert_eq!(e.get_node(leaf_0), Some(w));
+        assert_eq!(e.get_node(leaf_9), Some(z));
+        assert_eq!(e.get_node(leaf_10), Some(x));
+        assert_eq!(e.get_node(leaf_11), Some(w));
+        assert_eq!(e.get_node(leaf_5), None);
+        assert_eq!(e.get_node(e.size()), None);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmr_add_many_matches_add() {
+        add_many_matches_add::<crate::mmr::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmr_add_many_then_mutate() {
+        add_many_then_mutate::<crate::mmr::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmr_add_many_records_updates_once() {
+        add_many_records_updates_once::<crate::mmr::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmr_add_many_hashes_nodes_in_range() {
+        add_many_hashes_nodes_in_range::<crate::mmr::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[should_panic(expected = "leaf count overflow")]
+    fn mmr_add_many_past_limit() {
+        add_many_past_limit::<crate::mmr::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmr_add_many_at_limit() {
+        add_many_at_limit::<crate::mmr::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmr_add_many_mixed_operations() {
+        add_many_mixed_operations::<crate::mmr::Family>();
     }
 
     #[test]
     fn mmr_consistency() {
         consistency_with_reference::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_level_batches_keep_pairs() {
+        level_batches_keep_pairs::<crate::mmr::Family>();
     }
     #[test]
     fn mmr_lifecycle() {
@@ -1596,9 +2579,62 @@ mod tests {
         get_node_resolves_from_writing_batch::<crate::mmr::Family>();
     }
 
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmr_add_many_hash_plan_is_exact() {
+        add_many_hash_plan_is_exact::<crate::mmr::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmb_add_many_matches_add() {
+        add_many_matches_add::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmb_add_many_then_mutate() {
+        add_many_then_mutate::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmb_add_many_records_updates_once() {
+        add_many_records_updates_once::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmb_add_many_hashes_nodes_in_range() {
+        add_many_hashes_nodes_in_range::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[should_panic(expected = "leaf count overflow")]
+    fn mmb_add_many_past_limit() {
+        add_many_past_limit::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmb_add_many_at_limit() {
+        add_many_at_limit::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmb_add_many_mixed_operations() {
+        add_many_mixed_operations::<crate::mmb::Family>();
+    }
+
     #[test]
     fn mmb_consistency() {
         consistency_with_reference::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_level_batches_keep_pairs() {
+        level_batches_keep_pairs::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_lifecycle() {
@@ -1616,39 +2652,35 @@ mod tests {
     /// A structure rebuilt from the pinned nodes at `n - 1` plus the final element generates a
     /// verifiable proof for that element against the root at `n`.
     fn tip_proof_from_pins<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            for &n in &[1u64, 2, 3, 8, 100, 199] {
-                let reference = build_reference::<F>(&hasher, n);
-                let boundary = Location::new(n - 1);
-                let pin_map = reference.nodes_to_pin(boundary);
-                let pinned_nodes: Vec<D> =
-                    F::nodes_to_pin(boundary).map(|pos| pin_map[&pos]).collect();
-                let element = hasher.digest(&(n - 1).to_be_bytes());
+        let hasher: H = Standard::new(ForwardFold);
+        for &n in &[1u64, 2, 3, 8, 100, 199] {
+            let reference = build_reference::<F>(&hasher, n);
+            let boundary = Location::new(n - 1);
+            let pin_map = reference.nodes_to_pin(boundary);
+            let pinned_nodes: Vec<D> = F::nodes_to_pin(boundary).map(|pos| pin_map[&pos]).collect();
+            let element = hasher.digest(&(n - 1).to_be_bytes());
 
-                let peaks = F::peaks(F::location_to_position(Location::new(n))).count();
-                for inactive_peaks in 0..=peaks.min(2) {
-                    let root = reference.root(&hasher, inactive_peaks).unwrap();
+            let peaks = F::peaks(F::location_to_position(Location::new(n))).count();
+            for inactive_peaks in 0..=peaks.min(2) {
+                let root = reference.root(&hasher, inactive_peaks).unwrap();
 
-                    let mut rebuilt = Mem::<F, D>::init(crate::merkle::mem::Config {
-                        nodes: Vec::new(),
-                        pruning_boundary: boundary,
-                        pinned_nodes: pinned_nodes.clone(),
-                    })
-                    .unwrap();
-                    let batch = rebuilt
-                        .new_batch()
-                        .add(&hasher, &element)
-                        .merkleize(&rebuilt, &hasher);
-                    rebuilt.apply_batch(&batch).unwrap();
-                    assert_eq!(rebuilt.root(&hasher, inactive_peaks).unwrap(), root);
+                let mut rebuilt = Mem::<F, D>::init(crate::merkle::mem::Config {
+                    nodes: Vec::new(),
+                    pruning_boundary: boundary,
+                    pinned_nodes: pinned_nodes.clone(),
+                })
+                .unwrap();
+                let batch = rebuilt
+                    .new_batch()
+                    .add(&hasher, &element)
+                    .merkleize(&rebuilt, &hasher);
+                rebuilt.apply_batch(&batch).unwrap();
+                assert_eq!(rebuilt.root(&hasher, inactive_peaks).unwrap(), root);
 
-                    let proof = rebuilt.proof(&hasher, boundary, inactive_peaks).unwrap();
-                    assert!(proof.verify_range_inclusion(&hasher, &[element], boundary, &root));
-                }
+                let proof = rebuilt.proof(&hasher, boundary, inactive_peaks).unwrap();
+                assert!(proof.verify_range_inclusion(&hasher, boundary, &[element], &root));
             }
-        });
+        }
     }
 
     #[test]
@@ -1732,5 +2764,408 @@ mod tests {
     #[test]
     fn mmb_get_node_resolves_from_writing_batch() {
         get_node_resolves_from_writing_batch::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmb_add_many_hash_plan_is_exact() {
+        add_many_hash_plan_is_exact::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    struct RawLeaf(Vec<u8>);
+
+    #[cfg(feature = "std")]
+    impl Write for RawLeaf {
+        fn write(&self, buf: &mut impl bytes::BufMut) {
+            buf.put_slice(&self.0);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[rstest::rstest]
+    // Four leaves per range fall below the minimum of seven.
+    #[case::below_minimum(32, 32 + 16 + 8, 0)]
+    // Each range batches sixteen leaves and eight first-level parents.
+    #[case::full_group(128, 128 + 64 + 32 + 16 + 8, 8 * (16 + 8))]
+    fn split_append_counts_local_groups(
+        #[case] len: u8,
+        #[case] serial_slots: usize,
+        #[case] split_slots: usize,
+    ) {
+        // Run all eight ranges on one worker so the thread-local counter sees every slot.
+        let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap());
+        let split =
+            Explorer::parallel(&Rayon::with_pool(pool.clone()).with_parallelism(NZUsize!(8)));
+        pool.install(|| {
+            let base = Mem::<crate::mmr::Family, D>::new();
+            let hasher = Standard::<Hinted<16, 7, 128, 128>>::new(ForwardFold);
+
+            // Count the batched slots on each path, then compare the roots.
+            let items: Vec<_> = (0..len).map(|i| RawLeaf(vec![i; 32])).collect();
+            let serial = base
+                .new_batch()
+                .add_many(&hasher, &items)
+                .merkleize(&base, &hasher);
+            assert_eq!(HINTED_SLOTS.replace(0), serial_slots);
+            let parallel = base
+                .new_batch_with_strategy(split)
+                .add_many(&hasher, &items)
+                .merkleize(&base, &hasher);
+            assert_eq!(HINTED_SLOTS.replace(0), split_slots);
+            assert_eq!(
+                parallel.root(&hasher, 0).unwrap(),
+                serial.root(&hasher, 0).unwrap()
+            );
+        });
+    }
+
+    #[cfg(feature = "std")]
+    #[commonware_macros::stability(ALPHA)]
+    #[rstest::rstest]
+    #[case::sha512(PhantomData::<commonware_cryptography::Sha512>)]
+    #[case::native_sha256(PhantomData::<commonware_cryptography_sha2::Sha256>)]
+    #[case::native_sha512(PhantomData::<commonware_cryptography_sha2::Sha512>)]
+    #[case::sha3_256(PhantomData::<commonware_cryptography_keccak::Sha3_256>)]
+    #[case::keccak256(PhantomData::<commonware_cryptography_keccak::Keccak256>)]
+    #[case::blake3(PhantomData::<commonware_cryptography_blake3::Blake3>)]
+    fn strided_merkle_roots_match_unbatched<H: commonware_cryptography::Hasher>(
+        #[case] _hasher: PhantomData<H>,
+        #[values(32, 1016, 1017)] len: usize,
+    ) {
+        // The position adds eight bytes, taking the two longer messages
+        // to the BLAKE3 chunk boundary and one byte beyond it.
+        let base = Mem::<crate::mmr::Family, H::Digest>::new();
+        let hasher = Standard::<H>::new(ForwardFold);
+        let unbatched = Unbatched(hasher.clone());
+        let items: Vec<_> = (0..65).map(|i| RawLeaf(vec![i; len])).collect();
+
+        // Compare the complete tree, including parents made from each hasher's digests.
+        let actual = base
+            .new_batch()
+            .add_many(&hasher, &items)
+            .merkleize(&base, &hasher);
+        let expected = base
+            .new_batch()
+            .add_many(&unbatched, &items)
+            .merkleize(&base, &unbatched);
+        assert_eq!(
+            actual.root(&hasher, 0).unwrap(),
+            expected.root(&hasher, 0).unwrap()
+        );
+    }
+
+    /// Batched `add_many` matches unbatched hashing across small (streaming), large, mixed-length,
+    /// and oversized leaf ranges, on empty and non-empty bases, for both serial and parallel runs.
+    #[cfg(feature = "std")]
+    fn add_many_batched_matches_unbatched<F: Family>() {
+        let standard: H = Standard::new(ForwardFold);
+        let unbatched = Unbatched(standard.clone());
+        let usable: Standard<Usable> = Standard::new(ForwardFold);
+        let wide: Standard<Hinted<32, 3, 128, 128>> = Standard::new(ForwardFold);
+
+        // Limit 64 disables node batching (72 > 64), so `HINTED_SLOTS` counts leaf batches alone.
+        let leaf_only: Standard<Hinted<4, 2, 128, 64>> = Standard::new(ForwardFold);
+        assert!(Hasher::<F>::node_layout(&leaf_only).is_none());
+
+        // Small range (< min_width = 2) stays on the streaming path and invokes no strided hash.
+        let one = [RawLeaf(vec![0x11; 32])];
+        let empty = Mem::<F, D>::new();
+        HINTED_SLOTS.with(|s| s.set(0));
+        let b = empty
+            .new_batch()
+            .add_many(&usable, &one)
+            .merkleize(&empty, &usable);
+        assert_eq!(HINTED_SLOTS.with(core::cell::Cell::get), 0);
+        let expected = empty
+            .new_batch()
+            .add_many(&unbatched, &one)
+            .merkleize(&empty, &unbatched);
+        assert_eq!(
+            b.root(&standard, 0).unwrap(),
+            expected.root(&standard, 0).unwrap()
+        );
+
+        // Count leaf slots with internal node batching disabled.
+        let leaf_cases: [(&str, &[usize], usize); 4] = [
+            // Oversized leaf (> MAX_BATCH_LEAF_LEN) hashes directly and preserves pending batch.
+            (
+                "oversized_preserves_batch",
+                &[48, MAX_BATCH_LEAF_LEN + 1, 48],
+                2,
+            ),
+            // Unsupported length (leaf_layout == None) also leaves pending buckets untouched.
+            ("unsupported_preserves_batch", &[48, 100, 48], 2),
+            // Alternating lengths fill two independent buckets.
+            ("alternating_lengths", &[32, 48, 32, 48], 4),
+            // Once MAX_LEAF_BUCKETS distinct lengths are active, additional lengths hash directly
+            // without evicting active buckets.
+            (
+                "bucket_cap_overflow_hashes_directly",
+                &[16, 20, 24, 28, 32, 32, 16, 20, 24, 28],
+                8,
+            ),
+        ];
+        for (case, lens, expected_slots) in leaf_cases {
+            let items: Vec<RawLeaf> = lens
+                .iter()
+                .enumerate()
+                .map(|(i, &len)| RawLeaf(vec![i as u8; len]))
+                .collect();
+            let expected = empty
+                .new_batch()
+                .add_many(&unbatched, &items)
+                .merkleize(&empty, &unbatched);
+            HINTED_SLOTS.with(|s| s.set(0));
+            let actual = empty
+                .new_batch()
+                .add_many(&leaf_only, &items)
+                .merkleize(&empty, &leaf_only);
+            assert_eq!(
+                actual.root(&standard, 0).unwrap(),
+                expected.root(&standard, 0).unwrap(),
+                "{case}"
+            );
+            assert_eq!(
+                HINTED_SLOTS.with(core::cell::Cell::get),
+                expected_slots,
+                "{case}"
+            );
+        }
+
+        // Let the hasher accept larger messages to isolate the leaf buffer's size cap.
+        // Two leaves produce at most one parent, below the two-node minimum.
+        let high_limit: Standard<Hinted<4, 2, 1088, 1088>> = Standard::new(ForwardFold);
+        assert!(Hasher::<F>::leaf_layout(&high_limit, MAX_BATCH_LEAF_LEN + 1).is_some());
+        for (len, expected_slots) in [(MAX_BATCH_LEAF_LEN, 2), (MAX_BATCH_LEAF_LEN + 1, 0)] {
+            let items = [RawLeaf(vec![0x33; len]), RawLeaf(vec![0x44; len])];
+            let expected = empty
+                .new_batch()
+                .add_many(&unbatched, &items)
+                .merkleize(&empty, &unbatched);
+            HINTED_SLOTS.with(|s| s.set(0));
+            let actual = empty
+                .new_batch()
+                .add_many(&high_limit, &items)
+                .merkleize(&empty, &high_limit);
+            assert_eq!(
+                actual.root(&standard, 0).unwrap(),
+                expected.root(&standard, 0).unwrap(),
+                "cap_boundary len={len}"
+            );
+            assert_eq!(
+                HINTED_SLOTS.with(core::cell::Cell::get),
+                expected_slots,
+                "cap_boundary len={len}"
+            );
+        }
+
+        // Position-prefixed leaves exceed the hasher's limit. Only parents can use slots.
+        assert!(Hasher::<F>::leaf_layout(&usable, 128).is_none());
+        assert!(Hasher::<F>::node_layout(&usable).is_some());
+        let node_only_items: Vec<RawLeaf> = (0..16u8).map(|i| RawLeaf(vec![i; 128])).collect();
+        let expected_node_only = empty
+            .new_batch()
+            .add_many(&unbatched, &node_only_items)
+            .merkleize(&empty, &unbatched);
+        HINTED_SLOTS.with(|s| s.set(0));
+        let actual_node_only = empty
+            .new_batch()
+            .add_many(&usable, &node_only_items)
+            .merkleize(&empty, &usable);
+        assert_eq!(
+            actual_node_only.root(&standard, 0).unwrap(),
+            expected_node_only.root(&standard, 0).unwrap(),
+            "internal_node_batching"
+        );
+        assert!(
+            HINTED_SLOTS.with(core::cell::Cell::get) > 0,
+            "expected strided slots from internal nodes"
+        );
+
+        // When leaves qualify for batching but no internal level reaches `node_layout.min_width()`,
+        // the internal levels use pairs.
+        let min4: Standard<Hinted<4, 4, 256, 128>> = Standard::new(ForwardFold);
+        let six: Vec<RawLeaf> = (0..6u8).map(|i| RawLeaf(vec![i; 32])).collect();
+        let expected_six = empty
+            .new_batch()
+            .add_many(&unbatched, &six)
+            .merkleize(&empty, &unbatched);
+        HINTED_SLOTS.with(|s| s.set(0));
+        crate::merkle::hasher::HINTED_PAIRS.with(|p| p.set(0));
+        let actual_six = empty
+            .new_batch()
+            .add_many(&min4, &six)
+            .merkleize(&empty, &min4);
+        assert_eq!(
+            actual_six.root(&standard, 0).unwrap(),
+            expected_six.root(&standard, 0).unwrap(),
+            "below_node_min_width"
+        );
+        assert_eq!(HINTED_SLOTS.with(core::cell::Cell::get), 4);
+        assert!(crate::merkle::hasher::HINTED_PAIRS.with(core::cell::Cell::get) > 0);
+
+        // Interrupt a run with leaves beyond the buffer and hasher limits.
+        let mut mixed = Vec::new();
+        for i in 0..10u8 {
+            mixed.push(RawLeaf(vec![i; 48]));
+        }
+        mixed.push(RawLeaf(vec![0xAB; MAX_BATCH_LEAF_LEN + 17]));
+        for i in 10..25u8 {
+            mixed.push(RawLeaf(vec![i; 48]));
+        }
+        mixed.push(RawLeaf(vec![0xCD; 200]));
+        for i in 25..40u8 {
+            mixed.push(RawLeaf(vec![i; 19]));
+        }
+        mixed.push(RawLeaf(vec![0xEF; MAX_BATCH_LEAF_LEN]));
+        mixed.push(RawLeaf(Vec::new()));
+
+        let base_items: Vec<RawLeaf> = (0..13u8).map(|i| RawLeaf(vec![i; 32])).collect();
+        let mut base = Mem::<F, D>::new();
+        let seed = base
+            .new_batch()
+            .add_many(&unbatched, &base_items)
+            .merkleize(&base, &unbatched);
+        base.apply_batch(&seed).unwrap();
+
+        fn check_mixed<F: Family>(
+            start_base: &Mem<F, D>,
+            parallel: &Explorer,
+            hasher: &impl Hasher<F, Digest = D>,
+            root_hasher: &H,
+            items: &[RawLeaf],
+            expected_root: D,
+            expect_slots: bool,
+        ) {
+            HINTED_SLOTS.with(|s| s.set(0));
+            let serial = start_base
+                .new_batch()
+                .add_many(hasher, items)
+                .merkleize(start_base, hasher);
+            assert_eq!(serial.root(root_hasher, 0).unwrap(), expected_root);
+            if expect_slots {
+                assert!(HINTED_SLOTS.with(core::cell::Cell::get) > 0);
+            }
+            let par = start_base
+                .new_batch_with_strategy(parallel.clone())
+                .add_many(hasher, items)
+                .merkleize(start_base, hasher);
+            assert_eq!(par.root(root_hasher, 0).unwrap(), expected_root);
+        }
+
+        let pool = mocks::pooled(NZUsize!(4), NZUsize!(8));
+        let parallel = Explorer::parallel(&pool);
+        for start_base in [&empty, &base] {
+            let expected = start_base
+                .new_batch()
+                .add_many(&unbatched, &mixed)
+                .merkleize(start_base, &unbatched);
+            let expected_root = expected.root(&standard, 0).unwrap();
+
+            check_mixed(
+                start_base,
+                &parallel,
+                &standard,
+                &standard,
+                &mixed,
+                expected_root,
+                false,
+            );
+            check_mixed(
+                start_base,
+                &parallel,
+                &usable,
+                &standard,
+                &mixed,
+                expected_root,
+                true,
+            );
+            check_mixed(
+                start_base,
+                &parallel,
+                &wide,
+                &standard,
+                &mixed,
+                expected_root,
+                true,
+            );
+        }
+    }
+
+    /// Batched `zip_nodes` / `merkleize_level` matches unbatched updates for both stack-buffered
+    /// (`width <= 16`) and heap-buffered (`width > 16`) node layouts, sequentially and in parallel.
+    fn updates_batched_zip_nodes_matches_unbatched<F: Family>() {
+        fn apply_updates<F: Family, S: Strategy>(
+            base: &Mem<F, D>,
+            strategy: S,
+            hasher: &impl Hasher<F, Digest = D>,
+            root_hasher: &H,
+            updates: &[(Location<F>, D)],
+        ) -> D {
+            let mut batch = base.new_batch_with_strategy(strategy);
+            for (loc, digest) in updates {
+                batch = batch.update_leaf(hasher, *loc, digest).unwrap();
+            }
+            batch.merkleize(base, hasher).root(root_hasher, 0).unwrap()
+        }
+
+        fn check<F: Family>(
+            base: &Mem<F, D>,
+            hasher: &impl Hasher<F, Digest = D>,
+            root_hasher: &H,
+            updates: &[(Location<F>, D)],
+            expected_root: D,
+            expect_slots: bool,
+        ) {
+            HINTED_SLOTS.with(|s| s.set(0));
+            let serial = apply_updates(base, Sequential, hasher, root_hasher, updates);
+            assert_eq!(serial, expected_root);
+            if expect_slots {
+                assert!(HINTED_SLOTS.with(core::cell::Cell::get) > 0);
+            }
+            let explored = explore(|strategy| {
+                apply_updates(base, strategy.clone(), hasher, root_hasher, updates)
+            });
+            assert_eq!(explored, expected_root);
+        }
+
+        let standard: H = Standard::new(ForwardFold);
+        let unbatched = Unbatched(standard.clone());
+        let usable: Standard<Usable> = Standard::new(ForwardFold);
+        let wide: Standard<Hinted<32, 3, 128, 128>> = Standard::new(ForwardFold);
+
+        let base = build_reference::<F>(&standard, 100);
+        let updates: Vec<_> = (0..100u64)
+            .step_by(2)
+            .map(|i| (Location::new(i), standard.digest(&(i + 1000).to_be_bytes())))
+            .collect();
+        let expected_root = apply_updates(&base, Sequential, &unbatched, &standard, &updates);
+
+        check(&base, &usable, &standard, &updates, expected_root, true);
+        check(&base, &wide, &standard, &updates, expected_root, true);
+        check(&base, &standard, &standard, &updates, expected_root, false);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmr_add_many_batched_matches_unbatched() {
+        add_many_batched_matches_unbatched::<crate::mmr::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmb_add_many_batched_matches_unbatched() {
+        add_many_batched_matches_unbatched::<crate::mmb::Family>();
+    }
+
+    #[test]
+    fn mmr_updates_batched_zip_nodes_matches_unbatched() {
+        updates_batched_zip_nodes_matches_unbatched::<crate::mmr::Family>();
+    }
+
+    #[test]
+    fn mmb_updates_batched_zip_nodes_matches_unbatched() {
+        updates_batched_zip_nodes_matches_unbatched::<crate::mmb::Family>();
     }
 }

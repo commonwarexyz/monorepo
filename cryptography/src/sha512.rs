@@ -27,7 +27,7 @@
 //! assert_eq!(digests[1], Sha512::hash(&[b"bc"]));
 //! ```
 
-use crate::Hasher;
+use crate::{Hasher, StridedLayout, strided};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
@@ -108,7 +108,24 @@ impl Hasher for Sha512 {
         strategy: &impl Strategy,
     ) -> Vec<Self::Digest> {
         // Shares hold whole kernel batches, so only the last call can start with unfilled lanes.
-        crate::hash_batches(messages, lanes(), strategy, hash_batch)
+        crate::hash_batches(messages, lanes(), strategy, |batch| {
+            let mut out = Vec::with_capacity(batch.len());
+            hash_batch(batch, |digests| out.extend_from_slice(digests));
+            out
+        })
+    }
+
+    fn strided_layout(len: usize) -> Option<StridedLayout> {
+        // Arm interleaves two hashes. The wider kernel needs a third to amortize setup.
+        let width = lanes();
+        strided::layout(len, width, if width == 2 { 2 } else { 3 })
+    }
+
+    fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
+        strided::hash::<Self, 8>(buffer, stride, len, out, |messages, dst| {
+            // The layout passes one group to the same kernel as hash_many.
+            hash_batch(messages, |digests| dst.copy_from_slice(digests));
+        });
     }
 
     fn update(&mut self, message: &[u8]) -> &mut Self {
@@ -124,11 +141,10 @@ impl Hasher for Sha512 {
 
 /// Hash independent messages in order on the calling thread, a kernel batch at a time where the
 /// CPU has a multi-message kernel.
-fn hash_batch<M: AsRef<[u8]>>(messages: &[M]) -> Vec<Digest> {
+fn hash_batch<M: AsRef<[u8]>>(messages: &[M], mut emit: impl FnMut(&[Digest])) {
     // With AVX-512F, hash up to eight messages per kernel call, one per lane.
     #[cfg(target_arch = "x86_64")]
     if has_avx512f::get() {
-        let mut digests = Vec::with_capacity(messages.len());
         for chunk in messages.chunks(avx512::LANES) {
             let mut lanes: [&[u8]; avx512::LANES] = [&[]; avx512::LANES];
             for (lane, message) in lanes.iter_mut().zip(chunk) {
@@ -139,35 +155,33 @@ fn hash_batch<M: AsRef<[u8]>>(messages: &[M]) -> Vec<Digest> {
             // unused lanes are dropped.
             // SAFETY: AVX-512F support was just detected.
             let chunk_digests = unsafe { avx512::hash(&lanes[..chunk.len()]) };
-            digests.extend_from_slice(&chunk_digests[..chunk.len()]);
+            emit(&chunk_digests[..chunk.len()]);
         }
-        return digests;
+        return;
     }
 
     // With the SHA-512 instructions, hash the messages in interleaved pairs.
     #[cfg(target_arch = "aarch64")]
     if has_sha3::get() {
-        let mut digests = Vec::with_capacity(messages.len());
         let (pairs, remainder) = messages.as_chunks::<{ aarch64::LANES }>();
         for pair in pairs {
             let lanes = [pair[0].as_ref(), pair[1].as_ref()];
 
             // SAFETY: Support for the SHA-512 instructions was just detected.
-            digests.extend_from_slice(&unsafe { aarch64::hash(&lanes) });
+            emit(&unsafe { aarch64::hash(&lanes) });
         }
 
         // An odd last message has no partner to interleave with, so it is hashed alone.
         for message in remainder {
-            digests.push(Sha512::hash(&[message.as_ref()]));
+            emit(&[Sha512::hash(&[message.as_ref()])]);
         }
-        return digests;
+        return;
     }
 
     // Without a multi-message kernel, hash each message alone.
-    messages
-        .iter()
-        .map(|message| Sha512::hash(&[message.as_ref()]))
-        .collect()
+    for message in messages {
+        emit(&[Sha512::hash(&[message.as_ref()])]);
+    }
 }
 
 /// Digest of a SHA-512 hashing operation.
@@ -270,8 +284,7 @@ mod tests {
     use super::*;
     use commonware_codec::{Copying, DecodeExt, Encode};
     use commonware_formatting::hex;
-    use commonware_parallel::{Rayon, Sequential};
-    use commonware_utils::NZUsize;
+    use commonware_parallel::{Sequential, mocks::explore};
 
     const EMPTY_DIGEST: [u8; DIGEST_LENGTH] = hex!(
         "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
@@ -294,14 +307,12 @@ mod tests {
             .collect()
     }
 
-    /// Checks [Sha512::hash_many], on the calling thread and across `strategy`, against `sha2` one
-    /// message at a time.
+    /// Checks [Sha512::hash_many] on `strategy` against `sha2` one message at a time.
     fn check_hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) {
         let digests: Vec<Digest> = messages
             .iter()
             .map(|message| expected(message.as_ref()))
             .collect();
-        assert_eq!(Sha512::hash_many(messages, &Sequential), digests);
         assert_eq!(Sha512::hash_many(messages, strategy), digests);
     }
 
@@ -343,13 +354,14 @@ mod tests {
     /// every length in `0..=300`.
     #[test]
     fn test_hash_many_equal_lengths() {
-        let strategy = Rayon::new(NZUsize!(4)).unwrap().manual();
-        for len in 0..=300 {
-            let messages: Vec<Vec<u8>> = (0..20).map(|lane| message(len, lane)).collect();
-            for count in 0..=messages.len() {
-                check_hash_many(&messages[..count], &strategy);
+        explore(|strategy| {
+            for len in 0..=300 {
+                let messages: Vec<Vec<u8>> = (0..20).map(|lane| message(len, lane)).collect();
+                for count in 0..=messages.len() {
+                    check_hash_many(&messages[..count], strategy);
+                }
             }
-        }
+        });
     }
 
     /// Every message count up to 20 with lengths that differ within each lane group, where one
@@ -357,38 +369,39 @@ mod tests {
     /// messages both run out early and outlast the rest of their group.
     #[test]
     fn test_hash_many_mixed_lengths() {
-        let strategy = Rayon::new(NZUsize!(4)).unwrap().manual();
-        for len in (0..=300).chain([1000, 4113]) {
-            for count in 1..=20 {
-                let messages: Vec<Vec<u8>> = (0..count)
-                    .map(|lane| {
-                        // Message `len % count` has length `len`, and the others take lengths
-                        // spread over `0..=300`.
-                        let other = (len * 7 + lane * 37) % 301;
-                        message(if lane == len % count { len } else { other }, lane)
-                    })
-                    .collect();
-                check_hash_many(&messages, &strategy);
+        explore(|strategy| {
+            for len in (0..=300).chain([1000, 4113]) {
+                for count in 1..=20 {
+                    let messages: Vec<Vec<u8>> = (0..count)
+                        .map(|lane| {
+                            // Message `len % count` has length `len`, and the others take
+                            // lengths spread over `0..=300`.
+                            let other = (len * 7 + lane * 37) % 301;
+                            message(if lane == len % count { len } else { other }, lane)
+                        })
+                        .collect();
+                    check_hash_many(&messages, strategy);
+                }
             }
-        }
+        });
     }
 
     /// Overlapping and aliased messages borrowed from one buffer.
     #[test]
     fn test_hash_many_overlapping_messages() {
-        let strategy = Rayon::new(NZUsize!(4)).unwrap().manual();
-
         // Message `lane` starts at byte `lane` and spans `100 + 12 * lane` bytes, so the
         // messages overlap and differ in length.
         let backing = message(400, 0);
         let messages: Vec<&[u8]> = (0..20)
             .map(|lane| &backing[lane..lane * 13 + 100])
             .collect();
-        check_hash_many(&messages, &strategy);
+        explore(|strategy| {
+            check_hash_many(&messages, strategy);
 
-        // Nine aliases of one buffer fill a group of eight lanes and spill into the next. For the
-        // paired kernel, they leave an odd message out.
-        check_hash_many(&[&backing[..]; 9], &strategy);
+            // Nine aliases of one buffer fill a group of eight lanes and spill into the next. For
+            // the paired kernel, they leave an odd message out.
+            check_hash_many(&[&backing[..]; 9], strategy);
+        });
     }
 
     /// The AVX-512 kernel runs on every CPU that has AVX-512F, so the tests above cover it
@@ -400,6 +413,7 @@ mod tests {
             has_avx512f::get(),
             std::arch::is_x86_feature_detected!("avx512f")
         );
+        assert_eq!(Sha512::strided_layout(136).is_some(), has_avx512f::get());
     }
 
     /// The paired kernel runs on every CPU that has the SHA-512 instructions, so the tests above
@@ -411,6 +425,7 @@ mod tests {
             has_sha3::get(),
             std::arch::is_aarch64_feature_detected!("sha3")
         );
+        assert_eq!(Sha512::strided_layout(136).is_some(), has_sha3::get());
     }
 
     #[test]

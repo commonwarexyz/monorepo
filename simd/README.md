@@ -35,13 +35,10 @@ We also support NEON for platforms such as Apple silicon that lack SVE2.
 
 These platforms are:
 
-- **x86v4c**: x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI,
-  and SHA-NI). We target Intel Ice Lake and AMD Zen 4 and later CPUs with
-  AVX-512. Today we check only AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and
-  SHA-NI, but we may come to require other instructions those generations
-  provide.
-- **NEON**: AArch64 with NEON and SHA2.
-- **Armv9**: AArch64 with NEON, SHA2, SVE, and SVE2.
+- **x86v4c** requires x86-64 with SSE4.2, BMI2, AVX-512F, AVX-512BW, AVX-512CD, AVX-512VL,
+  GFNI, AVX-512IFMA, SHA-NI, PCLMULQDQ, VAES and VPCLMULQDQ.
+- **NEON**: AArch64 with NEON, SHA2, CRC, and AES with PMULL.
+- **Armv9**: The NEON profile plus SHA3 (including SHA-512), SVE and SVE2.
 
 Being on this list means that we expose instructions beyond those which are
 supported on every platform.
@@ -58,13 +55,15 @@ Such a backend runs through `Simd::execute` rather than `dispatch`, which only
 selects the backends defined in this crate, and algorithms may not be aware of
 particular instructions they could be using on your platform.
 
-The crate ships one such common-subset backend, and `dispatch` selects it on
-x86-64 CPUs that have AVX2 but lack x86v4c:
+On x86-64 CPUs that lack x86v4c, `dispatch` selects **x86-64-v3** if AVX2,
+SSE4.2, and PCLMULQDQ are available. This backend runs `Operation::portable`
+with 256-bit vectors. It covers Intel Haswell, Skylake-SP, and Cascade Lake,
+as well as AMD Zen 1 through Zen 3.
 
-- **x86-64-v3**: x86-64 with AVX2, using 256-bit vectors. This covers Intel
-  Haswell and later client CPUs without AVX-512, Intel Skylake-SP and Cascade
-  Lake, and AMD Zen 1 through Zen 3. Unlike the frontier targets, it exposes
-  only the common subset and runs the `portable` path of every operation.
+For a `no_std` build on a baseline x86-64 target, `-C target-feature=+avx2`
+alone selects the scalar backend. If the CPU also supports PCLMULQDQ, pass
+`-C target-feature=+avx2,+pclmulqdq` to select the 256-bit backend.
+Rust enables SSE4.2 with AVX2.
 
 ## Usage
 
@@ -108,19 +107,21 @@ fn add_slices<S: Simd>(simd: S, a: &[u64], b: &[u64], output: &mut [u64]) {
 Slices need only their element type's alignment, not vector alignment. Aligning
 buffers to vector boundaries can help performance, but is not required for
 correctness. Every backend uses the same vector width in bits for `S::U8`,
-`S::U32`, and `S::U64`, so `S::U8_LANES == 4 * S::U32_LANES == 8 * S::U64_LANES`.
+`S::U16`, `S::U32`, and `S::U64`, so
+`S::U8_LANES == 2 * S::U16_LANES == 4 * S::U32_LANES == 8 * S::U64_LANES`.
 Still use each type's own lane count for its loads and stores, and do not
 assume a particular width.
 
 ### Casts
 
 Because the vector types have the same width, a value can be reinterpreted as
-another element type without storing it to memory. `u8_as_u32`, `u8_as_u64`,
-and `u32_as_u64` combine adjacent narrower lanes into one wider lane, and
-`u32_as_u8`, `u64_as_u8`, and `u64_as_u32` split them back. Casts only
-relabel bits, and lanes are little-endian on every backend, so `u8_as_u32`
-forms each word from four consecutive bytes, least significant byte first. Use
-them to apply a word operation to byte data and cast back:
+another element type without storing it to memory. `u8_as_u16`, `u8_as_u32`,
+`u8_as_u64`, `u16_as_u32`, and `u32_as_u64` combine adjacent narrower lanes into
+one wider lane, and `u16_as_u8`, `u32_as_u8`, `u32_as_u16`, `u64_as_u8`, and
+`u64_as_u32` split them back. Casts only relabel bits, and lanes are
+little-endian on every backend, so `u8_as_u32` forms each word from four
+consecutive bytes, least significant byte first. Use them to apply a word
+operation to byte data and cast back:
 
 ```rust
 use commonware_simd::Simd;
@@ -149,9 +150,11 @@ fn reverse_blocks<S: Simd>(simd: S, data: &mut [u32]) {
     // Lane `i` reads lane `S::U32_LANES - 1 - i`. Array elements past the lane
     // count are unused.
     let last = S::U32_LANES as u32 - 1;
-    let reverse = simd.u32_load(&core::array::from_fn::<u32, 16, _>(|i| {
-        last.wrapping_sub(i as u32)
-    }));
+    let mut indices = [0; 16];
+    for (i, slot) in indices.iter_mut().enumerate() {
+        *slot = last.wrapping_sub(i as u32);
+    }
+    let reverse = simd.u32_load(&indices);
     let full = data.len() / S::U32_LANES * S::U32_LANES;
     for i in (0..full).step_by(S::U32_LANES) {
         let value = simd.u32_permute(simd.u32_load(&data[i..]), reverse);
@@ -207,6 +210,25 @@ fn hex<S: Simd>(simd: S, input: &[u8], output: &mut [u8]) {
 }
 ```
 
+### 16-bit Lanes
+
+Kernels on 16-bit coefficients, such as number-theoretic transforms, can use the
+common `u16` instructions: wrapping `u16_add`, `u16_sub`, and `u16_mul`, the high
+half of the unsigned product with `u16_mul_high`, `u16_min`, the bitwise
+`u16_and` and `u16_xor`, and the shifts `u16_shl` and `u16_shr`.
+`u16_mul_add_pairs` multiplies lanes as signed integers and adds adjacent
+products into `u32` lanes, wrapping. The NEON profile, and with it Armv9, adds
+`u16_doubling_mul_high` (SQDMULH).
+
+### CRC-32C and carry-less multiplication
+
+Every backend can update a raw CRC-32C register with 1, 2, 4, or 8 bytes at a
+time, low byte first. The caller applies the initial and final XOR masks.
+
+`Simd` provides carry-less multiplication of 32-bit and 64-bit words. On
+x86v4c, NEON, and Armv9, `ClMul` works on 128-bit blocks. It multiplies one
+64-bit word from each input block and returns the full product, low word first.
+
 ### Operations
 
 An `Operation` can define equivalent algorithms for different backends.
@@ -252,25 +274,29 @@ values such as `u64` or a buffer, rather than backend-specific vector types:
 ```rust
 use commonware_simd::{Operation, Simd, dispatch};
 
+#[derive(Clone, Copy)]
 struct Add(u64, u64);
 
 impl<S: Simd> Operation<S> for Add {
     type Output = u64;
 
+    #[inline(always)]
     fn portable(self, simd: S) -> u64 {
-        simd.execute(#[inline(always)] |simd: S| {
-            let sum = simd.u64_add(simd.u64_splat(self.0), simd.u64_splat(self.1));
-            simd.u64_extract::<0>(sum)
-        })
+        let sum = simd.u64_add(simd.u64_splat(self.0), simd.u64_splat(self.1));
+        simd.u64_extract::<0>(sum)
     }
 }
 
 assert_eq!(dispatch(Add(u64::MAX, 1)), 0);
 ```
 
+`Operation::portable` already runs inside the backend's target-feature scope,
+so it does not need another `simd.execute` wrapper around common instructions.
+
 Closures implementing `FnMut(S) -> R` also implement `Operation<S>`. They can
 borrow mutable buffers and are called once per execution. A closure with a typed
-backend parameter is useful inside a generic function:
+backend parameter is useful when a generic helper needs to enter a target-feature
+scope from outside an `Operation`:
 
 ```rust
 use commonware_simd::Simd;
@@ -288,24 +314,105 @@ struct adapter above when runtime dispatch requires several backend
 implementations.
 Closures that only implement `FnOnce` are not supported.
 
+### Composing Specialized Operations
+
+When most of an algorithm uses common `Simd` instructions and only a small step
+differs by profile, avoid defining a bespoke `Kernel` or `Backend` trait.
+Instead, isolate each profile-specific step in a child `Operation<S>` and call
+it through `simd.execute`. Because `Operation::portable` keeps the concrete
+token `S`, the outer operation implements only `portable` while child
+operations still take `x86_v4c`, `neon`, or `arm_v9`:
+
+```rust
+use commonware_simd::{Operation, Simd, X86V4C, dispatch};
+
+struct Xor3<S: Simd>(S::U32, S::U32, S::U32);
+
+impl<S: Simd> Operation<S> for Xor3<S> {
+    type Output = S::U32;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> S::U32 {
+        simd.u32_xor(simd.u32_xor(self.0, self.1), self.2)
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> S::U32
+    where
+        S: X86V4C,
+    {
+        simd.u32_ternary::<0x96>(self.0, self.1, self.2)
+    }
+}
+
+struct Combine(u32, u32, u32);
+
+impl<S: Simd> Operation<S> for Combine {
+    type Output = u32;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> u32 {
+        let a = simd.u32_splat(self.0);
+        let b = simd.u32_splat(self.1);
+        let c = simd.u32_splat(self.2);
+        let mixed = simd.execute(Xor3(a, b, c));
+        let mut out = [0; 16];
+        simd.u32_store(mixed, &mut out);
+        out[0]
+    }
+}
+
+assert_eq!(dispatch(Combine(1, 2, 4)), 7);
+```
+
+Two cases sit outside plain stateless child operations:
+
+- **Profile-dependent `const` widths**: `simd.execute` returns a value, not a
+  `const usize`, so it cannot size a stack array such as `[State<S>; L]`. When
+  only a compile-time width differs across profiles (for example, interleaved
+  stream count `L` or extra scalar lanes on Armv9), override `x86_v4c`, `neon`,
+  or `arm_v9` on the outer `Operation` only to forward that `const` into one
+  shared `fn run<S: Simd, const L: usize>(...)`. If the width is only a loop
+  bound inside a fixed buffer, a child `Operation` returning `usize`
+  constant-folds away and needs no outer override. Because that width helper
+  returns a backend-specific count, test the enclosing operation with
+  `check_consistent` rather than the helper; the enclosing operation must
+  produce the same result at every width.
+- **Profile-specific live register state**: If profiles keep different lane
+  orders in the same `Simd` register type (such as SHA-NI's permuted chaining
+  words in `[S::U32x4; 2]`), wrap that type in a private newtype and convert at
+  the boundary with `Enter` and `Leave` child operations. If the live register
+  type itself differs across profiles (for example, holding two vector lanes
+  plus a scalar state across every block on Armv9), keep that loop in the outer
+  `Operation`'s profile method.
+
 ### Testing
 
 When testing an operation, check both that it agrees across backends and that it
-matches an independent reference implementation.
+matches an independent reference implementation. The testing helpers
+`check_consistent`, `check_dispatch`, and `test_dispatch` are `ALPHA`.
 
 Use `check_consistent` in a fuzz test to compare all emulated backends. Using
 the `Add` operation above:
 
 ```rust
+# #[cfg(not(any(
+#     commonware_stability_BETA,
+#     commonware_stability_GAMMA,
+#     commonware_stability_DELTA,
+#     commonware_stability_EPSILON,
+#     commonware_stability_RESERVED
+# )))] // ALPHA
+# {
 # use commonware_simd::{Operation, Simd};
+# #[derive(Clone, Copy)]
 # struct Add(u64, u64);
 # impl<S: Simd> Operation<S> for Add {
 #     type Output = u64;
+#     #[inline(always)]
 #     fn portable(self, simd: S) -> u64 {
-#         simd.execute(#[inline(always)] |simd: S| {
-#             let sum = simd.u64_add(simd.u64_splat(self.0), simd.u64_splat(self.1));
-#             simd.u64_extract::<0>(sum)
-#         })
+#         let sum = simd.u64_add(simd.u64_splat(self.0), simd.u64_splat(self.1));
+#         simd.u64_extract::<0>(sum)
 #     }
 # }
 use commonware_invariants::minifuzz;
@@ -317,6 +424,7 @@ minifuzz::test(|u| {
     check_consistent(|| Add(a, b));
     Ok(())
 });
+# }
 ```
 
 The factory must create equivalent inputs each time, including fresh mutable
@@ -324,18 +432,57 @@ buffers. Include observable buffer changes in the output so they are compared.
 These checks exercise different lane counts and specialized algorithm paths;
 agreement alone does not prove that the algorithm is correct.
 
-Use `test_dispatch` to compare the portable scalar result against a reference:
+For deterministic unit tests whose input is `Copy` (typically a shared
+reference `&Op`), `check_dispatch` runs every emulated backend plus the
+backend selected by `dispatch`, asserts that all results match, and returns
+the result:
 
 ```rust
+# #[cfg(not(any(
+#     commonware_stability_BETA,
+#     commonware_stability_GAMMA,
+#     commonware_stability_DELTA,
+#     commonware_stability_EPSILON,
+#     commonware_stability_RESERVED
+# )))] // ALPHA
+# {
 # use commonware_simd::{Operation, Simd};
+# #[derive(Clone, Copy)]
 # struct Add(u64, u64);
 # impl<S: Simd> Operation<S> for Add {
 #     type Output = u64;
+#     #[inline(always)]
 #     fn portable(self, simd: S) -> u64 {
-#         simd.execute(#[inline(always)] |simd: S| {
-#             let sum = simd.u64_add(simd.u64_splat(self.0), simd.u64_splat(self.1));
-#             simd.u64_extract::<0>(sum)
-#         })
+#         let sum = simd.u64_add(simd.u64_splat(self.0), simd.u64_splat(self.1));
+#         simd.u64_extract::<0>(sum)
+#     }
+# }
+use commonware_simd::check_dispatch;
+
+assert_eq!(check_dispatch(Add(u64::MAX, 1)), 0);
+# }
+```
+
+Use `test_dispatch` to compare the portable scalar result against a reference:
+
+```rust
+# #[cfg(not(any(
+#     commonware_stability_BETA,
+#     commonware_stability_GAMMA,
+#     commonware_stability_DELTA,
+#     commonware_stability_EPSILON,
+#     commonware_stability_RESERVED
+# )))] // ALPHA
+# {
+# use commonware_simd::{Operation, Simd};
+# #[derive(Clone, Copy)]
+# struct Add(u64, u64);
+# impl<S: Simd> Operation<S> for Add {
+#     type Output = u64;
+#     #[inline(always)]
+#     fn portable(self, simd: S) -> u64 {
+#         let sum = simd.u64_add(simd.u64_splat(self.0), simd.u64_splat(self.1));
+#         simd.u64_extract::<0>(sum)
 #     }
 # }
 use commonware_simd::test_dispatch;
@@ -343,28 +490,49 @@ use commonware_simd::test_dispatch;
 for (a, b) in [(0, 0), (1, 2), (u64::MAX, 1), (u64::MAX, u64::MAX)] {
     assert_eq!(test_dispatch(Add(a, b)), a.wrapping_add(b));
 }
+# }
 ```
 
 `test_dispatch` always uses scalar emulation, so consumer test results are
-consistent across platforms. Pair it with `check_consistent` even when an
-operation uses only common instructions, to cover different vector sizes.
-Emulation checks algorithm behavior; this crate's native tests and fuzz targets
-check instruction implementations on supported hardware.
+consistent across platforms. Pair it with `check_consistent` or
+`check_dispatch` even when an operation uses only common instructions, to cover
+different vector sizes. Emulation checks algorithm behavior; this crate's
+native tests and fuzz targets check instruction implementations on supported
+hardware.
 
 ### Performance Footguns
 
-Enter a whole SIMD kernel through
+Enter a whole SIMD kernel through `dispatch` or
 `simd.execute(#[inline(always)] |simd: S| ...)`. You can also define an
 `#[inline(always)]` function returning `impl Operation<S>` and pass its result
-to `simd.execute`. Annotate the returned operation's body with
-`#[inline(always)]` as well, as in the `add` example above.
+to `simd.execute`. Annotate the returned operation's methods with
+`#[inline(always)]` as well, as in the `add` and `Xor3` examples above.
 Native execution establishes the required CPU target features at this boundary.
 Passing a backend token to an ordinary helper does not give that helper the same
 target features.
 
-Annotate the closure body and hot shared SIMD helpers with `#[inline(always)]`
-so they inline into that scope. Scalar helpers and independently scoped kernels
-can remain function calls.
+Annotate hot shared SIMD helpers and every closure invoked inside a kernel with
+`#[inline(always)]` so they inline into that target-feature scope. Closures
+passed to `core::array::from_fn`, `[T; N]::map`, iterator combinators, or
+`&closure` adapters (`FnOnce::call_once`) also route through standard-library
+wrappers that LLVM can leave out of line with baseline target features even when
+the closure itself is `#[inline(always)]`; prefer explicit loops, direct array
+initialization, or child `Operation`s in hot paths and verify in release
+assembly. Scalar helpers and independently scoped kernels can remain function
+calls.
+
+Nested `simd.execute` calls re-enter the backend's `#[target_feature]` entry
+point, which is marked `#[inline]`. Because the enclosing `Operation` already
+runs with the same target features, LLVM can inline small child operations
+directly into the caller when their `Operation` methods are `#[inline(always)]`,
+while larger child kernels (such as a full permutation) may stay a single shared
+call. For hot loops inside large kernels, check release assembly to confirm
+that tiny child operations stay inline.
+
+When an operation's `portable` path runs a large scalar fallback (such as a full
+hash compression), keep the scalar helper `#[inline(never)]` so `dispatch`
+wrappers stay small and inline into callers instead of duplicating the cold
+scalar code.
 
 Pass vector values such as `S::U64` directly between helpers, as in `add_three`.
 Avoid storing an intermediate vector to a slice just to load it again in the
@@ -373,6 +541,10 @@ ordinary Rust values or buffer output.
 
 Reuse the backend token for child operations. Call `dispatch` once for the
 whole computation, rather than inside a loop, to avoid repeated CPU detection.
+
+Tokens and vector values are `Send` and `Sync`, so a computation can share its
+token with worker threads. Target features do not follow a token to another
+thread: each worker enters its part of the computation through `simd.execute`.
 
 ## Status
 

@@ -1,10 +1,13 @@
 use super::SyncState;
+use commonware_codec::Read;
 use commonware_consensus::{
-    marshal::{Start, core::Variant},
-    simplex::types::Finalization,
-    types::Height,
+    simplex::{
+        marshal::{Start, core::Variant},
+        types::Finalization,
+    },
+    types::{Epoch, Height},
 };
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::{ScopeCfg, Verifier};
 use commonware_storage::{
     Context,
     metadata::{self, Metadata},
@@ -25,7 +28,7 @@ const SYNC_STATE_KEY: FixedBytes<1> = fixed_bytes!("C0");
 pub struct SyncPlan<E, S, V>
 where
     E: Context,
-    S: Scheme,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     V: Variant,
 {
     metadata: Metadata<E, FixedBytes<1>, SyncState<S, V::Commitment>>,
@@ -34,23 +37,31 @@ where
 impl<E, S, V> SyncPlan<E, S, V>
 where
     E: Context,
-    S: Scheme,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     V: Variant,
 {
     /// Loads the state sync metadata stored under `partition_prefix`, creating it if needed.
+    ///
+    /// `certificate_codec_config` must decode any persisted floor in local storage (for example
+    /// `provider.certificate_codec_config_unbounded()`). For multi-era verifiers, the schedule must
+    /// already cover the persisted floor's epoch before calling `init`.
     ///
     /// # Panics
     ///
     /// Panics if the metadata store cannot be opened. A node that cannot
     /// determine whether state sync already completed cannot safely choose a
     /// startup path.
-    pub async fn init(context: E, partition_prefix: impl AsRef<str>) -> Self {
+    pub async fn init(
+        context: E,
+        partition_prefix: impl AsRef<str>,
+        certificate_codec_config: <S::Certificate as Read>::Cfg,
+    ) -> Self {
         let partition_prefix = partition_prefix.as_ref();
         let metadata = Metadata::init(
             context.child("metadata"),
             metadata::Config {
                 partition: format!("{partition_prefix}{SYNC_METADATA_SUFFIX}"),
-                codec_config: S::certificate_codec_config_unbounded(),
+                codec_config: certificate_codec_config,
             },
         )
         .await
@@ -172,8 +183,8 @@ mod tests {
     use super::SyncPlan;
     use crate::stateful::tests::mocks::{TestScheme, TestVariant};
     use commonware_consensus::{
-        marshal::Start,
         simplex::{
+            marshal::Start,
             mocks::scheme as scheme_mocks,
             types::{Finalization, Finalize, Proposal},
         },
@@ -222,6 +233,7 @@ mod tests {
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                     context.child("plan"),
                     "selected_floor_before_actor_start",
+                    (),
                 )
                 .await;
                 if let Some(previous) = previous {
@@ -252,6 +264,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             assert!(plan.may_sync());
@@ -263,6 +276,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             assert!(!plan.may_sync());
@@ -285,6 +299,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             let plan = plan.set_completed(Height::new(7)).await;
@@ -301,6 +316,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             drop(plan.set_floor(stored.clone()).await);
@@ -308,6 +324,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             assert!(plan.may_sync());
@@ -330,6 +347,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             drop(plan.set_floor(stored.clone()).await);
@@ -337,6 +355,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             assert!(plan.should_sync(false));
@@ -353,6 +372,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             let plan = plan.set_floor(finalization(&fixture.schemes, 6, 6)).await;
@@ -367,6 +387,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             let plan = plan.set_floor(newer.clone()).await;
@@ -383,6 +404,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "set_floor_does_not_replace_newer_selection",
+                (),
             )
             .await;
             let plan = plan
@@ -406,6 +428,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "set_floor_ignores_selection_at_persisted_round",
+                (),
             )
             .await;
             let plan = plan.set_floor(stored.clone()).await;

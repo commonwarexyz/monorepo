@@ -196,6 +196,16 @@ pub fn metric_samples<'a>(
     metrics: &'a str,
     name: &'a str,
 ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+    named_metric_samples(metrics, name).map(|(_, labels, value)| (labels, value))
+}
+
+/// Iterates over the full encoded name, label set, and value of encoded Prometheus samples
+/// matching `name`, as [`metric_samples`] does.
+#[cfg(any(test, feature = "test-utils"))]
+fn named_metric_samples<'a>(
+    metrics: &'a str,
+    name: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> + 'a {
     metrics.lines().filter_map(move |line| {
         let line = line.trim();
         if line.starts_with('#') {
@@ -240,8 +250,154 @@ pub fn metric_samples<'a>(
             return None;
         }
 
-        Some((labels, rest.split_whitespace().next()?))
+        Some((sample_name, labels, rest.split_whitespace().next()?))
     })
+}
+
+/// Iterates over complete label pairs, decoding Prometheus label escapes.
+#[cfg(any(test, feature = "test-utils"))]
+fn metric_labels(mut labels: &str) -> impl Iterator<Item = (&str, Cow<'_, str>)> {
+    std::iter::from_fn(move || {
+        let (key, rest) = labels.trim_start().split_once('=')?;
+        let rest = rest.trim_start().strip_prefix('"')?;
+        let mut escaped = false;
+        let end = rest.bytes().position(|byte| {
+            if escaped {
+                escaped = false;
+                false
+            } else if byte == b'\\' {
+                escaped = true;
+                false
+            } else {
+                byte == b'"'
+            }
+        })?;
+        let value = &rest[..end];
+        labels = rest[end + 1..].trim_start().strip_prefix(',').unwrap_or("");
+        let value = if value.contains('\\') {
+            let mut decoded = String::with_capacity(value.len());
+            let mut chars = value.chars();
+            while let Some(c) = chars.next() {
+                decoded.push(if c == '\\' {
+                    match chars.next()? {
+                        'n' => '\n',
+                        '"' => '"',
+                        '\\' => '\\',
+                        _ => return None,
+                    }
+                } else {
+                    c
+                });
+            }
+            Cow::Owned(decoded)
+        } else {
+            Cow::Borrowed(value)
+        };
+        Some((key.trim_end(), value))
+    })
+}
+
+/// Returns the sum of every sample of `name` in encoded Prometheus `metrics` whose labels include
+/// each `(key, value)` pair of `labels`.
+///
+/// `name` may be either the full encoded metric name or its unprefixed suffix. Label values are
+/// compared after decoding their Prometheus escapes.
+///
+/// # Panics
+///
+/// Panics if a matching sample's value is not a number.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn metric_sum(metrics: &str, name: &str, labels: &[(&str, &str)]) -> f64 {
+    metric_samples(metrics, name)
+        .filter(|(sample_labels, _)| {
+            labels.iter().all(|(key, value)| {
+                metric_labels(sample_labels)
+                    .any(|(sample_key, sample_value)| sample_key == *key && sample_value == *value)
+            })
+        })
+        .map(|(_, value)| {
+            value
+                .parse::<f64>()
+                .expect("metric sample value is a number")
+        })
+        .sum()
+}
+
+/// Returns the upper bound of the first bucket of histogram `name` in encoded Prometheus `metrics`
+/// that holds its `percentile`-th percentile sample, with the histogram's sample count.
+///
+/// A series is the set of bucket samples that share their full encoded metric name and every label
+/// but `le`. Every series must use the same bucket bounds, and buckets with the same bound are
+/// summed across series. `name` may be either the full encoded metric name or its unprefixed
+/// suffix, without the `_bucket` suffix, so every histogram ending in `name` contributes series.
+/// Returns `None` when the histogram is absent or holds no samples. The bound is infinite when the
+/// percentile falls beyond the largest finite bucket.
+///
+/// # Panics
+///
+/// Panics if a bucket's bound or count is not a number, or if two series have different bucket
+/// bounds.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn histogram_percentile(metrics: &str, name: &str, percentile: u64) -> Option<(f64, u64)> {
+    let bucket = format!("{name}_bucket");
+    let mut series = BTreeMap::<(&str, Vec<(&str, Cow<'_, str>)>), Vec<(f64, u64)>>::new();
+    for (sample_name, labels, value) in named_metric_samples(metrics, &bucket) {
+        let mut bound = None;
+        let mut key = Vec::new();
+        for (label, label_value) in metric_labels(labels) {
+            if label == "le" {
+                bound = Some(label_value);
+            } else {
+                key.push((label, label_value));
+            }
+        }
+        let Some(bound) = bound else {
+            continue;
+        };
+        key.sort();
+        let bound = match bound.as_ref() {
+            "+Inf" => f64::INFINITY,
+            bound => bound.parse().expect("histogram bucket bound is a number"),
+        };
+        let count = value.parse().expect("histogram bucket count is an integer");
+        series
+            .entry((sample_name, key))
+            .or_default()
+            .push((bound, count));
+    }
+
+    let mut series = series.into_values().map(|mut buckets| {
+        buckets.sort_by(|(left, _), (right, _)| left.total_cmp(right));
+        buckets
+    });
+    let mut buckets = series.next()?;
+    for other in series {
+        // Summing series with different bounds would credit a sample to a bucket that does not
+        // bound it in its own series.
+        assert!(
+            buckets.len() == other.len()
+                && buckets
+                    .iter()
+                    .zip(&other)
+                    .all(|((left, _), (right, _))| left.total_cmp(right).is_eq()),
+            "histogram series have different bucket bounds"
+        );
+        for ((_, total), (_, count)) in buckets.iter_mut().zip(other) {
+            *total += count;
+        }
+    }
+
+    let samples = buckets.last().map(|(_, count)| *count)?;
+    if samples == 0 {
+        return None;
+    }
+    // The product of two u64 values fits in a u128.
+    let rank = (u128::from(samples) * u128::from(percentile)).div_ceil(100);
+    buckets
+        .into_iter()
+        .find_map(|(bound, count)| (u128::from(count) >= rank).then_some((bound, samples)))
 }
 
 /// Count the number of running tasks whose name starts with the given prefix.
@@ -359,7 +515,10 @@ impl Drop for RegistryGuard {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        registry.lock().release_registration(self.id);
+
+        // A metric destructor may release another registration in this registry.
+        let retired = registry.lock().release_registration(self.id);
+        drop(retired);
     }
 }
 
@@ -461,7 +620,7 @@ type SampleEncoder = dyn Fn(&mut String) -> Result<(), std::fmt::Error> + Send +
 struct PendingMetricEntry {
     family_name: String,
     attributes: MetricAttributes,
-    encode_samples: Box<SampleEncoder>,
+    encode_samples: Arc<SampleEncoder>,
     metric_any: Arc<dyn Any + Send + Sync>,
 }
 
@@ -487,7 +646,7 @@ fn create_sample_encoder<M>(
     name: String,
     labels: MetricAttributes,
     metric: Arc<M>,
-) -> Box<SampleEncoder>
+) -> Arc<SampleEncoder>
 where
     M: Metric,
 {
@@ -497,7 +656,7 @@ where
     let mut registry = registry::Registry::with_labels(labels.into_iter());
     registry.register(name, "", SharedMetric(metric));
 
-    Box::new(move |samples| {
+    Arc::new(move |samples| {
         let mut encoded = String::new();
         encode(&mut encoded, &registry).expect("encoding temporary metric registry failed");
         for line in encoded.lines() {
@@ -529,7 +688,7 @@ fn normalize_help(help: String) -> String {
 struct MetricEntry {
     family_name: String,
     attributes: MetricAttributes,
-    encode_samples: Box<SampleEncoder>,
+    encode_samples: Arc<SampleEncoder>,
     metric_any: Arc<dyn Any + Send + Sync>,
     claims: usize,
     family_index: usize,
@@ -539,7 +698,7 @@ struct MetricEntry {
 struct MetricFamily {
     help: String,
     metric_type: MetricType,
-    descriptor: String,
+    descriptor: Arc<str>,
     metric_ids: Vec<usize>,
 }
 
@@ -585,46 +744,17 @@ impl Registry {
     where
         M: Metric,
     {
-        let mut inner = self.inner.lock();
-        inner.register(Arc::downgrade(&self.inner), name, help, attributes, metric)
-    }
-
-    pub fn encode(&self) -> String {
-        self.inner.lock().encode()
-    }
-}
-
-impl RegistryInner {
-    fn new() -> Self {
-        Self {
-            metrics: Vec::new(),
-            free_metric_ids: Vec::new(),
-            families: BTreeMap::new(),
-            keys: HashMap::new(),
-            next_metric_id: 0,
-        }
-    }
-
-    fn register<M>(
-        &mut self,
-        registry: Weak<Mutex<Self>>,
-        name: String,
-        help: String,
-        attributes: Vec<(String, String)>,
-        metric: Arc<M>,
-    ) -> Registered<M>
-    where
-        M: Metric,
-    {
         let attributes = owned_attributes(attributes);
         let help = normalize_help(help);
         let metric_type = metric.metric_type();
-        let encode_samples =
-            create_sample_encoder(name.clone(), attributes.clone(), metric.clone());
         let key = (name.clone(), attributes.clone());
-        if let Some(existing_id) = self.keys.get(&key).copied() {
-            let entry = self.metric_ref(existing_id);
-            if let Some(family) = self.families.get(&name) {
+        let registry = Arc::downgrade(&self.inner);
+
+        // Keep the incoming metric alive until after the lock is released, even on a duplicate.
+        let mut inner = self.inner.lock();
+        if let Some(existing_id) = inner.keys.get(&key).copied() {
+            let entry = inner.metric_ref(existing_id);
+            if let Some(family) = inner.families.get(&name) {
                 assert_eq!(
                     family.help, help,
                     "metric family `{}` registered with inconsistent help text",
@@ -639,7 +769,7 @@ impl RegistryInner {
                         key.0, key.1
                     )
                 });
-            self.claim_registration(existing_id);
+            inner.claim_registration(existing_id);
             return Registered {
                 metric: existing_metric,
                 registration: Registration::from(RegistryGuard {
@@ -648,12 +778,16 @@ impl RegistryInner {
                 }),
             };
         }
-        self.assert_family_matches(&name, &help, metric_type);
 
-        let id = self.allocate_metric_id();
+        // The first registration owns the encoder. Subsequent claims share it.
+        inner.assert_family_matches(&name, &help, metric_type);
+        let encode_samples =
+            create_sample_encoder(name.clone(), attributes.clone(), metric.clone());
+
+        let id = inner.allocate_metric_id();
         let registration = Registration::from(RegistryGuard { id, registry });
         let metric_any: Arc<dyn Any + Send + Sync> = metric.clone();
-        self.insert_metric_entry(
+        inner.insert_metric_entry(
             id,
             help,
             metric_type,
@@ -667,6 +801,53 @@ impl RegistryInner {
         Registered {
             metric,
             registration,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        // Take a snapshot of the registered families and their sample order. An encoder can release another metric
+        // while it runs, including by canceling the task that owns its handle.
+        let (families, encoders) = {
+            let inner = self.inner.lock();
+            let mut families = Vec::with_capacity(inner.families.len());
+            let mut encoders = Vec::with_capacity(inner.keys.len());
+            for family in inner.families.values() {
+                let start = encoders.len();
+                for &id in &family.metric_ids {
+                    encoders.push(inner.metric_ref(id).encode_samples.clone());
+                }
+                families.push((family.descriptor.clone(), start..encoders.len()));
+            }
+            (families, encoders)
+        };
+
+        // Suppress the descriptor for families with no samples, as prometheus-client does.
+        let mut output = String::new();
+        let mut samples = String::new();
+        for (descriptor, range) in families {
+            samples.clear();
+            for encode in &encoders[range] {
+                encode(&mut samples).expect("encoding live metric samples failed");
+            }
+            if !samples.is_empty() {
+                output.push_str(&descriptor);
+                output.push_str(&samples);
+            }
+        }
+
+        encode_eof(&mut output).expect("encoding EOF failed");
+        output
+    }
+}
+
+impl RegistryInner {
+    fn new() -> Self {
+        Self {
+            metrics: Vec::new(),
+            free_metric_ids: Vec::new(),
+            families: BTreeMap::new(),
+            keys: HashMap::new(),
+            next_metric_id: 0,
         }
     }
 
@@ -743,7 +924,7 @@ impl RegistryInner {
                 entry.insert(MetricFamily {
                     help,
                     metric_type,
-                    descriptor,
+                    descriptor: descriptor.into(),
                     metric_ids: Vec::new(),
                 })
             }
@@ -768,19 +949,17 @@ impl RegistryInner {
             .expect("registration claims overflow");
     }
 
-    fn release_registration(&mut self, id: usize) {
+    fn release_registration(&mut self, id: usize) -> Option<Arc<dyn Any + Send + Sync>> {
         let entry = self.metric_mut(id);
         entry.claims = entry
             .claims
             .checked_sub(1)
             .expect("registration claim count underflow");
         if entry.claims > 0 {
-            return;
+            return None;
         }
-        self.drop_metric_entry(id);
-    }
 
-    fn drop_metric_entry(&mut self, id: usize) {
+        // Detach the metric while preserving the family's dense index.
         let metric = self
             .metrics
             .get_mut(id)
@@ -790,6 +969,7 @@ impl RegistryInner {
             family_name,
             attributes,
             family_index,
+            metric_any,
             ..
         } = metric;
         let key = (family_name, attributes);
@@ -814,29 +994,7 @@ impl RegistryInner {
             self.families.remove(&family_name);
         }
         self.free_metric_ids.push(id);
-    }
-
-    pub fn encode(&self) -> String {
-        let mut output = String::new();
-        let mut samples = String::new();
-        for family in self.families.values() {
-            samples.clear();
-            for metric_id in &family.metric_ids {
-                let metric = self.metric_ref(*metric_id);
-                (metric.encode_samples)(&mut samples).expect("encoding live metric samples failed");
-            }
-            // Suppress the HELP/TYPE descriptor when the family produced no
-            // samples (e.g. a `Family<S, M>` with no child entries). Matches
-            // upstream prometheus-client's empty-metric filtering.
-            if samples.is_empty() {
-                continue;
-            }
-            output.push_str(&family.descriptor);
-            output.push_str(&samples);
-        }
-
-        encode_eof(&mut output).expect("encoding EOF failed");
-        output
+        Some(metric_any)
     }
 }
 
@@ -899,6 +1057,193 @@ mod tests {
     use commonware_macros::test_traced;
     use futures::future;
     use std::sync::mpsc::{self, TryRecvError};
+
+    #[test]
+    fn metric_sum_matches_complete_labels() {
+        let metrics = r#"
+syncs_total{other_kind="journal"} 2
+syncs_total{kind="journal",detail="kind=\"snapshot\""} 3
+syncs_total{kind="snapshot",detail="kind=\"journal\""} 5
+"#;
+        assert_eq!(
+            metric_sum(metrics, "syncs_total", &[("kind", "journal")]),
+            3.0
+        );
+    }
+
+    #[test]
+    fn metric_sum_matches_escaped_label_values() {
+        let metrics = r#"items_total{path="a\\b\"c\n雪,}",node="a"} 7"#;
+        assert_eq!(
+            metric_sum(
+                metrics,
+                "items_total",
+                &[("path", "a\\b\"c\n雪,}"), ("node", "a")]
+            ),
+            7.0
+        );
+    }
+
+    #[test]
+    fn histogram_percentile_matches_complete_bucket_label() {
+        let metrics = r#"
+latency_bucket{note="a,b}c\"d\\e\nf",role="worker",le="0.01"} 1
+latency_bucket{note="a,b}c\"d\\e\nf",role="worker",le="+Inf"} 1
+latency_bucket{role="0.001"} 10
+"#;
+        assert_eq!(
+            histogram_percentile(metrics, "latency", 50),
+            Some((0.01, 1))
+        );
+    }
+
+    #[test]
+    fn metric_sum_adds_matching_samples_with_every_label() {
+        let metrics = "\
+# HELP node_syncs_total Syncs.
+node_syncs_total{kind=\"journal\",node=\"a\"} 2
+node_syncs_total{kind=\"journal\",node=\"b\"} 3
+node_syncs_total{kind=\"snapshot\",node=\"a\"} 5
+node_resyncs_total 7
+";
+        assert_eq!(metric_sum(metrics, "syncs_total", &[]), 10.0);
+        assert_eq!(
+            metric_sum(metrics, "syncs_total", &[("kind", "journal")]),
+            5.0
+        );
+        assert_eq!(
+            metric_sum(
+                metrics,
+                "node_syncs_total",
+                &[("kind", "journal"), ("node", "b")]
+            ),
+            3.0
+        );
+        assert_eq!(metric_sum(metrics, "missing_total", &[]), 0.0);
+    }
+
+    #[test]
+    fn histogram_percentile_sums_buckets_across_label_sets() {
+        let metrics = "\
+latency_bucket{node=\"a\",le=\"0.001\"} 2
+latency_bucket{node=\"a\",le=\"0.01\"} 8
+latency_bucket{node=\"a\",le=\"+Inf\"} 10
+latency_bucket{node=\"b\",le=\"0.001\"} 0
+latency_bucket{node=\"b\",le=\"0.01\"} 9
+latency_bucket{node=\"b\",le=\"+Inf\"} 10
+";
+        assert_eq!(
+            histogram_percentile(metrics, "latency", 10),
+            Some((0.001, 20))
+        );
+        assert_eq!(
+            histogram_percentile(metrics, "latency", 85),
+            Some((0.01, 20))
+        );
+        assert_eq!(
+            histogram_percentile(metrics, "latency", 100),
+            Some((f64::INFINITY, 20))
+        );
+        assert_eq!(histogram_percentile(metrics, "missing", 50), None);
+
+        // A bucket sample without a bound is skipped, and an empty histogram has no percentile.
+        let empty = "\
+empty_bucket{node=\"a\",le=\"0.001\"} 0
+empty_bucket{node=\"a\",le=\"+Inf\"} 0
+empty_bucket{node=\"a\"} 5
+";
+        assert_eq!(histogram_percentile(empty, "empty", 50), None);
+    }
+
+    #[test]
+    fn histogram_percentile_matches_series_by_labels_in_any_order() {
+        let metrics = "\
+latency_bucket{node=\"a\",role=\"x\",le=\"1\"} 1
+latency_bucket{role=\"x\",le=\"2\",node=\"a\"} 2
+latency_bucket{le=\"+Inf\",node=\"a\",role=\"x\"} 2
+latency_bucket{role=\"x\",node=\"b\",le=\"1\"} 0
+latency_bucket{node=\"b\",le=\"2\",role=\"x\"} 1
+latency_bucket{node=\"b\",role=\"x\",le=\"+Inf\"} 1
+";
+        // Each series lists its labels in different orders, so a series is keyed by its labels
+        // rather than by their text.
+        assert_eq!(histogram_percentile(metrics, "latency", 30), Some((1.0, 3)));
+        assert_eq!(
+            histogram_percentile(metrics, "latency", 100),
+            Some((2.0, 3))
+        );
+    }
+
+    #[test]
+    fn histogram_percentile_keeps_metrics_with_a_shared_suffix_apart() {
+        // Both histograms end in `latency` and have the same labels, so only their names tell
+        // their series apart.
+        let metrics = "\
+a_latency_bucket{node=\"x\",le=\"1\"} 50
+a_latency_bucket{node=\"x\",le=\"+Inf\"} 50
+b_latency_bucket{node=\"x\",le=\"1\"} 0
+b_latency_bucket{node=\"x\",le=\"+Inf\"} 50
+";
+        assert_eq!(
+            histogram_percentile(metrics, "latency", 50),
+            Some((1.0, 100))
+        );
+        assert_eq!(
+            histogram_percentile(metrics, "latency", 51),
+            Some((f64::INFINITY, 100))
+        );
+        assert_eq!(
+            histogram_percentile(metrics, "b_latency", 50),
+            Some((f64::INFINITY, 50))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "histogram series have different bucket bounds")]
+    fn histogram_percentile_rejects_series_with_different_bounds() {
+        // Every sample is at most 2, but summing the bounds of both series would put the last
+        // sample past every finite bucket.
+        let metrics = "\
+latency_bucket{node=\"a\",le=\"1\"} 1
+latency_bucket{node=\"a\",le=\"+Inf\"} 1
+latency_bucket{node=\"b\",le=\"2\"} 1
+latency_bucket{node=\"b\",le=\"+Inf\"} 1
+";
+        let _ = histogram_percentile(metrics, "latency", 100);
+    }
+
+    #[test]
+    fn histogram_percentile_ranks_large_counts_without_overflow() {
+        // `samples * 50` exceeds `u64::MAX`, and the median sample is past the bucket at 1.
+        let metrics = format!(
+            "latency_bucket{{le=\"1\"}} {}\nlatency_bucket{{le=\"+Inf\"}} {}\n",
+            1u64 << 60,
+            u64::MAX
+        );
+        assert_eq!(
+            histogram_percentile(&metrics, "latency", 50),
+            Some((f64::INFINITY, u64::MAX))
+        );
+        assert_eq!(
+            histogram_percentile(&metrics, "latency", 6),
+            Some((1.0, u64::MAX))
+        );
+    }
+
+    #[test]
+    fn histogram_percentile_reads_encoded_overflow_bucket() {
+        let mut registry = prometheus_client::registry::Registry::default();
+        let histogram = raw::Histogram::new([1.0]);
+        registry.register("latency", "Latency.", histogram.clone());
+        histogram.observe(2.0);
+        let mut encoded = String::new();
+        encode(&mut encoded, &registry).unwrap();
+        assert_eq!(
+            histogram_percentile(&encoded, "latency", 100),
+            Some((f64::INFINITY, 1)),
+            "{encoded}"
+        );
+    }
 
     #[test]
     fn test_has_metric_value_unlabeled() {
@@ -1035,6 +1380,65 @@ mod tests {
     }
 
     #[test]
+    fn test_metric_callbacks_run_outside_the_registry_lock() {
+        #[derive(Debug)]
+        struct Probe {
+            registry: Weak<Mutex<RegistryInner>>,
+            unlocked: mpsc::Sender<bool>,
+        }
+
+        impl Probe {
+            fn check_registry(&self) {
+                let registry = self.registry.upgrade().unwrap();
+                let unlocked = registry.try_lock().is_some();
+                self.unlocked.send(unlocked).unwrap();
+            }
+        }
+
+        impl EncodeMetric for Probe {
+            fn encode(&self, encoder: MetricEncoder<'_>) -> std::fmt::Result {
+                self.check_registry();
+                raw::Counter::<u64>::default().encode(encoder)
+            }
+
+            fn metric_type(&self) -> MetricType {
+                assert!(self.registry.upgrade().unwrap().try_lock().is_some());
+                MetricType::Counter
+            }
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.check_registry();
+            }
+        }
+
+        // A callback can crash a host and release a task's registration in this registry.
+        let registry = Registry::new();
+        let (tx, rx) = mpsc::channel();
+        let register = || {
+            let metric = Probe {
+                registry: Arc::downgrade(&registry.inner),
+                unlocked: tx.clone(),
+            };
+            registry.register("probe".into(), "Probe".into(), Vec::new(), Arc::new(metric))
+        };
+
+        // Each callback must be able to take the lock, including the encoder.
+        let first = register();
+        let second = register();
+        assert_eq!(rx.try_recv(), Ok(true));
+        registry.encode();
+        assert_eq!(rx.try_recv(), Ok(true));
+
+        // Only the last claim releases the shared metric.
+        drop(first);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        drop(second);
+        assert_eq!(rx.try_recv(), Ok(true));
+    }
+
+    #[test]
     fn test_claims_track_register_calls_not_handle_clones() {
         let registry = Registry::new();
         let key: MetricKey = ("votes".to_string(), Vec::new());
@@ -1132,7 +1536,13 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&original_metric, &duplicate.metric));
 
-        registry.inner.lock().release_registration(original_id);
+        assert!(
+            registry
+                .inner
+                .lock()
+                .release_registration(original_id)
+                .is_none()
+        );
 
         duplicate.inc_by(7);
         let encoded = registry.encode();

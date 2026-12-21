@@ -3,12 +3,16 @@ use super::{
     sample::Sample,
 };
 use commonware_actor::mailbox::Receiver as ActorReceiver;
-use commonware_consensus::{marshal::core::Variant, simplex::scheme::Scheme, types::Epoch};
-use commonware_cryptography::{PublicKey, certificate::Provider};
+use commonware_codec::Read;
+use commonware_consensus::{
+    simplex::{marshal::core::Variant, scheme::CertificateVerifier},
+    types::Epoch,
+};
+use commonware_cryptography::certificate::{Provider, Roster, ScopeCfg};
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell};
-use commonware_utils::NonZeroDuration;
+use commonware_utils::{Array, NonZeroDuration};
 use discovery::Discovery;
 use rand_core::CryptoRng;
 use std::num::NonZeroUsize;
@@ -17,17 +21,17 @@ mod discovery;
 mod service;
 
 /// Configuration for the [`Probe`] actor.
-pub struct Config<E, D, T, P, B>
+pub struct Config<E, D, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     D: Provider<Scope = Epoch>,
     T: Strategy,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     /// The runtime context.
     pub context: E,
-    /// Provider of epoch-specific certificate schemes for finalization verification.
+    /// Provider of the verifier and roster of each epoch, for finalization verification.
     pub provider: D,
     /// The strategy to use for signature verification.
     pub strategy: T,
@@ -47,18 +51,18 @@ where
 /// Discovers a floor from a peer sample, then serves this node's latest finalization to peers.
 ///
 /// See the [module documentation](crate::stateful::probe#lifecycle) for when each phase runs.
-pub struct Probe<E, S, D, V, T, P, B>
+pub struct Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
-    D: Provider<Scope = Epoch, Scheme = S>,
+    S: CertificateVerifier<V::Commitment> + Roster<Name = N>,
+    D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     context: ContextCell<E>,
-    mailbox: ActorReceiver<Message<S, V>>,
+    mailbox: ActorReceiver<Message<S, V, N>>,
     provider: D,
     strategy: T,
     blocker: B,
@@ -66,18 +70,19 @@ where
     retry_timeout: NonZeroDuration,
 }
 
-impl<E, S, D, V, T, P, B> Probe<E, S, D, V, T, P, B>
+impl<E, S, D, V, T, N, B> Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
-    D: Provider<Scope = Epoch, Scheme = S>,
+    S: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>
+        + Roster<Name = N>,
+    D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     /// Creates a probe actor and its mailbox.
-    pub fn new(config: Config<E, D, T, P, B>) -> (Self, Mailbox<S, V>) {
+    pub fn new(config: Config<E, D, T, N, B>) -> (Self, Mailbox<S, V>) {
         let (sender, receiver) =
             commonware_actor::mailbox::new(config.context.child("mailbox"), config.mailbox_size);
         let mailbox = Mailbox::new(sender);
@@ -96,16 +101,13 @@ where
     }
 
     /// Starts the actor on the probe channel `net`.
-    pub fn start(
-        mut self,
-        net: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
-    ) -> Handle<()> {
+    pub fn start(mut self, net: (impl Sender<Name = N>, impl Receiver<Name = N>)) -> Handle<()> {
         spawn_cell!(self.context, self.run(net))
     }
 
     async fn run(
         self,
-        (mut sender, mut receiver): (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
+        (mut sender, mut receiver): (impl Sender<Name = N>, impl Receiver<Name = N>),
     ) {
         Discovery {
             context: self.context,

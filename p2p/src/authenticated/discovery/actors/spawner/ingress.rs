@@ -1,23 +1,27 @@
 use crate::authenticated::{Mailbox, discovery::actors::tracker::Reservation};
 use commonware_actor::{Feedback, Unreliable, mailbox::UnreliablePolicy};
-use commonware_cryptography::PublicKey;
 use commonware_stream::{Receiver, Sender};
+use commonware_utils::Array;
 use std::collections::VecDeque;
 
 /// Messages that can be processed by the spawner actor.
-pub enum Message<O: Sender, I: Receiver, P: PublicKey> {
+pub enum Message<O: Sender, I: Receiver, N: Array, S> {
     /// Notify the spawner to create a new task for the given peer.
     Spawn {
-        /// The peer's public key.
-        peer: P,
+        /// The name of the peer.
+        peer: N,
+        /// The suite the peer was authenticated under.
+        suite: S,
+        /// The own suite the handshake of the connection used.
+        own: S,
         /// The connection to the peer.
         connection: (O, I),
         /// The reservation for the peer.
-        reservation: Reservation<P>,
+        reservation: Reservation<N, S>,
     },
 }
 
-impl<P: PublicKey, O: Sender, I: Receiver> UnreliablePolicy for Message<O, I, P> {
+impl<N: Array, S, O: Sender, I: Receiver> UnreliablePolicy for Message<O, I, N, S> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
@@ -28,18 +32,23 @@ impl<P: PublicKey, O: Sender, I: Receiver> UnreliablePolicy for Message<O, I, P>
     }
 }
 
-impl<P: PublicKey, O: Sender, I: Receiver> Mailbox<Message<O, I, P>> {
-    /// Send a message to the actor to spawn a new task for the given peer.
+impl<N: Array, S: Send + 'static, O: Sender, I: Receiver> Mailbox<Message<O, I, N, S>> {
+    /// Send a message to the actor to spawn a new task for the given peer, whose connection
+    /// authenticated the peer under `suite` and the local node under `own`.
     ///
     /// This may be rejected when the spawner is backlogged, or return closed after shutdown, which
     /// is harmless since stale connections do not need to be spawned.
     pub fn spawn(
         &mut self,
         connection: (O, I),
-        reservation: Reservation<P>,
+        reservation: Reservation<N, S>,
+        suite: S,
+        own: S,
     ) -> Unreliable<Feedback> {
         self.0.enqueue(Message::Spawn {
-            peer: reservation.metadata().public_key().clone(),
+            peer: reservation.metadata().name().clone(),
+            suite,
+            own,
             connection,
             reservation,
         })
@@ -49,20 +58,18 @@ impl<P: PublicKey, O: Sender, I: Receiver> Mailbox<Message<O, I, P>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::discovery::actors::tracker::{self, Metadata};
+    use crate::authenticated::{
+        discovery::actors::tracker::{self, Metadata},
+        stream::test_upgrader,
+    };
     use commonware_actor::mailbox;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer as _,
+        Blake3, ChaCha20Poly1305, Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
-    use commonware_stream::{
-        SakeCups, Upgrader,
-        cups::{self, Cups},
-        sake::{self, Sake},
-        utils::Timeout,
-    };
-    use commonware_utils::NZUsize;
+    use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader, cups, sake, utils::Timeout};
+    use commonware_utils::{NZDuration, NZUsize};
     use futures::FutureExt as _;
     use std::time::Duration;
 
@@ -70,22 +77,14 @@ mod tests {
     const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 
     type Sender =
-        <SakeCups<PrivateKey, ChaCha20Poly1305> as Upgrader>::Sender<mocks::Stream, mocks::Sink>;
+        <SakeCups<PublicKey, ChaCha20Poly1305> as Upgrader>::Sender<mocks::Stream, mocks::Sink>;
     type Receiver =
-        <SakeCups<PrivateKey, ChaCha20Poly1305> as Upgrader>::Receiver<mocks::Stream, mocks::Sink>;
+        <SakeCups<PublicKey, ChaCha20Poly1305> as Upgrader>::Receiver<mocks::Stream, mocks::Sink>;
     type Connection = (Sender, Receiver);
 
-    fn handshake(signer: PrivateKey) -> Timeout<SakeCups<PrivateKey, ChaCha20Poly1305>> {
-        let handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer,
-                synchrony_bound: Duration::from_secs(10),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        );
-        Timeout::new(handshake, Duration::from_secs(10))
+    fn handshake(signer: PrivateKey) -> Timeout<SakeCups<PublicKey, ChaCha20Poly1305>> {
+        let handshake = test_upgrader(signer, Duration::from_secs(10), Duration::from_secs(10));
+        Timeout::new(handshake, NZDuration!(Duration::from_secs(10)))
     }
 
     async fn connections(
@@ -106,12 +105,20 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async move {
+                            vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
+                                sake::X25519,
+                                sake::KeyedVersion::V1,
+                                cups::Version::V1,
+                            )]
+                            .into()
+                        },
                         remote_stream,
                         remote_sink,
                     )
                     .await
-                    .map(|(peer, sender, receiver)| {
+                    .map(|(peer, suite, _, sender, receiver)| (peer, suite, sender, receiver))
+                    .map(|(peer, _, sender, receiver)| {
                         assert_eq!(peer, expected);
                         (sender, receiver)
                     })
@@ -123,11 +130,18 @@ mod tests {
                 context.child("dialer"),
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
-                remote_pk,
+                remote_pk.clone(),
+                SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
+                    sake::X25519,
+                    sake::KeyedVersion::V1,
+                    cups::Version::V1,
+                ),
+                None,
                 local_stream,
                 local_sink,
             )
             .await
+            .map(|(_, sender, receiver)| (sender, receiver))
             .expect("dial failed");
 
         let listener = listener
@@ -147,27 +161,27 @@ mod tests {
             let peer_2 = PrivateKey::from_seed(2).public_key();
 
             let (mut spawner, mut receiver) =
-                Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
+                Mailbox::<Message<Sender, Receiver, PublicKey, ()>>::new(
                     context.child("spawner_mailbox"),
                     NZUsize!(1),
                 );
             let (tracker_sender, mut tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey>>(
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(10),
                 );
             let releaser = tracker::ingress::Releaser::new(tracker_sender);
 
             let reservation_1 =
-                Reservation::new(Metadata::Listener(peer_1.clone()), releaser.clone());
-            let reservation_2 = Reservation::new(Metadata::Listener(peer_2.clone()), releaser);
+                Reservation::new(Metadata::Listener(peer_1.clone()), 0, releaser.clone());
+            let reservation_2 = Reservation::new(Metadata::Listener(peer_2.clone()), 0, releaser);
 
             assert_eq!(
-                spawner.spawn(connection_1, reservation_1),
+                spawner.spawn(connection_1, reservation_1, (), ()),
                 Unreliable::new(Feedback::Ok)
             );
             assert_eq!(
-                spawner.spawn(connection_2, reservation_2),
+                spawner.spawn(connection_2, reservation_2, (), ()),
                 Unreliable::Rejected
             );
 
@@ -175,10 +189,10 @@ mod tests {
                 .recv()
                 .await
                 .expect("release should be enqueued");
-            let tracker::Message::Release { metadata } = release else {
+            let tracker::Message::Release { metadata, .. } = release else {
                 panic!("unexpected tracker message");
             };
-            assert_eq!(metadata.public_key(), &peer_2);
+            assert_eq!(metadata.name(), &peer_2);
 
             let Message::Spawn { peer, .. } = receiver
                 .recv()

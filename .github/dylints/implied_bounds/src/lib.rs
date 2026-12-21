@@ -183,14 +183,21 @@ impl Written<'_, '_> {
 }
 
 /// Returns true if `clause`, written at `span`, is a user-written bound to judge.
-fn is_candidate<'tcx>(tcx: TyCtxt<'tcx>, clause: Clause<'tcx>, span: Span) -> bool {
-    if span.is_dummy() || span.from_expansion() {
+fn is_candidate<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    clause: Clause<'tcx>,
+    span: Span,
+    site: Option<Site>,
+) -> bool {
+    if span.is_dummy() {
         return false;
     }
     match clause.kind().skip_binder() {
         ty::ClauseKind::Trait(pred) => {
+            // rustc inserts implicit Sized clauses and lowers ?Sized to MetaSized.
             pred.polarity == ty::PredicatePolarity::Positive
-                && !tcx.is_sizedness_trait(pred.def_id())
+                && (!tcx.is_sizedness_trait(pred.def_id())
+                    || (site.is_some() && Some(pred.def_id()) == tcx.lang_items().sized_trait()))
         }
         ty::ClauseKind::TypeOutlives(_) => true,
         _ => false,
@@ -227,11 +234,14 @@ fn declared<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, clause: Clause<'tcx>) -
         ty::ClauseKind::TypeOutlives(pred) => pred.0,
         _ => return None,
     };
-    let &ty::Alias(ty::AliasTy {
-        kind: ty::Projection { def_id: assoc },
-        args,
-        ..
-    }) = self_ty.kind()
+    let &ty::Alias(
+        _,
+        ty::AliasTy {
+            kind: ty::Projection { def_id: assoc },
+            args,
+            ..
+        },
+    ) = self_ty.kind()
     else {
         return None;
     };
@@ -244,7 +254,7 @@ fn declared<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, clause: Clause<'tcx>) -
     let declared = tcx
         .item_bounds(assoc)
         .iter_instantiated(tcx, args)
-        .any(|c| key(tcx, c.skip_norm_wip()) == target);
+        .any(|c| elaborates_to(tcx, c.skip_norm_wip(), clause));
     (rigid && declared).then_some(assoc)
 }
 
@@ -254,7 +264,8 @@ fn binds_self<'tcx>(tcx: TyCtxt<'tcx>, clause: Clause<'tcx>) -> bool {
     let ty::ClauseKind::Trait(pred) = clause.kind().skip_binder() else {
         return false;
     };
-    !tcx.trait_is_auto(pred.def_id())
+    !tcx.is_sizedness_trait(pred.def_id())
+        && !tcx.trait_is_auto(pred.def_id())
         && pred
             .trait_ref
             .args
@@ -276,23 +287,28 @@ fn report<'tcx>(
     written: Written<'_, 'tcx>,
 ) {
     let tcx = cx.tcx;
-    // Removing a bound that carries an associated item constraint (`Trait<Assoc = X>`,
-    // `Fn(A) -> B`) also drops the constraint, whose clause lies within its span.
-    let constrained = |span: Span| {
-        own.iter().any(|&(c, s)| {
-            matches!(c.kind().skip_binder(), ty::ClauseKind::Projection(_)) && span.contains(s)
-        })
-    };
+    let sites: Vec<Option<Site>> = own.iter().map(|&(_, span)| written.locate(span)).collect();
     let trait_method = item.is_some_and(|item| {
         tcx.def_kind(item) == DefKind::AssocFn
             && tcx.def_kind(tcx.local_parent(item)) == DefKind::Trait
     });
     let mut implied: Vec<Option<Reason<'tcx>>> = own.iter().map(|_| None).collect();
     for (i, &(clause, span)) in own.iter().enumerate() {
-        if !is_candidate(tcx, clause, span) || constrained(span) {
+        if !is_candidate(tcx, clause, span, sites[i]) {
             continue;
         }
+        // Removing Trait<Assoc = X> or Trait<Assoc: Bound> also removes the
+        // nested clauses. The same witness must imply all of them.
+        let constraints = || {
+            own.iter()
+                .enumerate()
+                .filter_map(|(j, &(c, s))| (i != j && span.contains(s)).then_some(c))
+        };
+        let implies = |&by: &Clause<'tcx>| {
+            elaborates_to(tcx, by, clause) && constraints().all(|c| elaborates_to(tcx, by, c))
+        };
         let reason = item
+            .filter(|_| constraints().next().is_none())
             .and_then(|item| declared(tcx, item, clause))
             .map(Reason::Declared)
             .or_else(|| {
@@ -301,7 +317,7 @@ fn report<'tcx>(
                     .enumerate()
                     .filter(|&(j, (_, reason))| j != i && reason.is_none())
                     .map(|(_, (&(c, _), _))| c)
-                    .find(|&c| elaborates_to(tcx, c, clause))
+                    .find(implies)
                     .map(Reason::Own)
             })
             .or_else(|| {
@@ -310,15 +326,10 @@ fn report<'tcx>(
                 if trait_method && binds_self(tcx, clause) {
                     return None;
                 }
-                parent
-                    .iter()
-                    .copied()
-                    .find(|&c| elaborates_to(tcx, c, clause))
-                    .map(Reason::Parent)
+                parent.iter().copied().find(implies).map(Reason::Parent)
             });
         implied[i] = reason;
     }
-    let sites: Vec<Option<Site>> = own.iter().map(|&(_, span)| written.locate(span)).collect();
     let removed: Vec<Site> = sites
         .iter()
         .zip(&implied)
@@ -329,8 +340,10 @@ fn report<'tcx>(
         let Some(reason) = reason else {
             continue;
         };
-        // Never delete a comment written next to the bound.
+        // Macro calls can supply different bounds at each expansion. Never edit
+        // the shared template automatically or delete an adjacent comment.
         let removal = site
+            .filter(|_| !span.from_expansion())
             .and_then(|site| written.removal(site, &removed))
             .filter(|&removal| {
                 source_map
@@ -374,12 +387,6 @@ fn report<'tcx>(
     }
 }
 
-/// Returns true if `def_id` was generated by a macro or derive, which copies
-/// the user's bounds with the user's spans.
-fn generated(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
-    tcx.def_span(def_id).from_expansion()
-}
-
 /// Checks the generic predicates (inline bounds, where clauses, and supertraits)
 /// of `def_id`.
 fn check_predicates(cx: &LateContext<'_>, def_id: LocalDefId) {
@@ -394,17 +401,17 @@ fn check_predicates(cx: &LateContext<'_>, def_id: LocalDefId) {
             | DefKind::Enum
             | DefKind::Union
             | DefKind::Trait
-    ) || generated(tcx, def_id)
+    ) || tcx.is_automatically_derived(def_id.to_def_id())
     {
         return;
     }
-    let predicates = tcx.explicit_predicates_of(def_id);
-    let parent: Vec<Clause<'_>> = predicates
+    let clauses = tcx.explicit_clauses_of(def_id);
+    let parent: Vec<Clause<'_>> = clauses
         .parent
         .map(|parent| {
-            tcx.predicates_of(parent)
+            tcx.clauses_of(parent)
                 .instantiate_identity(tcx)
-                .predicates
+                .clauses
                 .into_iter()
                 .map(|c| c.skip_norm_wip())
                 .collect()
@@ -421,7 +428,7 @@ fn check_predicates(cx: &LateContext<'_>, def_id: LocalDefId) {
         generics: tcx.hir_get_generics(def_id),
         list,
     };
-    report(cx, predicates.predicates, &parent, Some(def_id), written);
+    report(cx, clauses.clauses, &parent, Some(def_id), written);
 }
 
 /// Checks the declared bounds of the associated type `def_id`.
@@ -431,9 +438,6 @@ fn check_item_bounds<'tcx>(
     list: &[GenericBound<'tcx>],
 ) {
     let tcx = cx.tcx;
-    if generated(tcx, def_id) {
-        return;
-    }
     let own = tcx.explicit_item_bounds(def_id).skip_binder();
     let written = Written {
         generics: None,

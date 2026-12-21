@@ -4,7 +4,7 @@
 //! [read_direct] reads a single range with blocking positioned reads instead.
 
 use super::*;
-use crate::{BLOB_PAGE_SIZE, BufMut as _, IoBufMut};
+use crate::{BLOB_PAGE_SIZE, IoBufMut};
 use commonware_utils::NZUsize;
 use futures::stream::{self, BoxStream};
 
@@ -185,10 +185,7 @@ fn take_context() -> Option<Context> {
 /// Serve `read` with a buffered positioned read, as [`crate::Blob::read_at`] does for
 /// [`ReadOptions::DONT_CACHE`] when it cannot read directly.
 fn read_positioned(file: &Shared, read: &Read) -> Completion {
-    let mut buf = IoBufMut::with_capacity(read.len);
-    // SAFETY: read_exact_at fills all `len` bytes before the buffer is yielded.
-    unsafe { buf.set_len(read.len) };
-    Blob::read_exact_at(Cache::Disabled, file, buf.as_mut(), read.offset)?;
+    let buf = Blob::read_owned_at(Cache::Disabled, file, read.offset, read.len)?;
     Ok((read.index, buf.into()))
 }
 
@@ -241,8 +238,7 @@ fn submit(
             // integer address, so it exposes the slab's provenance.
             aio_buf: Widen::widen(unsafe { slab_ptr.add(start) }.expose_provenance()),
             aio_nbytes: Widen::widen(aligned_len),
-            // An offset past the largest signed file offset wraps negative. The kernel
-            // rejects it at submission and the read is served positioned.
+            // Rounding down a nonempty range's validated start keeps the offset representable.
             aio_offset: aligned_offset as i64,
             ..Iocb::default()
         })
@@ -371,6 +367,23 @@ fn read_positioned_each(
 
 /// Run one submission on the calling (blocking) thread.
 fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSender<Completion>) {
+    // A lone read has the blocking thread to itself and can return its aligned
+    // buffer directly. Keep small results from retaining a whole page.
+    if let [read] = reads.as_slice()
+        && read.len >= Widen::widen(BLOB_PAGE_SIZE)
+    {
+        let item = read_direct(file, read.offset, read.len).map_or_else(
+            || read_positioned(file, read),
+            |buf| {
+                #[cfg(test)]
+                file.test.direct_reads.fetch_add(1, Ordering::Relaxed);
+                Ok((read.index, buf.into()))
+            },
+        );
+        let _ = tx.send(item);
+        return;
+    }
+
     // Without a direct descriptor (the filesystem rejects direct I/O, or a transient open
     // failure) or a context (for example, the kernel's request limit is exhausted), the
     // submission is served by one buffered positioned read per range, each on its own
@@ -393,12 +406,13 @@ fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSe
 /// it completes. Offsets are relative to `data_offset`. Without an error every range is
 /// yielded exactly once, and an error ends the stream.
 ///
-/// Every [NR_EVENTS] reads run on one blocking task through one AIO context, so the device
-/// sees them all at once and no thread blocks per read. The reads use direct I/O on every
-/// Linux kernel, so they do not read data the OS page cache holds. Their concurrency assumes
-/// filesystem-native direct I/O (such as ext4 or XFS): a filesystem that serves direct I/O
-/// through a buffered fallback stays correct but completes each submission's reads one at a
-/// time.
+/// Each blocking task handles up to [NR_EVENTS] reads. A lone range of at least one page
+/// can keep the aligned buffer from [read_direct]. Other ranges share one AIO context so
+/// the device sees them all at once.
+///
+/// Concurrent reads assume filesystem-native direct I/O (such as ext4 or XFS). A filesystem
+/// that serves direct I/O through a buffered fallback stays correct but completes each
+/// submission's reads one at a time.
 pub(super) fn read_many(
     file: &Arc<Shared>,
     data_offset: u64,
@@ -407,17 +421,22 @@ pub(super) fn read_many(
     // Translate each range to its physical file range, keeping its index so the stream can
     // name it. An offset beyond the file's address space or a length no buffer can hold fails
     // the call before anything is read, whether the reads would be direct or buffered.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut reads = Vec::with_capacity(ranges.len());
     for (index, &(offset, len)) in ranges.iter().enumerate() {
-        let Some(offset) = physical_offset(data_offset, offset, len) else {
+        let Some(offset) = read_offset(data_offset, offset, len) else {
             return stream::iter(vec![Err(Error::OffsetOverflow)]).boxed();
         };
-        reads.push(Read { index, offset, len });
+        if len == 0 {
+            // An unaligned empty range would otherwise submit a whole page.
+            let _ = tx.send(Ok((index, IoBufsMut::default())));
+        } else {
+            reads.push(Read { index, offset, len });
+        }
     }
 
     // Run every [NR_EVENTS] reads as one submission on its own blocking task. The tasks share
     // the channel the stream drains, so completions arrive in whatever order they land.
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut reads = reads.into_iter().peekable();
     while reads.peek().is_some() {
         let chunk: Vec<_> = reads.by_ref().take(NR_EVENTS).collect();

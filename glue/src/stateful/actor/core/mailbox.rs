@@ -1,14 +1,15 @@
 //! Mailbox for the [`super::Stateful`] actor.
 
-use crate::stateful::{Application, actor::core::verifications::Request};
+use crate::stateful::{
+    Application, actor::core::verifications::VerificationRequest, db::ReadersOf,
+};
 use commonware_actor::{
     Feedback,
     mailbox::{Overflow, Policy, Sender},
 };
 use commonware_consensus::{
-    Application as ConsensusApplication, Block, CertifiableBlock, Epochable, Handoff, Reporter,
-    Viewable,
-    marshal::{
+    Application as ConsensusApplication, CertifiableBlock, Epochable, Handoff, Reporter, Viewable,
+    simplex::marshal::{
         Update,
         ancestry::{Ancestry, BoxedAncestry},
     },
@@ -22,48 +23,33 @@ use commonware_utils::{
 };
 use std::{
     collections::VecDeque,
-    sync::{Arc, Weak},
+    sync::Arc,
+    task::{Context, Poll},
 };
 use tracing::{Span, info_span};
 
-/// Re-enqueues live verification requests after finalization or pruning stops
-/// their active attempt.
-type RetryMailbox<E, A> = Arc<dyn Fn(Message<E, A>) + Send + Sync>;
-
-/// A non-owning reference to ancestry owned by the verification caller.
-///
-/// Queued and deferred requests carry this handle, so caller cancellation releases the ancestry's
-/// blocks.
-pub(in crate::stateful::actor) struct WeakAncestry<B: Block>(Weak<Mutex<BoxedAncestry<B>>>);
-
-impl<B: Block> WeakAncestry<B> {
-    /// Returns the caller-owned ancestry and a non-owning request handle.
-    fn new(ancestry: impl Ancestry<B>) -> (Arc<Mutex<BoxedAncestry<B>>>, Self) {
-        let owner = Arc::new(Mutex::new(BoxedAncestry::new(ancestry)));
-        let reference = Self(Arc::downgrade(&owner));
-        (owner, reference)
-    }
-
-    /// Returns an independent cursor over the ancestry, or `None` once the caller has cancelled.
-    pub(in crate::stateful::actor) fn upgrade(&self) -> Option<BoxedAncestry<B>> {
-        self.0.upgrade().map(|ancestry| ancestry.lock().clone())
-    }
-}
+/// The caller owns the cursor until admission. Cancelling a queued verification
+/// frees its blocks, even while the actor is still starting.
+pub(super) type AncestrySlot<B> = Mutex<Option<BoxedAncestry<B>>>;
 
 /// Response channel for a caller-scoped verification request.
 pub(in crate::stateful::actor) struct Verification {
+    pub(super) span: Span,
     response: oneshot::Sender<bool>,
 }
 
 impl Verification {
-    pub(in crate::stateful::actor) async fn wait_for_cancellation(&mut self) {
-        self.response.closed().await;
+    /// Resolves once the caller drops its response channel.
+    pub(in crate::stateful::actor) fn poll_cancelled(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.response.poll_closed(cx)
     }
 
+    /// Returns whether the caller has dropped its response channel.
     pub(in crate::stateful::actor) fn is_cancelled(&self) -> bool {
         self.response.is_closed()
     }
 
+    /// Sends the verdict, dropping it if the request was cancelled.
     pub(in crate::stateful::actor) fn respond(self, valid: bool) {
         self.response.send_lossy(valid);
     }
@@ -79,13 +65,15 @@ pub(in crate::stateful::actor) enum Proposal<B> {
 }
 
 impl<B> Proposal<B> {
-    pub(in crate::stateful::actor) async fn wait_for_cancellation(&mut self) {
+    /// Resolves once the caller drops its response channel.
+    pub(in crate::stateful::actor) fn poll_cancelled(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self {
-            Self::Prepare(response) => response.closed().await,
-            Self::Propose(response) => response.closed().await,
+            Self::Prepare(response) => response.poll_closed(cx),
+            Self::Propose(response) => response.poll_closed(cx),
         }
     }
 
+    /// Returns whether the caller has dropped its response channel.
     pub(in crate::stateful::actor) fn is_cancelled(&self) -> bool {
         match self {
             Self::Prepare(response) => response.is_closed(),
@@ -95,15 +83,35 @@ impl<B> Proposal<B> {
 
     /// Answers that no block was built.
     pub(in crate::stateful::actor) fn decline(self) {
+        self.respond(Handoff::Wait);
+    }
+
+    /// Answers with the block the application built under its decision, or that it built none.
+    /// An ordinary proposal has no decision, so it is answered with the block alone.
+    pub(in crate::stateful::actor) fn respond(self, built: Handoff<B>) {
         match self {
             Self::Prepare(response) => {
-                response.send_lossy(Handoff::Wait);
+                response.send_lossy(built);
             }
             Self::Propose(response) => {
-                response.send_lossy(None);
+                response.send_lossy(match built {
+                    Handoff::Vote(block) | Handoff::Stage(block) => Some(block),
+                    Handoff::Wait => None,
+                });
             }
         }
     }
+}
+
+/// The inputs and response a build retains while it recovers its parent.
+pub(super) struct ProposalRequest<E, A>
+where
+    A: Application<E>,
+{
+    pub(super) span: Span,
+    pub(super) context: A::Context,
+    pub(super) upstream: A::Input,
+    pub(super) proposal: Proposal<Digested<A::Block>>,
 }
 
 /// Messages processed by the actor loop.
@@ -112,28 +120,21 @@ where
     A: Application<E>,
 {
     /// A request to prepare or propose a block.
-    Propose {
-        span: Span,
-        context: (E, A::Context),
-        ancestry: BoxedAncestry<A::Block>,
-        upstream: A::Input,
-        proposal: Proposal<Digested<A::Block>>,
-    },
+    Propose(ProposalRequest<E, A>, BoxedAncestry<A::Block>),
 
     /// A request to verify a block.
-    Verify(Request<E, A>),
+    Verify(VerificationRequest<E, A>),
 
     /// A finalized block and its marshal acknowledgement.
     Finalized {
         span: Span,
         block: Digested<A::Block>,
         acknowledgement: Exact,
-        retry_mailbox: RetryMailbox<E, A>,
     },
 
-    /// Requests the database set (see [`Mailbox::subscribe_databases`]).
+    /// Requests readers over the database set (see [`Mailbox::subscribe_databases`]).
     SubscribeDatabases {
-        response: oneshot::Sender<A::Databases>,
+        response: oneshot::Sender<ReadersOf<A::Databases, E>>,
     },
 }
 
@@ -143,7 +144,7 @@ where
 {
     fn is_obsolete(&self) -> bool {
         match self {
-            Self::Propose { proposal, .. } => proposal.is_cancelled(),
+            Self::Propose(request, _) => request.proposal.is_cancelled(),
             Self::Verify(request) => request.verification.is_cancelled(),
             Self::SubscribeDatabases { response } => response.is_closed(),
             Self::Finalized { .. } => false,
@@ -218,7 +219,6 @@ where
     A: Application<E>,
 {
     sender: Sender<Message<E, A>>,
-    retry_mailbox: RetryMailbox<E, A>,
 }
 
 impl<E, A> Clone for Mailbox<E, A>
@@ -228,7 +228,6 @@ where
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
-            retry_mailbox: self.retry_mailbox.clone(),
         }
     }
 }
@@ -239,30 +238,39 @@ where
     A: Application<E>,
 {
     /// Creates a mailbox from the send half of the actor's message channel.
-    pub(super) fn new(sender: Sender<Message<E, A>>) -> Self {
-        let retry_sender = sender.clone();
-        let retry_mailbox = Arc::new(move |message| {
-            let _ = retry_sender.enqueue(message);
-        });
-        Self {
-            sender,
-            retry_mailbox,
-        }
+    pub(super) const fn new(sender: Sender<Message<E, A>>) -> Self {
+        Self { sender }
     }
 
-    /// Returns the database set once startup completes.
+    /// Queue a weak reference so only a live caller can supply the cursor.
+    pub(super) fn enqueue_verification(
+        &self,
+        span: Span,
+        ancestry: impl Ancestry<A::Block>,
+    ) -> (Arc<AncestrySlot<A::Block>>, oneshot::Receiver<bool>) {
+        let owner = Arc::new(Mutex::new(Some(BoxedAncestry::new(ancestry))));
+        let (response, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::Verify(VerificationRequest {
+            ancestry: Arc::downgrade(&owner),
+            verification: Verification { span, response },
+        }));
+        (owner, receiver)
+    }
+
+    /// Returns read-only handles to the database set once startup completes.
     ///
-    /// Resolves after the set is attached to the resolvers that serve peers (and after state sync,
-    /// if it runs). After startup, each call resolves when the actor reaches it in mailbox order.
+    /// After recovery or state sync, the actor answers subscriptions in mailbox order. Each
+    /// [`Reader`](crate::stateful::db::Reader) sees applied state. Members of a database set apply
+    /// separately, so two members can report different heights.
     ///
-    /// Holders MUST NOT prune these databases. [`Stateful`](super::Stateful) prunes according to
-    /// [`Config::prune_config`](crate::stateful::Config::prune_config) and never past the history
-    /// needed for crash recovery.
+    /// Hold a read guard for one storage call. A mutation waits for existing guards, and later
+    /// reads queue behind the mutation. Idle readers keep no database open. New reads return
+    /// [`Closed`](crate::stateful::db::Closed) once the actor stops.
     ///
     /// # Panics
     ///
     /// Panics if the actor stops before replying.
-    pub async fn subscribe_databases(&self) -> A::Databases {
+    pub async fn subscribe_databases(&self) -> ReadersOf<A::Databases, E> {
         let (response, receiver) = oneshot::channel();
         let _ = self
             .sender
@@ -278,12 +286,12 @@ where
     E: Send + 'static,
     A: Application<E>,
 {
-    type SigningScheme = A::SigningScheme;
+    type Verifier = A::Verifier;
     type Context = A::Context;
     type Block = A::Block;
     type Input = A::Input;
 
-    /// Builds through [`Application::prepare`] on the actor, which owns the database batches.
+    /// Requests a build through [`Application::prepare`] on a supervised application clone.
     async fn prepare(
         &mut self,
         context: (E, Self::Context),
@@ -296,13 +304,15 @@ where
             epoch = context.1.epoch().traced(),
             view = context.1.view().traced()
         );
-        let _ = self.sender.enqueue(Message::Propose {
+        let request = ProposalRequest {
             span,
-            context,
-            ancestry: BoxedAncestry::new(ancestry),
+            context: context.1,
             upstream,
             proposal: Proposal::Prepare(response),
-        });
+        };
+        let _ = self
+            .sender
+            .enqueue(Message::Propose(request, BoxedAncestry::new(ancestry)));
         receiver.await.unwrap_or(Handoff::Wait)
     }
 
@@ -318,13 +328,15 @@ where
             epoch = context.1.epoch().traced(),
             view = context.1.view().traced()
         );
-        let _ = self.sender.enqueue(Message::Propose {
+        let request = ProposalRequest {
             span,
-            context,
-            ancestry: BoxedAncestry::new(ancestry),
+            context: context.1,
             upstream,
             proposal: Proposal::Propose(response),
-        });
+        };
+        let _ = self
+            .sender
+            .enqueue(Message::Propose(request, BoxedAncestry::new(ancestry)));
         receiver.await.ok().flatten()
     }
 
@@ -333,26 +345,18 @@ where
         context: (E, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
     ) -> bool {
-        // The actor holds only a weak handle, so dropping this future releases the ancestry's
-        // blocks even while the request is queued.
-        let (response, receiver) = oneshot::channel();
-        let (ancestry_owner, ancestry) = WeakAncestry::new(ancestry);
         let span = info_span!(
             "stateful.mailbox.verify",
             epoch = context.1.epoch().traced(),
             view = context.1.view().traced()
         );
-        let _ = self.sender.enqueue(Message::Verify(Request {
-            span,
-            context,
-            ancestry,
-            verification: Verification { response },
-        }));
+        let (owner, receiver) = self.enqueue_verification(span, ancestry);
 
+        // Keep the queued input available until admission or caller cancellation.
         let result = receiver
             .await
             .expect("stateful actor dropped during verify");
-        drop(ancestry_owner);
+        drop(owner);
         result
     }
 }
@@ -379,11 +383,67 @@ where
                     span,
                     block,
                     acknowledgement,
-                    retry_mailbox: self.retry_mailbox.clone(),
                 }
             }
         };
 
         self.sender.enqueue(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mailbox;
+    use crate::stateful::tests::mocks::{TestApp, TestBlock, digested};
+    use commonware_actor::{Feedback, mailbox};
+    use commonware_consensus::{Reporter as _, simplex::marshal::Update};
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+    use commonware_utils::{
+        NZUsize,
+        acknowledgement::{Acknowledgement as _, Exact},
+    };
+
+    /// Once every mailbox is dropped, the receiver yields the queued finalization reports and then
+    /// reports the channel closed. Dropping an unacknowledged report cancels its acknowledgement.
+    #[rstest::rstest]
+    #[case::receiver_drop(false)]
+    #[case::ingress_exhaustion(true)]
+    fn queued_finalizations_do_not_keep_ingress_open(#[case] drain: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let (sender, mut receiver) = mailbox::new(context.child("mailbox"), NZUsize!(1));
+            let mut mailbox: Mailbox<deterministic::Context, TestApp> = Mailbox::new(sender);
+
+            // The second report overflows the one-slot channel and is retained.
+            let (first_ack, first_receipt) = Exact::handle();
+            let (second_ack, second_receipt) = Exact::handle();
+            assert_eq!(
+                mailbox.report(Update::Block(digested(TestBlock::new(1, 1)), first_ack)),
+                Feedback::Ok,
+            );
+            assert_eq!(
+                mailbox.report(Update::Block(digested(TestBlock::new(2, 2)), second_ack)),
+                Feedback::Backoff,
+            );
+
+            // Once the last mailbox drops, draining yields both reports, then the closed channel.
+            drop(mailbox);
+            if drain {
+                let first = receiver
+                    .recv()
+                    .await
+                    .expect("first report must be retained");
+                let second = receiver
+                    .recv()
+                    .await
+                    .expect("overflow report must be retained");
+                assert!(receiver.recv().await.is_none());
+                drop((first, second));
+            }
+
+            // Reports dropped unacknowledged cancel their acknowledgements.
+            drop(receiver);
+            assert!(first_receipt.await.is_err());
+            assert!(second_receipt.await.is_err());
+        });
     }
 }

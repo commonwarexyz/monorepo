@@ -79,7 +79,7 @@ impl<D: Digest> CAu for Mailbox<D> {
 
 impl<D: Digest> Re for Mailbox<D> {
     type Digest = D;
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Plan = Plan<PublicKey>;
 
     fn broadcast(&mut self, _: Self::Digest, _: Self::Plan) -> Feedback {

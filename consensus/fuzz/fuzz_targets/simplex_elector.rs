@@ -15,7 +15,7 @@ use commonware_cryptography::{
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_math::algebra::Random as _;
-use commonware_utils::{TestRng, TryCollect, ordered::Set};
+use commonware_utils::{NZDuration, TestRng, TryCollect, ordered::Set};
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ struct FuzzInput {
 
 fn fuzz<S, L>(input: &FuzzInput, elector_config: L, certificate: Option<&S::Certificate>)
 where
-    S: Scheme<PublicKey = PublicKey>,
+    S: Scheme<Name = PublicKey>,
     L: elector::Config<S>,
 {
     let Ok(participants) = (1..=input.participants_count)
@@ -77,22 +77,22 @@ fuzz_target!(|input: FuzzInput| {
                 1 => RoundRobin::<Sha256>::default(),
                 _ => RoundRobin::<Sha256>::default().with_term(
                     *term_length,
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0),
                 ),
             };
-            fuzz::<ed25519::Scheme, _>(&input, elector, None);
+            fuzz::<ed25519::Scheme<PublicKey>, _>(&input, elector, None);
         }
         FuzzElector::RoundRobinShuffled(seed, term_length) => {
             let elector = match term_length.get() {
                 1 => RoundRobin::<Sha256>::shuffled(seed),
                 _ => RoundRobin::<Sha256>::shuffled(seed).with_term(
                     *term_length,
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0),
                 ),
             };
-            fuzz::<ed25519::Scheme, _>(&input, elector, None);
+            fuzz::<ed25519::Scheme<PublicKey>, _>(&input, elector, None);
         }
         FuzzElector::RandomMinPk(certificate) => {
             #[allow(deprecated)]

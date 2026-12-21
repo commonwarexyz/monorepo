@@ -37,6 +37,13 @@ pub mod bls12381;
     commonware_stability_EPSILON,
     commonware_stability_RESERVED
 )))] // BETA
+pub mod certificate;
+#[cfg(not(any(
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // BETA
 pub mod ed25519;
 #[cfg(not(any(
     commonware_stability_BETA,
@@ -56,23 +63,25 @@ commonware_macros::stability_scope!(ALPHA {
     #[cfg(any(test, feature = "fuzz"))]
     pub mod fuzz;
 
-    pub mod keccak256;
-    pub use crate::keccak256::{CoreKeccak256, Keccak256};
+    pub mod hash;
 
     pub mod lthash;
     pub use crate::lthash::LtHash;
 
-    pub mod reed_solomon;
-
     pub mod sha512;
     pub use crate::sha512::{CoreSha512, Sha512};
+
+    pub mod strided;
+
+    #[cfg(any(test, feature = "mocks"))]
+    pub mod test;
 
     pub mod zk;
 });
 commonware_macros::stability_scope!(BETA {
     #[cfg(not(feature = "std"))]
     use alloc::{sync::Arc, vec::Vec};
-    use commonware_codec::{BufsMut, Encode, EncodeSize, ReadExt, Write};
+    use commonware_codec::{BufsMut, CodecFixed, Encode, EncodeSize, ReadExt, Write};
     use commonware_math::algebra::Random;
     use commonware_parallel::Strategy;
     use commonware_utils::Array;
@@ -85,25 +94,30 @@ commonware_macros::stability_scope!(BETA {
     pub mod secret;
     pub use crate::secret::Secret;
 
-    pub mod certificate;
     pub mod transcript;
 
     pub mod sha256;
     pub use crate::sha256::{CoreSha256, Sha256};
     pub mod blake3;
     pub use crate::blake3::{Blake3, CoreBlake3};
-    #[cfg(feature = "std")]
-    pub mod crc32;
-    #[cfg(feature = "std")]
-    pub use crate::crc32::Crc32;
+    mod keccak;
+    pub mod keccak256;
+    pub use crate::keccak256::{CoreKeccak256, Keccak256};
+    pub mod sha3_256;
+    pub use crate::sha3_256::{CoreSha3_256, Sha3_256};
 
     #[cfg(feature = "std")]
     pub mod chacha20_poly1305;
     #[cfg(feature = "std")]
     pub use crate::chacha20_poly1305::ChaCha20Poly1305;
 
+    pub mod x25519;
+    pub use crate::x25519::X25519;
+
     #[cfg(feature = "std")]
     pub mod handshake;
+
+    pub mod reed_solomon;
 
     /// Produces [Signature]s over messages that can be verified with a corresponding [PublicKey].
     pub trait Signer: Random + Send + Sync + Clone + 'static {
@@ -126,6 +140,9 @@ commonware_macros::stability_scope!(BETA {
         /// one context cannot be used unexpectedly in another (i.e. signing a message on the network
         /// layer can't accidentally spend funds on the execution layer). See
         /// [commonware_utils::union_unique] for details.
+        ///
+        /// Signing must be deterministic. Repeated calls with the same key, namespace, and
+        /// message must return the same [Signature] bytes.
         fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature;
 
         /// Create a [Signer] from a seed.
@@ -140,7 +157,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// A [Signer] that can be serialized/deserialized.
-    pub trait PrivateKey: Signer + Sized + ReadExt + Encode {}
+    pub trait PrivateKey: Signer + ReadExt + Encode {}
 
     /// Verifies [Signature]s over messages.
     pub trait Verifier {
@@ -158,10 +175,10 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// A [PublicKey], able to verify [Signature]s.
-    pub trait PublicKey: Verifier + Sized + ReadExt + Array {}
+    pub trait PublicKey: Verifier + ReadExt + Array {}
 
     /// A [Signature] over a message.
-    pub trait Signature: Sized + ReadExt + Array {}
+    pub trait Signature: ReadExt + Array {}
 
     /// An extension of [Signature] that supports public key recovery.
     pub trait Recoverable: Signature {
@@ -271,7 +288,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// An object that can be uniquely represented as a [Digest].
-    pub trait Digestible: Clone + Sized + Send + Sync + 'static {
+    pub trait Digestible: Clone + Send + Sync + 'static {
         /// The type of digest produced by this object.
         type Digest: Digest;
 
@@ -428,7 +445,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// An object that can produce a commitment of itself.
-    pub trait Committable: Clone + Sized + Send + Sync + 'static {
+    pub trait Committable: Clone + Send + Sync + 'static {
         /// The type of commitment produced by this object.
         type Commitment: Digest;
 
@@ -509,12 +526,120 @@ commonware_macros::stability_scope!(BETA {
             })
         }
 
+        /// The grouping of `len`-byte messages that [`Hasher::hash_strided`] is efficient with, or
+        /// `None` when it gains nothing from hashing them together.
+        ///
+        /// A returned layout's stride is at least `len`, `min_width` is at most `width`, and
+        /// `width * stride` is at most `isize::MAX`, so callers may allocate a group's buffer from
+        /// it without checking. Callers with a faster way to hash single messages or pairs should
+        /// keep it when this is `None` or when fewer than `min_width` messages are available.
+        fn strided_layout(_len: usize) -> Option<StridedLayout> {
+            None
+        }
+
+        /// The grouping of `len`-byte messages that [`Hasher::hash_strided`] is efficient with
+        /// when the caller would otherwise hash them in pairs with [`Hasher::hash_pair`], or `None`
+        /// when pairs are at least as fast.
+        ///
+        /// Follows the rules of [`Hasher::strided_layout`], with `min_width` the smallest group
+        /// that hashes faster together than in pairs.
+        fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
+            Self::strided_layout(len)
+        }
+
+        /// Hash equal-length messages that the caller wrote in place, one per slot of `buffer`.
+        ///
+        /// ```text
+        ///   slot 0                slot 1                    slot n - 1
+        ///  +-----------+---------+-----------+---------+   +-----------+---------+
+        ///  | message 0 | scratch | message 1 | scratch |...| message   | scratch |
+        ///  +-----------+---------+-----------+---------+   +-----------+---------+
+        ///  |<-- len -->|
+        ///  |<----- stride ------>|
+        /// ```
+        ///
+        /// `buffer` holds `out.len()` slots of `stride` bytes. The digest of message `i` is
+        /// written to `out[i]` and equals `Self::hash(&[message])`. Messages are left unchanged.
+        /// The hasher may overwrite the scratch bytes, and their contents afterwards are
+        /// unspecified. Slots laid out as [`Hasher::strided_layout`] describes for `len` are the
+        /// efficient case. The default implementation hashes every slot with [`Hasher::hash`].
+        ///
+        /// # Panics
+        ///
+        /// Panics if `len > stride` or `buffer.len() != out.len() * stride`.
+        fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
+            check_strided(buffer.len(), stride, len, out.len());
+            for (i, digest) in out.iter_mut().enumerate() {
+                let start = i * stride;
+                *digest = Self::hash(&[&buffer[start..start + len]]);
+            }
+        }
+
         /// Append `bytes` to the hasher's running state.
         fn update(&mut self, bytes: &[u8]) -> &mut Self;
 
         /// Consume the hasher, returning a freshly-reset hasher alongside the
         /// digest of everything written so far.
         fn finalize(self) -> (Self, Self::Digest);
+    }
+
+    /// A grouping of equal-length messages that [`Hasher::hash_strided`] is efficient with, as
+    /// [`Hasher::strided_layout`] and [`Hasher::strided_pair_layout`] report it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct StridedLayout {
+        stride: usize,
+        width: NonZeroUsize,
+        min_width: NonZeroUsize,
+    }
+
+    impl StridedLayout {
+        /// Create a layout for `width`-message groups of `stride`-byte slots, recommending strided
+        /// hashing once at least `min_width` messages are available.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `min_width > width` or `width * stride > isize::MAX`.
+        #[inline]
+        pub const fn new(stride: usize, width: NonZeroUsize, min_width: NonZeroUsize) -> Self {
+            assert!(min_width.get() <= width.get(), "min_width exceeds width");
+            assert!(
+                match width.get().checked_mul(stride) {
+                    Some(size) => size <= isize::MAX as usize,
+                    None => false,
+                },
+                "width * stride exceeds isize::MAX"
+            );
+            Self {
+                stride,
+                width,
+                min_width,
+            }
+        }
+
+        /// Bytes per slot, including scratch space after the message.
+        pub const fn stride(self) -> usize {
+            self.stride
+        }
+
+        /// The number of messages in a full group.
+        pub const fn width(self) -> NonZeroUsize {
+            self.width
+        }
+
+        /// The smallest group worth hashing together. At most [Self::width].
+        pub const fn min_width(self) -> NonZeroUsize {
+            self.min_width
+        }
+    }
+
+    /// Panic unless `count` slots of `stride` bytes, each starting with a `len`-byte message,
+    /// exactly fill a buffer of `buffer_len` bytes.
+    pub(crate) fn check_strided(buffer_len: usize, stride: usize, len: usize, count: usize) {
+        assert!(len <= stride, "message length {len} exceeds stride {stride}");
+        assert!(
+            count.checked_mul(stride) == Some(buffer_len),
+            "buffer of {buffer_len} bytes does not hold {count} slots of {stride} bytes"
+        );
     }
 
     /// Hash `messages` in strategy-supplied batches of whole units of `lanes` (at least one)
@@ -559,6 +684,62 @@ commonware_macros::stability_scope!(BETA {
         })
     }
 
+    /// A key encapsulation mechanism (KEM) for an authenticated key exchange.
+    ///
+    /// ```text
+    /// Initiator                                     Responder
+    ///   | (dk, ek) = generate()                        |
+    ///   |-- ek --------------------------------------->|
+    ///   |               (ct, secret) = encapsulate(ek) |
+    ///   |<--------------------------------------- ct --|
+    ///   | secret = decapsulate(dk, ct)                 |
+    /// ```
+    ///
+    /// The enclosing protocol must authenticate `ek` and `ct` and must confirm the shared secret
+    /// before using it. Methods return `None` for a rejected key or ciphertext. A mechanism with
+    /// implicit rejection returns an unrelated secret for an invalid ciphertext, and only that
+    /// confirmation detects it.
+    ///
+    /// The shared secret is raw key-exchange output, never a key by itself, and its bytes may not
+    /// be uniformly random. Use it only as input to a key derivation that also binds the encodings
+    /// of `ek` and `ct`.
+    ///
+    /// Implementations draw all randomness from the supplied RNG, so a deterministic RNG
+    /// reproduces every output. Shared secrets zeroize on drop, and an implementation should
+    /// zeroize its decapsulation keys on drop too.
+    ///
+    /// A mechanism holds no state. Its functions take no receiver, and a caller names the
+    /// mechanism with a type parameter.
+    pub trait Kem: Clone + fmt::Debug + Send + Sync + 'static {
+        /// Secret key that decapsulates one exchange.
+        type DecapsulationKey: Send + 'static;
+
+        /// Public key sent by the initiator. Its encoding has a fixed size.
+        type EncapsulationKey: Clone + fmt::Debug + Eq + Send + Sync + CodecFixed<Cfg = ()>;
+
+        /// Encapsulated shared secret sent by the responder. Its encoding has a fixed size.
+        type Ciphertext: Clone + fmt::Debug + Eq + Send + Sync + CodecFixed<Cfg = ()>;
+
+        /// Shared secret bytes. The type must hold them inline without pointers so [Secret] can
+        /// zeroize them.
+        type SharedSecret: AsRef<[u8]> + Send + 'static;
+
+        /// Generates a fresh decapsulation key and its public encapsulation key.
+        fn generate(rng: impl CryptoRng) -> (Self::DecapsulationKey, Self::EncapsulationKey);
+
+        /// Encapsulates a fresh shared secret for `ek`, or returns `None` if the key is rejected.
+        fn encapsulate(
+            rng: impl CryptoRng,
+            ek: &Self::EncapsulationKey,
+        ) -> Option<(Self::Ciphertext, Secret<Self::SharedSecret>)>;
+
+        /// Consumes `dk` to decapsulate `ct`, or returns `None` if the ciphertext is rejected.
+        fn decapsulate(
+            dk: Self::DecapsulationKey,
+            ct: &Self::Ciphertext,
+        ) -> Option<Secret<Self::SharedSecret>>;
+    }
+
     /// Authenticated encryption of an ordered sequence of messages.
     ///
     /// Every message is encrypted and authenticated with its associated data. The nth call to
@@ -589,9 +770,10 @@ commonware_macros::stability_scope!(BETA {
 mod tests {
     use super::*;
     use commonware_codec::{DecodeExt, FixedSize};
-    use commonware_parallel::Rayon;
+    use commonware_parallel::mocks::{Explorer, pooled};
     use commonware_utils::{NZUsize, test_rng};
-    use std::collections::HashSet;
+    use rstest::rstest;
+    use std::{collections::HashSet, marker::PhantomData};
 
     fn test_validate<C: PrivateKey>() {
         let mut rng = test_rng();
@@ -894,57 +1076,67 @@ mod tests {
         assert_eq!(secp256r1::recoverable::Signature::SIZE, 65);
     }
 
-    fn test_hasher_multiple_runs<H: Hasher>() {
-        // Generate initial hash
+    /// Both Keccak padding variants start a fresh message after finalization or zeroization.
+    #[rstest]
+    // Ethereum's original padding.
+    #[case::keccak256(PhantomData::<Keccak256>)]
+    // FIPS 202 padding.
+    #[case::sha3_256(PhantomData::<Sha3_256>)]
+    fn test_keccak_hasher_multiple_runs<H: transcript::Hasher>(#[case] _hasher: PhantomData<H>) {
+        // Reuse the state returned by finalize.
+        test::hasher_multiple_runs::<H>();
+
+        // Take a snapshot after one full block and the longest possible partial block.
+        let message = [0x42; 2 * 136 - 1];
         let mut hasher = H::default();
-        hasher.update(b"hello world");
-        let (hasher, digest) = hasher.finalize();
-        assert!(H::Digest::decode(commonware_codec::Copying(digest.as_ref())).is_ok());
-        assert_eq!(digest.as_ref().len(), H::Digest::SIZE);
+        hasher.update(&message);
+        assert_eq!(hasher.snapshot().as_slice(), H::hash(&[&message]).as_ref());
 
-        // Reuse the reset hasher returned by finalize
-        let mut hasher = hasher;
-        hasher.update(b"hello world");
-        let (hasher, digest_again) = hasher.finalize();
-        assert!(H::Digest::decode(commonware_codec::Copying(digest_again.as_ref())).is_ok());
-        assert_eq!(digest, digest_again);
-
-        // Hash via the one-shot API
-        let digest_oneshot = H::hash(&[b"hello world"]);
-        assert!(H::Digest::decode(commonware_codec::Copying(digest_oneshot.as_ref())).is_ok());
-        assert_eq!(digest, digest_oneshot);
-
-        // Hash different data
-        let mut hasher = hasher;
-        hasher.update(b"hello mars");
-        let (_, digest_mars) = hasher.finalize();
-        assert!(H::Digest::decode(commonware_codec::Copying(digest_mars.as_ref())).is_ok());
-        assert_ne!(digest, digest_mars);
-    }
-
-    #[test]
-    fn test_keccak256_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Keccak256>();
+        // After zeroization, the next digest must depend only on the new message.
+        hasher.zeroize();
+        hasher.update(b"fresh");
+        assert_eq!(hasher.finalize().1, H::hash(&[b"fresh"]));
     }
 
     #[test]
     fn test_sha256_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Sha256>();
+        test::hasher_multiple_runs::<Sha256>();
     }
 
     #[test]
     fn test_sha512_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Sha512>();
+        test::hasher_multiple_runs::<Sha512>();
+    }
+
+    #[test]
+    fn test_hash_strided() {
+        // The external BLAKE3 and Keccak backends use the default single-message loop.
+        assert!(Blake3::strided_layout(72).is_none());
+        assert!(Keccak256::strided_layout(72).is_none());
+        assert!(Sha3_256::strided_layout(72).is_none());
+        test::hash_strided::<Blake3>();
+        test::hash_strided::<Keccak256>();
+        test::hash_strided::<Sha3_256>();
+        test::hash_strided::<Sha512>();
+    }
+
+    #[test]
+    #[should_panic(expected = "min_width exceeds width")]
+    fn test_strided_layout_rejects_min_width_past_width() {
+        let _ = StridedLayout::new(64, NZUsize!(4), NZUsize!(5));
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds isize::MAX")]
+    fn test_strided_layout_rejects_oversized_group() {
+        let _ = StridedLayout::new(isize::MAX as usize / 2 + 1, NZUsize!(2), NZUsize!(1));
     }
 
     /// Shares cut the messages only between whole units of `lanes`, cover every message once,
     /// and return their digests in input order.
     #[test]
     fn test_hash_batches_shares_whole_units() {
-        let strategy = Rayon::new(NZUsize!(4))
-            .unwrap()
-            .with_parallelism(NZUsize!(8))
-            .manual();
+        let strategy = Explorer::parallel(&pooled(NZUsize!(4), NZUsize!(8)));
         for lanes in [1, 2, 8, 16] {
             for count in [0, 1, lanes + 1, 3 * lanes, 7 * lanes + 1, 9 * lanes, 100] {
                 // Each message holds its index, and its digest pairs that index with the index of

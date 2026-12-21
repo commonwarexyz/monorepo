@@ -3,14 +3,18 @@ name = "commonware-runtime-fuzz"
 version.workspace = true
 publish = false
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [package.metadata]
 cargo-fuzz = true
 
+[lints.cargo]
+unused_dependencies = "allow"
+
 [dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
-commonware-cryptography.workspace = true
+commonware-cryptography-crc.workspace = true
 commonware-runtime = { workspace = true, features = ["test-utils"] }
 commonware-utils.workspace = true
 libfuzzer-sys.workspace = true

@@ -343,3 +343,31 @@ where
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TraceStorage;
+    use commonware_macros::test_collect_traces;
+    use std::thread;
+    use tracing::{info, info_span};
+
+    #[test_collect_traces]
+    fn collects_callsites_first_used_on_another_thread(traces: TraceStorage) {
+        fn process() {
+            let _child = info_span!("test.child").entered();
+            info!("processing");
+        }
+
+        // A thread without a collector registers both callsites first.
+        thread::spawn(process).join().unwrap();
+        info_span!("test.parent").in_scope(process);
+
+        // Only the test thread contributes an event and its full ancestry.
+        let events = traces.get_all();
+        assert_eq!(events.len(), 1);
+        let spans = &events[0].spans;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].content, "test.child");
+        assert_eq!(spans[1].content, "test.parent");
+    }
+}

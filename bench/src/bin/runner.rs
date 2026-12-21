@@ -13,9 +13,21 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// File that collects the raw gungraun output of every benchmark.
 const RAW_OUTPUT: &str = "gungraun-output.jsonl";
+
+/// File that benchmarks write their custom metrics to.
 const CUSTOM_OUTPUT: &str = "commonware-bench-metrics.jsonl";
-const BENCHMARK_TRACKING_CFG: &str = "--cfg benchmark_tracking";
+
+/// Flags the tracker passes to benchmark builds through `RUSTFLAGS`.
+///
+/// `RUSTFLAGS` replaces the rustflags in `.cargo/config.toml`, so a tracker built with `WIP`
+/// passes it on. A tracker built without it leaves `WIP` off.
+const BENCHMARK_TRACKING_CFG: &str = if cfg!(commonware_stability_WIP) {
+    "--cfg benchmark_tracking --cfg commonware_stability_WIP"
+} else {
+    "--cfg benchmark_tracking"
+};
 
 pub(crate) fn run_benchmarks(
     benchmarks: &[Benchmark],

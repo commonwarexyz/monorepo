@@ -1,10 +1,8 @@
 //! A wrapper type for secret values that prevents accidental leakage.
 //!
-//! `Secret<T>` provides the following guarantees:
-//! - Debug and Display always show `[REDACTED]` instead of the actual value
-//! - The inner value is zeroized on drop
-//! - Access to the inner value requires an explicit `expose()` call
-//! - Comparisons use constant-time operations to prevent timing attacks
+//! `Secret<T>` redacts `Debug` and `Display` output and wipes the value on drop.
+//! [Secret::expose] limits borrows to a closure. Equality uses the inner type's
+//! constant-time comparison.
 //!
 //! # Type Constraints
 //!
@@ -16,42 +14,43 @@
 
 use core::{
     fmt::{Debug, Display, Formatter},
-    mem::ManuallyDrop,
+    mem::MaybeUninit,
 };
 use ctutils::CtEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Zeroize memory at the given pointer using volatile writes.
-///
-/// # Safety
-///
-/// `ptr` must point to allocated, writable memory of at least `size_of::<T>()` bytes.
-#[inline]
-unsafe fn zeroize_ptr<T>(ptr: *mut T) {
-    // SAFETY: The caller guarantees that `ptr` is valid for writes of `size_of::<T>()` bytes.
-    unsafe {
-        let slice = core::slice::from_raw_parts_mut(ptr as *mut u8, core::mem::size_of::<T>());
-        slice.zeroize();
+// Wipe the storage even if the inner destructor unwinds.
+struct WipeOnDrop<T>(*mut T);
+
+impl<T> Drop for WipeOnDrop<T> {
+    fn drop(&mut self) {
+        // SAFETY: The guard drops before the enclosing Secret releases its storage.
+        // Only this pointer accesses the slot after the value is moved or dropped.
+        // Padding and unused buffer bytes may be uninitialized.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.0.cast::<MaybeUninit<u8>>(), size_of::<T>())
+                .zeroize();
+        }
     }
 }
 
-/// A wrapper for secret values that prevents accidental leakage.
+/// A secret that redacts formatted output and wipes its storage on drop.
 ///
-/// - Debug and Display show `[REDACTED]`
-/// - Zeroized on drop
-/// - Access requires explicit `expose()` call
+/// Use [Self::expose] to borrow the value within a closure.
 ///
 /// # Type Constraints
 ///
 /// Only use with flat data types that have no pointers (e.g. `[u8; N]`).
 /// See [module-level documentation](self) for details.
-pub struct Secret<T>(ManuallyDrop<T>);
+// After extraction the wiped bytes need not represent a valid T.
+#[repr(transparent)]
+pub struct Secret<T>(MaybeUninit<T>);
 
 impl<T> Secret<T> {
     /// Creates a new `Secret` wrapping the given value.
     #[inline]
     pub const fn new(value: T) -> Self {
-        Self(ManuallyDrop::new(value))
+        Self(MaybeUninit::new(value))
     }
 
     /// Exposes the secret value for read-only access within a closure.
@@ -71,43 +70,38 @@ impl<T> Secret<T> {
     /// [`zeroize::Zeroizing`] if they contain sensitive data.
     #[inline]
     pub fn expose<R>(&self, f: impl for<'a> FnOnce(&'a T) -> R) -> R {
-        f(&self.0)
+        // SAFETY: The value stays initialized until the wrapper is consumed or dropped.
+        f(unsafe { self.0.assume_init_ref() })
     }
 
-    /// Consumes the [Secret] and returns the inner value, zeroizing the original
-    /// memory location.
+    /// Mutate the secret in place without letting the borrow escape.
+    #[inline]
+    pub(crate) fn expose_mut<R>(&mut self, f: impl for<'a> FnOnce(&'a mut T) -> R) -> R {
+        // SAFETY: The value is initialized and the caller has exclusive access.
+        f(unsafe { self.0.assume_init_mut() })
+    }
+
+    /// Returns the inner value and wipes the storage of the consumed [Secret].
     ///
-    /// Use this when you need to transfer ownership of the secret value (e.g.,
-    /// for APIs that consume the value).
+    /// Moving the secret before this call or the returned value afterwards may leave copies.
     #[inline]
     pub fn expose_unwrap(mut self) -> T {
-        let ptr = &raw mut *self.0;
-        // SAFETY:
-        // Pointer obtained while self.0 is still initialized,
-        // self.0 is initialized and we have exclusive access
-        let value = unsafe { ManuallyDrop::take(&mut self.0) };
+        let slot = WipeOnDrop(self.0.as_mut_ptr());
+        // SAFETY: Read the initialized value once, then wipe through the same pointer.
+        let value = unsafe { slot.0.read() };
+        drop(slot);
 
-        // Prevent Secret::drop from running (would double-zeroize or double-free on panic)
+        // The returned value now owns the destructor. The wiped slot is valid as MaybeUninit.
         core::mem::forget(self);
-
-        // SAFETY: uses raw pointer (not reference) to zero memory after drop
-        unsafe { zeroize_ptr(ptr) };
-
         value
     }
 }
 
 impl<T> Drop for Secret<T> {
     fn drop(&mut self) {
-        let ptr = &raw mut *self.0;
-        // SAFETY:
-        // - Pointer obtained while self.0 is still initialized
-        // - ManuallyDrop::drop: self.0 is initialized and we have exclusive access
-        // - zeroize_ptr: uses raw pointer (not reference) to zero memory after drop
-        unsafe {
-            ManuallyDrop::drop(&mut self.0);
-            zeroize_ptr(ptr);
-        }
+        let slot = WipeOnDrop(self.0.as_mut_ptr());
+        // SAFETY: Drop the initialized value once, then wipe through the same pointer.
+        unsafe { slot.0.drop_in_place() };
     }
 }
 
@@ -140,8 +134,79 @@ impl<T: CtEq> PartialEq for Secret<T> {
 impl<T: CtEq> Eq for Secret<T> {}
 
 #[cfg(test)]
+#[commonware_macros::test_group("miri")]
 mod tests {
     use super::*;
+    use crate::{Hasher as _, Sha3_256, transcript::Hasher as _};
+    use core::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// Counts how many times it is dropped.
+    struct CountsDrops<'a>(&'a Cell<u32>);
+
+    impl Drop for CountsDrops<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn test_drop_runs_inner_destructor_once() {
+        let drops = Cell::new(0);
+        drop(Secret::new(CountsDrops(&drops)));
+        assert_eq!(drops.get(), 1);
+    }
+
+    struct Panics;
+
+    impl Drop for Panics {
+        fn drop(&mut self) {
+            panic!("test destructor must unwind");
+        }
+    }
+
+    fn assert_wiped<T>(value: T, panics: bool) {
+        let mut slot = MaybeUninit::new(Secret::new(value));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `slot` holds an initialized `Secret`. This is its only drop.
+            unsafe { slot.assume_init_drop() };
+        }));
+        assert_eq!(result.is_err(), panics);
+
+        // SAFETY: The slot still owns the storage. The guard initialized every byte of
+        // the inner field, including padding, before control returned here.
+        let bytes = unsafe {
+            let inner = &raw const (*slot.as_ptr()).0;
+            core::slice::from_raw_parts(inner.cast::<u8>(), size_of::<T>())
+        };
+        assert!(bytes.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn test_drop_zeroes_memory() {
+        assert_wiped([0xAAu8; 32], false);
+        assert_wiped((0xAAu8, u32::MAX), false);
+        assert_wiped(([0xAAu8; 32], Panics), true);
+    }
+
+    #[test]
+    fn test_partial_block() {
+        // A short message leaves part of the SHA3 input buffer uninitialized.
+        let mut hasher = Sha3_256::default();
+        hasher.update(b"secret");
+        let state = Secret::new(hasher).expose_unwrap();
+        assert_eq!(state.snapshot(), Sha3_256::hash(&[b"secret"]).0);
+        assert_wiped(state, false);
+    }
+
+    #[test]
+    fn test_expose_unwrap_does_not_drop_inner() {
+        let drops = Cell::new(0);
+        let value = Secret::new(CountsDrops(&drops)).expose_unwrap();
+        assert_eq!(drops.get(), 0);
+        drop(value);
+        assert_eq!(drops.get(), 1);
+    }
 
     #[test]
     fn test_debug_redacted() {
@@ -157,10 +222,9 @@ mod tests {
 
     #[test]
     fn test_expose() {
-        let secret = Secret::new([1u8, 2, 3, 4]);
-        secret.expose(|v| {
-            assert_eq!(v, &[1u8, 2, 3, 4]);
-        });
+        let mut secret = Secret::new([1u8, 2, 3, 4]);
+        secret.expose_mut(|v| v.reverse());
+        secret.expose(|v| assert_eq!(v, &[4, 3, 2, 1]));
     }
 
     #[test]

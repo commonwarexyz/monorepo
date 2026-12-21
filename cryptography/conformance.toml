@@ -122,6 +122,10 @@ hash = "dcc604b71699aa675d3f3a033a6975b8fb9e1dde6809ba5c37d516cf13dce75d"
 n_cases = 65536
 hash = "d764de51d89d256bfd2ffcf39a3497fa3e5e27a60cc7da5363b47f5a9390f655"
 
+["commonware_cryptography::certificate::individual::bundle::conformance::CodecConformance<Bundle<Signature>>"]
+n_cases = 65536
+hash = "e9d0b2e8489b02920f7da362e0d236b250269bf7f634d1c69f68b1d23a68a30a"
+
 ["commonware_cryptography::certificate::tests::conformance::CodecConformance<Attestation<Scheme>>"]
 n_cases = 65536
 hash = "42867052b1619b912d08f0a6bf5f964f587897a0eed8612732fd27813f6c03bd"
@@ -133,10 +137,6 @@ hash = "41ef7a306dd2032d7d1b73fe2799cff6f2e8fb1edcd02a0b9798f18f900a19fa"
 ["commonware_cryptography::chacha20_poly1305::tests::conformance::Seal"]
 n_cases = 4096
 hash = "71757a47b2a770101ab8c2ad2c5537f70fc033a38543e5598baf7c4219f1d3ae"
-
-["commonware_cryptography::crc32::tests::conformance::CodecConformance<Digest>"]
-n_cases = 65536
-hash = "d0101a0688d45c8f7428b3861ed6e7e77c2ed25033cb7d6b47b3fa58148a3f18"
 
 ["commonware_cryptography::ed25519::certificate::tests::conformance::CodecConformance<Certificate>"]
 n_cases = 65536
@@ -170,13 +170,37 @@ hash = "b98d0717af705e8b60af88a8337154eaced6659c3cc9f604aa4f55585a28b77f"
 n_cases = 4096
 hash = "7334b4f046d39deb32066592cd2428730efa93fba0d93cf4a7c0bca125d2176e"
 
+["commonware_cryptography::handshake::sake::conformance::SakeV0<Keccak256>"]
+n_cases = 4096
+hash = "9de4fa89749bbcd97dccfe3e1db5ac1c6869b4b76acaa7ef1131f8b814f585f3"
+
+["commonware_cryptography::handshake::sake::conformance::SakeV0<Sha3_256>"]
+n_cases = 4096
+hash = "c04292d7a3f908019ebbf91aadeb3752a1177a7e78f161249437202e7b903c05"
+
 ["commonware_cryptography::handshake::sake::conformance::SakeV1"]
 n_cases = 4096
 hash = "5050ef7d884501c20b8a3d871a5f929b57ae0e35db922debb178b476d38255c4"
 
-["commonware_cryptography::handshake::sake::exchange::conformance::CodecConformance<EphemeralPublicKey>"]
-n_cases = 65536
-hash = "c0501d4a691d1fccec7c5906e8608228569d24164150edd215838593e3b77512"
+["commonware_cryptography::handshake::sake::conformance::SakeV1<Keccak256>"]
+n_cases = 4096
+hash = "596fe92bd5b523bf8a7bb31026386d9c7f418034aa530215aba010881d169aae"
+
+["commonware_cryptography::handshake::sake::conformance::SakeV1<Sha3_256>"]
+n_cases = 4096
+hash = "c0ad409d405f76e2acd7d201ba745f4216260369b70e9e27c24463e162c21fe9"
+
+["commonware_cryptography::handshake::sake::conformance::SakeV2"]
+n_cases = 4096
+hash = "d498c0bf4d98578026ec4274692652ea3145ee245e03939549ef8c093fda9997"
+
+["commonware_cryptography::handshake::sake::conformance::SakeV2<Keccak256>"]
+n_cases = 4096
+hash = "d6c5b2d83220051662fc87ff4151694c3ee74d7150edf3e0691fa24e42d1adbf"
+
+["commonware_cryptography::handshake::sake::conformance::SakeV2<Sha3_256>"]
+n_cases = 4096
+hash = "a926ddd4650258ef4c5c91bd4e1e5f10e5dc2c04c5198fc98b38ad4533048049"
 
 ["commonware_cryptography::keccak256::tests::conformance::CodecConformance<Digest>"]
 n_cases = 65536
@@ -222,9 +246,29 @@ hash = "c0501d4a691d1fccec7c5906e8608228569d24164150edd215838593e3b77512"
 n_cases = 4096
 hash = "9115bb89c941947d7bfabb3c67b7812c842c3ab8be196a61e3378a873e2e5837"
 
+["commonware_cryptography::transcript::test::conformance::TranscriptV0Ops<Keccak256>"]
+n_cases = 4096
+hash = "dce56703d5a0618b5976c4efd44a7b25aeaa95ab1c5947c0436ceaf616336ccd"
+
+["commonware_cryptography::transcript::test::conformance::TranscriptV0Ops<Sha3_256>"]
+n_cases = 4096
+hash = "1b546165d5f7275bfa6af38655d1d140aef8b37c3168198cd880cd940081113f"
+
 ["commonware_cryptography::transcript::test::conformance::TranscriptV1Ops"]
 n_cases = 4096
 hash = "8b67a5feb9019c290bb51a632a042cf302a66eb16f69a91c45f599602ce27fcf"
+
+["commonware_cryptography::transcript::test::conformance::TranscriptV1Ops<Keccak256>"]
+n_cases = 4096
+hash = "4eaa1daf8083a34340a86ec62f33a03c59bc7abe6ab73f39d7cc86f189bca3ce"
+
+["commonware_cryptography::transcript::test::conformance::TranscriptV1Ops<Sha3_256>"]
+n_cases = 4096
+hash = "d0d6dc3dffd4ee2180d0b4fd21971ec6b21aabd89796f632eba4955993fa8b22"
+
+["commonware_cryptography::x25519::conformance::CodecConformance<EphemeralPublicKey>"]
+n_cases = 65536
+hash = "c0501d4a691d1fccec7c5906e8608228569d24164150edd215838593e3b77512"
 
 ["commonware_cryptography::zk::bulletproofs::ipa::conformance::CodecConformance<Claim<TestF,TestG>>"]
 n_cases = 65536

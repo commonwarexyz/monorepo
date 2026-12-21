@@ -1,15 +1,55 @@
 use crate::{
     Viewable,
-    simplex::{
-        actors::Kind,
-        types::{Certificate, Notarization},
-    },
+    simplex::{actors::Kind, types::Certificate},
     types::{TermLength, View},
 };
 use bytes::Bytes;
 use commonware_codec::Encode;
 use commonware_cryptography::{Digest, certificate::Scheme};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// A record in the voter's journal for this epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Location {
+    pub section: u64,
+    pub offset: u64,
+}
+
+/// Evidence for resolving requests. A nullification learned from a peer settles local
+/// demand immediately. The voter supplies its location after recording it.
+#[derive(Clone, Debug)]
+pub enum Update {
+    Notarization(View),
+    Nullification(View, Option<Location>),
+    Finalization(View, Bytes),
+}
+
+impl Update {
+    pub fn received<S: Scheme, D: Digest>(certificate: &Certificate<S, D>) -> Self {
+        let view = certificate.view();
+        match certificate {
+            Certificate::Notarization(_) => Self::Notarization(view),
+            Certificate::Nullification(_) => Self::Nullification(view, None),
+            Certificate::Finalization(_) => Self::Finalization(view, certificate.encode()),
+        }
+    }
+
+    pub const fn view(&self) -> View {
+        match self {
+            Self::Notarization(view)
+            | Self::Nullification(view, _)
+            | Self::Finalization(view, _) => *view,
+        }
+    }
+}
+
+/// Only the highest finalization stays encoded, including a configured floor
+/// that has no journal record yet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Response {
+    Finalization(Bytes),
+    Stored(Location),
+}
 
 /// Why a resolver fetch was requested.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,13 +114,13 @@ pub struct State {
     /// or below its view, so it stays servable while a certified notarization
     /// at the same or a higher view holds the floor.
     finalization: Option<(View, Bytes)>,
-    /// Encoded nullifications retained while they cover an unfinalized view.
-    nullifications: BTreeMap<View, Bytes>,
+    /// Nullifications retained while they cover an unfinalized view.
+    nullifications: BTreeMap<View, Option<Location>>,
     /// Views whose notarization awaits certification. They settle exact-parent
     /// fetches.
     pending_notarizations: BTreeSet<View>,
-    /// Encoded certified notarizations retained until finalization.
-    certified_notarizations: BTreeMap<View, Bytes>,
+    /// Journal locations of certified notarizations retained until finalization.
+    certified_notarizations: BTreeMap<View, Location>,
     /// Views whose notarization is permanently uncertifiable, retained until
     /// finalization. These tombstones preserve the verdict for delayed
     /// exact-parent asks.
@@ -122,25 +162,24 @@ impl State {
 
     /// Records a certificate and returns the effects the resolver actor should
     /// apply.
-    pub fn updated<S: Scheme, D: Digest>(
-        &mut self,
-        certificate: &Certificate<S, D>,
-    ) -> Vec<Effect> {
+    pub fn updated(&mut self, certificate: &Update) -> Vec<Effect> {
         let view = certificate.view();
         let term_length = self.term_length;
         let last_finalized = self.last_finalized();
         self.current_view = self.current_view.max(view);
 
-        // Retain encoded certificates until finalization so a peer repairing
+        // Retain locations until finalization so a peer repairing
         // below the floor can still fetch them.
         let mut effects = Vec::new();
         match certificate {
-            Certificate::Nullification(_) => {
+            Update::Nullification(_, location) => {
                 let end = view.term_end(term_length);
                 if end > last_finalized {
-                    self.nullifications
-                        .entry(view)
-                        .or_insert_with(|| certificate.encode());
+                    // A late peer copy cannot erase a published location.
+                    let stored = self.nullifications.entry(view).or_default();
+                    if location.is_some() {
+                        *stored = *location;
+                    }
                     effects.push(Effect::Settled {
                         kind: Kind::Nullification,
                         start: view,
@@ -148,7 +187,7 @@ impl State {
                     });
                 }
             }
-            Certificate::Notarization(_) => {
+            Update::Notarization(_) => {
                 // A notarization becomes the floor only once certified (see
                 // [Self::certified]).
                 if view > last_finalized && !self.uncertifiable_notarizations.contains(&view) {
@@ -162,10 +201,10 @@ impl State {
                     });
                 }
             }
-            Certificate::Finalization(_) => {
+            Update::Finalization(_, bytes) => {
                 // The highest finalization answers every ask at or below it.
                 if view > last_finalized {
-                    self.finalization = Some((view, certificate.encode()));
+                    self.finalization = Some((view, bytes.clone()));
                 }
 
                 // Finalization is the global retirement boundary: a valid proposal
@@ -193,14 +232,9 @@ impl State {
     /// Records a certification verdict and returns the effects the resolver
     /// actor should apply.
     ///
-    /// The verdict carries its notarization, so it may arrive before or after
-    /// [Self::updated] records that notarization.
-    pub fn certified<S: Scheme, D: Digest>(
-        &mut self,
-        notarization: Notarization<S, D>,
-        success: bool,
-    ) -> Vec<Effect> {
-        let view = notarization.view();
+    /// Success carries the original notarization's location. The verdict may
+    /// arrive before or after [Self::updated] records that notarization.
+    pub fn certified(&mut self, view: View, location: Option<Location>) -> Vec<Effect> {
         let last_finalized = self.last_finalized();
 
         // Every verdict clears the pending view and settles notarization asks
@@ -211,11 +245,10 @@ impl State {
             start: view,
             end: view,
         }];
-        if success {
+        if let Some(location) = location {
             // Only successful notarizations above finalization become servable.
             if view > last_finalized {
-                self.certified_notarizations
-                    .insert(view, Certificate::Notarization(notarization).encode());
+                self.certified_notarizations.insert(view, location);
             }
 
             // Certification passed: raise the floor to the notarization. This
@@ -290,7 +323,7 @@ impl State {
             return true;
         }
         match kind {
-            Kind::Nullification => self.covering_nullification(view).is_some(),
+            Kind::Nullification => self.covering_nullifications(view).next().is_some(),
             Kind::Notarization => {
                 // Holding the notarization settles this, and so does a failed
                 // verdict: certification judges the evidence itself, so no
@@ -322,22 +355,25 @@ impl State {
     /// nullification, matching proposal construction. If neither is retained,
     /// the floor is served for views at or below it. Pending notarizations and
     /// notarizations that fail certification are never served.
-    pub fn produce(&self, view: View) -> Option<Bytes> {
+    pub(super) fn produce(&self, view: View) -> Option<Response> {
         // Prefer the retained finalization because a higher notarization does
         // not settle an older ancestry request.
         if let Some((finalized, finalization)) = &self.finalization
             && view <= *finalized
         {
-            return Some(finalization.clone());
+            return Some(Response::Finalization(finalization.clone()));
         }
 
         // Follow the proposal-parent hierarchy. An honest proposer builds on a
         // nullification only when it has no certified notarization to use.
         if let Some(notarization) = self.certified_notarizations.get(&view) {
-            return Some(notarization.clone());
+            return Some(Response::Stored(*notarization));
         }
-        if let Some(nullification) = self.covering_nullification(view) {
-            return Some(nullification.clone());
+
+        // A peer proof can settle local demand before the voter publishes it.
+        // Serve the newest covering record that is already readable.
+        if let Some(location) = self.covering_nullifications(view).flatten().next() {
+            return Some(Response::Stored(location));
         }
 
         // Above retained finalization, the movable floor may still serve a
@@ -345,24 +381,25 @@ impl State {
         if view > self.floor {
             return None;
         }
-        self.certified_notarizations.get(&self.floor).cloned()
+        self.certified_notarizations
+            .get(&self.floor)
+            .copied()
+            .map(Response::Stored)
     }
 
-    /// Returns the stored nullification covering `view`, if any.
-    ///
-    /// A nullification covers the rest of its term, so it may be keyed at an
-    /// earlier view than the one being served.
-    fn covering_nullification(&self, view: View) -> Option<&Bytes> {
+    /// Covering nullifications, newest first. Each location becomes available
+    /// when the voter publishes the record.
+    fn covering_nullifications(&self, view: View) -> impl Iterator<Item = Option<Location>> {
         self.nullifications
             .range(view.covering_range(self.term_length))
-            .next_back()
-            .map(|(_, nullification)| nullification)
+            .rev()
+            .map(|(_, location)| *location)
     }
 
     /// Returns whether `view` still needs a covering nullification to make
     /// progress: it is above the floor and no stored nullification covers it.
     fn needs_nullification(&self, view: View) -> bool {
-        view > self.floor && self.covering_nullification(view).is_none()
+        view > self.floor && self.covering_nullifications(view).next().is_none()
     }
 
     /// Returns fetches for missing nullifications.
@@ -380,7 +417,7 @@ impl State {
         let mut effects = Vec::new();
         let mut anchor = self.cursor.max(self.floor.next());
         while anchor < self.current_view {
-            if self.covering_nullification(anchor).is_none() {
+            if self.covering_nullifications(anchor).next().is_none() {
                 effects.push(Effect::Fetch {
                     view: anchor,
                     cause,
@@ -412,55 +449,34 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::test_helpers::*, *};
-    use crate::{simplex::scheme::ed25519, types::Epoch};
-    use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
-    use commonware_utils::{NZU32, test_rng};
+    use super::*;
+    use commonware_utils::NZU32;
 
-    const NAMESPACE: &[u8] = b"resolver-state";
-    const EPOCH: Epoch = Epoch::new(9);
-
-    type TestScheme = ed25519::Scheme;
-    type TestCertificate = Certificate<TestScheme, Sha256Digest>;
-
-    fn fixture() -> (Vec<TestScheme>, TestScheme) {
-        let mut rng = test_rng();
-        let Fixture {
-            schemes, verifier, ..
-        } = ed25519::fixture(&mut rng, NAMESPACE, 5);
-        (schemes, verifier)
-    }
-
-    /// A state past journal replay, so every update scans immediately.
     fn live(term_length: TermLength) -> State {
         let mut state = State::new(term_length);
         assert!(state.replayed().is_empty());
         state
     }
 
-    fn nullification(view: u64) -> TestCertificate {
-        let (schemes, verifier) = fixture();
-        Certificate::Nullification(build_nullification(
-            &schemes,
-            &verifier,
-            EPOCH,
-            View::new(view),
-        ))
+    // Use distinct locations for the two certificates that can coexist in a view.
+    fn location(view: View, kind: Kind) -> Location {
+        Location {
+            section: view.get(),
+            offset: u64::from(kind == Kind::Notarization),
+        }
     }
 
-    fn notarization(view: u64) -> Notarization<TestScheme, Sha256Digest> {
-        let (schemes, verifier) = fixture();
-        build_notarization(&schemes, &verifier, EPOCH, View::new(view))
+    fn nullification(view: u64) -> Update {
+        let view = View::new(view);
+        Update::Nullification(view, Some(location(view, Kind::Nullification)))
     }
 
-    fn finalization(view: u64) -> TestCertificate {
-        let (schemes, verifier) = fixture();
-        Certificate::Finalization(build_finalization(
-            &schemes,
-            &verifier,
-            EPOCH,
-            View::new(view),
-        ))
+    fn finalization(view: u64) -> Update {
+        Update::Finalization(View::new(view), view.encode())
+    }
+
+    fn success_at(view: View) -> Option<Location> {
+        Some(location(view, Kind::Notarization))
     }
 
     fn fetch(view: u64, cause: u64, reason: FetchReason) -> Effect {
@@ -552,13 +568,13 @@ mod tests {
         let mut state = State::new(TermLength::ONE);
 
         // A notarization at view 4 with no floor would scan 1..4 when live.
-        let pending = notarization(4);
+        let pending = View::new(4);
         assert_eq!(
-            state.updated(&Certificate::Notarization(pending.clone())),
+            state.updated(&Update::Notarization(pending)),
             vec![settled(Kind::Notarization, 4, 4)]
         );
         assert_eq!(
-            state.certified(pending, false),
+            state.certified(pending, None),
             vec![settled(Kind::Notarization, 4, 4)]
         );
         let effects = state.updated(&finalization(5));
@@ -571,13 +587,13 @@ mod tests {
         );
 
         // Above the floor, a failed certification and a gap stay open.
-        let failed = notarization(7);
+        let failed = View::new(7);
         assert_eq!(
-            state.updated(&Certificate::Notarization(failed.clone())),
+            state.updated(&Update::Notarization(failed)),
             vec![settled(Kind::Notarization, 7, 7)]
         );
         assert_eq!(
-            state.certified(failed, false),
+            state.certified(failed, None),
             vec![settled(Kind::Notarization, 7, 7)]
         );
         assert_eq!(
@@ -611,23 +627,23 @@ mod tests {
     fn replay_repairs_failures_above_certified_floor() {
         let mut state = State::new(TermLength::new(NZU32!(5)));
 
-        let failed = notarization(5);
+        let failed = View::new(5);
         assert_eq!(
-            state.updated(&Certificate::Notarization(failed.clone())),
+            state.updated(&Update::Notarization(failed)),
             vec![settled(Kind::Notarization, 5, 5)]
         );
         assert_eq!(
-            state.certified(failed, false),
+            state.certified(failed, None),
             vec![settled(Kind::Notarization, 5, 5)]
         );
 
-        let certified = notarization(6);
+        let certified = View::new(6);
         assert_eq!(
-            state.updated(&Certificate::Notarization(certified.clone())),
+            state.updated(&Update::Notarization(certified)),
             vec![settled(Kind::Notarization, 6, 6)]
         );
         assert_eq!(
-            state.certified(certified, true),
+            state.certified(certified, success_at(certified)),
             vec![
                 settled(Kind::Notarization, 6, 6),
                 Effect::Raised(View::new(6)),
@@ -635,13 +651,13 @@ mod tests {
         );
 
         for view in [8, 9] {
-            let failed = notarization(view);
+            let failed = View::new(view);
             assert_eq!(
-                state.updated(&Certificate::Notarization(failed.clone())),
+                state.updated(&Update::Notarization(failed)),
                 vec![settled(Kind::Notarization, view, view)]
             );
             assert_eq!(
-                state.certified(failed, false),
+                state.certified(failed, None),
                 vec![settled(Kind::Notarization, view, view)]
             );
         }
@@ -689,16 +705,83 @@ mod tests {
 
         let nullification_v2 = nullification(2);
         state.updated(&nullification_v2);
-        assert_eq!(state.produce(View::new(2)), Some(nullification_v2.encode()));
-        assert_eq!(state.produce(View::new(5)), Some(nullification_v2.encode()));
-        assert!(state.covering_nullification(View::new(6)).is_none());
+        assert_eq!(
+            state.produce(View::new(2)),
+            Some(Response::Stored(location(
+                View::new(2),
+                Kind::Nullification
+            )))
+        );
+        assert_eq!(
+            state.produce(View::new(5)),
+            Some(Response::Stored(location(
+                View::new(2),
+                Kind::Nullification
+            )))
+        );
+        assert!(state.covering_nullifications(View::new(6)).next().is_none());
 
         state.updated(&finalization(3));
         assert_eq!(state.nullifications.len(), 1);
-        assert_eq!(state.produce(View::new(4)), Some(nullification_v2.encode()));
+        assert_eq!(
+            state.produce(View::new(4)),
+            Some(Response::Stored(location(
+                View::new(2),
+                Kind::Nullification
+            )))
+        );
 
         state.updated(&finalization(5));
         assert!(state.nullifications.is_empty());
+    }
+
+    #[test]
+    fn peer_nullification_settles_before_publication() {
+        let mut state = live(TermLength::new(NZU32!(5)));
+        let view = View::new(2);
+        let covered = View::new(4);
+
+        // Delivery settles the term while the voter is still writing.
+        state.updated(&Update::Nullification(view, None));
+        assert!(state.settled(covered, Kind::Nullification));
+        assert_eq!(state.produce(covered), None);
+
+        // Until publication the certified floor can still answer.
+        let floor = View::new(6);
+        state.certified(floor, success_at(floor));
+        assert_eq!(
+            state.produce(covered),
+            Some(Response::Stored(location(floor, Kind::Notarization)))
+        );
+
+        // The voter's reply makes the record servable, even after another delivery.
+        state.updated(&nullification(2));
+        state.updated(&Update::Nullification(view, None));
+        assert_eq!(
+            state.produce(covered),
+            Some(Response::Stored(location(view, Kind::Nullification)))
+        );
+    }
+
+    #[test]
+    fn pending_nullification_keeps_published_cover_servable() {
+        let mut state = live(TermLength::new(NZU32!(5)));
+        let view = View::new(2);
+        let covered = View::new(4);
+        state.updated(&nullification(2));
+
+        // A newer peer proof cannot hide the covering record already on disk.
+        let newer = View::new(3);
+        state.updated(&Update::Nullification(newer, None));
+        assert_eq!(
+            state.produce(covered),
+            Some(Response::Stored(location(view, Kind::Nullification)))
+        );
+        state.updated(&nullification(3));
+        assert_eq!(
+            state.produce(covered),
+            Some(Response::Stored(location(newer, Kind::Nullification)))
+        );
     }
 
     #[test]
@@ -717,8 +800,20 @@ mod tests {
         let effects = state.updated(&nullification_v2);
         apply_effects(&mut outstanding, &effects);
         assert!(outstanding.is_empty());
-        assert_eq!(state.produce(View::new(4)), Some(nullification_v2.encode()));
-        assert_eq!(state.produce(View::new(5)), Some(nullification_v2.encode()));
+        assert_eq!(
+            state.produce(View::new(4)),
+            Some(Response::Stored(location(
+                View::new(2),
+                Kind::Nullification
+            )))
+        );
+        assert_eq!(
+            state.produce(View::new(5)),
+            Some(Response::Stored(location(
+                View::new(2),
+                Kind::Nullification
+            )))
+        );
     }
 
     #[test]
@@ -736,7 +831,7 @@ mod tests {
 
         let effects = state.updated(&nullification(2));
         assert_eq!(effects, vec![settled(Kind::Nullification, 2, 5)]);
-        assert!(state.covering_nullification(View::new(4)).is_some());
+        assert!(state.covering_nullifications(View::new(4)).next().is_some());
 
         let effects = state.updated(&finalization(5));
         assert_eq!(
@@ -765,7 +860,7 @@ mod tests {
         assert_eq!(state.current_view, View::new(6));
         assert_eq!(outstanding_views(&outstanding), vec![1, 2, 3]);
 
-        let effects = state.updated(&Certificate::Notarization(notarization(6)));
+        let effects = state.updated(&Update::Notarization(View::new(6)));
         apply_effects(&mut outstanding, &effects);
         assert_eq!(state.floor, View::zero());
         assert_eq!(state.nullifications.len(), 3);
@@ -797,7 +892,7 @@ mod tests {
         for view in 1..=3 {
             assert_eq!(
                 state.produce(View::new(view)),
-                Some(finalization_v3.encode())
+                Some(Response::Finalization(3u64.encode()))
             );
         }
 
@@ -807,24 +902,42 @@ mod tests {
         state.updated(&nullification_v4);
         state.updated(&nullification(1));
         assert!(!state.nullifications.contains_key(&View::new(1)));
-        assert_eq!(state.produce(View::new(1)), Some(finalization_v3.encode()));
-        assert_eq!(state.produce(View::new(4)), Some(nullification_v4.encode()));
+        assert_eq!(
+            state.produce(View::new(1)),
+            Some(Response::Finalization(3u64.encode()))
+        );
+        assert_eq!(
+            state.produce(View::new(4)),
+            Some(Response::Stored(location(
+                View::new(4),
+                Kind::Nullification
+            )))
+        );
         assert_eq!(state.produce(View::new(5)), None);
 
         // A certified notarization becomes the floor. It is served for its own
         // view and for lower views that nothing else covers.
-        let notarization_v6 = notarization(6);
-        state.updated(&Certificate::Notarization(notarization_v6.clone()));
-        state.certified(notarization_v6.clone(), true);
-        let floor = TestCertificate::Notarization(notarization_v6).encode();
-        assert_eq!(state.produce(View::new(4)), Some(nullification_v4.encode()));
+        let notarization_v6 = View::new(6);
+        state.updated(&Update::Notarization(notarization_v6));
+        state.certified(notarization_v6, success_at(notarization_v6));
+        let floor = Response::Stored(location(notarization_v6, Kind::Notarization));
+        assert_eq!(
+            state.produce(View::new(4)),
+            Some(Response::Stored(location(
+                View::new(4),
+                Kind::Nullification
+            )))
+        );
         assert_eq!(state.produce(View::new(5)), Some(floor.clone()));
         assert_eq!(state.produce(View::new(6)), Some(floor));
         assert_eq!(state.produce(View::new(7)), None);
 
         // A stale lower finalization does not replace the served one.
         state.updated(&finalization(2));
-        assert_eq!(state.produce(View::new(2)), Some(finalization_v3.encode()));
+        assert_eq!(
+            state.produce(View::new(2)),
+            Some(Response::Finalization(3u64.encode()))
+        );
     }
 
     /// A pending notarization is never served. Once it certifies, it is
@@ -837,39 +950,54 @@ mod tests {
         // skipping this view with its nullification.
         let nullification_v3 = nullification(3);
         state.updated(&nullification_v3);
-        let notarization_v3 = notarization(3);
-        state.updated(&Certificate::Notarization(notarization_v3.clone()));
-        assert_eq!(state.produce(View::new(3)), Some(nullification_v3.encode()));
+        let notarization_v3 = View::new(3);
+        state.updated(&Update::Notarization(notarization_v3));
+        assert_eq!(
+            state.produce(View::new(3)),
+            Some(Response::Stored(location(
+                View::new(3),
+                Kind::Nullification
+            )))
+        );
 
         // If certification completes after that decision, serving the
         // certified notarization matches the leader's newly preferred ancestry.
-        state.certified(notarization_v3.clone(), true);
+        state.certified(notarization_v3, success_at(notarization_v3));
         assert_eq!(
             state.produce(View::new(3)),
-            Some(TestCertificate::Notarization(notarization_v3).encode())
+            Some(Response::Stored(location(
+                notarization_v3,
+                Kind::Notarization
+            )))
         );
     }
 
-    /// A verdict carries its notarization, so recording the notarization and
+    /// A verdict carries the location on success, so recording the notarization and
     /// its verdict leaves the same state in either order.
     #[test]
     fn verdict_and_notarization_commute() {
-        let notarization_v7 = notarization(7);
+        let notarization_v7 = View::new(7);
         for success in [true, false] {
             // Record the notarization, then its verdict.
             let mut first = live(TermLength::new(NZU32!(5)));
             let mut first_outstanding = BTreeSet::new();
-            let effects = first.updated(&Certificate::Notarization(notarization_v7.clone()));
+            let effects = first.updated(&Update::Notarization(notarization_v7));
             apply_effects(&mut first_outstanding, &effects);
-            let effects = first.certified(notarization_v7.clone(), success);
+            let effects = first.certified(
+                notarization_v7,
+                success.then(|| location(notarization_v7, Kind::Notarization)),
+            );
             apply_effects(&mut first_outstanding, &effects);
 
             // Record the verdict, then its notarization.
             let mut second = live(TermLength::new(NZU32!(5)));
             let mut second_outstanding = BTreeSet::new();
-            let effects = second.certified(notarization_v7.clone(), success);
+            let effects = second.certified(
+                notarization_v7,
+                success.then(|| location(notarization_v7, Kind::Notarization)),
+            );
             apply_effects(&mut second_outstanding, &effects);
-            let effects = second.updated(&Certificate::Notarization(notarization_v7.clone()));
+            let effects = second.updated(&Update::Notarization(notarization_v7));
             apply_effects(&mut second_outstanding, &effects);
 
             // Both orders leave the same notarization sets, construction floor, and
@@ -904,13 +1032,13 @@ mod tests {
     fn reapplied_certificates_emit_no_fetches() {
         let mut state = live(TermLength::new(NZU32!(5)));
         let nullification_v20 = nullification(20);
-        let notarization_v22 = notarization(22);
+        let notarization_v22 = View::new(22);
         let finalization_v23 = finalization(23);
 
         // Record each certificate once, with a failed verdict in between.
         state.updated(&nullification_v20);
-        state.updated(&Certificate::Notarization(notarization_v22.clone()));
-        state.certified(notarization_v22.clone(), false);
+        state.updated(&Update::Notarization(notarization_v22));
+        state.certified(notarization_v22, None);
 
         // Above finalization, copies open no fetch and the failed
         // notarization is not recorded again.
@@ -920,7 +1048,7 @@ mod tests {
         );
         assert!(
             state
-                .updated(&Certificate::Notarization(notarization_v22.clone()))
+                .updated(&Update::Notarization(notarization_v22))
                 .is_empty()
         );
         assert!(!state.pending_notarizations.contains(&View::new(22)));
@@ -935,7 +1063,7 @@ mod tests {
         assert!(state.updated(&nullification_v20).is_empty());
         assert!(
             state
-                .updated(&Certificate::Notarization(notarization_v22))
+                .updated(&Update::Notarization(notarization_v22))
                 .is_empty()
         );
         assert!(state.nullifications.is_empty());
@@ -947,11 +1075,11 @@ mod tests {
     #[test]
     fn certified_notarization_copy_is_not_pending() {
         let mut state = live(TermLength::ONE);
-        let notarization_v3 = notarization(3);
-        state.updated(&Certificate::Notarization(notarization_v3.clone()));
-        state.certified(notarization_v3.clone(), true);
+        let notarization_v3 = View::new(3);
+        state.updated(&Update::Notarization(notarization_v3));
+        state.certified(notarization_v3, success_at(notarization_v3));
 
-        let effects = state.updated(&Certificate::Notarization(notarization_v3));
+        let effects = state.updated(&Update::Notarization(notarization_v3));
         assert_eq!(effects, vec![settled(Kind::Notarization, 3, 3)]);
         assert!(state.pending_notarizations.is_empty());
     }
@@ -960,8 +1088,8 @@ mod tests {
     #[test]
     fn late_verdict_after_finalization_promotes_nothing() {
         let mut state = live(TermLength::new(NZU32!(5)));
-        let notarization_v5 = notarization(5);
-        state.updated(&Certificate::Notarization(notarization_v5.clone()));
+        let notarization_v5 = View::new(5);
+        state.updated(&Update::Notarization(notarization_v5));
         assert!(state.pending_notarizations.contains(&View::new(5)));
 
         // A covering finalization prunes the view awaiting its verdict.
@@ -970,7 +1098,7 @@ mod tests {
 
         // The late verdict finds nothing to promote: a notarization at or
         // below finalization never becomes servable.
-        state.certified(notarization_v5, true);
+        state.certified(notarization_v5, success_at(notarization_v5));
         assert!(state.certified_notarizations.is_empty());
     }
 
@@ -982,12 +1110,12 @@ mod tests {
 
         // Retain a nullification and a notarization in each verdict state.
         state.updated(&nullification(2));
-        let (pending, certified, failed) = (notarization(6), notarization(7), notarization(8));
-        for notarization in [&pending, &certified, &failed] {
-            state.updated(&Certificate::Notarization(notarization.clone()));
+        let (pending, certified, failed) = (View::new(6), View::new(7), View::new(8));
+        for notarization in [pending, certified, failed] {
+            state.updated(&Update::Notarization(notarization));
         }
-        state.certified(certified, true);
-        state.certified(failed, false);
+        state.certified(certified, success_at(certified));
+        state.certified(failed, None);
         assert_eq!(state.nullifications.len(), 1);
         assert_eq!(state.pending_notarizations.len(), 1);
         assert_eq!(state.certified_notarizations.len(), 1);
@@ -1006,8 +1134,8 @@ mod tests {
         let mut state = live(TermLength::ONE);
 
         // Handling a notarization requests the missing nullifications below it
-        let notarization_v5 = notarization(5);
-        let effects = state.updated(&Certificate::Notarization(notarization_v5.clone()));
+        let notarization_v5 = View::new(5);
+        let effects = state.updated(&Update::Notarization(notarization_v5));
         assert_eq!(
             effects,
             vec![
@@ -1020,7 +1148,7 @@ mod tests {
         );
 
         // Certification fails for view 5
-        let effects = state.certified(notarization_v5, false);
+        let effects = state.certified(notarization_v5, None);
 
         // Only the failed view gets a new background request. Requests
         // answered by the failed notarization are retried by the resolver
@@ -1039,8 +1167,8 @@ mod tests {
         let mut state = live(TermLength::ONE);
 
         // Handling a notarization requests the missing nullifications below it
-        let notarization_v5 = notarization(5);
-        let effects = state.updated(&Certificate::Notarization(notarization_v5.clone()));
+        let notarization_v5 = View::new(5);
+        let effects = state.updated(&Update::Notarization(notarization_v5));
         assert_eq!(
             effects,
             vec![
@@ -1053,7 +1181,7 @@ mod tests {
         );
 
         // Certification succeeds for view 5
-        let effects = state.certified(notarization_v5, true);
+        let effects = state.certified(notarization_v5, success_at(notarization_v5));
 
         // The certified notarization becomes the floor
         assert_eq!(state.floor, View::new(5));
@@ -1077,15 +1205,15 @@ mod tests {
 
         // The notarization does not duplicate any outstanding anchor while
         // certification is pending.
-        let notarization_v5 = notarization(5);
-        let effects = state.updated(&Certificate::Notarization(notarization_v5.clone()));
+        let notarization_v5 = View::new(5);
+        let effects = state.updated(&Update::Notarization(notarization_v5));
         assert_eq!(effects, vec![settled(Kind::Notarization, 5, 5)]);
         apply_effects(&mut outstanding, &effects);
         assert_eq!(outstanding_views(&outstanding), vec![1, 6, 11]);
 
         // Certification raises the floor past anchor 1 and leaves the higher
         // anchor requests pending.
-        let effects = state.certified(notarization_v5, true);
+        let effects = state.certified(notarization_v5, success_at(notarization_v5));
         apply_effects(&mut outstanding, &effects);
 
         assert_eq!(state.floor, View::new(5));
@@ -1104,8 +1232,8 @@ mod tests {
 
         // A mid-term notarization answers the request for anchor 1, but once
         // certified it only covers views 1..=3 of term [1, 5].
-        let notarization_v3 = notarization(3);
-        let effects = state.updated(&Certificate::Notarization(notarization_v3.clone()));
+        let notarization_v3 = View::new(3);
+        let effects = state.updated(&Update::Notarization(notarization_v3));
         apply_effects(&mut outstanding, &effects);
         assert_eq!(outstanding_views(&outstanding), vec![1, 6, 11]);
 
@@ -1114,7 +1242,7 @@ mod tests {
         // at a view in [4, 5] can retrieve (the outstanding requests at 6 and
         // 11 accept nothing from term [1, 5]), so the fetch scan must resume
         // from just above the mid-term floor rather than from the cursor.
-        let effects = state.certified(notarization_v3, true);
+        let effects = state.certified(notarization_v3, success_at(notarization_v3));
         apply_effects(&mut outstanding, &effects);
         assert_eq!(state.floor, View::new(3));
         assert_eq!(outstanding_views(&outstanding), vec![4, 6, 11]);
@@ -1128,8 +1256,8 @@ mod tests {
         // A gossiped notarization at view 4 is the highest view seen: the
         // fetch scan requests anchor 1, and the cursor jumps past the
         // current view to the next term anchor.
-        let notarization_v4 = notarization(4);
-        let effects = state.updated(&Certificate::Notarization(notarization_v4.clone()));
+        let notarization_v4 = View::new(4);
+        let effects = state.updated(&Update::Notarization(notarization_v4));
         apply_effects(&mut outstanding, &effects);
         assert_eq!(outstanding_views(&outstanding), vec![1]);
 
@@ -1137,7 +1265,7 @@ mod tests {
         // mid-term of [1, 5]. The anchor-1 request is retired and no view
         // above the floor is below the current view yet, so nothing can be
         // fetched here.
-        let effects = state.certified(notarization_v4, true);
+        let effects = state.certified(notarization_v4, success_at(notarization_v4));
         apply_effects(&mut outstanding, &effects);
         assert_eq!(state.floor, View::new(4));
         assert!(outstanding_views(&outstanding).is_empty());
@@ -1168,7 +1296,7 @@ mod tests {
         // A notarization satisfying the request for anchor 1 must not trigger
         // a re-request of anchor 1 while its certification is pending, no
         // matter how many times it is delivered.
-        let notarization_v5 = Certificate::Notarization(notarization(5));
+        let notarization_v5 = Update::Notarization(View::new(5));
         for _ in 0..3 {
             let effects = state.updated(&notarization_v5);
             assert_eq!(
@@ -1195,14 +1323,14 @@ mod tests {
         let mut state = live(TermLength::new(NZU32!(5)));
 
         state.updated(&nullification(14));
-        let notarization_v5 = notarization(5);
-        state.updated(&Certificate::Notarization(notarization_v5.clone()));
+        let notarization_v5 = View::new(5);
+        state.updated(&Update::Notarization(notarization_v5));
 
         // A nullification at view 1 covers the whole term [1, 5], so the
         // failed view needs no re-request.
         state.updated(&nullification(1));
 
-        let effects = state.certified(notarization_v5, false);
+        let effects = state.certified(notarization_v5, None);
         assert_eq!(effects, vec![settled(Kind::Notarization, 5, 5)]);
     }
 
@@ -1219,10 +1347,10 @@ mod tests {
 
         // Certifying the mid-term notarization at view 3 raises the floor and
         // requests the term tail.
-        let notarization_v3 = notarization(3);
-        let effects = state.updated(&Certificate::Notarization(notarization_v3.clone()));
+        let notarization_v3 = View::new(3);
+        let effects = state.updated(&Update::Notarization(notarization_v3));
         apply_effects(&mut outstanding, &effects);
-        let effects = state.certified(notarization_v3, true);
+        let effects = state.certified(notarization_v3, success_at(notarization_v3));
         apply_effects(&mut outstanding, &effects);
         assert_eq!(outstanding_views(&outstanding), vec![4, 6, 11]);
 
@@ -1238,7 +1366,7 @@ mod tests {
         for view in 1..=3 {
             assert_eq!(
                 state.produce(View::new(view)),
-                Some(finalization_v3.encode())
+                Some(Response::Finalization(3u64.encode()))
             );
         }
     }

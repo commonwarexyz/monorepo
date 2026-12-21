@@ -1,13 +1,46 @@
 //! Metrics for contiguous journals.
 
 use commonware_runtime::{
-    Clock, Metrics as RuntimeMetrics,
+    Clock, Error, Metrics as RuntimeMetrics,
+    buffer::paged::WarmError,
     telemetry::metrics::{
         Counter, Gauge, GaugeExt as _, MetricsExt as _,
         histogram::{ScopedTimer, Timed},
     },
 };
 use std::sync::Arc;
+
+/// Pages read into the page cache by a journal's prefetches, and the prefetch reads that failed.
+#[derive(Clone)]
+pub(super) struct PrefetchMetrics {
+    pages: Counter,
+    failures: Counter,
+}
+
+impl PrefetchMetrics {
+    fn new<E: RuntimeMetrics>(context: &E) -> Self {
+        Self {
+            pages: context.counter(
+                "prefetched_pages",
+                "Number of pages read into the page cache by completed prefetch reads, including partial failures",
+            ),
+            failures: context.counter("prefetch_failures", "Number of prefetch reads that failed"),
+        }
+    }
+
+    /// Count pages read before a failure as well as those from successful reads.
+    pub(super) fn record(&self, result: Result<usize, WarmError>) -> Result<(), Error> {
+        let (pages, result) = match result {
+            Ok(pages) => (pages, Ok(())),
+            Err(err) => {
+                self.failures.inc();
+                (err.pages_read, Err(err.source))
+            }
+        };
+        self.pages.inc_by(pages as u64);
+        result
+    }
+}
 
 /// Metrics for a contiguous journal.
 ///
@@ -18,7 +51,8 @@ pub(super) struct Metrics<E: Clock> {
     size: Gauge,
     /// Oldest readable item position.
     pruning_boundary: Gauge,
-    /// Readable items retained.
+    /// Items from the retained start to the end, including pruned items in the oldest retained
+    /// blob.
     retained: Gauge,
     /// Items in the blob containing the newest retained item.
     tail_items: Gauge,
@@ -59,6 +93,8 @@ pub(super) struct Metrics<E: Clock> {
     pub sync_calls: Counter,
     /// Duration of full sync calls.
     sync_duration: Timed,
+    /// Prefetch reads.
+    pub prefetch: PrefetchMetrics,
     /// Clock used by the duration timers.
     clock: Arc<E>,
 }
@@ -69,7 +105,7 @@ impl<E: RuntimeMetrics + Clock> Metrics<E> {
         Self {
             size: context.gauge("size", "Logical end position of the journal"),
             pruning_boundary: context.gauge("pruning_boundary", "Oldest readable item position"),
-            retained: context.gauge("retained", "Number of readable items retained"),
+            retained: context.gauge("retained", "Number of items retained in storage"),
             tail_items: context.gauge(
                 "tail_items",
                 "Items in the blob containing the newest retained item",
@@ -127,6 +163,7 @@ impl<E: RuntimeMetrics + Clock> Metrics<E> {
                 "sync_duration",
                 "Duration of full sync calls",
             ),
+            prefetch: PrefetchMetrics::new(&context),
             clock: Arc::new(context),
         }
     }
@@ -161,16 +198,22 @@ impl<E: Clock> Metrics<E> {
         self.sync_duration.scoped(&self.clock)
     }
 
-    /// Update state gauges from current bounds.
-    pub(super) fn update(&self, size: u64, pruning_boundary: u64, items_per_blob: u64) {
+    /// Update state gauges from the journal's end, pruning boundary, and retained start.
+    pub(super) fn update(
+        &self,
+        size: u64,
+        pruning_boundary: u64,
+        retained_start: u64,
+        items_per_blob: u64,
+    ) {
         let _ = self.size.try_set(size);
         let _ = self.pruning_boundary.try_set(pruning_boundary);
-        let _ = self.retained.try_set(size.saturating_sub(pruning_boundary));
-        let tail_items = if size == pruning_boundary {
+        let _ = self.retained.try_set(size.saturating_sub(retained_start));
+        let tail_items = if size == retained_start {
             0
         } else {
             let tail_start = ((size - 1) / items_per_blob) * items_per_blob;
-            size - pruning_boundary.max(tail_start)
+            size - retained_start.max(tail_start)
         };
         let _ = self.tail_items.try_set(tail_items);
     }

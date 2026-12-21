@@ -5,9 +5,10 @@
 //! Signing schemes differ in whether per-validator activities can be used as evidence of either
 //! liveness or of committing a fault:
 //!
-//! - **Attributable Schemes** ([`ed25519`], [`bls12381_multisig`], [`secp256r1`]): Individual signatures can be
-//!   presented to some third party as evidence of either liveness or of committing a fault. Certificates contain signer
-//!   indices alongside individual signatures, enabling secure per-validator activity tracking and conflict detection.
+//! - With [`ed25519`], [`bls12381_multisig`], [`secp256r1`], [`ml_dsa`], [`fn_dsa`], [`faest`],
+//!   [`slh_dsa`] and [`wots_c`], a validator's signed vote is **attributable**. A third party can
+//!   verify it as evidence of participation or a fault. Certificates identify the signers. BLS
+//!   multisignatures aggregate their signatures. The other schemes retain each signature.
 //!
 //! - **Non-Attributable schemes** ([`bls12381_threshold`]): Individual signatures cannot be presented
 //!   to some third party as evidence of either liveness or of committing a fault because they can be forged
@@ -22,6 +23,21 @@
 //! observe all exported activity, process all messages passed through the [`crate::Reporter`] interface (note that reports
 //! are not exhaustive: votes below the activity window are dropped without being reported, see
 //! [`crate::simplex::types::Activity`]).
+//!
+//! # Verifiers and Schemes
+//!
+//! An indexed verifier can check a typed proof without knowing how to decode it. Marshal
+//! also needs the certificate configuration to implement [`ScopeCfg<Epoch>`](ScopeCfg)
+//! so it can select a decoder from the epoch in the message.
+//!
+//! ```text
+//!   operation                    required capability
+//!   hold a certificate           Verifier
+//!   verify a typed certificate   CertificateVerifier<D>
+//!   run standard marshal         CertificateVerifier<D> + epoch decoder
+//!   run coding marshal           CertificateVerifier<D> + epoch decoder + Roster
+//!   run the voting engine        Scheme<D>
+//! ```
 //!
 //! # BLS12-381 Threshold Variants
 //!
@@ -42,13 +58,13 @@
 //! by binding randomness requests in finalized blocks **before** the reveal occurs (e.g.,
 //! `draw(view+100)`). See [`bls12381_threshold::vrf`] for details.
 
-use crate::simplex::types::Subject;
+use crate::{simplex::types::Subject, types::Epoch};
 use bytes::Bytes;
-use commonware_codec::Encode;
+use commonware_codec::{Encode, Read};
 use commonware_cryptography::{
     Digest,
     certificate::{
-        Namespace as CertificateNamespace, Scheme as CertificateScheme,
+        Namespace as CertificateNamespace, Scheme as CertificateScheme, ScopeCfg,
         Subject as CertificateSubject, Verifier,
     },
 };
@@ -57,7 +73,12 @@ use commonware_utils::{N3f1, union};
 pub mod bls12381_multisig;
 pub mod bls12381_threshold;
 pub mod ed25519;
+pub mod ml_dsa;
 commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
+commonware_macros::stability_mod!(ALPHA, pub mod faest);
+commonware_macros::stability_mod!(ALPHA, pub mod fn_dsa);
+commonware_macros::stability_mod!(ALPHA, pub mod slh_dsa);
+commonware_macros::stability_mod!(ALPHA, pub mod wots_c);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reporter;
@@ -115,11 +136,8 @@ impl<'a, D: Digest> CertificateSubject for Subject<'a, D> {
     }
 }
 
-/// Marker trait for certificate verifiers compatible with `simplex`.
-///
-/// This trait binds a [`Verifier`] to the [`Subject`] subject type and [`N3f1`]
-/// fault model used by the simplex protocol. It is automatically implemented
-/// for any compatible verifier.
+/// Verifies typed Simplex certificates under the protocol's [Subject] and [N3f1] fault model.
+/// Reading a proof from bytes also requires [ScopeCfg] for its [Epoch].
 pub trait CertificateVerifier<D: Digest>:
     for<'a> Verifier<Subject<'a, D> = Subject<'a, D>, Faults = N3f1>
 {
@@ -130,14 +148,16 @@ impl<D: Digest, S> CertificateVerifier<D> for S where
 {
 }
 
-/// Marker trait for signing schemes compatible with `simplex`.
-///
-/// This trait binds a [`CertificateScheme`] to the [`Subject`] subject type and
-/// [`N3f1`] fault model used by the simplex protocol. It is automatically
-/// implemented for any compatible scheme.
-pub trait Scheme<D: Digest>: CertificateVerifier<D> + CertificateScheme {}
+/// A Simplex engine signs votes and decodes certificates for their epochs.
+pub trait Scheme<D: Digest>:
+    CertificateVerifier<D> + CertificateScheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>
+{
+}
 
-impl<D: Digest, S> Scheme<D> for S where S: CertificateVerifier<D> + CertificateScheme {}
+impl<D: Digest, S> Scheme<D> for S where
+    S: CertificateVerifier<D> + CertificateScheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>
+{
+}
 
 // Constants for domain separation in signature verification
 // These are used to prevent cross-protocol attacks and message-type confusion
@@ -172,4 +192,483 @@ pub(crate) fn nullify_namespace(namespace: &[u8]) -> Vec<u8> {
 #[inline]
 pub(crate) fn finalize_namespace(namespace: &[u8]) -> Vec<u8> {
     union(namespace, FINALIZE_SUFFIX)
+}
+
+#[cfg(test)]
+mod indexed_tests {
+    use super::*;
+    use crate::{
+        simplex::{
+            scheme::{
+                bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519,
+            },
+            types::{
+                Certificate, Finalization, Finalize, Notarization, Notarize, Nullification,
+                Nullify, Proposal, verify_certificates,
+            },
+        },
+        types::{Round, View},
+    };
+    use bytes::Bytes;
+    use commonware_codec::{Decode, Encode};
+    use commonware_cryptography::{
+        Hasher as _, Sha256,
+        bls12381::primitives::variant::MinPk,
+        certificate::{ConstantProvider, Provider as _, indexed::Index, mocks::Fixture},
+        ed25519::PublicKey,
+        sha256::Digest as Sha256Digest,
+    };
+    use commonware_parallel::Sequential;
+    use commonware_utils::{non_empty, test_rng};
+
+    mod three_era {
+        use super::*;
+
+        commonware_cryptography::impl_certificate_indexed!(
+            Epoch;
+            Ed25519 => ed25519::Scheme<PublicKey>,
+            Multisig => bls12381_multisig::Scheme<PublicKey, MinPk>,
+            Threshold => bls12381_threshold_vrf::CertificateVerifier<MinPk>,
+        );
+    }
+
+    mod numbered {
+        use super::*;
+
+        commonware_cryptography::impl_certificate_indexed!(
+            u64;
+            Ed25519 => ed25519::Scheme<PublicKey>,
+        );
+    }
+
+    type ThreeProvider = three_era::Provider<
+        ConstantProvider<ed25519::Scheme<PublicKey>, Epoch>,
+        ConstantProvider<bls12381_multisig::Scheme<PublicKey, MinPk>, Epoch>,
+        ConstantProvider<bls12381_threshold_vrf::CertificateVerifier<MinPk>, Epoch>,
+    >;
+
+    fn finalization<S: crate::simplex::scheme::Scheme<Sha256Digest>>(
+        schemes: &[S],
+        epoch: u64,
+        view: u64,
+        payload: &[u8],
+    ) -> Bytes {
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(epoch), View::new(view)),
+            View::new(0),
+            Sha256::hash(&[payload]),
+        );
+        let votes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        Finalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
+            .unwrap()
+            .encode()
+    }
+
+    fn notarization<S: crate::simplex::scheme::Scheme<Sha256Digest>>(
+        schemes: &[S],
+        epoch: u64,
+        view: u64,
+        payload: &[u8],
+    ) -> Bytes {
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(epoch), View::new(view)),
+            View::new(0),
+            Sha256::hash(&[payload]),
+        );
+        let votes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        Notarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
+            .unwrap()
+            .encode()
+    }
+
+    fn nullification<S: crate::simplex::scheme::Scheme<Sha256Digest>>(
+        schemes: &[S],
+        epoch: u64,
+        view: u64,
+    ) -> Bytes {
+        let round = Round::new(Epoch::new(epoch), View::new(view));
+        let votes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).unwrap())
+            .collect();
+        Nullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
+            .unwrap()
+            .encode()
+    }
+
+    type Fixtures = (
+        Fixture<ed25519::Scheme<PublicKey>>,
+        Fixture<bls12381_multisig::Scheme<PublicKey, MinPk>>,
+        Fixture<bls12381_threshold_vrf::Scheme<PublicKey, MinPk>>,
+    );
+
+    fn fixtures() -> Fixtures {
+        let mut rng = test_rng();
+        (
+            ed25519::fixture(&mut rng, b"multi-ed25519", 4),
+            bls12381_multisig::fixture::<MinPk, _>(&mut rng, b"multi-multisig", 4),
+            bls12381_threshold_vrf::fixture::<MinPk, _>(&mut rng, b"multi-threshold", 4),
+        )
+    }
+
+    fn make_provider(
+        schedule: Index<Epoch, three_era::Kind>,
+        ed: &Fixture<ed25519::Scheme<PublicKey>>,
+        ms: &Fixture<bls12381_multisig::Scheme<PublicKey, MinPk>>,
+        th: &Fixture<bls12381_threshold_vrf::Scheme<PublicKey, MinPk>>,
+    ) -> ThreeProvider {
+        three_era::Provider::new(
+            schedule,
+            ConstantProvider::new(ed.verifier.clone()),
+            ConstantProvider::new(ms.verifier.clone()),
+            ConstantProvider::new(bls12381_threshold_vrf::CertificateVerifier::new(
+                b"multi-threshold",
+                *th.verifier.identity(),
+            )),
+        )
+    }
+
+    #[test]
+    fn typed_verification_needs_no_epoch_decoder() {
+        // Decode the native proof before selecting a verifier indexed by number.
+        let mut rng = test_rng();
+        let ed = ed25519::fixture(&mut rng, b"numbered", 4);
+        let proof = Finalization::<ed25519::Scheme<PublicKey>, Sha256Digest>::decode_cfg(
+            finalization(&ed.schemes, 7, 1, b"payload"),
+            &ed.verifier.certificate_codec_config(),
+        )
+        .unwrap();
+        let index = Index::new();
+        index.set(7, numbered::Kind::Ed25519);
+        let provider = numbered::Provider::new(index, ConstantProvider::new(ed.verifier));
+        let verifier = provider.scoped(proof.round().epoch().get()).unwrap();
+
+        // Neither the single nor the batch check reads certificate bytes.
+        let proof = Finalization::<numbered::Verifier, _> {
+            proposal: proof.proposal,
+            certificate: numbered::Certificate::Ed25519(proof.certificate),
+        };
+        assert!(proof.verify(&mut rng, &verifier, &Sequential));
+        let subject = Subject::Finalize {
+            proposal: &proof.proposal,
+        };
+        assert_eq!(
+            verify_certificates(
+                &mut rng,
+                &verifier,
+                &[(subject, &proof.certificate)],
+                &Sequential
+            ),
+            [true]
+        );
+    }
+
+    #[test]
+    fn certificate_roundtrips_with_only_a_group_key() {
+        let (ed, ms, th) = fixtures();
+        let schedule = Index::new();
+        schedule.set(Epoch::zero(), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Threshold);
+        let provider = make_provider(schedule, &ed, &ms, &th);
+        let cfg = provider.certificate_codec_config_unbounded();
+        let threshold = provider.scoped(Epoch::new(1)).unwrap();
+        let other = provider.scoped(Epoch::zero()).unwrap();
+        let mut rng = test_rng();
+
+        // Each native tag precedes a proof whose epoch selects the threshold decoder.
+        for (tag, proof) in [
+            (0u8, notarization(&th.schemes, 1, 1, b"a")),
+            (1, nullification(&th.schemes, 1, 2)),
+            (2, finalization(&th.schemes, 1, 3, b"b")),
+        ] {
+            let raw = Bytes::from([&[tag][..], &proof].concat());
+            let decoded =
+                Certificate::<three_era::Verifier, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
+                    .unwrap();
+            assert_eq!(decoded.encode(), raw);
+            let bounded = threshold.certificate_codec_config();
+            assert_eq!(decoded, Certificate::decode_cfg(raw, &bounded).unwrap());
+            assert!(decoded.verify(&mut rng, &threshold, &Sequential));
+            assert!(!decoded.verify(&mut rng, &other, &Sequential));
+        }
+    }
+
+    #[test]
+    fn decodes_and_verifies_three_flat_eras_without_tag() {
+        let (ed, ms, th) = fixtures();
+        let schedule = Index::new();
+        schedule.set(Epoch::new(0), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Multisig);
+        schedule.set(Epoch::new(2), three_era::Kind::Threshold);
+
+        let provider = make_provider(schedule, &ed, &ms, &th);
+        let cfg = provider.certificate_codec_config_unbounded();
+
+        let bytes = [
+            (0, finalization(&ed.schemes, 0, 1, b"a")),
+            (1, finalization(&ms.schemes, 1, 2, b"b")),
+            (2, finalization(&th.schemes, 2, 3, b"c")),
+        ];
+
+        let mut rng = test_rng();
+        for (epoch, raw) in bytes {
+            let decoded =
+                Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
+                    .unwrap();
+            assert_eq!(decoded.encode(), raw);
+
+            let scoped = provider.scoped(Epoch::new(epoch)).unwrap();
+            assert!(decoded.verify(&mut rng, &scoped, &Sequential));
+
+            // Wrong era verifier must reject.
+            let other = provider.scoped(Epoch::new((epoch + 1) % 3)).unwrap();
+            assert!(!decoded.verify(&mut rng, &other, &Sequential));
+        }
+
+        // Notarization and nullification also decode by epoch.
+        let n = notarization(&ms.schemes, 1, 4, b"n");
+        let dn =
+            Notarization::<three_era::Verifier, Sha256Digest>::decode_cfg(n.clone(), &cfg).unwrap();
+        assert_eq!(dn.encode(), n);
+        assert!(dn.verify(
+            &mut rng,
+            &provider.scoped(Epoch::new(1)).unwrap(),
+            &Sequential
+        ));
+
+        let nu = nullification(&th.schemes, 2, 5);
+        let dnu = Nullification::<three_era::Verifier>::decode_cfg(nu.clone(), &cfg).unwrap();
+        assert_eq!(dnu.encode(), nu);
+        assert!(dnu.verify::<_, Sha256Digest>(
+            &mut rng,
+            &provider.scoped(Epoch::new(2)).unwrap(),
+            &Sequential,
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_epoch_and_unresolved_raw_certificate() {
+        let (ed, ms, th) = fixtures();
+        let schedule = Index::new();
+        let provider = make_provider(schedule.clone(), &ed, &ms, &th);
+        let cfg = provider.certificate_codec_config_unbounded();
+
+        // Neither the network verifier nor the storage decoder knows this epoch yet.
+        assert!(provider.scoped(Epoch::zero()).is_none());
+        let raw = finalization(&ed.schemes, 0, 1, b"unknown");
+        assert!(
+            Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
+                .is_err()
+        );
+
+        // Decoding a bare Certificate directly with Config::Select fails.
+        assert!(three_era::Certificate::decode_cfg(raw.clone(), &cfg).is_err());
+
+        // Registering the epoch makes both decoders available.
+        schedule.set(Epoch::zero(), three_era::Kind::Ed25519);
+        let bounded = provider
+            .scoped(Epoch::zero())
+            .unwrap()
+            .certificate_codec_config();
+        let stored =
+            Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
+                .unwrap();
+        assert_eq!(Finalization::decode_cfg(raw, &bounded).unwrap(), stored);
+    }
+
+    #[test]
+    fn batch_verify_checks_all_certificates_and_rejects_mismatched_era() {
+        let (ed, ms, th) = fixtures();
+        let schedule = Index::new();
+        schedule.set(Epoch::new(0), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Multisig);
+        let provider = make_provider(schedule, &ed, &ms, &th);
+        let cfg = provider.certificate_codec_config_unbounded();
+
+        let f0 = Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(
+            finalization(&ed.schemes, 0, 1, b"0"),
+            &cfg,
+        )
+        .unwrap();
+        let f1 = Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(
+            finalization(&ms.schemes, 1, 2, b"1"),
+            &cfg,
+        )
+        .unwrap();
+        let s0 = provider.scoped(Epoch::new(0)).unwrap();
+        let batch = [&f0, &f1].map(|f| {
+            (
+                Subject::Finalize {
+                    proposal: &f.proposal,
+                },
+                &f.certificate,
+            )
+        });
+        assert_eq!(
+            verify_certificates(&mut test_rng(), &s0, &batch, &Sequential),
+            [true, false]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "index must not change the kind")]
+    fn schedule_panics_on_conflicting_era() {
+        let schedule = Index::new();
+        schedule.set(Epoch::new(1), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Multisig);
+    }
+
+    #[test]
+    fn static_properties_and_non_signing_contract() {
+        assert_eq!(
+            three_era::Verifier::max_certificate_size(10),
+            ed25519::Scheme::<PublicKey>::max_certificate_size(10)
+                .max(bls12381_multisig::Scheme::<PublicKey, MinPk>::max_certificate_size(10))
+                .max(bls12381_threshold_vrf::Scheme::<PublicKey, MinPk>::max_certificate_size(10))
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        simplex::types::{Finalization, Proposal, verify_certificates},
+        types::{Round, View},
+    };
+    use bytes::BufMut;
+    use commonware_codec::{Buf, Decode as _, EncodeSize, Error, RangeCfg, Write};
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
+    use commonware_parallel::{Sequential, Strategy};
+    use commonware_utils::test_rng;
+    use rand_core::CryptoRng;
+
+    /// Certificate of a scheme defined outside this workspace. Its encoding does not depend on
+    /// the epoch, and it reads with a configuration that commonware-codec defines.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct Opaque(Vec<u8>);
+
+    impl Write for Opaque {
+        fn write(&self, buf: &mut impl BufMut) {
+            self.0.write(buf);
+        }
+    }
+
+    impl EncodeSize for Opaque {
+        fn encode_size(&self) -> usize {
+            self.0.encode_size()
+        }
+    }
+
+    impl Read for Opaque {
+        type Cfg = (RangeCfg<usize>, ());
+
+        fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
+            Ok(Self(Vec::read_cfg(buf, cfg)?))
+        }
+    }
+
+    /// Verifier of [Opaque] certificates. A certificate is valid when it holds the message of
+    /// its subject. The verifier signs nothing, so it is not a scheme.
+    #[derive(Clone, Debug)]
+    struct OpaqueVerifier;
+
+    impl Verifier for OpaqueVerifier {
+        type Subject<'a, D: Digest> = Subject<'a, D>;
+        type Faults = N3f1;
+        type Certificate = Opaque;
+
+        fn verify_certificate<R, D>(
+            &self,
+            _: &mut R,
+            subject: Self::Subject<'_, D>,
+            certificate: &Self::Certificate,
+            _: &impl Strategy,
+        ) -> bool
+        where
+            R: CryptoRng,
+            D: Digest,
+        {
+            certificate.0 == subject.message()
+        }
+
+        fn max_certificate_size(_: u32) -> usize {
+            64
+        }
+
+        fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
+            (RangeCfg::new(..=64), ())
+        }
+    }
+
+    /// Selects the certificate decoder for `epoch`.
+    fn config_of<S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>>(
+        verifier: &S,
+        epoch: Epoch,
+    ) -> <<S as Verifier>::Certificate as Read>::Cfg {
+        verifier
+            .certificate_codec_config()
+            .for_scope(epoch)
+            .expect("configuration must resolve for the epoch")
+    }
+
+    #[test]
+    fn codec_configuration_satisfies_the_certificate_bound() {
+        // A single-scheme certificate decodes with the same configuration in every epoch.
+        let verifier = OpaqueVerifier;
+        for epoch in [0, 7] {
+            assert_eq!(
+                config_of(&verifier, Epoch::new(epoch)),
+                verifier.certificate_codec_config()
+            );
+        }
+    }
+
+    /// Checks that the certificate types work with a verifier that is not a scheme: a
+    /// finalization encodes, decodes with the configuration of its epoch, and verifies.
+    #[test]
+    fn certificate_types_take_a_verifier_that_is_not_a_scheme() {
+        let verifier = OpaqueVerifier;
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(7), View::new(3)),
+            View::new(2),
+            Sha256::hash(&[b"payload"]),
+        );
+        let finalization = Finalization::<OpaqueVerifier, Sha256Digest> {
+            proposal: proposal.clone(),
+            certificate: Opaque(proposal.encode().to_vec()),
+        };
+
+        // It decodes with the configuration of the verifier, within the size bound.
+        let encoded = finalization.encode();
+        assert!(encoded.len() <= Finalization::<OpaqueVerifier, Sha256Digest>::max_encode_size(4));
+        let decoded = Finalization::<OpaqueVerifier, Sha256Digest>::decode_cfg(
+            encoded,
+            &verifier.certificate_codec_config(),
+        )
+        .expect("finalization must decode");
+        assert_eq!(decoded, finalization);
+
+        // It verifies, alone and in a batch. A certificate over other bytes does not.
+        let mut rng = test_rng();
+        assert!(finalization.verify(&mut rng, &verifier, &Sequential));
+        let forged = Opaque(vec![0; 8]);
+        let subject = Subject::Finalize {
+            proposal: &proposal,
+        };
+        let verified = verify_certificates(
+            &mut rng,
+            &verifier,
+            &[(subject, &finalization.certificate), (subject, &forged)],
+            &Sequential,
+        );
+        assert_eq!(verified, [true, false]);
+    }
 }

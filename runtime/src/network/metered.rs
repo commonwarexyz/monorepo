@@ -170,7 +170,7 @@ mod tests {
         Clock, Listener as _, Network as _, Runner, Sink as _, Spawner, Stream as _,
         Supervisor as _,
         network::{
-            deterministic::Network as DeterministicNetwork, metered::Network as MeteredNetwork,
+            metered::Network as MeteredNetwork, simulated::socket::Network as SimulatedNetwork,
             tests,
         },
     };
@@ -180,10 +180,7 @@ mod tests {
 
     #[rstest]
     #[case::tokio(crate::tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(crate::iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(crate::iouring::Runner::default()))]
     fn test_trait<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -191,7 +188,7 @@ mod tests {
         runner.start(|context| async move {
             tests::test_network_trait(context, || {
                 let mut registry = crate::telemetry::metrics::Registry::default();
-                MeteredNetwork::new(DeterministicNetwork::default(), &mut registry)
+                MeteredNetwork::new(SimulatedNetwork::default(), &mut registry)
             })
             .await;
         });
@@ -199,10 +196,7 @@ mod tests {
 
     #[rstest]
     #[case::tokio(crate::tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(crate::iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(crate::iouring::Runner::default()))]
     #[test_group("slow")]
     fn test_stress_trait<R: Runner>(#[case] runner: R)
     where
@@ -211,7 +205,7 @@ mod tests {
         runner.start(|context| async move {
             tests::stress_test_network_trait(context, || {
                 let mut registry = crate::telemetry::metrics::Registry::default();
-                MeteredNetwork::new(DeterministicNetwork::default(), &mut registry)
+                MeteredNetwork::new(SimulatedNetwork::default(), &mut registry)
             })
             .await;
         });
@@ -219,10 +213,7 @@ mod tests {
 
     #[rstest]
     #[case::tokio(crate::tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(crate::iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(crate::iouring::Runner::default()))]
     fn test_metrics<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner,
@@ -232,7 +223,7 @@ mod tests {
 
             // Create a registry and network
             let mut registry = crate::telemetry::metrics::Registry::default();
-            let network = MeteredNetwork::new(DeterministicNetwork::default(), &mut registry);
+            let network = MeteredNetwork::new(SimulatedNetwork::default(), &mut registry);
 
             // Set up server.
             // Note this is a deterministic network, so we can use any address

@@ -1,17 +1,18 @@
 use commonware_actor::mailbox::{Policy, Sender};
-use commonware_consensus::{
+use commonware_consensus::simplex::{
     marshal::core::{Mailbox as MarshalMailbox, Variant},
-    simplex::types::Finalization,
+    types::Finalization,
 };
-use commonware_cryptography::certificate::Scheme;
-use commonware_utils::channel::oneshot;
+use commonware_cryptography::certificate::{Roster, Verifier};
+use commonware_utils::{Array, channel::oneshot};
 use std::collections::VecDeque;
 
 /// A message that can be sent to the [`Probe`](super::Probe).
-pub(crate) enum Message<S, V>
+pub(crate) enum Message<S, V, N>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
+    N: Array,
 {
     /// A subscription to the floor (see [`Mailbox::subscribe`]).
     Subscribe {
@@ -19,13 +20,14 @@ where
         response: oneshot::Sender<Finalization<S, V::Commitment>>,
     },
     /// A marshal from which to serve peers (see [`Mailbox::attach`]).
-    Attach { marshal: MarshalMailbox<S, V> },
+    Attach { marshal: MarshalMailbox<S, V, N> },
 }
 
-impl<S, V> Policy for Message<S, V>
+impl<S, V, N> Policy for Message<S, V, N>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
+    N: Array,
 {
     type Overflow = VecDeque<Self>;
 
@@ -35,21 +37,26 @@ where
 }
 
 /// Handle to the mailbox of the [`Probe`](super::Probe).
+///
+/// `N` is the peer type of the marshal mailbox the probe serves from. It defaults to the
+/// participant name of a roster and is stated as on that [mailbox](MarshalMailbox).
 #[derive(Clone)]
-pub struct Mailbox<S, V>
+pub struct Mailbox<S, V, N = <S as Roster>::Name>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
+    N: Array,
 {
-    sender: Sender<Message<S, V>>,
+    sender: Sender<Message<S, V, N>>,
 }
 
-impl<S, V> Mailbox<S, V>
+impl<S, V, N> Mailbox<S, V, N>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
+    N: Array,
 {
-    pub(crate) const fn new(sender: Sender<Message<S, V>>) -> Self {
+    pub(crate) const fn new(sender: Sender<Message<S, V, N>>) -> Self {
         Self { sender }
     }
 
@@ -77,7 +84,7 @@ where
     /// The actor stops discovery once no subscriber awaits a floor: after a selected floor has been
     /// delivered, or after every pending subscriber has been dropped. If no floor was selected, it
     /// serves peers without one. Attachments made after the actor starts serving are ignored.
-    pub fn attach(&self, marshal: MarshalMailbox<S, V>) {
+    pub fn attach(&self, marshal: MarshalMailbox<S, V, N>) {
         let _ = self.sender.enqueue(Message::Attach { marshal });
     }
 }

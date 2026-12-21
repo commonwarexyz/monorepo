@@ -1,19 +1,19 @@
 //! Simple in-memory broadcast relay for mock applications; not a network.
 
 use bytes::Bytes;
-use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography::Digest;
 use commonware_p2p::Recipients;
-use commonware_utils::{channel::mpsc, sync::Mutex};
+use commonware_utils::{Array, channel::mpsc, sync::Mutex};
 use std::collections::{BTreeMap, btree_map::Entry};
 use tracing::{error, warn};
 
 /// Relay is a mock for distributing artifacts between applications.
-pub struct Relay<D: Digest, P: PublicKey> {
+pub struct Relay<D: Digest, N: Array> {
     #[allow(clippy::type_complexity)]
-    recipients: Mutex<BTreeMap<P, Vec<mpsc::UnboundedSender<(D, Bytes)>>>>,
+    recipients: Mutex<BTreeMap<N, Vec<mpsc::UnboundedSender<(D, Bytes)>>>>,
 }
 
-impl<D: Digest, P: PublicKey> Relay<D, P> {
+impl<D: Digest, N: Array> Relay<D, N> {
     /// Creates a new relay.
     pub const fn new() -> Self {
         Self {
@@ -28,16 +28,16 @@ impl<D: Digest, P: PublicKey> Relay<D, P> {
     }
 
     /// Registers a new recipient that receives all broadcasts.
-    pub fn register(&self, public_key: P) -> mpsc::UnboundedReceiver<(D, Bytes)> {
+    pub fn register(&self, name: N) -> mpsc::UnboundedReceiver<(D, Bytes)> {
         let (sender, receiver) = mpsc::unbounded_channel();
         {
             let mut recipients = self.recipients.lock();
-            match recipients.entry(public_key.clone()) {
+            match recipients.entry(name.clone()) {
                 Entry::Vacant(vacant) => {
                     vacant.insert(vec![sender]);
                 }
                 Entry::Occupied(mut occupied) => {
-                    warn!(?public_key, "duplicate registration");
+                    warn!(?name, "duplicate registration");
                     occupied.get_mut().push(sender);
                 }
             }
@@ -46,34 +46,36 @@ impl<D: Digest, P: PublicKey> Relay<D, P> {
     }
 
     /// Broadcasts a payload to selected recipients.
-    pub fn broadcast(&self, sender: &P, recipients: Recipients<P>, (payload, data): (D, Bytes)) {
+    pub fn broadcast(&self, sender: &N, recipients: Recipients<N>, (payload, data): (D, Bytes)) {
         let channels = {
             let mut channels = Vec::new();
             let registered = self.recipients.lock();
             match recipients {
-                Recipients::All => {
-                    for (public_key, channel) in registered.iter() {
-                        if public_key == sender {
+                Recipients::All | Recipients::AllBut(_) => {
+                    for (name, channel) in registered.iter() {
+                        if name == sender
+                            || matches!(&recipients, Recipients::AllBut(peer) if peer == name)
+                        {
                             continue;
                         }
-                        channels.push((public_key.clone(), channel.clone()));
+                        channels.push((name.clone(), channel.clone()));
                     }
                 }
                 Recipients::Some(peers) => {
-                    for public_key in peers {
-                        if &public_key == sender {
+                    for name in peers {
+                        if &name == sender {
                             continue;
                         }
-                        if let Some(channel) = registered.get(&public_key) {
-                            channels.push((public_key, channel.clone()));
+                        if let Some(channel) = registered.get(&name) {
+                            channels.push((name, channel.clone()));
                         }
                     }
                 }
-                Recipients::One(public_key) => {
-                    if public_key != *sender
-                        && let Some(channel) = registered.get(&public_key)
+                Recipients::One(name) => {
+                    if name != *sender
+                        && let Some(channel) = registered.get(&name)
                     {
-                        channels.push((public_key, channel.clone()));
+                        channels.push((name, channel.clone()));
                     }
                 }
             }
@@ -89,7 +91,7 @@ impl<D: Digest, P: PublicKey> Relay<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> Default for Relay<D, P> {
+impl<D: Digest, N: Array> Default for Relay<D, N> {
     fn default() -> Self {
         Self::new()
     }

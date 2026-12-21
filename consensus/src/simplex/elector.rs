@@ -40,12 +40,17 @@ use crate::{
 };
 use commonware_codec::Encode;
 use commonware_cryptography::{
-    Hasher, PublicKey, Sha256,
+    Hasher, Sha256,
     bls12381::primitives::variant::Variant,
     certificate::{Scheme, Verifier},
 };
-use commonware_utils::{Widen, modulo, ordered::Set};
-use std::{fmt, marker::PhantomData, time::Duration};
+use commonware_utils::{Array, NonZeroDuration, Widen, modulo, ordered::Set};
+use std::{
+    fmt,
+    marker::PhantomData,
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 /// Configuration for creating an [`Elector`].
 ///
@@ -71,7 +76,7 @@ pub trait Config<S: Scheme>: Clone + Send + 'static {
     /// # Panics
     ///
     /// Implementations should panic if `participants` is empty.
-    fn build(self, participants: &Set<S::PublicKey>) -> Self::Elector;
+    fn build(self, participants: &Set<S::Name>) -> Self::Elector;
 }
 
 /// Leadership term structure reported by an [`Elector`].
@@ -128,25 +133,21 @@ impl Terms {
     ///
     /// # Panics
     ///
-    /// Panics if `length` is 1 or if `stall_timeout` is zero. Single-view
-    /// terms are [`Terms::rotating`] (the default), where per-view timeouts
-    /// already bound a stall and no optimistic window exists.
+    /// Panics if `length` is 1. Single-view terms are [`Terms::rotating`] (the
+    /// default), where per-view timeouts already bound a stall and no optimistic
+    /// window exists.
     pub const fn stable(
         length: TermLength,
-        stall_timeout: Duration,
+        stall_timeout: NonZeroDuration,
         optimistic_views: ViewDelta,
     ) -> Self {
         assert!(
             length.get() > 1,
             "stable leaders require a term length greater than 1"
         );
-        assert!(
-            !stall_timeout.is_zero(),
-            "stable leaders require a stall timeout greater than zero"
-        );
         Self {
             length,
-            stall_timeout: Some(stall_timeout),
+            stall_timeout: Some(stall_timeout.get()),
             optimistic_views,
         }
     }
@@ -355,12 +356,11 @@ impl<H: Hasher> RoundRobin<H> {
     ///
     /// # Panics
     ///
-    /// Panics if `term_length` is 1 or `stall_timeout` is zero (see
-    /// [`Terms::stable`]).
+    /// Panics if `term_length` is 1 (see [`Terms::stable`]).
     pub const fn with_term(
         mut self,
         term_length: TermLength,
-        stall_timeout: Duration,
+        stall_timeout: NonZeroDuration,
         optimistic_views: ViewDelta,
     ) -> Self {
         self.terms = Terms::stable(term_length, stall_timeout, optimistic_views);
@@ -371,7 +371,7 @@ impl<H: Hasher> RoundRobin<H> {
 impl<S: Scheme, H: Hasher> Config<S> for RoundRobin<H> {
     type Elector = RoundRobinElector<S>;
 
-    fn build(self, participants: &Set<S::PublicKey>) -> RoundRobinElector<S> {
+    fn build(self, participants: &Set<S::Name>) -> RoundRobinElector<S> {
         assert!(!participants.is_empty(), "no participants");
 
         let mut permutation: Vec<Participant> = (0..participants.len())
@@ -462,28 +462,27 @@ impl<H: Hasher> Random<H> {
     ///
     /// # Panics
     ///
-    /// Panics if `n` is zero, or if a seed signature is missing after view 1.
+    /// Panics if a seed signature is missing after view 1.
     #[allow(deprecated)]
     pub fn select_leader<V: Variant>(
         &self,
         round: Round,
-        n: u32,
+        n: NonZeroU32,
         seed_signature: Option<V::Signature>,
     ) -> Participant {
-        assert_ne!(n, 0, "no participants");
         assert!(seed_signature.is_some() || round.view() == View::new(1));
 
         let Some(seed_signature) = seed_signature else {
             // Standard round-robin for view 1
-            let idx = round.epoch().get().wrapping_add(round.view().get()) % u64::from(n);
+            let idx = round.epoch().get().wrapping_add(round.view().get()) % u64::from(n.get());
             return Participant::new(u32::try_from(idx).expect("leader index fits in u32"));
         };
 
         // Use the seed signature as a source of randomness
         let encoded = seed_signature.encode();
         let index = match self.version {
-            RandomVersion::V0 => modulo(encoded.as_ref(), u64::from(n)),
-            RandomVersion::V1 => modulo(H::hash(&[encoded.as_ref()]).as_ref(), u64::from(n)),
+            RandomVersion::V0 => modulo(encoded.as_ref(), NonZeroU64::from(n)),
+            RandomVersion::V1 => modulo(H::hash(&[encoded.as_ref()]).as_ref(), NonZeroU64::from(n)),
         };
         Participant::new(u32::try_from(index).expect("leader index must fit in u32"))
     }
@@ -501,21 +500,21 @@ impl<H: Hasher> fmt::Debug for Random<H> {
     }
 }
 
-impl<P, V, H> Config<bls12381_threshold_vrf::Scheme<P, V>> for Random<H>
+impl<N, V, H> Config<bls12381_threshold_vrf::Scheme<N, V>> for Random<H>
 where
-    P: PublicKey,
+    N: Array,
     V: Variant,
     H: Hasher,
 {
-    type Elector = RandomElector<bls12381_threshold_vrf::Scheme<P, V>, H>;
+    type Elector = RandomElector<bls12381_threshold_vrf::Scheme<N, V>, H>;
 
     fn build(
         self,
-        participants: &Set<P>,
-    ) -> RandomElector<bls12381_threshold_vrf::Scheme<P, V>, H> {
-        assert!(!participants.is_empty(), "no participants");
+        participants: &Set<N>,
+    ) -> RandomElector<bls12381_threshold_vrf::Scheme<N, V>, H> {
+        let n = u32::try_from(participants.len()).expect("participant count must fit in u32");
         RandomElector {
-            n: participants.len() as u32,
+            n: NonZeroU32::new(n).expect("no participants"),
             version: self,
             _phantom: PhantomData,
         }
@@ -526,7 +525,7 @@ where
 ///
 /// Created via [`Random::build`].
 pub struct RandomElector<S: Scheme, H: Hasher = Sha256> {
-    n: u32,
+    n: NonZeroU32,
     version: Random<H>,
     _phantom: PhantomData<S>,
 }
@@ -550,10 +549,10 @@ impl<S: Scheme, H: Hasher> fmt::Debug for RandomElector<S, H> {
     }
 }
 
-impl<P, V, H> Elector<bls12381_threshold_vrf::Scheme<P, V>>
-    for RandomElector<bls12381_threshold_vrf::Scheme<P, V>, H>
+impl<N, V, H> Elector<bls12381_threshold_vrf::Scheme<N, V>>
+    for RandomElector<bls12381_threshold_vrf::Scheme<N, V>, H>
 where
-    P: PublicKey,
+    N: Array,
     V: Variant,
     H: Hasher,
 {
@@ -599,10 +598,12 @@ mod tests {
     };
     use commonware_cryptography::{
         Sha256, bls12381::primitives::variant::MinPk, certificate::mocks::Fixture,
-        sha256::Digest as Sha256Digest,
+        ed25519::PublicKey, sha256::Digest as Sha256Digest,
     };
     use commonware_parallel::Sequential;
-    use commonware_utils::{Faults, N3f1, NZU32, TryFromIterator, Widen, non_empty, test_rng};
+    use commonware_utils::{
+        Faults, N3f1, NZDuration, NZU32, TryFromIterator, Widen, non_empty, test_rng,
+    };
 
     const NAMESPACE: &[u8] = b"test";
 
@@ -611,7 +612,7 @@ mod tests {
 
     #[test]
     fn stable_terms_preserve_optimistic_views() {
-        let stall = Duration::from_secs(1);
+        let stall = NZDuration!(Duration::from_secs(1));
         let length = TermLength::new(NZU32!(5));
 
         // The configured lookahead is stored verbatim, including values wider
@@ -629,7 +630,7 @@ mod tests {
         let Fixture { participants, .. } = ed25519::fixture(&mut rng, NAMESPACE, 4);
         let participants = Set::try_from_iter(participants).unwrap();
         let n = participants.len() as u32;
-        let elector: RoundRobinElector<ed25519::Scheme> =
+        let elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
             RoundRobin::<Sha256>::default().build(&participants);
         let epoch = Epoch::new(0);
 
@@ -652,7 +653,7 @@ mod tests {
         let Fixture { participants, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
         let participants = Set::try_from_iter(participants).unwrap();
         let n = participants.len();
-        let elector: RoundRobinElector<ed25519::Scheme> =
+        let elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
             RoundRobin::<Sha256>::default().build(&participants);
 
         // Record leader for view 1 of epochs 0..n
@@ -677,13 +678,14 @@ mod tests {
         let mut rng = test_rng();
         let Fixture { participants, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
         let participants = Set::try_from_iter(participants).unwrap();
-        let elector: RoundRobinElector<ed25519::Scheme> = RoundRobin::<Sha256>::default()
-            .with_term(
-                TermLength::new(NZU32!(5)),
-                Duration::from_secs(10),
-                ViewDelta::new(0),
-            )
-            .build(&participants);
+        let elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
+            RoundRobin::<Sha256>::default()
+                .with_term(
+                    TermLength::new(NZU32!(5)),
+                    NZDuration!(Duration::from_secs(10)),
+                    ViewDelta::new(0),
+                )
+                .build(&participants);
 
         let round = Round::new(Epoch::new(u64::MAX - 1), View::new(6));
         let term_idx = round.view().term_index(TermLength::new(NZU32!(5)));
@@ -697,13 +699,14 @@ mod tests {
         let mut rng = test_rng();
         let Fixture { participants, .. } = ed25519::fixture(&mut rng, NAMESPACE, 4);
         let participants = Set::try_from_iter(participants).unwrap();
-        let elector: RoundRobinElector<ed25519::Scheme> = RoundRobin::<Sha256>::default()
-            .with_term(
-                TermLength::new(NZU32!(3)),
-                Duration::from_secs(10),
-                ViewDelta::new(0),
-            )
-            .build(&participants);
+        let elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
+            RoundRobin::<Sha256>::default()
+                .with_term(
+                    TermLength::new(NZU32!(3)),
+                    NZDuration!(Duration::from_secs(10)),
+                    ViewDelta::new(0),
+                )
+                .build(&participants);
         let epoch = Epoch::new(0);
 
         let leader_v1 = elector.elect(Round::new(epoch, View::new(1)), ());
@@ -725,13 +728,14 @@ mod tests {
         let mut rng = test_rng();
         let Fixture { participants, .. } = ed25519::fixture(&mut rng, NAMESPACE, 4);
         let participants = Set::try_from_iter(participants).unwrap();
-        let elector: RoundRobinElector<ed25519::Scheme> = RoundRobin::<Sha256>::default()
-            .with_term(
-                TermLength::new(NZU32!(3)),
-                Duration::from_secs(10),
-                ViewDelta::new(0),
-            )
-            .build(&participants);
+        let elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
+            RoundRobin::<Sha256>::default()
+                .with_term(
+                    TermLength::new(NZU32!(3)),
+                    NZDuration!(Duration::from_secs(10)),
+                    ViewDelta::new(0),
+                )
+                .build(&participants);
 
         let leader_epoch_0 = elector.elect(Round::new(Epoch::new(0), View::new(1)), ());
         let leader_epoch_0_v2 = elector.elect(Round::new(Epoch::new(0), View::new(2)), ());
@@ -754,11 +758,11 @@ mod tests {
         let Fixture { participants, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
         let participants = Set::try_from_iter(participants).unwrap();
 
-        let elector_no_seed: RoundRobinElector<ed25519::Scheme> =
+        let elector_no_seed: RoundRobinElector<ed25519::Scheme<PublicKey>> =
             RoundRobin::<Sha256>::default().build(&participants);
-        let elector_seed_1: RoundRobinElector<ed25519::Scheme> =
+        let elector_seed_1: RoundRobinElector<ed25519::Scheme<PublicKey>> =
             RoundRobin::<Sha256>::shuffled(b"seed1").build(&participants);
-        let elector_seed_2: RoundRobinElector<ed25519::Scheme> =
+        let elector_seed_2: RoundRobinElector<ed25519::Scheme<PublicKey>> =
             RoundRobin::<Sha256>::shuffled(b"seed2").build(&participants);
 
         // Collect first 5 leaders from each
@@ -813,9 +817,9 @@ mod tests {
         let Fixture { participants, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
         let participants = Set::try_from_iter(participants).unwrap();
 
-        let elector1: RoundRobinElector<ed25519::Scheme> =
+        let elector1: RoundRobinElector<ed25519::Scheme<PublicKey>> =
             RoundRobin::<Sha256>::shuffled(b"same_seed").build(&participants);
-        let elector2: RoundRobinElector<ed25519::Scheme> =
+        let elector2: RoundRobinElector<ed25519::Scheme<PublicKey>> =
             RoundRobin::<Sha256>::shuffled(b"same_seed").build(&participants);
 
         let epoch = Epoch::new(0);
@@ -829,7 +833,7 @@ mod tests {
     #[should_panic(expected = "no participants")]
     fn round_robin_build_panics_on_empty_participants() {
         let participants: Set<commonware_cryptography::ed25519::PublicKey> = Set::default();
-        let _: RoundRobinElector<ed25519::Scheme> =
+        let _: RoundRobinElector<ed25519::Scheme<PublicKey>> =
             RoundRobin::<Sha256>::default().build(&participants);
     }
 
@@ -977,16 +981,17 @@ mod tests {
             async fn commit(seed: u64) -> Vec<u8> {
                 let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
-                // Generate deterministic participants (using ed25519 fixture)
+                // Draw participant keys in the order the conformance output expects.
                 let n = rng.random_range(1..=100);
-                let Fixture { participants, .. } = ed25519::fixture(&mut rng, NAMESPACE, n);
-                let participants = Set::try_from_iter(participants).unwrap();
+                let participants =
+                    commonware_cryptography::ed25519::certificate::mocks::participants(&mut rng, n)
+                        .into_keys();
 
                 // Generate a random seed for shuffling
                 let shuffle_seed: [u8; 32] = rng.random();
 
                 // Build the shuffled elector
-                let elector: RoundRobinElector<ed25519::Scheme> =
+                let elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                     RoundRobin::<Sha256>::shuffled(&shuffle_seed).build(&participants);
 
                 // Encode the permutation as the commitment

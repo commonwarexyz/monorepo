@@ -1,9 +1,11 @@
 //! Blob management for a contiguous journal.
 
+use super::metrics::PrefetchMetrics;
 use crate::{
-    Context, SyncCompletion,
+    Context,
     journal::{
         Error,
+        durability::sync_handle,
         frame::{FrameReader, Limited, decode_item, decode_length_prefix},
     },
 };
@@ -12,13 +14,15 @@ use commonware_codec::{Buf, Codec, EncodeSize, Error as CodecError, OwnedBytes, 
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob as RBlob, Buf as _, Error as RError, Handle, IoBuf, IoBufMut, IoBufs, ReadOptions,
-    buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, Writer},
+    SyncCompletion,
+    buffer::paged::{
+        CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, WarmError, Writer,
+    },
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
 };
-use commonware_utils::futures::try_join_all;
-use futures::{FutureExt as _, future};
-use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
-use tracing::debug;
+use commonware_utils::{futures::try_join_all, radix::Map};
+use std::{borrow::Cow, collections::BTreeMap, future::Future, num::NonZeroUsize, ops::Range};
+use tracing::{debug, warn};
 
 /// Metrics for a journal's blobs.
 struct Metrics {
@@ -195,14 +199,12 @@ pub(super) struct Writable<E: Context> {
     /// The writable tail.
     tail: Writer<E::Blob>,
 
-    /// Index of the first blob in [Self::sealed].
+    /// The sealed range is `oldest_blob_index..tail_blob_index`.
     oldest_blob_index: u64,
+    tail_blob_index: u64,
 
-    /// Sealed historical blobs.
-    sealed: Vec<Sealed<E::Blob>>,
-
-    /// Cached owned snapshot of [Self::sealed].
-    sealed_snapshot: Option<Arc<[Sealed<E::Blob>]>>,
+    /// Absolute indices let snapshots share every untouched subtree across rolls and prunes.
+    sealed: Map<Sealed<E::Blob>>,
 
     /// Sync of the tail's predecessor.
     tail_predecessor_sync: Option<SyncCompletion>,
@@ -230,7 +232,7 @@ impl<E: Context> Writable<E> {
             )));
         }
         let oldest = pending.keys().next().copied();
-        let mut sealed = Vec::with_capacity(pending.len());
+        let mut sealed = Map::new();
         let mut syncs = Vec::with_capacity(pending.len());
         let mut tail: Option<Writer<E::Blob>> = None;
         let mut expected = oldest;
@@ -247,33 +249,35 @@ impl<E: Context> Writable<E> {
             } else {
                 let (sealed_blob, sync) = writer.seal().await?;
                 syncs.push(sync);
-                sealed.push(sealed_blob);
+                sealed.insert(blob, sealed_blob);
             }
         }
+
+        // Each sealed blob contributes one sync, excluding the writable tail.
+        let sealed_count = syncs.len();
         try_join_all(syncs).await?;
         let tail = match tail {
             Some(writer) => writer,
             None => partition.open(tail_blob).await?,
         };
 
-        // The retained blobs must reach the tail: `oldest_blob_index = tail_blob - sealed.len()`.
-        // A gap (scanned blobs that do not end at `tail_blob`) is corruption.
+        // A nonempty sealed range must reach the writable tail.
         let oldest_blob_index = tail_blob
-            .checked_sub(sealed.len() as u64)
-            .filter(|&idx| sealed.is_empty() || Some(idx) == oldest)
+            .checked_sub(sealed_count as u64)
+            .filter(|&idx| sealed_count == 0 || Some(idx) == oldest)
             .ok_or_else(|| {
                 Error::Corruption(format!("retained blobs must end at tail blob {tail_blob}"))
             })?;
 
         let metrics = Metrics::new(&partition.context);
-        let _ = metrics.tracked.try_set(sealed.len() + 1);
+        let _ = metrics.tracked.try_set(sealed_count + 1);
         Ok(Self {
             partition,
             metrics,
-            oldest_blob_index,
             tail,
+            oldest_blob_index,
+            tail_blob_index: tail_blob,
             sealed,
-            sealed_snapshot: None,
             tail_predecessor_sync: None,
         })
     }
@@ -285,7 +289,7 @@ impl<E: Context> Writable<E> {
 
     /// Index of the newest blob.
     pub(super) const fn tail_blob_index(&self) -> u64 {
-        self.oldest_blob_index + self.sealed.len() as u64
+        self.tail_blob_index
     }
 
     /// Encode a value directly into the tail's write buffer if it fits, returning its logical
@@ -308,32 +312,22 @@ impl<E: Context> Writable<E> {
     }
 
     /// Borrow the current blobs for a live reader.
-    pub(super) fn reader(&self) -> Blobs<'_, E::Blob> {
+    pub(super) const fn reader(&self) -> Blobs<'_, E::Blob> {
         Blobs {
-            oldest_blob_index: self.oldest_blob_index,
-            sealed: SealedBlobs::Borrowed(&self.sealed),
+            tail_blob_index: self.tail_blob_index,
+            sealed: Cow::Borrowed(&self.sealed),
             tail: Blob::Writer(&self.tail),
         }
     }
 
     /// Capture owned blob handles for a snapshot reader.
     pub(super) async fn snapshot(mut self) -> Result<(Self, Blobs<'static, E::Blob>), Error> {
-        // Reuse the immutable history shared by snapshots until its membership changes.
-        let sealed = match &self.sealed_snapshot {
-            Some(sealed) => sealed.clone(),
-            None => {
-                let sealed: Arc<[Sealed<E::Blob>]> = self.sealed.clone().into();
-                self.sealed_snapshot = Some(sealed.clone());
-                sealed
-            }
-        };
-
         // Freeze the live tail before combining it with the immutable history.
         let (tail, snapshot) = self.tail.snapshot().await?;
         self.tail = tail;
         let blobs = Blobs {
-            oldest_blob_index: self.oldest_blob_index,
-            sealed: SealedBlobs::Owned(sealed),
+            tail_blob_index: self.tail_blob_index,
+            sealed: Cow::Owned(self.sealed.clone()),
             tail: Blob::Sealed(snapshot),
         };
         Ok((self, blobs))
@@ -355,11 +349,27 @@ impl<E: Context> Writable<E> {
         let (sealed, handle) = old_writer.seal().await?;
         self.metrics.tracked.inc();
         self.metrics.synced.inc();
-        self.sealed.push(sealed);
-        self.sealed_snapshot = None;
+        self.sealed.insert(self.tail_blob_index, sealed);
+        self.tail_blob_index = next_blob;
         assert!(self.tail_predecessor_sync.is_none());
-        self.tail_predecessor_sync = Some(handle.boxed().shared());
+        self.tail_predecessor_sync = Some(handle.share_sync());
         Ok(self)
+    }
+
+    /// Return the first blob to retain and its first item position if pruning advances.
+    pub(super) fn prune_target(
+        &self,
+        min_position: u64,
+        items_per_blob: u64,
+    ) -> Option<(u64, u64)> {
+        let blob =
+            super::position_to_blob(min_position, items_per_blob).min(self.tail_blob_index());
+        if blob <= self.oldest_blob_index() {
+            return None;
+        }
+
+        // The retained blob starts at or before min_position, so the product fits.
+        Some((blob, blob * items_per_blob))
     }
 
     /// Drop every blob below `min_blob` and remove its file, oldest-first. Safe with live readers:
@@ -376,10 +386,9 @@ impl<E: Context> Writable<E> {
         self.drain_tail_predecessor_sync().await?;
         self.tail = self.tail.wait_for_sync().await?;
 
-        let drop_count = (min_blob - self.oldest_blob_index) as usize;
+        // Release the prefix in the live view before unlinking its blobs.
         let prev_oldest_blob_index = self.oldest_blob_index;
-        self.sealed.drain(..drop_count);
-        self.sealed_snapshot = None;
+        self.sealed.remove_below(min_blob);
         self.oldest_blob_index = min_blob;
 
         for blob in prev_oldest_blob_index..min_blob {
@@ -390,11 +399,21 @@ impl<E: Context> Writable<E> {
         Ok(self)
     }
 
+    /// Prune the oldest retained blob below logical `offset`. A sealed blob prunes through
+    /// [Sealed::prune] and the tail through [Writer::prune]. The pages lying entirely below the
+    /// pruned bytes leave the page cache, and snapshots taken earlier read them from the blob
+    /// without caching them again.
+    pub(super) fn prune_below(&self, offset: u64) {
+        match self.sealed.get(self.oldest_blob_index) {
+            Some(sealed) => sealed.prune(offset),
+            None => self.tail.prune(offset),
+        }
+    }
+
     /// Remove every blob and start an empty journal with its tail at `tail_blob`.
     ///
     /// Safe with live readers, like [Self::prune]: snapshot readers keep their own handles, which
     /// the runtime's read-after-remove contract keeps valid.
-    #[commonware_macros::stability(ALPHA)]
     pub(super) async fn clear(mut self, tail_blob: u64) -> Result<Self, Error> {
         // Observe outstanding sync failures before removing any retained data.
         self.drain_tail_predecessor_sync().await?;
@@ -407,8 +426,8 @@ impl<E: Context> Writable<E> {
         self.tail = self.partition.open(tail_blob).await?;
         self.metrics.tracked.inc();
         self.oldest_blob_index = tail_blob;
-        self.sealed.clear();
-        self.sealed_snapshot = None;
+        self.tail_blob_index = tail_blob;
+        self.sealed = Map::new();
         Ok(self)
     }
 
@@ -422,26 +441,22 @@ impl<E: Context> Writable<E> {
 
     /// Start syncing the tail, returning a handle that completes once both the tail and its
     /// predecessor are durable.
-    pub(super) async fn start_sync(mut self) -> Result<(Self, Handle<()>), Error> {
-        // Keep at most one tail sync in flight. A pending predecessor sync is not awaited here:
-        // the returned handle joins it, so handles from consecutive calls can be pending at once.
-        self.tail = self.tail.wait_for_sync().await?;
+    pub(super) async fn start_sync(self) -> Result<(Self, Handle<()>), Error> {
+        let (blobs, writes) = self.start_syncs().await?;
+        Ok((blobs, sync_handle(writes.into_iter().flatten())))
+    }
 
-        // The tail writer retains its completion. The returned handle also joins the predecessor.
-        let (tail, tail_sync) = self.tail.start_sync().await?;
+    /// The sealed predecessor and writable tail can finish independently.
+    pub(super) async fn start_syncs(
+        mut self,
+    ) -> Result<(Self, [Option<SyncCompletion>; 2]), Error> {
+        // Only the preceding sync of this same tail must finish before submission.
+        self.tail = self.tail.wait_for_sync().await?;
+        let (tail, sync) = self.tail.start_sync().await?;
         self.tail = tail;
         self.metrics.synced.inc();
-        let predecessor = self.tail_predecessor_sync.clone();
-        let handle = Handle::from_future(async move {
-            if let Some(predecessor) = predecessor {
-                let (predecessor, tail) = future::join(predecessor, tail_sync).await;
-                predecessor?;
-                tail
-            } else {
-                tail_sync.await
-            }
-        });
-        Ok((self, handle))
+        let writes = [self.tail_predecessor_sync.clone(), Some(sync.share_sync())];
+        Ok((self, writes))
     }
 
     /// Wait for every started sync to complete, surfacing a failure without changing any blob.
@@ -464,39 +479,217 @@ impl<E: Context> Writable<E> {
     }
 }
 
+/// Byte ranges of immutable blob views to read into the page cache.
+///
+/// Holds its own immutable blob views (see [Blobs::immutable]), so warming borrows nothing from
+/// the journal. A warm can run concurrently with any journal operation and be dropped at any
+/// point. Its views hold blobs open even before the warm is first polled. Finish or drop the warm
+/// before reopening the journal. A view's pages never change under its cache id, since writers
+/// only append and a reopened blob gets a fresh id. A view stays readable after the journal prunes
+/// or clears its blob, since a removed blob's open handles remain readable (see
+/// [commonware_runtime::Storage::remove]).
+pub(super) struct Warm<B: RBlob> {
+    /// Each blob with its byte ranges.
+    groups: Vec<(Sealed<B>, ByteRanges)>,
+    /// Where each read is recorded.
+    metrics: PrefetchMetrics,
+}
+
+/// `(offset, len)` byte ranges of one blob, ascending by offset.
+type ByteRanges = Vec<(u64, u64)>;
+
+impl<B: RBlob> Warm<B> {
+    pub(super) const fn new(metrics: PrefetchMetrics) -> Self {
+        Self {
+            groups: Vec::new(),
+            metrics,
+        }
+    }
+
+    /// Add `blob`'s `(offset, len)` byte ranges, given in ascending offset order, as far as
+    /// `budget` allows.
+    pub(super) fn push(
+        &mut self,
+        blob: Sealed<B>,
+        ranges: impl IntoIterator<Item = (u64, u64)>,
+        budget: &mut Budget,
+    ) {
+        let ranges = budget.admit(&blob, ranges);
+        if !ranges.is_empty() {
+            self.groups.push((blob, ranges));
+        }
+    }
+
+    /// Read the missing pages in one batch per blob.
+    pub(super) async fn run(self) -> Result<(), RError> {
+        let reads = self.groups.iter().map(|(blob, ranges)| blob.warm(ranges));
+        warm_all(&self.metrics, reads).await
+    }
+}
+
+/// Record each completed read even if the caller drops the remaining work.
+pub(super) async fn warm_all(
+    metrics: &PrefetchMetrics,
+    reads: impl Iterator<Item = impl Future<Output = Result<usize, WarmError>>>,
+) -> Result<(), RError> {
+    try_join_all(reads.map(|read| async move { metrics.record(read.await) })).await?;
+    Ok(())
+}
+
+/// How many of the page cache's Main pages one logical prefetch may warm, as a divisor of Main's
+/// capacity. Warmed pages survive until read only while they fit in Main, so half lets two
+/// prefetches in flight fit together.
+const MAIN_SHARE: usize = 2;
+
+/// The pages one logical prefetch may still warm, shared by every blob it reads.
+///
+/// Ranges are admitted in order until one covers more pages than remain, after which the rest are
+/// skipped, so one oversized prefetch does not evict its own pages before they are read. Every
+/// page a range covers counts, whether the warm reads it, joins another read of it, or finds it
+/// resident. A sealed blob's partial last page is held in memory and never warmed, so it is free.
+/// Pages are deduplicated within one call, so a page covered by ranges offered in separate calls
+/// can be charged once per call, which only makes the budget stricter.
+#[derive(Default)]
+pub(super) struct Budget {
+    /// The page cache's Main capacity, the budget, and the pages it has left, once the first
+    /// range is offered.
+    state: Option<BudgetState>,
+    /// Whether [Self::admit] skipped a range, after which it skips every later one.
+    exhausted: bool,
+    /// Pages the skipped ranges cover, each counted once per call.
+    skipped: u64,
+}
+
+/// See [Budget::state].
+struct BudgetState {
+    main: usize,
+    limit: usize,
+    remaining: usize,
+}
+
+/// A share of a [Budget] set aside by [Budget::reserve] for ranges admitted across several calls.
+pub(super) struct Share {
+    /// Pages left in the share.
+    pages: usize,
+    /// Whether a range was skipped, after which every later one is.
+    skipping: bool,
+}
+
+impl Budget {
+    /// The budget's state, read from `blob`'s page cache when first needed.
+    fn state<B: RBlob>(&mut self, blob: &Sealed<B>) -> &mut BudgetState {
+        self.state.get_or_insert_with(|| {
+            let main = blob.page_cache().main_capacity();
+            let limit = (main / MAIN_SHARE).max(1);
+            BudgetState {
+                main,
+                limit,
+                remaining: limit,
+            }
+        })
+    }
+
+    /// Whether [Self::admit] has skipped a range, after which it skips every later one.
+    pub(super) const fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    /// Keep the ranges (ascending by offset) of `blob` that fit, counting a page shared by
+    /// consecutive ranges once. Once a range does not fit, every later range is skipped.
+    pub(super) fn admit<B: RBlob>(
+        &mut self,
+        blob: &Sealed<B>,
+        ranges: impl IntoIterator<Item = (u64, u64)>,
+    ) -> ByteRanges {
+        let mut share = Share {
+            pages: usize::MAX,
+            skipping: self.exhausted,
+        };
+        let admitted = self.admit_within(blob, ranges, &mut share);
+        self.exhausted = share.skipping;
+        admitted
+    }
+
+    /// Set aside `1 / divisor` of the pages left, for ranges admitted with
+    /// [Self::admit_within]. The rest stays available to [Self::admit]. `blob` supplies the page
+    /// cache if no range was offered yet.
+    pub(super) fn reserve<B: RBlob>(&mut self, blob: &Sealed<B>, divisor: usize) -> Share {
+        let skipping = self.exhausted;
+        Share {
+            pages: self.state(blob).remaining / divisor,
+            skipping,
+        }
+    }
+
+    /// Like [Self::admit], drawing on `share` as well as the budget. A range that does not fit
+    /// in either skips the share's later ranges, in this call and later ones, but not those of
+    /// [Self::admit].
+    pub(super) fn admit_within<B: RBlob>(
+        &mut self,
+        blob: &Sealed<B>,
+        ranges: impl IntoIterator<Item = (u64, u64)>,
+        share: &mut Share,
+    ) -> ByteRanges {
+        let page_size = u64::from(blob.page_cache().page_size().get());
+        let full_pages_end = blob.size() / page_size * page_size;
+        let state = self.state(blob);
+        let mut admitted = Vec::new();
+        let mut skipped = 0;
+        let mut next_page = 0;
+        for (offset, len) in ranges {
+            let end = offset.saturating_add(len).min(full_pages_end);
+            if offset >= end {
+                continue;
+            }
+            let first = (offset / page_size).max(next_page);
+            let last = (end - 1) / page_size;
+            let pages = (last + 1).saturating_sub(first);
+            next_page = next_page.max(last + 1);
+            let fits = usize::try_from(pages)
+                .is_ok_and(|pages| pages <= share.pages && pages <= state.remaining);
+            if share.skipping || !fits {
+                share.skipping = true;
+                skipped += pages;
+                continue;
+            }
+            share.pages -= pages as usize;
+            state.remaining -= pages as usize;
+            admitted.push((offset, len));
+        }
+        self.skipped += skipped;
+        admitted
+    }
+
+    /// Log, once, how many pages the budget skipped, if any.
+    pub(super) fn finish(&self) {
+        if let Some(state) = &self.state
+            && self.skipped > 0
+        {
+            warn!(
+                main_capacity = state.main,
+                budget = state.limit,
+                skipped_pages = self.skipped,
+                "prefetch truncated by its page budget"
+            );
+        }
+    }
+}
+
 /// Blob handles for a contiguous journal view.
 ///
 /// Stores sealed history separately from the tail because the tail can use a different read path.
 pub(super) struct Blobs<'a, B: RBlob> {
-    /// Index of the first sealed blob.
-    oldest_blob_index: u64,
-    /// Sealed historical blobs.
-    sealed: SealedBlobs<'a, B>,
+    tail_blob_index: u64,
+    /// Live readers borrow the map. An owned snapshot shares its root.
+    sealed: Cow<'a, Map<Sealed<B>>>,
     /// Tail blob.
     tail: Blob<'a, B>,
-}
-
-/// Storage for the sealed history slice.
-enum SealedBlobs<'a, B: RBlob> {
-    /// Borrowed sealed slice.
-    Borrowed(&'a [Sealed<B>]),
-    /// Owned sealed slice.
-    Owned(Arc<[Sealed<B>]>),
-}
-
-impl<B: RBlob> SealedBlobs<'_, B> {
-    fn as_slice(&self) -> &[Sealed<B>] {
-        match self {
-            Self::Borrowed(sealed) => sealed,
-            Self::Owned(sealed) => sealed,
-        }
-    }
 }
 
 /// A read handle for one journal blob.
 pub(super) enum Blob<'a, B: RBlob> {
     /// Writable tail. Point reads go through the writer's cache-aware logical view, and
-    /// [`Self::replay_from`] chooses the replay path.
+    /// [`Self::replay_range`] chooses the replay path.
     Writer(&'a Writer<B>),
     /// Immutable historical blob.
     Sealed(Sealed<B>),
@@ -549,7 +742,10 @@ impl<'a, B: RBlob> Blob<'a, B> {
         }
     }
 
-    /// Return a sequential replay handle starting at `offset`.
+    /// Return a sequential replay handle over the bytes in `range`, which ends with the blob if
+    /// the blob is shorter. The handle yields nothing past the range and reads no page past the
+    /// one that holds its last byte, so a replay of part of a blob does not read ahead into the
+    /// rest of it.
     ///
     /// Constructing the handle is cheap. Paged replay stores prefetch settings, and writer-view
     /// replay starts with an empty buffer. Read buffers are allocated later by `Replay::ensure`.
@@ -558,21 +754,22 @@ impl<'a, B: RBlob> Blob<'a, B> {
     /// after a sync), is replayed from the blob in batches with `read_options`. A tail still
     /// holding one is replayed through a live view of the writer, which reads through its page
     /// cache without flushing it.
-    pub(super) fn replay_from(
+    pub(super) fn replay_range(
         self,
-        offset: u64,
+        range: Range<u64>,
         buffer_size: NonZeroUsize,
         read_options: ReadOptions,
     ) -> Result<Replay<'a, B>, Error> {
         let sealed = match self {
             Self::Writer(writer) => match writer.try_snapshot() {
                 Some(snapshot) => snapshot,
-                None => return Replay::view(Self::Writer(writer), offset, buffer_size),
+                None => return Replay::view(Self::Writer(writer), range, buffer_size),
             },
             Self::Sealed(sealed) => sealed,
         };
         let mut replay = sealed.replay(buffer_size, read_options)?;
-        replay.seek_to(offset)?;
+        let end = range.end.min(replay.blob_size());
+        replay.seek_to_range(range.start..end)?;
         Ok(Replay::paged(replay))
     }
 
@@ -634,8 +831,10 @@ impl<B: RBlob> FrameReader for Blob<'_, B> {
         offset: u64,
         len: usize,
         bufs: impl Into<IoBufMut> + Send,
-    ) -> Result<(IoBufMut, usize), Error> {
-        Self::read_up_to(self, offset, len, bufs).await
+    ) -> Result<IoBufMut, Error> {
+        Self::read_up_to(self, offset, len, bufs)
+            .await
+            .map(|(buf, _)| buf)
     }
 
     async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
@@ -700,14 +899,19 @@ impl<'a, B: RBlob> Replay<'a, B> {
         }
     }
 
-    /// Build a replay handle over a logical blob view.
-    fn view(blob: Blob<'a, B>, offset: u64, buffer_size: NonZeroUsize) -> Result<Self, Error> {
+    /// Build a replay handle over the bytes of a logical blob view in `range`.
+    fn view(
+        blob: Blob<'a, B>,
+        range: Range<u64>,
+        buffer_size: NonZeroUsize,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            inner: ReplayInner::View(ViewReplay::new(blob, offset, buffer_size)?),
+            inner: ReplayInner::View(ViewReplay::new(blob, range, buffer_size)?),
         })
     }
 
-    /// Return whether the underlying blob has reached EOF.
+    /// Return whether the replay has read up to its end: the end of its range, or of the blob
+    /// if the blob is shorter.
     ///
     /// The replay buffer may still hold bytes after this becomes true.
     pub(super) const fn is_exhausted(&self) -> bool {
@@ -717,7 +921,7 @@ impl<'a, B: RBlob> Replay<'a, B> {
         }
     }
 
-    /// Ensure at least `n` logical bytes are buffered unless EOF is reached first.
+    /// Ensure at least `n` logical bytes are buffered unless the replay ends first.
     pub(super) async fn ensure(&mut self, n: usize) -> Result<bool, Error> {
         match &mut self.inner {
             ReplayInner::Paged(replay) => Ok(replay.ensure(n).await?),
@@ -762,31 +966,34 @@ struct ViewReplay<'a, B: RBlob> {
     blob: Blob<'a, B>,
     /// Next logical offset to read from `blob`.
     offset: u64,
+    /// The logical offset the replay ends at, unless the source blob ends first.
+    end: u64,
     /// Minimum read size when more bytes are needed.
     buffer_size: NonZeroUsize,
     /// Buffered logical bytes.
     buf: IoBufs,
-    /// Whether `offset` has reached the source blob's logical size.
+    /// Whether `offset` has reached `end` or the source blob's logical size.
     exhausted: bool,
 }
 
 impl<'a, B: RBlob> ViewReplay<'a, B> {
-    /// Create a view replay positioned at `offset`.
-    fn new(blob: Blob<'a, B>, offset: u64, buffer_size: NonZeroUsize) -> Result<Self, Error> {
-        if offset > blob.size() {
+    /// Create a view replay of the bytes in `range`.
+    fn new(blob: Blob<'a, B>, range: Range<u64>, buffer_size: NonZeroUsize) -> Result<Self, Error> {
+        if range.start > blob.size() {
             return Err(Error::Runtime(RError::BlobInsufficientLength));
         }
 
         Ok(Self {
             blob,
-            offset,
+            offset: range.start,
+            end: range.end,
             buffer_size,
             buf: IoBufs::default(),
             exhausted: false,
         })
     }
 
-    /// Return whether the source view has no more bytes to read.
+    /// Return whether the replay has read up to its end.
     const fn is_exhausted(&self) -> bool {
         self.exhausted
     }
@@ -794,15 +1001,15 @@ impl<'a, B: RBlob> ViewReplay<'a, B> {
     /// Ensure at least `n` bytes are available through the [`bytes::Buf`] implementation.
     async fn ensure(&mut self, n: usize) -> Result<bool, Error> {
         while self.remaining() < n && !self.exhausted {
-            let blob_size = self.blob.size();
-            let remaining = blob_size.saturating_sub(self.offset);
+            let end = self.end.min(self.blob.size());
+            let remaining = end.saturating_sub(self.offset);
             if remaining == 0 {
                 self.exhausted = true;
                 break;
             }
 
             // Read enough to satisfy the request, but keep ordinary prefetch bounded by the replay
-            // budget and never ask past the current logical EOF.
+            // budget and never ask past the replay's end or the current logical EOF.
             let needed = n.saturating_sub(self.remaining());
             let read_len = self
                 .buffer_size
@@ -818,7 +1025,7 @@ impl<'a, B: RBlob> ViewReplay<'a, B> {
                 .checked_add(read as u64)
                 .ok_or(Error::OffsetOverflow)?;
             self.buf.append(buf.freeze());
-            if self.offset == blob_size {
+            if self.offset == end {
                 self.exhausted = true;
             }
         }
@@ -853,8 +1060,17 @@ impl<B: RBlob> bytes::Buf for ViewReplay<'_, B> {
 
 impl<'a, B: RBlob> Blobs<'a, B> {
     /// Index of the newest blob (the tail).
-    pub(super) fn tail_blob_index(&self) -> u64 {
-        self.oldest_blob_index + self.sealed.as_slice().len() as u64
+    pub(super) const fn tail_blob_index(&self) -> u64 {
+        self.tail_blob_index
+    }
+
+    /// Return an immutable view of blob `blob`, if retained. The view is a sealed blob, or the
+    /// bytes of a writable tail already written to storage.
+    pub(super) fn immutable(&self, blob: u64) -> Option<Sealed<B>> {
+        Some(match self.get(blob)? {
+            Blob::Writer(writer) => writer.written(),
+            Blob::Sealed(sealed) => sealed,
+        })
     }
 
     /// Resolve a blob, if retained.
@@ -862,11 +1078,7 @@ impl<'a, B: RBlob> Blobs<'a, B> {
         if blob == self.tail_blob_index() {
             return Some(self.tail.clone());
         }
-        self.sealed
-            .as_slice()
-            .get(blob.checked_sub(self.oldest_blob_index)? as usize)
-            .cloned()
-            .map(Blob::Sealed)
+        self.sealed.get(blob).cloned().map(Blob::Sealed)
     }
 }
 
@@ -914,6 +1126,156 @@ mod tests {
         }
     }
 
+    /// A sealed view of `len` bytes, read through `cache`, whose pages are 64 bytes.
+    async fn sealed_view(
+        context: &deterministic::Context,
+        name: &[u8],
+        len: usize,
+        cache: &CacheRef,
+    ) -> Sealed<<deterministic::Context as commonware_runtime::Storage>::Blob> {
+        let (blob, size) = context.open("budget", name).await.unwrap();
+        let writer = Writer::new(blob, size, 1024, cache.clone()).await.unwrap();
+        let (writer, _) = writer.append(&vec![7u8; len]).await.unwrap();
+        writer.seal().await.unwrap().0
+    }
+
+    /// A 50-page cache whose Main holds 45 pages, giving each prefetch a budget of 22.
+    fn budget_cache() -> CacheRef {
+        CacheRef::new(NZU16!(64), NZUsize!(50))
+    }
+
+    const PAGE: u64 = 64;
+
+    #[test]
+    fn snapshots_share_untouched_blobs_across_rollover_and_prune() {
+        deterministic::Runner::default().start(|context| async move {
+            // Keep a sealed blob well away from both the prune and the rollover.
+            let partition =
+                Partition::new(context, "shared".into(), budget_cache(), NZUsize!(1024));
+            let mut journal = Writable::recover(partition, BTreeMap::new(), 0)
+                .await
+                .unwrap();
+            let blobs = 64;
+            for _ in 0..blobs {
+                assert_eq!(journal.try_append(&[7]), Some(0));
+                journal = journal.seal_tail().await.unwrap();
+            }
+
+            // Keep all three generations live. The middle handle must stay in place.
+            let (mut journal, before) = journal.snapshot().await.unwrap();
+            assert_eq!(journal.try_append(&[8]), Some(0));
+            let journal = journal.seal_tail().await.unwrap();
+            let (journal, rolled) = journal.snapshot().await.unwrap();
+            let journal = journal.prune(1).await.unwrap();
+            let (_, pruned) = journal.snapshot().await.unwrap();
+            let middle = blobs / 2;
+            let handle = before.sealed.get(middle).unwrap();
+            assert!(std::ptr::eq(handle, rolled.sealed.get(middle).unwrap()));
+            assert!(std::ptr::eq(handle, pruned.sealed.get(middle).unwrap()));
+
+            // The snapshots still have distinct bounds and tails.
+            assert!(pruned.get(0).is_none());
+            assert_eq!(
+                before.get(0).unwrap().read_at(0, 1).await.unwrap().chunk(),
+                &[7]
+            );
+            assert_eq!(before.get(before.tail_blob_index()).unwrap().size(), 0);
+            assert_eq!(rolled.get(before.tail_blob_index()).unwrap().size(), 1);
+        });
+    }
+
+    #[test]
+    fn test_budget_counts_each_page_once_and_stops_at_the_first_misfit() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = budget_cache();
+            let view = sealed_view(&context, b"a", 40 * PAGE as usize, &cache).await;
+            let mut budget = Budget::default();
+
+            // Two ranges on one page cost one page, and 20 more fit, leaving one. A two-page range
+            // then does not fit, and every later range is skipped even when it would fit.
+            let ranges = [
+                (0, 10),
+                (10, 10),
+                (PAGE, 20 * PAGE),
+                (21 * PAGE, 2 * PAGE),
+                (30 * PAGE, 10),
+            ];
+            let admitted = budget.admit(&view, ranges);
+            assert_eq!(admitted, ranges[..3]);
+            assert_eq!(budget.state.as_ref().unwrap().remaining, 1);
+            assert_eq!(budget.skipped, 3);
+            assert!(budget.admit(&view, [(39 * PAGE, 10)]).is_empty());
+        });
+    }
+
+    #[test]
+    fn test_budget_counts_a_skipped_page_once() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = budget_cache();
+            let view = sealed_view(&context, b"b", 40 * PAGE as usize, &cache).await;
+            let mut budget = Budget::default();
+
+            // Exhaust the budget, then offer eight ranges on the next page.
+            assert_eq!(budget.admit(&view, [(0, 22 * PAGE)]).len(), 1);
+            let ranges = (0..8).map(|i| (22 * PAGE + 8 * i, 8));
+            assert!(budget.admit(&view, ranges).is_empty());
+            assert_eq!(budget.skipped, 1);
+        });
+    }
+
+    #[test]
+    fn test_budget_does_not_charge_a_partial_last_page() {
+        deterministic::Runner::default().start(|context| async move {
+            // Three full pages and a 30-byte partial page, which is held in memory.
+            let cache = budget_cache();
+            let view = sealed_view(&context, b"c", 3 * PAGE as usize + 30, &cache).await;
+            let mut budget = Budget::default();
+
+            // A range inside the partial page costs nothing and warms nothing, and one ending in
+            // it is charged only for its full pages.
+            assert!(budget.admit(&view, [(3 * PAGE + 4, 20)]).is_empty());
+            assert_eq!(budget.state.as_ref().unwrap().remaining, 22);
+            assert_eq!(budget.admit(&view, [(2 * PAGE, PAGE + 30)]).len(), 1);
+            assert_eq!(budget.state.as_ref().unwrap().remaining, 21);
+            assert_eq!(budget.skipped, 0);
+        });
+    }
+
+    #[test]
+    fn test_budget_share_spans_calls() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = budget_cache();
+            let first = sealed_view(&context, b"d", 40 * PAGE as usize, &cache).await;
+            let second = sealed_view(&context, b"e", 40 * PAGE as usize, &cache).await;
+            let mut budget = Budget::default();
+
+            // Half of the 22 pages are set aside once. The first blob spends 8 of them, so 5 pages
+            // of the second blob do not fit in the 3 left, and the share skips its later ranges
+            // in later calls too.
+            let mut share = budget.reserve(&first, 2);
+            assert_eq!(
+                budget
+                    .admit_within(&first, [(0, 8 * PAGE)], &mut share)
+                    .len(),
+                1
+            );
+            assert!(
+                budget
+                    .admit_within(&second, [(0, 5 * PAGE)], &mut share)
+                    .is_empty()
+            );
+            assert!(
+                budget
+                    .admit_within(&second, [(10 * PAGE, 10)], &mut share)
+                    .is_empty()
+            );
+
+            // The rest of the budget stays available outside the share.
+            assert_eq!(budget.admit(&first, [(8 * PAGE, 14 * PAGE)]).len(), 1);
+            assert_eq!(budget.state.as_ref().unwrap().remaining, 0);
+        });
+    }
+
     fn assert_insufficient_length(result: Result<(IoBufMut, usize), Error>) {
         assert!(matches!(
             result,
@@ -946,7 +1308,7 @@ mod tests {
             let (_, snapshot) = writer.snapshot().await.unwrap();
             let source = Blob::Sealed(snapshot);
             let mut replay = source
-                .replay_from(0, NZUsize!(128), ReadOptions::default())
+                .replay_range(0..u64::MAX, NZUsize!(128), ReadOptions::default())
                 .unwrap();
 
             // A payload ending exactly at a page boundary is copied from one page.
@@ -996,7 +1358,7 @@ mod tests {
                 (Blob::Sealed(snapshot), 0, true),
             ] {
                 let mut replay = source
-                    .replay_from(offset, NZUsize!(12), ReadOptions::default())
+                    .replay_range(offset..u64::MAX, NZUsize!(12), ReadOptions::default())
                     .unwrap();
                 assert!(replay.ensure(12).await.unwrap());
                 let first_range = replay.chunk().as_ptr_range();
@@ -1021,6 +1383,49 @@ mod tests {
         });
     }
 
+    /// A replay of a byte range yields the range's bytes and no more, through a live view of a
+    /// writer and through a paged replay alike. A range that extends past the blob ends with it.
+    #[test]
+    fn test_replay_range_ends_with_its_range() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cache = CacheRef::new(NZU16!(64), NZUsize!(3));
+            let (blob, size) = context.open("replay-range", b"blob").await.unwrap();
+            let writer = Writer::new(blob, size, 128, cache.clone()).await.unwrap();
+            let (writer, _) = writer.append(b"abcdefghijklmnopqrstuvwx").await.unwrap();
+            let (writer, snapshot) = writer.snapshot().await.unwrap();
+
+            // A writer holding an unwritten full page is replayed through a live view. Its
+            // page of filler precedes the same bytes.
+            let (blob, size) = context.open("replay-range", b"pending").await.unwrap();
+            let pending = Writer::new(blob, size, 128, cache).await.unwrap();
+            let (pending, _) = pending.append(&[0; 40]).await.unwrap();
+            let (pending, _) = pending.append(b"abcdefghijklmnopqrstuvwx").await.unwrap();
+            assert!(pending.try_snapshot().is_none());
+
+            for (source, offset) in [
+                (Blob::Writer(&pending), 40),
+                (Blob::Writer(&writer), 0),
+                (Blob::Sealed(snapshot), 0),
+            ] {
+                for (range, expected) in [(0..2, "ab"), (2..10, "cdefghij"), (20..100, "uvwx")] {
+                    // The replay buffer has room for more than the range holds, and a request
+                    // for one byte more than that finds exactly the range's bytes.
+                    let bytes = offset + range.start..offset + range.end;
+                    let mut replay = source
+                        .clone()
+                        .replay_range(bytes, NZUsize!(12), ReadOptions::default())
+                        .unwrap();
+                    assert!(!replay.ensure(expected.len() + 1).await.unwrap());
+                    assert!(replay.is_exhausted());
+                    assert_eq!(replay.remaining(), expected.len());
+                    let yielded = replay.copy_to_bytes(expected.len());
+                    assert_eq!(yielded.as_ref(), expected.as_bytes());
+                }
+            }
+        });
+    }
+
     /// A writer-view replay decodes an `IoBuf` item as a view of its read buffer when the frame
     /// lies within one read, and as one native copy when it spans reads; either way the item ends
     /// up as the sole owner of native storage.
@@ -1039,7 +1444,7 @@ mod tests {
 
             for (buffer_size, contiguous) in [(64, true), (4, false)] {
                 let mut replay = Blob::Writer(&pending)
-                    .replay_from(64, NZUsize!(buffer_size), ReadOptions::default())
+                    .replay_range(64..u64::MAX, NZUsize!(buffer_size), ReadOptions::default())
                     .unwrap();
                 assert!(replay.ensure(1).await.unwrap());
                 let (len, _) = replay.read_length().unwrap();
@@ -1096,7 +1501,7 @@ mod tests {
                 ] {
                     let mut replay = source
                         .clone()
-                        .replay_from(offset, NZUsize!(12), ReadOptions::default())
+                        .replay_range(offset..u64::MAX, NZUsize!(12), ReadOptions::default())
                         .unwrap();
                     let mut retained = Vec::new();
                     for _ in &items {
@@ -1123,7 +1528,11 @@ mod tests {
                         for case in 0..3 {
                             let mut replay = source
                                 .clone()
-                                .replay_from(offset, NZUsize!(12), ReadOptions::default())
+                                .replay_range(
+                                    offset..u64::MAX,
+                                    NZUsize!(12),
+                                    ReadOptions::default(),
+                                )
                                 .unwrap();
                             assert!(replay.ensure(12).await.unwrap());
                             let (len, _) = replay.read_length().unwrap();

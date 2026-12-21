@@ -1,235 +1,298 @@
+//! The actor polls acquisition and speculative execution alongside its other work.
+//!
+//! Each request keeps its path to known state as finalization advances. It processes one block at a
+//! time and checks for conflicts before using a shared result.
+//!
+//! A proposal builds in a supervised child task once its parent is ready. Finalization can proceed
+//! alongside independent requests. It waits for its own block's processing and any storage calls
+//! that hold a read guard.
+
+use super::mailbox::{AncestrySlot, Proposal, ProposalRequest, Verification};
 use crate::stateful::{
-    Application,
-    actor::{
-        BlockDigest,
-        core::mailbox::{Verification, WeakAncestry},
-        processor::{Disposition, VerificationProgress, Verifier},
-    },
+    Application, Input,
+    actor::processor::{Next, PrepareBatchesError, Prepared, Verifier},
 };
-use commonware_consensus::marshal::{
-    ancestry::BlockProvider,
+use commonware_consensus::simplex::marshal::{
+    ancestry::{BlockProvider, BoxedAncestry},
     core::{Mailbox as MarshalMailbox, Variant},
 };
 use commonware_macros::select;
-use commonware_runtime::{Clock, Supervisor};
-use commonware_utils::{channel::oneshot, futures::Pool};
+use commonware_parallel::Strategy;
+use commonware_runtime::{Clock, Spawner};
+use commonware_utils::{Array, futures::Pool};
 use futures::FutureExt as _;
-use std::{collections::BTreeMap, future::Future};
+use std::{
+    future::{Future, poll_fn},
+    sync::Weak,
+    task::{Context, Poll},
+};
 use tracing::{Instrument as _, Span, info_span};
 
-/// A caller-scoped verification request that can be deferred or restarted.
-///
-/// Restarting a request reuses its caller's ancestry without taking ownership of it.
-pub(super) struct Request<E, A>
+/// A queued verification holds a weak reference to its caller's cursor.
+pub(super) struct VerificationRequest<E, A>
 where
     A: Application<E>,
 {
-    pub(super) span: Span,
-    pub(super) context: (E, A::Context),
-    pub(super) ancestry: WeakAncestry<A::Block>,
+    pub(super) ancestry: Weak<AncestrySlot<A::Block>>,
     pub(super) verification: Verification,
 }
 
-enum JobResult<E, A>
+/// A verification or a proposal recovering its parent before it builds.
+pub(super) enum Request<E, A>
 where
     A: Application<E>,
 {
-    Finished {
-        id: u64,
-        request: Request<E, A>,
-        valid: Option<bool>,
-    },
-    Invalidated {
-        id: u64,
-        request: Request<E, A>,
-    },
+    Verify(Verification),
+    Recover(ProposalRequest<E, A>),
 }
 
-impl<E, A> JobResult<E, A>
+impl<E, A> Request<E, A>
 where
     A: Application<E>,
 {
-    const fn id(&self) -> u64 {
+    /// Returns whether the caller has dropped its response channel.
+    fn is_cancelled(&self) -> bool {
         match self {
-            Self::Finished { id, .. } | Self::Invalidated { id, .. } => *id,
+            Self::Verify(request) => request.is_cancelled(),
+            Self::Recover(request) => request.proposal.is_cancelled(),
+        }
+    }
+
+    /// Resolves once the caller drops its response channel.
+    fn poll_cancelled(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match self {
+            Self::Verify(request) => request.poll_cancelled(cx),
+            Self::Recover(request) => request.proposal.poll_cancelled(cx),
+        }
+    }
+
+    /// Opens the span under which the request's blocks are processed.
+    fn process_span(&self) -> Span {
+        match self {
+            Self::Verify(request) => info_span!(parent: &request.span, "stateful.actor.verify"),
+            Self::Recover(request) => info_span!(parent: &request.span, "stateful.actor.recover"),
+        }
+    }
+
+    /// Reject a verification or decline a proposal.
+    fn reject(self) {
+        match self {
+            Self::Verify(request) => request.respond(false),
+            Self::Recover(request) => request.proposal.decline(),
         }
     }
 }
 
-struct JobControl<D: Copy> {
-    invalidation: Option<oneshot::Sender<()>>,
-    progress: VerificationProgress<D>,
-}
+/// A completed step returns the request and the work remaining on its acquired path.
+/// Cancellation and terminal builds leave no further work.
+type Completion<E, A> = Option<(
+    Request<E, A>,
+    Result<Prepared<<A as Application<E>>::Block>, PrepareBatchesError>,
+)>;
 
-/// Owns independently-polled verification requests and their cancellation handles.
-pub(super) struct Handler<E, A, V>
+/// Runs speculative requests concurrently, each through its phases.
+pub(super) struct Handler<E, A, V, T, N>
 where
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
-    marshal: MarshalMailbox<A::SigningScheme, V>,
-    jobs: Pool<'static, JobResult<E, A>>,
-    controls: BTreeMap<u64, JobControl<BlockDigest<A, E>>>,
-    next_id: u64,
+    /// Source of blocks for acquisition and for ancestry reads during execution.
+    marshal: MarshalMailbox<A::Verifier, V, N>,
+    /// Template for the application instance each execution step and each build runs on.
+    verifier: Verifier<E, A>,
+    /// Provider cloned into each build.
+    provider: A::Provider,
+    /// Computes the digest of each built block.
+    strategy: T,
+    /// Runtime context for acquisition, shared processing, and application tasks. Shared
+    /// processing may outlive any individual request, so it uses the actor's context.
+    context: E,
+    /// Every live request, in any phase.
+    jobs: Pool<'static, Completion<E, A>>,
 }
 
-impl<E, A, V> Handler<E, A, V>
+impl<E, A, V, T, N> Handler<E, A, V, T, N>
 where
-    E: Supervisor + Clock,
+    E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    N: Array,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
+    T: Strategy,
 {
-    pub(super) fn new(marshal: MarshalMailbox<A::SigningScheme, V>) -> Self {
+    pub(super) fn new(
+        marshal: MarshalMailbox<A::Verifier, V, N>,
+        verifier: Verifier<E, A>,
+        provider: A::Provider,
+        strategy: T,
+        context: E,
+    ) -> Self {
         Self {
             marshal,
+            verifier,
+            provider,
+            strategy,
+            context,
             jobs: Pool::default(),
-            controls: BTreeMap::new(),
-            next_id: 0,
         }
     }
 
-    /// Starts an attempt for `request` with `verifier`, or drops `request` if its caller has
-    /// cancelled.
-    pub(super) fn schedule(&mut self, mut verifier: Verifier<E, A>, mut request: Request<E, A>) {
-        let Some(ancestry) = request.ancestry.upgrade() else {
+    /// A queued verification owns no blocks until it gets a cursor from its caller.
+    pub(super) fn verify(&mut self, request: VerificationRequest<E, A>) {
+        if let Some(owner) = request.ancestry.upgrade() {
+            let ancestry = owner
+                .lock()
+                .take()
+                .expect("a verification must be admitted only once");
+            self.acquire(Request::Verify(request.verification), ancestry);
+        }
+    }
+
+    /// Move the cursor into acquisition. A new subscription may never yield the same block.
+    pub(super) fn acquire(&mut self, request: Request<E, A>, ancestry: BoxedAncestry<A::Block>) {
+        if request.is_cancelled() {
             return;
-        };
-
-        let id = self.next_id;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .expect("verification request ID overflowed");
-        let (invalidate, invalidated) = oneshot::channel();
-        let progress = VerificationProgress::default();
-        assert!(
-            self.controls
-                .insert(
-                    id,
-                    JobControl {
-                        invalidation: Some(invalidate),
-                        progress: progress.clone(),
-                    },
-                )
-                .is_none()
+        }
+        let phase = self.verifier.prepare(
+            self.context.child("acquire"),
+            self.marshal.clone(),
+            ancestry,
+            matches!(request, Request::Verify(_)),
         );
+        self.push(request, phase);
+    }
 
-        let marshal = self.marshal.clone();
-        let process = info_span!(parent: &request.span, "stateful.actor.verify");
+    /// Each holder cancels only its own wait for shared processing.
+    fn push(
+        &mut self,
+        mut request: Request<E, A>,
+        phase: impl Future<Output = Result<Prepared<A::Block>, PrepareBatchesError>> + Send + 'static,
+    ) {
+        let span = request.process_span();
         self.jobs.push(
             async move {
-                select! {
-                    _ = invalidated => JobResult::Invalidated { id, request },
-                    valid = verifier.run(
-                        &request.context.0,
-                        marshal,
-                        request.context.1.clone(),
-                        ancestry,
-                        &progress,
-                        &mut request.verification,
-                    ) => JobResult::Finished { id, request, valid },
-                }
+                let result = select! {
+                    _ = poll_fn(|cx| request.poll_cancelled(cx)) => return None,
+                    result = phase => result,
+                };
+                Some((request, result))
             }
-            .instrument(process),
+            .instrument(span),
         );
     }
 
+    /// Handle every step that can finish without waiting.
     pub(super) fn complete_ready(&mut self) {
-        while let Some(result) = self.jobs.next_completed().now_or_never() {
-            self.handle(result);
+        while let Some(completion) = self.jobs.next_completed().now_or_never() {
+            self.complete(completion);
         }
     }
 
+    /// Wait for one step, staying pending while there are no requests.
+    #[cfg(test)]
     pub(super) async fn complete_next(&mut self) {
-        let result = self.jobs.next_completed().await;
-        self.handle(result);
+        let completion = self.jobs.next_completed().await;
+        self.complete(completion);
     }
 
-    /// Awaits `operation` while continuing to complete verification attempts.
-    pub(super) async fn drive<T>(&mut self, operation: impl Future<Output = T>) -> T {
+    /// Surface the first failure without waiting on unfinished calls or cleanup.
+    pub(super) fn check_builds(&self) {
+        self.verifier.build_failure.check(&self.context);
+    }
+
+    /// Awaits `operation` while continuing to handle requests.
+    pub(super) async fn drive<O>(&mut self, operation: impl Future<Output = O>) -> O {
         futures::pin_mut!(operation);
         loop {
             select! {
+                _ = self.verifier.build_failure.ready.notified() => self.check_builds(),
                 output = &mut operation => break output,
-                _ = self.complete_next() => {},
+                completion = self.jobs.next_completed() => self.complete(completion),
             }
         }
     }
 
-    /// Stops every active attempt, waits for all of them to end, and returns the requests whose
-    /// callers are still waiting.
-    pub(super) async fn quiesce(&mut self) -> Vec<Request<E, A>> {
-        let (retry, reject) = self.quiesce_where(|_| Disposition::Retry).await;
-        assert!(reject.is_empty());
-        retry
-    }
-
-    /// Stops every attempt that `disposition` does not retain and waits for those attempts to end.
-    ///
-    /// Returns the stopped requests to retry (excluding cancelled callers) and the verifications to
-    /// reject. An attempt that finished before observing the stop is handled the same way, and its
-    /// verdict is discarded. Retained attempts keep running, and any that finish in the meantime
-    /// respond normally.
-    pub(super) async fn quiesce_where(
-        &mut self,
-        disposition: impl Fn(&VerificationProgress<BlockDigest<A, E>>) -> Disposition,
-    ) -> (Vec<Request<E, A>>, Vec<Verification>) {
-        let mut pending = BTreeMap::new();
-        for (&id, control) in &mut self.controls {
-            let disposition = disposition(&control.progress);
-            if disposition == Disposition::Retain {
-                continue;
-            }
-            assert!(control.invalidation.take().is_some());
-            assert!(pending.insert(id, disposition).is_none());
-        }
-
-        let mut retry = Vec::with_capacity(pending.len());
-        let mut reject = Vec::with_capacity(pending.len());
-        while !pending.is_empty() {
-            let result = self.jobs.next_completed().await;
-            let id = result.id();
-            let Some(disposition) = pending.remove(&id) else {
-                self.handle(result);
-                continue;
-            };
-            let control = self
-                .controls
-                .remove(&id)
-                .expect("completed verification must have an invalidation handle");
-            assert!(control.invalidation.is_none());
-            let request = match result {
-                JobResult::Finished { request, .. } | JobResult::Invalidated { request, .. } => {
-                    request
-                }
-            };
-            match disposition {
-                Disposition::Retain => {
-                    unreachable!("retained verification cannot be invalidated")
-                }
-                Disposition::Retry => {
-                    if !request.verification.is_cancelled() {
-                        retry.push(request);
-                    }
-                }
-                Disposition::Reject => reject.push(request.verification),
-            }
-        }
-        (retry, reject)
-    }
-
-    fn handle(&mut self, result: JobResult<E, A>) {
-        let control = self
-            .controls
-            .remove(&result.id())
-            .expect("completed verification must have an invalidation handle");
-        assert!(control.invalidation.is_some());
-        let JobResult::Finished { request, valid, .. } = result else {
-            panic!("verification cannot finish through the actor loop after invalidation");
+    /// Advance a live request or report why it cannot proceed.
+    fn complete(&mut self, completion: Completion<E, A>) {
+        let Some((request, result)) = completion else {
+            return;
         };
-        if let Some(valid) = valid {
-            request.verification.respond(valid);
+        match result {
+            Ok(prepared) => self.advance(request, prepared),
+            Err(
+                PrepareBatchesError::Invalid
+                | PrepareBatchesError::Incomplete
+                | PrepareBatchesError::Stale,
+            ) => request.reject(),
+            Err(PrepareBatchesError::Closed) => {}
         }
+    }
+
+    /// Starts the request's next execution step. Once no step remains, answers a verification
+    /// and starts a proposal's build.
+    fn advance(&mut self, request: Request<E, A>, mut prepared: Prepared<A::Block>) {
+        if request.is_cancelled() {
+            return;
+        }
+
+        // Join shared processing before yielding. Otherwise the last other holder could cancel it
+        // before this request's first poll.
+        match self
+            .verifier
+            .next(&self.context, &self.marshal, &mut prepared)
+        {
+            Next::Process(ancestry) => {
+                let processing = self
+                    .verifier
+                    .process(self.context.child("process"), ancestry);
+                self.push(request, async move { processing.await.map(|()| prepared) });
+                return;
+            }
+            Next::CheckHistory(ancestry) => return self.acquire(request, ancestry),
+            Next::Complete => {}
+        }
+
+        // A verification accepts, and a recovered proposal builds on the ancestry it acquired.
+        let ancestry = prepared.finish(&self.context);
+        match request {
+            Request::Verify(request) => request.respond(true),
+            Request::Recover(request) => self.build(request, ancestry),
+        }
+    }
+
+    /// A build consumes its inputs and answers directly. It cannot restart.
+    fn build(&mut self, request: ProposalRequest<E, A>, ancestry: BoxedAncestry<A::Block>) {
+        let ProposalRequest {
+            span,
+            context,
+            upstream,
+            mut proposal,
+        } = request;
+        let span = match &proposal {
+            Proposal::Prepare(_) => info_span!(parent: &span, "stateful.actor.prepare"),
+            Proposal::Propose(_) => info_span!(parent: &span, "stateful.actor.propose"),
+        };
+        let input = Input {
+            upstream,
+            provider: self.provider.clone(),
+        };
+        let verifier = self.verifier.clone();
+        let actor = self.context.child("build");
+        let strategy = self.strategy.clone();
+        self.jobs.push(
+            async move {
+                match verifier
+                    .build(actor, strategy, context, ancestry, input, &mut proposal)
+                    .await
+                {
+                    Ok(built) => proposal.respond(built),
+                    Err(PrepareBatchesError::Closed) => {}
+                    Err(_) => proposal.decline(),
+                }
+                None
+            }
+            .instrument(span),
+        );
     }
 }

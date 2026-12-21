@@ -18,7 +18,7 @@ use commonware_runtime::Metrics;
 
 mod storage;
 
-commonware_macros::stability_mod!(ALPHA, pub mod immutable);
+pub mod immutable;
 pub mod ordered;
 pub mod partitioned;
 pub mod unordered;
@@ -37,7 +37,7 @@ pub mod unordered;
 /// # Usage
 ///
 /// - Must call `next()` before `update()`, `insert()`, or `delete()` to establish a valid position.
-/// - Once `next()` returns `None`, only `insert()` can be called.
+/// - After `next()` returns `None`, `insert()` can append values but cannot restart iteration.
 /// - The cursor mutates the chain of values in place. If the sole element is deleted, dropping the
 ///   cursor removes the map entry.
 ///
@@ -58,7 +58,8 @@ pub trait Cursor: Send + Sync {
     /// exhausted. It is safe to call `next()` even after it returns `None`.
     fn next(&mut self) -> Option<&Self::Value>;
 
-    /// Inserts a new value at the current position.
+    /// Inserts a value immediately after the current one. After `next()` returns `None`,
+    /// appends the value to the end of the chain.
     fn insert(&mut self, value: Self::Value);
 
     /// Deletes the current value, adjusting the chain structure.
@@ -122,21 +123,28 @@ pub trait Unordered: Send + Sync {
     where
         Self: 'a;
 
+    /// Whether looking keys up in a batch ahead of mutating them makes the mutations cheaper: the
+    /// lookups' cache misses overlap, and each mutation then finds its lines cached.
+    /// Implementations whose lookup repeats most of the work of the mutation that follows set
+    /// this to `false`, since probing them ahead adds work rather than overlapping misses.
+    const LOOKUP_WARMS_UPDATE: bool = true;
+
     /// Returns an iterator over all values associated with a translated key.
     ///
     /// The iteration order is implementation-defined.
     fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a Self::Value> + Send + 'a;
 
-    /// Visits every value associated with each key, calling `visit(key_idx, value)`.
+    /// Visits every value associated with each key, calling `visit(key_idx, value)` with the key's
+    /// position in `keys`.
     ///
     /// Probe order is implementation-defined: implementations may reorder probes for locality,
     /// so visits are identified by `key_idx` rather than issued in input order.
     fn get_many<'a, K: AsRef<[u8]>>(
         &'a self,
-        keys: &[K],
+        keys: impl IntoIterator<Item = K>,
         mut visit: impl FnMut(usize, &'a Self::Value),
     ) {
-        for (key_idx, key) in keys.iter().enumerate() {
+        for (key_idx, key) in keys.into_iter().enumerate() {
             for value in self.get(key.as_ref()) {
                 visit(key_idx, value);
             }
@@ -253,7 +261,7 @@ mod tests {
         index::partitioned::{
             ordered::Index as PartitionedOrdered, unordered::Index as PartitionedUnordered,
         },
-        translator::{EightCap, OneCap, TwoCap},
+        translator::{EightCap, OneCap, OrderedTranslator, TwoCap},
     };
     use commonware_macros::test_traced;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
@@ -261,9 +269,64 @@ mod tests {
     use rand::RngExt as _;
     use std::{
         collections::{HashMap, HashSet},
+        hash::{BuildHasher, DefaultHasher},
         sync::Arc,
         thread,
     };
+
+    /// Check that loading entries into an empty `I` leaves it as inserting them one at a time
+    /// would, whether or not their keys ascend and whether or not their translated keys collide.
+    pub(super) fn check_load_matches_inserts<I>(context: deterministic::Context)
+    where
+        I: Factory<Translator = OneCap, Value = u64> + partitioned::PartitionRange<Value = u64>,
+    {
+        let cases: [&[(&[u8], u64)]; 3] = [
+            &[
+                (&[0x00], 7),
+                (&[0x01], 1),
+                (&[0x01, 0xAA], 2),
+                (&[0x01, 0xBB], 6),
+                (&[0x02], 3),
+                (&[0x04], 4),
+            ],
+            &[
+                (&[0x03], 1),
+                (&[0x01], 2),
+                (&[0x03, 0xAA], 3),
+                (&[0x02], 4),
+                (&[0x01, 0xBB], 5),
+            ],
+            &[],
+        ];
+        for (case, entries) in cases.into_iter().enumerate() {
+            let mut loaded = I::new(context.child("loaded").with_attribute("case", case), OneCap);
+            let mut inserted = I::new(
+                context.child("inserted").with_attribute("case", case),
+                OneCap,
+            );
+            loaded.load(entries.iter().copied());
+            for &(key, value) in entries {
+                inserted.insert(key, value);
+            }
+            assert_eq!(loaded.keys(), inserted.keys(), "case {case}");
+            assert_eq!(loaded.items(), inserted.items(), "case {case}");
+            for &(key, _) in entries {
+                assert_eq!(values(&loaded, key), values(&inserted, key), "case {case}");
+            }
+        }
+    }
+
+    /// Load entries into an `I` twice, which must panic since the second load's target is not
+    /// empty.
+    pub(super) fn load_twice<I>(context: deterministic::Context)
+    where
+        I: Factory<Translator = OneCap, Value = u64> + partitioned::PartitionRange<Value = u64>,
+    {
+        let mut index = I::new(context, OneCap);
+        let entries: [(&[u8], u64); 1] = [(&[0x01], 1)];
+        index.load(entries.into_iter());
+        index.load(entries.into_iter());
+    }
 
     fn values<I: Unordered<Value = u64>>(index: &I, key: &[u8]) -> Vec<u64> {
         index.get(key).copied().collect()
@@ -341,29 +404,48 @@ mod tests {
         PartitionedOrdered::new(context, OneCap)
     }
 
-    /// A partitioned ordered index with a tiny spill threshold, so partitions convert to the
-    /// spilled `BTreeMap` representation almost immediately. Routing the generic battery through
-    /// this fixture re-validates every behavior against the spilled cursor / nav / value paths.
-    fn new_partitioned_ordered_spilling(
-        context: deterministic::Context,
-    ) -> PartitionedOrdered<OneCap, u64, 1> {
-        PartitionedOrdered::with_threshold(context, OneCap, 2)
+    /// Preserve [OneCap]'s order and collisions with wide keys so that even a
+    /// small input exercises the tree's normal split and merge paths.
+    #[derive(Clone)]
+    pub(super) struct WideOneCap<const N: usize>;
+
+    impl<const N: usize> BuildHasher for WideOneCap<N> {
+        type Hasher = DefaultHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            DefaultHasher::new()
+        }
     }
 
-    /// Run the generic index battery against the spilling fixture, so the spilled-partition
-    /// representation is exercised by the same assertions as the inline (SoA) representation.
+    impl<const N: usize> Translator for WideOneCap<N> {
+        type Key = [u8; N];
+
+        fn transform(&self, key: &[u8]) -> Self::Key {
+            [OneCap.transform(key); N]
+        }
+    }
+
+    impl<const N: usize> OrderedTranslator for WideOneCap<N> {}
+
+    /// Run the generic checks with two slots per leaf to exercise splits on small inputs.
+    pub(super) fn new_partitioned_ordered_split(
+        context: deterministic::Context,
+    ) -> PartitionedOrdered<WideOneCap<512>, u64, 1> {
+        PartitionedOrdered::new(context, WideOneCap)
+    }
+
     #[test_traced]
-    fn test_partitioned_ordered_spilling() {
+    fn test_partitioned_ordered_split() {
         let runner = deterministic::Runner::default();
         runner.start(|mut context| async move {
-            macro_rules! spilled {
+            macro_rules! split {
                 ($($h:ident),+ $(,)?) => {$(
-                    $h(&mut new_partitioned_ordered_spilling(
-                        context.child(concat!("spill_", stringify!($h))),
+                    $h(&mut new_partitioned_ordered_split(
+                        context.child(concat!("split_", stringify!($h))),
                     ));
                 )+};
             }
-            spilled!(
+            split!(
                 run_index_basic,
                 run_index_get_many,
                 run_index_cursor_find,
@@ -397,14 +479,10 @@ mod tests {
                 run_index_large_collision_chain,
             );
 
-            let mut index = new_partitioned_ordered_spilling(context.child("spill_many_keys"));
+            let mut index = new_partitioned_ordered_split(context.child("split_many_keys"));
             run_index_many_keys(&mut index, |bytes| context.fill(bytes));
 
-            // Make sure that the final test in this suite actually exercises spilling.
-            assert!(
-                index.spilled_count() > 0,
-                "routing battery should exercise the spilled representation"
-            );
+            assert!(index.split_partitions() > 0);
         });
     }
 
@@ -538,7 +616,9 @@ mod tests {
         // keys produce no visits, and duplicate input keys are visited once per slot.
         let keys: Vec<&[u8]> = vec![b"zz", b"missing", b"ab", b"zz"];
         let mut visits: Vec<Vec<u64>> = vec![Vec::new(); keys.len()];
-        index.get_many(&keys, |key_idx, value| visits[key_idx].push(*value));
+        index.get_many(keys.iter().copied(), |key_idx, value| {
+            visits[key_idx].push(*value)
+        });
         visits[2].sort_unstable();
         assert_eq!(visits[0], vec![4]);
         assert!(visits[1].is_empty());
@@ -546,7 +626,7 @@ mod tests {
         assert_eq!(visits[3], vec![4]);
 
         // Empty input visits nothing.
-        index.get_many::<&[u8]>(&[], |_, _| panic!("no visits expected"));
+        index.get_many::<&[u8]>([], |_, _| panic!("no visits expected"));
     }
 
     #[test_traced]

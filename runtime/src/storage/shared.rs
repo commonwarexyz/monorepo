@@ -1,6 +1,10 @@
 //! Lifecycle checks shared by the filesystem storage backends.
 
-use crate::{Blob as _, Error, ReadOptions, WriteOptions, buffer::Write, storage::Pending};
+use crate::{
+    Blob as _, BlobVersion, Error, ReadOptions, WriteOptions,
+    buffer::Write,
+    storage::{Header, Pending},
+};
 use commonware_utils::{NZUsize, channel::oneshot};
 use futures::FutureExt as _;
 use std::sync::{Arc, mpsc};
@@ -69,6 +73,46 @@ pub(crate) async fn check_failed_creation<S: crate::Storage>(storage: &S, pendin
         completions,
         "failed creation must not leave debt"
     );
+}
+
+/// A creation that fails while replacing a torn header leaves a blob the next open recreates.
+///
+/// The torn header carries an older blob version, so its bytes differ from the replacement's.
+/// Bytes of the two creations must never combine into a header that is neither valid nor an
+/// interrupted creation.
+pub(crate) async fn check_failed_creation_over_torn_header<S: crate::Storage>(
+    storage: &S,
+    pending: &Pending,
+) {
+    let partition = "torn_header_replacement";
+    let name = b"blob";
+    let (old, new) = (BlobVersion::new(1), BlobVersion::new(2));
+
+    // Stop the first creation after its checksum, leaving every byte that identifies the old
+    // blob version.
+    *pending.test.fail_creation_after.lock() = Some(Header::PARSE_LEN);
+    assert!(matches!(
+        storage.open_versioned(partition, name, old..=old).await,
+        Err(Error::Closed)
+    ));
+
+    // The replacement stamps the new version. Stop it after its prelude, before any byte of its
+    // checksum.
+    *pending.test.fail_creation_after.lock() = Some(Header::PRELUDE_SIZE);
+    assert!(matches!(
+        storage.open_versioned(partition, name, old..=new).await,
+        Err(Error::Closed)
+    ));
+
+    // The next open creates an empty blob with the new version.
+    let (blob, size, version) = storage
+        .open_versioned(partition, name, old..=new)
+        .await
+        .unwrap();
+    assert_eq!(size, 0);
+    assert_eq!(version, new);
+    drop(blob);
+    storage.remove(partition, None).await.unwrap();
 }
 
 /// Unlinking a dirty blob keeps its handles readable and leaves nothing to flush.
@@ -140,11 +184,45 @@ pub(crate) async fn check_orphaned_write<S: crate::Storage>(storage: &S) {
     storage.remove("orphaned_write", None).await.unwrap();
 }
 
+/// A resize whose future was dropped lands before the next open reports the blob's length
+/// or exposes its bytes, whether it shrinks or grows the blob.
+pub(crate) async fn check_orphaned_resize<S: crate::Storage>(storage: &S) {
+    for (len, expected) in [(3, &b"orp"[..]), (10, &b"orphaned\0\0"[..])] {
+        let (blob, _) = storage.open("orphaned_resize", b"blob").await.unwrap();
+        blob.write_at(0, b"orphaned", WriteOptions::default())
+            .await
+            .unwrap();
+
+        // Poll once to submit the resize before abandoning its future and final handle.
+        let mut resize = Box::pin(blob.resize(len));
+        let _ = futures::poll!(resize.as_mut());
+        drop(resize);
+        drop(blob);
+
+        let (blob, size) = storage.open("orphaned_resize", b"blob").await.unwrap();
+        assert_eq!(size, len);
+        let read = blob
+            .read_at(0, expected.len(), ReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(read.coalesce().as_ref(), expected);
+        drop(blob);
+        storage.remove("orphaned_resize", None).await.unwrap();
+    }
+}
+
 /// Successful `SYNC` writes leave nothing for a reopen to flush.
 ///
 /// Mixing plain and durable writes must retain any debt the backend's write barrier
 /// did not cover, regardless of the order of those writes.
-pub(crate) async fn check_sync_writes<S: crate::Storage>(storage: &S, pending: &Pending) {
+///
+/// `range_only` states whether the backend credits a `SYNC` write with only its own range, as
+/// after a fused `RWF_DSYNC` write, rather than with the whole file.
+pub(crate) async fn check_sync_writes<S: crate::Storage>(
+    storage: &S,
+    pending: &Pending,
+    range_only: bool,
+) {
     // The cache hint must not change durability or require a flush on reopen.
     for (case, options) in [
         WriteOptions::SYNC,
@@ -201,9 +279,9 @@ pub(crate) async fn check_sync_writes<S: crate::Storage>(storage: &S, pending: &
         );
         drop(blob);
 
-        // Linux's per-write sync covers only the durable write's range. Other
-        // platforms use a full-file sync, which also covers an earlier plain write.
-        let needs_flush = !plain_first || cfg!(target_os = "linux");
+        // The backend never credits the plain write after a range-only barrier. After a
+        // whole-file sync it credits an earlier plain write, never a later one.
+        let needs_flush = !plain_first || range_only;
         assert_eq!(
             pending.completions() - before,
             u64::from(needs_flush),
@@ -212,7 +290,8 @@ pub(crate) async fn check_sync_writes<S: crate::Storage>(storage: &S, pending: &
     }
 }
 
-/// Reopening a replacement flushes its debt while another partition remains usable.
+/// Reopening a replacement flushes its debt while its own partition and another one remain
+/// usable.
 ///
 /// Covers name and partition removal while the old handle remains readable. The
 /// replacement's reopen must not return before its own flush completes.
@@ -271,13 +350,14 @@ pub(crate) async fn check_recreate_reopen<S: crate::Storage>(storage: &S, pendin
             "reopen exposed the replacement before its flush"
         );
 
-        // Waiting for this flush must leave the namespace lock available to unrelated
-        // scans and opens.
+        // Waiting for this flush must not hold up a scan of the same partition, or scans and
+        // opens of another one.
         let clean_progress = async {
+            let replaced = storage.scan(partition).await?;
             let names = storage.scan("independent").await?;
             let (blob, len) = storage.open("independent", b"ready").await?;
             drop(blob);
-            Ok::<_, Error>((names, len))
+            Ok::<_, Error>((replaced, names, len))
         }
         .await;
 
@@ -299,7 +379,8 @@ pub(crate) async fn check_recreate_reopen<S: crate::Storage>(storage: &S, pendin
             1,
             "the replacement's debt is flushed once"
         );
-        let (names, len) = clean_progress.unwrap();
+        let (replaced, names, len) = clean_progress.unwrap();
+        assert_eq!(replaced, vec![name.to_vec()]);
         assert_eq!(names, vec![b"ready".to_vec()]);
         assert_eq!(len, 0);
     }
@@ -340,4 +421,128 @@ pub(crate) async fn check_recreate_clean<S: crate::Storage>(storage: &S, pending
             "the removed open recorded debt for its replacement"
         );
     }
+}
+
+/// Reads, writes, resizes, and syncs keep the kernel's error code, and short reads report
+/// insufficient length.
+///
+/// Plain writes that fail record no durability failure. A failed durable write (fused or
+/// multi-batch data phase) keeps its errno and poisons later durability operations. A failed
+/// trailing sync is named like `sync` and poisons later durability operations.
+///
+/// `open` wraps a descriptor as a blob named after its second argument, and `durability` reports
+/// whether a blob is dirty and its retained failure. Linux devices supply the failures: `/dev/full`
+/// rejects writes with `ENOSPC`, and `/dev/null` accepts writes but rejects syncs with `EINVAL`.
+#[cfg(target_os = "linux")]
+pub(crate) async fn check_kernel_errors<B: crate::Blob>(
+    path: &std::path::Path,
+    batch: usize,
+    open: impl Fn(std::fs::File, &[u8]) -> B,
+    durability: impl Fn(&B) -> (bool, Option<Error>),
+) {
+    let options = std::fs::File::options;
+    std::fs::write(path, b"abc").unwrap();
+    let write_only = open(options().write(true).open(path).unwrap(), b"write");
+    let read_only = open(options().read(true).open(path).unwrap(), b"read");
+    let full = open(options().write(true).open("/dev/full").unwrap(), b"full");
+    let multi_full = open(
+        options().write(true).open("/dev/full").unwrap(),
+        b"multi_full",
+    );
+    let multi_read_only = open(options().read(true).open(path).unwrap(), b"multi_read_only");
+    let null = open(
+        options().read(true).write(true).open("/dev/null").unwrap(),
+        b"null",
+    );
+    let batches = || {
+        (0..=batch)
+            .map(|_| crate::IoBuf::from(b"x"))
+            .collect::<crate::IoBufs>()
+    };
+    let io = |result: Result<(), Error>, code| {
+        assert!(
+            matches!(&result, Err(Error::Io(error)) if error.raw_os_error() == Some(code)),
+            "expected I/O error {code}: {result:?}"
+        );
+    };
+    let sync_failed = |result: Result<(), Error>, code| {
+        assert!(
+            matches!(&result, Err(Error::BlobSyncFailed(_, _, error))
+                if error.raw_os_error() == Some(code)),
+            "expected sync failure {code}: {result:?}"
+        );
+    };
+
+    // Reads keep the kernel's error code, and a short read reaches the end of the file.
+    let read = write_only.read_at(0, 1, ReadOptions::default()).await;
+    io(read.map(drop), libc::EBADF);
+    let bytes = read_only
+        .read_at(1, 2, ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(bytes.coalesce().as_ref(), b"bc");
+    for (blob, offset) in [(&read_only, 2), (&null, 0)] {
+        assert!(matches!(
+            blob.read_at(offset, 2, ReadOptions::default()).await,
+            Err(Error::BlobInsufficientLength)
+        ));
+    }
+
+    // Resizes keep the kernel's error code.
+    let result = read_only.resize(1).await;
+    assert!(
+        matches!(&result, Err(Error::BlobResizeFailed(_, _, error))
+            if error.raw_os_error() == Some(libc::EINVAL)),
+        "{result:?}"
+    );
+
+    // Plain writes keep the kernel's error code and record no durability failure.
+    io(
+        read_only.write_at(0, b"x", WriteOptions::default()).await,
+        libc::EBADF,
+    );
+    io(
+        full.write_at(0, b"x", WriteOptions::default()).await,
+        libc::ENOSPC,
+    );
+    assert!(durability(&read_only).1.is_none());
+    assert!(durability(&full).1.is_none());
+
+    // A failed fused SYNC write keeps its error code and poisons later syncs.
+    io(
+        read_only.write_at(0, b"x", WriteOptions::SYNC).await,
+        libc::EBADF,
+    );
+    assert!(matches!(durability(&read_only), (true, Some(_))));
+    sync_failed(read_only.sync().await, libc::EBADF);
+
+    // A failed multi-batch SYNC write data phase keeps its error code and poisons later syncs.
+    io(
+        multi_full.write_at(0, batches(), WriteOptions::SYNC).await,
+        libc::ENOSPC,
+    );
+    assert!(matches!(durability(&multi_full), (true, Some(_))));
+    sync_failed(multi_full.sync().await, libc::ENOSPC);
+    io(
+        multi_read_only
+            .write_at(0, batches(), WriteOptions::SYNC)
+            .await,
+        libc::EBADF,
+    );
+    assert!(matches!(durability(&multi_read_only), (true, Some(_))));
+    sync_failed(multi_read_only.sync().await, libc::EBADF);
+
+    // A multi-batch SYNC write whose trailing sync fails reports BlobSyncFailed and poisons.
+    sync_failed(
+        null.write_at(0, batches(), WriteOptions::SYNC).await,
+        libc::EINVAL,
+    );
+    let (dirty, failure) = durability(&null);
+    assert!(dirty);
+    sync_failed(failure.map_or(Ok(()), Err), libc::EINVAL);
+    sync_failed(null.sync().await, libc::EINVAL);
+    sync_failed(
+        null.write_at(0, b"x", WriteOptions::SYNC).await,
+        libc::EINVAL,
+    );
 }

@@ -1,12 +1,12 @@
 use crate::{Channel, authenticated::connection::Label};
-use commonware_cryptography::PublicKey;
 use commonware_runtime::telemetry::metrics::EncodeStruct;
+use commonware_utils::Array;
 use std::fmt;
 
 /// Per-peer label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Peer<P: PublicKey> {
-    pub peer: P,
+pub struct Peer<N: Array> {
+    pub peer: N,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -28,35 +28,35 @@ impl fmt::Display for MessageType {
 
 /// Per-peer, per-message-type label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Message<P: PublicKey> {
-    pub peer: P,
+pub struct Message<N: Array> {
+    pub peer: N,
     pub message: MessageType,
 }
 
-impl<P: PublicKey> Message<P> {
-    fn new(peer: &P, message: MessageType) -> Self {
+impl<N: Array> Message<N> {
+    fn new(peer: &N, message: MessageType) -> Self {
         Self {
             peer: peer.clone(),
             message,
         }
     }
-    pub fn new_data(peer: &P, channel: Channel) -> Self {
+    pub fn new_data(peer: &N, channel: Channel) -> Self {
         Self::new(peer, MessageType::Data(channel))
     }
-    pub fn new_ping(peer: &P) -> Self {
+    pub fn new_ping(peer: &N) -> Self {
         Self::new(peer, MessageType::Ping)
     }
-    pub fn new_invalid(peer: &P) -> Self {
+    pub fn new_invalid(peer: &N) -> Self {
         Self::new(peer, MessageType::Invalid)
     }
 }
 
-impl<P: PublicKey> Label<P> for Message<P> {
-    fn data(peer: &P, channel: Channel) -> Self {
+impl<N: Array> Label<N> for Message<N> {
+    fn data(peer: &N, channel: Channel) -> Self {
         Self::new_data(peer, channel)
     }
 
-    fn invalid(peer: &P) -> Self {
+    fn invalid(peer: &N) -> Self {
         Self::new_invalid(peer)
     }
 }

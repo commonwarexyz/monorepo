@@ -1,6 +1,7 @@
 [package]
 name = "commonware-cryptography"
 edition.workspace = true
+rust-version.workspace = true
 publish = true
 version.workspace = true
 license.workspace = true
@@ -27,7 +28,6 @@ commonware-macros.workspace = true
 commonware-math.workspace = true
 commonware-parallel.workspace = true
 commonware-utils.workspace = true
-crc-fast = { workspace = true, features = ["std"], optional = true }
 ctutils.workspace = true
 curve25519-dalek.workspace = true
 ecdsa.workspace = true
@@ -37,6 +37,7 @@ num-rational = { workspace = true, optional = true }
 num-traits = { workspace = true, optional = true }
 once_cell = { workspace = true, features = ["alloc", "race"] }
 p256 = { workspace = true, features = ["ecdsa"] }
+paste = { workspace = true, optional = true }
 rand.workspace = true
 rand_chacha.workspace = true
 rand_core.workspace = true
@@ -72,13 +73,14 @@ features = ["js"]
 [dev-dependencies]
 anyhow.workspace = true
 arbitrary = { workspace = true, features = ["derive"] }
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
 commonware-conformance.workspace = true
 commonware-invariants.workspace = true
 commonware-math = { workspace = true, features = ["arbitrary"] }
-crc.workspace = true
+commonware-parallel = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true
 ecdsa = { workspace = true, features = ["alloc"] }
-rayon.workspace = true
 rstest.workspace = true
 
 [lib]
@@ -87,7 +89,7 @@ bench = false
 [features]
 default = [ "std" ]
 bls12381 = [ "dep:blst" ]
-mocks = [ "std" ]
+mocks = [ "commonware-parallel/test-utils", "std" ]
 arbitrary = [
 	"commonware-codec/arbitrary",
 	"commonware-math/arbitrary",
@@ -110,8 +112,7 @@ std = [
 	"commonware-math/std",
 	"commonware-parallel/std",
 	"commonware-utils/std",
-	"crc-fast",
-	"crc-fast?/std",
+	"dep:paste",
 	"ecdsa/std",
 	"fixedbitset/std",
 	"getrandom/std",

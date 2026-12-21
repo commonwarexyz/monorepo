@@ -2,14 +2,70 @@
 n_cases = 256
 hash = "b17c25f55663c938bf57c2142f28e820e8cb8ebd61ec36c619a965ec7021f83e"
 
+["commonware_stream::sake::conformance::CupsV0<Keccak256>"]
+n_cases = 256
+hash = "f8f392515d92191656bc8c456d0a616de1d6169c22b151aff4044c870e895bb4"
+
+["commonware_stream::sake::conformance::CupsV0<Sha3_256>"]
+n_cases = 256
+hash = "debe42824c4345264e66808c37d91751fe6712d7c18968a2f09d42a6a174bca3"
+
 ["commonware_stream::sake::conformance::CupsV1"]
 n_cases = 256
 hash = "57af17fc4f7395d880ad6ca37f96c631d52686dc1424c496dea70292818a4a6b"
+
+["commonware_stream::sake::conformance::CupsV1<Keccak256>"]
+n_cases = 256
+hash = "f10fb4b5278d45c577393edb66c93c63ca51ef0a12107c7a345b73c7bc2b9a35"
+
+["commonware_stream::sake::conformance::CupsV1<Sha3_256>"]
+n_cases = 256
+hash = "eddb46430a3efbcded239c53ab23f5d58abfa055253415a095c205e311d58c84"
 
 ["commonware_stream::sake::conformance::SakeV0CupsV1"]
 n_cases = 256
 hash = "7bde2bb15485121462b64166f2cc35466a912f2f5494de57fd5169662b39db7d"
 
+["commonware_stream::sake::conformance::SakeV0CupsV1<Keccak256>"]
+n_cases = 256
+hash = "c2b9a639a610337d44208659bf2a64c9460f40c12d48e721db19f421d5926b52"
+
+["commonware_stream::sake::conformance::SakeV0CupsV1<Sha3_256>"]
+n_cases = 256
+hash = "42e39affad9c1995132381962be8a8a1a57953d3d7cdf5f594ec37aab540840f"
+
 ["commonware_stream::sake::conformance::SakeV1CupsV0"]
 n_cases = 256
 hash = "46ada4282fe948c6eab39e36f9b7c757473bb2486141e66748301535cc0cacd4"
+
+["commonware_stream::sake::conformance::SakeV1CupsV0<Keccak256>"]
+n_cases = 256
+hash = "05c3c6d5a635c11722a6470f86080d714b6c7c445ed36ad399dcee0ae0c72cb9"
+
+["commonware_stream::sake::conformance::SakeV1CupsV0<Sha3_256>"]
+n_cases = 256
+hash = "7672d9ae63a42e75f7bda9669650a18ae10cb661f4595086b878b6883b110834"
+
+["commonware_stream::sake::conformance::SakeV2CupsV0"]
+n_cases = 256
+hash = "b71167526bd3cfe885e8871734ddabf5611c24c088f83d4d09a5baaa27769565"
+
+["commonware_stream::sake::conformance::SakeV2CupsV0<Keccak256>"]
+n_cases = 256
+hash = "5a41f80538a67888192ee67320ef96d314bf47c0f223b54cb4ab2d25f5f3e8c1"
+
+["commonware_stream::sake::conformance::SakeV2CupsV0<Sha3_256>"]
+n_cases = 256
+hash = "cbb9ee6d303a971a7441ee9b186ab0aab3dec810633c623419278ab24a25bf2c"
+
+["commonware_stream::sake::conformance::SakeV2CupsV1"]
+n_cases = 256
+hash = "b104cd35516874044c3b911aa82cd5284aa92e50459173ead1c4569cdbad9535"
+
+["commonware_stream::sake::conformance::SakeV2CupsV1<Keccak256>"]
+n_cases = 256
+hash = "2308c688b6950aa385188ebc0c5d8571ee92a37d6fd5f5bcc110a7304ec2a2ba"
+
+["commonware_stream::sake::conformance::SakeV2CupsV1<Sha3_256>"]
+n_cases = 256
+hash = "d515f24e5453fe14cb9123a7173edc1c470a9b9f3b2c67cd20cd897d41d8e6dd"

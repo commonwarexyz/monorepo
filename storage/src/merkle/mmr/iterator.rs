@@ -92,6 +92,7 @@ impl PeakIterator {
 impl Iterator for PeakIterator {
     type Item = (Position, u32); // (peak, height)
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         while self.two_h > 1 {
             if self.node_pos < self.size {

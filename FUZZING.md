@@ -24,6 +24,10 @@ $ cargo +nightly fuzz run roundtrip --help
 > If using the [`justfile`](./justfile), all fuzz tests for a given directory can be ran using 
 > `just fuzz <dir> <max_time>`.
 
+> [!NOTE]
+> `cargo fuzz` sets `RUSTFLAGS` on its own, so Cargo drops the repository's stability flag.
+> When you run it directly, first export `RUSTFLAGS="--cfg commonware_stability_WIP"`. `just fuzz` already does this.
+
 ### Coverage
 
 To explore coverage information, the following tools are required:

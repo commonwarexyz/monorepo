@@ -29,8 +29,9 @@ pub use parking_lot::{
 };
 pub use tokio::sync::{
     Barrier, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify,
-    OwnedMutexGuard as OwnedAsyncMutexGuard, RwLock as AsyncRwLock,
-    RwLockReadGuard as AsyncRwLockReadGuard, RwLockWriteGuard as AsyncRwLockWriteGuard,
+    OwnedMutexGuard as OwnedAsyncMutexGuard, OwnedRwLockReadGuard as OwnedAsyncRwLockReadGuard,
+    RwLock as AsyncRwLock, RwLockReadGuard as AsyncRwLockReadGuard,
+    RwLockWriteGuard as AsyncRwLockWriteGuard,
 };
 
 mod exclusive;
@@ -90,6 +91,11 @@ impl<T> TracedAsyncRwLock<T> {
     #[tracing::instrument(name = "utils.rwlock.write", level = "info", skip_all, fields(lock = self.name))]
     pub async fn write(&self) -> AsyncRwLockWriteGuard<'_, T> {
         self.inner.write().await
+    }
+
+    /// Acquire a shared read guard if one is available without waiting.
+    pub fn try_read(&self) -> Option<AsyncRwLockReadGuard<'_, T>> {
+        self.inner.try_read().ok()
     }
 }
 

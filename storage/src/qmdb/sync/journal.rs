@@ -1,9 +1,18 @@
 use crate::{
-    journal::contiguous::{Contiguous, Many},
-    merkle::{Family, Location},
+    journal::{
+        authenticated::ChunkHasher,
+        contiguous::{Contiguous, Many},
+    },
+    merkle::{Family, Location, hasher::Hasher},
+    qmdb,
 };
+use commonware_codec::Encode;
 use commonware_utils::range::NonEmptyRange;
-use std::future::Future;
+use std::{
+    future::Future,
+    num::{NonZeroU64, NonZeroUsize},
+    ops::Range,
+};
 
 /// Journal of operations used by a [super::Database]
 pub trait Journal<F: Family>: Sized + Send {
@@ -22,30 +31,54 @@ pub trait Journal<F: Family>: Sized + Send {
     /// Create/open a journal for syncing the given range.
     ///
     /// The implementation must:
-    /// - Discard/ignore any data outside the range.
+    /// - Discard any data past the range end.
     /// - Report `size()` equal to the next location to be filled.
     ///
-    /// On-disk data whose logical locations lie within the range may be reused or discarded.
+    /// On-disk data whose logical locations lie within the range may be reused or discarded. Data
+    /// before the range may be kept until the synced database prunes it.
     fn new(
         context: Self::Context,
         config: Self::Config,
         range: NonEmptyRange<Location<F>>,
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
-    /// Discard all operations before the given location.
+    /// Move the start of the sync range to the given location.
     ///
-    /// If current `size() <= start`, initialize as empty at the given location.
-    /// Otherwise prune data before the given location.
+    /// If current `size() <= start`, initialize as empty at the given location. Otherwise the
+    /// operations before it may be kept until the synced database prunes them.
     fn resize(self, start: Location<F>) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Persist the journal.
     fn sync(self) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// The size of the journal, including pruned operations.
-    fn size(&self) -> u64;
+    fn size(&self) -> Location<F>;
+
+    /// Hash a non-empty prefix of the requested range in order. A read can span
+    /// several apply batches or stop early at a blob boundary.
+    fn replay_leaves<H: Hasher<F>>(
+        &self,
+        config: &Self::Config,
+        range: Range<Location<F>>,
+        hasher: &H,
+    ) -> impl Future<Output = Result<Vec<H::Digest>, qmdb::Error<F>>> + Send;
 
     /// Append a non-empty batch of operations.
     fn append(self, ops: Vec<Self::Op>) -> impl Future<Output = Result<Self, Self::Error>> + Send;
+}
+
+/// Replay prepares a handle per blob, so open only the blob at the current position.
+async fn replay_blob<F: Family, H: Hasher<F>>(
+    journal: &impl Contiguous,
+    range: Range<Location<F>>,
+    items_per_blob: NonZeroU64,
+    buffer: NonZeroUsize,
+    hasher: &H,
+) -> Result<Vec<H::Digest>, qmdb::Error<F>> {
+    let start = *range.start;
+    let remaining = items_per_blob.get() - start % items_per_blob;
+    let end = start.saturating_add(remaining).min(*range.end);
+    Ok(ChunkHasher::<F, _>::read_window(journal, start..end, buffer, hasher).await?)
 }
 
 impl<F, E, V> Journal<F> for crate::journal::contiguous::variable::Journal<E, V>
@@ -72,8 +105,7 @@ where
         if Contiguous::bounds(&self).end <= *start {
             self.clear_to_size(*start).await
         } else {
-            let (journal, _) = self.prune(*start).await?;
-            Ok(journal)
+            Ok(self)
         }
     }
 
@@ -81,8 +113,24 @@ where
         Self::sync(self).await
     }
 
-    fn size(&self) -> u64 {
-        Contiguous::bounds(self).end
+    fn size(&self) -> Location<F> {
+        Location::new(Contiguous::bounds(self).end)
+    }
+
+    async fn replay_leaves<H: Hasher<F>>(
+        &self,
+        config: &Self::Config,
+        range: Range<Location<F>>,
+        hasher: &H,
+    ) -> Result<Vec<H::Digest>, qmdb::Error<F>> {
+        replay_blob(
+            self,
+            range,
+            config.items_per_section,
+            config.replay_buffer,
+            hasher,
+        )
+        .await
     }
 
     async fn append(self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -115,8 +163,7 @@ where
         if Contiguous::bounds(&self).end <= *start {
             self.clear_to_size(*start).await
         } else {
-            let (journal, _) = self.prune(*start).await?;
-            Ok(journal)
+            Ok(self)
         }
     }
 
@@ -124,8 +171,24 @@ where
         Self::sync(self).await
     }
 
-    fn size(&self) -> u64 {
-        Contiguous::bounds(self).end
+    fn size(&self) -> Location<F> {
+        Location::new(Contiguous::bounds(self).end)
+    }
+
+    async fn replay_leaves<H: Hasher<F>>(
+        &self,
+        config: &Self::Config,
+        range: Range<Location<F>>,
+        hasher: &H,
+    ) -> Result<Vec<H::Digest>, qmdb::Error<F>> {
+        replay_blob(
+            self,
+            range,
+            config.items_per_blob,
+            config.replay_buffer,
+            hasher,
+        )
+        .await
     }
 
     async fn append(self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -152,7 +215,7 @@ impl<F, E, Op> Journal<F> for Memory<F, E, Op>
 where
     F: Family,
     E: Send,
-    Op: Send + Sync,
+    Op: Encode + Send + Sync,
 {
     type Context = E;
     type Config = ();
@@ -172,7 +235,7 @@ where
     }
 
     async fn resize(mut self, start: Location<F>) -> Result<Self, Self::Error> {
-        if start < self.start || *start >= self.size() {
+        if start < self.start || start >= self.size() {
             self.start = start;
             self.ops.clear();
         } else {
@@ -186,8 +249,26 @@ where
         Ok(self)
     }
 
-    fn size(&self) -> u64 {
-        *self.start + self.ops.len() as u64
+    fn size(&self) -> Location<F> {
+        self.start + self.ops.len() as u64
+    }
+
+    async fn replay_leaves<H: Hasher<F>>(
+        &self,
+        _: &Self::Config,
+        range: Range<Location<F>>,
+        hasher: &H,
+    ) -> Result<Vec<H::Digest>, qmdb::Error<F>> {
+        // Compact keeps the commit in memory. Encode it directly from the retained slice.
+        let start = usize::try_from(*range.start - *self.start).unwrap();
+        let end = usize::try_from(*range.end - *self.start).unwrap();
+        Ok(self.ops[start..end]
+            .iter()
+            .zip(*range.start..)
+            .map(|(op, loc)| {
+                hasher.leaf_digest(F::location_to_position(Location::new(loc)), &op.encode())
+            })
+            .collect())
     }
 
     async fn append(mut self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -199,8 +280,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::contiguous::{fixed, variable};
-    use commonware_cryptography::sha256::Digest;
+    use crate::{
+        journal::contiguous::{fixed, variable},
+        merkle::{mem::Mem as Tree, mmb},
+    };
+    use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Blob, Runner, Storage, Supervisor as _,
@@ -211,7 +295,7 @@ mod tests {
             drive_pending_syncs,
         },
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
+    use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range, probability};
     use rstest::rstest;
 
     type FixedJournal = fixed::Journal<deterministic::Context, Digest>;
@@ -256,6 +340,23 @@ mod tests {
             let journal = journal.append(vec![1, 2, 3]).await.unwrap();
             assert_eq!(journal.size(), 13);
 
+            // Resume inside the retained slice, whose first location is ten.
+            let hasher = qmdb::hasher::<Sha256>();
+            let leaves = journal
+                .replay_leaves(&(), Location::new(11)..Location::new(13), &hasher)
+                .await
+                .unwrap();
+            let base = Tree::<F, _>::new();
+            let prefix = || base.new_batch().add_many(&hasher, &[0u64; 11]);
+            let batch = prefix().add_leaf_digests(leaves).merkleize(&base, &hasher);
+            let expected = prefix()
+                .add_many(&hasher, &[2u64, 3])
+                .merkleize(&base, &hasher);
+            assert_eq!(
+                batch.root(&hasher, 0).unwrap(),
+                expected.root(&hasher, 0).unwrap()
+            );
+
             // A resize within the retained ops drains the prefix.
             let journal = journal.resize(Location::new(12)).await.unwrap();
             assert_eq!(journal.size(), 13);
@@ -282,6 +383,59 @@ mod tests {
             let (start, ops) = journal.into_parts();
             assert_eq!(start, Location::new(5));
             assert!(ops.is_empty());
+        });
+    }
+
+    #[test_traced]
+    fn replay_leaves_stops_at_blob_and_target() {
+        deterministic::Runner::default().start(|context| async move {
+            // Use a buffer smaller than a full five-item blob.
+            let mut cfg = test_cfg();
+            cfg.replay_buffer = NZUsize!(3 * size_of::<Digest>());
+            let ops: Vec<_> = (0..12).map(|i| Digest([i; 32])).collect();
+            let journal = FixedJournal::init(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+            let journal = journal.append_many(Many::Flat(&ops)).await.unwrap().0;
+            drop(journal.sync().await.unwrap());
+            let journal = FixedJournal::init(context.child("open"), cfg.clone())
+                .await
+                .unwrap();
+
+            // Compare the pins with a single typed append from genesis.
+            let base = Tree::<mmb::Family, _>::new();
+            let hasher = qmdb::hasher::<Sha256>();
+            let end = Location::new(9);
+            let mut batch = base.new_batch().add_many(&hasher, &ops[..3]);
+            for stop in [5, 9] {
+                let leaves = Journal::replay_leaves(&journal, &cfg, batch.leaves()..end, &hasher)
+                    .await
+                    .unwrap();
+                batch = batch.add_leaf_digests(leaves);
+                assert_eq!(batch.leaves(), stop);
+            }
+            let expected = base
+                .new_batch()
+                .add_many(&hasher, &ops[..9])
+                .merkleize(&base, &hasher);
+            assert_eq!(
+                batch
+                    .merkleize(&base, &hasher)
+                    .pinned_nodes_at(&base, end)
+                    .unwrap(),
+                expected.pinned_nodes_at(&base, end).unwrap(),
+            );
+
+            // A failed read must reach sync as a storage error.
+            context.storage().set_read_rate(Some(probability!(1.0)));
+            let result =
+                Journal::replay_leaves(&journal, &cfg, Location::new(0)..end, &hasher).await;
+            assert!(matches!(
+                result,
+                Err(qmdb::Error::Journal(crate::journal::Error::Runtime(
+                    commonware_runtime::Error::Io(_)
+                )))
+            ));
         });
     }
 
@@ -386,6 +540,39 @@ mod tests {
         }
     }
 
+    /// A resize inside the journal keeps the items before the new start, and one at or past its
+    /// end clears it to the new start.
+    #[test_traced]
+    fn test_sync_journal_resize_keeps_items() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut fixed = FixedJournal::init(context.child("fixed"), test_cfg())
+                .await
+                .unwrap();
+            let mut variable =
+                VariableJournal::init(context.child("variable"), variable_test_cfg())
+                    .await
+                    .unwrap();
+            for value in 0..20u8 {
+                (fixed, _) = fixed.append(&Digest([value; 32])).await.unwrap();
+                (variable, _) = variable.append(&value.into()).await.unwrap();
+            }
+            let fixed = Journal::<F>::resize(fixed, Location::new(12))
+                .await
+                .unwrap();
+            let variable = Journal::<F>::resize(variable, Location::new(12))
+                .await
+                .unwrap();
+            assert_eq!((fixed.bounds(), variable.bounds()), (0..20, 0..20));
+            let fixed = Journal::<F>::resize(fixed, Location::new(25))
+                .await
+                .unwrap();
+            let variable = Journal::<F>::resize(variable, Location::new(25))
+                .await
+                .unwrap();
+            assert_eq!((fixed.bounds(), variable.bounds()), (25..25, 25..25));
+        });
+    }
+
     #[test_traced]
     fn test_fixed_sync_journal_caps_ahead_and_discards_pruned_progress() {
         deterministic::Runner::default().start(|context| async move {
@@ -414,9 +601,9 @@ mod tests {
                         .await
                         .unwrap();
 
-                // The end is capped at the range end. Pruning to the range start removes only
-                // whole blobs below it, so the start is 5, the first position of blob 1.
-                assert_eq!(journal.bounds(), 5..20);
+                // The end is capped at the range end, and the items before the range start are
+                // kept.
+                assert_eq!(journal.bounds(), 0..20);
                 for value in 7..20u8 {
                     assert_eq!(
                         journal.read(value.into()).await.unwrap(),
@@ -440,9 +627,7 @@ mod tests {
             for value in 0..50u8 {
                 (journal, _) = journal.append(&Digest([value; 32])).await.unwrap();
             }
-            let journal = <FixedJournal as Journal<F>>::resize(journal, Location::new(40))
-                .await
-                .unwrap();
+            let (journal, _) = journal.prune(40).await.unwrap();
             let journal = journal.sync().await.unwrap();
             assert!(journal.bounds().start > 7);
             drop(journal);
@@ -516,9 +701,9 @@ mod tests {
                         .await
                         .unwrap();
 
-                // The end is capped at the range end. Pruning to the range start removes only
-                // whole sections below it, so the start is 5, the first position of section 1.
-                assert_eq!(journal.bounds(), 5..20);
+                // The end is capped at the range end, and the items before the range start are
+                // kept.
+                assert_eq!(journal.bounds(), 0..20);
                 for value in 7..20u64 {
                     assert_eq!(journal.read(value).await.unwrap(), value);
                 }
@@ -539,9 +724,7 @@ mod tests {
             for value in 0..50u64 {
                 (journal, _) = journal.append(&value).await.unwrap();
             }
-            let journal = <VariableJournal as Journal<F>>::resize(journal, Location::new(40))
-                .await
-                .unwrap();
+            let (journal, _) = journal.prune(40).await.unwrap();
             let journal = journal.sync().await.unwrap();
             assert!(journal.bounds().start > 7);
             drop(journal);
@@ -627,9 +810,7 @@ mod tests {
                 for value in 0..50u8 {
                     (journal, _) = journal.append(&Digest([value; 32])).await.unwrap();
                 }
-                let journal = <FixedJournal as Journal<F>>::resize(journal, Location::new(40))
-                    .await
-                    .unwrap();
+                let (journal, _) = journal.prune(40).await.unwrap();
                 let journal = journal.sync().await.unwrap();
                 assert_eq!(journal.bounds(), 40..50);
                 drop(journal);
@@ -744,11 +925,11 @@ mod tests {
                 .await
                 .unwrap();
 
-                // Pruning to 7 removes only whole blobs below it, so both copies start at 5. The
-                // torn copy ends before 30 after repair truncates its torn tail. Every retained
-                // item from the range start reads back intact.
+                // Both copies keep the items before the range start. The torn copy ends before 30
+                // after repair truncates its torn tail. Every retained item from the range start
+                // reads back intact.
                 let bounds = journal.bounds();
-                assert_eq!(bounds.start, 5);
+                assert_eq!(bounds.start, 0);
                 if torn {
                     assert!(bounds.end < 30);
                 } else {
@@ -796,9 +977,7 @@ mod tests {
                 for value in 0..50u64 {
                     (journal, _) = journal.append(&value).await.unwrap();
                 }
-                let journal = <VariableJournal as Journal<F>>::resize(journal, Location::new(40))
-                    .await
-                    .unwrap();
+                let (journal, _) = journal.prune(40).await.unwrap();
                 let journal = journal.sync().await.unwrap();
                 assert_eq!(journal.bounds(), 40..50);
                 drop(journal);
@@ -918,11 +1097,11 @@ mod tests {
                 .await
                 .unwrap();
 
-                // Pruning to 7 removes only whole sections below it, so both copies start at 5.
-                // The torn copy ends before 30 after repair truncates its torn tail. Every
-                // retained item from the range start reads back intact.
+                // Both copies keep the items before the range start. The torn copy ends before 30
+                // after repair truncates its torn tail. Every retained item from the range start
+                // reads back intact.
                 let bounds = journal.bounds();
-                assert_eq!(bounds.start, 5);
+                assert_eq!(bounds.start, 0);
                 if torn {
                     assert!(bounds.end < 30);
                 } else {

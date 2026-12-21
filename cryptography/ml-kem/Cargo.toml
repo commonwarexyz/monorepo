@@ -1,0 +1,75 @@
+[package]
+name = "commonware-cryptography-ml-kem"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Generate ML-KEM (FIPS 203) keys, encapsulate, and decapsulate shared secrets."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/ml-kem"
+documentation = "https://docs.rs/commonware-cryptography-ml-kem"
+
+[lints]
+workspace = true
+
+[dependencies]
+arbitrary = { workspace = true, optional = true }
+commonware-codec.workspace = true
+commonware-cryptography.workspace = true
+commonware-cryptography-keccak.workspace = true
+commonware-macros.workspace = true
+commonware-simd.workspace = true
+commonware-utils.workspace = true
+rand_core.workspace = true
+sha3 = { workspace = true, optional = true }
+subtle.workspace = true
+zeroize = { workspace = true, features = ["zeroize_derive"] }
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+# aws-lc-sys's pregenerated `all-bindings` expose EVP_PKEY_keygen_deterministic and
+# EVP_PKEY_encapsulate_deterministic directly with no custom #[link_name] declarations.
+aws-lc-sys = { workspace = true, features = ["all-bindings"] }
+
+[dev-dependencies]
+arbitrary = { workspace = true, features = ["derive"] }
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-conformance.workspace = true
+commonware-formatting.workspace = true
+commonware-invariants.workspace = true
+commonware-utils = { workspace = true, features = ["std"] }
+criterion.workspace = true
+rstest.workspace = true
+sha3.workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "ml_kem"
+harness = false
+path = "src/benches/bench.rs"
+required-features = [ "std" ]
+
+[features]
+default = [ "std" ]
+arbitrary = [
+	"commonware-codec/arbitrary",
+	"commonware-cryptography-keccak/arbitrary",
+	"commonware-cryptography/arbitrary",
+	"commonware-utils/arbitrary",
+	"dep:arbitrary",
+	"std",
+]
+fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "dep:sha3", "std" ]
+std = [
+	"commonware-codec/std",
+	"commonware-cryptography-keccak/std",
+	"commonware-cryptography/std",
+	"commonware-macros/std",
+	"commonware-simd/std",
+	"commonware-utils/std",
+	"subtle/std",
+	"zeroize/std",
+]

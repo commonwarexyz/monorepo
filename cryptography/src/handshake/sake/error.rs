@@ -7,7 +7,7 @@ pub enum Error {
     /// A peer's signature does not verify over the transcript.
     #[error("invalid signature")]
     InvalidSignature,
-    /// A peer's ephemeral key yields a non-contributory shared secret.
+    /// The KEM rejects a peer's encapsulation key or ciphertext.
     #[error("invalid ephemeral key")]
     InvalidEphemeralKey,
     /// A peer's confirmation does not match the transcript.

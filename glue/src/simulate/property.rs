@@ -1,7 +1,7 @@
 //! Property traits for simulation testing.
 
 use super::tracker::ProgressTracker;
-use commonware_cryptography::PublicKey;
+use commonware_utils::Array;
 use std::{future::Future, pin::Pin};
 
 /// A property checked after each finalization.
@@ -21,14 +21,14 @@ pub trait FinalizationProperty<S>: Send + Sync {
 /// A property checked once at simulation end with access to both the
 /// progress tracker and all validator states (inside the runtime,
 /// before it shuts down).
-pub trait Property<P: PublicKey, S>: Send + Sync {
+pub trait Property<N: Array, S>: Send + Sync {
     /// Human-readable name for error reporting.
     fn name(&self) -> &str;
 
     /// Check the property. Returns `Err` with a description if violated.
     fn check<'a>(
         &'a self,
-        tracker: &'a ProgressTracker<P>,
+        tracker: &'a ProgressTracker<N>,
         states: &'a [&'a S],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }

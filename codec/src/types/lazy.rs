@@ -1,6 +1,6 @@
 //! This module exports the [`Lazy`] type.
 
-use crate::{Buf, BufsMut, Decode, Encode, EncodeSize, FixedSize, Read, Write};
+use crate::{Buf, BufsMut, Decode, Encode, EncodeSize, FixedSize, Read, Viewing, Write};
 use bytes::{Buf as _, Bytes};
 use core::hash::Hash;
 #[cfg(feature = "std")]
@@ -34,6 +34,15 @@ use std::sync::OnceLock;
 /// let l: Lazy<u64> = 4000u64.into();
 /// ```
 ///
+/// If you have an immutable `T` that will be serialized repeatedly (for example,
+/// a BLS signature whose encoding is expensive), use [`Lazy::encoded`] to eagerly
+/// cache its encoded bytes:
+///
+/// ```
+/// # use commonware_codec::types::lazy::Lazy;
+/// let l = Lazy::encoded(4000u64);
+/// ```
+///
 /// If you *don't* have a `T`, then you can instead create a [`Lazy`] using
 /// bytes and a [`Read::Cfg`]:
 ///
@@ -62,78 +71,39 @@ use std::sync::OnceLock;
 /// and [`EncodeSize`], based on the underlying implementation of `T`.
 ///
 /// Furthermore, we implement [`Eq`], [`Ord`], [`Hash`] based on the implementation
-/// of `T` as well. These methods will force deserialization of the value.
+/// of `T` as well. These methods will force deserialization of the value, except that
+/// two deferred values with identical bytes are equal without decoding (so compare only
+/// values deferred with the same [`Read::Cfg`]).
+///
+/// A deferred or pre-encoded value must not be changed through interior mutability in a way that
+/// affects its equality, ordering, hash, or encoded representation.
 #[derive(Clone)]
 pub struct Lazy<T: Read> {
-    /// This should only be `None` if `value` is initialized.
-    pending: Option<Pending<T>>,
-    #[cfg(feature = "std")]
-    value: OnceLock<Option<T>>,
-    #[cfg(not(feature = "std"))]
-    value: Option<T>,
+    inner: Inner<T>,
 }
 
 #[derive(Clone)]
-struct Pending<T: Read> {
-    bytes: Bytes,
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    cfg: T::Cfg,
+enum Inner<T: Read> {
+    /// Materialized value, optionally with cached encoded bytes from [`Lazy::encoded`].
+    Ready { value: T, bytes: Option<Bytes> },
+    /// Encoded bytes awaiting lazy decode.
+    Deferred {
+        bytes: Bytes,
+        #[cfg_attr(not(feature = "std"), allow(dead_code))]
+        cfg: T::Cfg,
+        #[cfg(feature = "std")]
+        value: OnceLock<Option<T>>,
+        #[cfg(not(feature = "std"))]
+        value: Option<T>,
+    },
 }
-
-/// Reads borrowed [Bytes] without cloning the handle, slicing it only for retained fields.
-///
-/// Cloning the handle on every decode makes threads decoding slices of one allocation contend
-/// on its reference count.
-struct View<'a> {
-    bytes: &'a Bytes,
-    pos: usize,
-}
-
-impl bytes::Buf for View<'_> {
-    #[inline]
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.pos
-    }
-
-    #[inline]
-    fn chunk(&self) -> &[u8] {
-        &self.bytes[self.pos..]
-    }
-
-    #[inline]
-    fn advance(&mut self, cnt: usize) {
-        assert!(cnt <= self.remaining(), "advance past end of buffer");
-        self.pos += cnt;
-    }
-
-    #[inline]
-    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
-        assert!(len <= self.remaining(), "copy_to_bytes past end of buffer");
-        let bytes = self.bytes.slice(self.pos..self.pos + len);
-        self.pos += len;
-        bytes
-    }
-}
-
-impl Buf for View<'_> {}
 
 impl<T: Read> Lazy<T> {
     // I considered calling this "now", but this was too close to "new".
     /// Create a [`Lazy`] using a value.
-    #[cfg(feature = "std")]
-    pub fn new(value: T) -> Self {
-        Self {
-            pending: None,
-            value: OnceLock::from(Some(value)),
-        }
-    }
-
-    /// Create a [`Lazy`] using a value.
-    #[cfg(not(feature = "std"))]
     pub const fn new(value: T) -> Self {
         Self {
-            pending: None,
-            value: Some(value),
+            inner: Inner::Ready { value, bytes: None },
         }
     }
 
@@ -148,13 +118,16 @@ impl<T: Read> Lazy<T> {
         cfg_if::cfg_if! {
             if #[cfg(feature = "std")] {
                 Self {
-                    pending: Some(Pending { bytes, cfg }),
-                    value: Default::default(),
+                    inner: Inner::Deferred {
+                        bytes,
+                        cfg,
+                        value: Default::default(),
+                    },
                 }
             } else {
+                let value = T::decode_cfg(Viewing::new(&bytes), &cfg).ok();
                 Self {
-                    value: T::decode_cfg(View { bytes: &bytes, pos: 0 }, &cfg).ok(),
-                    pending: Some(Pending { bytes, cfg }),
+                    inner: Inner::Deferred { bytes, cfg, value },
                 }
             }
         }
@@ -168,21 +141,40 @@ impl<T: Read> Lazy<T> {
     /// so there's no need to cache its output.
     #[cfg(feature = "std")]
     pub fn get(&self) -> Option<&T> {
-        self.value
-            .get_or_init(|| {
-                let Pending { bytes, cfg } = self
-                    .pending
-                    .as_ref()
-                    .expect("Lazy should have pending if value is not initialized");
-                T::decode_cfg(View { bytes, pos: 0 }, cfg).ok()
-            })
-            .as_ref()
+        match &self.inner {
+            Inner::Ready { value, .. } => Some(value),
+            Inner::Deferred { bytes, cfg, value } => value
+                .get_or_init(|| T::decode_cfg(Viewing::new(bytes), cfg).ok())
+                .as_ref(),
+        }
     }
 
     /// Returns a reference to the underlying value, or `None` if decoding failed.
     #[cfg(not(feature = "std"))]
     pub const fn get(&self) -> Option<&T> {
-        self.value.as_ref()
+        match &self.inner {
+            Inner::Ready { value, .. } => Some(value),
+            Inner::Deferred { value, .. } => value.as_ref(),
+        }
+    }
+}
+
+impl<T: Read + Encode> Lazy<T> {
+    /// Create a [`Lazy`] using a value and eagerly cache its encoded bytes.
+    ///
+    /// Subsequent calls to [`EncodeSize`], [`Write::write`], and [`Write::write_bufs`] reuse
+    /// the cached bytes instead of re-encoding `value`.
+    ///
+    /// Like [`Self::deferred`], the wrapped value must not be changed through interior
+    /// mutability in a way that changes its encoded representation.
+    pub fn encoded(value: T) -> Self {
+        let bytes = value.encode();
+        Self {
+            inner: Inner::Ready {
+                value,
+                bytes: Some(bytes),
+            },
+        }
     }
 }
 
@@ -199,45 +191,48 @@ impl<T: Read + Encode> From<T> for Lazy<T> {
 
 impl<T: Read + EncodeSize> EncodeSize for Lazy<T> {
     fn encode_size(&self) -> usize {
-        if let Some(pending) = &self.pending {
-            return pending.bytes.len();
+        match &self.inner {
+            Inner::Ready {
+                bytes: Some(bytes), ..
+            }
+            | Inner::Deferred { bytes, .. } => bytes.len(),
+            Inner::Ready { value, bytes: None } => value.encode_size(),
         }
-        self.get()
-            .expect("Lazy should have a value if pending is None")
-            .encode_size()
     }
 
     fn encode_inline_size(&self) -> usize {
-        if self.pending.is_some() {
-            return 0;
+        match &self.inner {
+            Inner::Ready { bytes: Some(_), .. } | Inner::Deferred { .. } => 0,
+            Inner::Ready { value, bytes: None } => value.encode_inline_size(),
         }
-        self.get()
-            .expect("Lazy should have a value if pending is None")
-            .encode_inline_size()
     }
 }
 
 impl<T: Read + Write> Write for Lazy<T> {
     fn write(&self, buf: &mut impl bytes::BufMut) {
-        if let Some(pending) = &self.pending {
-            // Write raw bytes without length prefix (Bytes::write adds a length prefix)
-            buf.put_slice(&pending.bytes);
-            return;
+        match &self.inner {
+            Inner::Ready {
+                bytes: Some(bytes), ..
+            }
+            | Inner::Deferred { bytes, .. } => {
+                // Write raw bytes without length prefix (Bytes::write adds a length prefix)
+                buf.put_slice(bytes);
+            }
+            Inner::Ready { value, bytes: None } => value.write(buf),
         }
-        self.get()
-            .expect("Lazy should have a value if pending is None")
-            .write(buf);
     }
 
     fn write_bufs(&self, buf: &mut impl BufsMut) {
-        if let Some(pending) = &self.pending {
-            // Write raw bytes without length prefix (Bytes::write_bufs adds a length prefix)
-            buf.push(pending.bytes.clone());
-            return;
+        match &self.inner {
+            Inner::Ready {
+                bytes: Some(bytes), ..
+            }
+            | Inner::Deferred { bytes, .. } => {
+                // Write raw bytes without length prefix (Bytes::write_bufs adds a length prefix)
+                buf.push(bytes.clone());
+            }
+            Inner::Ready { value, bytes: None } => value.write_bufs(buf),
         }
-        self.get()
-            .expect("Lazy should have a value if pending is None")
-            .write_bufs(buf);
     }
 }
 
@@ -259,15 +254,22 @@ impl<T: Read + FixedSize> Read for Lazy<T> {
 // We want to provide some convenience functions which might exist on the underlying
 // value in a Lazy. To do so, we really on `get` to access that value.
 
-impl<T: Read + PartialEq> PartialEq for Lazy<T> {
+impl<T: Read + Eq> PartialEq for Lazy<T> {
     fn eq(&self, other: &Self) -> bool {
+        // Eq makes every value equal to itself, so identical bytes decode to equal values.
+        if let (Inner::Deferred { bytes: a, .. }, Inner::Deferred { bytes: b, .. }) =
+            (&self.inner, &other.inner)
+            && a == b
+        {
+            return true;
+        }
         self.get() == other.get()
     }
 }
 
 impl<T: Read + Eq> Eq for Lazy<T> {}
 
-impl<T: Read + PartialOrd> PartialOrd for Lazy<T> {
+impl<T: Read + PartialOrd + Eq> PartialOrd for Lazy<T> {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         self.get().partial_cmp(&other.get())
     }
@@ -291,18 +293,16 @@ impl<T: Read + core::fmt::Debug> core::fmt::Debug for Lazy<T> {
     }
 }
 
-#[cfg(test)]
-mod test {
+#[cfg(any(test, feature = "fuzz"))]
+#[commonware_macros::stability(ALPHA)]
+pub(crate) mod fuzz {
     use super::Lazy;
-    use crate::{
-        Copying, Decode, DecodeExt, Encode, FixedSize, Read, Write, types::tests::TrackingWriteBuf,
-    };
-    use bytes::Bytes;
-    use proptest::prelude::*;
+    use crate::{DecodeExt, Encode, FixedSize, Read, Write};
+    use arbitrary::{Arbitrary, Unstructured};
 
     /// A byte that's always <= 100
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    struct Small(u8);
+    pub(super) struct Small(pub(super) u8);
 
     impl FixedSize for Small {
         const SIZE: usize = 1;
@@ -326,55 +326,94 @@ mod test {
         }
     }
 
-    impl Arbitrary for Small {
-        type Parameters = ();
-        type Strategy = BoxedStrategy<Self>;
-
-        fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
-            (0..=100u8).prop_map(Small).boxed()
+    impl<'a> Arbitrary<'a> for Small {
+        fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+            Ok(Self(u.int_in_range(0..=100)?))
         }
     }
 
-    proptest! {
-        #[test]
-        fn test_lazy_new_eq_deferred(x: Small) {
-            let from_new = Lazy::new(x);
-            let from_deferred = Lazy::deferred(&mut x.encode(), ());
-            prop_assert_eq!(from_new, from_deferred);
-        }
+    /// Inputs for checking [`Lazy`] against direct decoding.
+    #[derive(Debug)]
+    pub struct Plan {
+        a: Small,
+        b: Small,
+        raw: [u8; 2],
+    }
 
-        #[test]
-        fn test_lazy_write_eq_direct(x: Small) {
-            let direct = x.encode();
-            let via_lazy = Lazy::new(x).encode();
-            prop_assert_eq!(direct, via_lazy);
+    impl<'a> Arbitrary<'a> for Plan {
+        fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+            let (a, b, raw) = u.arbitrary()?;
+            Ok(Self { a, b, raw })
         }
+    }
 
-        #[test]
-        fn test_lazy_encode_consistent_across_construction(x: Small) {
-            let direct = x.encode();
-            let via_new = Lazy::new(x).encode();
-            let via_deferred = Lazy::<Small>::deferred(&mut x.encode(), ()).encode();
-            prop_assert_eq!(&direct, &via_new);
-            prop_assert_eq!(&direct, &via_deferred);
-        }
+    impl Plan {
+        /// Check that lazy values preserve encoded bytes and agree with eager
+        /// decoding and comparison, including when decoding fails.
+        pub fn run(self) {
+            let Self { a, b, raw } = self;
+            let encoded = a.encode();
+            let from_new = Lazy::new(a);
+            let from_deferred = Lazy::<Small>::deferred(&mut encoded.clone(), ());
+            assert_eq!(from_new.encode(), encoded);
+            assert_eq!(from_deferred.encode(), encoded);
+            assert_eq!(from_new, from_deferred);
 
-        #[test]
-        fn test_lazy_read_eq_direct(byte: u8) {
-            let direct: Option<Small> = Small::decode(byte.encode()).ok();
-            let via_lazy: Option<Small> =
-                Lazy::<Small>::decode(byte.encode()).ok().and_then(|l| l.get().copied());
-            prop_assert_eq!(direct, via_lazy);
-        }
+            let other = Lazy::new(b);
+            assert_eq!(a == b, from_new == other);
+            assert_eq!(a < b, from_new < other);
+            assert_eq!(a >= b, from_new >= other);
 
-        #[test]
-        fn test_lazy_cmp_eq_direct(a: Small, b: Small) {
-            let la = Lazy::new(a);
-            let lb = Lazy::new(b);
-            prop_assert_eq!(a == b, la == lb);
-            prop_assert_eq!(a < b, la < lb);
-            prop_assert_eq!(a >= b, la >= lb);
+            let raw = raw.map(|byte| byte.encode());
+            let [a, b] = raw.clone().map(|bytes| Small::decode(bytes).ok());
+            let [la, lb] = raw.clone().map(|bytes| {
+                Lazy::<Small>::decode(bytes)
+                    .ok()
+                    .and_then(|value| value.get().copied())
+            });
+            assert_eq!((a, b), (la, lb));
+            let [la, lb] = raw.map(|mut bytes| Lazy::<Small>::deferred(&mut bytes, ()));
+            assert_eq!(a == b, la == lb);
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::{
+        Lazy,
+        fuzz::{Plan, Small},
+    };
+    use crate::{Copying, Decode, Encode, EncodeSize, Write, types::tests::TrackingWriteBuf};
+    use bytes::Bytes;
+    use commonware_invariants::minifuzz;
+
+    #[test]
+    fn test_lazy_matches_direct() {
+        minifuzz::Builder::default()
+            .with_search_limit(1024)
+            .test(|u| {
+                u.arbitrary::<Plan>()?.run();
+                Ok(())
+            });
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_lazy_eq_equal_bytes_skips_decode() {
+        let is_decoded = |lazy: &Lazy<Small>| matches!(&lazy.inner, super::Inner::Deferred { value, .. } if value.get().is_some());
+
+        let a = Lazy::<Small>::deferred(&mut Small(7).encode(), ());
+        let b = Lazy::<Small>::deferred(&mut Small(7).encode(), ());
+        assert!(a == b);
+        assert!(!is_decoded(&a));
+        assert!(!is_decoded(&b));
+
+        // Differing bytes fall back to comparing decoded values.
+        let c = Lazy::<Small>::deferred(&mut Small(8).encode(), ());
+        assert!(a != c);
+        assert!(is_decoded(&a));
+        assert!(is_decoded(&c));
     }
 
     #[test]
@@ -431,5 +470,76 @@ mod test {
         extra.push(0);
         let lazy = Lazy::<Bytes>::deferred(&mut Bytes::from(extra), (..).into());
         assert!(lazy.get().is_none());
+    }
+
+    #[test]
+    fn test_lazy_encoded_caches_bytes() {
+        let cached = Lazy::encoded(Small(42));
+        let uncached = Lazy::new(Small(42));
+        let from = Lazy::from(Small(42));
+        let deferred = Lazy::<Small>::deferred(&mut Small(42).encode(), ());
+
+        // Repeated writes share the cached Bytes allocation instead of re-encoding.
+        let mut first = TrackingWriteBuf::new();
+        cached.write_bufs(&mut first);
+        let mut second = TrackingWriteBuf::new();
+        cached.write_bufs(&mut second);
+        assert_eq!(first.pushed.len(), 1);
+        assert_eq!(second.pushed.len(), 1);
+        assert_eq!(first.pushed[0].as_ptr(), second.pushed[0].as_ptr());
+
+        // Size accounting, encoding, and equality match uncached, From, and deferred variants.
+        assert_eq!(cached.encode_size(), uncached.encode_size());
+        assert_eq!(cached.encode_size(), deferred.encode_size());
+        assert_eq!(cached.encode_inline_size(), 0);
+        assert_eq!(deferred.encode_inline_size(), 0);
+        assert_eq!(
+            uncached.encode_inline_size(),
+            Small(42).encode_inline_size()
+        );
+        assert_eq!(from.encode_inline_size(), Small(42).encode_inline_size());
+        let mut uncached_buf = TrackingWriteBuf::new();
+        uncached.write_bufs(&mut uncached_buf);
+        assert!(uncached_buf.pushed.is_empty());
+        assert_eq!(cached.encode(), uncached.encode());
+        assert_eq!(cached.encode(), from.encode());
+        assert_eq!(cached.encode(), deferred.encode());
+        assert_eq!(cached.get(), Some(&Small(42)));
+        assert_eq!(cached, uncached);
+        assert_eq!(cached, from);
+        assert_eq!(cached, deferred);
+        assert_eq!(cached, Lazy::encoded(Small(42)));
+        assert_ne!(cached, Lazy::encoded(Small(7)));
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CellByte(core::cell::Cell<u8>);
+
+    impl crate::FixedSize for CellByte {
+        const SIZE: usize = 1;
+    }
+
+    impl Write for CellByte {
+        fn write(&self, buf: &mut impl bytes::BufMut) {
+            self.0.get().write(buf);
+        }
+    }
+
+    impl crate::Read for CellByte {
+        type Cfg = ();
+
+        fn read_cfg(buf: &mut impl crate::Buf, _: &()) -> Result<Self, crate::Error> {
+            Ok(Self(core::cell::Cell::new(u8::read_cfg(buf, &())?)))
+        }
+    }
+
+    #[test]
+    fn test_lazy_from_matches_new_with_interior_mutability() {
+        let from = Lazy::from(CellByte(core::cell::Cell::new(1)));
+        let new = Lazy::new(CellByte(core::cell::Cell::new(2)));
+        from.get().unwrap().0.set(2);
+        assert_eq!(from, new);
+        assert_eq!(from.encode(), new.encode());
+        assert_eq!(from.encode(), Bytes::from_static(&[2]));
     }
 }

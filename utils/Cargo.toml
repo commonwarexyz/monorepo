@@ -1,6 +1,7 @@
 [package]
 name = "commonware-utils"
 edition.workspace = true
+rust-version.workspace = true
 publish = true
 version.workspace = true
 license.workspace = true
@@ -17,9 +18,11 @@ workspace = true
 ahash = { workspace = true, features = ["no-rng"] }
 arbitrary = { workspace = true, optional = true, features = ["derive"] }
 bytes.workspace = true
+cfg-if.workspace = true
 commonware-codec = { workspace = true, default-features = false }
 commonware-formatting = { workspace = true, default-features = false }
 commonware-macros.workspace = true
+commonware-simd.workspace = true
 futures = { workspace = true, optional = true }
 hashbrown.workspace = true
 num-bigint = { workspace = true, optional = true }
@@ -53,12 +56,13 @@ features = ["wasm_js"]
 
 [dev-dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
 commonware-conformance.workspace = true
 commonware-invariants.workspace = true
 commonware-macros.workspace = true
 criterion.workspace = true
 num-bigint = { workspace = true, default-features = false }
-proptest.workspace = true
 rand = { workspace = true, features = ["std_rng", "sys_rng"] }
 roaring = "0.11.4"
 rstest.workspace = true
@@ -72,6 +76,7 @@ std = [
 	"commonware-codec/std",
 	"commonware-formatting/std",
 	"commonware-macros/std",
+	"commonware-simd/std",
 	"futures",
 	"getrandom/std",
 	"getrandom_v2/std",
@@ -99,9 +104,8 @@ arbitrary = [
 # Enables analytical helpers used by roaring analysis benchmarks.
 # Off by default; tests turn it on automatically via `cfg(test)`.
 analysis = []
-# Exposes the `pub mod fuzz` Plan + run harness used by both `cargo fuzz` and the
-# in-test `minifuzz`-driven property test. Off by default. Tests pick it up via the
-# `arbitrary` dev-dependency path; the `cargo-fuzz` target opts in via `--features fuzz`.
+# Exposes the crate's fuzz plan. Unit tests use the same property checks through
+# the `arbitrary` dev-dependency.
 fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "std" ]
 
 [lib]

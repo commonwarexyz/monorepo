@@ -6,29 +6,71 @@ use commonware_codec::{
     util::ensure_zeros,
 };
 use commonware_runtime::BufMut;
-use core::{fmt::Debug, hash::Hash, ops::Deref};
+use core::{fmt::Debug, hash::Hash};
 
-/// Trait bound for key types used in QMDB operations. Satisfied by both fixed-size keys
-/// (`Array` types) and variable-length keys (`Vec<u8>`).
-pub trait Key:
-    CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Deref<Target = [u8]> + Debug
-{
+/// Wire tag for a commit operation. Every database tags its commits alike.
+///
+/// An encoded operation opens with its tag. One table serves every database, so no tag stands
+/// for two kinds of operation.
+pub const COMMIT_CONTEXT: u8 = 0;
+/// Wire tag for an update operation of an [any](crate::qmdb::any) or
+/// [current](crate::qmdb::current) database.
+pub const UPDATE_CONTEXT: u8 = 1;
+/// Wire tag for a delete operation of an [any](crate::qmdb::any) or
+/// [current](crate::qmdb::current) database.
+pub const DELETE_CONTEXT: u8 = 2;
+/// Wire tag for a set operation of an [immutable](crate::qmdb::immutable) database.
+pub const SET_CONTEXT: u8 = 3;
+/// Wire tag for an append operation of a [keyless](crate::qmdb::keyless) database.
+pub const APPEND_CONTEXT: u8 = 4;
+
+/// A QMDB key, indexed by its `AsRef<[u8]>` bytes.
+///
+/// For any two keys, `a.cmp(b)` must equal `a.as_ref().cmp(b.as_ref())`. This implies
+/// that two keys are equal exactly when their index bytes are equal.
+///
+/// A key's encoding may differ from its index bytes. For proofs and replay to agree,
+/// decoding and re-encoding a stored key must reproduce its exact encoding, even across
+/// codec versions.
+pub trait Key: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
+
+impl<T> Key for T where T: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
+
+/// The settings for a primary key within an operation's decoder configuration.
+/// Fixed operations use unit settings. Variable operations pair key and value settings.
+pub trait KeyConfig<K: Key> {
+    /// Borrow the same settings that a full read uses for the primary key.
+    fn key_config(&self) -> &K::Cfg;
 }
 
-impl<T> Key for T where
-    T: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Deref<Target = [u8]> + Debug
-{
+impl<K: Key<Cfg = ()>> KeyConfig<K> for () {
+    fn key_config(&self) -> &() {
+        self
+    }
 }
 
-/// An operation from which an inactivity floor can be read.
-pub trait Floored<F: Family> {
-    /// The inactivity floor location if this operation is a commit operation with a floor value,
-    /// None otherwise.
-    fn has_floor(&self) -> Option<Location<F>>;
+impl<K: Key, V> KeyConfig<K> for (K::Cfg, V) {
+    fn key_config(&self) -> &K::Cfg {
+        &self.0
+    }
+}
+
+/// An operation that may be a commit. Commits declare an inactivity floor.
+pub trait Committable<F: Family> {
+    /// The inactivity floor if this operation is a commit.
+    fn inactivity_floor(&self) -> Option<Location<F>>;
+
+    /// The commit a freshly initialized database holds.
+    fn initial_commit() -> Self;
+
+    /// If this operation is a commit.
+    fn is_commit(&self) -> bool {
+        self.inactivity_floor().is_some()
+    }
 }
 
 /// An operation that can be applied to a database.
-pub trait Operation<F: Family>: Floored<F> {
+pub trait Operation<F: Family>: Committable<F> {
     /// The key type for this operation.
     type Key: Key;
 
@@ -38,17 +80,11 @@ pub trait Operation<F: Family>: Floored<F> {
     /// Consumes the operation and returns its owned key, if any.
     fn into_key(self) -> Option<Self::Key>;
 
-    /// If this operation updates its key's value.
+    /// If this operation replaces its key's value, making the key's previous location inactive.
     fn is_update(&self) -> bool;
 
     /// If this operation deletes its key's value.
     fn is_delete(&self) -> bool;
-}
-
-/// A trait for operations used by database variants that support commit operations.
-pub trait Committable {
-    /// If this operation is a commit operation.
-    fn is_commit(&self) -> bool;
 }
 
 /// Unpadded size of a fixed-encoded commit operation, context byte included.

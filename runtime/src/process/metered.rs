@@ -29,7 +29,19 @@ pub struct Metrics {
             commonware_stability_RESERVED
         ))
     ))]
-    allocator: Option<super::allocator::mimalloc::Metrics>,
+    mimalloc: Option<super::allocator::mimalloc::Metrics>,
+    /// Allocator statistics, present when mailloc is the global allocator.
+    #[cfg(all(
+        feature = "mailloc",
+        not(any(
+            commonware_stability_BETA,
+            commonware_stability_GAMMA,
+            commonware_stability_DELTA,
+            commonware_stability_EPSILON,
+            commonware_stability_RESERVED
+        ))
+    ))]
+    mailloc: Option<super::allocator::mailloc::Metrics>,
 }
 
 impl Metrics {
@@ -59,7 +71,18 @@ impl Metrics {
                     commonware_stability_RESERVED
                 ))
             ))]
-            allocator: super::allocator::mimalloc::Metrics::init(registry),
+            mimalloc: super::allocator::mimalloc::Metrics::init(registry),
+            #[cfg(all(
+                feature = "mailloc",
+                not(any(
+                    commonware_stability_BETA,
+                    commonware_stability_GAMMA,
+                    commonware_stability_DELTA,
+                    commonware_stability_EPSILON,
+                    commonware_stability_RESERVED
+                ))
+            ))]
+            mailloc: super::allocator::mailloc::Metrics::init(registry),
         }
     }
 
@@ -87,8 +110,21 @@ impl Metrics {
                 commonware_stability_RESERVED
             ))
         ))]
-        if let Some(allocator) = &mut self.allocator {
-            allocator.update();
+        if let Some(mimalloc) = &mut self.mimalloc {
+            mimalloc.update();
+        }
+        #[cfg(all(
+            feature = "mailloc",
+            not(any(
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            ))
+        ))]
+        if let Some(mailloc) = &mut self.mailloc {
+            mailloc.update();
         }
     }
 
@@ -157,7 +193,29 @@ mod tests {
     fn test_allocator_metrics_skipped_without_mimalloc() {
         let mut registry = crate::telemetry::metrics::Registry::default();
         let mut metrics = Metrics::init(&mut registry);
-        assert!(metrics.allocator.is_none());
+        assert!(metrics.mimalloc.is_none());
+        metrics.update();
+        assert!(!registry.encode().contains("allocator_committed_bytes"));
+    }
+
+    /// The crate's test binary does not install mailloc, so the allocator
+    /// family must not be registered. The `mailloc_metrics` integration test
+    /// covers the registered case.
+    #[cfg(all(
+        feature = "mailloc",
+        not(any(
+            commonware_stability_BETA,
+            commonware_stability_GAMMA,
+            commonware_stability_DELTA,
+            commonware_stability_EPSILON,
+            commonware_stability_RESERVED
+        ))
+    ))]
+    #[test]
+    fn test_allocator_metrics_skipped_without_mailloc() {
+        let mut registry = crate::telemetry::metrics::Registry::default();
+        let mut metrics = Metrics::init(&mut registry);
+        assert!(metrics.mailloc.is_none());
         metrics.update();
         assert!(!registry.encode().contains("allocator_committed_bytes"));
     }

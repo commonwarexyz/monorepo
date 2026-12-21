@@ -12,9 +12,11 @@
 //! recoverable.
 
 use super::Error;
-use commonware_runtime::{Handle, ReadOptions};
+use bytes::Bytes;
+use commonware_codec::{Buf, Read};
+use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions};
 use futures::{Stream, stream};
-use std::{future::Future, num::NonZeroUsize, ops::Range};
+use std::{borrow::Borrow, future::Future, num::NonZeroUsize, ops::Range};
 
 mod blobs;
 mod checkpoint;
@@ -53,6 +55,13 @@ const fn position_to_blob(position: u64, items_per_blob: u64) -> u64 {
     position / items_per_blob
 }
 
+/// Return the index range of `positions` (strictly increasing) that lies within `bounds`.
+fn within(positions: &[impl Borrow<u64>], bounds: &Range<u64>) -> Range<usize> {
+    let start = positions.partition_point(|pos| *pos.borrow() < bounds.start);
+    let end = positions.partition_point(|pos| *pos.borrow() < bounds.end);
+    start..end
+}
+
 /// Return the first position stored in `blob`.
 fn blob_first_position(blob: u64, items_per_blob: u64) -> Result<u64, Error> {
     blob.checked_mul(items_per_blob)
@@ -74,6 +83,41 @@ const fn blob_end_position(blob: u64, items_per_blob: u64, end: u64) -> u64 {
 
     // Earlier blobs have a representable natural boundary
     (blob + 1) * items_per_blob
+}
+
+/// Split a readable range into its nonempty runs of positions within each blob.
+///
+/// ```text
+/// 10 items per blob
+/// 7..23  ->  (0, 7..10)  (1, 10..20)  (2, 20..23)
+/// ```
+fn replay_ranges(
+    bounds: Range<u64>,
+    range: &Range<u64>,
+    items_per_blob: u64,
+) -> Result<impl Iterator<Item = (u64, Range<u64>)>, Error> {
+    // Check the endpoints before pruning, even for an empty range.
+    if range.start > range.end {
+        return Err(Error::ItemOutOfRange(range.start));
+    }
+    if range.end > bounds.end {
+        return Err(Error::ItemOutOfRange(range.end));
+    }
+    if range.start < bounds.start {
+        return Err(Error::ItemPruned(range.start));
+    }
+
+    // Clamp each run before advancing. The last blob can extend past u64::MAX.
+    let mut pos = range.start;
+    Ok(std::iter::from_fn(move || {
+        if pos == range.end {
+            return None;
+        }
+        let blob = position_to_blob(pos, items_per_blob);
+        let start = pos;
+        pos = blob_end_position(blob, items_per_blob, range.end);
+        Some((blob, start..pos))
+    }))
 }
 
 /// The batch decoded by one [BatchDecoder::next] call.
@@ -194,6 +238,17 @@ impl<T> IntoIterator for Batch<T> {
     }
 }
 
+/// An unframed payload. Both batch readers limit the input to exactly one item.
+struct Payload(Bytes);
+
+impl Read for Payload {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
+        Ok(Self(buf.copy_to_bytes(buf.remaining())))
+    }
+}
+
 /// A read-only, position-based view of a contiguous journal.
 ///
 /// Maintains a monotonically increasing position counter where each appended item receives a unique
@@ -201,10 +256,12 @@ impl<T> IntoIterator for Batch<T> {
 ///
 /// Returned items may retain shared backing allocations larger than their byte fields.
 pub trait Contiguous: Send + Sync {
-    /// The type of items stored in the journal.
-    type Item: Send + Sync;
+    /// The stored item. [Self::replay_encoded] lends its decoder settings with each frame.
+    type Item: Read + Send + Sync;
 
-    /// Returns [start, end) with a guaranteed stable pruning boundary.
+    /// Returns the readable positions [start, end). `start` is the pruning boundary.
+    /// [Mutable::prune] raises it to the requested position, at most `end`.
+    /// After reopening, `start` may be lower than the last prune position.
     fn bounds(&self) -> Range<u64>;
 
     /// Read the item at the given position.
@@ -218,8 +275,15 @@ pub trait Contiguous: Send + Sync {
     /// declines with one batched read. Implementations may fuse the two passes.
     fn read_many(
         &self,
-        positions: &[u64],
+        positions: &[impl Borrow<u64> + Sync],
     ) -> impl Future<Output = Result<Vec<Self::Item>, Error>> + Send;
+
+    /// Read the unframed, decompressed encodings at strictly increasing positions.
+    /// Uses the bounds and order of [Self::read_many] without running the item decoder.
+    fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> impl Future<Output = Result<Vec<Bytes>, Error>> + Send;
 
     /// Read an item if it can be done synchronously (e.g. without I/O), returning `None`
     /// otherwise. Decode failures surface as `None` and the async read path reports the error.
@@ -229,7 +293,36 @@ pub trait Contiguous: Send + Sync {
     /// synchronously (e.g. from a page cache) and returning one slot per position. Positions
     /// that require I/O, fail to decode, or fall outside `bounds()` decline to `None`. The
     /// async read paths are the sole error authority for declined positions.
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>>;
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<Self::Item>>;
+
+    /// Return a future that reads the storage backing `positions` (strictly increasing) into
+    /// the page cache, so later reads of them can avoid storage I/O.
+    ///
+    /// The default implementation does nothing.
+    ///
+    /// The future does not borrow the journal, so it can run alongside any journal operation, and
+    /// it can be dropped at any point. Positions outside `bounds()` are skipped. Cache residency
+    /// is best effort. The first read error ends the prefetch.
+    /// Finish or drop outstanding prefetches before reopening the same journal. They can hold
+    /// blobs open before the first poll.
+    fn prefetch(
+        &self,
+        _positions: &[u64],
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<Self> {
+        std::future::ready(Ok(()))
+    }
+
+    /// Like [Self::prefetch], for `positions` dense enough that warming the bytes from the first
+    /// through the last costs less than locating each item. The items between them may be warmed
+    /// too.
+    ///
+    /// The default implementation calls [Self::prefetch].
+    fn prefetch_dense(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<Self> {
+        self.prefetch(positions)
+    }
 
     /// Return a stream of the items in `range` as [`Batch`]es of consecutive items, in position
     /// order. `range` must fall within `bounds()`. An empty range within `bounds()` yields an
@@ -255,6 +348,19 @@ pub trait Contiguous: Send + Sync {
     ) -> impl Future<
         Output = Result<impl Stream<Item = Result<Batch<Self::Item>, Error>> + Send, Error>,
     > + Send;
+
+    /// Visit every position in `range` in order, with the bounds and read policy of
+    /// [Self::replay]. The first read, decompression or visitor error ends replay.
+    ///
+    /// Each call borrows the item's unframed, decompressed encoding and the journal's
+    /// decoder settings. The bytes need not have passed the item's decoder.
+    fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), Error> + Send,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Items to append via [`Mutable::append_many`].
@@ -312,13 +418,15 @@ pub trait Mutable: Contiguous + Sized {
 
     /// Prune items at positions strictly less than `min_position`.
     ///
-    /// Returns `true` if any data was pruned, `false` otherwise.
+    /// Returns `true` if any blobs were removed, `false` otherwise.
     ///
     /// # Behavior
     ///
     /// - If `min_position > bounds.end`, the prune is capped to `bounds.end` (no error is returned)
     /// - Some items with positions less than `min_position` may be retained due to
     ///   section/blob alignment
+    /// - Retained items below `min_position` read as pruned, though a reopened journal may expose
+    ///   them until a later prune covers them
     /// - This operation is not atomic, but implementations guarantee the journal is left in a
     ///   recoverable state if a crash occurs during pruning
     ///
@@ -329,6 +437,16 @@ pub trait Mutable: Contiguous + Sized {
         self,
         min_position: u64,
     ) -> impl std::future::Future<Output = Result<(Self, bool), Error>> + Send;
+
+    /// Return the retained start that [Self::prune] with `min_position` would leave. The retained
+    /// start is the oldest position the journal still stores, at most the start of
+    /// [Contiguous::bounds].
+    ///
+    /// The default assumes pruning is exact. Journals that prune coarser must override it.
+    fn prune_target(&self, min_position: u64) -> u64 {
+        let bounds = self.bounds();
+        min_position.min(bounds.end).max(bounds.start)
+    }
 
     /// Begin durably persisting the current state of the journal.
     ///
@@ -360,8 +478,30 @@ pub trait Mutable: Contiguous + Sized {
     ///
     /// # Crash Safety
     ///
-    /// This operation is intended for final teardown and is not crash-safe. If interrupted,
-    /// reopening the same storage may observe partially removed state. Use a reset operation
-    /// provided by the concrete type when the journal must remain recoverable.
+    /// If destruction is interrupted, reopening either recovers the journal normally or creates an
+    /// empty journal at position zero.
     fn destroy(self) -> impl std::future::Future<Output = Result<(), Error>> + Send;
+}
+
+/// A [Contiguous] journal that can capture an owned snapshot reader of itself.
+pub trait Snapshottable: Contiguous + Sized {
+    /// The owned reader type produced by [Self::snapshot], with bounds frozen at capture.
+    type Reader: Contiguous<Item = Self::Item> + 'static;
+
+    /// Capture an owned snapshot reader over the current journal. Bounds freeze at capture,
+    /// and the reader stays readable across appends and prunes.
+    ///
+    /// Capture writes any buffered full pages to the tail blob, first waiting for an in-flight
+    /// sync of that blob, and copies the partial page into the reader. Neither is made durable.
+    ///
+    /// The snapshot keeps the journal's blobs open. While it is alive, an initialization that
+    /// reopens one of those blobs fails with `BlobAlreadyOpen`, though a blob removed since the
+    /// capture (for example by a prune) can be recreated. On filesystem-backed storage the
+    /// snapshot also holds the storage directory, so a second storage instance on that directory
+    /// waits for it to drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the journal.
+    fn snapshot(self) -> impl Future<Output = Result<(Self, Self::Reader), Error>> + Send;
 }

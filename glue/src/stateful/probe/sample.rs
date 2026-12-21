@@ -1,23 +1,23 @@
-//! Floor sampling shared by the stateful and DKG probes.
+//! Floor sampling for [`stateful::probe`](crate::stateful::probe).
 //!
-//! [`stateful::probe`](crate::stateful::probe) and
-//! [`dkg::probe`](crate::dkg::probe) both discover a floor by soliciting a
-//! committee's latest finalizations and selecting the highest from `f + 1`
-//! distinct replies. [`Sample`] owns the bookkeeping of that protocol: one
-//! reply per peer, the fault-budget threshold, and selection of the highest
-//! reply. Each probe keeps its own wire format, committee source,
-//! minimum-epoch filter, verification, and peer blocking.
+//! The probe discovers a floor by soliciting a committee's latest
+//! finalizations and selecting the highest from `f + 1` distinct replies.
+//! [`Sample`] owns the bookkeeping of that protocol: one reply per peer, the
+//! fault-budget threshold, and selection of the highest reply.
 
 use commonware_consensus::{
-    marshal::{
-        Identifier,
-        core::{Mailbox as MarshalMailbox, Variant},
+    simplex::{
+        marshal::{
+            Identifier,
+            core::{Mailbox as MarshalMailbox, Variant},
+        },
+        scheme::CertificateVerifier,
+        types::Finalization,
     },
-    simplex::{scheme::Scheme, types::Finalization},
     types::Epoch,
 };
 use commonware_cryptography::Digest;
-use commonware_utils::{Faults, N3f1};
+use commonware_utils::{Array, Faults, N3f1};
 use std::collections::BTreeMap;
 
 /// An `f + 1` sample of a committee's latest finalizations.
@@ -31,21 +31,23 @@ use std::collections::BTreeMap;
 ///
 /// Callers must verify replies and enforce committee membership before
 /// recording them, and judge at selection time which recorded replies are
-/// usable (a reply becomes unjudgeable if its epoch's scheme is forgotten).
-pub(crate) struct Sample<S, D>
+/// usable (a reply becomes unjudgeable if its epoch's verifier is forgotten).
+pub(crate) struct Sample<S, D, N>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
+    N: Array,
 {
     minimum_epoch: Epoch,
-    replies: BTreeMap<S::PublicKey, Finalization<S, D>>,
+    replies: BTreeMap<N, Finalization<S, D>>,
     floor: Option<Finalization<S, D>>,
 }
 
-impl<S, D> Sample<S, D>
+impl<S, D, N> Sample<S, D, N>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
+    N: Array,
 {
     /// Creates an empty sample that ignores replies below `minimum_epoch`.
     pub(crate) const fn new(minimum_epoch: Epoch) -> Self {
@@ -72,7 +74,7 @@ where
     ///
     /// Callers should check this before decoding or verifying a reply, so a
     /// duplicate costs no verification and is never treated as a fault.
-    pub(crate) fn awaits(&self, peer: &S::PublicKey) -> bool {
+    pub(crate) fn awaits(&self, peer: &N) -> bool {
         self.floor.is_none() && !self.replies.contains_key(peer)
     }
 
@@ -84,7 +86,7 @@ where
     /// [`Sample::minimum_epoch`] without treating them as faults: the chain has
     /// reached the minimum epoch, so such replies are stale rather than
     /// evidence of misbehavior.
-    pub(crate) fn record(&mut self, peer: S::PublicKey, finalization: Finalization<S, D>) {
+    pub(crate) fn record(&mut self, peer: N, finalization: Finalization<S, D>) {
         self.replies.entry(peer).or_insert(finalization);
     }
 
@@ -136,12 +138,13 @@ where
 }
 
 /// Returns marshal's latest finalization, if any.
-pub(crate) async fn latest_finalization<S, V>(
-    marshal: &MarshalMailbox<S, V>,
+pub(crate) async fn latest_finalization<S, V, N>(
+    marshal: &MarshalMailbox<S, V, N>,
 ) -> Option<Finalization<S, V::Commitment>>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
+    N: Array,
 {
     let (height, _) = marshal.get_info(Identifier::Latest).await?;
     marshal.get_finalization(height).await

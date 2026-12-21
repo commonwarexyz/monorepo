@@ -1,7 +1,5 @@
 # commonware-estimator
 
-[![Crates.io](https://img.shields.io/crates/v/commonware-estimator.svg)](https://crates.io/crates/commonware-estimator)
-
 Simulate mechanism performance under realistic network conditions.
 
 ## Overview
@@ -12,9 +10,12 @@ Key features:
 - Simulates peers distributed across specified AWS regions with real-world latency/jitter in virtual time.
 - Supports defining simulation tasks via a simple DSL with logical operators (AND/OR) and parentheses for complex conditional logic.
 - Outputs latency statistics (mean, median, std dev) at intermediate points in the simulation, both per-proposer and averaged across all runs.
-- Deterministic runtime for reproducible results.
+- Reproducible runs with a virtual clock and one random seed per proposer.
 
-With built-in handling for message passing (proposes, broadcasts, replies), waiting/collecting thresholds, and compound conditional expressions, it's suitable for testing new consensus algorithms or other broadcast-based protocols.
+The estimator drives `commonware_runtime::network::simulated::delivery` directly. Each run seeds
+link jitter with the proposer's index. Peers are numbered in region-name order and take turns in
+peer order at the same virtual time. The same task, distribution and latency data reproduce the
+same results. The optional `--reload` flag can change the latency data.
 
 ## Usage
 
@@ -49,7 +50,7 @@ cargo run -- hotstuff.lazy --distribution us-east-1:3,eu-west-1:2
 cargo run -- hotstuff.lazy --distribution us-east-1:3:1000/500,eu-west-1:2:2000
 
 # With message sizes for more realistic bandwidth simulation
-cargo run -- simplex_with_sizes.lazy --distribution us-east-1:3:1000,eu-west-1:2:2000
+cargo run -- simplex_small_block.lazy --distribution us-east-1:3:1000,eu-west-1:2:2000
 ```
 
 The first example runs simulations with 5 peers (3 in us-east-1, 2 in eu-west-1) without bandwidth constraints. The second adds bandwidth limits, and the third uses message sizes for more realistic simulations.
@@ -112,20 +113,24 @@ The DSL is a plain text file where each non-empty line represents a command or c
 - Commands are case-sensitive.
 - Parameters are specified as `key=value` pairs, separated by commas.
 - Lines must not end with semicolons or other terminators.
-- Thresholds can be absolute counts (e.g., `5`) or percentages (e.g., `80%`). Percentages are relative to the total number of peers.
-- Delays are optional and specified as `delay=(<message_delay>,<completion_delay>)`, where delays are floats in milliseconds (e.g., `(0.1,1)`). The message delay is incurred for each processed message and completion delay is incurred once after the threshold is met.
-- Each command must have a unique `id` (u32) for tracking messages.
-- Execution is per-peer: Proposers (current proposer) may behave differently (e.g., in `propose` or `collect`).
-- Peers process commands in lockstep but use async selects for receiving messages when blocked on `wait`/`collect`.
+- Thresholds can be absolute counts (e.g., `5`), percentages (e.g., `80%`), or fault bounds (e.g., `n-f`). See `collect` for the accepted forms.
+- Each message has a 32-bit `id`. A threshold counts each sender once per ID.
+- Each peer runs until it needs a message or starts a processing delay. Arrivals queue while the
+  peer is busy. A blocked peer reads one message at a time and checks its condition again.
+- In `delay=(0.1,1)`, each check takes 0.1 ms, including the initial check. After a successful
+  check the peer records its latency and waits 1 ms before starting its next command.
+- Only the proposer executes `propose` and `collect`.
 - AND (`&&`) has higher precedence than OR (`||`). Use parentheses to override.
-- If a `wait` or `collect` has a per-message delay and it is used in an AND or OR expression, the delay (in milliseconds) is applied for each check on an incoming message (i.e. the delay is additive).
+- A compound check adds the per-message delays of both branches, even if the first decides the
+  result. It has no additional completion delay.
 
 ### Message Sizes and Bandwidth
 
 All message commands (`propose`, `broadcast`, `reply`) support an optional `size` parameter to specify message size in bytes. This allows for more realistic simulations when combined with bandwidth limits:
 
 - **Default behavior**: Without the `size` parameter, messages are 4 bytes (just the message ID)
-- **With size parameter**: Messages are padded to the specified size with the ID in the first 4 bytes
+- The `size` parameter includes the 4-byte ID. Smaller sizes still use 4 bytes. The link charges
+  no extra framing bytes.
 - **Bandwidth impact**: Larger messages take longer to transmit over limited bandwidth connections
 - **Realistic simulation**: Use message sizes that match your actual protocol (e.g., 1KB block proposals, 64-byte votes)
 
@@ -173,19 +178,27 @@ broadcast{2, size=200}
      - `reply{2, size=64}` (64-byte message)
    - Use case: Respond to a proposer's proposal or broadcast.
 
-4. **collect{<id>, threshold=<threshold> [, delay=(<msg_delay>,<comp_delay>)]}**
+4. **collect{<id>, threshold=<threshold> [, resilience=<R>] [, delay=(<msg_delay>,<comp_delay>)]}**
    - Description: (Proposer-only) Blocks until the threshold number of messages with the given ID are received. Records the latency from simulation start, then advances. Non-proposers skip immediately.
    - Parameters:
      - `id`: Message ID to collect.
-     - `threshold`: Count (e.g., `5`) or percentage (e.g., `80%`).
+     - `threshold`: One of:
+       - A count (e.g., `5`).
+       - A percentage of all `n` peers, rounded up (e.g., `80%`).
+       - A fault bound: `<a>f+<b>` requires `a*f+b` messages (e.g., `f+1`, `2f+1`, `5f+2`) and `n-<a>f` requires `n-a*f` messages (e.g., `n-f`, `n-2f`). `a` is 1 when omitted.
+     - `resilience` (required for fault bounds): The protocol assumes `n >= Rf+1`, so `f=floor((n-1)/R)`. Rejected with a count or percentage threshold.
      - `delay` (optional): Sleeps `msg_delay` milliseconds before checking, and `comp_delay` milliseconds after threshold met.
-   - Example: `collect{1, threshold=80%, delay=(0.1,1)}`
+   - Examples:
+     - `collect{1, threshold=80%, delay=(0.1,1)}`
+     - `collect{1, threshold=2f+1, resilience=3}` requires 7 messages with 10 peers (`f=3`).
    - Use case: Proposer waits for quorum of votes/acks.
 
-5. **wait{<id>, threshold=<threshold> [, delay=(<msg_delay>,<comp_delay>)]}**
+5. **wait{<id>, threshold=<threshold> [, resilience=<R>] [, delay=(<msg_delay>,<comp_delay>)]}**
    - Description: (All peers) Blocks until the threshold number of messages with the given ID are received. Records the latency from simulation start, then advances.
    - Parameters: Same as `collect`.
-   - Example: `wait{0, threshold=40%}`
+   - Examples:
+     - `wait{0, threshold=40%}`
+     - `wait{0, threshold=n-f, resilience=5}` requires 41 messages with 50 peers (`f=9`).
    - Use case: Peers wait for a certain fraction of the network to acknowledge or respond.
 
 ### Compound Commands with Logical Operators
@@ -226,4 +239,29 @@ cargo run -- --distribution us-west-1:5:125000000,us-east-1:5:125000000,eu-west-
 
 # With asymmetric bandwidth (varying by region to simulate different network conditions)
 cargo run -- --distribution us-west-1:5:200000000/100000000,us-east-1:5:200000000/100000000,eu-west-1:5:150000000/75000000,ap-northeast-1:5:100000000/50000000 minimmit.lazy
+```
+
+## Simulating Multimmit
+
+The 50-node Multimmit scripts model the paper's common-case transport shape with 50 producer
+chains: every producer disseminates one transaction block while the correct leader sends its leader
+block and the V-QC it references (the certificate of `n-f` votes that ended the previous view),
+then validators multicast ordinary votes and finalize after `n-f=41` votes. The small and large
+variants use 32KiB and 1MiB transaction blocks respectively.
+
+Message sizes follow the paper's estimates: an 11.5KB leader block, a 15KB good-case V-QC, and a
+conservative 3.5KB vote. Data-availability messages (the signature shares validators produce to
+certify each producer's block, and the resulting certificates) are omitted because they form in
+the background and are not on the transaction-finality critical path. The final `wait` reports when
+validators finalize the leader block while transaction blocks are still being disseminated. It
+does not measure when a specific transaction block is delivered in order.
+
+```bash
+# Two-region, 50 validators at 1Gbps per validator
+cargo run --release -- multimmit_large_block_50.lazy \
+  --distribution us-west-2:25:125000000,us-east-1:25:125000000
+
+# Global, 50 validators at 1Gbps per validator
+cargo run --release -- multimmit_large_block_50.lazy \
+  --distribution us-west-1:5:125000000,us-east-1:5:125000000,eu-west-1:5:125000000,ap-northeast-1:5:125000000,eu-north-1:5:125000000,ap-south-1:5:125000000,sa-east-1:5:125000000,eu-central-1:5:125000000,ap-northeast-2:5:125000000,ap-southeast-2:5:125000000
 ```

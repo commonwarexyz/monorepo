@@ -1,41 +1,44 @@
 use super::{
     super::{Ask, Kind, Until},
-    Config,
+    Config, Inbox, JournalReader, Location, Update,
     ingress::{Handler, HandlerMessage, Mailbox, MailboxMessage},
-    state::{Effect, FetchReason},
+    state::{Effect, FetchReason, Response},
 };
 use crate::{
     Epochable, Viewable,
     simplex::{
         actors::{resolver::state::State, voter},
         scheme::Scheme,
-        types::{Certificate, Notarization},
+        types::{Artifact, Certificate},
     },
     types::{Epoch, View},
 };
 use bytes::Bytes;
 use commonware_actor::mailbox;
-use commonware_codec::Decode;
+use commonware_codec::{Decode, Encode};
 use commonware_cryptography::Digest;
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Sender, utils::StaticProvider};
 use commonware_parallel::Strategy;
-use commonware_resolver::{Fetch, Outcome, Resolver, TargetedResolver, p2p};
+use commonware_resolver::{Fetch, Outcome, Resolution, Resolver, TargetedResolver, p2p};
 use commonware_runtime::{
-    Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::traces::TracedExt as _,
+    Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell,
+    telemetry::traces::TracedExt as _,
 };
+use commonware_storage::journal;
 use commonware_utils::{
-    channel::fallible::OneshotExt, ordered::Quorum, sequence::U64, vec::NonEmptyVec,
+    NonZeroDuration, channel::fallible::OneshotExt, futures::Pool, ordered::Quorum, sequence::U64,
+    vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use std::{num::NonZeroUsize, time::Duration};
-use tracing::{debug, info_span};
+use tracing::{Instrument as _, debug, info_span};
 
 /// Requests are made concurrently to multiple peers.
 pub struct Actor<
-    E: Clock + CryptoRng + Metrics + Spawner,
+    E: Clock + CryptoRng + Metrics + Spawner + Storage,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,
 > {
@@ -46,25 +49,28 @@ pub struct Actor<
 
     epoch: Epoch,
     mailbox_size: NonZeroUsize,
-    fetch_timeout: Duration,
+    fetch_timeout: NonZeroDuration,
+    fetch_retry_delay: Duration,
 
     /// Certificates held and served, and the repair progress built on them.
     /// Emits the [Effect]s the actor applies to the resolver (see
     /// [Self::apply_effects]).
     state: State,
 
-    mailbox_receiver: mailbox::Receiver<MailboxMessage<S, D>>,
+    reader: Option<JournalReader<E, S, D>>,
+    reads: Pool<'static, Result<(), journal::Error>>,
+    mailbox_receiver: mailbox::Receiver<MailboxMessage<S::Name, JournalReader<E, S, D>>>,
 }
 
 impl<
-    E: Clock + CryptoRng + Metrics + Spawner,
+    E: Clock + CryptoRng + Metrics + Spawner + Storage,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,
 > Actor<E, S, B, D, T>
 {
-    pub fn new(context: E, cfg: Config<S, B, T>) -> (Self, Mailbox<S, D>) {
+    pub fn new(context: E, cfg: Config<S, B, T>) -> (Self, Inbox<E, S, D>) {
         let (sender, receiver) = mailbox::new(context.child("mailbox"), cfg.mailbox_size);
         (
             Self {
@@ -76,8 +82,11 @@ impl<
                 epoch: cfg.epoch,
                 mailbox_size: cfg.mailbox_size,
                 fetch_timeout: cfg.fetch_timeout,
+                fetch_retry_delay: cfg.fetch_retry_delay,
 
                 state: State::new(cfg.term_length),
+                reader: None,
+                reads: Pool::default(),
 
                 mailbox_receiver: receiver,
             },
@@ -88,8 +97,8 @@ impl<
     pub fn start(
         mut self,
         voter: voter::Mailbox<S, D>,
-        sender: impl Sender<PublicKey = S::PublicKey>,
-        receiver: impl Receiver<PublicKey = S::PublicKey>,
+        sender: impl Sender<Name = S::Name>,
+        receiver: impl Receiver<Name = S::Name>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(voter, sender, receiver))
     }
@@ -97,8 +106,8 @@ impl<
     async fn run(
         mut self,
         mut voter: voter::Mailbox<S, D>,
-        sender: impl Sender<PublicKey = S::PublicKey>,
-        receiver: impl Receiver<PublicKey = S::PublicKey>,
+        sender: impl Sender<Name = S::Name>,
+        receiver: impl Receiver<Name = S::Name>,
     ) {
         let participants = self.scheme.participants().clone();
         let me = self
@@ -107,8 +116,10 @@ impl<
             .and_then(|m| participants.key(m.index()))
             .cloned();
 
+        // Every handler entry is one message the network admitted on the resolver channel, and
+        // peer requests are dropped once the ready queue is full, so hold as many as the channel.
         let (handler_tx, mut handler_rx) =
-            mailbox::new(self.context.as_ref().child("handler"), self.mailbox_size);
+            mailbox::new(self.context.as_ref().child("handler"), receiver.capacity());
         let handler = Handler::new(handler_tx);
 
         let (resolver_engine, mut resolver) = p2p::Engine::new(
@@ -120,8 +131,8 @@ impl<
                 producer: handler,
                 mailbox_size: self.mailbox_size,
                 me,
-                timeout: self.fetch_timeout,
-                fetch_retry_timeout: self.fetch_timeout,
+                fetch_timeout: self.fetch_timeout,
+                fetch_retry_delay: self.fetch_retry_delay,
                 priority_requests: true,
                 priority_responses: false,
             },
@@ -153,12 +164,8 @@ impl<
                     MailboxMessage::Updated { certificate, .. } => {
                         self.updated(&mut resolver, &certificate);
                     }
-                    MailboxMessage::Certified {
-                        notarization,
-                        success,
-                        ..
-                    } => {
-                        self.certified(&mut resolver, notarization, success);
+                    MailboxMessage::Certified { view, location, .. } => {
+                        self.certified(&mut resolver, view, location);
                     }
                     MailboxMessage::Resolve {
                         proposal,
@@ -169,10 +176,17 @@ impl<
                     } => {
                         self.resolve(&mut resolver, proposal, view, kind, target);
                     }
-                    MailboxMessage::Replayed { .. } => {
+                    MailboxMessage::Replayed { reader, .. } => {
+                        self.reader = Some(reader);
                         self.replayed(&mut resolver);
                     }
                 }
+            },
+            // A cold section read must not block incoming evidence or other peers.
+            result = self.reads.next_completed() => match result {
+                Ok(()) => {}
+                Err(journal::Error::Runtime(err)) if err.is_closed_or_aborted() => break,
+                Err(err) => panic!("failed to read certificate: {err}"),
             },
             Some(message) = handler_rx.recv() else break => {
                 if message.response_closed() {
@@ -187,7 +201,7 @@ impl<
     fn updated<R: Resolver<Key = U64, Subscriber = Ask>>(
         &mut self,
         resolver: &mut R,
-        certificate: &Certificate<S, D>,
+        certificate: &Update,
     ) {
         let effects = self.state.updated(certificate);
         self.apply_effects(resolver, effects);
@@ -197,10 +211,10 @@ impl<
     fn certified<R: Resolver<Key = U64, Subscriber = Ask>>(
         &mut self,
         resolver: &mut R,
-        notarization: Notarization<S, D>,
-        success: bool,
+        view: View,
+        location: Option<Location>,
     ) {
-        let effects = self.state.certified(notarization, success);
+        let effects = self.state.certified(view, location);
         self.apply_effects(resolver, effects);
     }
 
@@ -301,9 +315,9 @@ impl<
         proposal: View,
         view: View,
         kind: Kind,
-        target: Option<S::PublicKey>,
+        target: Option<S::Name>,
     ) where
-        R: TargetedResolver<Key = U64, Subscriber = Ask, PublicKey = S::PublicKey>,
+        R: TargetedResolver<Key = U64, Subscriber = Ask, Name = S::Name>,
     {
         if view >= proposal || self.state.settled(view, kind) {
             return;
@@ -413,6 +427,10 @@ impl<
                     response.send_lossy(Outcome::Invalid);
                     return;
                 };
+                let settled_before = asks
+                    .iter()
+                    .filter(|ask| self.state.settled(view, ask.kind))
+                    .count();
 
                 // A failed notarization remains valid protocol evidence, but
                 // replaying it cannot satisfy any outstanding repair ask.
@@ -421,12 +439,36 @@ impl<
                     Certificate::Notarization(notarization)
                         if self.state.uncertifiable(notarization.view())
                 );
-                if !obsolete {
-                    // Record the certificate, which settles whichever asks it
-                    // answered and retires their fetches.
-                    self.updated(resolver, &parsed);
 
-                    // Forward the certificate to the voter.
+                // Record evidence before judging the snapshot, but defer resolver
+                // effects until after reporting the verdict.
+                let effects = if obsolete {
+                    Vec::new()
+                } else {
+                    self.state.updated(&Update::received(&parsed))
+                };
+
+                // Dropping the verdict retires this settled snapshot without scoring
+                // the peer or removing subscribers that joined after this delivery.
+                if settled_before == asks.len().get() {
+                    drop(response);
+                } else {
+                    let settled_after = asks
+                        .iter()
+                        .filter(|ask| self.state.settled(view, ask.kind))
+                        .count();
+                    let outcome = if settled_after == asks.len().get() {
+                        Outcome::Resolved(Resolution::Complete)
+                    } else if settled_after > settled_before {
+                        Outcome::Resolved(Resolution::Partial)
+                    } else {
+                        Outcome::Unresolved
+                    };
+                    response.send_lossy(outcome);
+                }
+
+                self.apply_effects(resolver, effects);
+                if !obsolete {
                     let resolved = info_span!(
                         "simplex.resolver.resolved",
                         epoch = self.epoch.traced(),
@@ -435,17 +477,6 @@ impl<
                     );
                     resolved.in_scope(|| voter.recovered(parsed));
                 }
-
-                // The peer answered the view it was asked about, so it is never
-                // faulted here. If an ask for this view is still open, the
-                // response was valid but ambiguous, and the resolver retries
-                // without penalizing the peer.
-                let outcome = if asks.iter().all(|ask| self.state.settled(view, ask.kind)) {
-                    Outcome::Complete
-                } else {
-                    Outcome::Ambiguous
-                };
-                response.send_lossy(outcome);
             }
             HandlerMessage::Produce { view, response } => {
                 let span = info_span!(
@@ -453,16 +484,39 @@ impl<
                     epoch = self.epoch.traced(),
                     view = view.traced()
                 );
-                let _guard = span.entered();
-
-                // Produce message for view
-                let Some(certificate) = self.state.produce(view) else {
-                    // If we drop the response channel, the resolver will automatically
-                    // send an error response to the caller (so they don't need to wait
-                    // the full timeout)
-                    return;
-                };
-                response.send_lossy(certificate);
+                // Dropping the reply tells the peer to retry. Replay and a concurrent
+                // prune can temporarily leave a selected record outside the reader's view.
+                match self.state.produce(view) {
+                    Some(Response::Finalization(bytes)) => {
+                        response.send_lossy(bytes);
+                    }
+                    Some(Response::Stored(location)) => {
+                        let Some(reader) = self.reader.clone() else {
+                            return;
+                        };
+                        self.reads.push(
+                            async move {
+                                let certificate = match reader
+                                    .get(location.section, location.offset)
+                                    .await?
+                                {
+                                    Some(Artifact::Nullification(n)) => {
+                                        Certificate::Nullification(n)
+                                    }
+                                    Some(Artifact::Notarization(n)) => Certificate::Notarization(n),
+                                    None => return Ok(()),
+                                    Some(_) => {
+                                        unreachable!("resolver location must name a certificate")
+                                    }
+                                };
+                                response.send_lossy(certificate.encode());
+                                Ok(())
+                            }
+                            .instrument(span),
+                        );
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -480,47 +534,141 @@ mod tests {
         types::{Round, TermLength, ViewDelta},
     };
     use commonware_actor::Feedback;
-    use commonware_codec::Encode;
     use commonware_cryptography::{
         Sha256,
-        certificate::{Scheme as _, mocks::Fixture},
+        certificate::{Roster as _, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
     };
     use commonware_macros::{select, test_async, test_collect_traces};
-    use commonware_p2p::simulated::{Config as NetworkConfig, Link, Network};
+    use commonware_p2p::{
+        LimitedSender, Recipients,
+        simulated::{self, Config as NetworkConfig, Link, Network},
+        utils::mocks::{InertCheckedSender, NoopBlocker, inert_channel},
+    };
     use commonware_parallel::Sequential;
-    use commonware_resolver::{Consumer as _, Delivery};
+    use commonware_resolver::{
+        Consumer as _, Delivery,
+        p2p::mocks::{Message as WireMessage, Payload},
+    };
     use commonware_runtime::{
-        Quota, Runner, Supervisor, deterministic, telemetry::traces::collector::TraceStorage,
+        Quota, ReadOptions, Runner, Supervisor,
+        buffer::paged::CacheRef,
+        deterministic,
+        mocks::{DelayedReadContext, Gates},
+        telemetry::{metrics::has_metric_value, traces::collector::TraceStorage},
     };
+    use commonware_storage::journal::segmented::variable::{Config as JournalConfig, Journal};
     use commonware_utils::{
-        NZU32, NZUsize, channel::oneshot, non_empty, non_empty_vec, probability, sync::Mutex,
+        NZDuration, NZU16, NZU32, NZUsize,
+        channel::{mpsc, oneshot},
+        non_empty, non_empty_vec, probability,
+        sync::Mutex,
     };
-    use std::{collections::BTreeSet, sync::Arc};
+    use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc, time::SystemTime};
 
     const NAMESPACE: &[u8] = b"resolver-actor";
     const EPOCH: Epoch = Epoch::new(9);
     const TERM_LENGTH: TermLength = TermLength::new(NZU32!(5));
 
-    type TestScheme = ed25519::Scheme;
-    type TestActor =
-        Actor<deterministic::Context, TestScheme, NoopBlocker, Sha256Digest, Sequential>;
+    type TestScheme = ed25519::Scheme<PublicKey>;
+    type TestActor<E = deterministic::Context> =
+        Actor<E, TestScheme, NoopBlocker<PublicKey>, Sha256Digest, Sequential>;
 
-    #[derive(Clone, Default)]
-    struct NoopBlocker;
+    type TestCertificate = Certificate<TestScheme, Sha256Digest>;
+    type TestJournal<E> = Journal<E, Artifact<TestScheme, Sha256Digest>>;
+    type TestMailbox<E> = Inbox<E, TestScheme, Sha256Digest>;
 
-    impl Blocker for NoopBlocker {
-        type PublicKey = PublicKey;
+    /// Attach a real reader before announcing any records to the resolver.
+    async fn open<E: Storage + Metrics>(
+        context: &E,
+        partition: &str,
+        mailbox: &mut TestMailbox<E>,
+    ) -> TestJournal<E> {
+        let mut journal = TestJournal::init(
+            context
+                .child("journal")
+                .with_attribute("partition", partition),
+            JournalConfig {
+                partition: partition.into(),
+                compression: None,
+                codec_config: 4,
+                page_cache: CacheRef::new(NZU16!(64), NZUsize!(1)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            },
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap()
+        .finish()
+        .unwrap();
+        mailbox.replayed(journal.reader().unwrap());
+        journal
+    }
 
-        fn block(&mut self, _peer: Self::PublicKey) -> Feedback {
-            Feedback::Ok
+    /// Make one certificate servable and keep the journal open for the request.
+    async fn publish<E: Storage + Metrics>(
+        journal: TestJournal<E>,
+        mailbox: &mut TestMailbox<E>,
+        certificate: TestCertificate,
+    ) -> TestJournal<E> {
+        let view = certificate.view();
+        let section = view.get();
+        let (journal, offset, _) = journal
+            .append(section, &certificate.clone().into())
+            .await
+            .unwrap();
+        let mut journal = journal.sync(section).await.unwrap();
+        journal.publish(section).unwrap();
+        let location = Location { section, offset };
+        match certificate {
+            Certificate::Notarization(_) => {
+                mailbox.updated(Update::Notarization(view));
+                mailbox.certified(view, Some(location));
+            }
+            Certificate::Nullification(_) => {
+                mailbox.updated(Update::Nullification(view, Some(location)))
+            }
+            Certificate::Finalization(_) => unreachable!(),
         }
+        journal
+    }
 
-        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
-            let (_, receiver) =
-                commonware_utils::channel::ring::channel(commonware_utils::NZUsize!(1));
-            receiver
+    // State-only tests identify each notarization by its view.
+    fn at(view: View) -> Location {
+        Location {
+            section: view.get(),
+            offset: 0,
+        }
+    }
+
+    fn certify(actor: &mut TestActor, resolver: &mut RecordingResolver, view: View) {
+        actor.updated(resolver, &Update::Notarization(view));
+        actor.certified(resolver, view, Some(at(view)));
+    }
+
+    #[derive(Clone)]
+    struct RateLimitedSender {
+        checked: mpsc::UnboundedSender<PublicKey>,
+        ready_at: SystemTime,
+    }
+
+    impl LimitedSender for RateLimitedSender {
+        type Name = PublicKey;
+        type Checked<'a> = InertCheckedSender<PublicKey>;
+
+        fn check(
+            &mut self,
+            recipients: Recipients<Self::Name>,
+        ) -> Result<Self::Checked<'_>, SystemTime> {
+            let Recipients::One(peer) = recipients else {
+                panic!("resolver must check one recipient at a time");
+            };
+            self.checked
+                .send(peer)
+                .expect("candidate receiver must remain open");
+            Err(self.ready_at)
         }
     }
 
@@ -587,7 +735,7 @@ mod tests {
             Feedback::Ok
         }
 
-        fn fetch_all<F>(&mut self, keys: Vec<F>) -> Feedback
+        fn fetch_all<F>(&mut self, keys: impl IntoIterator<Item = F>) -> Feedback
         where
             F: Into<Fetch<U64, Ask>> + Send,
         {
@@ -612,7 +760,7 @@ mod tests {
     }
 
     impl TargetedResolver for RecordingResolver {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         fn fetch_targeted(
             &mut self,
@@ -631,7 +779,10 @@ mod tests {
             Feedback::Ok
         }
 
-        fn fetch_all_targeted<F>(&mut self, fetches: Vec<(F, NonEmptyVec<PublicKey>)>) -> Feedback
+        fn fetch_all_targeted<F>(
+            &mut self,
+            fetches: impl IntoIterator<Item = (F, NonEmptyVec<PublicKey>)>,
+        ) -> Feedback
         where
             F: Into<Fetch<U64, Ask>> + Send,
         {
@@ -651,11 +802,12 @@ mod tests {
             context,
             Config {
                 scheme,
-                blocker: NoopBlocker,
+                blocker: NoopBlocker::default(),
                 strategy: Sequential,
                 epoch: EPOCH,
                 mailbox_size: NZUsize!(8),
-                fetch_timeout: Duration::from_secs(1),
+                fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                fetch_retry_delay: Duration::from_millis(100),
                 term_length,
             },
         );
@@ -725,19 +877,25 @@ mod tests {
 
             let (requester_voter_sender, mut requester_voter_receiver) =
                 mailbox::new(context.child("requester_voter"), NZUsize!(8));
-            let (requester, mut requester_mailbox) = TestActor::new(
+
+            // Use the network control as the blocker so the requester's fetches skip
+            // peers blocked on the network.
+            let mut requester_control = oracle.control(participants[0].clone());
+            let (requester, mut requester_mailbox) = Actor::<_, _, _, Sha256Digest, _>::new(
                 context.child("requester"),
                 Config {
                     scheme: schemes[0].clone(),
-                    blocker: NoopBlocker,
+                    blocker: requester_control.clone(),
                     strategy: Sequential,
                     epoch: EPOCH,
                     mailbox_size: NZUsize!(8),
-                    fetch_timeout: Duration::from_millis(200),
+                    fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                    fetch_retry_delay: Duration::from_millis(200),
                     term_length: TermLength::ONE,
                 },
             );
-            requester_mailbox.replayed();
+            let requester_journal =
+                open(&context, "requester_journal", &mut requester_mailbox).await;
             let _requester = requester.start(
                 voter::Mailbox::new(requester_voter_sender),
                 requester_connection.0,
@@ -750,15 +908,17 @@ mod tests {
                 context.child("responder"),
                 Config {
                     scheme: schemes[2].clone(),
-                    blocker: NoopBlocker,
+                    blocker: NoopBlocker::default(),
                     strategy: Sequential,
                     epoch: EPOCH,
                     mailbox_size: NZUsize!(8),
-                    fetch_timeout: Duration::from_millis(200),
+                    fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                    fetch_retry_delay: Duration::from_millis(200),
                     term_length: TermLength::ONE,
                 },
             );
-            responder_mailbox.replayed();
+            let responder_journal =
+                open(&context, "responder_journal", &mut responder_mailbox).await;
             let _responder = responder.start(
                 voter::Mailbox::new(responder_voter_sender),
                 responder_connection.0,
@@ -767,18 +927,28 @@ mod tests {
 
             let requested = View::new(1);
             let available = build_nullification(&schemes, &verifier, EPOCH, requested);
-            responder_mailbox.updated(Certificate::Nullification(available.clone()));
+            let _responder_journal = publish(
+                responder_journal,
+                &mut responder_mailbox,
+                Certificate::Nullification(available.clone()),
+            )
+            .await;
             context.sleep(Duration::from_millis(10)).await;
 
             // Advancing to view 2 creates an unrestricted background ask for
             // view 1. The only connected peer is silent, so seeing
             // its request proves the background fetch is already in flight.
-            requester_mailbox.updated(Certificate::Nullification(build_nullification(
-                &schemes,
-                &verifier,
-                EPOCH,
-                View::new(2),
-            )));
+            let _requester_journal = publish(
+                requester_journal,
+                &mut requester_mailbox,
+                Certificate::Nullification(build_nullification(
+                    &schemes,
+                    &verifier,
+                    EPOCH,
+                    View::new(2),
+                )),
+            )
+            .await;
             let (requester_key, _) = select! {
                 request = silent_receiver.recv() => request.expect("silent peer channel closed"),
                 _ = context.sleep(Duration::from_secs(2)) => {
@@ -798,16 +968,10 @@ mod tests {
             );
             context.sleep(Duration::from_millis(10)).await;
 
-            // Remove the silent peer and expose a different responder. If
+            // Block the silent and unlinked peers, then link a different responder. If
             // the targeted ask narrowed the fetch, recovery cannot finish.
-            oracle
-                .remove_link(participants[0].clone(), participants[1].clone())
-                .await
-                .unwrap();
-            oracle
-                .remove_link(participants[1].clone(), participants[0].clone())
-                .await
-                .unwrap();
+            commonware_p2p::block!(requester_control, participants[1].clone(), "unavailable");
+            commonware_p2p::block!(requester_control, participants[3].clone(), "unavailable");
             oracle
                 .add_link(
                     participants[0].clone(),
@@ -847,142 +1011,145 @@ mod tests {
         assert_targeted_fetch_does_not_restrict_existing_backfill(0);
     }
 
+    /// Request expiry and retry backoff use their independently configured durations.
+    #[test_async]
+    async fn retry_delay_is_independent_of_request_timeout() {
+        let runtime = deterministic::Runner::timed(Duration::from_secs(5));
+        runtime.start(|mut context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let fetch_timeout = NZDuration!(Duration::from_secs(1));
+            let fetch_retry_delay = Duration::from_millis(100);
+            let start = context.current();
+
+            // The peer accepts requests but remains silent.
+            let (sender, receiver) = inert_channel(&participants);
+            let (voter_sender, _voter_receiver) = mailbox::new(context.child("voter"), NZUsize!(8));
+            let (requester, mut requester_mailbox) = TestActor::new(
+                context.child("requester"),
+                Config {
+                    scheme: schemes[0].clone(),
+                    blocker: NoopBlocker::default(),
+                    strategy: Sequential,
+                    epoch: EPOCH,
+                    mailbox_size: NZUsize!(8),
+                    fetch_timeout,
+                    fetch_retry_delay,
+                    term_length: TermLength::ONE,
+                },
+            );
+            let _requester = requester.start(voter::Mailbox::new(voter_sender), sender, receiver);
+            let _requester_journal =
+                open(&context, "requester_journal", &mut requester_mailbox).await;
+            requester_mailbox.resolve(
+                View::new(2),
+                View::new(1),
+                Kind::Notarization,
+                Some(participants[1].clone()),
+            );
+            context.sleep_until(start + Duration::from_millis(50)).await;
+            assert!(has_metric_value(
+                &context.encode(),
+                "requests_sent_total",
+                1
+            ));
+
+            // Expiry alone cannot dispatch the next request while its backoff is pending.
+            context
+                .sleep_until(start + fetch_timeout.get() + fetch_retry_delay / 2)
+                .await;
+            assert!(has_metric_value(
+                &context.encode(),
+                "requests_sent_total",
+                1
+            ));
+
+            // The shorter retry delay releases the request before another timeout elapses.
+            context
+                .sleep_until(start + fetch_timeout.get() + fetch_retry_delay * 2)
+                .await;
+            assert!(has_metric_value(
+                &context.encode(),
+                "requests_sent_total",
+                2
+            ));
+        });
+    }
+
     /// A committee member whose scheme cannot sign never selects itself as a fetch target.
     #[test_async]
     async fn member_without_share_does_not_fetch_from_itself() {
         let runtime = deterministic::Runner::timed(Duration::from_secs(10));
         runtime.start(|mut context| async move {
+            let fixture = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let member = ed25519::first_member(&fixture, NAMESPACE);
             let Fixture {
                 participants,
                 schemes,
                 verifier,
                 ..
-            } = ed25519::fixture(&mut context, NAMESPACE, 4);
-            let (network, oracle) = Network::new_with_peers(
-                context.child("network"),
-                NetworkConfig {
-                    max_size: 1024 * 1024,
-                    max_peers_per_set: NZUsize!(participants.len()),
-                    disconnect_on_block: true,
-                    tracked_peer_sets: NZUsize!(1),
-                },
-                participants.clone(),
-            )
-            .await;
-            network.start();
-
-            let mut connections = Vec::new();
-            for participant in &participants {
-                connections.push(
-                    oracle
-                        .control(participant.clone())
-                        .register(2, Quota::per_second(NZU32!(1_000)))
-                        .await
-                        .unwrap(),
-                );
-            }
-            let mut connections = connections.into_iter();
-            let requester_connection = connections.next().unwrap();
-            let responder_connection = connections.next().unwrap();
-            let _unused_connections: Vec<_> = connections.collect();
-
-            let link = Link {
-                latency: Duration::from_millis(10),
-                jitter: Duration::from_millis(1),
-                success_rate: probability!(1.0),
+            } = fixture;
+            let fetch_timeout = NZDuration!(Duration::from_secs(5));
+            let (checked_sender, mut checked_receiver) = mpsc::unbounded_channel();
+            let sender = RateLimitedSender {
+                checked: checked_sender,
+                ready_at: context.current() + fetch_timeout.get(),
             };
-            for (from, to) in [(0, 1), (1, 0)] {
-                oracle
-                    .add_link(
-                        participants[from].clone(),
-                        participants[to].clone(),
-                        link.clone(),
-                    )
-                    .await
-                    .unwrap();
-            }
-
-            // The requester is participant 0 and runs a member scheme that cannot sign. Its key
-            // sorts first among equally scored peers. The network accepts a self-addressed request
-            // and drops it, so a fetch the requester sends to itself would stall until the fetch
-            // timeout.
-            let member = ed25519::Scheme::member(
-                NAMESPACE,
-                verifier.participants().clone(),
-                &participants[0],
-            )
-            .expect("requester must be a participant");
-            let fetch_timeout = Duration::from_secs(5);
-            let (requester_voter_sender, mut requester_voter_receiver) =
+            let (_, receiver) = inert_channel(&participants);
+            let (requester_voter_sender, _requester_voter_receiver) =
                 mailbox::new(context.child("requester_voter"), NZUsize!(8));
             let (requester, mut requester_mailbox) = TestActor::new(
                 context.child("requester"),
                 Config {
                     scheme: member,
-                    blocker: NoopBlocker,
+                    blocker: NoopBlocker::default(),
                     strategy: Sequential,
                     epoch: EPOCH,
                     mailbox_size: NZUsize!(8),
                     fetch_timeout,
+                    fetch_retry_delay: fetch_timeout.get(),
                     term_length: TermLength::ONE,
                 },
             );
-            requester_mailbox.replayed();
+            let requester_journal =
+                open(&context, "requester_journal", &mut requester_mailbox).await;
             let _requester = requester.start(
                 voter::Mailbox::new(requester_voter_sender),
-                requester_connection.0,
-                requester_connection.1,
+                sender,
+                receiver,
             );
 
-            let (responder_voter_sender, _responder_voter_receiver) =
-                mailbox::new(context.child("responder_voter"), NZUsize!(8));
-            let (responder, mut responder_mailbox) = TestActor::new(
-                context.child("responder"),
-                Config {
-                    scheme: schemes[1].clone(),
-                    blocker: NoopBlocker,
-                    strategy: Sequential,
-                    epoch: EPOCH,
-                    mailbox_size: NZUsize!(8),
-                    fetch_timeout,
-                    term_length: TermLength::ONE,
-                },
+            // Advancing to view 2 opens a background fetch for view 1. Rate limiting
+            // every peer makes it inspect the entire candidate set in one synchronous
+            // pass, regardless of selection order.
+            let _requester_journal = publish(
+                requester_journal,
+                &mut requester_mailbox,
+                Certificate::Nullification(build_nullification(
+                    &schemes,
+                    &verifier,
+                    EPOCH,
+                    View::new(2),
+                )),
+            )
+            .await;
+            let mut checked = vec![
+                checked_receiver
+                    .recv()
+                    .await
+                    .expect("background fetch must check a candidate"),
+            ];
+            while let Ok(peer) = checked_receiver.try_recv() {
+                checked.push(peer);
+            }
+            checked.sort();
+            assert_eq!(
+                checked,
+                participants.iter().skip(1).cloned().collect::<Vec<_>>()
             );
-            responder_mailbox.replayed();
-            let _responder = responder.start(
-                voter::Mailbox::new(responder_voter_sender),
-                responder_connection.0,
-                responder_connection.1,
-            );
-
-            let requested = View::new(1);
-            let available = build_nullification(&schemes, &verifier, EPOCH, requested);
-            responder_mailbox.updated(Certificate::Nullification(available.clone()));
-            context.sleep(Duration::from_millis(10)).await;
-
-            // Advancing to view 2 opens a background fetch for view 1. The responder must
-            // answer it well within the fetch timeout.
-            requester_mailbox.updated(Certificate::Nullification(build_nullification(
-                &schemes,
-                &verifier,
-                EPOCH,
-                View::new(2),
-            )));
-            let recovered = select! {
-                message = requester_voter_receiver.recv() => {
-                    message.expect("voter mailbox must stay open")
-                },
-                _ = context.sleep(fetch_timeout / 2) => {
-                    panic!("member must fetch the certificate from the responder");
-                },
-            };
-            assert!(matches!(
-                recovered,
-                voter::Message::Verified {
-                    certificate: Certificate::Nullification(nullification),
-                    ..
-                } if nullification == available
-            ));
         });
     }
 
@@ -999,7 +1166,11 @@ mod tests {
                 ..
             } = ed25519::fixture(&mut context, NAMESPACE, 4);
             let elector: RoundRobinElector<TestScheme> = RoundRobin::<Sha256>::default()
-                .with_term(TERM_LENGTH, Duration::from_secs(1), ViewDelta::new(0))
+                .with_term(
+                    TERM_LENGTH,
+                    NZDuration!(Duration::from_secs(1)),
+                    ViewDelta::new(0),
+                )
                 .build(schemes[0].participants());
             let leader = usize::from(elector.elect(Round::new(EPOCH, View::new(1)), ()));
             assert_eq!(
@@ -1058,15 +1229,17 @@ mod tests {
                 context.child("requester"),
                 Config {
                     scheme: schemes[0].clone(),
-                    blocker: NoopBlocker,
+                    blocker: NoopBlocker::default(),
                     strategy: Sequential,
                     epoch: EPOCH,
                     mailbox_size: NZUsize!(8),
-                    fetch_timeout: Duration::from_millis(200),
+                    fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                    fetch_retry_delay: Duration::from_millis(200),
                     term_length: TERM_LENGTH,
                 },
             );
-            requester_mailbox.replayed();
+            let _requester_journal =
+                open(&context, "requester_journal", &mut requester_mailbox).await;
             let _requester = requester.start(
                 voter::Mailbox::new(requester_voter_sender),
                 requester_connection.0,
@@ -1083,25 +1256,35 @@ mod tests {
                     context.child("holder"),
                     Config {
                         scheme: schemes[index].clone(),
-                        blocker: NoopBlocker,
+                        blocker: NoopBlocker::default(),
                         strategy: Sequential,
                         epoch: EPOCH,
                         mailbox_size: NZUsize!(8),
-                        fetch_timeout: Duration::from_millis(200),
+                        fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                        fetch_retry_delay: Duration::from_millis(200),
                         term_length: TERM_LENGTH,
                     },
                 );
-                holder_mailbox.replayed();
+                let holder_journal = open(
+                    &context,
+                    &format!("holder_journal_{index}"),
+                    &mut holder_mailbox,
+                )
+                .await;
                 let handle = holder.start(
                     voter::Mailbox::new(voter_sender),
                     connection.0,
                     connection.1,
                 );
-                holder_mailbox.updated(Certificate::Notarization(parent.clone()));
-                holder_mailbox.certified(parent.clone(), true);
+                let journal = publish(
+                    holder_journal,
+                    &mut holder_mailbox,
+                    Certificate::Notarization(parent.clone()),
+                )
+                .await;
 
                 // Keep the holder and its mailboxes alive until the fetch completes.
-                holders.push((handle, holder_mailbox, voter_receiver));
+                holders.push((handle, holder_mailbox, voter_receiver, journal));
             }
 
             // Request the parent from any peer. The voter test covers the child
@@ -1127,10 +1310,367 @@ mod tests {
         });
     }
 
+    type TestChannel = (
+        simulated::Sender<PublicKey, deterministic::Context>,
+        simulated::Receiver<PublicKey>,
+    );
+    type Wire = WireMessage<U64>;
+
+    /// Connect the holder to each peer in committee order.
+    async fn serving_network(
+        context: &deterministic::Context,
+        participants: &[PublicKey],
+        holder: &PublicKey,
+        quota: Quota,
+    ) -> (TestChannel, Vec<TestChannel>) {
+        // Track the whole committee before registering its channels.
+        let (network, oracle) = Network::new_with_peers(
+            context.child("network"),
+            NetworkConfig {
+                max_size: 1024 * 1024,
+                max_peers_per_set: NZUsize!(participants.len()),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(1),
+            },
+            participants.iter().cloned(),
+        )
+        .await;
+        network.start();
+
+        // Give each peer a bidirectional link to the holder.
+        let channel = oracle
+            .control(holder.clone())
+            .register(2, quota)
+            .await
+            .unwrap();
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::ZERO,
+            success_rate: probability!(1.0),
+        };
+        let mut peers = Vec::new();
+        for peer in participants.iter().filter(|peer| *peer != holder) {
+            peers.push(
+                oracle
+                    .control(peer.clone())
+                    .register(2, quota)
+                    .await
+                    .unwrap(),
+            );
+            oracle
+                .add_link(peer.clone(), holder.clone(), link.clone())
+                .await
+                .unwrap();
+            oracle
+                .add_link(holder.clone(), peer.clone(), link.clone())
+                .await
+                .unwrap();
+        }
+        (channel, peers)
+    }
+
+    async fn serving_actor<E: Clock + CryptoRng + Metrics + Spawner + Storage>(
+        context: &E,
+        scheme: TestScheme,
+        proof: TestCertificate,
+    ) -> (TestActor<E>, TestMailbox<E>, TestJournal<E>) {
+        // Only the replay marker fits in the resolver's ready queue before startup.
+        let (actor, mut mailbox) = TestActor::new(
+            context.child("holder"),
+            Config {
+                scheme,
+                blocker: NoopBlocker::default(),
+                strategy: Sequential,
+                epoch: EPOCH,
+                mailbox_size: NZUsize!(1),
+                fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                fetch_retry_delay: Duration::from_millis(200),
+                term_length: TERM_LENGTH,
+            },
+        );
+
+        // Keep the writer alive until all requests finish.
+        let journal = open(context, "holder_journal", &mut mailbox).await;
+        let journal = publish(journal, &mut mailbox, proof).await;
+        (actor, mailbox, journal)
+    }
+
+    fn request(id: u64, view: View) -> Bytes {
+        Wire {
+            id,
+            payload: Payload::Request(view.into()),
+        }
+        .encode()
+    }
+
+    async fn receive(receiver: &mut simulated::Receiver<PublicKey>) -> Wire {
+        let (_, bytes) = receiver.recv().await.unwrap();
+        Wire::decode_cfg(bytes, &()).unwrap()
+    }
+
+    /// A peer reading a cold section must leave incoming repair and other peers free to progress.
+    #[test_async]
+    async fn cold_read_allows_repair_and_serving() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Two peers ask the holder for view 2. A third supplies a newer finalization.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let holder = &participants[0];
+            let ((sender, receiver), mut peers) = serving_network(
+                &context,
+                &participants,
+                holder,
+                Quota::per_second(NZU32!(10)),
+            )
+            .await;
+            let [
+                (first_tx, first_rx),
+                (second_tx, second_rx),
+                (source_tx, source_rx),
+            ] = peers.as_mut_slice()
+            else {
+                panic!("expected two requesters and a repair source");
+            };
+            let gates = Gates::default();
+            let storage = DelayedReadContext {
+                inner: context.child("storage"),
+                pending: gates.clone(),
+            };
+            let original = Certificate::Nullification(build_nullification(
+                &schemes,
+                &verifier,
+                EPOCH,
+                View::new(1),
+            ));
+            let (actor, mut mailbox, journal) =
+                serving_actor(&storage, schemes[0].clone(), original.clone()).await;
+            let (voter, mut delivered) = mailbox::new(context.child("voter"), NZUsize!(1));
+            let _holder = actor.start(voter::Mailbox::new(voter), sender, receiver);
+
+            // The proof spans more pages than the cache holds. Wait for actual storage I/O.
+            let view = View::new(2);
+            let gate = gates.arm();
+            first_tx.send(Recipients::One(holder.clone()), request(1, view), true);
+            gate.blocked.await.unwrap();
+
+            // Resolve a missing parent through the network while the first reply is blocked.
+            let parent = View::new(10);
+            let finalized =
+                Certificate::Finalization(build_finalization(&schemes, &verifier, EPOCH, parent));
+            mailbox.resolve(
+                parent.next(),
+                parent,
+                Kind::Notarization,
+                Some(participants[3].clone()),
+            );
+            let fetch = receive(source_rx).await;
+            assert_eq!(fetch.payload, Payload::Request(parent.into()));
+            let response = Wire {
+                id: fetch.id,
+                payload: Payload::Response(finalized.encode()),
+            };
+            source_tx.send(Recipients::One(holder.clone()), response.encode(), true);
+            assert!(matches!(
+                delivered.recv().await.unwrap(),
+                voter::Message::Verified { certificate, .. } if certificate == finalized
+            ));
+
+            // The second peer gets the finalization before the old read can finish.
+            let (_journal, pruned) = journal.prune(parent.get()).await.unwrap();
+            assert!(pruned);
+            second_tx.send(Recipients::One(holder.clone()), request(2, view), true);
+            assert_eq!(
+                receive(second_rx).await,
+                Wire {
+                    id: 2,
+                    payload: Payload::Response(finalized.encode())
+                }
+            );
+
+            // The first reader still holds the section it selected before pruning.
+            gate.release.send(()).unwrap();
+            assert_eq!(
+                receive(first_rx).await,
+                Wire {
+                    id: 1,
+                    payload: Payload::Response(original.encode())
+                }
+            );
+        });
+    }
+
+    #[test_async]
+    async fn pruned_certificates_miss_without_stopping_the_resolver() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Publish a notarization and a covering nullification in separate sections.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let holder = &participants[0];
+            let ((sender, receiver), mut peers) = serving_network(
+                &context,
+                &participants,
+                holder,
+                Quota::per_second(NZU32!(10)),
+            )
+            .await;
+            let exact = View::new(1);
+            let notarization =
+                Certificate::Notarization(build_notarization(&schemes, &verifier, EPOCH, exact));
+            let nullification = |view| {
+                Certificate::Nullification(build_nullification(&schemes, &verifier, EPOCH, view))
+            };
+            let skipped = nullification(View::new(2));
+            let retained = nullification(View::new(6));
+            let (actor, mut mailbox, journal) =
+                serving_actor(&context, schemes[0].clone(), notarization.clone()).await;
+            let journal = publish(journal, &mut mailbox, skipped.clone()).await;
+            let journal = publish(journal, &mut mailbox, retained.clone()).await;
+            let (voter, _delivered) = mailbox::new(context.child("voter"), NZUsize!(1));
+            let _holder = actor.start(voter::Mailbox::new(voter), sender, receiver);
+
+            // Prove the resolver knows both locations before the voter prunes them.
+            let (tx, rx) = &mut peers[0];
+            let mut check = async |id, view, payload| {
+                tx.send(Recipients::One(holder.clone()), request(id, view), true);
+                assert_eq!(receive(rx).await, Wire { id, payload });
+            };
+            let covered = View::new(3);
+            check(1, exact, Payload::Response(notarization.encode())).await;
+            check(2, covered, Payload::Response(skipped.encode())).await;
+
+            // The journal's view advances before the resolver receives the finalization.
+            let (_journal, pruned) = journal.prune(retained.view().get()).await.unwrap();
+            assert!(pruned);
+            check(3, exact, Payload::Error).await;
+            check(4, covered, Payload::Error).await;
+            check(5, retained.view(), Payload::Response(retained.encode())).await;
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::closed(false)]
+    #[should_panic(expected = "failed to read certificate")]
+    #[case::failed(true)]
+    fn interrupted_certificate_read(#[case] fail: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Serve a certificate too large to stay in the journal cache.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let holder = &participants[0];
+            let ((sender, receiver), mut peers) = serving_network(
+                &context,
+                &participants,
+                holder,
+                Quota::per_second(NZU32!(10)),
+            )
+            .await;
+            let gates = Gates::default();
+            let storage = DelayedReadContext {
+                inner: context.child("storage"),
+                pending: gates.clone(),
+            };
+            let proof = Certificate::Nullification(build_nullification(
+                &schemes,
+                &verifier,
+                EPOCH,
+                View::new(1),
+            ));
+            let (actor, _mailbox, _journal) =
+                serving_actor(&storage, schemes[0].clone(), proof).await;
+            let (voter, _delivered) = mailbox::new(context.child("voter"), NZUsize!(1));
+            let task = actor.start(voter::Mailbox::new(voter), sender, receiver);
+
+            // Interrupt the same read with either a storage fault or a closed worker.
+            let gate = gates.arm();
+            peers[0].0.send(
+                Recipients::One(holder.clone()),
+                request(1, View::new(2)),
+                true,
+            );
+            gate.blocked.await.unwrap();
+            if fail {
+                context.storage().set_read_rate(Some(probability!(1.0)));
+                gate.release.send(()).unwrap();
+            } else {
+                drop(gate.release);
+            }
+            task.await.unwrap();
+        });
+    }
+
+    /// Peer requests the network admits are all served even when every peer bursts at once.
+    #[test_async]
+    async fn served_requests_hold_channel_capacity() {
+        /// Requests sent by each peer before the holder starts.
+        const BURST: u32 = 2;
+
+        let runtime = deterministic::Runner::timed(Duration::from_secs(10));
+        runtime.start(|mut context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let quota = Quota::per_second(NonZeroU32::new(BURST).unwrap());
+            let holder = &participants[1];
+            let ((sender, receiver), mut requesters) =
+                serving_network(&context, &participants, holder, quota).await;
+
+            // Each requester sends its full burst before the holder starts, so the holder's
+            // resolver engine forwards every request to the handler in one pass.
+            let view = View::new(1);
+            for (index, (peer, _)) in requesters.iter_mut().enumerate() {
+                for id in 0..BURST {
+                    let id = index as u64 * u64::from(BURST) + u64::from(id);
+                    peer.send(Recipients::One(holder.clone()), request(id, view), true);
+                }
+            }
+            context.sleep(Duration::from_millis(50)).await;
+
+            // The handler mailbox holds the channel's capacity even with a mailbox size of one.
+            let (voter_sender, _voter_receiver) =
+                mailbox::new(context.child("holder_voter"), NZUsize!(8));
+            let proof =
+                Certificate::Nullification(build_nullification(&schemes, &verifier, EPOCH, view));
+            let (actor, _mailbox, _journal) =
+                serving_actor(&context, schemes[1].clone(), proof.clone()).await;
+            let _holder = actor.start(voter::Mailbox::new(voter_sender), sender, receiver);
+
+            // Check the proof on every reply and reject duplicate request IDs.
+            let mut answered = BTreeSet::new();
+            let expected = Payload::Response(proof.encode());
+            for (_, receiver) in requesters.iter_mut() {
+                for _ in 0..BURST {
+                    let reply = select! {
+                        reply = receive(receiver) => reply,
+                        _ = context.sleep(Duration::from_secs(2)) => {
+                            panic!("every request in the burst must be answered");
+                        },
+                    };
+                    assert_eq!(reply.payload, expected);
+                    assert!(answered.insert(reply.id));
+                }
+            }
+        });
+    }
+
     /// A valid notarization that does not settle the ask does not prevent a
     /// different peer from supplying the requested nullification.
     #[test_async]
-    async fn ambiguous_notarization_does_not_block_nullification_fetch() {
+    async fn unresolved_delivery_does_not_block_nullification_fetch() {
         let runtime = deterministic::Runner::timed(Duration::from_secs(10));
         runtime.start(|mut context| async move {
             let Fixture {
@@ -1192,19 +1732,27 @@ mod tests {
 
             let (requester_voter_sender, mut requester_voter_receiver) =
                 mailbox::new(context.child("requester_voter"), NZUsize!(8));
-            let (requester, mut requester_mailbox) = TestActor::new(
+
+            // The resolver can retry an unlinked peer. Make the notarization
+            // holder the only eligible responder for the first fetch.
+            let mut requester_control = oracle.control(participants[0].clone());
+            commonware_p2p::block!(requester_control, participants[2].clone(), "unavailable");
+            commonware_p2p::block!(requester_control, participants[3].clone(), "unavailable");
+            let (requester, mut requester_mailbox) = Actor::<_, _, _, Sha256Digest, _>::new(
                 context.child("requester"),
                 Config {
                     scheme: schemes[0].clone(),
-                    blocker: NoopBlocker,
+                    blocker: requester_control.clone(),
                     strategy: Sequential,
                     epoch: EPOCH,
                     mailbox_size: NZUsize!(8),
-                    fetch_timeout: Duration::from_millis(200),
+                    fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                    fetch_retry_delay: Duration::from_millis(200),
                     term_length: TermLength::ONE,
                 },
             );
-            requester_mailbox.replayed();
+            let requester_journal =
+                open(&context, "requester_journal", &mut requester_mailbox).await;
             let _requester = requester.start(
                 voter::Mailbox::new(requester_voter_sender),
                 requester_connection.0,
@@ -1217,15 +1765,21 @@ mod tests {
                 context.child("first_responder"),
                 Config {
                     scheme: schemes[1].clone(),
-                    blocker: NoopBlocker,
+                    blocker: NoopBlocker::default(),
                     strategy: Sequential,
                     epoch: EPOCH,
                     mailbox_size: NZUsize!(8),
-                    fetch_timeout: Duration::from_millis(200),
+                    fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                    fetch_retry_delay: Duration::from_millis(200),
                     term_length: TermLength::ONE,
                 },
             );
-            first_responder_mailbox.replayed();
+            let first_responder_journal = open(
+                &context,
+                "first_responder_journal",
+                &mut first_responder_mailbox,
+            )
+            .await;
             let _first_responder = first_responder.start(
                 voter::Mailbox::new(first_voter_sender),
                 first_responder_connection.0,
@@ -1238,15 +1792,21 @@ mod tests {
                 context.child("nullification_holder"),
                 Config {
                     scheme: schemes[2].clone(),
-                    blocker: NoopBlocker,
+                    blocker: NoopBlocker::default(),
                     strategy: Sequential,
                     epoch: EPOCH,
                     mailbox_size: NZUsize!(8),
-                    fetch_timeout: Duration::from_millis(200),
+                    fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                    fetch_retry_delay: Duration::from_millis(200),
                     term_length: TermLength::ONE,
                 },
             );
-            nullification_holder_mailbox.replayed();
+            let nullification_holder_journal = open(
+                &context,
+                "nullification_holder_journal",
+                &mut nullification_holder_mailbox,
+            )
+            .await;
             let _nullification_holder = nullification_holder.start(
                 voter::Mailbox::new(holder_voter_sender),
                 nullification_holder_connection.0,
@@ -1256,20 +1816,33 @@ mod tests {
             let requested = View::new(1);
             let notarized = requested.next();
             let notarization = build_notarization(&schemes, &verifier, EPOCH, notarized);
-            first_responder_mailbox.updated(Certificate::Notarization(notarization.clone()));
-            // Certifying the notarization makes it the responder's floor, so
-            // the responder answers a lower-view request with it.
-            first_responder_mailbox.certified(notarization.clone(), true);
+            // The certified floor answers a lower-view request.
+            let _first = publish(
+                first_responder_journal,
+                &mut first_responder_mailbox,
+                Certificate::Notarization(notarization.clone()),
+            )
+            .await;
             let nullification = build_nullification(&schemes, &verifier, EPOCH, requested);
-            nullification_holder_mailbox.updated(Certificate::Nullification(nullification.clone()));
+            let _nullification_holder_journal = publish(
+                nullification_holder_journal,
+                &mut nullification_holder_mailbox,
+                Certificate::Nullification(nullification.clone()),
+            )
+            .await;
             context.sleep(Duration::from_millis(10)).await;
 
             // A later nullification exposes a gap and starts an unrestricted
             // background fetch. The only connected peer answers with a valid
             // notarization that does not settle the nullification ask.
-            requester_mailbox.updated(Certificate::Nullification(build_nullification(
-                &schemes, &verifier, EPOCH, notarized,
-            )));
+            let _requester_journal = publish(
+                requester_journal,
+                &mut requester_mailbox,
+                Certificate::Nullification(build_nullification(
+                    &schemes, &verifier, EPOCH, notarized,
+                )),
+            )
+            .await;
             let first = select! {
                 message = requester_voter_receiver.recv() => {
                     message.expect("voter mailbox closed")
@@ -1286,6 +1859,8 @@ mod tests {
                 } if fetched == &notarization
             ));
 
+            // Switch to the nullification holder once both directions are linked.
+            commonware_p2p::block!(requester_control, participants[1].clone(), "unavailable");
             oracle
                 .add_link(
                     participants[0].clone(),
@@ -1299,19 +1874,13 @@ mod tests {
                 .await
                 .unwrap();
             oracle
-                .remove_link(participants[0].clone(), participants[1].clone())
-                .await
-                .unwrap();
-            oracle
-                .remove_link(participants[1].clone(), participants[0].clone())
+                .unblock(participants[0].clone(), participants[2].clone())
                 .await
                 .unwrap();
             context.sleep(Duration::from_millis(10)).await;
 
-            // A targeted ancestry ask for the same view attaches another
-            // subscriber. The ambiguous notarization answer released the
-            // network slot, so another peer can supply the nullification
-            // this proposal actually needs.
+            // The unresolved delivery releases the network slot. An ancestry subscriber
+            // for the same view can fetch the needed nullification from another peer.
             requester_mailbox.resolve(
                 View::new(3),
                 requested,
@@ -1323,7 +1892,7 @@ mod tests {
                     message.expect("voter mailbox closed")
                 },
                 _ = context.sleep(Duration::from_secs(2)) => {
-                    panic!("ambiguous notarization answer blocked ancestry repair");
+                    panic!("unresolved delivery blocked ancestry repair");
                 },
             };
             assert!(matches!(
@@ -1342,18 +1911,14 @@ mod tests {
     async fn scan_fetches_issue_as_one_batch() {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
-            let Fixture {
-                schemes, verifier, ..
-            } = ed25519::fixture(&mut context, NAMESPACE, 4);
-            let mut actor = build_actor(context, verifier.clone(), TERM_LENGTH);
+            let Fixture { verifier, .. } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let mut actor = build_actor(context, verifier, TERM_LENGTH);
             let mut resolver = RecordingResolver::default();
 
-            let nullification = build_nullification(&schemes, &verifier, EPOCH, View::new(20));
-            actor.updated(&mut resolver, &Certificate::Nullification(nullification));
+            actor.updated(&mut resolver, &Update::Nullification(View::new(20), None));
             assert_eq!(resolver.batches(), vec![vec![1, 6, 11, 16]]);
 
-            let nullification = build_nullification(&schemes, &verifier, EPOCH, View::new(6));
-            actor.updated(&mut resolver, &Certificate::Nullification(nullification));
+            actor.updated(&mut resolver, &Update::Nullification(View::new(6), None));
             assert_eq!(resolver.batches(), vec![vec![1, 6, 11, 16]]);
             assert!(resolver.singles().is_empty());
             assert_eq!(resolver.outstanding(), vec![1, 11, 16]);
@@ -1371,40 +1936,42 @@ mod tests {
             let mut resolver = RecordingResolver::default();
 
             // The first certificate emits requests at the term anchors.
-            let nullification = build_nullification(&schemes, &verifier, EPOCH, View::new(20));
-            actor.updated(&mut resolver, &Certificate::Nullification(nullification));
+            actor.updated(&mut resolver, &Update::Nullification(View::new(20), None));
             assert_eq!(resolver.outstanding(), vec![1, 6, 11, 16]);
 
             // A covering nullification retains out only its own term's requests
             // (here, the request at its own view): views below its start and
             // above its term end stay pending.
-            let nullification = build_nullification(&schemes, &verifier, EPOCH, View::new(6));
-            actor.updated(&mut resolver, &Certificate::Nullification(nullification));
+            actor.updated(&mut resolver, &Update::Nullification(View::new(6), None));
             assert_eq!(resolver.outstanding(), vec![1, 11, 16]);
 
             // A mid-term floor raise drops the requests below it and re-scans
             // the stranded term tail (view 5).
             let finalization = build_finalization(&schemes, &verifier, EPOCH, View::new(4));
-            actor.updated(&mut resolver, &Certificate::Finalization(finalization));
+            actor.updated(
+                &mut resolver,
+                &Update::received(&TestCertificate::Finalization(finalization)),
+            );
             assert_eq!(resolver.outstanding(), vec![5, 11, 16]);
 
             // A below-floor nullification covering the floor's term retains
             // out the request at its term end (view 5), not just the request
             // at its own view.
-            let nullification = build_nullification(&schemes, &verifier, EPOCH, View::new(2));
-            actor.updated(&mut resolver, &Certificate::Nullification(nullification));
+            actor.updated(&mut resolver, &Update::Nullification(View::new(2), None));
             assert_eq!(resolver.outstanding(), vec![11, 16]);
 
             // A floor raise drops the request at the floor view itself and
             // re-scans the stranded term tail (view 12).
             let finalization = build_finalization(&schemes, &verifier, EPOCH, View::new(11));
-            actor.updated(&mut resolver, &Certificate::Finalization(finalization));
+            actor.updated(
+                &mut resolver,
+                &Update::received(&TestCertificate::Finalization(finalization)),
+            );
             assert_eq!(resolver.outstanding(), vec![12, 16]);
 
             // A nullification at the floor covering the floor's term retains
             // out mid-term requests strictly inside its range.
-            let nullification = build_nullification(&schemes, &verifier, EPOCH, View::new(11));
-            actor.updated(&mut resolver, &Certificate::Nullification(nullification));
+            actor.updated(&mut resolver, &Update::Nullification(View::new(11), None));
             assert_eq!(resolver.outstanding(), vec![16]);
         });
     }
@@ -1497,12 +2064,7 @@ mod tests {
             // the targeted nullification request. It must preserve the
             // targeted parent request. That opposite evidence is the reason
             // the parent certificate is still needed.
-            actor.updated(
-                &mut resolver,
-                &Certificate::Nullification(build_nullification(
-                    &schemes, &verifier, EPOCH, requested,
-                )),
-            );
+            actor.updated(&mut resolver, &Update::Nullification(requested, None));
             assert_eq!(
                 resolver.subscriptions(3),
                 vec![Ask::ancestry(Kind::Notarization)]
@@ -1546,13 +2108,7 @@ mod tests {
                 subscriber: Ask::backfill(),
                 span: tracing::Span::none(),
             });
-            let second_notarization =
-                build_notarization(&schemes, &verifier, EPOCH, second_requested);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(second_notarization.clone()),
-            );
-            actor.certified(&mut resolver, second_notarization, true);
+            certify(&mut actor, &mut resolver, second_requested);
 
             // The certified notarization is now the floor, which satisfies
             // background repair at that view. The targeted nullification ask
@@ -1582,9 +2138,9 @@ mod tests {
             let finalized = second_requested;
             actor.updated(
                 &mut resolver,
-                &Certificate::Finalization(build_finalization(
+                &Update::received(&TestCertificate::Finalization(build_finalization(
                     &schemes, &verifier, EPOCH, finalized,
-                )),
+                ))),
             );
             assert!(resolver.outstanding().is_empty());
             actor.resolve(
@@ -1603,32 +2159,23 @@ mod tests {
     async fn exact_certified_notarization_is_preferred_over_covering_nullification_and_floor() {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
-            let Fixture {
-                schemes, verifier, ..
-            } = ed25519::fixture(&mut context, NAMESPACE, 4);
-            let mut responder =
-                build_actor(context.child("responder"), verifier.clone(), TERM_LENGTH);
+            let Fixture { verifier, .. } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let mut responder = build_actor(context.child("responder"), verifier, TERM_LENGTH);
             let mut responder_resolver = RecordingResolver::default();
 
             let requested = View::new(3);
-            let nullification = Certificate::Nullification(build_nullification(
-                &schemes, &verifier, EPOCH, requested,
-            ));
-            responder.updated(&mut responder_resolver, &nullification);
-            let parent = build_notarization(&schemes, &verifier, EPOCH, requested);
-            let expected_parent = Certificate::Notarization(parent.clone()).encode();
+            let nullification = Location {
+                section: requested.get(),
+                offset: 1,
+            };
             responder.updated(
                 &mut responder_resolver,
-                &Certificate::Notarization(parent.clone()),
+                &Update::Nullification(requested, Some(nullification)),
             );
-            responder.certified(&mut responder_resolver, parent, true);
+            let expected_parent = Response::Stored(at(requested));
+            certify(&mut responder, &mut responder_resolver, requested);
             let floor = View::new(4);
-            let floor_notarization = build_notarization(&schemes, &verifier, EPOCH, floor);
-            responder.updated(
-                &mut responder_resolver,
-                &Certificate::Notarization(floor_notarization.clone()),
-            );
-            responder.certified(&mut responder_resolver, floor_notarization, true);
+            certify(&mut responder, &mut responder_resolver, floor);
 
             // Both a covering nullification and the exact certified parent are
             // held for the requested view.
@@ -1656,23 +2203,17 @@ mod tests {
             let finalization = Certificate::Finalization(build_finalization(
                 &schemes, &verifier, EPOCH, requested,
             ));
-            responder.updated(&mut responder_resolver, &finalization);
+            responder.updated(&mut responder_resolver, &Update::received(&finalization));
 
             let floor = View::new(6);
-            let notarization = build_notarization(&schemes, &verifier, EPOCH, floor);
-            responder.updated(
-                &mut responder_resolver,
-                &Certificate::Notarization(notarization.clone()),
-            );
-            responder.certified(&mut responder_resolver, notarization, true);
+            certify(&mut responder, &mut responder_resolver, floor);
 
             // The notarization is now the construction floor, but returning it
-            // for view 3 would leave the targeted ask ambiguous. The retained
+            // for view 3 would leave the targeted ask unresolved. The retained
             // finalization settles that ask instead.
-            let data = responder
-                .state
-                .produce(requested)
-                .expect("responder should retain settling finalization");
+            let Some(Response::Finalization(data)) = responder.state.produce(requested) else {
+                panic!("responder should retain settling finalization");
+            };
 
             let (voter_tx, _voter_rx) = mailbox::new(context.child("requester_voter"), NZUsize!(8));
             let mut voter = voter::Mailbox::new(voter_tx);
@@ -1690,7 +2231,10 @@ mod tests {
                 &mut voter,
                 &mut requester_resolver,
             );
-            assert_eq!(receiver.await.unwrap(), Outcome::Complete);
+            assert_eq!(
+                receiver.await.unwrap(),
+                Outcome::Resolved(Resolution::Complete)
+            );
         });
     }
 
@@ -1707,25 +2251,28 @@ mod tests {
             let mut resolver = RecordingResolver::default();
             let view = View::new(3);
             let notarization = build_notarization(&schemes, &verifier, EPOCH, view);
-            let encoded = Certificate::Notarization(notarization.clone()).encode();
+            let encoded = Certificate::Notarization(notarization).encode();
 
             let (response, receiver) = oneshot::channel();
             actor.handle_resolver(
                 HandlerMessage::Deliver {
                     span: tracing::Span::none(),
                     view,
-                    data: encoded.clone(),
+                    data: encoded,
                     asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
                     response,
                 },
                 &mut voter,
                 &mut resolver,
             );
-            assert_eq!(receiver.await.unwrap(), Outcome::Complete);
+            assert_eq!(
+                receiver.await.unwrap(),
+                Outcome::Resolved(Resolution::Complete)
+            );
             assert!(actor.state.produce(view).is_none());
 
-            actor.certified(&mut resolver, notarization, true);
-            assert_eq!(actor.state.produce(view), Some(encoded));
+            actor.certified(&mut resolver, view, Some(at(view)));
+            assert_eq!(actor.state.produce(view), Some(Response::Stored(at(view))));
         });
     }
 
@@ -1783,29 +2330,18 @@ mod tests {
         runtime.start(|mut context| async move {
             let Fixture {
                 participants,
-                schemes,
                 verifier,
                 ..
             } = ed25519::fixture(&mut context, NAMESPACE, 4);
-            let mut actor = build_actor(context, verifier.clone(), TermLength::ONE);
+            let mut actor = build_actor(context, verifier, TermLength::ONE);
             let mut resolver = RecordingResolver::default();
             let view = View::new(3);
 
             // Certify the view first, then request its coexisting
             // nullification as ancestry for a proposal that skips it.
-            let notarization = build_notarization(&schemes, &verifier, EPOCH, view);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(notarization.clone()),
-            );
-            actor.certified(&mut resolver, notarization, true);
+            certify(&mut actor, &mut resolver, view);
             let floor = View::new(8);
-            let certified_floor = build_notarization(&schemes, &verifier, EPOCH, floor);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(certified_floor.clone()),
-            );
-            actor.certified(&mut resolver, certified_floor.clone(), true);
+            certify(&mut actor, &mut resolver, floor);
             actor.resolve(
                 &mut resolver,
                 View::new(10),
@@ -1820,14 +2356,11 @@ mod tests {
 
             // The certified floor stays in place, but locally observing the
             // nullification must retire the exact targeted ask it satisfies.
-            actor.updated(
-                &mut resolver,
-                &Certificate::Nullification(build_nullification(&schemes, &verifier, EPOCH, view)),
-            );
+            actor.updated(&mut resolver, &Update::Nullification(view, None));
             assert!(resolver.outstanding().is_empty());
             assert_eq!(
                 actor.state.produce(View::new(6)),
-                Some(Certificate::Notarization(certified_floor).encode())
+                Some(Response::Stored(at(floor)))
             );
             actor.resolve(
                 &mut resolver,
@@ -1846,20 +2379,14 @@ mod tests {
         runtime.start(|mut context| async move {
             let Fixture {
                 participants,
-                schemes,
                 verifier,
                 ..
             } = ed25519::fixture(&mut context, NAMESPACE, 4);
-            let mut actor = build_actor(context, verifier.clone(), TERM_LENGTH);
+            let mut actor = build_actor(context, verifier, TERM_LENGTH);
             let mut resolver = RecordingResolver::default();
             let floor = View::new(6);
-            let floor_notarization = build_notarization(&schemes, &verifier, EPOCH, floor);
 
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(floor_notarization.clone()),
-            );
-            actor.certified(&mut resolver, floor_notarization, true);
+            certify(&mut actor, &mut resolver, floor);
 
             actor.resolve(
                 &mut resolver,
@@ -1885,11 +2412,10 @@ mod tests {
         runtime.start(|mut context| async move {
             let Fixture {
                 participants,
-                schemes,
                 verifier,
                 ..
             } = ed25519::fixture(&mut context, NAMESPACE, 4);
-            let mut actor = build_actor(context, verifier.clone(), TERM_LENGTH);
+            let mut actor = build_actor(context, verifier, TERM_LENGTH);
             let mut resolver = RecordingResolver::default();
             let view = View::new(5);
 
@@ -1900,12 +2426,8 @@ mod tests {
                 Kind::Notarization,
                 Some(participants[0].clone()),
             );
-            let notarization = build_notarization(&schemes, &verifier, EPOCH, view);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(notarization.clone()),
-            );
-            actor.certified(&mut resolver, notarization, false);
+            actor.updated(&mut resolver, &Update::Notarization(view));
+            actor.certified(&mut resolver, view, None);
 
             // A false certification verdict is permanent. Parent repair is
             // retired, while ordinary repair asks for the nullification that
@@ -1953,7 +2475,10 @@ mod tests {
                 &mut voter,
                 &mut resolver,
             );
-            assert_eq!(receiver.await.unwrap(), Outcome::Complete);
+            assert_eq!(
+                receiver.await.unwrap(),
+                Outcome::Resolved(Resolution::Complete)
+            );
 
             // Possession settles the ask, but the notarization is not served
             // until it certifies.
@@ -1967,21 +2492,16 @@ mod tests {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
             let Fixture {
-                schemes,
                 verifier,
                 participants,
                 ..
             } = ed25519::fixture(&mut context, NAMESPACE, 4);
-            let mut actor = build_actor(context, verifier.clone(), TERM_LENGTH);
+            let mut actor = build_actor(context, verifier, TERM_LENGTH);
             let mut resolver = RecordingResolver::default();
             let view = View::new(6);
 
-            let notarization = build_notarization(&schemes, &verifier, EPOCH, view);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(notarization.clone()),
-            );
-            actor.certified(&mut resolver, notarization, false);
+            actor.updated(&mut resolver, &Update::Notarization(view));
+            actor.certified(&mut resolver, view, None);
 
             // The notarization is no longer an answer, and the tombstone keeps a
             // delayed request from recreating the ask. A floor raise above the
@@ -1989,12 +2509,7 @@ mod tests {
             assert!(actor.state.uncertifiable(view));
             assert!(actor.state.produce(view).is_none());
             let floor = View::new(9);
-            let floor_notarization = build_notarization(&schemes, &verifier, EPOCH, floor);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(floor_notarization.clone()),
-            );
-            actor.certified(&mut resolver, floor_notarization, true);
+            certify(&mut actor, &mut resolver, floor);
 
             let targeted = resolver.targeted().len();
             actor.resolve(
@@ -2009,7 +2524,7 @@ mod tests {
     }
 
     #[test_async]
-    async fn tombstoned_notarization_delivery_completes_without_recording() {
+    async fn tombstoned_notarization_delivery_retires_without_recording() {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
             let Fixture {
@@ -2022,15 +2537,11 @@ mod tests {
             let view = View::new(6);
 
             let notarization = build_notarization(&schemes, &verifier, EPOCH, view);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(notarization.clone()),
-            );
-            actor.certified(&mut resolver, notarization.clone(), false);
+            actor.updated(&mut resolver, &Update::Notarization(notarization.view()));
+            actor.certified(&mut resolver, notarization.view(), None);
 
-            // Replaying the failed notarization is not new evidence: the voter
-            // is not re-notified and the view is not re-marked pending. The
-            // failed verdict settles the ask, so the fetch still completes.
+            // The failed verdict already settled this snapshot's ask. Its
+            // notarization cannot become pending or notify the voter again.
             let (response, receiver) = oneshot::channel();
             actor.handle_resolver(
                 HandlerMessage::Deliver {
@@ -2044,7 +2555,7 @@ mod tests {
                 &mut voter,
                 &mut resolver,
             );
-            assert_eq!(receiver.await.unwrap(), Outcome::Complete);
+            assert!(receiver.await.is_err());
             assert!(actor.state.uncertifiable(view));
             assert!(actor.state.produce(view).is_none());
             drop(voter);
@@ -2053,12 +2564,12 @@ mod tests {
             // Finalization is the tombstone's retirement boundary.
             actor.updated(
                 &mut resolver,
-                &Certificate::Finalization(build_finalization(
+                &Update::received(&TestCertificate::Finalization(build_finalization(
                     &schemes,
                     &verifier,
                     EPOCH,
                     view.next(),
-                )),
+                ))),
             );
             assert!(!actor.state.uncertifiable(view));
         });
@@ -2094,7 +2605,7 @@ mod tests {
                 &mut resolver,
             );
 
-            assert_eq!(receiver.await.unwrap(), Outcome::Ambiguous);
+            assert_eq!(receiver.await.unwrap(), Outcome::Unresolved);
         });
     }
 
@@ -2112,11 +2623,7 @@ mod tests {
 
             let requested = View::new(4);
             let notarization = build_notarization(&schemes, &verifier, EPOCH, View::new(6));
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(notarization.clone()),
-            );
-            actor.certified(&mut resolver, notarization.clone(), true);
+            certify(&mut actor, &mut resolver, notarization.view());
             let (response, receiver) = oneshot::channel();
             actor.handle_resolver(
                 HandlerMessage::Deliver {
@@ -2130,7 +2637,7 @@ mod tests {
                 &mut voter,
                 &mut resolver,
             );
-            assert_eq!(receiver.await.unwrap(), Outcome::Ambiguous);
+            assert_eq!(receiver.await.unwrap(), Outcome::Unresolved);
         });
     }
 
@@ -2163,12 +2670,142 @@ mod tests {
                 &mut voter,
                 &mut resolver,
             );
-            assert_eq!(receiver.await.unwrap(), Outcome::Ambiguous);
+            assert_eq!(receiver.await.unwrap(), Outcome::Unresolved);
         });
     }
 
     #[test_async]
-    async fn already_certified_notarization_response_accepted() {
+    async fn mixed_delivery_credits_only_newly_settled_asks() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|mut context| async move {
+            let Fixture {
+                schemes, verifier, ..
+            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let view = View::new(4);
+            let certificates = [
+                (
+                    Kind::Nullification,
+                    Certificate::Nullification(build_nullification(
+                        &schemes, &verifier, EPOCH, view,
+                    )),
+                ),
+                (
+                    Kind::Notarization,
+                    Certificate::Notarization(build_notarization(&schemes, &verifier, EPOCH, view)),
+                ),
+            ];
+
+            for (kind, certificate) in certificates {
+                let context = context.child(kind.as_str());
+                let (voter_tx, _voter_rx) = mailbox::new(context.child("voter"), NZUsize!(8));
+                let mut voter = voter::Mailbox::new(voter_tx);
+                let mut actor = build_actor(context.child("actor"), verifier.clone(), TERM_LENGTH);
+                let mut resolver = RecordingResolver::default();
+
+                // Coalesce backfill and both ancestry kinds under one key. Either
+                // certificate can settle only part of this subscriber set.
+                let asks = non_empty_vec![
+                    Ask::backfill(),
+                    Ask::ancestry(Kind::Nullification),
+                    Ask::ancestry(Kind::Notarization),
+                ];
+                for ask in asks.iter() {
+                    resolver.fetch(Fetch {
+                        key: U64::from(view),
+                        subscriber: *ask,
+                        span: tracing::Span::none(),
+                    });
+                }
+
+                // Credit the first response for settling some asks. Replaying the
+                // same snapshot settles nothing new and must not earn more credit.
+                for outcome in [Outcome::Resolved(Resolution::Partial), Outcome::Unresolved] {
+                    let (response, receiver) = oneshot::channel();
+                    actor.handle_resolver(
+                        HandlerMessage::Deliver {
+                            span: tracing::Span::none(),
+                            view,
+                            data: certificate.encode(),
+                            asks: asks.clone(),
+                            response,
+                        },
+                        &mut voter,
+                        &mut resolver,
+                    );
+                    assert_eq!(receiver.await.unwrap(), outcome);
+                }
+
+                // Nullification satisfies backfill and nullification ancestry.
+                // Notarization satisfies only notarization ancestry.
+                assert!(actor.state.settled(view, kind));
+                let remaining = match kind {
+                    Kind::Nullification => vec![Ask::ancestry(Kind::Notarization)],
+                    Kind::Notarization => {
+                        vec![Ask::backfill(), Ask::ancestry(Kind::Nullification)]
+                    }
+                };
+                assert_eq!(resolver.subscriptions(view.get()), remaining);
+            }
+        });
+    }
+
+    #[test_async]
+    async fn stale_delivery_records_new_evidence_without_credit() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|mut context| async move {
+            let Fixture {
+                schemes, verifier, ..
+            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let (voter_tx, mut voter_rx) = mailbox::new(context.child("voter"), NZUsize!(8));
+            let mut voter = voter::Mailbox::new(voter_tx);
+            let mut actor = build_actor(context.child("actor"), verifier.clone(), TERM_LENGTH);
+            let mut resolver = RecordingResolver::default();
+
+            // Settle the delivery's notarization ask while keeping a nullification
+            // ask for the same view outstanding.
+            let requested = View::new(4);
+            actor.updated(&mut resolver, &Update::Notarization(requested));
+            let higher = requested.next_term_start(TERM_LENGTH);
+            actor.resolve(&mut resolver, higher, requested, Kind::Nullification, None);
+
+            // The stale delivery contains a certificate for a later view, so its
+            // evidence is still useful even though the original ask is settled.
+            let certificate =
+                Certificate::Notarization(build_notarization(&schemes, &verifier, EPOCH, higher));
+            let (response, receiver) = oneshot::channel();
+            actor.handle_resolver(
+                HandlerMessage::Deliver {
+                    span: tracing::Span::none(),
+                    view: requested,
+                    data: certificate.encode(),
+                    asks: non_empty_vec![Ask::ancestry(Kind::Notarization)],
+                    response,
+                },
+                &mut voter,
+                &mut resolver,
+            );
+
+            // A stale snapshot produces no scoring verdict and leaves the
+            // outstanding nullification subscriber attached to the key.
+            assert!(receiver.await.is_err());
+            assert!(!actor.state.settled(requested, Kind::Nullification));
+            assert_eq!(
+                resolver.subscriptions(requested.get()),
+                vec![Ask::ancestry(Kind::Nullification)]
+            );
+
+            // The new evidence must reach both the resolver state and the voter.
+            assert!(actor.state.settled(higher, Kind::Notarization));
+            assert!(matches!(
+                voter_rx.recv().await.unwrap(),
+                voter::Message::Verified { certificate: received, .. }
+                    if received.encode() == certificate.encode()
+            ));
+        });
+    }
+
+    #[test_async]
+    async fn already_certified_notarization_delivery_retires_snapshot() {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
             let Fixture {
@@ -2181,11 +2818,7 @@ mod tests {
 
             let view = View::new(6);
             let notarization = build_notarization(&schemes, &verifier, EPOCH, view);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(notarization.clone()),
-            );
-            actor.certified(&mut resolver, notarization.clone(), true);
+            certify(&mut actor, &mut resolver, notarization.view());
 
             // Build a second valid aggregate for the same proposal from a
             // different signer subset. Certification belongs to the proposal,
@@ -2199,10 +2832,8 @@ mod tests {
                 Notarization::from_notarizes(&verifier, non_empty![@&votes], &Sequential).unwrap();
             assert_ne!(notarization, alternate);
 
-            // A targeted request can receive the leader's preferred
-            // certificate even when the requester already certified it. The
-            // duplicate will not produce a second certification callback, so
-            // the resolver response must be completed immediately.
+            // Certification already settled this snapshot's parent ask, so
+            // another aggregate for the same proposal cannot earn credit.
             let (response, receiver) = oneshot::channel();
             actor.handle_resolver(
                 HandlerMessage::Deliver {
@@ -2215,7 +2846,8 @@ mod tests {
                 &mut voter,
                 &mut resolver,
             );
-            assert_eq!(receiver.await.unwrap(), Outcome::Complete);
+            assert!(receiver.await.is_err());
+            assert!(!actor.state.settled(view, Kind::Nullification));
         });
     }
 
@@ -2251,7 +2883,10 @@ mod tests {
                 &mut voter,
                 &mut resolver,
             );
-            assert_eq!(receiver.await.unwrap(), Outcome::Complete);
+            assert_eq!(
+                receiver.await.unwrap(),
+                Outcome::Resolved(Resolution::Complete)
+            );
         });
     }
 
@@ -2274,7 +2909,7 @@ mod tests {
                 EPOCH,
                 View::new(6),
             ));
-            actor.updated(&mut resolver, &finalization);
+            actor.updated(&mut resolver, &Update::received(&finalization));
             assert!(actor.state.settled(requested, Kind::Nullification));
             assert!(actor.state.settled(requested, Kind::Notarization));
 
@@ -2301,7 +2936,7 @@ mod tests {
             assert!(!actor.state.settled(View::new(7), Kind::Nullification));
             assert_eq!(
                 actor.state.produce(View::new(6)),
-                Some(finalization.encode())
+                Some(Response::Finalization(finalization.encode()))
             );
             drop(voter);
             assert!(voter_rx.recv().await.is_none());
@@ -2312,21 +2947,14 @@ mod tests {
     async fn nullification_only_settled_key_still_validates_delivery() {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
-            let Fixture {
-                schemes, verifier, ..
-            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let Fixture { verifier, .. } = ed25519::fixture(&mut context, NAMESPACE, 4);
             let (voter_tx, _voter_rx) = mailbox::new(context.child("voter"), NZUsize!(8));
             let mut voter = voter::Mailbox::new(voter_tx);
-            let mut actor = build_actor(context.child("actor"), verifier.clone(), TERM_LENGTH);
+            let mut actor = build_actor(context.child("actor"), verifier, TERM_LENGTH);
             let mut resolver = RecordingResolver::default();
 
             let requested = View::new(4);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Nullification(build_nullification(
-                    &schemes, &verifier, EPOCH, requested,
-                )),
-            );
+            actor.updated(&mut resolver, &Update::Nullification(requested, None));
             assert!(actor.state.settled(requested, Kind::Nullification));
             assert!(!actor.state.settled(requested, Kind::Notarization));
 
@@ -2351,21 +2979,14 @@ mod tests {
     async fn notarization_only_settled_key_still_validates_delivery() {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
-            let Fixture {
-                schemes, verifier, ..
-            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let Fixture { verifier, .. } = ed25519::fixture(&mut context, NAMESPACE, 4);
             let (voter_tx, _voter_rx) = mailbox::new(context.child("voter"), NZUsize!(8));
             let mut voter = voter::Mailbox::new(voter_tx);
-            let mut actor = build_actor(context.child("actor"), verifier.clone(), TERM_LENGTH);
+            let mut actor = build_actor(context.child("actor"), verifier, TERM_LENGTH);
             let mut resolver = RecordingResolver::default();
 
             let requested = View::new(4);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(build_notarization(
-                    &schemes, &verifier, EPOCH, requested,
-                )),
-            );
+            actor.updated(&mut resolver, &Update::Notarization(requested));
             assert!(!actor.state.settled(requested, Kind::Nullification));
             assert!(actor.state.settled(requested, Kind::Notarization));
 
@@ -2458,20 +3079,11 @@ mod tests {
             let mut actor = build_actor(context, verifier.clone(), TERM_LENGTH);
             let mut resolver = RecordingResolver::default();
             let failed = View::new(7);
-            let failed_notarization = build_notarization(&schemes, &verifier, EPOCH, failed);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(failed_notarization.clone()),
-            );
-            actor.certified(&mut resolver, failed_notarization, false);
+            actor.updated(&mut resolver, &Update::Notarization(failed));
+            actor.certified(&mut resolver, failed, None);
 
             let floor = View::new(9);
-            let floor_notarization = build_notarization(&schemes, &verifier, EPOCH, floor);
-            actor.updated(
-                &mut resolver,
-                &Certificate::Notarization(floor_notarization.clone()),
-            );
-            actor.certified(&mut resolver, floor_notarization.clone(), true);
+            certify(&mut actor, &mut resolver, floor);
 
             // The tombstone survives the higher floor, which is served in place
             // of the failed notarization.
@@ -2479,7 +3091,7 @@ mod tests {
             assert!(actor.state.uncertifiable(failed));
             assert_eq!(
                 actor.state.produce(failed),
-                Some(Certificate::Notarization(floor_notarization).encode())
+                Some(Response::Stored(at(floor)))
             );
             assert!(
                 actor

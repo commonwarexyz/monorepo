@@ -5,7 +5,8 @@
 //! `mmr::mem::Mmr` and `mmb::mem::Mmb` via type aliases.
 
 use crate::merkle::{
-    Error, Family, Location, Position, Proof, RangePlan, Readable, batch, hasher::Hasher,
+    Error, Family, Location, MAX_PINNED_NODES, Position, Proof, RangePlan, Readable, batch,
+    hasher::Hasher,
 };
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -88,13 +89,11 @@ impl<F: Family, D: Digest> Mem<F, D> {
             return Err(Error::InvalidSize(*size));
         }
 
-        let expected_pinned_positions: Vec<_> = F::nodes_to_pin(config.pruning_boundary).collect();
-        if config.pinned_nodes.len() != expected_pinned_positions.len() {
+        if config.pinned_nodes.len() != F::nodes_to_pin(config.pruning_boundary).count() {
             return Err(Error::InvalidPinnedNodes);
         }
 
-        let pinned_nodes = expected_pinned_positions
-            .into_iter()
+        let pinned_nodes = F::nodes_to_pin(config.pruning_boundary)
             .zip(config.pinned_nodes)
             .collect();
         let nodes = VecDeque::from(config.nodes);
@@ -126,23 +125,6 @@ impl<F: Family, D: Digest> Mem<F, D> {
         })
     }
 
-    /// Build a pruned structure that retains nodes above the prune boundary.
-    ///
-    /// Like `from_components` but also accepts retained nodes (stored in the
-    /// `nodes` deque). Used by the grafted MMR which has no disk fallback.
-    #[cfg(feature = "std")]
-    pub(crate) fn from_pruned_with_retained(
-        pruning_boundary: Position<F>,
-        pinned_nodes: BTreeMap<Position<F>, D>,
-        retained_nodes: Vec<D>,
-    ) -> Self {
-        Self {
-            nodes: VecDeque::from(retained_nodes),
-            pruning_boundary,
-            pinned_nodes,
-        }
-    }
-
     /// Compute the root digest for this structure using `inactive_peaks` and the bagging carried by
     /// `hasher`.
     pub fn root(
@@ -152,8 +134,7 @@ impl<F: Family, D: Digest> Mem<F, D> {
     ) -> Result<D, Error<F>> {
         let size = self.size();
         let leaves = Location::try_from(size).expect("invalid merkle size");
-        // A u64 leaf count has at most 64 peaks, so a fixed buffer avoids a heap allocation.
-        let mut peaks = [Position::<F>::default(); 64];
+        let mut peaks = [Position::<F>::default(); MAX_PINNED_NODES];
         let mut count = 0;
         for (pos, _) in F::peaks(size) {
             peaks[count] = pos;
@@ -301,6 +282,15 @@ impl<F: Family, D: Digest> Mem<F, D> {
         self.pruning_boundary = pos;
     }
 
+    /// Give memory back after a large prune but leave room for the retained nodes
+    /// to double before the next allocation.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn shrink_if_sparse(&mut self) {
+        if self.nodes.len() < self.nodes.capacity() / 4 {
+            self.nodes.shrink_to(self.nodes.len() * 2);
+        }
+    }
+
     /// Return an inclusion proof for the element at location `loc`.
     ///
     /// The proof commits to `inactive_peaks`; peak bagging is selected by `hasher`.
@@ -354,6 +344,44 @@ impl<F: Family, D: Digest> Mem<F, D> {
             .collect()
     }
 
+    /// Move the pruning boundary of a structure that retains no nodes forward to `leaves`, pinning
+    /// `peaks`. Together with the nodes already pinned, which stay pinned, they must include every
+    /// node [`Family::nodes_to_pin`] returns for `leaves`.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn skip_to(
+        &mut self,
+        leaves: Location<F>,
+        peaks: impl IntoIterator<Item = (Position<F>, D)>,
+    ) -> Result<(), Error<F>> {
+        let pos = Position::try_from(leaves)?;
+        if !self.nodes.is_empty() || pos < self.pruning_boundary {
+            return Err(Error::DataCorrupted("skip requires a pruned structure"));
+        }
+        self.pruning_boundary = pos;
+        self.pinned_nodes.extend(peaks);
+        debug_assert!(
+            F::nodes_to_pin(leaves).all(|pos| self.pinned_nodes.contains_key(&pos)),
+            "skip must pin every peak"
+        );
+        Ok(())
+    }
+
+    /// A copy that retains no nodes and pins only the peaks at the current size and `keep`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a peak at the current size is neither retained nor pinned.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn compacted(&self, keep: &BTreeMap<Position<F>, D>) -> Self {
+        let mut pinned_nodes = self.nodes_to_pin(self.leaves());
+        pinned_nodes.extend(keep);
+        Self {
+            nodes: VecDeque::new(),
+            pruning_boundary: self.size(),
+            pinned_nodes,
+        }
+    }
+
     /// Pin extra nodes. It's up to the caller to ensure this set is valid.
     #[cfg(feature = "std")]
     pub(crate) fn add_pinned_nodes(&mut self, pinned_nodes: BTreeMap<Position<F>, D>) {
@@ -394,12 +422,36 @@ impl<F: Family, D: Digest> Mem<F, D> {
         }
     }
 
+    /// Whether the structure has `size` nodes and the peaks `peaks`.
+    pub(crate) fn is_at(&self, size: Position<F>, peaks: &[D]) -> bool {
+        self.size() == size && self.peaks().eq(peaks.iter().copied())
+    }
+
+    /// Return how many of `batch`'s oldest retained ancestors the structure has applied.
+    ///
+    /// Returns `None` unless the structure's size and peaks match the state before the oldest
+    /// retained ancestor (before the batch itself when none is retained) or the state after a
+    /// retained ancestor.
+    pub(crate) fn applied_ancestors<S: Strategy>(
+        &self,
+        batch: &batch::MerkleizedBatch<F, D, S>,
+    ) -> Option<usize> {
+        let oldest = batch.ancestors.first().unwrap_or(&batch.data);
+        if self.is_at(oldest.parent_size, &oldest.parent_peaks) {
+            return Some(0);
+        }
+        batch
+            .ancestors
+            .iter()
+            .rposition(|ancestor| self.is_at(ancestor.size(), &ancestor.tip_peaks))
+            .map(|i| i + 1)
+    }
+
     /// Check that `batch` can be applied and return the index of the first retained ancestor to
     /// replay.
     ///
-    /// The structure's size and peaks must match the state before the oldest retained ancestor
-    /// (before the batch itself when none is retained) or the state after a retained ancestor. A
-    /// batch applies once: a structure already at its tip is stale.
+    /// The structure must be at one of the states [`Self::applied_ancestors`] matches. A batch
+    /// applies once: a structure already at its tip is stale.
     ///
     /// # Errors
     ///
@@ -410,17 +462,11 @@ impl<F: Family, D: Digest> Mem<F, D> {
         &self,
         batch: &batch::MerkleizedBatch<F, D, S>,
     ) -> Result<usize, Error<F>> {
+        if let Some(start) = self.applied_ancestors(batch) {
+            return Ok(start);
+        }
         let size = self.size();
-        let at = |tip, peaks: &[D]| size == tip && self.peaks().eq(peaks.iter().copied());
         let oldest = batch.ancestors.first().unwrap_or(&batch.data);
-        if at(oldest.parent_size, &oldest.parent_peaks) {
-            return Ok(0);
-        }
-        for (i, ancestor) in batch.ancestors.iter().enumerate().rev() {
-            if at(ancestor.size(), &ancestor.tip_peaks) {
-                return Ok(i + 1);
-            }
-        }
         if (batch.base_size..oldest.parent_size).contains(&size) {
             return Err(Error::AncestorDropped {
                 expected: batch.size(),
@@ -440,10 +486,9 @@ impl<F: Family, D: Digest> Mem<F, D> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::AncestorDropped`] if the structure needs nodes appended by an unapplied
-    /// ancestor that was dropped before the batch was merkleized. Returns [`Error::StaleBatch`] if
-    /// the structure is otherwise at none of the states recorded by the batch's chain. The
-    /// structure is unchanged on error.
+    /// Returns [`Error::AncestorDropped`] if the structure needs nodes appended by an ancestor
+    /// the batch does not retain. Returns [`Error::StaleBatch`] if the structure is otherwise at
+    /// none of the states recorded by the batch's chain. The structure is unchanged on error.
     pub fn apply_batch<S: Strategy>(
         &mut self,
         batch: &batch::MerkleizedBatch<F, D, S>,
@@ -461,6 +506,19 @@ impl<F: Family, D: Digest> Mem<F, D> {
 
         assert_eq!(self.size(), batch.size());
 
+        Ok(())
+    }
+
+    /// Validate the entire unapplied chain before appending any of its nodes.
+    #[cfg(feature = "std")]
+    pub(super) fn apply_appends<S: Strategy>(
+        &mut self,
+        batch: &batch::MerkleizedBatch<F, D, S>,
+    ) -> Result<(), Error<F>> {
+        for nodes in batch.unapplied(self)? {
+            self.nodes.extend(nodes);
+        }
+        assert_eq!(self.size(), batch.size());
         Ok(())
     }
 }
@@ -486,7 +544,7 @@ mod tests {
     };
     use commonware_cryptography::{Sha256, sha256};
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Runner as _, Strategizer, deterministic};
+    use commonware_runtime::{Runner as _, Strategizer};
     use commonware_utils::NZUsize;
 
     type D = sha256::Digest;
@@ -530,159 +588,184 @@ mod tests {
         assert!(mem.bounds().is_empty());
     }
 
+    #[test]
+    fn shrink_after_pruning() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = build_raw::<crate::mmr::Family>(&hasher, 256);
+        let capacity = mem.nodes.capacity();
+
+        // Small advances reuse the allocation.
+        mem.prune(Location::new(1)).unwrap();
+        mem.shrink_if_sparse();
+        assert_eq!(mem.nodes.capacity(), capacity);
+
+        // A large cut releases excess space while leaving room for growth.
+        mem.prune(Location::new(248)).unwrap();
+        mem.shrink_if_sparse();
+        assert!(mem.nodes.capacity() < capacity);
+        assert!(mem.nodes.capacity() >= 2 * mem.nodes.len());
+    }
+
     fn validity<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mut mem = Mem::<F, D>::new();
-            for i in 0u64..256 {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = Mem::<F, D>::new();
+        for i in 0u64..256 {
+            assert!(
+                mem.size().is_valid_size(),
+                "size should be valid at step {i}"
+            );
+            let old_size = mem.size();
+            let batch = mem
+                .new_batch()
+                .add(&hasher, &i.to_be_bytes())
+                .merkleize(&mem, &hasher);
+            mem.apply_batch(&batch).unwrap();
+            for size in *old_size + 1..*mem.size() {
                 assert!(
-                    mem.size().is_valid_size(),
-                    "size should be valid at step {i}"
+                    !Position::<F>::new(size).is_valid_size(),
+                    "size {size} should not be valid"
                 );
-                let old_size = mem.size();
-                let batch = mem
-                    .new_batch()
-                    .add(&hasher, &i.to_be_bytes())
-                    .merkleize(&mem, &hasher);
-                mem.apply_batch(&batch).unwrap();
-                for size in *old_size + 1..*mem.size() {
-                    assert!(
-                        !Position::<F>::new(size).is_valid_size(),
-                        "size {size} should not be valid"
-                    );
-                }
             }
-        });
+        }
+    }
+
+    /// Skipping a pruned structure ahead, pinning a reference's new peaks, reproduces the
+    /// reference's root, and compacting keeps only its peaks.
+    fn skip_to_then_compact<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let reference = build_raw::<F>(&hasher, 20);
+        let mut mem = build_raw::<F>(&hasher, 7);
+        mem.prune_all();
+        let start = mem.size();
+        let leaves = Location::new(20);
+        let peaks: Vec<_> = F::nodes_to_pin(leaves)
+            .filter(|&pos| pos >= start)
+            .map(|pos| (pos, reference.get_node(pos).unwrap()))
+            .collect();
+        mem.skip_to(leaves, peaks).unwrap();
+        assert_eq!(mem.size(), reference.size());
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+        let mut mem = mem.compacted(&BTreeMap::new());
+        assert_eq!(mem.pinned_nodes, reference.nodes_to_pin(leaves));
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+
+        // A structure with retained nodes, or a move backward, is rejected.
+        assert!(build_raw::<F>(&hasher, 7).skip_to(leaves, []).is_err());
+        assert!(mem.skip_to(Location::new(7), []).is_err());
     }
 
     fn prune_all_then_append<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mut mem = Mem::<F, D>::new();
-            for i in 0u64..256 {
-                mem.prune_all();
-                let batch = mem
-                    .new_batch()
-                    .add(&hasher, &i.to_be_bytes())
-                    .merkleize(&mem, &hasher);
-                mem.apply_batch(&batch).unwrap();
-                assert_eq!(*mem.leaves(), i + 1);
-            }
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = Mem::<F, D>::new();
+        for i in 0u64..256 {
+            mem.prune_all();
+            let batch = mem
+                .new_batch()
+                .add(&hasher, &i.to_be_bytes())
+                .merkleize(&mem, &hasher);
+            mem.apply_batch(&batch).unwrap();
+            assert_eq!(*mem.leaves(), i + 1);
+        }
     }
 
     fn range_proof_out_of_bounds<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mem = Mem::<F, D>::new();
-            assert!(matches!(
-                mem.range_proof(&hasher, Location::new(0)..Location::new(1), 0),
-                Err(Error::RangeOutOfBounds(_))
-            ));
-            let mem = build::<F>(&hasher, 10);
-            assert!(matches!(
-                mem.range_proof(&hasher, Location::new(5)..Location::new(11), 0),
-                Err(Error::RangeOutOfBounds(_))
-            ));
-            assert!(
-                mem.range_proof(&hasher, Location::new(5)..Location::new(10), 0)
-                    .is_ok()
-            );
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mem = Mem::<F, D>::new();
+        assert!(matches!(
+            mem.range_proof(&hasher, Location::new(0)..Location::new(1), 0),
+            Err(Error::RangeOutOfBounds(_))
+        ));
+        let mem = build::<F>(&hasher, 10);
+        assert!(matches!(
+            mem.range_proof(&hasher, Location::new(5)..Location::new(11), 0),
+            Err(Error::RangeOutOfBounds(_))
+        ));
+        assert!(
+            mem.range_proof(&hasher, Location::new(5)..Location::new(10), 0)
+                .is_ok()
+        );
     }
 
     fn proof_out_of_bounds<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mem = Mem::<F, D>::new();
-            assert!(matches!(
-                mem.proof(&hasher, Location::new(0), 0),
-                Err(Error::LeafOutOfBounds(_))
-            ));
-            let mem = build::<F>(&hasher, 10);
-            assert!(matches!(
-                mem.proof(&hasher, Location::new(10), 0),
-                Err(Error::LeafOutOfBounds(_))
-            ));
-            assert!(mem.proof(&hasher, Location::new(9), 0).is_ok());
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mem = Mem::<F, D>::new();
+        assert!(matches!(
+            mem.proof(&hasher, Location::new(0), 0),
+            Err(Error::LeafOutOfBounds(_))
+        ));
+        let mem = build::<F>(&hasher, 10);
+        assert!(matches!(
+            mem.proof(&hasher, Location::new(10), 0),
+            Err(Error::LeafOutOfBounds(_))
+        ));
+        assert!(mem.proof(&hasher, Location::new(9), 0).is_ok());
     }
 
     fn init_pinned_nodes_validation<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
+        let hasher: H = Standard::new(ForwardFold);
 
-            assert!(
-                Mem::<F, D>::init(Config {
-                    nodes: vec![],
-                    pruning_boundary: Location::new(0),
-                    pinned_nodes: vec![],
-                })
-                .is_ok()
-            );
+        assert!(
+            Mem::<F, D>::init(Config {
+                nodes: vec![],
+                pruning_boundary: Location::new(0),
+                pinned_nodes: vec![],
+            })
+            .is_ok()
+        );
 
-            assert!(matches!(
-                Mem::<F, D>::init(Config {
-                    nodes: vec![],
-                    pruning_boundary: Location::new(8),
-                    pinned_nodes: vec![],
-                }),
-                Err(Error::InvalidPinnedNodes)
-            ));
+        assert!(matches!(
+            Mem::<F, D>::init(Config {
+                nodes: vec![],
+                pruning_boundary: Location::new(8),
+                pinned_nodes: vec![],
+            }),
+            Err(Error::InvalidPinnedNodes)
+        ));
 
-            assert!(matches!(
-                Mem::<F, D>::init(Config {
-                    nodes: vec![],
-                    pruning_boundary: Location::new(0),
-                    pinned_nodes: vec![hasher.digest(b"dummy")],
-                }),
-                Err(Error::InvalidPinnedNodes)
-            ));
+        assert!(matches!(
+            Mem::<F, D>::init(Config {
+                nodes: vec![],
+                pruning_boundary: Location::new(0),
+                pinned_nodes: vec![hasher.digest(b"dummy")],
+            }),
+            Err(Error::InvalidPinnedNodes)
+        ));
 
-            let mem = build::<F>(&hasher, 50);
-            let prune_loc = Location::<F>::new(25);
-            let pinned_nodes = mem.node_digests_to_pin(prune_loc);
-            assert!(
-                Mem::<F, D>::init(Config {
-                    nodes: vec![],
-                    pruning_boundary: prune_loc,
-                    pinned_nodes,
-                })
-                .is_ok()
-            );
-        });
+        let mem = build::<F>(&hasher, 50);
+        let prune_loc = Location::<F>::new(25);
+        let pinned_nodes = mem.node_digests_to_pin(prune_loc);
+        assert!(
+            Mem::<F, D>::init(Config {
+                nodes: vec![],
+                pruning_boundary: prune_loc,
+                pinned_nodes,
+            })
+            .is_ok()
+        );
     }
 
     fn root_stable_under_pruning<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mut reference = Mem::<F, D>::new();
-            let mut pruned = Mem::<F, D>::new();
-            for i in 0u64..200 {
-                let element = hasher.digest(&i.to_be_bytes());
-                let cs = reference
-                    .new_batch()
-                    .add(&hasher, &element)
-                    .merkleize(&reference, &hasher);
-                reference.apply_batch(&cs).unwrap();
-                let cs = pruned
-                    .new_batch()
-                    .add(&hasher, &element)
-                    .merkleize(&pruned, &hasher);
-                pruned.apply_batch(&cs).unwrap();
-                pruned.prune_all();
-                assert_eq!(
-                    plain_root(&pruned, &hasher),
-                    plain_root(&reference, &hasher)
-                );
-            }
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mut reference = Mem::<F, D>::new();
+        let mut pruned = Mem::<F, D>::new();
+        for i in 0u64..200 {
+            let element = hasher.digest(&i.to_be_bytes());
+            let cs = reference
+                .new_batch()
+                .add(&hasher, &element)
+                .merkleize(&reference, &hasher);
+            reference.apply_batch(&cs).unwrap();
+            let cs = pruned
+                .new_batch()
+                .add(&hasher, &element)
+                .merkleize(&pruned, &hasher);
+            pruned.apply_batch(&cs).unwrap();
+            pruned.prune_all();
+            assert_eq!(
+                plain_root(&pruned, &hasher),
+                plain_root(&reference, &hasher)
+            );
+        }
     }
 
     fn do_batch_update<F: Family, S: Strategy>(hasher: &H, mut mem: Mem<F, D>, strategy: S) {
@@ -716,12 +799,9 @@ mod tests {
     }
 
     fn batch_update_leaf<F: Family>() {
-        let executor = deterministic::Runner::default();
-        executor.start(|_| async move {
-            let hasher: H = Standard::new(ForwardFold);
-            let mem = build::<F>(&hasher, 200);
-            do_batch_update(&hasher, mem, Sequential);
-        });
+        let hasher: H = Standard::new(ForwardFold);
+        let mem = build::<F>(&hasher, 200);
+        do_batch_update(&hasher, mem, Sequential);
     }
 
     fn batch_parallel_update_leaf<F: Family>() {
@@ -763,7 +843,7 @@ mod tests {
                 .proof(&hasher, Location::new(i), 0)
                 .unwrap_or_else(|e| panic!("loc={i}: {e:?}"));
             assert!(
-                proof.verify_element_inclusion(&hasher, &i.to_be_bytes(), Location::new(i), &root),
+                proof.verify_element_inclusion(&hasher, Location::new(i), &i.to_be_bytes(), &root),
                 "loc={i}: proof should verify"
             );
         }
@@ -784,7 +864,7 @@ mod tests {
                     let elements: Vec<_> = (start..end).map(|i| i.to_be_bytes()).collect();
 
                     assert!(
-                        proof.verify_range_inclusion(&hasher, &elements, range.start, &root),
+                        proof.verify_range_inclusion(&hasher, range.start, &elements, &root),
                         "n={n}, range={start}..{end}: range proof should verify"
                     );
                 }
@@ -847,8 +927,8 @@ mod tests {
             assert!(
                 proof.verify_element_inclusion(
                     &hasher,
-                    &loc.to_be_bytes(),
                     Location::new(loc),
+                    &loc.to_be_bytes(),
                     &root
                 ),
                 "loc={loc}: proof should verify after append on pruned structure"
@@ -881,8 +961,8 @@ mod tests {
         assert!(
             proof.verify_element_inclusion(
                 &hasher,
-                b"updated-5",
                 Location::new(5),
+                b"updated-5",
                 &plain_root(&mem, &hasher)
             ),
             "updated leaf should verify with new data"
@@ -891,8 +971,8 @@ mod tests {
         assert!(
             !proof.verify_element_inclusion(
                 &hasher,
-                &5u64.to_be_bytes(),
                 Location::new(5),
+                &5u64.to_be_bytes(),
                 &plain_root(&mem, &hasher)
             ),
             "old data should not verify"
@@ -903,8 +983,8 @@ mod tests {
             assert!(
                 p.verify_element_inclusion(
                     &hasher,
-                    &i.to_be_bytes(),
                     Location::new(i),
+                    &i.to_be_bytes(),
                     &plain_root(&mem, &hasher)
                 ),
                 "leaf {i} should still verify with original data"
@@ -931,8 +1011,8 @@ mod tests {
             assert!(
                 proof.verify_element_inclusion(
                     &hasher,
-                    b"new-value",
                     Location::new(update_loc),
+                    b"new-value",
                     &plain_root(&mem, &hasher)
                 ),
                 "update at {update_loc} should verify"
@@ -984,16 +1064,16 @@ mod tests {
         let proof = mem.proof(&hasher, Location::new(3), 0).unwrap();
         assert!(proof.verify_element_inclusion(
             &hasher,
-            b"updated-3",
             Location::new(3),
+            b"updated-3",
             &plain_root(&mem, &hasher)
         ));
 
         let proof = mem.proof(&hasher, Location::new(8), 0).unwrap();
         assert!(proof.verify_element_inclusion(
             &hasher,
-            &100u64.to_be_bytes(),
             Location::new(8),
+            &100u64.to_be_bytes(),
             &plain_root(&mem, &hasher)
         ));
     }
@@ -1038,8 +1118,8 @@ mod tests {
         assert!(
             proof.verify_element_inclusion(
                 &hasher,
-                b"updated-0",
                 Location::new(0),
+                b"updated-0",
                 &plain_root(&mem, &hasher)
             ),
             "updated leaf should verify"
@@ -1073,8 +1153,8 @@ mod tests {
                     assert!(
                         proof.verify_element_inclusion(
                             &hasher,
-                            b"new",
                             Location::new(update_loc),
+                            b"new",
                             &plain_root(&m, &hasher)
                         ),
                         "n={n} prune={prune_to} update={update_loc}: proof should verify"
@@ -1114,18 +1194,21 @@ mod tests {
         assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
     }
 
-    /// Dropping an uncommitted ancestor before merkleizing a descendant must
-    /// be detected at apply time, not silently corrupt data.
+    /// A descendant merkleized after a committed ancestor was dropped does not retain that
+    /// ancestor's record. Applying it to a structure that lacks the ancestor must be detected,
+    /// not silently corrupt data.
     fn apply_batch_detects_dropped_ancestor<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         let mut mem = Mem::<F, D>::new();
 
         let a = mem.new_batch().add(&hasher, b"a").merkleize(&mem, &hasher);
         let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
-        drop(a); // A dropped before C is merkleized, so its data is lost
+        mem.apply_batch(&a).unwrap();
+        drop(a);
         let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
 
-        let result = mem.apply_batch(&c);
+        let mut fork = Mem::<F, D>::new();
+        let result = fork.apply_batch(&c);
         assert!(
             matches!(
                 result,
@@ -1133,6 +1216,150 @@ mod tests {
             ),
             "expected AncestorDropped, got {result:?}"
         );
+    }
+
+    /// A descendant merkleized after an uncommitted ancestor was dropped must retain that
+    /// ancestor's record, which its parent still holds, and apply from the chain's fork state.
+    fn apply_batch_after_uncommitted_ancestor_dropped<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        for overwrite in [false, true] {
+            // A either appends a leaf or only overwrites one. B and C only append, so only A's
+            // record carries A's nodes.
+            let first = |mem: &Mem<F, D>| {
+                let batch = mem.new_batch();
+                if overwrite {
+                    batch.update_leaf(&hasher, Location::new(0), b"a").unwrap()
+                } else {
+                    batch.add(&hasher, b"a")
+                }
+            };
+            let mut mem = build_raw::<F>(&hasher, 10);
+            let a = first(&mem).merkleize(&mem, &hasher);
+            let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
+            drop(a);
+            let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
+            assert_eq!(c.ancestors.len(), 2);
+            assert_eq!(c.ancestors[0].parent_size, mem.size());
+
+            drop(b);
+            mem.apply_batch(&c).unwrap();
+
+            let mut reference = build_raw::<F>(&hasher, 10);
+            let expected = first(&reference)
+                .add(&hasher, b"b")
+                .add(&hasher, b"c")
+                .merkleize(&reference, &hasher);
+            reference.apply_batch(&expected).unwrap();
+            assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+        }
+    }
+
+    /// A descendant merkleized after a committed ancestor and a later uncommitted one were both
+    /// dropped must leave out only the committed ancestor's record.
+    fn apply_batch_after_committed_and_uncommitted_ancestors_dropped<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = Mem::<F, D>::new();
+
+        let a = mem.new_batch().add(&hasher, b"a").merkleize(&mem, &hasher);
+        let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
+        let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
+        mem.apply_batch(&a).unwrap();
+        drop(a);
+        drop(b);
+        let d = c.new_batch().add(&hasher, b"d").merkleize(&mem, &hasher);
+        assert_eq!(d.ancestors.len(), 2);
+        assert_eq!(d.ancestors[0].parent_size, mem.size());
+
+        drop(c);
+        mem.apply_batch(&d).unwrap();
+
+        let mut reference = Mem::<F, D>::new();
+        let expected = reference
+            .new_batch()
+            .add(&hasher, b"a")
+            .add(&hasher, b"b")
+            .add(&hasher, b"c")
+            .add(&hasher, b"d")
+            .merkleize(&reference, &hasher);
+        reference.apply_batch(&expected).unwrap();
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+    }
+
+    /// A descendant merkleized against a base that a sibling fork was applied to, which is at
+    /// none of its chain's states, must keep every record its parent retains.
+    fn merkleize_on_unmatched_base_retains_every_record<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = Mem::<F, D>::new();
+
+        let a = mem.new_batch().add(&hasher, b"a").merkleize(&mem, &hasher);
+        let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
+        let sibling = mem.new_batch().add(&hasher, b"s").merkleize(&mem, &hasher);
+        mem.apply_batch(&sibling).unwrap();
+        drop(a);
+        let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
+        assert_eq!(c.ancestors.len(), 2);
+        assert_eq!(c.ancestors[0].parent_size, Position::new(0));
+    }
+
+    /// A chain applied one batch at a time must not accumulate the records of committed
+    /// ancestors whose batches were dropped, whether each batch is applied before or after its
+    /// child is merkleized.
+    fn retained_ancestors_stay_bounded<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let first = |mem: &Mem<F, D>| {
+            mem.new_batch()
+                .add(&hasher, &0u64.to_be_bytes())
+                .merkleize(mem, &hasher)
+        };
+
+        // Apply each batch before merkleizing its child.
+        let mut mem = Mem::<F, D>::new();
+        let mut tip = first(&mem);
+        for i in 1u64..16 {
+            mem.apply_batch(&tip).unwrap();
+            let child = tip
+                .new_batch()
+                .add(&hasher, &i.to_be_bytes())
+                .merkleize(&mem, &hasher);
+            assert_eq!(child.ancestors.len(), 1);
+            tip = child;
+        }
+        mem.apply_batch(&tip).unwrap();
+        let reference = build_raw::<F>(&hasher, 16);
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+
+        // Merkleize each child before applying its parent.
+        let mut mem = Mem::<F, D>::new();
+        let mut tip = first(&mem);
+        for i in 1u64..16 {
+            let child = tip
+                .new_batch()
+                .add(&hasher, &i.to_be_bytes())
+                .merkleize(&mem, &hasher);
+            assert_eq!(child.ancestors.len(), 1);
+            mem.apply_batch(&tip).unwrap();
+            tip = child;
+        }
+        mem.apply_batch(&tip).unwrap();
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+    }
+
+    /// A descendant merkleized while a committed ancestor's batch is still reachable must keep
+    /// that ancestor's record, so it also applies to a structure at the chain's fork state.
+    fn apply_batch_retains_reachable_committed_ancestor<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = Mem::<F, D>::new();
+
+        let a = mem.new_batch().add(&hasher, b"a").merkleize(&mem, &hasher);
+        let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
+        mem.apply_batch(&a).unwrap();
+        let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
+        assert_eq!(c.ancestors.len(), 2);
+
+        let mut fork = Mem::<F, D>::new();
+        fork.apply_batch(&c).unwrap();
+        mem.apply_batch(&c).unwrap();
+        assert_eq!(plain_root(&fork, &hasher), plain_root(&mem, &hasher));
     }
 
     /// Dropping a committed ancestor before merkleizing a descendant must not
@@ -1532,9 +1759,10 @@ mod tests {
         assert_eq!(plain_root(&fresh, &hasher), b.root(&hasher, 0).unwrap());
     }
 
-    /// Dropping an overwrite-only ancestor before its grandchild is merkleized leaves the
-    /// grandchild without that ancestor's writes. Applying the grandchild at the chain's fork
-    /// state must then fail with `StaleBatch` and leave the structure unchanged.
+    /// Committing and dropping an overwrite-only ancestor before its grandchild is merkleized
+    /// leaves the grandchild without that ancestor's writes. Applying the grandchild to a
+    /// structure at the chain's fork state must then fail with `StaleBatch` and leave the
+    /// structure unchanged.
     fn apply_batch_rejects_dropped_overwrite_only_ancestor<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         let mut mem = build_raw::<F>(&hasher, 8);
@@ -1545,19 +1773,25 @@ mod tests {
             .merkleize(&mem, &hasher);
         let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
         let c = b.new_batch().add(&hasher, b"c");
+        mem.apply_batch(&a).unwrap();
         drop(a);
         let c = c.merkleize(&mem, &hasher);
-        let root = plain_root(&mem, &hasher);
-        let size = mem.size();
 
-        assert!(matches!(mem.apply_batch(&c), Err(Error::StaleBatch { .. })));
-        assert_eq!(mem.size(), size);
-        assert_eq!(plain_root(&mem, &hasher), root);
+        let mut fork = build_raw::<F>(&hasher, 8);
+        let root = plain_root(&fork, &hasher);
+        let size = fork.size();
+
+        assert!(matches!(
+            fork.apply_batch(&c),
+            Err(Error::StaleBatch { .. })
+        ));
+        assert_eq!(fork.size(), size);
+        assert_eq!(plain_root(&fork, &hasher), root);
     }
 
-    /// A child of empty ancestors must require the state after the last ancestor with writes, even
-    /// once that ancestor has been dropped. The child applies after those writes are committed and
-    /// is rejected with `StaleBatch` otherwise.
+    /// A child of empty ancestors must carry the writes of the last ancestor with writes once that
+    /// ancestor has been dropped: from the structure when they are committed, and from the
+    /// ancestor's retained record otherwise.
     fn apply_batch_after_empty_ancestors<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         for commit in [false, true] {
@@ -1574,21 +1808,21 @@ mod tests {
             }
             drop(a);
             let d = c.new_batch().add(&hasher, b"d").merkleize(&mem, &hasher);
-            let expected_root = d.root(&hasher, 0).unwrap();
+            assert_eq!(d.ancestors.len(), usize::from(!commit));
             drop(b);
             drop(c);
-            let root = plain_root(&mem, &hasher);
-            let size = mem.size();
-            let result = mem.apply_batch(&d);
-            if commit {
-                result.unwrap();
-                assert_eq!(mem.size(), d.size());
-                assert_eq!(plain_root(&mem, &hasher), expected_root);
-            } else {
-                assert!(matches!(result, Err(Error::StaleBatch { .. })));
-                assert_eq!(mem.size(), size);
-                assert_eq!(plain_root(&mem, &hasher), root);
-            }
+            mem.apply_batch(&d).unwrap();
+
+            let mut reference = build_raw::<F>(&hasher, 8);
+            let expected = reference
+                .new_batch()
+                .update_leaf(&hasher, Location::new(0), b"a")
+                .unwrap()
+                .add(&hasher, b"d")
+                .merkleize(&reference, &hasher);
+            reference.apply_batch(&expected).unwrap();
+            assert_eq!(mem.size(), reference.size());
+            assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
         }
     }
 
@@ -1618,6 +1852,10 @@ mod tests {
     #[test]
     fn mmr_validity() {
         validity::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_skip_to_then_compact() {
+        skip_to_then_compact::<crate::mmr::Family>();
     }
     #[test]
     fn mmr_prune_all_then_append() {
@@ -1700,6 +1938,26 @@ mod tests {
         apply_batch_detects_dropped_ancestor::<crate::mmr::Family>();
     }
     #[test]
+    fn mmr_apply_batch_after_uncommitted_ancestor_dropped() {
+        apply_batch_after_uncommitted_ancestor_dropped::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_apply_batch_after_committed_and_uncommitted_ancestors_dropped() {
+        apply_batch_after_committed_and_uncommitted_ancestors_dropped::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_merkleize_on_unmatched_base_retains_every_record() {
+        merkleize_on_unmatched_base_retains_every_record::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_retained_ancestors_stay_bounded() {
+        retained_ancestors_stay_bounded::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_apply_batch_retains_reachable_committed_ancestor() {
+        apply_batch_retains_reachable_committed_ancestor::<crate::mmr::Family>();
+    }
+    #[test]
     fn mmr_apply_batch_from_each_chain_state() {
         apply_batch_from_each_chain_state::<crate::mmr::Family>();
     }
@@ -1743,6 +2001,10 @@ mod tests {
     #[test]
     fn mmb_validity() {
         validity::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_skip_to_then_compact() {
+        skip_to_then_compact::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_prune_all_then_append() {
@@ -1823,6 +2085,26 @@ mod tests {
     #[test]
     fn mmb_apply_batch_detects_dropped_ancestor() {
         apply_batch_detects_dropped_ancestor::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_apply_batch_after_uncommitted_ancestor_dropped() {
+        apply_batch_after_uncommitted_ancestor_dropped::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_apply_batch_after_committed_and_uncommitted_ancestors_dropped() {
+        apply_batch_after_committed_and_uncommitted_ancestors_dropped::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_merkleize_on_unmatched_base_retains_every_record() {
+        merkleize_on_unmatched_base_retains_every_record::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_retained_ancestors_stay_bounded() {
+        retained_ancestors_stay_bounded::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_apply_batch_retains_reachable_committed_ancestor() {
+        apply_batch_retains_reachable_committed_ancestor::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_apply_batch_after_committed_ancestor_dropped() {

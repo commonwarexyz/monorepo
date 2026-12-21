@@ -1,8 +1,10 @@
+//! Network implementations and simulation.
+
 use commonware_macros::stability_scope;
 
 stability_scope!(ALPHA {
     pub(crate) mod audited;
-    pub(crate) mod deterministic;
+    pub mod simulated;
 });
 stability_scope!(BETA {
     pub(crate) mod metered;
@@ -10,7 +12,7 @@ stability_scope!(BETA {
 stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     pub(crate) mod tokio;
 });
-stability_scope!(ALPHA, cfg(all(target_os = "linux", feature = "iouring")) {
+stability_scope!(ALPHA, cfg(target_os = "linux") {
     pub(crate) mod iouring;
 });
 

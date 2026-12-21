@@ -1,6 +1,7 @@
 [package]
 name = "commonware-runtime"
 edition.workspace = true
+rust-version.workspace = true
 publish = true
 version.workspace = true
 license.workspace = true
@@ -21,30 +22,32 @@ cfg-if.workspace = true
 commonware-codec.workspace = true
 commonware-conformance = { workspace = true, optional = true }
 commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-crc = { workspace = true, features = ["std"] }
 commonware-formatting = { workspace = true, features = ["std"] }
 commonware-macros = { workspace = true, features = ["std"] }
 commonware-parallel = { workspace = true, features = ["std"] }
 commonware-runtime-macros.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
 futures.workspace = true
-governor.workspace = true
 libc.workspace = true
 loom = { workspace = true, optional = true }
+num-rational.workspace = true
+num-traits.workspace = true
 opentelemetry.workspace = true
 pin-project = { workspace = true, optional = true }
 prometheus-client.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rand_core.workspace = true
-rayon.workspace = true
+rand_distr.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "json", "env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-crossbeam-utils = { workspace = true, optional = true }
-io-uring = { workspace = true, optional = true }
+crossbeam-utils.workspace = true
 once_cell = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.getrandom]
@@ -60,7 +63,7 @@ features = ["js"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum.workspace = true
-commonware-allocator = { workspace = true, features = ["mimalloc"], optional = true }
+commonware-allocator = { workspace = true, optional = true }
 console-subscriber = { workspace = true, features = ["parking_lot"], optional = true }
 criterion = { workspace = true, features = ["async"] }
 opentelemetry-otlp = { workspace = true, features = ["http-proto"] }
@@ -69,25 +72,33 @@ tokio = { workspace = true, features = ["full"] }
 
 [dev-dependencies]
 clap = { workspace = true, features = ["derive"] }
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
+commonware-parallel = { workspace = true, features = ["test-utils"] }
 rstest.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []
 arbitrary = [
 	"commonware-codec/arbitrary",
+	"commonware-cryptography-crc/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-utils/arbitrary",
 	"dep:arbitrary",
 	"dep:commonware-conformance",
 ]
+# Exports mailloc's statistics as runtime metrics when commonware-allocator's
+# mailloc is the global allocator. This turns on the allocator's per-heap
+# counters for the whole binary.
+mailloc = [ "commonware-allocator/mailloc-metrics", "dep:commonware-allocator" ]
 external = [ "pin-project" ]
 loom = [ "dep:loom" ]
 # Exports mimalloc's statistics as runtime metrics when commonware-allocator's
 # mimalloc is the global allocator.
-mimalloc = [ "dep:commonware-allocator" ]
+mimalloc = [ "commonware-allocator/mimalloc", "dep:commonware-allocator" ]
 test-utils = []
-iouring = [ "dep:crossbeam-utils", "dep:io-uring" ]
 tokio-console = [ "dep:console-subscriber", "tokio/tracing" ]
 
 [lib]
@@ -102,6 +113,11 @@ path = "src/storage/benches/main.rs"
 name = "buffer_paged"
 harness = false
 path = "src/utils/buffer/benches/bench.rs"
+
+[[bench]]
+name = "telemetry"
+harness = false
+path = "src/telemetry/metrics/benches/bench.rs"
 
 [[bench]]
 name = "iobuf"

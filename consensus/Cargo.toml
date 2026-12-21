@@ -1,6 +1,7 @@
 [package]
 name = "commonware-consensus"
 edition.workspace = true
+rust-version.workspace = true
 publish = true
 version.workspace = true
 license.workspace = true
@@ -22,6 +23,12 @@ commonware-broadcast.workspace = true
 commonware-codec.workspace = true
 commonware-coding.workspace = true
 commonware-cryptography = { workspace = true, features = ["bls12381"] }
+commonware-cryptography-crc.workspace = true
+commonware-cryptography-faest.workspace = true
+commonware-cryptography-fn-dsa.workspace = true
+commonware-cryptography-ml-dsa.workspace = true
+commonware-cryptography-slh-dsa.workspace = true
+commonware-cryptography-wots-c.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-math.workspace = true
@@ -29,11 +36,16 @@ commonware-parallel.workspace = true
 commonware-resolver.workspace = true
 commonware-utils.workspace = true
 futures.workspace = true
+num-traits.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rand_core.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonware-cryptography-faest = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-macros = { workspace = true, features = ["std"] }
 commonware-p2p.workspace = true
 commonware-parallel = { workspace = true, features = ["std"] }
@@ -41,14 +53,19 @@ commonware-runtime.workspace = true
 commonware-storage = { workspace = true, features = ["std"] }
 pin-project.workspace = true
 rand_distr = { workspace = true, optional = true }
-rayon.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+arbitrary = { workspace = true, features = ["derive"] }
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
 commonware-conformance.workspace = true
 commonware-consensus = { path = ".", features = ["mocks"] }
+commonware-invariants.workspace = true
+commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-resolver = { workspace = true, features = ["mocks"] }
 commonware-runtime = { workspace = true, features = ["test-utils"] }
+criterion.workspace = true
 paste.workspace = true
 rand = { workspace = true, features = ["alloc"] }
 rand_chacha.workspace = true
@@ -61,16 +78,34 @@ development = ["commonware-consensus"]
 [lib]
 bench = false
 
+[[bench]]
+name = "marshal"
+harness = false
+path = "src/simplex/marshal/benches/bench.rs"
+
+[[bench]]
+name = "multimmit"
+harness = false
+path = "src/multimmit/benches/bench.rs"
+
 [features]
+fuzz = [ "dep:arbitrary", "mocks" ]
 mocks = [
 	"commonware-cryptography/mocks",
 	"commonware-p2p/mocks",
 	"commonware-resolver/mocks",
+	"commonware-runtime/test-utils",
 	"dep:rand_distr",
 ]
 arbitrary = [
 	"commonware-codec/arbitrary",
 	"commonware-coding/arbitrary",
+	"commonware-cryptography-crc/arbitrary",
+	"commonware-cryptography-faest/arbitrary",
+	"commonware-cryptography-fn-dsa/arbitrary",
+	"commonware-cryptography-ml-dsa/arbitrary",
+	"commonware-cryptography-slh-dsa/arbitrary",
+	"commonware-cryptography-wots-c/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-math/arbitrary",
 	"commonware-p2p/arbitrary",

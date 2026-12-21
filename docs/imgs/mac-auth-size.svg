@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 496" role="img" aria-labelledby="title description">
+  <title id="title">Authentication Size vs. Committee Size</title>
+  <desc id="description">Two logarithmic plots over committee size n from 6 to 1,001 validators (n = 5f + 1). Left panel shows authentication bytes received per validator per transaction: ML-DSA-44 is 2,420 B, Falcon-512 is 666 B, Ed25519 is 64 B, a full MAC is 16 B, while short tags drop to 11.5 bits and proposer-bound tags drop to 3.9 bits at n = 1,001. Right panel shows bytes uploaded by the user to the proposer: full 128-bit MACs grow as 16n B to 16 KB at n = 1,001, while short tags stay at 1,437 B and proposer-bound tags at 487 B.</desc>
+  <rect width="1320" height="496" fill="#fff"/>
+  <style>
+    text { font-family: monospace; }
+    .title { font-size: 24px; font-weight: 700; fill: #111; }
+    .subtitle { font-size: 14px; fill: #666; }
+    .panel-title { font-size: 18px; font-weight: 700; fill: #111; text-anchor: middle; }
+    .axis { font-size: 14px; fill: #666; }
+    .axis-strong { font-size: 14px; font-weight: 700; fill: #111; }
+    .ref-label { font-size: 13px; fill: #666; paint-order: stroke; stroke: #fafafa; stroke-width: 4px; stroke-linejoin: round; }
+    .value { font-size: 14px; font-weight: 700; paint-order: stroke; stroke: #fafafa; stroke-width: 4px; stroke-linejoin: round; }
+    .grid { stroke: #e2e2e2; stroke-width: 1; }
+    .frame { fill: #fafafa; stroke: #d6d6d6; stroke-width: 1.5; }
+    .ref { stroke: #999; stroke-width: 1.5; stroke-dasharray: 5 4; fill: none; }
+    .red { stroke: #d9251c; fill: none; }
+    .blue { stroke: #2424d4; fill: none; }
+    .green { stroke: #0e8f3e; fill: none; }
+    .red-text { fill: #d9251c; }
+    .blue-text { fill: #2424d4; }
+    .green-text { fill: #0e8f3e; }
+    .series { stroke-width: 3; stroke-linejoin: round; stroke-linecap: round; }
+    .dashed { stroke-dasharray: 7 4; stroke-width: 2.4; }
+  </style>
+  <text class="title" x="30" y="38">Authentication Size vs. Committee Size</text>
+  <line class="blue series" x1="30" y1="64" x2="62" y2="64"/>
+  <text class="axis-strong blue-text" x="70" y="69">Short Tags</text>
+  <line class="green series" x1="190" y1="64" x2="222" y2="64"/>
+  <text class="axis-strong green-text" x="230" y="69">Proposer-Bound Tags</text>
+  <line class="red dashed" x1="425" y1="64" x2="457" y2="64"/>
+  <text class="axis-strong red-text" x="465" y="69">Full 128-bit MACs</text>
+  <line class="ref" x1="650" y1="64" x2="682" y2="64"/>
+  <text class="axis" x="690" y="69">Signature baselines (ML-DSA-44, Falcon-512, Ed25519)</text>
+  <rect class="frame" x="30" y="84" width="610" height="390" rx="3"/>
+  <text class="panel-title" x="335" y="113">Received by Each Validator</text>
+  <text class="axis" x="115" y="132">bytes / tx</text>
+  <line class="grid" x1="115.0" y1="396.66" x2="540.0" y2="396.66"/>
+  <text class="axis" x="105.0" y="401.66" text-anchor="end">0.5</text>
+  <line class="grid" x1="115.0" y1="377.19" x2="540.0" y2="377.19"/>
+  <text class="axis" x="105.0" y="382.19" text-anchor="end">1</text>
+  <line class="grid" x1="115.0" y1="312.54" x2="540.0" y2="312.54"/>
+  <text class="axis" x="105.0" y="317.54" text-anchor="end">10</text>
+  <line class="grid" x1="115.0" y1="247.89" x2="540.0" y2="247.89"/>
+  <text class="axis" x="105.0" y="252.89" text-anchor="end">100</text>
+  <line class="grid" x1="115.0" y1="183.23" x2="540.0" y2="183.23"/>
+  <text class="axis" x="105.0" y="188.23" text-anchor="end">1,000</text>
+  <line class="grid" x1="115.00" y1="141.0" x2="115.00" y2="411.0"/>
+  <text class="axis-strong" x="115.00" y="435.0" text-anchor="middle">6</text>
+  <line class="grid" x1="215.00" y1="141.0" x2="215.00" y2="411.0"/>
+  <text class="axis-strong" x="215.00" y="435.0" text-anchor="middle">20</text>
+  <line class="grid" x1="291.10" y1="141.0" x2="291.10" y2="411.0"/>
+  <text class="axis-strong" x="291.10" y="435.0" text-anchor="middle">50</text>
+  <line class="grid" x1="348.67" y1="141.0" x2="348.67" y2="411.0"/>
+  <text class="axis-strong" x="348.67" y="435.0" text-anchor="middle">100</text>
+  <line class="grid" x1="424.78" y1="141.0" x2="424.78" y2="411.0"/>
+  <text class="axis-strong" x="424.78" y="435.0" text-anchor="middle">250</text>
+  <line class="grid" x1="539.92" y1="141.0" x2="539.92" y2="411.0"/>
+  <text class="axis-strong" x="539.92" y="435.0" text-anchor="middle">1,000</text>
+  <text class="axis" x="327.5" y="461.0" text-anchor="middle">validators n</text>
+  <line class="ref" x1="115.0" y1="158.42" x2="540.0" y2="158.42"/>
+  <text class="ref-label" x="536.0" y="152.42" text-anchor="end">ML-DSA-44 (2,420 B)</text>
+  <line class="ref" x1="115.0" y1="194.65" x2="540.0" y2="194.65"/>
+  <text class="ref-label" x="536.0" y="188.65" text-anchor="end">Falcon-512 (666 B)</text>
+  <line class="ref" x1="115.0" y1="260.42" x2="540.0" y2="260.42"/>
+  <text class="ref-label" x="536.0" y="254.42" text-anchor="end">Ed25519 (64 B)</text>
+  <line class="red dashed" x1="115.0" y1="299.34" x2="540.0" y2="299.34"/>
+  <text class="value red-text" x="536.0" y="293.34" text-anchor="end">Full MAC (16 B)</text>
+  <path class="blue series" d="M115.00 307.52 L165.34 318.03 L196.46 325.21 L219.05 330.55 L236.79 334.75 L251.40 338.15 L263.82 340.97 L274.62 343.36 L284.18 345.42 L292.75 347.20 L300.51 348.76 L307.62 350.14 L314.16 351.37 L320.23 352.47 L325.88 353.46 L331.17 354.36 L336.15 355.17 L340.84 355.91 L345.28 356.59 L349.50 357.21 L353.51 357.78 L357.34 358.31 L361.00 358.80 L364.50 359.25 L367.87 359.67 L371.10 360.06 L374.21 360.42 L377.21 360.76 L380.10 361.08 L382.90 361.38 L388.23 361.92 L393.23 362.40 L397.95 362.82 L402.42 363.20 L406.66 363.54 L410.69 363.85 L414.54 364.12 L418.21 364.37 L421.73 364.60 L425.11 364.81 L426.75 364.90 L428.35 365.00 L431.48 365.17 L434.48 365.33 L437.39 365.47 L440.20 365.60 L442.91 365.72 L445.54 365.84 L448.09 365.94 L450.56 366.04 L452.96 366.12 L455.29 366.21 L457.56 366.28 L459.77 366.35 L461.92 366.42 L464.02 366.48 L468.06 366.58 L471.92 366.68 L475.60 366.76 L479.13 366.82 L482.51 366.88 L485.76 366.93 L488.89 366.97 L491.91 367.01 L494.82 367.04 L497.63 367.07 L500.35 367.09 L502.98 367.10 L505.53 367.12 L508.01 367.13 L510.41 367.14 L512.75 367.14 L515.02 367.14 L517.23 367.14 L519.39 367.14 L521.49 367.14 L523.54 367.13 L525.53 367.13 L527.49 367.12 L529.39 367.11 L531.26 367.10 L533.08 367.09 L534.87 367.08 L536.61 367.07 L538.32 367.06 L540.00 367.04"/>
+  <path class="green series" d="M115.00 307.52 L165.34 318.31 L196.46 325.87 L219.05 331.64 L236.79 336.29 L251.40 340.15 L263.82 343.45 L274.62 346.32 L284.18 348.85 L292.75 351.10 L300.51 353.13 L307.62 354.97 L314.16 356.65 L320.23 358.19 L325.88 359.61 L331.17 360.93 L336.15 362.16 L340.84 363.30 L345.28 364.37 L349.50 365.38 L353.51 366.33 L357.34 367.23 L361.00 368.07 L364.50 368.88 L367.87 369.64 L371.10 370.37 L374.21 371.06 L377.21 371.72 L380.10 372.35 L382.90 372.95 L388.23 374.08 L393.23 375.13 L397.95 376.10 L402.42 377.00 L406.66 377.84 L410.69 378.62 L414.54 379.36 L418.21 380.05 L421.73 380.71 L425.11 381.33 L426.75 381.62 L428.35 381.91 L431.48 382.47 L434.48 383.00 L437.39 383.50 L440.20 383.98 L442.91 384.44 L445.54 384.88 L448.09 385.30 L450.56 385.70 L452.96 386.09 L455.29 386.46 L457.56 386.82 L459.77 387.16 L461.92 387.50 L464.02 387.82 L468.06 388.43 L471.92 389.00 L475.60 389.53 L479.13 390.03 L482.51 390.51 L485.76 390.96 L488.89 391.38 L491.91 391.78 L494.82 392.17 L497.63 392.53 L500.35 392.88 L502.98 393.21 L505.53 393.53 L508.01 393.84 L510.41 394.13 L512.75 394.41 L515.02 394.68 L517.23 394.94 L519.39 395.19 L521.49 395.43 L523.54 395.67 L525.53 395.89 L527.49 396.11 L529.39 396.32 L531.26 396.52 L533.08 396.72 L534.87 396.91 L536.61 397.10 L538.32 397.28 L540.00 397.45"/>
+  <circle cx="115.00" cy="307.52" r="4.5" fill="#fff" stroke="#2424d4" stroke-width="2.5"/>
+  <circle cx="540.00" cy="367.04" r="4.5" fill="#fff" stroke="#2424d4" stroke-width="2.5"/>
+  <circle cx="540.00" cy="397.45" r="4.5" fill="#fff" stroke="#0e8f3e" stroke-width="2.5"/>
+  <text class="value blue-text" x="119.0" y="331.52">96 bits</text>
+  <text class="value blue-text" x="550.0" y="371.04">11.5 bits</text>
+  <text class="value green-text" x="550.0" y="402.45">3.9 bits</text>
+  <rect class="frame" x="680" y="84" width="610" height="390" rx="3"/>
+  <text class="panel-title" x="985" y="113">Uploaded by User to Proposer</text>
+  <text class="axis" x="765" y="132">bytes / tx</text>
+  <line class="grid" x1="765.0" y1="367.87" x2="1190.0" y2="367.87"/>
+  <text class="axis" x="755.0" y="372.87" text-anchor="end">100</text>
+  <line class="grid" x1="765.0" y1="273.26" x2="1190.0" y2="273.26"/>
+  <text class="axis" x="755.0" y="278.26" text-anchor="end">1,000</text>
+  <line class="grid" x1="765.0" y1="178.65" x2="1190.0" y2="178.65"/>
+  <text class="axis" x="755.0" y="183.65" text-anchor="end">10,000</text>
+  <line class="grid" x1="765.00" y1="141.0" x2="765.00" y2="411.0"/>
+  <text class="axis-strong" x="765.00" y="435.0" text-anchor="middle">6</text>
+  <line class="grid" x1="865.00" y1="141.0" x2="865.00" y2="411.0"/>
+  <text class="axis-strong" x="865.00" y="435.0" text-anchor="middle">20</text>
+  <line class="grid" x1="941.10" y1="141.0" x2="941.10" y2="411.0"/>
+  <text class="axis-strong" x="941.10" y="435.0" text-anchor="middle">50</text>
+  <line class="grid" x1="998.67" y1="141.0" x2="998.67" y2="411.0"/>
+  <text class="axis-strong" x="998.67" y="435.0" text-anchor="middle">100</text>
+  <line class="grid" x1="1074.78" y1="141.0" x2="1074.78" y2="411.0"/>
+  <text class="axis-strong" x="1074.78" y="435.0" text-anchor="middle">250</text>
+  <line class="grid" x1="1189.92" y1="141.0" x2="1189.92" y2="411.0"/>
+  <text class="axis-strong" x="1189.92" y="435.0" text-anchor="middle">1,000</text>
+  <text class="axis" x="977.5" y="461.0" text-anchor="middle">validators n</text>
+  <line class="ref" x1="765.0" y1="236.94" x2="1190.0" y2="236.94"/>
+  <text class="ref-label" x="771.0" y="230.94" text-anchor="start">ML-DSA-44 (2,420 B)</text>
+  <line class="ref" x1="765.0" y1="289.96" x2="1190.0" y2="289.96"/>
+  <text class="ref-label" x="1032.3" y="283.96" text-anchor="middle">Falcon-512 (666 B)</text>
+  <line class="ref" x1="765.0" y1="386.20" x2="1190.0" y2="386.20"/>
+  <text class="ref-label" x="1186.0" y="402.20" text-anchor="end">Ed25519 (64 B)</text>
+  <path class="red dashed" d="M765.00 369.54 L815.34 344.64 L846.46 329.24 L869.05 318.07 L886.79 309.29 L901.40 302.07 L913.82 295.92 L924.62 290.58 L934.18 285.85 L942.75 281.61 L950.51 277.77 L957.62 274.25 L964.16 271.02 L970.23 268.02 L975.88 265.22 L981.17 262.60 L986.15 260.14 L990.84 257.82 L995.28 255.62 L999.50 253.54 L1003.51 251.55 L1007.34 249.66 L1011.00 247.85 L1014.50 246.11 L1017.87 244.45 L1021.10 242.85 L1024.21 241.31 L1027.21 239.83 L1030.10 238.40 L1032.90 237.01 L1038.23 234.38 L1043.23 231.90 L1047.95 229.57 L1052.42 227.36 L1056.66 225.26 L1060.69 223.27 L1064.54 221.36 L1068.21 219.54 L1071.73 217.80 L1075.11 216.13 L1076.75 215.32 L1078.35 214.53 L1081.48 212.98 L1084.48 211.49 L1087.39 210.06 L1090.20 208.67 L1092.91 207.33 L1095.54 206.03 L1098.09 204.77 L1100.56 203.54 L1102.96 202.35 L1105.29 201.20 L1107.56 200.08 L1109.77 198.98 L1111.92 197.92 L1114.02 196.88 L1118.06 194.88 L1121.92 192.98 L1125.60 191.15 L1129.13 189.41 L1132.51 187.73 L1135.76 186.13 L1138.89 184.58 L1141.91 183.09 L1144.82 181.65 L1147.63 180.26 L1150.35 178.91 L1152.98 177.61 L1155.53 176.35 L1158.01 175.12 L1160.41 173.93 L1162.75 172.78 L1165.02 171.65 L1167.23 170.56 L1169.39 169.49 L1171.49 168.45 L1173.54 167.44 L1175.53 166.45 L1177.49 165.49 L1179.39 164.54 L1181.26 163.62 L1183.08 162.72 L1184.87 161.84 L1186.61 160.97 L1188.32 160.13 L1190.00 159.30"/>
+  <path class="blue series" d="M765.00 381.51 L815.34 371.98 L846.46 367.09 L869.05 363.74 L886.79 361.10 L901.40 358.85 L913.82 356.84 L924.62 355.00 L934.18 353.27 L942.75 351.64 L950.51 350.08 L957.62 348.59 L964.16 347.15 L970.23 345.76 L975.88 344.41 L981.17 343.11 L986.15 341.83 L990.84 340.60 L995.28 339.39 L999.50 338.21 L1003.51 337.06 L1007.34 335.94 L1011.00 334.84 L1014.50 333.77 L1017.87 332.72 L1021.10 331.69 L1024.21 330.69 L1027.21 329.70 L1030.10 328.73 L1032.90 327.78 L1038.23 325.94 L1043.23 324.17 L1047.95 322.45 L1052.42 320.80 L1056.66 319.20 L1060.69 317.66 L1064.54 316.16 L1068.21 314.71 L1071.73 313.30 L1075.11 311.93 L1076.75 311.26 L1078.35 310.60 L1081.48 309.31 L1084.48 308.05 L1087.39 306.82 L1090.20 305.63 L1092.91 304.46 L1095.54 303.33 L1098.09 302.22 L1100.56 301.13 L1102.96 300.08 L1105.29 299.04 L1107.56 298.03 L1109.77 297.04 L1111.92 296.07 L1114.02 295.12 L1118.06 293.28 L1121.92 291.50 L1125.60 289.80 L1129.13 288.15 L1132.51 286.56 L1135.76 285.03 L1138.89 283.54 L1141.91 282.11 L1144.82 280.71 L1147.63 279.36 L1150.35 278.04 L1152.98 276.77 L1155.53 275.52 L1158.01 274.31 L1160.41 273.13 L1162.75 271.99 L1165.02 270.87 L1167.23 269.77 L1169.39 268.70 L1171.49 267.66 L1173.54 266.64 L1175.53 265.64 L1177.49 264.67 L1179.39 263.71 L1181.26 262.77 L1183.08 261.86 L1184.87 260.96 L1186.61 260.08 L1188.32 259.21 L1190.00 258.36"/>
+  <path class="green series" d="M765.00 381.51 L815.34 372.40 L846.46 368.06 L869.05 365.33 L886.79 363.35 L901.40 361.78 L913.82 360.47 L924.62 359.32 L934.18 358.29 L942.75 357.35 L950.51 356.47 L957.62 355.65 L964.16 354.87 L970.23 354.12 L975.88 353.41 L981.17 352.72 L986.15 352.06 L990.84 351.41 L995.28 350.78 L999.50 350.17 L1003.51 349.57 L1007.34 348.99 L1011.00 348.42 L1014.50 347.86 L1017.87 347.31 L1021.10 346.78 L1024.21 346.25 L1027.21 345.73 L1030.10 345.22 L1032.90 344.72 L1038.23 343.75 L1043.23 342.80 L1047.95 341.88 L1052.42 340.99 L1056.66 340.12 L1060.69 339.28 L1064.54 338.45 L1068.21 337.65 L1071.73 336.87 L1075.11 336.10 L1076.75 335.72 L1078.35 335.35 L1081.48 334.62 L1084.48 333.91 L1087.39 333.21 L1090.20 332.52 L1092.91 331.85 L1095.54 331.19 L1098.09 330.54 L1100.56 329.91 L1102.96 329.29 L1105.29 328.68 L1107.56 328.08 L1109.77 327.49 L1111.92 326.91 L1114.02 326.35 L1118.06 325.24 L1121.92 324.16 L1125.60 323.13 L1129.13 322.12 L1132.51 321.14 L1135.76 320.18 L1138.89 319.26 L1141.91 318.36 L1144.82 317.48 L1147.63 316.62 L1150.35 315.79 L1152.98 314.97 L1155.53 314.18 L1158.01 313.40 L1160.41 312.64 L1162.75 311.89 L1165.02 311.16 L1167.23 310.45 L1169.39 309.75 L1171.49 309.06 L1173.54 308.39 L1175.53 307.73 L1177.49 307.08 L1179.39 306.45 L1181.26 305.82 L1183.08 305.21 L1184.87 304.61 L1186.61 304.02 L1188.32 303.43 L1190.00 302.86"/>
+  <circle cx="1190.00" cy="159.30" r="4.5" fill="#fff" stroke="#d9251c" stroke-width="2.5"/>
+  <circle cx="1190.00" cy="258.36" r="4.5" fill="#fff" stroke="#2424d4" stroke-width="2.5"/>
+  <circle cx="1190.00" cy="302.86" r="4.5" fill="#fff" stroke="#0e8f3e" stroke-width="2.5"/>
+  <text class="value red-text" x="1200.0" y="164.30">16.0 KB</text>
+  <text class="value blue-text" x="1200.0" y="263.36">1,437 B</text>
+  <text class="value green-text" x="1200.0" y="307.86">487 B</text>
+</svg>
