@@ -917,7 +917,7 @@ fn local_record<N: Array, S: Clone + PartialEq + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::discovery::{Records, Signatures, actors::tracker::ingress, types};
+    use crate::authenticated::discovery::{Records, actors::tracker::ingress, types};
     use commonware_actor::mailbox;
     use commonware_codec::{Copying, DecodeExt as _, Encode as _, FixedSize};
     use commonware_cryptography::{
@@ -3433,10 +3433,8 @@ mod tests {
     struct SharedScheme;
 
     impl Records<PublicKey, u8> for SharedScheme {
-        fn signatures(&self) -> Signatures<PublicKey> {
-            Signatures::NamedOnly {
-                max_named_size: Signature::SIZE,
-            }
+        fn max_signature_size(&self) -> usize {
+            <Signature as FixedSize>::SIZE
         }
 
         fn sign(&self, _: &u8, _: NonEmptyBytes<'_>, _: &[u8]) -> Option<IoBuf> {
@@ -3449,6 +3447,14 @@ mod tests {
 
         fn scheme(&self, _: &u8) -> Option<u8> {
             Some(7)
+        }
+
+        fn keyed_signature_size(&self) -> Option<usize> {
+            None
+        }
+
+        fn verify_keyed(&self, _: &PublicKey, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
+            false
         }
     }
 
@@ -3768,10 +3774,8 @@ mod tests {
     struct Seeded(Arc<std::sync::atomic::AtomicUsize>);
 
     impl Records<PublicKey, u8> for Seeded {
-        fn signatures(&self) -> Signatures<PublicKey> {
-            Signatures::NamedOnly {
-                max_named_size: Signature::SIZE,
-            }
+        fn max_signature_size(&self) -> usize {
+            <Signature as FixedSize>::SIZE
         }
 
         fn sign(&self, suite: &u8, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
@@ -3799,6 +3803,14 @@ mod tests {
 
         fn scheme(&self, suite: &u8) -> Option<u8> {
             matches!(suite, 1 | 2 | 11).then_some(suite % 10)
+        }
+
+        fn keyed_signature_size(&self) -> Option<usize> {
+            None
+        }
+
+        fn verify_keyed(&self, _: &PublicKey, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
+            false
         }
     }
 

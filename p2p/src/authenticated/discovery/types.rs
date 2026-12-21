@@ -1,4 +1,4 @@
-use super::{Records, Signatures, Upgrader};
+use super::{Records, Upgrader};
 use crate::{Ingress, authenticated::data::Data};
 use commonware_codec::{
     Buf, Encode, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read, ReadExt, Write,
@@ -796,13 +796,8 @@ pub(crate) struct Keyed<P>(pub P);
 
 #[cfg(test)]
 impl<P: Signer, S> Records<P::PublicKey, S> for Keyed<P> {
-    fn signatures(&self) -> Signatures<P::PublicKey> {
-        let size = P::Signature::SIZE;
-        Signatures::Both {
-            max_named_size: size,
-            keyed_size: size,
-            verify_keyed: Arc::new(Self::verify_keyed),
-        }
+    fn max_signature_size(&self) -> usize {
+        <P::Signature as FixedSize>::SIZE
     }
 
     fn sign(&self, _: &S, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
@@ -817,17 +812,19 @@ impl<P: Signer, S> Records<P::PublicKey, S> for Keyed<P> {
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        Self::verify_keyed(name, namespace, message, signature)
+        <Self as Records<P::PublicKey, S>>::verify_keyed(self, name, namespace, message, signature)
     }
 
     fn scheme(&self, _: &S) -> Option<u8> {
         None
     }
-}
 
-#[cfg(test)]
-impl<P: Signer> Keyed<P> {
+    fn keyed_signature_size(&self) -> Option<usize> {
+        Some(<P::Signature as FixedSize>::SIZE)
+    }
+
     fn verify_keyed(
+        &self,
         name: &P::PublicKey,
         namespace: NonEmptyBytes<'_>,
         message: &[u8],
@@ -845,8 +842,8 @@ pub(crate) struct Parity<P>(pub Keyed<P>);
 
 #[cfg(test)]
 impl<P: Signer> Records<P::PublicKey, u8> for Parity<P> {
-    fn signatures(&self) -> Signatures<P::PublicKey> {
-        <Keyed<P> as Records<P::PublicKey, u8>>::signatures(&self.0)
+    fn max_signature_size(&self) -> usize {
+        <P::Signature as FixedSize>::SIZE
     }
 
     fn sign(&self, suite: &u8, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
@@ -867,6 +864,22 @@ impl<P: Signer> Records<P::PublicKey, u8> for Parity<P> {
     fn scheme(&self, suite: &u8) -> Option<u8> {
         (!suite.is_multiple_of(2)).then_some(*suite)
     }
+
+    fn keyed_signature_size(&self) -> Option<usize> {
+        <Keyed<P> as Records<P::PublicKey, u8>>::keyed_signature_size(&self.0)
+    }
+
+    fn verify_keyed(
+        &self,
+        name: &P::PublicKey,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        <Keyed<P> as Records<P::PublicKey, u8>>::verify_keyed(
+            &self.0, name, namespace, message, signature,
+        )
+    }
 }
 
 /// Validate peer gossip payloads against configurability and basic safety checks.
@@ -878,8 +891,11 @@ pub struct InfoVerifier<U: Upgrader> {
     /// Reads and verifies signatures under the key a suite gives a peer.
     identity: Arc<U::Identity>,
 
-    /// All peer receivers use the formats that determined the network's frame limit.
-    pub signatures: Signatures<U::Name>,
+    /// Upper bound used for both the network's frame limit and named records.
+    pub max_signature_size: usize,
+
+    /// Fixed signature width for keyed records, if supported.
+    pub keyed_signature_size: Option<usize>,
 
     /// The suites of every tracked peer set, updated by the tracker directory.
     known: KnownSuites<U::Name, U::Suite>,
@@ -927,7 +943,8 @@ impl<U: Upgrader> InfoVerifier<U> {
         let named_namespace = named_namespace(&ip_namespace);
         Self {
             me,
-            signatures: identity.signatures(),
+            max_signature_size: identity.max_signature_size(),
+            keyed_signature_size: identity.keyed_signature_size(),
             identity,
             known: KnownSuites::default(),
             peer_gossip_max_count,
@@ -1055,11 +1072,8 @@ impl<U: Upgrader> InfoVerifier<U> {
 
     /// Verify a keyed [Info] under the public key in the peer's name.
     fn verify_keyed_info(&self, info: &Info<U::Name>) -> Result<(), Error> {
-        let Signatures::Both { verify_keyed, .. } = &self.signatures else {
-            return Err(Error::InvalidSignature);
-        };
         let message = (info.ingress.clone(), info.timestamp).encode();
-        if !verify_keyed(
+        if !self.identity.verify_keyed(
             &info.name,
             record_namespace(&self.ip_namespace),
             &message,
@@ -1170,10 +1184,8 @@ mod tests {
     /// Returns whether `info` verifies under the key its name is.
     fn verify_keyed(upgrader: &TestUpgrader, info: &Info<PublicKey>) -> bool {
         let message = (info.ingress.clone(), info.timestamp).encode();
-        let Signatures::Both { verify_keyed, .. } = upgrader.identity().signatures() else {
-            panic!("expected keyed and named signatures");
-        };
-        verify_keyed(
+        Records::verify_keyed(
+            upgrader.identity(),
             &info.name,
             NonEmptyBytes!(NAMESPACE),
             &message,
@@ -1491,15 +1503,15 @@ mod tests {
         let signer = PrivateKey::from_seed(0);
         let identity = Identity::new(signer.public_key())
             .with::<Blake3>(ed25519::PrivateKey::from_seed(1), X25519);
-        let config = |signatures: Signatures<PublicKey>| PayloadConfig {
+        let config = |identity: &Identity<PublicKey>| PayloadConfig {
             max_bit_vec: 8,
             max_peers: 4,
             max_data_length: 0,
-            max_signature_size: signatures.max_named_size(),
-            keyed: signatures.keyed_size(),
+            max_signature_size: Records::max_signature_size(identity),
+            keyed: Records::keyed_signature_size(identity),
         };
-        let named_only = config(identity.signatures());
-        let both = config(identity.with::<Blake3>(signer, X25519).signatures());
+        let named_only = config(&identity);
+        let both = config(&identity.with::<Blake3>(signer, X25519));
 
         // Decode the same frames with each identity's configured signature widths.
         for frame in [&greeting, &peers] {
@@ -2106,8 +2118,8 @@ mod tests {
                 max_bit_vec: 8,
                 max_peers: 4,
                 max_data_length: 0,
-                max_signature_size: verifier.signatures.max_named_size(),
-                keyed: verifier.signatures.keyed_size(),
+                max_signature_size: verifier.max_signature_size,
+                keyed: verifier.keyed_signature_size,
             };
 
             // Both formats are known before the first set. Only the keyed width is fixed.

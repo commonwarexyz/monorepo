@@ -62,9 +62,9 @@ where
     /// The largest supported value is [`crate::authenticated::max_size::<U>()`]. Peer discovery
     /// messages share each connection with application payloads, so the network sizes its frames
     /// for the larger of this value and the peer discovery message bound. That bound depends on
-    /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the signature sizes
-    /// reported by [`super::Records::signatures`]. Only `max_message_size` limits application
-    /// payloads.
+    /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the maximum signature
+    /// size reported by [`super::Records::max_signature_size`]. Only `max_message_size` limits
+    /// application payloads.
     ///
     /// [`crate::max_message_size`] computes this value from the largest payload of each component
     /// that sends on the network. Output from wrappers such as codecs and multiplexers is part of

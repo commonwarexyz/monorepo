@@ -117,7 +117,7 @@ where
         // frame carries the larger of an application payload at the limit and the gossip message
         // bound. The payload limit alone bounds application data, so peers whose gossip sizes
         // differ admit the same application payloads.
-        let gossip = u32::try_from(cfg.max_gossip_size(info_verifier.signatures.max_size()))
+        let gossip = u32::try_from(cfg.max_gossip_size(info_verifier.max_signature_size))
             .expect("gossip size must fit in u32");
         assert!(
             gossip <= U::MAX_SIZE,
