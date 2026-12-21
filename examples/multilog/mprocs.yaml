@@ -1,0 +1,15 @@
+# Start the six validators with mprocs from the example directory.
+# Participant 0 bootstraps the others. Each pane reopens its own store on restart.
+procs:
+  node0:
+    shell: "cargo run --release -- --me 0@3000 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-multilog/0"
+  node1:
+    shell: "cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 1@3001 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-multilog/1"
+  node2:
+    shell: "cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 2@3002 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-multilog/2"
+  node3:
+    shell: "cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 3@3003 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-multilog/3"
+  node4:
+    shell: "cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 4@3004 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-multilog/4"
+  node5:
+    shell: "cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 5@3005 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-multilog/5"

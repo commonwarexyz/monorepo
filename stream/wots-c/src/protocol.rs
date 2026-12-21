@@ -27,25 +27,25 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 /// Separates this handshake from other protocols using the same identity.
-const PROTOCOL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM";
+const PROTOCOL: &[u8] = b"_COMMONWARE_STREAM_WOTS_C";
 
 /// Transcript fork signed by the dialer.
-const SYN_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYN";
+const SYN_LABEL: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_SYN";
 
 /// Transcript fork signed by the listener.
-const SYN_ACK_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYNACK";
+const SYN_ACK_LABEL: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_SYNACK";
 
 /// Signing namespace for the dialer's proof under its first one-time key.
-const HANDSHAKE_ACK_NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_ACK";
+const HANDSHAKE_ACK_NS: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_ACK";
 
 /// Transcript fork that derives the session identifier.
-const SESSION_ID_DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SESSION";
+const SESSION_ID_DOMAIN: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_SESSION";
 
 /// Prefix for records from the dialer to the listener.
-const DIR_D2L_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_D2L";
+const DIR_D2L_PREFIX: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_D2L";
 
 /// Prefix for records from the listener to the dialer.
-const DIR_L2D_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_L2D";
+const DIR_L2D_PREFIX: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_L2D";
 
 fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u32, Error> {
     u32::try_from(len)
@@ -857,7 +857,7 @@ mod tests {
     };
     use commonware_stream::{
         Entry as _, Handshake as _,
-        sake::{Identity, Legacy, Sake, X25519},
+        sake::{Identity, KeyedVersion, Sake, X25519},
         utils::codec::send_frame,
     };
     use commonware_utils::NonEmptyBytes;
@@ -872,7 +872,7 @@ mod tests {
     };
 
     /// Connection namespace shared by the test peers.
-    const NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_TEST";
+    const NS: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_TEST";
 
     fn admit(ok: bool) -> Admission<()> {
         if ok {
@@ -908,7 +908,7 @@ mod tests {
             let namespace = NonEmptyBytes::new(namespace).unwrap_or(NonEmptyBytes!(NS));
             let suite = self
                 .0
-                .keyed::<ed25519::PublicKey, _, Blake3>(X25519, Legacy::V1)
+                .keyed::<ed25519::PublicKey, _, Blake3>(X25519, KeyedVersion::V1)
                 .suite(&());
             let signature = self.0.identity().sign(&suite, namespace, msg).unwrap();
             ed25519::Signature::decode(signature).unwrap()
@@ -1987,6 +1987,36 @@ mod tests {
             // A slice still sharing the first payload's allocation could not become mutable.
             assert!(l_rx.pending.is_empty());
             assert!(mem::take(&mut l_rx.pending).try_into_mut().is_ok());
+        });
+    }
+
+    /// A canceled batch may already be on the wire. No later send can reuse its chain.
+    #[test]
+    fn dropped_pending_send_poisons_sender() {
+        deterministic::Runner::seeded(163).start(|_| async move {
+            // The sink writes the record, then waits for the peer to drain its one-byte buffer.
+            let (sink, stream) = mocks::Channel::init_with_buffer_size(1);
+            let chain = ChainSigner::<WotsCBlake3W16>::new([3; SEED_LEN], [4; LABEL_LEN]);
+            let verifier = ChainVerifier::new(chain.label(), chain.public_key());
+            let mut sender = Sender::new(sink, chain, NS.to_vec(), 256, 256);
+            let mut receiver = Receiver::new(stream, verifier, NS.to_vec(), 256);
+
+            // Drop the pending write and verify exactly what the peer could receive.
+            let batch = [b"first".as_slice(), b"second".as_slice()];
+            assert!(sender.send_many(batch).now_or_never().is_none());
+            for message in batch {
+                assert_eq!(receiver.recv().await.unwrap().coalesce(), message);
+            }
+
+            // Neither entry point may submit another record.
+            assert!(matches!(
+                sender.send(b"again").await,
+                Err(Error::StreamClosed)
+            ));
+            assert!(matches!(
+                sender.send_many(batch).await,
+                Err(Error::StreamClosed)
+            ));
         });
     }
 }
