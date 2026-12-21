@@ -614,7 +614,7 @@ impl crate::Blob for Blob {
         if options.contains(ReadOptions::DONT_CACHE) && len > 0 {
             let file = self.shared.clone();
             return task::spawn_blocking(move || {
-                if let Some(buf) = aio::read_direct(&file, physical, len)? {
+                if let Some(buf) = aio::read_direct(&file, physical, len) {
                     return Ok(buf.into());
                 }
 
@@ -658,7 +658,7 @@ impl crate::Blob for Blob {
             // copies the range into the caller's buffers.
             #[cfg(target_os = "linux")]
             if matches!(cache, Cache::Disabled)
-                && let Some(buf) = aio::read_direct(&file, offset, len)?
+                && let Some(buf) = aio::read_direct(&file, offset, len)
             {
                 bufs.copy_from_slice(buf.as_ref());
                 return Ok(bufs);
@@ -2034,8 +2034,10 @@ mod tests {
         }
     }
 
-    /// A short or unavailable direct read leaves the whole range to a buffered read.
-    /// An empty read opens no descriptor.
+    /// An uncached read falls back to a buffered read in the same call when its open has no direct
+    /// descriptor or its direct read fails, reads nothing, ends short of the range at a length that
+    /// is not a multiple of a blob page, or ends at a blob page and then reads nothing. A failed
+    /// direct read leaves later reads direct, and an empty read opens no descriptor.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_read_at_falls_back_to_buffered_reads() {
@@ -2047,16 +2049,22 @@ mod tests {
             storage_for_reopen_test("read_at_fallback", Layout::V1..=Layout::V1);
 
         // The range's superset is the two blocks after the header. The first open has no direct
-        // descriptor, as after a rejected open. The others read files that are empty, end inside
-        // the range at an unaligned length, or end at the block boundary inside it. Only the
-        // buffered file holds the blob's bytes.
+        // descriptor, as after a rejected open. The others are write-only or read files that are
+        // empty, end inside the range at an unaligned length, or end at the block boundary inside
+        // it. None of these files holds the blob's bytes, so only a buffered read returns them.
         let header = Layout::V1.data_offset() as usize;
         let path = |name: &str| directory.join(name);
         std::fs::write(path("empty"), b"").unwrap();
         std::fs::write(path("short"), vec![0xEE; header + 150]).unwrap();
         std::fs::write(path("boundary"), vec![0xEE; header + BLOCK]).unwrap();
+        let unreadable = File::options()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path("empty"))
+            .expect("temporary directory must support O_DIRECT");
         let cases = [
             ("rejected", None, false),
+            ("unreadable", Some(unreadable), false),
             ("empty", Some(open_direct(&path("empty"))), false),
             ("short", Some(open_direct(&path("short"))), true),
             ("boundary", Some(open_direct(&path("boundary"))), true),
@@ -2128,45 +2136,6 @@ mod tests {
 
             drop(blob);
         }
-
-        // A write-only descriptor rejects both positioned reads and AIO submissions.
-        // The buffered file holds every range, so retrying there would hide the error.
-        let (blob, _) = storage.open("partition", b"unreadable").await.unwrap();
-        blob.write_at(0, data, WriteOptions::default())
-            .await
-            .unwrap();
-        let unreadable = File::options()
-            .write(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(path("empty"))
-            .unwrap();
-        assert!(blob.shared.direct.set(Some(unreadable)).is_ok());
-        for ranges in [
-            &[(OFFSET, BLOCK)][..],
-            &[(OFFSET, BLOCK - 1)],
-            &[(OFFSET, BLOCK), (OFFSET + BLOCK as u64, BLOCK)],
-        ] {
-            let reads = blob
-                .read_many(ranges, ReadOptions::DONT_CACHE)
-                .collect::<Vec<_>>()
-                .await;
-            assert!(matches!(
-                reads.as_slice(),
-                [Err(Error::Io(err))] if err.raw_os_error() == Some(libc::EBADF)
-            ));
-        }
-        let read = blob.read_at(OFFSET, BLOCK, ReadOptions::DONT_CACHE).await;
-        assert!(matches!(read, Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EBADF)));
-        let read = blob
-            .read_at_buf(
-                OFFSET,
-                BLOCK,
-                IoBufMut::with_capacity(BLOCK),
-                ReadOptions::DONT_CACHE,
-            )
-            .await;
-        assert!(matches!(read, Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EBADF)));
-        drop(blob);
 
         storage.remove("partition", None).await.unwrap();
         drop(storage);
