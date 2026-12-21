@@ -252,18 +252,13 @@ fn counter_protects_the_last_timeout_from_optimistic_votes() {
 
     // Leave exactly one key for the last mandatory WOTS+C vote.
     spend_pairs(voter, 7);
-    let current = proposal(8);
-    let first = Notarize::sign(voter, View::new(7), current)
-        .unwrap()
-        .attestation;
+    let first = Notarize::sign(voter, proposal(8)).unwrap().attestation;
     assert!(matches!(first.signature.get(), Some(Proof::Wots(s)) if s.slot == 14));
 
     // The optimistic vote uses fallback even with a key left.
     let next = proposal(9);
     let future = Subject::Notarize { proposal: &next };
-    let ahead = Notarize::sign(voter, View::new(7), next.clone())
-        .unwrap()
-        .attestation;
+    let ahead = voter.sign_after(future, 7).unwrap();
     assert!(matches!(ahead.signature.get(), Some(Proof::Fallback(_))));
     assert!(verifier.verify_attestation(&mut rng, future, &ahead, &Sequential));
     assert_eq!(voter.next_slot(), Some(15));
@@ -271,9 +266,9 @@ fn counter_protects_the_last_timeout_from_optimistic_votes() {
     // A finalization covering view 8 releases the last key for the same proposal.
     let caught_up = &schemes[1];
     spend_pairs(caught_up, 7);
-    Notarize::sign(caught_up, View::new(7), proposal(8)).unwrap();
-    let on_time = Notarize::sign(caught_up, View::new(8), next).unwrap();
-    assert!(matches!(on_time.attestation.signature.get(), Some(Proof::Wots(s)) if s.slot == 15));
+    Notarize::sign(caught_up, proposal(8)).unwrap();
+    let on_time = caught_up.sign_after(future, 8).unwrap();
+    assert!(matches!(on_time.signature.get(), Some(Proof::Wots(s)) if s.slot == 15));
 
     // A fallback vote cannot advance or erase the counter during recovery.
     let restarted = committee(Policy::Counter).schemes.remove(0);
@@ -308,17 +303,25 @@ fn counter_protects_the_last_timeout_from_optimistic_votes() {
 fn counter_reserves_keys_until_the_window_is_finalized() {
     let Fixture { schemes, .. } = committee(Policy::Counter);
 
-    // A signed view alone says nothing about earlier votes still due.
-    let raw = schemes[0].sign(timeout(9)).unwrap();
-    assert!(matches!(raw.signature.get(), Some(Proof::Fallback(_))));
+    // Direct vote constructors have no evidence that earlier votes have retired.
+    let signer = &schemes[0];
+    let next = proposal(9);
+    let notarize = Notarize::sign(signer, next.clone()).unwrap();
+    let finalize = Finalize::sign(signer, next.clone()).unwrap();
+    let nullify = Nullify::sign::<Hash>(signer, Round::new(EPOCH, View::new(10))).unwrap();
+    for vote in [
+        notarize.attestation,
+        finalize.attestation,
+        nullify.attestation,
+    ] {
+        assert!(matches!(vote.signature.get(), Some(Proof::Fallback(_))));
+    }
+    assert_eq!(signer.next_slot(), Some(0));
 
     // Only the finalized position changes which key signs the same decisions.
     for (signer, finalized) in [(&schemes[1], 7), (&schemes[2], 8)] {
-        let floor = View::new(finalized);
-        let vote = Finalize::sign(signer, floor, proposal(9)).unwrap();
-        let timeout =
-            Nullify::sign::<Hash>(signer, floor, Round::new(EPOCH, View::new(10))).unwrap();
-        for attestation in [vote.attestation, timeout.attestation] {
+        for subject in [Subject::Finalize { proposal: &next }, timeout(10)] {
+            let attestation = signer.sign_after(subject, finalized).unwrap();
             assert_eq!(
                 matches!(attestation.signature.get().unwrap(), Proof::Wots(_)),
                 finalized == 8
@@ -351,11 +354,8 @@ fn counter_counts_each_identity_once_across_both_schemes() {
         .unwrap();
     let next = proposal(9);
     let late = Subject::Notarize { proposal: &next };
-    let [a, b, c] = [(0, 8), (1, 8), (2, 7)].map(|(i, finalized)| {
-        Notarize::sign(&schemes[i], View::new(finalized), next.clone())
-            .unwrap()
-            .attestation
-    });
+    let [a, b, c] = [(0, 8), (1, 8), (2, 7)]
+        .map(|(i, finalized)| schemes[i].sign_after(late, finalized).unwrap());
     assert!(matches!(a.signature.get(), Some(Proof::Wots(s)) if s.slot == 2));
     assert!(matches!(b.signature.get(), Some(Proof::Wots(s)) if s.slot == 0));
     assert!(matches!(c.signature.get(), Some(Proof::Fallback(_))));
@@ -554,7 +554,7 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     // A singleton needs one signature to cross the last pair of slots.
     for (view, bytes) in [(1, 4 + 528), (2, 7856)] {
         let round = Round::new(EPOCH, View::new(view));
-        let vote = Nullify::sign::<Hash>(&schemes[0], View::zero(), round).unwrap();
+        let vote = Nullify::sign::<Hash>(&schemes[0], round).unwrap();
         let encoded = vote.attestation.encode();
         assert_eq!(
             encoded.len(),

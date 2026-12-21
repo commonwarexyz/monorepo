@@ -189,9 +189,7 @@ pub fn finalized(height: u64) -> (Digested<Block>, Finalized) {
         );
         let finalizes: Vec<_> = chain.schemes[..3]
             .iter()
-            .map(|scheme| {
-                Finalize::sign(scheme, View::zero(), proposal.clone()).expect("validator must sign")
-            })
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("validator must sign"))
             .collect();
         let finalization =
             Finalization::from_finalizes(&chain.schemes[0], non_empty![@&finalizes], &Sequential)

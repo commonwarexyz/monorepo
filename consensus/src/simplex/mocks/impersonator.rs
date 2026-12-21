@@ -5,7 +5,7 @@ use crate::{
         scheme,
         types::{Finalize, Notarize, Vote},
     },
-    types::{Participant, View},
+    types::Participant,
 };
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{Hasher, certificate::Scheme};
@@ -58,8 +58,7 @@ impl<E: Clock + CryptoRng + Spawner, S: scheme::Scheme<H::Digest>, H: Hasher>
             match msg {
                 Vote::Notarize(notarize) => {
                     // Notarize received digest
-                    let mut n =
-                        Notarize::sign(&self.scheme, View::zero(), notarize.proposal).unwrap();
+                    let mut n = Notarize::sign(&self.scheme, notarize.proposal).unwrap();
 
                     // Manipulate index
                     if n.attestation.signer == Participant::new(0) {
@@ -74,8 +73,7 @@ impl<E: Clock + CryptoRng + Spawner, S: scheme::Scheme<H::Digest>, H: Hasher>
                 }
                 Vote::Finalize(finalize) => {
                     // Finalize provided digest
-                    let mut f =
-                        Finalize::sign(&self.scheme, View::zero(), finalize.proposal).unwrap();
+                    let mut f = Finalize::sign(&self.scheme, finalize.proposal).unwrap();
 
                     // Manipulate signature
                     if f.attestation.signer == Participant::new(0) {

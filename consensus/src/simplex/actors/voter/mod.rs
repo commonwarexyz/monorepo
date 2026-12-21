@@ -259,7 +259,7 @@ mod tests {
         let votes: Vec<_> = schemes
             .iter()
             .take(count as usize)
-            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
             .collect();
         let certificate =
             Notarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
@@ -278,7 +278,7 @@ mod tests {
         let votes: Vec<_> = schemes
             .iter()
             .take(count as usize)
-            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
             .collect();
         let certificate =
             Finalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
@@ -294,7 +294,7 @@ mod tests {
         let votes: Vec<_> = schemes
             .iter()
             .take(count as usize)
-            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, View::zero(), round).unwrap())
+            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).unwrap())
             .collect();
         let certificate =
             Nullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
@@ -975,7 +975,7 @@ mod tests {
             let round = Round::new(Epoch::new(333), View::new(1));
 
             // Write the vote directly to section 1, independent of the voter's section mapping.
-            let vote = Nullify::sign::<Sha256Digest>(&schemes[0], View::zero(), round).unwrap();
+            let vote = Nullify::sign::<Sha256Digest>(&schemes[0], round).unwrap();
             seed_voter_journal_artifacts(
                 context.child("seed"),
                 partition.clone(),
@@ -15194,7 +15194,7 @@ mod tests {
                 voted_view.previous().unwrap(),
                 Sha256::hash(&[b"vote-above-floor"]),
             );
-            let notarize = Notarize::sign(&schemes[0], View::zero(), voted_proposal).unwrap();
+            let notarize = Notarize::sign(&schemes[0], voted_proposal).unwrap();
             seed_voter_journal_artifacts(
                 context.child("seed_vote"),
                 partition.clone(),
@@ -15266,7 +15266,13 @@ mod tests {
                 TreeLayout<1, 1>,
                 commonware_cryptography::ed25519::PrivateKey,
                 _,
-            >(&mut context, b"late_finalize", epoch, wots_c::fallback::Policy::Counter, 4);
+            >(
+                &mut context,
+                b"late_finalize",
+                epoch,
+                wots_c::fallback::Policy::Counter,
+                4,
+            );
             let oracle =
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
@@ -15297,14 +15303,17 @@ mod tests {
             let certify = take_certification_request(&context, &requests, first.view()).await;
             let mut votes: Vec<_> = others[..2]
                 .iter()
-                .map(|s| Finalize::sign(s, View::zero(), first.proposal.clone()).unwrap())
+                .map(|s| Finalize::sign(s, first.proposal.clone()).unwrap())
                 .collect();
 
             // Nullifying view 2 skips ahead without settling view 1.
             let (_, skip) = build_nullification(&others, Round::new(epoch, View::new(2)), 3);
             assert!(skip.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
             mailbox.recovered(Certificate::Nullification(skip));
-            mailbox.timeout(Round::new(epoch, View::new(3)), TimeoutReason::LeaderNullify);
+            mailbox.timeout(
+                Round::new(epoch, View::new(3)),
+                TimeoutReason::LeaderNullify,
+            );
             let Vote::Nullify(timeout) = next_wots_vote(&mut batcher).await else {
                 panic!("expected a timeout in view 3");
             };
@@ -15329,6 +15338,67 @@ mod tests {
             let proof =
                 Finalization::from_finalizes(&verifier, non_empty![@&votes], &Sequential).unwrap();
             assert!(proof.verify(&mut context, &verifier, &Sequential));
+        });
+    }
+
+    /// A covering finalization releases saved counter keys for both votes on a proposal.
+    #[test_traced("WARN")]
+    fn wots_c_counter_spends_saved_keys_after_finalization() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Validator 0 leads view 11 after its peers finalize beyond the eight-view window.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            }: Fixture<WithFallback> = wots_c::fallback::fixture(
+                &mut context,
+                b"saved_keys",
+                Epoch::new(333),
+                wots_c::fallback::Policy::Counter,
+                4,
+            );
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions::default(),
+            )
+            .await;
+            let others = peers(&schemes, 0);
+            let view = View::new(11);
+            advance_to_view(&mut mailbox, &mut batcher, &others, 3, view).await;
+
+            // The voter can spend a saved key where a direct caller uses fallback.
+            let Vote::Notarize(first) = next_wots_vote(&mut batcher).await else {
+                panic!("expected the leader's notarize vote");
+            };
+            assert_eq!(first.view(), view);
+            assert!(first.verify(&mut context, &verifier, &Sequential));
+            assert!(matches!(
+                first.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 0
+            ));
+            let (_, notarization) = build_notarization(&others, &first.proposal, 3);
+            assert!(notarization.certificate.wots.is_none());
+            assert!(notarization.verify(&mut context, &verifier, &Sequential));
+
+            // Certification of the same proposal spends the next saved key.
+            mailbox.recovered(Certificate::Notarization(notarization));
+            let Vote::Finalize(last) = next_wots_vote(&mut batcher).await else {
+                panic!("expected the certified proposal's finalize vote");
+            };
+            assert_eq!(last.proposal, first.proposal);
+            assert!(last.verify(&mut context, &verifier, &Sequential));
+            assert!(matches!(
+                last.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 1
+            ));
         });
     }
 
@@ -15376,7 +15446,7 @@ mod tests {
             mailbox.timeout(last, TimeoutReason::LeaderNullify);
             sync.blocked.await.unwrap();
             let conflicting = Proposal::new(last, View::new(7), Sha256::hash(&[b"conflict"]));
-            assert!(Finalize::sign(&schemes[0], View::zero(), conflicting).is_none());
+            assert!(Finalize::sign(&schemes[0], conflicting).is_none());
             assert!(batcher.try_recv().is_err());
             sync.release.send(Ok(())).unwrap();
             let Vote::Nullify(vote) = next_wots_vote(&mut batcher).await else {
@@ -15406,14 +15476,14 @@ mod tests {
             };
             assert_eq!(retry.encode(), signed);
             let conflict = Proposal::new(last, View::new(7), Sha256::hash(&[b"conflict"]));
-            assert!(Finalize::sign(&schemes[0], View::zero(), conflict).is_none());
+            assert!(Finalize::sign(&schemes[0], conflict).is_none());
 
             // Require the restarted voter for both quorums across the cutoff.
             let mut timeouts = vec![retry];
             timeouts.extend(
                 others[..2]
                     .iter()
-                    .map(|s| Nullify::sign::<Sha256Digest>(s, View::zero(), last).unwrap()),
+                    .map(|s| Nullify::sign::<Sha256Digest>(s, last).unwrap()),
             );
             let skip =
                 Nullification::from_nullifies(&verifier, non_empty![@&timeouts], &Sequential)
@@ -15440,7 +15510,7 @@ mod tests {
             votes.extend(
                 others[..2]
                     .iter()
-                    .map(|s| Finalize::sign(s, View::zero(), proposal.clone()).unwrap()),
+                    .map(|s| Finalize::sign(s, proposal.clone()).unwrap()),
             );
             let proof =
                 Finalization::from_finalizes(&verifier, non_empty![@&votes], &Sequential).unwrap();
@@ -15799,9 +15869,7 @@ mod tests {
             for view in [width, 2 * width, 3 * width, 20].map(View::new) {
                 let round = Round::new(Epoch::new(333), view);
                 let artifact = if view == View::new(3 * width) {
-                    Artifact::Nullify(
-                        Nullify::sign::<Sha256Digest>(&schemes[0], View::zero(), round).unwrap(),
-                    )
+                    Artifact::Nullify(Nullify::sign::<Sha256Digest>(&schemes[0], round).unwrap())
                 } else {
                     let proposal = Proposal::new(
                         round,

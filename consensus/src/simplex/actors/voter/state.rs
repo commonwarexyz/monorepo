@@ -12,7 +12,7 @@ use crate::{
         scheme::Scheme,
         types::{
             Artifact, Context, Finalization, Finalize, Kind as CertificateKind, Notarization,
-            Notarize, Nullification, Nullify, Proposal, Vote,
+            Notarize, Nullification, Nullify, Proposal, Subject, Vote,
         },
     },
     types::{Epoch, Participant, Round as Rnd, TermLength, View, ViewDelta},
@@ -552,20 +552,20 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if view != self.view {
             return None;
         }
-        let round = self.views.get_mut(&view).expect("current round must exist");
-        if round.reserve_nullify()? {
+        let state = self.views.get_mut(&view).expect("current round must exist");
+        if state.reserve_nullify()? {
             return Some((true, self.nullify_vote.as_deref()?.clone()));
         }
 
         // Signing can fail after the timeout has reserved the decision.
-        let vote = Nullify::sign::<D>(
-            self.scheme.as_ref(),
-            self.last_finalized,
-            Rnd::new(self.epoch, view),
-        )?;
+        let round = Rnd::new(self.epoch, view);
+        let attestation = self
+            .scheme
+            .sign_after::<D>(Subject::Nullify { round }, self.last_finalized.get())?;
+        let vote = Nullify { round, attestation };
         self.nullify_vote = Some(Box::new(vote.clone()));
         self.nullify_views.insert(view);
-        if let Some(leader) = round.leader() {
+        if let Some(leader) = state.leader() {
             self.timeouts
                 .get_or_create(&Timeout::new(&leader.key, reason))
                 .inc();
@@ -747,7 +747,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if !self.verification_matches(view) {
             return None;
         }
-        let candidate = self
+        let proposal = self
             .views
             .get_mut(&view)
             .and_then(|round| round.construct_notarize().cloned())?;
@@ -755,7 +755,16 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
         // The round has reserved this vote. A verifier or exhausted signer cannot issue it on a
         // later attempt either.
-        Notarize::sign(self.scheme.as_ref(), self.last_finalized, candidate)
+        let subject = Subject::Notarize {
+            proposal: &proposal,
+        };
+        let attestation = self
+            .scheme
+            .sign_after::<D>(subject, self.last_finalized.get())?;
+        Some(Notarize {
+            proposal,
+            attestation,
+        })
     }
 
     /// Construct a finalize vote if the round provides a candidate and it is safe to do so.
@@ -800,10 +809,19 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if !self.explicit_parent_ready(proposal) {
             return None;
         }
-        let candidate = self.views.get_mut(&view)?.construct_finalize()?.clone();
+        let proposal = self.views.get_mut(&view)?.construct_finalize()?.clone();
 
         // The finalize decision stands even if a verifier or exhausted signer cannot sign.
-        Finalize::sign(self.scheme.as_ref(), self.last_finalized, candidate)
+        let subject = Subject::Finalize {
+            proposal: &proposal,
+        };
+        let attestation = self
+            .scheme
+            .sign_after::<D>(subject, self.last_finalized.get())?;
+        Some(Finalize {
+            proposal,
+            attestation,
+        })
     }
 
     /// Returns the proposal for `view` if it is eligible for forwarding
@@ -1995,7 +2013,7 @@ mod tests {
     ) -> Notarization<ed25519::Scheme<PublicKey>, Sha256Digest> {
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).expect("notarize"))
+            .map(|scheme| Notarize::sign(scheme, proposal.clone()).expect("notarize"))
             .collect();
         Notarization::from_notarizes(verifier, non_empty![@votes.iter()], &Sequential)
             .expect("notarization")
@@ -2008,9 +2026,7 @@ mod tests {
     ) -> Nullification<ed25519::Scheme<PublicKey>> {
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| {
-                Nullify::sign::<Sha256Digest>(scheme, View::zero(), round).expect("nullify")
-            })
+            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).expect("nullify"))
             .collect();
         Nullification::from_nullifies(verifier, non_empty![@&votes], &Sequential)
             .expect("nullification")
@@ -2023,7 +2039,7 @@ mod tests {
     ) -> Finalization<ed25519::Scheme<PublicKey>, Sha256Digest> {
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).expect("finalize"))
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("finalize"))
             .collect();
         Finalization::from_finalizes(verifier, non_empty![@votes.iter()], &Sequential)
             .expect("finalization")
@@ -6232,8 +6248,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([42u8; 32]),
             );
-            let local_vote =
-                Notarize::sign(&schemes[0], View::zero(), proposal.clone()).expect("notarize");
+            let local_vote = Notarize::sign(&schemes[0], proposal.clone()).expect("notarize");
 
             let mut state = State::new(
                 context,
@@ -6446,7 +6461,7 @@ mod tests {
             } else {
                 proposal.clone()
             };
-            let vote = Notarize::sign(&fixture.schemes[0], View::zero(), local).unwrap();
+            let vote = Notarize::sign(&fixture.schemes[0], local).unwrap();
             state.replay(&Vote::Notarize(vote));
             assert!(state.add_notarization(&proof).0);
             state.certified(view, true);
@@ -6499,7 +6514,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([1u8; 32]),
             );
-            let local_vote = Notarize::sign(&schemes[1], View::zero(), proposal_x).unwrap();
+            let local_vote = Notarize::sign(&schemes[1], proposal_x).unwrap();
             state.replay(&Vote::Notarize(local_vote));
 
             // The rebuilt batcher re-forwards the leader's notarize, now
@@ -7074,7 +7089,7 @@ mod tests {
                 Proposal::new(Rnd::new(Epoch::new(1), view), nullified_view, payload);
             assert_ne!(bad_proposal, good_proposal);
             assert_eq!(bad_proposal.payload, good_proposal.payload);
-            assert!(Notarize::sign(&schemes[0], View::zero(), bad_proposal.clone()).is_some());
+            assert!(Notarize::sign(&schemes[0], bad_proposal.clone()).is_some());
 
             assert!(state.set_proposal(view, &bad_proposal));
             let Verify::Ready(verify_context, verify_proposal) = state.try_verify() else {
@@ -7098,8 +7113,7 @@ mod tests {
             let good_votes: Vec<_> = [0usize, 2, 3]
                 .into_iter()
                 .map(|index| {
-                    Notarize::sign(&schemes[index], View::zero(), good_proposal.clone())
-                        .expect("notarize")
+                    Notarize::sign(&schemes[index], good_proposal.clone()).expect("notarize")
                 })
                 .collect();
             let good_notarization = Notarization::from_notarizes(
@@ -7949,12 +7963,10 @@ mod tests {
 
             // The journal holds an early vote issued before the restart.
             let tip = fetch_proposal(5, 4, 65);
-            let tip_vote =
-                Notarize::sign(&schemes[0], View::zero(), tip.clone()).expect("tip vote");
+            let tip_vote = Notarize::sign(&schemes[0], tip.clone()).expect("tip vote");
             state.replay(&Vote::Notarize(tip_vote));
             let child = fetch_proposal(6, 5, 66);
-            let child_vote =
-                Notarize::sign(&schemes[0], View::zero(), child.clone()).expect("child vote");
+            let child_vote = Notarize::sign(&schemes[0], child.clone()).expect("child vote");
             state.replay(&Vote::Notarize(child_vote));
 
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
@@ -8004,14 +8016,12 @@ mod tests {
             // The journal holds the tip's vote and notarization before the child's vote, so
             // the child vote replays on a notarized but uncertified tip.
             let tip = fetch_proposal(5, 4, 65);
-            let tip_vote =
-                Notarize::sign(&schemes[0], View::zero(), tip.clone()).expect("tip vote");
+            let tip_vote = Notarize::sign(&schemes[0], tip.clone()).expect("tip vote");
             state.replay(&Vote::Notarize(tip_vote));
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
             assert!(state.add_notarization(&tip_notarization).0);
             let child = fetch_proposal(6, 5, 66);
-            let child_vote =
-                Notarize::sign(&schemes[0], View::zero(), child.clone()).expect("child vote");
+            let child_vote = Notarize::sign(&schemes[0], child.clone()).expect("child vote");
             state.replay(&Vote::Notarize(child_vote));
             assert!(
                 state
@@ -8057,8 +8067,7 @@ mod tests {
             build_nullification(verifier, schemes, Rnd::new(Epoch::new(9), View::new(5)));
         assert!(state.add_nullification(&nullification));
         let ours = fetch_proposal(6, 4, 61);
-        let vote =
-            Notarize::sign(&schemes[signer], View::zero(), ours).expect("local notarize vote");
+        let vote = Notarize::sign(&schemes[signer], ours).expect("local notarize vote");
         state.replay(&Vote::Notarize(vote));
 
         let conflicting = fetch_proposal(6, 5, 62);
@@ -8195,8 +8204,7 @@ mod tests {
             // The outgoing vote is durable, but its derived incoming leader is
             // absent before replay.
             let tip = fetch_proposal(5, 4, 65);
-            let local_vote = Notarize::sign(&schemes[3], View::zero(), tip.clone())
-                .expect("local notarize vote");
+            let local_vote = Notarize::sign(&schemes[3], tip.clone()).expect("local notarize vote");
             assert_eq!(state.leader_index(View::new(6)), None);
 
             // Replaying the vote must restore both the early leader and
@@ -8246,12 +8254,11 @@ mod tests {
 
             let certified = certify_view_4(&mut state, &verifier, &schemes);
             let tip = fetch_proposal(5, 4, 65);
-            let tip_vote = Notarize::sign(&schemes[3], View::zero(), tip).expect("tip vote");
+            let tip_vote = Notarize::sign(&schemes[3], tip).expect("tip vote");
             state.replay(&Vote::Notarize(tip_vote));
 
             let child = fetch_proposal(6, 5, 66);
-            let child_vote =
-                Notarize::sign(&schemes[3], View::zero(), child.clone()).expect("child vote");
+            let child_vote = Notarize::sign(&schemes[3], child.clone()).expect("child vote");
             state.replay(&Vote::Notarize(child_vote));
 
             assert!(state.try_propose().is_none());
@@ -9942,12 +9949,9 @@ mod tests {
                 },
             );
             restarted.set_genesis(test_genesis());
-            let nullify = Nullify::sign::<Sha256Digest>(
-                &schemes[0],
-                View::zero(),
-                Rnd::new(Epoch::new(1), View::new(1)),
-            )
-            .expect("nullify");
+            let nullify =
+                Nullify::sign::<Sha256Digest>(&schemes[0], Rnd::new(Epoch::new(1), View::new(1)))
+                    .expect("nullify");
             restarted.replay(&Vote::Nullify(nullify));
 
             let proposal_v1 = Proposal::new(
@@ -9955,8 +9959,8 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([98u8; 32]),
             );
-            let local_notarize_v1 = Notarize::sign(&schemes[0], View::zero(), proposal_v1.clone())
-                .expect("local notarize");
+            let local_notarize_v1 =
+                Notarize::sign(&schemes[0], proposal_v1.clone()).expect("local notarize");
             restarted.replay(&Vote::Notarize(local_notarize_v1));
             let notarization_v1 = build_notarization(&verifier, &schemes, &proposal_v1);
             assert!(restarted.add_notarization(&notarization_v1).0);

@@ -160,9 +160,7 @@ pub(crate) fn finalization(
     let finalizes = fixture
         .schemes
         .iter()
-        .map(|scheme| {
-            Finalize::sign(scheme, View::zero(), proposal.clone()).expect("sign finalize")
-        })
+        .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("sign finalize"))
         .collect::<Vec<_>>();
     Finalization::from_finalizes(
         &fixture.verifier,

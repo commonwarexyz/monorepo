@@ -788,12 +788,12 @@ mod tests {
         payload_val: u8,
     ) -> Notarize<S, Sha256> {
         let proposal = Proposal::new(round, parent_view, sample_digest(payload_val));
-        Notarize::sign(scheme, View::zero(), proposal).unwrap()
+        Notarize::sign(scheme, proposal).unwrap()
     }
 
     // Helper to create a Nullify message for any signing scheme
     fn create_nullify<S: Scheme<Sha256>>(scheme: &S, round: Round) -> Nullify<S> {
-        Nullify::sign::<Sha256>(scheme, View::zero(), round).unwrap()
+        Nullify::sign::<Sha256>(scheme, round).unwrap()
     }
 
     // Helper to create a Finalize message for any signing scheme
@@ -804,7 +804,7 @@ mod tests {
         payload_val: u8,
     ) -> Finalize<S, Sha256> {
         let proposal = Proposal::new(round, parent_view, sample_digest(payload_val));
-        Finalize::sign(scheme, View::zero(), proposal).unwrap()
+        Finalize::sign(scheme, proposal).unwrap()
     }
 
     fn add_notarize<S, F>(mut fixture: F)
@@ -1307,21 +1307,14 @@ mod tests {
         let proposal_a = Proposal::new(round, View::new(0), sample_digest(10));
         let proposal_b = Proposal::new(round, View::new(0), sample_digest(20));
 
-        let leader_notarize =
-            Notarize::sign(&schemes[0], View::zero(), proposal_a.clone()).unwrap();
-        let pending_notarize_b =
-            Notarize::sign(&schemes[1], View::zero(), proposal_b.clone()).unwrap();
-        let verified_notarize_a =
-            Notarize::sign(&schemes[2], View::zero(), proposal_a.clone()).unwrap();
-        let verified_notarize_b =
-            Notarize::sign(&schemes[3], View::zero(), proposal_b.clone()).unwrap();
-        let pending_finalize_a =
-            Finalize::sign(&schemes[0], View::zero(), proposal_a.clone()).unwrap();
-        let pending_finalize_b =
-            Finalize::sign(&schemes[1], View::zero(), proposal_b.clone()).unwrap();
-        let verified_finalize_a =
-            Finalize::sign(&schemes[2], View::zero(), proposal_a.clone()).unwrap();
-        let verified_finalize_b = Finalize::sign(&schemes[3], View::zero(), proposal_b).unwrap();
+        let leader_notarize = Notarize::sign(&schemes[0], proposal_a.clone()).unwrap();
+        let pending_notarize_b = Notarize::sign(&schemes[1], proposal_b.clone()).unwrap();
+        let verified_notarize_a = Notarize::sign(&schemes[2], proposal_a.clone()).unwrap();
+        let verified_notarize_b = Notarize::sign(&schemes[3], proposal_b.clone()).unwrap();
+        let pending_finalize_a = Finalize::sign(&schemes[0], proposal_a.clone()).unwrap();
+        let pending_finalize_b = Finalize::sign(&schemes[1], proposal_b.clone()).unwrap();
+        let verified_finalize_a = Finalize::sign(&schemes[2], proposal_a.clone()).unwrap();
+        let verified_finalize_b = Finalize::sign(&schemes[3], proposal_b).unwrap();
 
         verifier.add(Vote::Notarize(leader_notarize.clone()), false);
         verifier.add(Vote::Notarize(pending_notarize_b), false);
@@ -1622,7 +1615,7 @@ mod tests {
 
         verifier.set_leader(Participant::new(0), None);
         verifier.add(
-            Vote::Notarize(Notarize::sign(&schemes[0], View::zero(), conflicting.clone()).unwrap()),
+            Vote::Notarize(Notarize::sign(&schemes[0], conflicting.clone()).unwrap()),
             false,
         );
         assert_eq!(verifier.proposal(), Some(&conflicting));
@@ -1634,7 +1627,7 @@ mod tests {
 
         for scheme in schemes.iter().take(quorum as usize) {
             verifier.add(
-                Vote::Finalize(Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap()),
+                Vote::Finalize(Finalize::sign(scheme, proposal.clone()).unwrap()),
                 false,
             );
         }
@@ -1689,11 +1682,11 @@ mod tests {
 
         verifier.set_leader(Participant::new(0), None);
         verifier.add(
-            Vote::Notarize(Notarize::sign(&schemes[0], View::zero(), proposal_a.clone()).unwrap()),
+            Vote::Notarize(Notarize::sign(&schemes[0], proposal_a.clone()).unwrap()),
             false,
         );
         verifier.add(
-            Vote::Finalize(Finalize::sign(&schemes[0], View::zero(), proposal_a).unwrap()),
+            Vote::Finalize(Finalize::sign(&schemes[0], proposal_a).unwrap()),
             false,
         );
         assert_valid(
@@ -1711,7 +1704,7 @@ mod tests {
 
         for scheme in schemes.iter().take(quorum).skip(1) {
             verifier.add(
-                Vote::Finalize(Finalize::sign(scheme, View::zero(), proposal_b.clone()).unwrap()),
+                Vote::Finalize(Finalize::sign(scheme, proposal_b.clone()).unwrap()),
                 false,
             );
             assert_valid(
@@ -1725,7 +1718,7 @@ mod tests {
         assert_eq!(verifier.finalize.verified().len(), quorum - 1);
 
         verifier.add(
-            Vote::Finalize(Finalize::sign(&schemes[quorum], View::zero(), proposal_b).unwrap()),
+            Vote::Finalize(Finalize::sign(&schemes[quorum], proposal_b).unwrap()),
             false,
         );
         assert_valid(
