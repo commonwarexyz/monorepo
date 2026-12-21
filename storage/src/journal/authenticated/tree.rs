@@ -624,6 +624,9 @@ pub(crate) struct Tree<F: Family, D: Digest, S: Strategy> {
     strategy: S,
     /// Read buffer for a replay.
     replay_buffer: NonZeroUsize,
+    /// Leaves added by each replay batch on this tree.
+    #[cfg(test)]
+    pub(super) replay_batch_sizes: Vec<u64>,
 }
 
 impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
@@ -646,6 +649,8 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
             regions: Regions { height },
             strategy: config.strategy.clone(),
             replay_buffer: config.replay_buffer,
+            #[cfg(test)]
+            replay_batch_sizes: Vec::new(),
         };
         tree.update_metrics();
         Ok(tree)
@@ -743,6 +748,9 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
                     (batch, remaining)
                 })
                 .await;
+            #[cfg(test)]
+            self.replay_batch_sizes
+                .push(*batch.leaves() - *self.leaves());
             self = self.apply_batch(&batch)?;
             self.flush();
             remaining = rest;
