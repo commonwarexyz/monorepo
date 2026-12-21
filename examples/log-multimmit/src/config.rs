@@ -41,7 +41,7 @@ impl From<ProposalPolicy> for commonware_consensus::multimmit::config::ProposalP
     }
 }
 
-/// Default maximum blocks a producer builds above its latest DA certificate.
+/// Default pipeline depth `d`, the most blocks one proposal appends to a producer chain.
 pub const PIPELINE_DEPTH: u32 = 32;
 
 /// Default maximum blocks one vote extension carries per chain.
@@ -56,7 +56,7 @@ const COMPUTE_THREADS: NonZeroUsize = NZUsize!(2);
 /// Default Tokio worker threads for local runs.
 const LOCAL_WORKER_THREADS: NonZeroUsize = NZUsize!(2);
 
-/// Default memory marshal sizes its budgets within.
+/// Default `--marshal-memory-bytes` budget.
 const MARSHAL_MEMORY_BYTES: NonZeroUsize = NZUsize!(1024 * 1024 * 1024);
 
 /// Fraction of traces a local run with `--trace-endpoint` exports.
@@ -190,7 +190,7 @@ impl FromStr for Bootstrapper {
 /// deployed nodes.
 #[derive(Args, Clone, Debug, Serialize, Deserialize)]
 pub struct NodeTuning {
-    /// Blocks to include above the certified proposal anchor.
+    /// How the leader chooses the anchor for each chain.
     #[arg(long, value_enum, default_value = "endorsed")]
     #[serde(default)]
     pub proposal_policy: ProposalPolicy,
@@ -199,9 +199,9 @@ pub struct NodeTuning {
     #[arg(long, default_value_t = COMPUTE_THREADS)]
     pub compute_threads: NonZeroUsize,
 
-    /// View-critical cryptography threads.
+    /// Threads for signing, assembly, and verification that a view waits for.
     ///
-    /// Defaults to the committee-derived width, which scales with the validator count.
+    /// Defaults to one per eight validators, with a minimum of two.
     #[arg(long)]
     #[serde(default)]
     pub critical_threads: Option<NonZeroUsize>,
@@ -210,47 +210,41 @@ pub struct NodeTuning {
     #[arg(long, default_value_t = BODY_SIZE)]
     pub body_size: usize,
 
-    /// Pipeline depth: maximum blocks a producer chain holds above its DA-certified anchor.
+    /// Maximum blocks a proposal can append above a chain's anchor.
     ///
-    /// It also caps the blocks one proposal appends per chain (see
-    /// `commonware_consensus::multimmit::types::PathLimits`). This is a time window in blocks: it
-    /// must cover the DA-certificate lag at the configured block rate, so smaller bodies at the same
-    /// byte throughput need proportionally larger values.
+    /// Zero restricts proposals to certified blocks.
     #[arg(long, default_value_t = PIPELINE_DEPTH)]
     #[serde(default = "default_pipeline_depth")]
     pub pipeline_depth: u32,
 
-    /// Maximum blocks carried by one vote extension per chain; zero disables extensions.
-    ///
-    /// Like the pipeline depth, this must cover the DA-certificate lag at the configured block
-    /// rate.
+    /// Maximum blocks carried by one vote extension per chain. Zero disables extensions.
     #[arg(long, default_value_t = EXTENSION_BOUND)]
     #[serde(default = "default_extension_bound")]
     pub extension_bound: u32,
 
-    /// Blocks a producer builds, and a validator DA-votes, above the certified anchor.
+    /// Maximum blocks a producer can build or a validator can DA-vote ahead.
     ///
-    /// Defaults to the pipeline depth, or one with zero depth, and may only widen it. With zero
-    /// depth it must cover the DA-certificate lag at the configured block rate.
+    /// Validators count from the certified height. Producers count from the higher of the
+    /// certified and finalized heights. Defaults to the greater of one and the pipeline depth.
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline_window: Option<NonZeroU32>,
 
     /// Minimum milliseconds between two blocks built by one producer.
     ///
-    /// Zero builds as fast as block custody admits.
+    /// Zero adds no delay between builds.
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
     pub production_interval_ms: u64,
 
-    /// Independent payload arrival rate per producer; omitted means saturated input.
+    /// Input bytes per second for each producer. By default, input is always available.
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offered_bytes_per_second: Option<NonZeroU64>,
 
-    /// Memory marshal sizes its budgets within: bodies held ahead of delivery, fetches in
-    /// flight, staged blocks and the record backlog share what delivery, serving and journal
-    /// buffers leave.
+    /// Target memory budget in bytes for Marshal's caches and buffers.
+    ///
+    /// Each buffer must fit at least one block or response. Retained indexes use additional space.
     #[arg(long, default_value_t = MARSHAL_MEMORY_BYTES)]
     pub marshal_memory_bytes: NonZeroUsize,
 }
@@ -286,7 +280,7 @@ impl NodeTuning {
         Ok(())
     }
 
-    /// Checks that blocks carry payload, which input pacing needs to count bytes.
+    /// Checks that blocks carry payload, so input pacing has bytes to count.
     const fn require_body(&self) -> Result<(), EmptyBody> {
         if self.body_size == 0 {
             return Err(EmptyBody);
@@ -340,8 +334,8 @@ pub struct RunArgs {
 
     /// Participant keys in committee order.
     ///
-    /// Keys are labels: every node derives committee material from each key's position in
-    /// this list, so the values only need to be unique.
+    /// Keys are labels. Every node derives committee material from each key's position in this
+    /// list, so the values only need to be unique.
     #[arg(
         long,
         value_delimiter = ',',
@@ -436,7 +430,7 @@ pub struct Telemetry {
 pub enum Output {
     /// Structured JSON logs with optional metrics and trace export.
     Headless(Telemetry),
-    /// The terminal UI; debug tracing events go to `trace_file` when set.
+    /// The terminal UI. Debug tracing events go to `trace_file` when set.
     Terminal { trace_file: Option<PathBuf> },
 }
 
@@ -467,7 +461,7 @@ impl RunConfig {
     }
 
     fn load_local(args: RunArgs) -> Self {
-        let me = args.me.expect("clap requires --me without --config");
+        let me = args.me.expect("clap must require --me without --config");
         let telemetry = Telemetry {
             log_level: if args.debug {
                 Level::DEBUG
@@ -486,7 +480,7 @@ impl RunConfig {
                 port: me.port,
                 storage_dir: args
                     .storage_dir
-                    .expect("clap requires --storage-dir without --config"),
+                    .expect("clap must require --storage-dir without --config"),
             },
             network: Network {
                 producers: producers_or_all(&args.participants, args.producers),
@@ -510,10 +504,10 @@ impl RunConfig {
 
     /// Loads a deployed node's configuration and resolves peers through the host inventory.
     pub fn load_remote(config: &Path, hosts: &Path) -> Self {
-        let raw = fs::read_to_string(config).expect("failed to read node config");
-        let config: NodeConfig = serde_yaml::from_str(&raw).expect("invalid node config");
-        let raw = fs::read_to_string(hosts).expect("failed to read hosts config");
-        let hosts: Hosts = serde_yaml::from_str(&raw).expect("invalid hosts config");
+        let raw = fs::read_to_string(config).expect("node config must be readable");
+        let config: NodeConfig = serde_yaml::from_str(&raw).expect("node config must be valid");
+        let raw = fs::read_to_string(hosts).expect("hosts config must be readable");
+        let hosts: Hosts = serde_yaml::from_str(&raw).expect("hosts config must be valid");
         let host_ip = |key: u64| {
             hosts
                 .hosts
@@ -521,7 +515,7 @@ impl RunConfig {
                 .find(|host| host.name == key.to_string())
                 .map(|host| host.ip)
         };
-        let public_ip = host_ip(config.key).expect("node missing from hosts config");
+        let public_ip = host_ip(config.key).expect("node must be in the hosts config");
         let bootstrappers = config
             .bootstrappers
             .iter()
@@ -529,13 +523,13 @@ impl RunConfig {
             .map(|key| Bootstrapper {
                 key: *key,
                 address: SocketAddr::new(
-                    host_ip(*key).expect("bootstrapper missing from hosts config"),
+                    host_ip(*key).expect("bootstrapper must be in the hosts config"),
                     config.port,
                 ),
             })
             .collect();
-        let rate =
-            Probability::try_from(config.trace_sampling).expect("trace sampling is a probability");
+        let rate = Probability::try_from(config.trace_sampling)
+            .expect("trace sampling must be a probability");
         let traces = (!rate.is_zero()).then(|| TraceConfig {
             endpoint: format!(
                 "http://{}:{TRACES_PORT}/v1/traces",
@@ -609,7 +603,7 @@ impl RunConfig {
             .participants
             .iter()
             .position(|participant| *participant == self.identity.key)
-            .expect("validated identity is a participant")
+            .expect("validated identity must be a participant")
     }
 }
 
@@ -624,6 +618,7 @@ mod tests {
         run: RunArgs,
     }
 
+    /// Required arguments for a local node, before applying the option under test.
     const LOCAL: [&str; 7] = [
         "log-multimmit",
         "--me",
@@ -641,7 +636,7 @@ mod tests {
     fn telemetry(config: &RunConfig) -> &Telemetry {
         match &config.output {
             Output::Headless(telemetry) => telemetry,
-            Output::Terminal { .. } => panic!("expected headless output"),
+            Output::Terminal { .. } => panic!("output must be headless"),
         }
     }
 
@@ -712,7 +707,10 @@ mod tests {
                 .enumerate()
                 .filter(|(index, _)| *index != position && *index != position + 1)
                 .map(|(_, arg)| *arg);
-            assert!(Cli::try_parse_from(args).is_err(), "{missing} is required");
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "{missing} must be required"
+            );
         }
         assert!(
             Cli::try_parse_from([
@@ -805,6 +803,8 @@ mod tests {
             schedule: serde_yaml::from_str(&format!("start_unix_ms: 0\nphases: {phases}")).unwrap(),
         };
         let phase = "[{duration_ms: 1000, bytes_per_second: 1000}]";
+
+        // A replayable schedule passes, and one without phases is rejected.
         let mut config = parse(["--headless"]).unwrap();
         config.benchmark = Some(benchmark(phase));
         assert!(config.validate().is_ok());
@@ -814,6 +814,7 @@ mod tests {
             Err(ConfigError::Schedule(ScheduleError::NoPhases))
         ));
 
+        // A schedule cannot be combined with a constant input rate.
         let mut config = parse(["--headless", "--offered-bytes-per-second", "1"]).unwrap();
         config.benchmark = Some(benchmark(phase));
         assert!(matches!(
@@ -821,6 +822,7 @@ mod tests {
             Err(ConfigError::ScheduleWithOfferedRate)
         ));
 
+        // A benchmark requires headless output.
         let mut config = parse([]).unwrap();
         config.benchmark = Some(benchmark(phase));
         assert!(matches!(

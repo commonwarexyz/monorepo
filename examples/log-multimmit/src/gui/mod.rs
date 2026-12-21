@@ -78,7 +78,7 @@ pub struct Gui<E: Clock + Spawner + Metrics> {
 }
 
 impl<E: Clock + Spawner + Metrics> Gui<E> {
-    /// Creates the UI for participant `me`, which produces `producer_chain` if set.
+    /// Creates the UI for participant `me`, producing `producer_chain` when set.
     pub fn new(context: E, me: u32, producer_chain: Option<u32>) -> Self {
         let (ordering, redraws) = OrderedReporter::channel();
         Self {
@@ -127,12 +127,15 @@ impl<E: Clock + Spawner + Metrics> Gui<E> {
     /// Inspections never block rendering, so a stuck engine leaves its last inspection visible
     /// and the UI derives unresponsiveness from the inspection's age.
     pub async fn run(mut self, inspector: Inspector<Sha256Digest>) {
+        // Take over the terminal until the loop exits.
         enable_raw_mode().unwrap();
         let mut stdout = stdout();
         execute!(stdout, EnterAlternateScreen).unwrap();
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend).unwrap();
 
+        // A dedicated thread blocks on keyboard input and sends a tick whenever none arrives
+        // within the poll interval, so the loop redraws while idle.
         let (tx, mut rx) = mpsc::channel(INPUT_QUEUE);
         self.context
             .child("keyboard")
@@ -158,6 +161,8 @@ impl<E: Clock + Spawner + Metrics> Gui<E> {
                 }
             });
 
+        // Redraw after every event that may change the frame, and keep one inspection in flight
+        // until the engine stops.
         let mut app = App::default();
         let mut render = true;
         let mut inspection = OptionFuture::from(Some(Self::inspect(
@@ -205,6 +210,7 @@ impl<E: Clock + Spawner + Metrics> Gui<E> {
             }
         }
 
+        // Restore the terminal.
         disable_raw_mode().unwrap();
         execute!(terminal.backend_mut(), LeaveAlternateScreen).unwrap();
         terminal.show_cursor().unwrap();

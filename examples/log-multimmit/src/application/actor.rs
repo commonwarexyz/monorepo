@@ -41,7 +41,7 @@ enum Input {
 
 /// A finished background step whose result updates the actor.
 enum Completion {
-    /// A proposal's block was built and must now be staged.
+    /// A proposal's block was built and is ready to stage.
     Built {
         block: Arc<Block>,
         construction_at: SystemTime,
@@ -76,7 +76,7 @@ const SUBSCRIPTION_RETRY: Duration = Duration::from_millis(100);
 
 /// Waits for marshal to hold the block `header` names durably, then checks it against `header`.
 ///
-/// A peer's block waits until marshal receives and stores it; this node's own block waits until
+/// A peer's block waits until marshal receives and stores it. This node's own block waits until
 /// its staging is on disk. The wait is recorded in `body_wait`, when given.
 async fn verify_stored(
     clock: impl Clock,
@@ -87,7 +87,9 @@ async fn verify_stored(
 ) -> Completion {
     let requested_at = clock.current();
     let reference = header.block_ref::<Sha256>();
-    // Consensus verifies each header once. Keep its request open across temporary backpressure.
+
+    // Consensus asks to verify each header only once, so the subscription retries while marshal
+    // reports [`MarshalError::Busy`].
     let subscribe = async {
         loop {
             match marshal.subscribe_block(reference).await {
@@ -169,7 +171,7 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
                 .map(|rate| Workload::new(&context, rate, production.body_size)),
         }
         .transpose()
-        .expect("offered load requires nonempty block bodies");
+        .expect("block bodies must be nonempty under offered load");
         let latency =
             ProposalLatency::new(&context, config.tracked_blocks, config.benchmark_quorum);
         let body_wait = context.histogram(
@@ -200,7 +202,7 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
         )
     }
 
-    /// Starts the actor, which stages and fetches blocks through `marshal`.
+    /// Starts the actor. It stages and fetches blocks through `marshal`.
     pub fn start(mut self, marshal: Marshal) -> Handle<()> {
         spawn_cell!(self.context, self.run(marshal))
     }
@@ -273,10 +275,12 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
             });
             return;
         }
+
         // Waiting for the deadline and building run as one task on the shared pool, so the actor
         // wakes once, when the block is ready to stage. With `shared(true)` the task holds one
-        // blocking thread through the deadline sleep: at most one per pending build, and consensus
-        // keeps one build pending per producer chain. A canceled request wakes the sleep early.
+        // blocking thread through the deadline sleep. Each pending build holds one thread, and
+        // consensus keeps one build pending per producer chain. A canceled request wakes the sleep
+        // early.
         let seed = self.seed;
         let body_size = self.production.body_size;
         let built = self
@@ -333,6 +337,8 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
                 input_ready_at,
                 mut response,
             } => {
+                // Start tracking the block from its input submission, then stage it with marshal
+                // unless consensus stops waiting.
                 if let Some(input_ready_at) = input_ready_at {
                     self.input_queue
                         .observe_between(input_ready_at, construction_at);
@@ -377,6 +383,8 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
                     body_size = self.production.body_size,
                     "produced body"
                 );
+
+                // Only a proposal consensus received counts its input batch as admitted.
                 if response.send(body_digest).is_ok()
                     && let Some(workload) = &self.workload
                 {
@@ -429,10 +437,10 @@ mod tests {
     /// Body bytes in every test block.
     const BODY_SIZE: usize = 32;
 
-    /// Participants in the test committee; participant 0 runs the actor and produces chain 0.
+    /// Participants in the test committee. Participant 0 runs the actor and produces chain 0.
     const PARTICIPANTS: u32 = 6;
 
-    /// Accepts every L-QC; these tests never finalize.
+    /// Accepts every L-QC. These tests never finalize.
     #[derive(Clone)]
     struct AcceptAll;
 
@@ -447,7 +455,7 @@ mod tests {
         }
     }
 
-    /// DA shares needed for a certificate in the test committee (`n-2f` with `n=6`, `f=1`).
+    /// DA shares needed for a certificate in the test committee (`n - 2f` with `n=6`, `f=1`).
     const DA_QUORUM: usize = 4;
 
     /// How long a test waits before concluding a message will never arrive.
@@ -581,7 +589,7 @@ mod tests {
                 .propose(context)
                 .await
                 .await
-                .expect("proposal answers");
+                .expect("proposal must be answered");
             reference(context, body)
         }
 
@@ -666,37 +674,41 @@ mod tests {
             .encode()
             .lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
-            .unwrap_or_else(|| panic!("missing metric {name}"))
+            .unwrap_or_else(|| panic!("metric {name} must be exported"))
     }
 
     #[test]
     fn proposals_are_staged_and_verified_after_custody() {
         deterministic::Runner::default().start(|context| async move {
             let mut harness = Harness::new(&context, saturated()).await;
+
+            // A proposal is answered only once marshal holds its block.
             let block_context = harness.context(0);
             let body = harness
                 .mailbox
                 .propose(block_context)
                 .await
                 .await
-                .expect("proposal answers");
+                .expect("proposal must be answered");
             let reference = reference(block_context, body);
             let block = harness
                 .marshal
                 .get_block(reference)
                 .await
                 .unwrap()
-                .expect("proposal is staged with marshal");
+                .expect("proposal must be staged with marshal");
             assert_eq!(block.header().body_digest(), body);
             assert_eq!(metric(&context, "application_proposal_started_total"), 1);
 
-            // Every verification subscribes to marshal's durable copy; waits on this node's own
+            // Every verification subscribes to marshal's durable copy. Waits on this node's own
             // blocks are not recorded.
             for _ in 0..2 {
                 let verdict = harness.mailbox.verify(block_context, body).await.await;
                 assert_eq!(verdict, Ok(true));
             }
             assert_eq!(metric(&context, "application_verify_body_wait_count"), 0);
+
+            // The relay broadcasts the staged block to a peer.
             let received = harness.peer.subscribe(reference.digest());
             assert_eq!(
                 harness.relay.broadcast(reference.digest(), ()),
@@ -735,10 +747,13 @@ mod tests {
                 ..marshal::Limits::default()
             };
             let mut harness = Harness::with_limits(&context, saturated(), limits).await;
+
+            // A verification of a block that never arrives fills marshal's subscription table.
             let remote = harness.context(1);
             let first = harness.mailbox.verify(remote, Sha256::hash(&[b"missing"])).await;
             context.sleep(Duration::from_millis(10)).await;
 
+            // A second verification stays pending while the table is busy.
             let block = Arc::new(Block::from_context(remote, Body::junk(11, remote, BODY_SIZE)));
             let mut verdict = harness.mailbox.verify(remote, block.header().body_digest()).await;
             select! {
@@ -747,6 +762,8 @@ mod tests {
             }
             assert!(metric(&context, "marshal_ledger_waiters_busy_total") > 0);
 
+
+            // Once the first subscription ends, the retry subscribes and the block arrives.
             drop(first);
             harness.marshal.put_block(block).await.unwrap();
             assert_eq!(verdict.await, Ok(true));
@@ -771,7 +788,7 @@ mod tests {
             )
             .unwrap();
 
-            // The next build waits out the production interval; dropping the request cancels it.
+            // Dropping the request cancels the next build while it waits out the interval.
             drop(harness.mailbox.propose(next).await);
             context.sleep(Duration::from_secs(120)).await;
             assert_eq!(metric(&context, "application_proposal_started_total"), 1);
@@ -820,6 +837,8 @@ mod tests {
                 Body::junk(11, remote_context, BODY_SIZE),
             ));
 
+            // Marshal delivers a peer's block, then this node's block. Only this node's block
+            // records ordering latency.
             let mut reporter = OutputReporter::new(harness.mailbox.clone(), None);
             for (index, block) in [remote, block].into_iter().enumerate() {
                 let (acknowledgement, waiter) = Exact::handle();
@@ -853,7 +872,9 @@ mod tests {
                 harness.relay.broadcast(reference.digest(), ()),
                 Feedback::Ok
             );
-            let block = received.await.expect("the peer receives the held block");
+            let block = received
+                .await
+                .expect("the peer must receive the held block");
             assert_eq!(block.inner().reference(), reference);
         });
     }
@@ -880,7 +901,7 @@ mod tests {
             );
             select! {
                 block = received => assert_eq!(block.unwrap().inner().reference(), reference),
-                _ = context.sleep(PATIENCE) => panic!("the broadcast waited behind reports"),
+                _ = context.sleep(PATIENCE) => panic!("the broadcast must not wait behind reports"),
             }
         });
     }
@@ -912,6 +933,8 @@ mod tests {
     fn reporter_forwards_only_finality() {
         deterministic::Runner::default().start(|context| async move {
             let harness = Harness::new(&context, saturated()).await;
+
+            // Accepted artifacts and proposals are not forwarded.
             let (sender, mut receiver) = mailbox::new(context.child("inspected"), NZUsize!(8));
             let mut mailbox = Mailbox::new(
                 sender,
@@ -935,6 +958,7 @@ mod tests {
             );
             assert!(receiver.try_recv().is_err());
 
+            // A leader's finalization and a later finality update both arrive as finality facts.
             let fact = finality_fact(
                 Round::new(harness.committee.config.epoch(), View::new(3)),
                 DA_QUORUM,
@@ -1049,6 +1073,7 @@ mod tests {
                 1
             );
 
+            // The run from the parent up to the tip covers the tip.
             assert_eq!(
                 harness
                     .mailbox

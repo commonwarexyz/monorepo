@@ -27,7 +27,7 @@ use std::{
 /// Marshal mailbox type used by this example.
 pub type Marshal = marshal::Mailbox<Sha256, Suite, Body>;
 
-/// Marshal's relay, which broadcasts this node's staged blocks to peers.
+/// Marshal's relay that broadcasts this node's staged blocks to peers.
 pub type Relay = marshal::Relay<Sha256, Body, ed25519::PublicKey>;
 
 /// How a producer shapes its blocks.
@@ -35,10 +35,10 @@ pub type Relay = marshal::Relay<Sha256, Body, ed25519::PublicKey>;
 pub struct Production {
     /// Bytes of junk data placed in every block body.
     pub body_size: usize,
-    /// Minimum time between two blocks this producer builds; zero builds as fast as block
+    /// Minimum time between two blocks this producer builds. Zero builds as fast as block
     /// custody admits.
     pub interval: Duration,
-    /// Independent payload arrival rate per producer; absent means saturated input.
+    /// Payload arrival rate of each producer, independent of the others. `None` saturates input.
     pub offered_bytes_per_second: Option<NonZeroU64>,
     /// Finite benchmark arrivals, mutually exclusive with the constant input rate.
     pub schedule: Option<Schedule>,
@@ -54,7 +54,7 @@ pub struct Config {
     pub tracked_blocks: NonZeroUsize,
     /// This node's producer chain, if it produces.
     pub producer_chain: Option<ChainId>,
-    /// Consensus quorum when a benchmark is configured; see [`crate::bench`].
+    /// Consensus quorum, set when a [benchmark](crate::bench) is configured.
     pub benchmark_quorum: Option<NonZeroUsize>,
     /// Messages buffered by the actor's mailbox.
     pub mailbox_size: NonZeroUsize,

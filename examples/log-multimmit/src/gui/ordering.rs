@@ -15,8 +15,11 @@ const ORDERING_CAPACITY: usize = 10_000;
 pub(super) struct OrderedBlock {
     /// Marshal-local output index.
     pub(super) index: u64,
+    /// Producer chain the block extends.
     pub(super) chain: u32,
+    /// Height of the block on its chain.
     pub(super) height: u64,
+    /// Digest of the complete block.
     pub(super) digest: Sha256Digest,
 }
 
@@ -70,6 +73,9 @@ impl Reporter for OrderedReporter {
             height: reference.height().get(),
             digest: reference.digest(),
         };
+
+        // The history drops its oldest block at capacity. The redraw channel holds one signal,
+        // so deliveries arriving between redraws coalesce into one wakeup.
         let mut ordering = self.ordering.lock();
         if ordering.len() == ORDERING_CAPACITY {
             ordering.pop_front();
@@ -114,6 +120,8 @@ mod tests {
         let reference = block.reference();
         let (mut reporter, mut redraws) = OrderedReporter::channel();
 
+        // Every block is acknowledged during its report, and one block past the capacity evicts
+        // the oldest.
         for index in 1..=ORDERING_CAPACITY + 1 {
             let (acknowledgement, mut waiter) = Exact::handle();
             assert_eq!(

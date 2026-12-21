@@ -45,15 +45,15 @@ pub struct Chain {
 pub struct Summary {
     /// Current view.
     pub view: u64,
-    /// Durable consensus signing floor.
+    /// View through which an L-QC has retired consensus signing.
     pub finality_floor: u64,
-    /// Durable transition floor.
+    /// View through which the machine has retired old view state.
     pub retired: u64,
     /// Whether normal live inputs may be processed.
     pub live: bool,
     /// Retained artifact records.
     pub cached_artifacts: usize,
-    /// Durable external actions awaiting acknowledgement.
+    /// Outstanding signing reservations and publications.
     pub outbox_effects: usize,
     /// Outstanding verification jobs.
     pub verification_jobs: usize,

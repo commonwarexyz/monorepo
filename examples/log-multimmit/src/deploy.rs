@@ -16,15 +16,30 @@ use std::{
 use tracing::info;
 use uuid::Uuid;
 
+/// Default filename of the deployable binary in the output directory.
 const BINARY_FILE: &str = "commonware-log-multimmit";
+
+/// Deployer configuration file in the output directory.
 const CONFIG_FILE: &str = "config.yaml";
+
+/// Monitoring dashboard file in the output directory.
 const DASHBOARD_FILE: &str = "dashboard.json";
+
+/// Default AWS regions validators are spread across.
 const DEFAULT_REGIONS: &str = "us-east-1,us-west-2,eu-west-1";
+
+/// Default EBS volume class for validators, and the class of the monitoring volume.
 const DEFAULT_STORAGE_CLASS: &str = "gp3";
+
+/// Default provisioned IOPS for validator gp3 volumes.
 const DEFAULT_STORAGE_IOPS: i32 = 16_000;
+
+/// Default provisioned throughput in MiB/s for validator gp3 volumes.
 const DEFAULT_STORAGE_THROUGHPUT: i32 = 1_250;
+
 /// Default Tokio worker threads per validator.
 const DEFAULT_WORKER_THREADS: NonZeroUsize = NZUsize!(4);
+
 /// Directory on each validator that holds persisted consensus state.
 const DATA_DIR: &str = "/home/ubuntu/data";
 
@@ -36,6 +51,9 @@ pub struct Deploy {
     output_dir: PathBuf,
 
     /// Number of validator nodes.
+    ///
+    /// The deployment requires at least six validators so it can tolerate one fault.
+    /// Five votes form a quorum in a committee of six.
     #[arg(long, default_value_t = 6)]
     nodes: usize,
 
@@ -104,12 +122,12 @@ pub struct Deploy {
 
     /// Fraction of traces sent to the monitoring instance.
     ///
-    /// Sampling applies to trace identifiers. Independent validator round roots are sampled
-    /// separately, not as one deployment-wide trace.
+    /// Sampling applies to trace identifiers, so each validator samples its own round roots
+    /// independently.
     #[arg(long, default_value_t = 0.25, value_parser = parse_sampling_rate)]
     trace_sampling: f64,
 
-    /// Dashboard to provision instead of the bundled dashboard.
+    /// Path to a custom Grafana dashboard. Defaults to the bundled dashboard.
     #[arg(long)]
     dashboard: Option<PathBuf>,
 
@@ -121,7 +139,7 @@ pub struct Deploy {
 /// Per-node configuration consumed by the deployed binary.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NodeConfig {
-    /// Benchmark repetition added by a benchmark driver; see [`bench::Config`].
+    /// Benchmark repetition added by a benchmark driver, as [`bench::Config`] describes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub benchmark: Option<bench::Config>,
     /// This node's participant key.
@@ -151,11 +169,11 @@ impl Deploy {
         self.validate();
         assert!(
             !self.output_dir.exists(),
-            "output directory already exists: {}",
+            "output directory must not exist: {}",
             self.output_dir.display()
         );
 
-        fs::create_dir_all(&self.output_dir).expect("failed to create output directory");
+        fs::create_dir_all(&self.output_dir).expect("output directory must be created");
         self.write_node_configs();
         self.write_dashboard();
 
@@ -177,24 +195,33 @@ impl Deploy {
     }
 
     fn validate(&self) {
-        assert!(self.nodes >= 6, "Multimmit requires at least six nodes");
+        assert!(
+            self.nodes >= 6,
+            "a deployment must have at least six validators"
+        );
         if let Err(error) = self
             .tuning
             .validate()
             .and_then(|()| validate_committee(&self.participants(), &self.producers()))
         {
-            panic!("invalid deployment: {error}");
+            panic!("deployment must be valid: {error}");
         }
         assert!(self.port != 0, "port must be non-zero");
-        assert!(self.bootstrappers > 0, "need at least one bootstrapper");
+        assert!(
+            self.bootstrappers > 0,
+            "there must be at least one bootstrapper"
+        );
         assert!(
             self.bootstrappers <= self.nodes,
-            "bootstrappers cannot exceed nodes"
+            "bootstrappers must not exceed nodes"
         );
-        assert!(!self.regions.is_empty(), "need at least one region");
+        assert!(
+            !self.regions.is_empty(),
+            "there must be at least one region"
+        );
         assert!(
             self.regions.len() <= self.nodes,
-            "need at least one node per region"
+            "each region must have at least one node"
         );
         assert!(self.storage_size > 0, "storage size must be positive");
         assert!(
@@ -252,11 +279,12 @@ impl Deploy {
     fn write_dashboard(&self) {
         let destination = self.output_dir.join(DASHBOARD_FILE);
         if let Some(source) = &self.dashboard {
-            fs::copy(source, destination).expect("failed to copy dashboard");
+            fs::copy(source, destination)
+                .expect("dashboard must be copied to the output directory");
             return;
         }
         fs::write(destination, include_bytes!("../assets/dashboard.json"))
-            .expect("failed to write bundled dashboard");
+            .expect("bundled dashboard must be written to the output directory");
     }
 
     fn deployer_config(&self) -> aws::Config {
@@ -314,8 +342,8 @@ fn parse_sampling_rate(value: &str) -> Result<f64, String> {
 }
 
 fn write_yaml(path: &Path, value: &impl Serialize) {
-    let file = fs::File::create(path).expect("failed to create configuration file");
-    serde_yaml::to_writer(file, value).expect("failed to serialize configuration");
+    let file = fs::File::create(path).expect("configuration file must be created");
+    serde_yaml::to_writer(file, value).expect("configuration must serialize");
 }
 
 #[cfg(test)]
@@ -376,7 +404,7 @@ mod tests {
             assert_eq!(config.identity.storage_dir, Path::new(DATA_DIR));
             assert_eq!(config.tuning.pipeline_depth, 48);
             let Output::Headless(telemetry) = &config.output else {
-                panic!("deployed nodes run headless");
+                panic!("deployed nodes must run headless");
             };
             assert_eq!(
                 telemetry.metrics,
@@ -401,7 +429,7 @@ mod tests {
         let hosts_path = write_bundle(&mut deploy);
         let config = RunConfig::load_remote(&deploy.output_dir.join("node-0.yaml"), &hosts_path);
         let Output::Headless(telemetry) = &config.output else {
-            panic!("deployed nodes run headless");
+            panic!("deployed nodes must run headless");
         };
         assert!(telemetry.traces.is_none());
         std::fs::remove_dir_all(&deploy.output_dir).unwrap();
@@ -438,7 +466,7 @@ mod tests {
         ] {
             assert!(
                 raw.lines().any(|raw| raw == line),
-                "missing `{line}` in:\n{raw}"
+                "`{line}` must appear in:\n{raw}"
             );
         }
         assert!(!raw.contains("benchmark"));
@@ -501,6 +529,7 @@ mod tests {
 
     #[test]
     fn validator_storage_tuning_matches_the_volume_class() {
+        // gp3 volumes default their IOPS and throughput.
         let gp3 = parse(&["deploy"]);
         let config = gp3.deployer_config();
         assert_eq!(config.instances[0].storage_iops, Some(DEFAULT_STORAGE_IOPS));
@@ -509,6 +538,7 @@ mod tests {
             Some(DEFAULT_STORAGE_THROUGHPUT)
         );
 
+        // Other classes provision only what is configured.
         let io2 = parse(&[
             "deploy",
             "--storage-class",

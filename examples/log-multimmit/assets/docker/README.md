@@ -1,35 +1,22 @@
-# Deployable binary
+# Build the Multimmit log example
 
-Build from the example directory; the recipe supplies the complete Cargo workspace as Docker's
-build context:
+Run `just build` from `examples/log-multimmit`. Docker Buildx compiles the locked workspace
+with the `release-with-debug` profile and exports two binaries to `deploy/`.
 
-```sh
-just build
-```
+| File | Use |
+| --- | --- |
+| `commonware-log-multimmit` | Deploy this stripped binary to the validators. |
+| `commonware-log-multimmit-debug` | Keep this matching binary locally to resolve symbols in profiles. |
 
-This produces two files:
+The recipe accepts the Linux platform, output directory, and target CPU, in that order. Use the
+generic CPU unless every validator supports the features of the selected CPU.
 
-- `deploy/commonware-log-multimmit`, the stripped binary uploaded to the deployment.
-- `deploy/commonware-log-multimmit-debug`, the matching optimized binary with full debug symbols.
+| Validators | Command |
+| --- | --- |
+| ARM64 | `just build` |
+| x86-64 | `just build linux/amd64` |
+| Graviton4 with Neoverse V2 instructions | `just build linux/arm64 deploy neoverse-v2` |
 
-Use `just build linux/amd64` when the selected EC2 instance type is x86-64. The image builds the
-locked `release-with-debug` profile and exports binaries rather than a runtime container image.
-For Graviton4 instances, select the Neoverse V2 CPU explicitly:
-
-```sh
-just build linux/arm64 deploy neoverse-v2
-```
-
-The CPU defaults to `generic`. CPU-specific binaries must only run on compatible instances.
-Keep the debug binary locally for on-demand symbolication:
-
-```sh
-cd deploy
-deployer aws profile \
-  --config config.yaml \
-  --instance 0 \
-  --binary commonware-log-multimmit-debug
-```
-
-`Dockerfile.dockerignore` keeps build outputs, generated deployment bundles, repository metadata,
-and editor files out of the workspace build context.
+The build context is the workspace root. `Dockerfile.dockerignore` excludes local build outputs,
+deployment bundles, repository metadata, and editor files. See
+[Remote deployment](../../README.md#remote-deployment) for deployment and profiling commands.

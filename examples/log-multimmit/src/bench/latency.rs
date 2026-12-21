@@ -141,24 +141,31 @@ impl Sample {
 
 /// One tracked block awaiting finality, placement, and ordered delivery.
 struct ProposalStart {
+    /// The tracked block.
     block: Reference,
-    /// Digest of the block's parent, which extends finality coverage to older tracked blocks.
+    /// Digest of the block's parent. Coverage of finality, placement, and certification follows
+    /// it down to older tracked blocks.
     parent: Sha256Digest,
+    /// When the block's input batch was submitted.
     started_at: SystemTime,
+    /// Scheduled arrival of the block's input, when a workload paces production.
     input_ready_at: Option<SystemTime>,
+    /// Whether consensus finality covers the block.
     finalized: bool,
+    /// Whether local finality placed the block in the total order.
     placed: bool,
+    /// Whether marshal delivered the block in the total order.
     ordered: bool,
-    /// Whether a durable DA certificate covers the block. Certification is measured while the
-    /// block is tracked, and does not keep it tracked.
+    /// Whether a durable DA certificate covers the block. Certification is recorded only while
+    /// the block is tracked and does not keep it tracked.
     certified: bool,
-    /// Whether the producer formed a receipt for the block. Like certification, it is measured
-    /// while the block is tracked.
+    /// Whether the producer formed a receipt for the block. Like certification, it is recorded
+    /// only while the block is tracked.
     receipted: bool,
 }
 
 impl ProposalStart {
-    /// Returns whether every milestone has been observed, so the block need not stay tracked.
+    /// Returns whether every milestone has been observed, so the block can stop being tracked.
     const fn complete(&self) -> bool {
         self.finalized && self.placed && self.ordered
     }
@@ -167,17 +174,17 @@ impl ProposalStart {
 /// Tracks local blocks from input submission to DA certification, to consensus finality, to
 /// placement in the total order, and to ordered delivery.
 ///
-/// A block is final once a finalized leader's chain tip is the block or one of its descendants.
-/// It is placed once consensus reports that local finality fixed its position in the total order
-/// ([`Activity::Placed`](commonware_consensus::multimmit::types::Activity::Placed)), which can be
-/// a view after finality when the final sweep halts before it. It is ordered once marshal delivers
-/// it in the total order. A block stays tracked until all three are observed or it is evicted to
-/// stay within capacity.
+/// A block is final once a finalized leader's chain tip is the block or one of its descendants. It
+/// is placed once consensus reports that local finality fixed its position in the total order
+/// ([`Activity::Placed`](commonware_consensus::multimmit::types::Activity::Placed)). Placement can
+/// come a view after finality when the final sweep halts before the block. It is ordered once
+/// marshal delivers it in the total order. A block stays tracked until all three are observed or it
+/// is evicted to stay within capacity.
 pub struct ProposalLatency {
     started: VecDeque<ProposalStart>,
     capacity: usize,
-    /// The highest durably certified height seen per chain, which bounds the sampled heights a
-    /// new certificate covers.
+    /// The highest durably certified height seen per chain. A new certificate samples only the
+    /// heights above it.
     certified: BTreeMap<ChainId, Height>,
     metrics: LatencyMetrics,
 }
@@ -394,8 +401,7 @@ impl ProposalLatency {
         }
     }
 
-    /// Starts tracking `block`, whose parent is `parent` and whose input was submitted at
-    /// `started_at`.
+    /// Starts tracking `block` with parent `parent` and input submitted at `started_at`.
     ///
     /// `input_ready_at` is the scheduled arrival of the block's input, when a workload paces
     /// production. Evicts the oldest tracked block when full.
@@ -410,11 +416,13 @@ impl ProposalLatency {
         if self.started.iter().any(|start| start.block == block) {
             return;
         }
+
+        // Evict the oldest blocks to make room, counting each milestone they never reached.
         while self.started.len() >= self.capacity {
             let evicted = self
                 .started
                 .pop_front()
-                .expect("proposal capacity is nonzero");
+                .expect("proposal capacity must be nonzero");
             let metrics = &self.metrics;
             if !evicted.finalized {
                 metrics.finality_evicted.inc();
@@ -430,6 +438,8 @@ impl ProposalLatency {
             }
             metrics.sample(&evicted, Sample::Evicted, now);
         }
+
+        // Track the new block as awaiting every milestone.
         self.metrics.starts.inc();
         self.metrics.outstanding.inc();
         self.metrics.nonfinalized.inc();
@@ -572,7 +582,10 @@ impl ProposalLatency {
                 if cursor.height() == lowest {
                     break;
                 }
-                let parent_height = cursor.height().previous().expect("above pending height");
+                let parent_height = cursor
+                    .height()
+                    .previous()
+                    .expect("a height above the lower bound must have a previous height");
                 let Some(digest) = parent(cursor) else {
                     break;
                 };
@@ -582,12 +595,12 @@ impl ProposalLatency {
         covered
     }
 
-    /// Records that this node durably recorded the DA certificate of `block`, which covers it and
-    /// its ancestors.
+    /// Records that this node durably recorded the DA certificate of `block`. The certificate
+    /// covers the block and its ancestors.
     ///
     /// Tracked blocks it covers record their certification latency. With benchmark events, every
     /// multiple of [`CERTIFICATE_SAMPLE_INTERVAL`] the certificate newly covers on its chain is
-    /// logged, for every chain: comparing those times with the producer's start events gives
+    /// logged, for every chain. Comparing those times with the producer's start events gives
     /// certification at every validator. The first certificate seen for a chain only sets the
     /// baseline, since what it newly covers is unknown.
     pub fn certify(&mut self, block: Reference, now: SystemTime) {
@@ -623,8 +636,8 @@ impl ProposalLatency {
 
     /// Records that this producer formed the receipt of `block` on its payment chain.
     ///
-    /// A receipt covers only its own block, so only that block, while tracked, records its receipt
-    /// latency, once.
+    /// A receipt covers only its own block. That block records its receipt latency once, while it
+    /// is tracked.
     pub fn receipt(&mut self, block: Reference, now: SystemTime) {
         let Some(start) = self
             .started
@@ -718,6 +731,7 @@ mod tests {
             let started = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
             let now = started + Duration::from_secs(2);
             tracing::subscriber::with_default(subscriber, || {
+                // Without a benchmark quorum, no event is logged.
                 let quiet_context = runtime.child("quiet");
                 let mut quiet = ProposalLatency::new(&quiet_context, NZUsize!(1), None);
                 quiet.start(
@@ -731,6 +745,7 @@ mod tests {
                 quiet.order(reference(0, 1), now);
                 assert!(output.0.lock().is_empty());
 
+                // With one, every milestone and every capacity eviction logs an event.
                 let mut latency = ProposalLatency::new(&runtime, NZUsize!(1), Some(NZUsize!(3)));
                 latency.start(
                     reference(0, 2),
@@ -822,12 +837,16 @@ mod tests {
                 Sha256::hash(&[b"conflict"]),
             );
             latency.start(conflicting, parent(conflicting), now, None, now);
-            // Height one is proposed; height two is covered by the quorum's extension.
+
+            // Height one is within the leader's proposal, and height two is covered by a vote
+            // extension.
             latency.finalize(finality(&[blocks[1]], &[Height::new(1)], 3), now);
             assert_eq!(latency.metrics.proposed_early.get(), 1);
             assert_eq!(latency.metrics.extension_early.get(), 1);
             assert_eq!(latency.metrics.nonfinalized.get(), 3);
-            // A larger fact counts only newly covered blocks, with the configured quorum.
+
+            // A repeated, larger fact classifies only newly covered blocks, here with more than a
+            // quorum of votes.
             for _ in 0..2 {
                 latency.finalize(finality(&[blocks[3]], &[Height::new(3)], 4), now);
             }
@@ -875,11 +894,15 @@ mod tests {
             assert_eq!(latency.metrics.starts.get(), 2);
             assert_eq!(latency.metrics.outstanding.get(), 2);
             assert_eq!(latency.metrics.nonfinalized.get(), 2);
+
+            // Evicting an unfinished block counts it as dropped and as evicted before finality.
             latency.start(reference(0, 3), parent(reference(0, 3)), now, None, now);
             assert_eq!(latency.metrics.dropped.get(), 1);
             assert_eq!(latency.metrics.finality_evicted.get(), 1);
             assert_eq!(latency.metrics.outstanding.get(), 2);
             assert_eq!(latency.metrics.nonfinalized.get(), 2);
+
+            // Ordered delivery counts once per block and keeps unfinalized blocks tracked.
             latency.order(reference(0, 2), now);
             latency.order(reference(0, 2), now);
             assert_eq!(latency.metrics.outstanding.get(), 1);
@@ -887,6 +910,8 @@ mod tests {
             latency.order(reference(0, 3), now);
             assert_eq!(latency.metrics.outstanding.get(), 0);
             assert_eq!(latency.metrics.nonfinalized.get(), 2);
+
+            // Evicting ordered blocks counts only their missing finality.
             for height in 4..=5 {
                 latency.start(
                     reference(0, height),
@@ -931,16 +956,20 @@ mod tests {
         deterministic::Runner::default().start(|runtime| async move {
             let mut latency = ProposalLatency::new(&runtime, NZUsize!(1), None);
             let now = runtime.current();
+
+            // A finalized block evicted before ordering counts only as dropped.
             latency.start(reference(0, 1), parent(reference(0, 1)), now, None, now);
             latency.finalize(finality(&[reference(0, 1)], &[Height::new(100)], 3), now);
             latency.start(reference(0, 2), parent(reference(0, 2)), now, None, now);
             assert_eq!(latency.metrics.dropped.get(), 1);
             assert_eq!(latency.metrics.finality_evicted.get(), 0);
 
+            // An unfinished block counts as both.
             latency.start(reference(0, 3), parent(reference(0, 3)), now, None, now);
             assert_eq!(latency.metrics.dropped.get(), 2);
             assert_eq!(latency.metrics.finality_evicted.get(), 1);
 
+            // Ordered blocks evicted before finality count only as evicted before finality.
             latency.order(reference(0, 3), now);
             latency.start(reference(0, 4), parent(reference(0, 4)), now, None, now);
             latency.order(reference(0, 4), now);
@@ -1026,6 +1055,7 @@ mod tests {
                 Sha256::hash(&[b"conflict"]),
             );
             latency.start(conflicting, parent(conflicting), now, None, now);
+
             // Marshal can deliver a block in order before consensus reports its finality.
             for block in &blocks[..2] {
                 latency.order(*block, now);
@@ -1050,6 +1080,7 @@ mod tests {
             assert_eq!(latency.metrics.extension_early.get(), 1);
             assert_eq!(latency.metrics.nonfinalized.get(), 1);
             assert_eq!(latency.metrics.outstanding.get(), 2);
+
             // Finalized and ordered blocks stay tracked until they are placed.
             assert_eq!(latency.started.len(), 4);
             latency.place(
@@ -1090,6 +1121,8 @@ mod tests {
         let tip = reference(chain, 100);
         let unrelated = reference(ChainId::new(1), 100);
         let oldest = BTreeMap::from([(chain, Height::new(98))]);
+
+        // Only the chain with pending blocks is walked, down to its oldest pending height.
         let mut lookups = 0;
         let finalized = ProposalLatency::ancestry(tips(&[tip, unrelated]), &oldest, |cursor| {
             lookups += 1;
@@ -1100,12 +1133,15 @@ mod tests {
             finalized,
             (98..=100).map(|height| reference(chain, height)).collect()
         );
+
+        // Without pending blocks, or from a tip below all of them, no parent is read. An unknown
+        // parent ends the walk at the tip.
         let finalized = ProposalLatency::ancestry(tips(&[tip]), &BTreeMap::new(), |_| {
-            panic!("no pending proposal needs ancestry")
+            panic!("ancestry must not be read without pending proposals")
         });
         assert!(finalized.is_empty());
         let finalized = ProposalLatency::ancestry(tips(&[reference(chain, 97)]), &oldest, |_| {
-            panic!("tip precedes every pending proposal")
+            panic!("ancestry must not be read below every pending proposal")
         });
         assert!(finalized.is_empty());
         let finalized = ProposalLatency::ancestry(tips(&[tip]), &oldest, |_| None);
@@ -1126,7 +1162,10 @@ mod tests {
             [(tip, Height::new(98), Height::new(99))],
             &oldest,
             |cursor| {
-                assert!(cursor.height() > Height::new(99), "walked below the bound");
+                assert!(
+                    cursor.height() > Height::new(99),
+                    "the walk must stay above the lower bound"
+                );
                 parent(cursor)
             },
         );
@@ -1162,7 +1201,7 @@ mod tests {
             assert_eq!(placed(&latency), blocks[..2]);
             assert_eq!(latency.metrics.unplaced.get(), 1);
 
-            // A later view places the last block; ordered delivery then completes every block.
+            // A later view places the last block, and ordered delivery then completes every block.
             latency.place(
                 [placement(blocks[2], Height::zero(), Height::new(3))],
                 View::new(5),
@@ -1228,6 +1267,7 @@ mod tests {
             latency.finalize(finality(&[left], &[Height::new(100)], 3), now);
             assert!(latency.started.iter().all(|start| start.finalized));
             latency.order(left, now);
+
             // Placement follows exact ancestry too.
             latency.place(
                 [placement(right, Height::zero(), Height::new(1))],
@@ -1282,7 +1322,8 @@ mod tests {
             // A certificate covers its block and every tracked ancestor.
             latency.certify(blocks[1], now);
             assert_eq!(certified(&latency), blocks[..2]);
-            // A lower certificate changes nothing; a higher one adds only what it newly covers.
+
+            // A lower certificate changes nothing, and a higher one adds only what it newly covers.
             latency.certify(blocks[0], now);
             latency.certify(blocks[3], now);
             assert_eq!(certified(&latency), blocks);
@@ -1291,6 +1332,7 @@ mod tests {
                     .encode()
                     .contains("proposal_certification_latency_count 4\n")
             );
+
             // Another chain's certificate covers none of this node's blocks.
             latency.certify(reference(1, 9), now);
             assert!(
@@ -1323,6 +1365,7 @@ mod tests {
             latency.receipt(blocks[1], now);
             latency.receipt(blocks[1], now);
             assert_eq!(receipted(&latency), [blocks[1]]);
+
             // An untracked block's receipt is ignored.
             latency.receipt(reference(1, 9), now);
             assert!(context.encode().contains(
@@ -1356,14 +1399,18 @@ mod tests {
             let now = context.current();
             tracing::subscriber::with_default(subscriber, || {
                 let mut latency = ProposalLatency::new(&context, NZUsize!(4), Some(NZUsize!(3)));
+
                 // The first certificate of a chain sets the baseline.
                 latency.certify(reference(5, 3), now);
+
                 // From 3 to 20 the certificate newly covers heights 8 and 16.
                 latency.certify(reference(5, 20), now);
-                // Repeated or lower certificates log nothing.
+
+                // Repeated or lower certificates log nothing, and 24 is the next sampled height.
                 latency.certify(reference(5, 20), now);
                 latency.certify(reference(5, 12), now);
                 latency.certify(reference(5, 24), now);
+
                 // Chains are sampled independently.
                 latency.certify(reference(6, 30), now);
                 latency.certify(reference(6, 33), now);
@@ -1393,6 +1440,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut latency = ProposalLatency::new(&context, NZUsize!(4), None);
             let now = context.current();
+
             // The tip's parent sits at the tracked block's height but on a different fork.
             let blocks = chain(2);
             latency.start(blocks[0], parent(blocks[0]), now, None, now);

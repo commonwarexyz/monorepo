@@ -1,11 +1,5 @@
-# Run the whole committee at once with mprocs (https://github.com/pvolok/mprocs).
-#
-#   cargo build --release
-#   mprocs
-#
-# Each pane is one participant. Participant 0 is the bootstrapper, so start it first if you launch
-# panes by hand. Storage lives under /tmp/commonware-log-multimmit and survives restarts, which is
-# the point: stop a pane, start it again, and it resumes where it left off.
+# Start the six validators with mprocs from the example directory.
+# Participant 0 bootstraps the others. Each pane reopens its own store on restart.
 procs:
   node0:
     shell: "cargo run --release -- --me 0@3000 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-log-multimmit/0"

@@ -1,8 +1,8 @@
 //! Non-blocking JSON tracing output to a file for the terminal UI.
 //!
-//! The terminal owns stdout, so the UI writes debug tracing events to a file instead. Emitting
-//! an event never waits for file I/O: a background thread drains a bounded queue, and events
-//! that do not fit are counted and reported on shutdown.
+//! The terminal owns stdout, so the UI writes debug tracing events to a file. Emitting an event
+//! never waits for file I/O. A background thread drains a bounded queue, and events that do not
+//! fit are counted and reported on shutdown.
 
 use std::{
     fs::File,
@@ -22,10 +22,10 @@ use tracing_subscriber::fmt::MakeWriter;
 /// Events buffered between emitters and the writer thread.
 const QUEUE_CAPACITY: usize = 256;
 
-/// Largest encoded event written; larger events are dropped.
+/// Largest encoded event written. Larger events are dropped.
 const EVENT_MAX_BYTES: usize = 64 * 1024;
 
-/// Admission flag set once shutdown begins; the low bits count in-flight submissions.
+/// Admission flag set once shutdown begins. The low bits count in-flight submissions.
 const CLOSED: usize = 1 << (usize::BITS - 1);
 
 /// Installs a global JSON subscriber that writes debug events to `path`.
@@ -41,16 +41,25 @@ pub fn install(path: &Path) -> IoResult<Guard> {
     Ok(guard)
 }
 
+/// Work for the writer thread.
 enum Message {
+    /// One encoded event to append.
     Event(Vec<u8>),
+    /// Flush the file and exit.
     Shutdown,
 }
 
+/// Queue and counters shared by every emitter and the shutdown guard.
 struct State {
+    /// Bounded queue to the writer thread.
     queue: SyncSender<Message>,
+    /// The [`CLOSED`] flag and the count of submissions in flight.
     admission: AtomicUsize,
+    /// Events dropped because the queue was full.
     dropped_full: AtomicUsize,
+    /// Events dropped for exceeding [`EVENT_MAX_BYTES`].
     dropped_oversized: AtomicUsize,
+    /// Events dropped after shutdown began or the writer thread exited.
     dropped_closed: AtomicUsize,
 }
 
@@ -65,7 +74,10 @@ impl State {
         }
     }
 
+    /// Enqueues one encoded event without blocking.
     fn submit(&self, bytes: Vec<u8>) {
+        // Register as in flight unless shutdown began, so the guard waits for this submission
+        // before it sends the shutdown message.
         let mut admission = self.admission.load(Ordering::Acquire);
         loop {
             if admission & CLOSED != 0 {
@@ -82,6 +94,9 @@ impl State {
                 Err(current) => admission = current,
             }
         }
+
+        // Enqueue without blocking, counting the event as dropped when the queue is full or the
+        // writer thread is gone.
         match self.queue.try_send(Message::Event(bytes)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
@@ -167,6 +182,7 @@ impl<'a> MakeWriter<'a> for FileWriter {
     }
 }
 
+/// Appends queued events to `file` until shutdown or until every sender is gone.
 fn write_events(mut file: File, receiver: Receiver<Message>) -> IoResult<()> {
     while let Ok(message) = receiver.recv() {
         match message {
@@ -177,7 +193,7 @@ fn write_events(mut file: File, receiver: Receiver<Message>) -> IoResult<()> {
     file.flush()
 }
 
-/// Keeps the writer thread running; dropping it drains accepted events and joins the thread.
+/// Keeps the writer thread running. Dropping it drains accepted events and joins the thread.
 pub struct Guard {
     state: Arc<State>,
     worker: Option<JoinHandle<IoResult<()>>>,
@@ -185,10 +201,14 @@ pub struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        // Refuse new submissions and wait for those in flight, so every accepted event is queued
+        // before the shutdown message.
         self.state.admission.fetch_or(CLOSED, Ordering::AcqRel);
         while self.state.admission.load(Ordering::Acquire) != CLOSED {
             thread::yield_now();
         }
+
+        // The writer drains the queue up to the shutdown message, then exits.
         let _ = self.state.queue.send(Message::Shutdown);
         if let Some(worker) = self.worker.take() {
             match worker.join() {
@@ -197,6 +217,8 @@ impl Drop for Guard {
                 Err(_) => eprintln!("trace file writer panicked"),
             }
         }
+
+        // Report every dropped event by cause.
         let full = self.state.dropped_full.load(Ordering::Relaxed);
         let oversized = self.state.dropped_oversized.load(Ordering::Relaxed);
         let closed = self.state.dropped_closed.load(Ordering::Relaxed);
@@ -216,6 +238,8 @@ mod tests {
     fn trace_file_emission_does_not_wait_for_file_io() {
         let (queue, receiver) = sync_channel(1);
         let state = Arc::new(State::new(queue));
+
+        // With the queue already full and no writer draining it, the event is dropped at once.
         state.queue.try_send(Message::Event(Vec::new())).unwrap();
         let writer = FileWriter {
             state: Arc::clone(&state),

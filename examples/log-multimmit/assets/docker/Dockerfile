@@ -12,9 +12,10 @@ WORKDIR /commonware
 COPY . .
 ARG TARGETARCH
 ARG TARGET_CPU=generic
-# Frame pointers let `perf record -g` unwind the deployed binary from a stripped copy, so a
-# node can be profiled in place with call chains at a cost of about one percent.
+
+# Frame pointers let perf unwind the stack on a validator running the stripped binary.
 ENV RUSTFLAGS="--cfg commonware_stability_WIP -C force-frame-pointers=yes -C target-cpu=${TARGET_CPU}"
+
 # An explicit target keeps deployment CPU features out of host build scripts and proc macros.
 RUN case "$TARGETARCH" in \
         arm64) rust_target=aarch64-unknown-linux-gnu ;; \

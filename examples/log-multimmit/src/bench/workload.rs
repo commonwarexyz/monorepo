@@ -44,10 +44,10 @@ pub struct EmptyBody;
 
 /// A finite byte arrival schedule that paces every producer during a benchmark.
 ///
-/// Phases are contiguous from `start_unix_ms`. Integrate each rate over its elapsed
-/// duration and round down only the cumulative sum to obtain arrived whole bytes.
-/// Fractional bytes carry across phases, including zero-rate drain intervals.
-/// The byte backlog is arrived bytes minus admitted bytes, saturating at zero.
+/// Phases are contiguous from `start_unix_ms`. Arrived whole bytes are the integral of each rate
+/// over its elapsed duration, summed across phases and rounded down only once. Fractional bytes
+/// carry across phases, including zero-rate drain intervals. The byte backlog is arrived bytes
+/// minus admitted bytes, saturating at zero.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
@@ -57,7 +57,7 @@ pub struct Schedule {
     pub phases: Vec<Phase>,
 }
 
-/// One interval of a finite arrival schedule; a zero rate admits no new bytes.
+/// One interval of a finite arrival schedule. A zero-rate phase admits no new bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Phase {
@@ -166,13 +166,13 @@ impl Arrivals {
             Self::Scheduled(schedule) => schedule.ready_at(bytes),
             Self::Constant(rate) => {
                 let rate = u128::from(rate.get());
-                let seconds =
-                    u64::try_from(bytes / rate).expect("input schedule exceeds duration range");
+                let seconds = u64::try_from(bytes / rate)
+                    .expect("constant input deadline must fit in a duration");
                 let nanos = ((bytes % rate) * 1_000_000_000).div_ceil(rate) as u32;
                 Some(
                     origin
                         .checked_add(Duration::new(seconds, nanos))
-                        .expect("input schedule exceeds clock range"),
+                        .expect("constant input deadline must fit in the clock range"),
                 )
             }
         }
@@ -182,7 +182,7 @@ impl Arrivals {
 /// Where a workload's byte stream starts.
 #[derive(Clone, Copy)]
 struct Origin {
-    /// First requested height, whose batch starts at byte position zero.
+    /// First requested height. Its batch starts at byte position zero.
     height: u64,
     /// When the first byte may arrive.
     start: SystemTime,
@@ -190,11 +190,11 @@ struct Origin {
 
 /// Fixed-size input batches submitted at deadlines derived from a byte arrival schedule.
 ///
-/// Heights identify input batches, so retrying a proposal does not consume new input.
-/// The first requested height anchors byte position zero, including after a restart.
-/// Constant load starts at that request; finite load uses its absolute start time.
-/// Each complete batch is submitted atomically at its deadline. Backpressure leaves
-/// submissions unchanged; no allocated transaction queue is needed.
+/// Heights identify input batches, so retrying a proposal does not consume new input. The first
+/// requested height anchors byte position zero, including after a restart. Constant load starts at
+/// that request, and finite load starts at its absolute start time. Each complete batch is
+/// submitted atomically at its deadline. Backpressure delays builds but leaves submission times
+/// unchanged.
 pub struct Workload {
     arrivals: Arrivals,
     body_size: usize,
@@ -248,7 +248,7 @@ impl Workload {
         if let Arrivals::Scheduled(schedule) = &arrivals {
             started
                 .try_set(schedule.start_unix_ms)
-                .expect("validated input timestamp");
+                .expect("validated schedule start must fit in a gauge");
         }
         Ok(Self {
             arrivals,
@@ -270,7 +270,9 @@ impl Workload {
     pub fn request(&mut self, height: u64, now: SystemTime) -> Option<SystemTime> {
         self.observe(now);
         let origin = self.origin(height, now);
-        // A recovered prefix below the first requested height is not part of this input stream.
+
+        // A recovered prefix below the first requested height is not part of this input stream, so
+        // its input is ready at the stream's start.
         let Some(index) = height.checked_sub(origin.height) else {
             return Some(origin.start);
         };
@@ -279,7 +281,9 @@ impl Workload {
 
     /// Records batch `height` as returned to consensus.
     pub fn admit(&self, height: u64) {
-        let origin = self.origin.expect("input was scheduled before admission");
+        let origin = self
+            .origin
+            .expect("a batch must be requested before it is admitted");
         if let Some(index) = height.checked_sub(origin.height) {
             self.admitted
                 .try_set_max(self.batch_end(index))
@@ -292,7 +296,7 @@ impl Workload {
         if let Arrivals::Scheduled(schedule) = &self.arrivals {
             self.rate
                 .try_set(schedule.rate_at(now))
-                .expect("validated input rate");
+                .expect("validated input rate must fit in a gauge");
         }
     }
 
@@ -374,12 +378,17 @@ mod tests {
             let schedule = schedule(&[(1_000, 100), (1_000, 0), (1_000, 200), (1_000, 0)]);
             let mut workload = Workload::from_schedule(&context, schedule.clone(), 50).unwrap();
             assert_eq!(workload.started.get(), 10_000);
+
+            // Deadlines follow each phase's rate, skip the zero-rate gaps, and stop at the last
+            // complete batch. A retried height keeps its deadline.
             assert_eq!(workload.request(11, at(3_500)), Some(at(500)));
             assert_eq!(workload.request(12, at(3_500)), Some(at(1_000)));
             assert_eq!(workload.request(13, at(3_500)), Some(at(2_250)));
             assert_eq!(workload.request(16, at(3_500)), Some(at(3_000)));
             assert_eq!(workload.request(17, at(3_500)), None);
             assert_eq!(workload.request(13, at(20_000)), Some(at(2_250)));
+
+            // Admission keeps the highest batch end, so the backlog is arrived bytes minus it.
             workload.admit(12);
             workload.admit(11);
             workload.admit(12);
@@ -388,9 +397,13 @@ mod tests {
                 arrived_bytes(&schedule, at(2_500)).saturating_sub(workload.admitted.get() as u64),
                 100
             );
+
+            // A height below the first request is ready at the start and admits nothing.
             assert_eq!(workload.request(10, at(20_000)), Some(at(0)));
             workload.admit(10);
             assert_eq!(workload.admitted.get(), 100);
+
+            // Arrivals count only whole bytes within the schedule.
             assert_eq!(arrived_bytes(&schedule, UNIX_EPOCH), 0);
             assert_eq!(arrived_bytes(&schedule, at(1_500)), 100);
             assert_eq!(arrived_bytes(&schedule, at(20_000)), 300);

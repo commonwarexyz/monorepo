@@ -51,7 +51,7 @@ fn main() {
 
     let config = RunConfig::load(cli.run);
     if let Err(error) = config.validate() {
-        panic!("invalid configuration: {error}");
+        panic!("configuration must be valid: {error}");
     }
     let runtime = tokio::Config::new()
         .with_worker_threads(config.worker_threads)

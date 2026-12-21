@@ -1,182 +1,126 @@
 # commonware-log-multimmit
 
-Commit to a secret log across concurrent producer chains with Multimmit.
+Order blocks from independent producers in a single log with Multimmit.
 
-This is [commonware-log](https://github.com/commonwarexyz/monorepo/tree/main/examples/log) rebuilt on
-`commonware_consensus::multimmit`. In Simplex, one leader per view proposes one payload, so the
-log advances one block at a time. In Multimmit, each configured producer owns a chain and appends
-to it without waiting for a turn.
+## Usage
 
-- Consensus agrees on block header digests and finalizes the tips of every producer chain.
-- Marshal stores complete blocks, fetches missing ones from peers, and delivers every finalized
-  block in one total order.
-- The application builds blocks of junk bytes and checks the blocks other producers propose.
-- The terminal UI shows each producer chain's progress and the total order.
+Run the example from `examples/log-multimmit` with [Rust](https://www.rust-lang.org/tools/install).
+The local committee has six validators. Participants 0 and 1 each produce blocks on their own
+chain. Watch the two chains advance independently and compare the order in which the nodes
+deliver their blocks.
 
-## Terminal UI
+### Run the committee
 
-The terminal UI uses one screen:
-
-- **Node status**: whether the local engine is responsive, the age of its last inspection, and the
-  machine's view, finality floor, artifact cache, outbox, and outstanding jobs.
-- **Producer chain tips**: every configured producer's finalized, DA-certified, and locally known
-  height. A dynamically scaled trailing histogram shows the locally known progress beyond
-  finality, and the local chain is bold when this validator is a producer.
-- **Total order**: marshal's bounded, scrolling stream of finalized blocks in delivery order. Each
-  row shows the marshal-local output index, producer chain, producer height, and full block digest,
-  with the newest delivery at the top.
-
-Press the arrows to scroll the total order and `esc` to quit.
-
-## Persistence
-
-All consensus data is persisted to disk in the `--storage-dir` directory. If you shut down
-(whether cleanly or not), consensus resumes where it left off when you restart.
-
-## Key Material
-
-Each participant uses one FN-DSA-512 signing key for votes, blocks, data availability, and
-nullifications. Each role signs under its own namespace. Certificates list the signatures in
-signer order. The network uses separate Ed25519 identities.
-
-Every node derives the entire committee's keys from the same seed so the example can run
-without a key exchange. In a deployment, each participant keeps its own signing key private
-and registers its public key alongside its network identity.
-
-## Payloads
-
-Each producer builds a configurable number of deterministic junk bytes in a background task, wraps
-them in a transaction block, stages the block with marshal, and returns the body digest to
-consensus. Consensus may prepare later blocks while marshal writes earlier ones, but the block must
-be on disk before consensus signs it. Only then does the application broadcast the complete block
-through `commonware-broadcast`. A validator verifying another producer's block waits for marshal to
-receive and store it; if broadcast missed it, certified data availability triggers
-`commonware-resolver` backfill. Set the body size with `--body-size` (1 KiB by default).
-
-## Ordered Delivery
-
-Consensus reports its activity to marshal. Marshal archives the finalized leader certificates and
-complete producer blocks, orders the blocks of every chain into one sequence, and sends that
-sequence to an application reporter that must acknowledge each block. In terminal mode the
-reporter keeps each block's coordinates and digest for the total-order pane; headless mode
-acknowledges without keeping them.
-
-## Network
-
-Every node runs one authenticated `commonware-p2p` network. Separate channels carry data
-availability, consensus artifacts, certificates, artifact recovery, complete-block broadcast, and
-body backfill. Each channel has its own quota; all channels share each peer's priority queues and
-TCP connection. Blocking a peer disconnects all its channels.
-
-## Usage (Run at Least 6 to Make Progress)
-
-_To run this example, you must first install [Rust](https://www.rust-lang.org/tools/install)._
-
-### All at Once
-
-With [mprocs](https://github.com/pvolok/mprocs) installed, one command runs the whole committee,
-one participant per pane:
+Install [mprocs](https://github.com/pvolok/mprocs) and start one node per pane.
 
 ```bash
 cargo build --release
 mprocs
 ```
 
-Storage persists under `/tmp/commonware-log-multimmit`, so stopping and restarting a pane resumes
-that node where it left off.
+Each pane shows the node's current view, finality, and outstanding work. The chain display
+compares the latest known, certified, and finalized heights. The local producer's chain appears
+in bold. The log shows each block's index, chain, height, and digest, newest first.
 
-### One at a Time
+Press `Down` for older blocks, `Up` for newer ones, and `Esc` to quit. Restart a pane to
+recover the node from its own directory under `/tmp/commonware-log-multimmit`.
 
-#### Participant 0 (Bootstrapper)
+### Run one node per terminal
 
-```bash
-cargo run --release -- --me 0@3000 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-log-multimmit/0
-```
-
-#### Participant 1
+Start participant 0 first so the others can connect to it.
 
 ```bash
-cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 1@3001 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-log-multimmit/1
+cargo run --release -- \
+  --me 0@3000 --participants 0,1,2,3,4,5 --producers 0,1 \
+  --storage-dir /tmp/commonware-log-multimmit/0
 ```
 
-#### Participant 2
+Run this command in five more terminals, setting `id` to a different number from 1 through 5
+in each.
 
 ```bash
-cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 2@3002 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-log-multimmit/2
+id=1
+cargo run --release -- \
+  --me "$id@$((3000 + id))" --bootstrappers 0@127.0.0.1:3000 \
+  --participants 0,1,2,3,4,5 --producers 0,1 \
+  --storage-dir "/tmp/commonware-log-multimmit/$id"
 ```
 
-#### Participant 3
+Keep `--participants` and `--producers` in the same order on every node. Participant numbers
+are unique labels. A participant's position in the list determines its keys. Producer order
+determines chain order. Omit `--producers` to let every participant produce.
 
-```bash
-cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 3@3003 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-log-multimmit/3
-```
+The example derives **every participant's private keys** from a shared seed. Use it only for
+testing. Each validator uses an Ed25519 network identity and one FN-DSA-512 consensus key.
+Each kind of signed message has its own namespace. In a deployment with independent validators,
+keep each signing key private and register its public key alongside the network identity.
 
-#### Participant 4
+## How it works
 
-```bash
-cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 4@3004 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-log-multimmit/4
-```
+1. A producer builds a block of deterministic bytes, stages it with Marshal, and returns the
+   body digest to consensus. It can prepare the next block while Marshal writes the first.
+2. Once the block is durable, consensus can sign the header. Marshal's relay broadcasts the
+   complete block. Validators wait for a durable copy and check it against the header before
+   voting for data availability (DA). Marshal can fetch missing blocks from peers.
+3. A leader proposes a position on each chain. Validators can extend those positions in their
+   votes. Marshal uses the resulting proofs and the history they authenticate to order blocks
+   across chains. The application acknowledges each delivery. In terminal mode it also keeps a
+   recent history for the display.
 
-#### Participant 5
-
-```bash
-cargo run --release -- --bootstrappers 0@127.0.0.1:3000 --me 5@3005 --participants 0,1,2,3,4,5 --producers 0,1 --storage-dir /tmp/commonware-log-multimmit/5
-```
-
-Participant keys are labels: each node's committee material comes from its key's position in
-`--participants`, so the keys only need to be unique. `--producers` lists producer keys in chain
-order and defaults to every participant.
+Each node shares one authenticated connection per peer across six channels. Four carry DA
+messages, consensus messages, certificates, and requests for missing proofs. Marshal uses two
+more for block broadcast and retrieval. Each channel has its own quota. Blocking a peer
+disconnects all six.
 
 ## Options
 
-`--help` lists every option. The ones that change behavior most:
+Run `cargo run --release -- --help` for the full list.
 
-- `--headless`: run without the terminal UI and emit structured JSON logs, including one
-  `progress` line per second.
-- `--debug`: include debug events in headless logs.
-- `--trace-endpoint <url>`: with `--headless`, export every trace to an OTLP HTTP endpoint.
-- `--trace-file <path>`: without `--headless`, write the terminal UI's debug tracing events to a
-  file as JSON lines.
-- `--body-size <bytes>`: junk bytes in every block body (1 KiB by default).
-- `--offered-bytes-per-second <rate>`: pace each producer with synthetic input arriving at this
-  rate instead of building as fast as possible.
-- `--production-interval-ms <ms>`: minimum time between two blocks built by one producer (zero by
-  default, which builds as fast as block custody admits).
-- `--pipeline-depth <blocks>`: how many blocks a producer builds above its latest DA certificate
-  (32 by default).
-- `--proposal-policy endorsed|tip-anchored`: append the leader's contiguous DA-voted frontier
-  above its highest held DA certificate (default: `endorsed`), or anchor at the parent tip when
-  that frontier reaches the same block, leaving the certificate out (`tip-anchored`; see the
-  consensus state-machine guide for the tradeoffs).
-- `--extension-bound <blocks>`: how many fresh blocks one vote extension carries per chain (16 by
-  default); zero disables extensions.
-- `--pipeline-window <blocks>`: how many blocks a producer builds, and a validator DA-votes, above
-  the certified anchor (the pipeline depth by default, or one with zero depth); it may only widen
-  the default.
-- `--compute-threads` and `--critical-threads`: size the bulk verification pool and the separate
-  pool for signing, certificate assembly, and the verdicts a view waits on. The critical pool
-  defaults to one thread per eight validators, and at least two.
+| Option | Effect |
+| --- | --- |
+| `--body-size` | Set bytes per block body. The default is 1 KiB. |
+| `--offered-bytes-per-second` | Limit the input rate per producer. By default, input is always available. |
+| `--production-interval-ms` | Set the minimum delay between builds by one producer. The default is zero. |
+| `--pipeline-depth` | Limit the blocks a proposal can add above a chain's anchor. The default is 32. |
+| `--extension-bound` | Limit how many more blocks a vote can add per chain. The default is 16. Zero disables extensions. |
+| `--pipeline-window` | Limit how far ahead producers can build and validators can DA-vote. Defaults to the depth or one, whichever is larger. You can widen this window. |
+| `--marshal-memory-bytes` | Size Marshal's block, fetch, and record buffers. The default is 1 GiB. Retained indexes and minimum buffer sizes can take memory beyond this budget. |
+| `--compute-threads` | Set the size of the bulk verification pool. |
+| `--critical-threads` | Set the pool for signing, certificate assembly, and verification that a view waits for. The default is one thread per eight validators, with a minimum of two. |
 
-The pipeline depth and extension bound are time windows in blocks: they must cover the
-DA-certificate lag at the configured block rate, so smaller bodies at the same byte throughput
-need proportionally larger values. With zero depth and extension bound the pipeline window plays
-that role.
+Validators count the window from their latest certificate. Producers count from the higher
+of the certified and finalized heights. At a fixed byte rate, smaller blocks mean more blocks
+in flight while the producer collects a certificate. Size the window for that delay.
 
-Building with `--features payments` turns on payment chains. Every chain with zero pipeline depth
-and extension bound is then a payment chain: validators still send its DA votes to its producer,
-which assembles and broadcasts the `n - 2f` certificate that places the block, then keeps collecting
-votes and forms an `n - f` receipt. Payment chains go first in the order. DA votes are signed with
-the ordinary keys and aggregated with a signer bitmap, so their signers can be counted. For
-example, run every node above with `cargo run --release --features payments --` and these flags to
-make every chain a payment chain with room for eight uncertified blocks per producer:
+By default, `--proposal-policy endorsed` starts at the highest DA certificate the leader holds
+and adds the contiguous blocks it DA-voted for. With `--proposal-policy tip-anchored`, the leader
+can omit that certificate if starting at the parent tip reaches the same block within the depth
+limit. See [Proposal](https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/STATE_MACHINE.md#proposal)
+for the effect on ordering.
 
-```bash
+Use `--headless` for JSON logs with a progress report every second. Add `--debug` for debug
+events or `--trace-endpoint <url>` to export traces over OTLP HTTP. In terminal mode,
+`--trace-file <path>` writes debug events as JSON lines.
+
+## Payment chains
+
+Build every node with `cargo run --release --features payments --` and add these arguments to
+the commands above. Use a fresh storage directory for each node when changing the chain limits.
+
+```text
 --pipeline-depth 0 --extension-bound 0 --pipeline-window 8
 ```
 
-## Remote Deployment
+With payments enabled, zero depth and zero extension bound make each chain a payment chain.
+A producer can build eight blocks ahead, but only certified blocks enter proposals. Each
+ordering sweep visits payment chains first. In this six-node committee, four DA votes certify a
+block and five give the producer a receipt. The signer bitmap lets the producer count votes.
+A block can be ordered even if the producer never collects the fifth vote.
 
-Generate a six-node AWS bundle with the bundled Grafana dashboard:
+## Remote deployment
+
+Generate configuration files for six validators, split evenly across two AWS regions. Choose
+a new output directory. This command writes files locally and creates no cloud resources.
 
 ```bash
 cargo run --release -- deploy \
@@ -192,26 +136,15 @@ cargo run --release -- deploy \
   --body-size 1048576
 ```
 
-The six nodes are assigned round-robin across the two regions, placing three in `us-west-2` and
-three in `us-east-1`. `deploy` accepts the node options above and writes them into every node's
-configuration. `--nodes` changes the committee size (six is the minimum), `--producers` selects
-producer keys in chain order (and defaults to every validator), while `--bootstrappers`, storage
-IOPS and throughput, marshal cache budgets, profiling, trace sampling, the P2P port (`--port`),
-dashboard, and binary filename can also be overridden. The generated `config.yaml` opens that port
-in the validator security group. The command creates node configs, `dashboard.json`, and the
-deployer's `config.yaml`. Validator gp3 volumes default to 16,000 IOPS and 1,250 MiB/s; the
-monitoring volume remains independently configurable. The command does not create cloud resources.
+The bundle contains one configuration per node, `dashboard.json`, and the deployer's
+`config.yaml`. The generator assigns validators to regions in turn. `--nodes` sets the
+committee size (at least six). `--port` sets the peer port opened in the validator security
+group. Validator gp3 volumes default to 16,000 IOPS and 1,250 MiB/s. Configure monitoring
+storage separately. Run `cargo run --release -- deploy --help` for deployment options.
 
-For 512 KiB throughput runs on 64 GiB validators, an 8 GiB live cache retains roughly 16,000
-blocks while a 2 GiB materialized cache bounds cold delivery and promotion work independently:
-
-```bash
---marshal-live-cache-bytes 8589934592 \
---marshal-materialized-cache-bytes 2147483648
-```
-
-Build the stripped Linux/ARM64 binary and its matching profiling symbols directly into the
-generated bundle, then create the deployment:
+Build the [Linux binaries](https://github.com/commonwarexyz/monorepo/tree/main/examples/log-multimmit/assets/docker)
+for the validators' architecture. From the example directory, create the deployment with
+[commonware-deployer](https://github.com/commonwarexyz/monorepo/tree/main/deployer).
 
 ```bash
 just build
@@ -219,21 +152,12 @@ cd deploy
 deployer aws create --config config.yaml
 ```
 
-The build also writes `deploy/commonware-log-multimmit-debug`. Keep that unstripped binary locally
-and use it to symbolize an on-demand profile from any deployed validator:
+Connect to Grafana from the IP address that created the deployment. Keep the matching
+`commonware-log-multimmit-debug` binary locally to resolve symbols in profiles. From the
+`deploy` directory, capture a profile of validator 0 with the following command.
 
 ```bash
-cd deploy
-deployer aws profile \
-  --config config.yaml \
-  --instance 0 \
-  --binary commonware-log-multimmit-debug
+deployer aws profile --config config.yaml --instance 0 --binary commonware-log-multimmit-debug
 ```
 
-The build recipe accepts an alternate Docker platform as its first argument and deployment
-directory as its second. See
-[`assets/docker`](https://github.com/commonwarexyz/monorepo/tree/main/examples/log-multimmit/assets/docker)
-for the underlying container build.
-
-The monitoring instance exposes Grafana only to the IP that created the deployment. Destroy the
-deployment with `deployer aws destroy --config config.yaml` when it is no longer needed.
+When finished, run `deployer aws destroy --config config.yaml` from the same directory.

@@ -18,6 +18,7 @@ use std::{ops::Range, time::Duration};
 /// Smallest pending depth the lane bars are scaled to.
 const MIN_PENDING_DEPTH: u64 = 16;
 
+/// Lane and label colors, cycled by chain index.
 const CHAIN_COLORS: [Color; 8] = [
     Color::Cyan,
     Color::Magenta,
@@ -39,6 +40,7 @@ pub(super) enum Update {
     Quit,
 }
 
+/// UI state kept between frames.
 #[derive(Default)]
 pub(super) struct App {
     ordering: Ordering,
@@ -80,6 +82,8 @@ impl App {
     }
 }
 
+/// Splits `area` into the lane pane, one row per chain plus borders, and the total-order pane
+/// below it.
 fn screen_panes(area: Rect, chain_count: usize) -> [Rect; 2] {
     let desired = u16::try_from(chain_count.max(1))
         .unwrap_or(u16::MAX)
@@ -239,7 +243,7 @@ fn format_age(age: Option<Duration>) -> String {
     format!("{:.1}s ago", age.as_secs_f64())
 }
 
-/// Rows of chains to show: the local chain centered when all rows do not fit.
+/// Rows of chains to show, centered on the local chain when not every row fits.
 fn visible_window(chains: &[Chain], mine: Option<u32>, capacity: usize) -> Range<usize> {
     let visible = chains.len().min(capacity);
     let mine = chains
@@ -252,6 +256,7 @@ fn visible_window(chains: &[Chain], mine: Option<u32>, capacity: usize) -> Range
     start..start + visible
 }
 
+/// Column widths and styling shared by every lane of one frame.
 #[derive(Clone, Copy)]
 struct LaneFormat {
     mine: Option<u32>,
@@ -351,6 +356,7 @@ fn lane_line(progress: &Chain, format: LaneFormat) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Scroll position of the total-order pane, in blocks back from the newest.
 #[derive(Default)]
 struct Ordering {
     history_offset: u16,
@@ -420,6 +426,8 @@ const fn chain_color(chain: u32) -> Color {
     CHAIN_COLORS[(chain as usize) % CHAIN_COLORS.len()]
 }
 
+/// Splits a track of `width` cells into the bar before the tip marker and the empty cells after
+/// it, scaling `gap` against `scale`.
 fn pending_bar_segments(gap: u64, scale: u64, width: usize) -> (usize, usize) {
     if gap == 0 || width == 0 {
         return (0, width);

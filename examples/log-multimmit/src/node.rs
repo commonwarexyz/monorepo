@@ -1,4 +1,4 @@
-//! One node: telemetry or terminal UI, network, marshal, application, and consensus.
+//! Runs a validator with its network, Marshal, application, and progress display.
 
 use crate::{
     LOG_TARGET,
@@ -44,23 +44,26 @@ const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_LOG_MULTIMMIT_P2P";
 
 /// Channel carrying data-availability shares and certificates.
 const DATA_CHANNEL: u64 = 0;
+
 /// Channel carrying consensus artifacts.
 const CONSENSUS_CHANNEL: u64 = 1;
+
 /// Channel carrying certificates.
 const CERTIFICATE_CHANNEL: u64 = 2;
+
 /// Channel carrying consensus artifact recovery.
 const ENGINE_RESOLVER_CHANNEL: u64 = 3;
+
 /// Channel carrying exact block backfill.
 const MARSHAL_RESOLVER_CHANNEL: u64 = 4;
+
 /// Channel carrying complete block bodies.
 const MARSHAL_BROADCAST_CHANNEL: u64 = 5;
 
 /// Messages each peer may send per second on each channel.
 ///
-/// Views are not paced by a timer: a view exits as soon as its V-QC forms, so the consensus
-/// channel carries n-f votes per view at whatever rate the network sustains. A quota sized for
-/// one view per second (as in `examples/log`, which runs Simplex) would throttle view exits
-/// while the producer chains, paced by their own certificates, kept running.
+/// A quorum can end the view as soon as its votes arrive. Leave room for several views of
+/// traffic per second so the channel quota does not pace consensus.
 const CHANNEL_RATE: NonZeroU32 = NZU32!(1_024);
 
 /// Storage partition prefix shared by the consensus engine and marshal.
@@ -77,8 +80,7 @@ const MAILBOX_SIZE: NonZeroUsize = NZUsize!(1_024);
 
 /// Most recent local blocks tracked from input submission to finality and ordering.
 ///
-/// A producer has at most a pipeline of blocks in flight, so this covers every block a benchmark
-/// window can still observe.
+/// A bounded history lets the example measure delivery lag without retaining the entire log.
 const TRACKED_BLOCKS: NonZeroUsize = NZUsize!(1_024);
 
 /// Framing headroom above the largest resolver response in one network message.
@@ -87,11 +89,12 @@ const MESSAGE_ENVELOPE_BYTES: usize = 1_024;
 /// Smallest network message bound, whatever the body size.
 const MIN_MESSAGE_BYTES: usize = 1024 * 1024;
 
-/// Discovery uses one message limit for consensus and resolver channels.
+/// Returns the network message limit, shared by every channel, that fits both the largest
+/// consensus frame and the largest resolver response.
 fn max_message_size(codec: CodecConfig, max_block_size: usize) -> u32 {
     let frame = codec
         .max_frame_bytes::<committee::Suite, Digest>()
-        .expect("consensus frame fits in memory");
+        .expect("the largest consensus frame must fit in memory");
     let response = marshal::response_limits(codec, max_block_size).max_response_bytes;
     frame
         .max(response)
@@ -103,7 +106,9 @@ fn max_message_size(codec: CodecConfig, max_block_size: usize) -> u32 {
 
 /// How the node reports progress once consensus is running.
 enum Mode {
+    /// Log progress lines.
     Headless,
+    /// Run the terminal UI.
     Terminal(Box<Gui<tokio::Context>>),
 }
 
@@ -117,7 +122,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         .config
         .producer_chain(Participant::from_usize(index));
 
-    // Headless nodes log through the runtime's telemetry; the terminal UI owns stdout, so its
+    // Headless nodes log through the runtime's telemetry. The terminal UI owns stdout, so its
     // tracing goes to an optional file that must outlive every service.
     let mut trace_guard = None;
     let mode = match config.output {
@@ -139,10 +144,11 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
             Mode::Headless
         }
         Output::Terminal { trace_file: path } => {
-            trace_guard = path.map(|path| trace_file::install(&path).expect("trace file opens"));
+            trace_guard =
+                path.map(|path| trace_file::install(&path).expect("trace file must open"));
             Mode::Terminal(Box::new(Gui::new(
                 context.child("gui"),
-                u32::try_from(index).expect("participant index is representable"),
+                u32::try_from(index).expect("participant index must fit in a u32"),
                 producer_chain.map(|chain| chain.get()),
             )))
         }
@@ -151,7 +157,8 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     info!(target: LOG_TARGET, key = ?identity, port, "loaded signer");
 
     // Start the network with one channel per protocol plane.
-    let validators = Set::try_from(committee.identities.clone()).expect("participants are unique");
+    let validators =
+        Set::try_from(committee.identities.clone()).expect("participants must be unique");
     let max_peers_per_set = authenticated::peer_set_limit(&validators, &identity);
     let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
         Identity::new(identity.clone())
@@ -172,7 +179,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
                 .participants
                 .iter()
                 .position(|participant| *participant == bootstrapper.key)
-                .expect("validated bootstrapper is a participant");
+                .expect("validated bootstrapper must be a participant");
             (
                 committee.identities[position].clone(),
                 bootstrapper.address.into(),
@@ -202,14 +209,13 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     let marshal_broadcast = network.register(MARSHAL_BROADCAST_CHANNEL, quota);
     let network_handle = network.start();
 
-    // Start marshal, which disseminates, stores, and orders complete blocks.
+    // Start marshal to disseminate, store, and order complete blocks.
     let strategy = Rayon::new(ThreadPoolBuilder::new(config.tuning.compute_threads))
-        .expect("verification pool starts");
+        .expect("verification pool must start");
     let participants = committee.codec().participants();
-    let benchmark_quorum = config
-        .benchmark
-        .as_ref()
-        .map(|_| NonZeroUsize::new(committee.codec().view_quorum()).expect("nonzero quorum"));
+    let benchmark_quorum = config.benchmark.as_ref().map(|_| {
+        NonZeroUsize::new(committee.codec().view_quorum()).expect("quorum must be positive")
+    });
     let (application, application_mailbox) = application::Actor::new(
         context.child("application"),
         application::Config {
@@ -245,18 +251,18 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     )
     .await;
 
-    // The application builds bodies and marshal keeps them; consensus receives only their
+    // The application builds bodies and marshal keeps them. Consensus receives only their
     // canonical header digests, and marshal's relay broadcasts the bodies.
     let application_handle = application.start(marshal.clone());
 
-    // View-critical cryptography gets its own pool: signing, certificate assembly, and the
+    // View-critical cryptography gets its own pool, so signing, certificate assembly, and the
     // verdicts the round waits on never queue behind the data plane's bulk verification.
     let critical_threads = config
         .tuning
         .critical_threads
         .unwrap_or_else(|| multimmit::critical_threads(participants));
     let critical_strategy =
-        Rayon::new(ThreadPoolBuilder::new(critical_threads)).expect("critical pool starts");
+        Rayon::new(ThreadPoolBuilder::new(critical_threads)).expect("critical pool must start");
     let engine = Engine::open(
         context.child("engine"),
         multimmit::Config::<Sha256, _, _, _, _, _, _, _> {
@@ -268,7 +274,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
             },
             automaton: application_mailbox.clone(),
             relay,
-            // Marshal receives every activity; the application keeps only what it tracks.
+            // Marshal receives every activity, and the application keeps only what it tracks.
             reporter: Reporters::from((marshal, application_mailbox)),
             strategy,
             critical_strategy,
@@ -279,17 +285,19 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         },
     )
     .await
-    .expect("engine opens");
+    .expect("engine must open");
     let mut running = engine.start(Planes {
         data,
         consensus,
         certificates,
         resolver: engine_resolver,
     });
+
+    // Run until marshal stops or the progress output ends.
     let stopped = select! {
         result = marshal_services.marshal.wait() => Some(result),
         _ = async {
-            running.ready().await.expect("engine becomes ready");
+            running.ready().await.expect("engine must become ready");
             let inspector = running.inspector().clone();
             match mode {
                 Mode::Headless => progress::log(&context, inspector).await,
@@ -307,7 +315,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     let result = marshal_services.stop(stopped).await;
     network_handle.abort();
     let _ = network_handle.await;
-    result.expect("marshal shuts down cleanly");
+    result.expect("marshal must shut down cleanly");
     drop(trace_guard);
 }
 
@@ -320,6 +328,7 @@ mod tests {
     fn fifty_producers_can_send_a_proposal_with_fresh_certificates() {
         let codec = CodecConfig::new(50, 50, PathLimits::new(4, 1)).unwrap();
         let block = Body::max_block_size(1_024);
+
         // The proposal and its attached V-QC may each carry 50 DA certificates.
         let limit = max_message_size(codec, block);
         assert!(limit >= 3_482_690);

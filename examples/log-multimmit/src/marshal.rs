@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 
-/// Delivered outputs awaiting the application's acknowledgement at once.
+/// Most delivered outputs that may await the application's acknowledgement at once.
 const DELIVERY_ACK_WINDOW: NonZeroUsize = NZUsize!(2_048);
 
 /// Logical page size of marshal's index page cache.
@@ -42,7 +42,7 @@ const INDEX_CACHE_PAGES: NonZeroUsize = NZUsize!(256);
 /// Messages buffered by the body broadcast and body backfill mailboxes.
 const MAILBOX_SIZE: NonZeroUsize = NZUsize!(1_024);
 
-/// Recent bodies buffered broadcast keeps per sender.
+/// Recent bodies the buffered broadcast engine keeps per sender.
 const BROADCAST_CACHE_BODIES: usize = 1_024;
 
 /// How long a body backfill request waits for a response.
@@ -51,22 +51,23 @@ const RESOLVER_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long body backfill waits before retrying a failed fetch.
 const RESOLVER_RETRY: Duration = Duration::from_millis(100);
 
-/// One resolver value can carry either a page of blocks or a complete proof.
+/// Returns marshal's limits for blocks of at most `max_block_size` bytes, with a response bound
+/// that fits either a page of blocks or a complete proof.
 pub(crate) fn response_limits(codec: CodecConfig, max_block_size: usize) -> Limits {
     let mut limits = Limits::for_block_bytes(
-        NonZeroUsize::new(max_block_size).expect("encoded blocks are non-empty"),
+        NonZeroUsize::new(max_block_size).expect("encoded blocks must be non-empty"),
     );
     let proof = codec
         .max_proof_bytes::<Suite, Digest>()
-        .expect("proof fits in memory");
+        .expect("the largest proof must fit in memory");
     limits.max_response_bytes = limits.max_response_bytes.max(proof);
     limits
 }
 
 /// Builds marshal's configuration for this committee and body size.
 ///
-/// Byte limits follow the largest encoded block. Reserve a subscription per pipeline
-/// position so producers withholding their bodies cannot occupy other chains' slots.
+/// Byte limits follow the largest encoded block. Subscriptions cover every pipeline position of
+/// every chain, so producers withholding their bodies cannot occupy other chains' slots.
 fn config(
     committee: &Committee,
     tuning: &NodeTuning,
@@ -78,7 +79,7 @@ fn config(
     let subscriptions = codec
         .chains()
         .checked_mul(codec.pipeline_window())
-        .expect("the committee's pipeline windows fit in memory");
+        .expect("the committee's pipeline windows must fit in memory");
     let limits = Limits {
         mailbox_size: NonZeroUsize::new(subscriptions.max(MAILBOX_SIZE.get())).unwrap(),
         max_pending_acks: DELIVERY_ACK_WINDOW,
@@ -149,6 +150,7 @@ where
     S: Sender<Name = ed25519::PublicKey>,
     R: Receiver<Name = ed25519::PublicKey>,
 {
+    // Body broadcast feeds the buffer marshal stages and receives blocks through.
     let (broadcast_engine, buffer) = buffered::Engine::new(
         context.child("body_broadcast"),
         buffered::Config {
@@ -169,7 +171,9 @@ where
         buffer.clone(),
     )
     .await
-    .expect("marshal storage opens");
+    .expect("marshal storage must open");
+
+    // Body backfill fetches and serves exact blocks through marshal's resolver bridge.
     let (resolver_engine, resolver_mailbox) = resolver::Engine::new(
         context.child("body_resolver"),
         resolver::Config {
@@ -187,6 +191,8 @@ where
         },
     );
     let resolver = resolver_engine.start(transport.resolver);
+
+    // A producer's relay publishes the staged blocks of its own chain.
     let chain = committee
         .identities
         .iter()

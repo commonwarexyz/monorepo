@@ -120,10 +120,11 @@ impl Policy for Message {
 
 /// Handle consensus and marshal use to reach the application actor.
 ///
-/// It implements the consensus [`Automaton`] and [`Reporter`]. The reporter forwards only
-/// finality facts and, on a producer, the placement of its own chain; consensus reports every
-/// activity to marshal separately. Finality, placement, and ordered delivery are timestamped here,
-/// when they are reported, so latency samples exclude time spent in the actor's queue.
+/// It implements the consensus [`Automaton`] and [`Reporter`]. The reporter forwards finality
+/// facts, DA certificate records, receipts, and, on a producer, the placement of its own chain.
+/// Consensus reports every activity to marshal separately. Each forwarded fact and each ordered
+/// delivery is timestamped here, when it is reported, so latency samples exclude time spent in
+/// the actor's queue.
 pub struct Mailbox<C> {
     sender: Sender<Message>,
     clock: Arc<C>,

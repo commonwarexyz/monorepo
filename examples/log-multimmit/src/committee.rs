@@ -32,7 +32,7 @@ const COMMITTEE_SEED: u64 = 42;
 /// The committee is fixed and the engine runs indefinitely, so this window is what bounds memory.
 const VIEW_RETENTION: u64 = 64;
 
-/// How long a view may run before this node votes to nullify it.
+/// Default time to wait for a proposal before taking the timeout path.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long consensus waits before retrying a declined proposal request.
@@ -40,8 +40,8 @@ const PRODUCTION_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The committee every node derives from one shared seed.
 ///
-/// Every node knows every key, which is only acceptable because this is an example: a real
-/// deployment gives each validator its own keys from a key ceremony.
+/// Every node knows every key, so this committee suits only an example. A real deployment gives
+/// each validator its own keys from a key ceremony.
 pub struct Committee {
     /// The validated immutable epoch configuration.
     pub config: Protocol<Digest>,
@@ -67,7 +67,7 @@ impl Committee {
             .iter()
             .map(|key| key.public_key())
             .collect::<Vec<_>>();
-        let chains = u32::try_from(producers.len()).expect("producer count fits u32");
+        let chains = u32::try_from(producers.len()).expect("producer count must fit in a u32");
         let genesis = genesis(seed, chains);
         let parameters = Parameters::new(
             genesis.epoch(),
@@ -76,10 +76,10 @@ impl Committee {
             producers,
             limits,
         )
-        .expect("validated committee configuration")
+        .expect("validated committee configuration must form valid parameters")
         .with_payments(PAYMENTS);
         let config = Protocol::from_parameters(Arc::new(parameters), genesis)
-            .expect("validated committee configuration");
+            .expect("validated committee configuration must form a valid protocol");
 
         // Derive the signing keys in the same identity order on every node.
         let mut rng = TestRng::new(seed);
@@ -92,16 +92,16 @@ impl Committee {
                 .cloned()
                 .zip(signing_keys.iter().map(|key| key.public_key())),
         )
-        .expect("committee keys are unique");
+        .expect("committee keys must be unique");
         let signers = signing_keys
             .into_iter()
             .map(|key| {
                 Suite::signer(config.parameters(), roster.clone(), key)
-                    .expect("each signing key belongs to the committee")
+                    .expect("each signing key must belong to the committee")
             })
             .collect();
         let verifier = Suite::verifier(config.parameters(), roster)
-            .expect("the roster matches the epoch configuration");
+            .expect("the roster must match the epoch configuration");
         Self {
             config,
             identities,
@@ -143,7 +143,7 @@ fn genesis(seed: u64, chains: u32) -> EpochGenesis<Digest> {
         CertificateId::new(digest(b"lqc", 0)),
         tips,
     )
-    .expect("genesis names one tip per chain")
+    .expect("genesis must name one tip per chain")
 }
 
 /// Returns each producer's committee position, in chain order.
@@ -156,7 +156,7 @@ fn producer_participants(participants: &[u64], producers: &[u64]) -> Vec<Partici
             let index = participants
                 .iter()
                 .position(|participant| participant == producer)
-                .expect("every producer is a participant");
+                .expect("every producer must be a participant");
             Participant::from_usize(index)
         })
         .collect()
@@ -171,17 +171,20 @@ pub fn derive(config: &RunConfig) -> Committee {
     let participants = &config.network.participants;
     Committee::new(
         seed,
-        u32::try_from(participants.len()).expect("too many participants"),
+        u32::try_from(participants.len()).expect("participant count must fit in a u32"),
         producer_participants(participants, &config.network.producers),
-        config.tuning.limits().expect("validated pipeline limits"),
+        config
+            .tuning
+            .limits()
+            .expect("pipeline limits must have passed validation"),
     )
 }
 
 /// Returns the tuning every node in the committee shares.
 ///
-/// The artifact byte limit is left to the engine, which takes the committee's largest artifact,
-/// and at least 1 MiB: the largest artifact grows with participants, chains, pipeline depth, and
-/// extension bound together.
+/// The artifact byte limit is left to the engine, because the largest artifact grows with
+/// participants, chains, pipeline depth, and extension bound together. The engine uses the
+/// committee's largest artifact size, with a floor of 1 MiB.
 pub const fn tuning() -> Tuning {
     Tuning {
         production_interval: PRODUCTION_RETRY_INTERVAL,
@@ -223,10 +226,12 @@ mod tests {
 
     #[test]
     fn nodes_derive_the_same_committee() {
+        // Two nodes derive the same committee from the same seed.
         let limits = PathLimits::new(PIPELINE_DEPTH, EXTENSION_BOUND);
         let producers = vec![Participant::new(0), Participant::new(3)];
         let first = Committee::new(COMMITTEE_SEED, 7, producers.clone(), limits);
         let second = Committee::new(COMMITTEE_SEED, 7, producers, limits);
+
         // A DA certificate needs n - 2f shares, here 5 of 7, with or without payment chains.
         assert_eq!(first.codec().da_quorum(), 5);
         assert_eq!(first.identities, second.identities);
@@ -243,13 +248,13 @@ mod tests {
             first.config.genesis().tips()[0].digest(),
             Sha256::hash(&[b"body"]),
         )
-        .expect("header is valid");
+        .expect("header must be valid");
         let votes = first.signers[..first.codec().da_quorum()]
             .iter()
             .map(|signer| {
                 signer
                     .sign_da_vote(header.clone())
-                    .expect("signer holds a share")
+                    .expect("signer must hold a share")
             })
             .collect::<Vec<_>>();
         assert!(

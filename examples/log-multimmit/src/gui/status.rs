@@ -22,6 +22,7 @@ pub(super) enum EngineHealth {
 /// Engine status at one instant, for rendering.
 #[derive(Clone)]
 pub(super) struct EngineSnapshot {
+    /// Health at the snapshot's instant.
     pub(super) health: EngineHealth,
     /// Time since the last completed inspection.
     pub(super) age: Option<Duration>,
