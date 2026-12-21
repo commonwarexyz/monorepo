@@ -1,7 +1,4 @@
-use crate::{
-    HasherOf,
-    simd::{self, ChainJob, MAX_N, extract_digits},
-};
+use crate::simd::{self, ChainJob, MAX_N, extract_digits};
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 use bytes::BufMut;
@@ -9,7 +6,7 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedArray, FixedSize, Read, ReadExt, Write, varint::UInt,
 };
-use commonware_cryptography::{Hasher, Secret, SecretHasher};
+use commonware_cryptography::{Digest, DigestOf, Hasher, Secret, SecretHasher};
 use commonware_cryptography_blake3::Hasher as Blake3Hasher;
 use commonware_cryptography_keccak::shake256;
 use commonware_cryptography_sha2::sha256;
@@ -76,9 +73,6 @@ pub enum Error {
 pub trait HashFamily:
     Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedHash
 {
-    /// Stable identifier distinguishing this hash family in domain-separated transcripts.
-    const ID: u8;
-
     /// The full digest supplies 32-byte tweaks even when chain nodes are shorter.
     type Hasher: SecretHasher<Digest: FixedArray<32> + Zeroize>;
 }
@@ -117,8 +111,11 @@ pub trait Parameters:
 pub trait Variant:
     Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedVariant
 {
-    /// Underlying hash family ([Blake3], [Sha256], or [Sha3]).
-    type Hash: HashFamily;
+    /// Full-width digest for messages, Merkle proofs and salt keys.
+    type Digest: Digest + FixedArray<32> + Zeroize;
+
+    /// Hasher selected by the [HashFamily].
+    type Hasher: SecretHasher<Digest = Self::Digest>;
 
     /// Parameter profile ([W512], [W256], [W256Balanced], [W16], [W256_192], or [W256_256]).
     type Params: Parameters;
@@ -146,7 +143,7 @@ pub trait Variant:
 }
 
 pub(crate) mod private {
-    use super::{ChainJob, HashFamily};
+    use super::{ChainJob, DigestOf, HashFamily, Variant};
     use crate::simd::{Grind, MAX_N};
     use commonware_cryptography::Hasher as _;
 
@@ -160,7 +157,7 @@ pub(crate) mod private {
         }
 
         /// Evaluates the single-salt message digest used during verification.
-        fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N];
+        fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N];
 
         /// Finds the first four-byte counter suffix that satisfies the digit constraints.
         fn grind_salt(input: Grind<'_>) -> (u32, [u8; MAX_N]);
@@ -191,13 +188,17 @@ pub(crate) mod private {
     }
 
     pub trait SealedHash {
-        type Suite: HashSuite;
+        type Suite: HashSuite<Hasher = <Self as HashFamily>::Hasher>
+        where
+            Self: HashFamily;
     }
 
     pub trait SealedParams {}
 
     pub trait SealedVariant {
-        type Suite: HashSuite;
+        type Suite: HashSuite<Hasher = <Self as Variant>::Hasher>
+        where
+            Self: Variant;
     }
 }
 
@@ -206,7 +207,7 @@ pub(crate) mod private {
 pub struct Blake3;
 
 impl private::HashSuite for Blake3 {
-    fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
+    fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
         // The low counter bits select one slot in a 64-byte keyed output block.
         //
         //     Node bytes   Block number   Byte offset
@@ -223,7 +224,7 @@ impl private::HashSuite for Blake3 {
         let mut block = [0; 64];
         block[64 - n..60].copy_from_slice(&salt[..n - 4]);
         block[60..].copy_from_slice(&number.to_le_bytes());
-        let mut reader = Blake3Hasher::new_keyed(base_key)
+        let mut reader = Blake3Hasher::new_keyed(&base_key.0)
             .update(&block)
             .finalize_xof();
         reader.set_position(u64::from(offset));
@@ -262,7 +263,6 @@ impl private::SealedHash for Blake3 {
     type Suite = Self;
 }
 impl HashFamily for Blake3 {
-    const ID: u8 = 0;
     type Hasher = commonware_cryptography_blake3::Blake3;
 }
 
@@ -271,7 +271,7 @@ impl HashFamily for Blake3 {
 pub struct Sha256;
 
 impl private::HashSuite for Sha256 {
-    fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
+    fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
         // The zero-padded key occupies the entire first block.
         Self::hash_n(&[base_key, &[0; 32], &salt[..n]], n)
     }
@@ -304,7 +304,6 @@ impl private::SealedHash for Sha256 {
     type Suite = Self;
 }
 impl HashFamily for Sha256 {
-    const ID: u8 = 1;
     type Hasher = commonware_cryptography_sha2::Sha256;
 }
 
@@ -313,7 +312,7 @@ impl HashFamily for Sha256 {
 pub struct Sha3;
 
 impl private::HashSuite for Sha3 {
-    fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
+    fn salt_hash(base_key: &DigestOf<Self::Hasher>, salt: &[u8], n: usize) -> [u8; MAX_N] {
         Self::hash_n(&[base_key, &salt[..n]], n)
     }
 
@@ -334,7 +333,6 @@ impl private::SealedHash for Sha3 {
     type Suite = Self;
 }
 impl HashFamily for Sha3 {
-    const ID: u8 = 2;
     type Hasher = commonware_cryptography_keccak::Sha3_256;
 }
 
@@ -443,7 +441,8 @@ impl<H: HashFamily, P: Parameters> private::SealedVariant for WotsC<H, P> {
 }
 
 impl<H: HashFamily, P: Parameters> Variant for WotsC<H, P> {
-    type Hash = H;
+    type Digest = DigestOf<H::Hasher>;
+    type Hasher = H::Hasher;
     type Params = P;
     type PublicKey = P::PublicKey;
     type Signature = P::Signature;
@@ -536,23 +535,26 @@ const fn chain_tweak(chain: usize, pos: u32) -> u32 {
 }
 
 #[inline]
-pub(crate) fn hash_message_digest<S: private::HashSuite>(namespace: &[u8], msg: &[u8]) -> [u8; 32] {
+pub(crate) fn hash_message_digest<S: private::HashSuite>(
+    namespace: &[u8],
+    msg: &[u8],
+) -> DigestOf<S::Hasher> {
     let mut prefix = [0u8; 10];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(namespace.len() as u64).write(&mut cursor);
         10 - cursor.len()
     };
-    S::Hasher::hash(&[DOMAIN_STANDALONE_MSG, &prefix[..prefix_len], namespace, msg]).into()
+    S::Hasher::hash(&[DOMAIN_STANDALONE_MSG, &prefix[..prefix_len], namespace, msg])
 }
 
 #[inline]
 pub(crate) fn compute_base_key<S: private::HashSuite>(
     label: &Label,
     counter: u64,
-    msg_digest: &[u8; 32],
-) -> [u8; 32] {
-    S::Hasher::hash(&[DOMAIN_BASE_KEY, label, &counter.to_le_bytes(), msg_digest]).into()
+    msg_digest: &DigestOf<S::Hasher>,
+) -> DigestOf<S::Hasher> {
+    S::Hasher::hash(&[DOMAIN_BASE_KEY, label, &counter.to_le_bytes(), msg_digest])
 }
 
 #[inline]
@@ -560,8 +562,8 @@ fn compute_salt_key<S: private::HashSuite>(
     seed: &[u8; SEED_LEN],
     label: &Label,
     counter: u64,
-) -> [u8; 32] {
-    S::Hasher::hash_secret(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()]).into()
+) -> DigestOf<S::Hasher> {
+    S::Hasher::hash_secret(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
 }
 
 /// Writes the message-specific salt and returns the chain positions it selects.
@@ -571,15 +573,15 @@ fn compute_salt_key<S: private::HashSuite>(
 ///         N - 4 bytes      |          4 bytes
 /// ```
 fn grind_salt<V: Variant>(
-    salt_key: &[u8; 32],
+    salt_key: &V::Digest,
     label: &Label,
     counter: u64,
-    msg_digest: &[u8; 32],
+    msg_digest: &V::Digest,
     salt: &mut [u8],
 ) -> [u16; MAX_L] {
     // The secret salt key prevents precomputing chain positions for chosen messages.
     let (prefix, suffix) = salt.split_at_mut(V::N - 4);
-    let mut full = HasherOf::<V>::hash_secret(&[
+    let mut full = V::Hasher::hash_secret(&[
         DOMAIN_SALT_PREFIX,
         salt_key,
         label,
@@ -592,7 +594,7 @@ fn grind_salt<V: Variant>(
     // Find the first counter that satisfies the digit constraints.
     let base_key = compute_base_key::<V::Suite>(label, counter, msg_digest);
     let (ctr, digest) = <V::Suite as private::HashSuite>::grind_salt(simd::Grind {
-        base_key: &base_key,
+        base_key: &base_key.into(),
         salt_prefix: prefix,
         n: V::N,
         w: V::W,
@@ -737,7 +739,7 @@ impl<V: Variant> Signature<V> {
         &self,
         label: Label,
         counter: u64,
-        msg_digest: &[u8; 32],
+        msg_digest: &V::Digest,
     ) -> Option<PublicKey<V>> {
         recover_public_key_from_bytes::<V>(label, counter, msg_digest, self.as_ref())
     }
@@ -802,7 +804,7 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
 fn recover_public_key_from_bytes<V: Variant>(
     label: Label,
     counter: u64,
-    msg_digest: &[u8; 32],
+    msg_digest: &V::Digest,
     signature: &[u8],
 ) -> Option<PublicKey<V>> {
     let n = V::N;
@@ -953,7 +955,7 @@ pub struct PreparedKey<V: Variant> {
     #[zeroize(skip)]
     public_key: PublicKey<V>,
     /// Secret salt derivation key for this counter.
-    salt_key: [u8; 32],
+    salt_key: V::Digest,
     /// Each row holds one word from the same position in all chains.
     ///
     /// ```text
@@ -1228,7 +1230,7 @@ impl<V: Variant> PreparedKey<V> {
             .expect("constructed signature must match variant size")
     }
 
-    fn write_signature(&self, msg_digest: &[u8; 32], dst: &mut [u8]) {
+    fn write_signature(&self, msg_digest: &V::Digest, dst: &mut [u8]) {
         // Standalone and chained signatures use the same salt and node layout.
         let n = V::N;
         let (salt, nodes) = dst.split_at_mut(n);
@@ -1265,7 +1267,7 @@ impl<V: Variant> PreparedKey<V> {
         seed: &[u8; SEED_LEN],
         label: Label,
         counter: u64,
-        msg_digest: &[u8; 32],
+        msg_digest: &V::Digest,
     ) -> Signature<V> {
         let n = V::N;
         let l = V::L;
@@ -1310,7 +1312,7 @@ impl<V: Variant> PreparedKey<V> {
 /// Recovers one candidate key per signature. Only signatures with valid digits enter the shared
 /// batch. Rejected signatures retain their positions in the result as `None`.
 pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
-    items: &[(Label, u64, [u8; 32], &Signature<V>)],
+    items: &[(Label, u64, V::Digest, &Signature<V>)],
 ) -> Vec<Option<PublicKey<V>>> {
     let n = V::N;
     let l = V::L;
@@ -1379,7 +1381,7 @@ pub struct BatchItem<'a, V: Variant> {
 /// Checks the signatures in a batch and returns one verdict per input in the same order.
 pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
     // Reduce each variable-length message to its framed digest.
-    let prepared: Vec<(Label, u64, [u8; 32], &Signature<V>)> = items
+    let prepared: Vec<_> = items
         .iter()
         .map(|item| {
             (
@@ -1405,24 +1407,23 @@ fn chained_digest_parts<V: Variant>(
     next_pk: &PublicKey<V>,
     namespace: &[u8],
     parts: &[&[u8]],
-) -> [u8; 32] {
+) -> V::Digest {
     // Hash the concatenated payload independently of its segmentation, then bind the digest to the
     // namespace and next key.
-    let msg_hash = HasherOf::<V>::hash(parts);
+    let msg_hash = V::Hasher::hash(parts);
     let mut prefix = [0u8; 10];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
         UInt(namespace.len() as u64).write(&mut cursor);
         10 - cursor.len()
     };
-    HasherOf::<V>::hash(&[
+    V::Hasher::hash(&[
         DOMAIN_CHAINED_MSG,
         next_pk.as_ref(),
         &prefix[..prefix_len],
         namespace,
         &msg_hash,
     ])
-    .into()
 }
 
 /// Signs an ordered sequence of messages. Each signature commits to the next public key.
@@ -1947,6 +1948,17 @@ mod tests {
             // Replay of the same signature fails at the new counter.
             assert!(!verifier.verify(NS, &msg, &sig));
         }
+    }
+
+    #[rstest]
+    #[case::blake3(PhantomData::<WotsCBlake3W16>)]
+    #[case::sha256(PhantomData::<WotsCSha256W16>)]
+    #[case::sha3(PhantomData::<WotsCSha3W16>)]
+    fn prepared_key_wipes_salt_key<V: Variant>(#[case] _v: PhantomData<V>) {
+        let mut key = PreparedKey::<V>::generate(&SEED, LABEL, 7);
+        assert_ne!(key.salt_key, V::Digest::EMPTY);
+        key.zeroize();
+        assert_eq!(key.salt_key, V::Digest::EMPTY);
     }
 
     #[test]

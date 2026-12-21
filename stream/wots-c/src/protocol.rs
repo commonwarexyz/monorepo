@@ -7,8 +7,8 @@ use commonware_cryptography::{
     PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake, transcript::Transcript,
 };
 use commonware_cryptography_wots_c::{
-    ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, HashFamily, LABEL_LEN, Label,
-    PublicKey, SEED_LEN, Variant, WotsCBlake3W256Balanced,
+    ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, LABEL_LEN, Label, PublicKey,
+    SEED_LEN, Variant, WotsCBlake3W256Balanced,
 };
 use commonware_runtime::{
     Buf, BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
@@ -70,25 +70,14 @@ fn max_body_size(max_message_size: u32) -> usize {
     entry_size(max_message_size)
 }
 
-/// Identifies the hash family and chain parameters in the transcript. Multi-byte fields use
-/// little-endian encoding.
-const fn suite_id<V: Variant>() -> [u8; 9] {
+/// Encodes the chain parameters in little-endian order.
+const fn chain_parameters<V: Variant>() -> [u8; 8] {
     assert!(V::N <= u8::MAX as usize);
     assert!(V::W <= u16::MAX as usize);
     assert!(V::L <= u8::MAX as usize);
     let w = (V::W as u16).to_le_bytes();
     let s = V::TARGET_SUM.to_le_bytes();
-    [
-        V::Hash::ID,
-        V::N as u8,
-        w[0],
-        w[1],
-        V::L as u8,
-        s[0],
-        s[1],
-        s[2],
-        s[3],
-    ]
+    [V::N as u8, w[0], w[1], V::L as u8, s[0], s[1], s[2], s[3]]
 }
 
 /// Configuration for a [`WotsC`] upgrader.
@@ -200,9 +189,9 @@ impl<V: Variant> Offer<V> {
         dialer: &P,
         listener: &P,
     ) -> Transcript {
-        // Bind the locally selected suite even when two profiles have the same wire size.
-        let suite = const { suite_id::<V>() };
-        let mut transcript = handshake::start_transcript(namespace, PROTOCOL, suite.as_slice());
+        // Equal-width profiles can still have different target sums.
+        let params = const { chain_parameters::<V>() };
+        let mut transcript = handshake::start_transcript(namespace, PROTOCOL, params.as_slice());
         handshake::commit_syn(
             &mut transcript,
             self.timestamp_ms,

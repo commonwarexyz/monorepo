@@ -27,8 +27,9 @@
 //! ```
 //!
 //! Both peers start a [V1 transcript](commonware_cryptography::handshake::start_transcript)
-//! with the connection namespace, the WOTS+C protocol label and the local suite. The suite
-//! identifies the hash family, `N`, `W`, `L` and target sum. Peers must agree on it in advance.
+//! with the connection namespace, the WOTS+C protocol label and the chain parameters
+//! (`N`, `W`, `L` and target sum). Peers agree on the hash family in advance. Applications
+//! that support multiple hash families should give each a distinct connection namespace.
 //! A peer using a different frame size may wait until the caller's handshake deadline.
 //!
 //! ```text
