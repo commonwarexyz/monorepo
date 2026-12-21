@@ -174,14 +174,9 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
     pub fn export(&self, refs: &super::References) -> Result<Vec<Arc<Manifest<E, V>>>, Error> {
         let mut proofs = Vec::new();
         for (issuer, id) in refs.iter() {
-            if self.initial.get(usize::from(issuer)) == Some(&id) {
-                continue;
+            if let Some(proof) = self.replacement(issuer, id)? {
+                proofs.push(proof);
             }
-            let proof = self.manifest(id).ok_or(Error::Missing(id))?;
-            if proof.issuer != issuer {
-                return Err(Error::Invalid);
-            }
-            proofs.push(proof);
         }
         Ok(proofs)
     }
@@ -199,17 +194,48 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         self.lookup(signer, id).is_some()
     }
 
+    /// Only an unknown forest can be repaired. A forest already bound to a
+    /// different signer cannot become valid by fetching another manifest.
+    pub(crate) fn check_reference(&self, signer: Participant, id: ForestId) -> Result<(), Error> {
+        self.replacement(signer, id).map(|_| ())
+    }
+
+    // Generation zero is already authenticated by the roster. All later
+    // generations require a manifest from that same signer.
+    fn replacement(
+        &self,
+        signer: Participant,
+        id: ForestId,
+    ) -> Result<Option<Arc<Manifest<E, V>>>, Error> {
+        let initial = self
+            .initial
+            .get(usize::from(signer))
+            .ok_or(Error::Invalid)?;
+        if *initial == id {
+            return Ok(None);
+        }
+        if let Some(proof) = self.manifest(id) {
+            if proof.issuer != signer {
+                return Err(Error::Invalid);
+            }
+            return Ok(Some(proof));
+        }
+        // Only cold misses need to search the other generation-zero IDs.
+        if self.initial.contains(&id) {
+            return Err(Error::Invalid);
+        }
+        Err(Error::Missing(id))
+    }
+
     pub(super) fn lookup(
         &self,
         signer: Participant,
         id: ForestId,
     ) -> Option<(u32, Arc<Roots<E, V>>)> {
-        let index = usize::from(signer);
-        if *self.initial.get(index)? == id {
-            return Some((0, Arc::clone(&self.keys[index].roots)));
-        }
-        let manifest = self.manifest(id)?;
-        (manifest.issuer == signer).then(|| (manifest.serial, Arc::clone(&manifest.roots)))
+        Some(match self.replacement(signer, id).ok()? {
+            None => (0, Arc::clone(&self.keys[usize::from(signer)].roots)),
+            Some(proof) => (proof.serial, Arc::clone(&proof.roots)),
+        })
     }
 
     pub(super) fn check(&self, id: ForestId, manifest: &Manifest<E, V>) -> Result<(), Error> {

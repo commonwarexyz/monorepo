@@ -162,21 +162,20 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// requests the manifest from `source` (the authenticated sender of the
     /// artifact) within that source's discovery budget.
     ///
-    /// Returns [`Error::Invalid`] if `issuer` is out of range, [`Error::Busy`]
+    /// Returns [`Error::Invalid`] for an unknown issuer or a known owner mismatch, [`Error::Busy`]
     /// if the actor's admission queue is saturated, [`Error::Missing`] if
     /// `source` fails to supply a valid manifest within the retry budget, or
     /// [`Error::Closed`] if the actor has stopped. A timeout is inconclusive
     /// and callers may retry against another supplier. A canceled request can
     /// occupy a slot until its next retry or budget deadline.
     pub async fn ensure(&self, source: P, issuer: Participant, id: ForestId) -> Result<(), Error> {
-        if self.catalog.contains(issuer, id) {
-            return Ok(());
+        match self.catalog.check_reference(issuer, id) {
+            Err(Error::Missing(_)) => {
+                self.request(|tx| Message::Ensure(source, issuer, id, tx))
+                    .await
+            }
+            result => result,
         }
-        if usize::from(issuer) >= self.catalog.members.len() {
-            return Err(Error::Invalid);
-        }
-        self.request(|tx| Message::Ensure(source, issuer, id, tx))
-            .await
     }
 
     /// Verifies and durably persists an externally supplied [`Manifest`].
@@ -229,7 +228,9 @@ impl Budget {
     }
 }
 
-struct Pending {
+struct Pending<P> {
+    peer: P,
+    id: ForestId,
     issuer: Participant,
     replies: Vec<Reply>,
     attempts: u8,
@@ -270,9 +271,9 @@ pub struct Actor<
     public: fixed::Journal<C, Manifest<E, V>>,
     writer: Option<Writer<C, E, V>>,
     strategy: T,
-    // Keyed by `(source_peer, forest_id)` so a malicious source cannot
-    // multiply pending fetch entries for the same ID across fake issuers.
-    pending: BTreeMap<(P, ForestId), Pending>,
+    // One entry per (supplier, forest), in arrival order. Budget waiters
+    // keep their place ahead of fresh requests when a window replenishes.
+    pending: Vec<Pending<P>>,
     waiting: usize,
     budgets: Vec<Budget>,
     previews: BTreeMap<Participant, (ForestId, Manifest<E, V>)>,
@@ -340,7 +341,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             public,
             writer: None,
             strategy,
-            pending: BTreeMap::new(),
+            pending: Vec::new(),
             waiting: 0,
             budgets,
             previews: BTreeMap::new(),
@@ -421,12 +422,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                     },
                     request = actor.inbox.recv() => match request.ok_or(Error::Closed)? {
                         Message::Ensure(_, issuer, id, reply) => {
-                            let status = if actor.mailbox.catalog.contains(issuer, id) {
-                                Ok(())
-                            } else {
-                                Err(Error::Missing(id))
-                            };
-                            reply.send_lossy(status);
+                            reply.send_lossy(actor.mailbox.catalog.check_reference(issuer, id));
                         }
                         install => actor = actor.handle(install).await?,
                     },
@@ -468,8 +464,8 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     fn peer_waiting(&self, peer: &P) -> usize {
         self.pending
             .iter()
-            .filter(|((p, _), _)| p == peer)
-            .map(|(_, pending)| pending.replies.len())
+            .filter(|pending| &pending.peer == peer)
+            .map(|pending| pending.replies.len())
             .sum()
     }
 
@@ -512,7 +508,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             while let Some((peer, reason)) = self.faults.pop_first() {
                 block!(blocker, peer, reason, "invalid forest refresh");
             }
-            let next = self.pending.values().map(|p| p.deadline).min();
+            let next = self.pending.iter().map(|p| p.deadline).min();
             let timeout = next.map(|t| self.context.sleep_until(t));
             let timer = async move {
                 match timeout {
@@ -559,8 +555,10 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 }
             }
             Message::Ensure(peer, issuer, id, reply) => {
-                if self.mailbox.catalog.contains(issuer, id) {
-                    reply.send_lossy(Ok(()));
+                // Another delivery may have installed this ID while the request waited.
+                let status = self.mailbox.catalog.check_reference(issuer, id);
+                if !matches!(status, Err(Error::Missing(_))) {
+                    reply.send_lossy(status);
                     return Ok(self);
                 }
                 let members = &self.mailbox.catalog.members;
@@ -600,19 +598,28 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     }
 
     fn queue(&mut self, peer: P, issuer: Participant, id: ForestId, reply: Reply) {
-        let now = self.context.current();
-        let pending = self.pending.entry((peer, id)).or_insert_with(|| Pending {
-            issuer,
-            replies: Vec::new(),
-            attempts: 0,
-            deadline: now,
-        });
-        if pending.issuer != issuer {
-            reply.send_lossy(Err(Error::Invalid));
-        } else {
+        if let Some(pending) = self
+            .pending
+            .iter_mut()
+            .find(|p| p.peer == peer && p.id == id)
+        {
+            // Until we authenticate the manifest we cannot tell which claim is wrong.
+            if pending.issuer != issuer {
+                reply.send_lossy(Err(Error::Busy));
+                return;
+            }
             pending.replies.push(reply);
-            self.waiting += 1;
+        } else {
+            self.pending.push(Pending {
+                peer,
+                id,
+                issuer,
+                replies: vec![reply],
+                attempts: 0,
+                deadline: self.context.current(),
+            });
         }
+        self.waiting += 1;
     }
 
     async fn receive(
@@ -662,15 +669,18 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 if catalog.manifest(id).is_some() {
                     return Ok(self);
                 }
-                let expected = self.pending.get(&(peer.clone(), id)).is_some_and(|p| {
-                    p.issuer == issuer
+                let expected = self.pending.iter().position(|p| {
+                    p.peer == peer
+                        && p.id == id
+                        && p.issuer == issuer
                         && p.attempts > 0
                         && p.replies.iter().any(|tx| !tx.is_closed())
                 });
-                if expected {
+                if let Some(index) = expected {
                     if self.mailbox.catalog.check(id, &manifest).is_ok() {
                         self = self.retain(id, manifest).await?;
-                    } else if let Some(pending) = self.pending.remove(&(peer.clone(), id)) {
+                    } else {
+                        let pending = self.pending.remove(index);
                         self.faults.insert(peer, "invalid forest signature");
                         // Consume the attempt. Replaying a bad signature over
                         // the same ID cannot keep forcing SLH verification.
@@ -695,8 +705,8 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     }
 
     fn complete(&mut self, id: ForestId) {
-        self.pending.retain(|(_, key), pending| {
-            if *key != id {
+        self.pending.retain_mut(|pending| {
+            if pending.id != id {
                 return true;
             }
             self.waiting -= pending.replies.len();
@@ -714,7 +724,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     fn retry(&mut self, sender: &mut impl Sender<Name = P>) {
         let now = self.context.current();
         let members = &self.mailbox.catalog.members;
-        self.pending.retain(|(peer, id), pending| {
+        self.pending.retain_mut(|pending| {
             if pending.deadline > now {
                 return true;
             }
@@ -725,19 +735,23 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             }
             if pending.attempts >= MAX_FETCH_ATTEMPTS {
                 for reply in pending.replies.drain(..) {
-                    reply.send_lossy(Err(Error::Missing(*id)));
+                    reply.send_lossy(Err(Error::Missing(pending.id)));
                 }
                 return false;
             }
             self.waiting += pending.replies.len();
             if pending.attempts == 0 {
-                let index = members.position(peer).unwrap_or(members.len());
+                let index = members.position(&pending.peer).unwrap_or(members.len());
                 if let Err(next) = self.budgets[index].reserve(now, &self.config) {
                     pending.deadline = next;
                     return true;
                 }
             }
-            sender.send(Recipients::One(peer.clone()), (GET, *id).encode(), true);
+            sender.send(
+                Recipients::One(pending.peer.clone()),
+                (GET, pending.id).encode(),
+                true,
+            );
             pending.attempts += 1;
             pending.deadline = now.checked_add(self.config.retry).unwrap_or(now);
             true

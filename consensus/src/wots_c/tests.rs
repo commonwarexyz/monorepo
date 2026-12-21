@@ -141,8 +141,14 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
     runner().start(|mut ctx| async move {
         let a = id(1);
         let b = id(2);
-        let peers = vec![a.clone(), b.clone()];
+        let outsider = id(3);
+        let peers = vec![a.clone(), b.clone(), outsider.clone()];
         let oracle = start_network(&ctx, peers.clone(), 32768).await;
+        let (mut spoof, _inbox) = oracle
+            .control(outsider.clone())
+            .register(1, BOUNDED_QUOTA)
+            .await
+            .unwrap();
         let control = oracle.control(a.clone());
         let other = oracle.control(b.clone());
         let net = control.register(0, BOUNDED_QUOTA).await.unwrap();
@@ -262,6 +268,13 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
             .unwrap();
         let signature = vote.attestation.signature.get().unwrap();
         let encoded = Vote::<S, Digest>::Nullify(vote.clone()).encode();
+        // A vote from another sender belongs to the batcher's attribution
+        // path immediately, even when the vote references a cold forest.
+        spoof.send(Recipients::One(b.clone()), encoded.clone(), true);
+        let (source, _) = gate.recv().await.unwrap();
+        assert_eq!(source, outsider);
+        assert!(!remote.contains(Participant::new(0), signature.forest));
+
         send.send(Recipients::One(b), encoded.clone(), true);
         let (source, bytes) = gate.recv().await.unwrap();
         assert_eq!(source, a);
@@ -1070,6 +1083,144 @@ fn archive_admission_replenishes_after_competing_requests() {
         for id in ids {
             assert!(destination.contains(issuer, id));
         }
+    });
+}
+
+#[test]
+fn queued_archive_precedes_a_fresh_retry_from_an_earlier_peer() {
+    runner().start(|mut ctx| async move {
+        let owner = id(1);
+        let reader = id(2);
+        let [slow, archive] = if id(3) < id(4) {
+            [id(3), id(4)]
+        } else {
+            [id(4), id(3)]
+        };
+        let peers = vec![reader.clone(), slow.clone(), archive.clone()];
+        let network = start_network(&ctx, peers.clone(), 32768).await;
+        let authority = Authority::from_seed(9);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(owner, initial.registration(&authority))];
+        let catalog = || Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let issuer = Participant::new(0);
+        let manifest = Manifest::sign(
+            &authority,
+            catalog().commitment(),
+            issuer,
+            1,
+            Initial::<E>::generate(&mut ctx, &Sequential)
+                .registration(&authority)
+                .roots,
+        );
+        let wanted = manifest.id();
+        let mut cfg = config("reader");
+        cfg.burst = NZUsize!(1);
+        cfg.capacity = NZUsize!(2);
+        let (client, inbox) = Actor::open(ctx.child("reader"), cfg, catalog(), Sequential)
+            .await
+            .unwrap();
+        let (server, copies) = Actor::open(
+            ctx.child("archive"),
+            config("archive"),
+            catalog(),
+            Sequential,
+        )
+        .await
+        .unwrap();
+        let _client = client.start(
+            network
+                .control(reader.clone())
+                .register(0, BOUNDED_QUOTA)
+                .await
+                .unwrap(),
+            network.control(reader),
+        );
+        let _server = server.start(
+            network
+                .control(archive.clone())
+                .register(0, BOUNDED_QUOTA)
+                .await
+                .unwrap(),
+            network.control(archive.clone()),
+        );
+        let _silent = network
+            .control(slow.clone())
+            .register(0, BOUNDED_QUOTA)
+            .await
+            .unwrap();
+        link_all(&network, &peers).await;
+        copies.install(manifest).await.unwrap();
+        ctx.sleep(Duration::from_millis(10)).await;
+        let start = ctx.current();
+        // The silent archive consumes the first window, then re-enters the queue
+        // behind the honest archive before the next window opens.
+        let ((), served_at) = futures::join!(
+            async {
+                for _ in 0..2 {
+                    assert!(matches!(
+                        inbox.ensure(slow.clone(), issuer, Digest([7; 32])).await,
+                        Err(Error::Missing(_))
+                    ));
+                }
+            },
+            async {
+                ctx.sleep(Duration::from_millis(10)).await;
+                inbox.ensure(archive, issuer, wanted).await.unwrap();
+                ctx.current()
+            }
+        );
+        assert!(served_at < start + Duration::from_millis(1500));
+    });
+}
+
+#[test]
+fn known_wrong_owner_never_triggers_discovery() {
+    runner().start(|mut ctx| async move {
+        let key = Authority::from_seed(12);
+        let roster = vec![
+            (
+                id(1),
+                Initial::<E>::generate(&mut ctx, &Sequential).registration(&key),
+            ),
+            (
+                id(2),
+                Initial::<E>::generate(&mut ctx, &Sequential)
+                    .registration(&Authority::from_seed(13)),
+            ),
+        ];
+        let catalog = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
+        let owner = Participant::from_usize(usize::from(id(1) > id(2)));
+        let other = Participant::new(1 - owner.get());
+        let replacement = Manifest::sign(
+            &key,
+            catalog.commitment(),
+            owner,
+            1,
+            Initial::<E>::generate(&mut ctx, &Sequential)
+                .registration(&key)
+                .roots,
+        );
+        let initial = catalog.initial[usize::from(owner)];
+        let (actor, inbox) =
+            Actor::open(ctx.child("reader"), config("reader"), catalog, Sequential)
+                .await
+                .unwrap();
+        let _actor = actor.start_local();
+        let renewed = replacement.id();
+        inbox.install(replacement).await.unwrap();
+        for forest in [initial, renewed] {
+            let mut refs = References::default();
+            refs.insert(other, forest);
+            assert!(inbox.preflight(&id(3), refs).is_none());
+            assert!(matches!(
+                inbox.ensure(id(3), other, forest).await,
+                Err(Error::Invalid)
+            ));
+            assert!(inbox.ensure(id(3), owner, forest).await.is_ok());
+        }
+        let mut unknown = References::default();
+        unknown.insert(owner, Digest([7; 32]));
+        assert!(inbox.preflight(&id(3), unknown).is_some());
     });
 }
 

@@ -125,9 +125,12 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
 
     fn producer_evidence(ordinary: &Self::Ordinary, vote: &Attestation<Self::Ordinary>) -> bool {
         // Leave malformed signatures to normal verification.
-        vote.signature
-            .get()
-            .is_none_or(|sig| ordinary.catalog().contains(vote.signer, sig.forest))
+        vote.signature.get().is_none_or(|sig| {
+            !matches!(
+                ordinary.catalog().check_reference(vote.signer, sig.forest),
+                Err(wots_c::Error::Missing(_))
+            )
+        })
     }
 
     async fn reserve(

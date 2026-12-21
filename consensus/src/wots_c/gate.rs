@@ -84,7 +84,7 @@ pub fn both<P: PublicKey, K: 'static>(
     )
 }
 
-type Inspect = Box<dyn Fn(IoBuf) -> Result<References, Error> + Send + Sync>;
+type Inspect<P> = Box<dyn Fn(&P, IoBuf) -> Result<References, Error> + Send + Sync>;
 
 /// Bounded [`Receiver`] wrapper that repairs missing manifests before delivery.
 ///
@@ -103,7 +103,7 @@ where
 {
     inner: R,
     mailbox: Mailbox<R::Name, E, V>,
-    inspect: Inspect,
+    inspect: Inspect<R::Name>,
     pending: Pool<'static, (Message<R::Name>, bool)>,
     by_peer: BTreeMap<R::Name, usize>,
 }
@@ -155,13 +155,13 @@ where
 impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// Wraps `inner` in a [`Gate`] using `inspect` to extract [`References`].
     ///
-    /// `inspect` must enforce the channel's normal byte and codec limits before
-    /// decoding. Returning `Err` passes the frame through unchanged so the
-    /// protocol decoder attributes the malformed message.
+    /// `inspect` receives the authenticated sender and must enforce the
+    /// channel's byte and codec limits before decoding. Returning `Err` passes
+    /// the frame through so the protocol can attribute malformed messages.
     pub fn gate<R: Receiver<Name = P>>(
         &self,
         inner: R,
-        inspect: impl Fn(IoBuf) -> Result<References, Error> + Send + Sync + 'static,
+        inspect: impl Fn(&P, IoBuf) -> Result<References, Error> + Send + Sync + 'static,
     ) -> Gate<R, E, V> {
         Gate {
             inner,
@@ -174,23 +174,43 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
 
     /// Builds a resolver preflight future for a matched response from `source`.
     ///
-    /// Returns `None` if every dependency in `refs` is already local.
+    /// Returns `None` for warm frames and provably invalid references. The
+    /// protocol consumer handles attribution in both cases.
     pub(crate) fn preflight(
         &self,
         source: &P,
-        refs: References,
+        mut refs: References,
     ) -> Option<BoxFuture<'static, bool>> {
-        if refs
-            .iter()
-            .all(|(issuer, id)| self.catalog.contains(issuer, id))
-        {
+        if !self.needs_repair(&mut refs) {
             return None;
         }
         let mailbox = self.clone();
         let peer = source.clone();
-        Some(Box::pin(async move {
-            mailbox.resolve(&peer, &refs).await.is_ok()
-        }))
+        Some(Box::pin(async move { mailbox.repair(&peer, &refs).await }))
+    }
+
+    // A single invalid dependency is enough to reject the frame locally.
+    fn needs_repair(&self, refs: &mut References) -> bool {
+        let mut invalid = false;
+        refs.0.retain(
+            |&(issuer, id)| match self.catalog.check_reference(issuer, id) {
+                Ok(()) => false,
+                Err(Error::Missing(_)) => true,
+                Err(_) => {
+                    invalid = true;
+                    false
+                }
+            },
+        );
+        !invalid && !refs.0.is_empty()
+    }
+
+    // An owner mismatch can also become known while another fetch is pending.
+    async fn repair(&self, source: &P, refs: &References) -> bool {
+        matches!(
+            self.resolve(source, refs).await,
+            Ok(()) | Err(Error::Invalid)
+        )
     }
 
     /// Resolves every missing manifest in `refs` from `source` with bounded parallelism.
@@ -230,13 +250,11 @@ where
                     received = self.inner.recv() => received?,
                 }
             };
-            let Ok(mut refs) = (self.inspect)(input.1.clone()) else {
+            let Ok(mut refs) = (self.inspect)(&input.0, input.1.clone()) else {
                 // The protocol decoder owns attribution for malformed objects.
                 return Ok(input);
             };
-            refs.0
-                .retain(|&(issuer, id)| !self.mailbox.catalog.contains(issuer, id));
-            if refs.0.is_empty() {
+            if !self.mailbox.needs_repair(&mut refs) {
                 return Ok(input);
             }
             if !self.try_admit(&input.0) {
@@ -244,7 +262,7 @@ where
             }
             let mailbox = self.mailbox.clone();
             self.pending.push(async move {
-                let ready = mailbox.resolve(&input.0, &refs).await.is_ok();
+                let ready = mailbox.repair(&input.0, &refs).await;
                 (input, ready)
             });
         }

@@ -15,6 +15,7 @@ use crate::{
         types::{Anchor, Artifact, ClosingReport, DaCertificate, ViewProof, VoteBody},
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig},
     },
+    types::Attributable as _,
     wots_c::{Error, Gate, Mailbox, Preflight, References},
 };
 use commonware_codec::{Decode, Error as CodecError};
@@ -159,18 +160,24 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         let gated = Planes {
             data: (
                 planes.data.0,
-                mailbox.gate(planes.data.1, move |bytes| {
+                mailbox.gate(planes.data.1, move |sender, bytes| {
                     let m = Envelope::<DataMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
                         bytes,
                         &envelope(sizes.max_data_frame_bytes()),
                     )
                     .map_err(|_| Error::Invalid)?;
-                    data.references::<H>(&m.into_payload().into_artifact())
+                    let message = m.into_payload();
+                    if let DataMessage::DaVote(vote) = &message
+                        && data.participants().get(usize::from(vote.signer())) != Some(sender)
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    data.references::<H>(&message.into_artifact())
                 }),
             ),
             consensus: (
                 planes.consensus.0,
-                mailbox.gate(planes.consensus.1, move |bytes| {
+                mailbox.gate(planes.consensus.1, move |_, bytes| {
                     let m = Envelope::<ConsensusMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
                         bytes,
                         &envelope(sizes.max_consensus_frame_bytes()),
@@ -185,7 +192,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             ),
             certificates: (
                 planes.certificates.0,
-                mailbox.gate(planes.certificates.1, move |bytes| {
+                mailbox.gate(planes.certificates.1, move |_, bytes| {
                     let m = Envelope::<CertificateMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
                         bytes,
                         &envelope(sizes.max_certificate_frame_bytes()),

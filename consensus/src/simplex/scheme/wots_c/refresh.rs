@@ -71,10 +71,10 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
         mailbox: &Mailbox<P, E, V>,
         receiver: R,
     ) -> Gate<R, E, V> {
-        let epoch = mailbox.catalog().epoch;
-        mailbox.gate(receiver, move |bytes| {
+        let catalog = mailbox.catalog().clone();
+        mailbox.gate(receiver, move |sender, bytes| {
             let vote = Ballot::<Self, D>::decode(bytes).map_err(|_| Error::Invalid)?;
-            if vote.epoch() != epoch {
+            if vote.epoch() != catalog.epoch {
                 return Err(Error::Invalid);
             }
             let mut refs = References::default();
@@ -83,6 +83,10 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
                 Ballot::Nullify(v) => &v.attestation,
                 Ballot::Finalize(v) => &v.attestation,
             };
+            // Let the batcher attribute a spoofed vote before fetching any roots.
+            if catalog.members.get(usize::from(attestation.signer)) != Some(sender) {
+                return Err(Error::Invalid);
+            }
             refs.attestation(attestation)?;
             Ok(refs)
         })
@@ -95,7 +99,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
         receiver: R,
     ) -> Gate<R, E, V> {
         let catalog = mailbox.catalog().clone();
-        mailbox.gate(receiver, move |bytes| {
+        mailbox.gate(receiver, move |_, bytes| {
             let certificate = Certificate::<Self, D>::decode_cfg(bytes, &catalog.members.len())
                 .map_err(|_| Error::Invalid)?;
             Self::references(&certificate, catalog.epoch)
