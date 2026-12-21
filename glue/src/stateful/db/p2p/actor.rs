@@ -94,7 +94,8 @@ where
 ///
 /// A custom snapshot source must convert its errors to [`ServeError`]. Use
 /// [`ServeError::MissingSource`] for an unavailable source and preserve database errors in
-/// [`ServeError::Database`].
+/// [`ServeError::Database`]. A source can report pruned history with
+/// [`QmdbError::OperationPruned`] or [`QmdbError::HistoricalFloorPruned`].
 ///
 /// See the [module docs](super) for the fetch and serve contract.
 pub struct Actor<E, N, D, B, F, S, M>
@@ -379,7 +380,9 @@ where
                 Err(
                     ServeError::MissingSource
                     | ServeError::Database(
-                        QmdbError::NotCommitBoundary(_)
+                        QmdbError::OperationPruned(_)
+                        | QmdbError::HistoricalFloorPruned(_)
+                        | QmdbError::NotCommitBoundary(_)
                         | QmdbError::Journal(JournalError::ItemPruned(_))
                         | QmdbError::Merkle(
                             MerkleError::ElementPruned(_) | MerkleError::RangeOutOfBounds(_),
@@ -2037,6 +2040,25 @@ mod tests {
         async fn serve(&self, _: Request<Self::Family>) -> sync::source::Result<Self> {
             Err((self.0)())
         }
+    }
+
+    #[rstest::rstest]
+    #[case::operation(|| QmdbError::OperationPruned(Location::new(0)))]
+    #[case::floor(|| QmdbError::HistoricalFloorPruned(Location::new(2)))]
+    fn pruned_snapshot_request_is_declined(#[case] error: fn() -> QmdbError<mmr::Family>) {
+        deterministic::Runner::default().start(|context| async move {
+            // The source reports pruning at the database level.
+            let (mut publisher, subscriber) = Publisher::new(&context.child("publication"));
+            publisher.publish(Height::zero(), Arc::new(FailedSnapshot(error)));
+            let (mut actor, _mailbox) =
+                Actor::new(context.child("actor"), test_config(), subscriber);
+
+            // The serve completes normally without sending a proof.
+            let (sender, receiver) = oneshot::channel();
+            actor.handle_produce(test_request_at(Location::new(2)), sender);
+            actor.serves.next_completed().await.unwrap();
+            assert!(receiver.await.is_err());
+        });
     }
 
     #[rstest::rstest]
