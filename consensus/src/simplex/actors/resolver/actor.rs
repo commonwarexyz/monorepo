@@ -580,6 +580,18 @@ mod tests {
     };
     use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc, time::SystemTime};
 
+    commonware_macros::stability_scope!(ALPHA {
+        use crate::{
+            multimmit::mocks::cluster::BOUNDED_QUOTA,
+            simplex::types::{Nullification, Nullify},
+            wots_c::{
+                Protocol,
+                tests::cold::{self, Simplex},
+            },
+        };
+        use commonware_cryptography::certificate::Scheme as _;
+    });
+
     const NAMESPACE: &[u8] = b"resolver-actor";
     const EPOCH: Epoch = Epoch::new(9);
     const TERM_LENGTH: TermLength = TermLength::new(NZU32!(5));
@@ -1419,6 +1431,71 @@ mod tests {
     async fn receive(receiver: &mut simulated::Receiver<PublicKey>) -> Wire {
         let (_, bytes) = receiver.recv().await.unwrap();
         Wire::decode_cfg(bytes, &()).unwrap()
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[test]
+    fn cold_nullification_fetch_repairs_before_verification() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut ctx| async move {
+            let cold::Peers {
+                network,
+                source,
+                observer,
+                session,
+                reader,
+            } = cold::setup(ctx.child("forests"), Protocol::Simplex).await;
+            let epoch = reader.catalog().epoch;
+            let view = View::new(1);
+            let signer = Simplex::signer(session).unwrap();
+            assert!(signer.signing_ready().await);
+            let vote = Nullify::sign::<Sha256Digest>(&signer, Round::new(epoch, view)).unwrap();
+            let proof = Certificate::<Simplex, Sha256Digest>::Nullification(
+                Nullification::from_owned_nullifies(&signer, non_empty![vote], &Sequential)
+                    .unwrap(),
+            );
+            let verifier = Simplex::verifier(reader.catalog().clone()).unwrap();
+            assert!(!proof.verify(&mut ctx, &verifier, &Sequential));
+
+            let control = network.control(observer.clone());
+            let (tx, rx) = control.register(1, BOUNDED_QUOTA).await.unwrap();
+            let (mut peer, mut requests) = network
+                .control(source.clone())
+                .register(1, BOUNDED_QUOTA)
+                .await
+                .unwrap();
+            let (mut actor, mut inbox) = Actor::<_, _, _, Sha256Digest, _>::new(
+                ctx.child("resolver"),
+                Config {
+                    scheme: verifier.clone(),
+                    blocker: control,
+                    strategy: Sequential,
+                    epoch,
+                    mailbox_size: NZUsize!(8),
+                    fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                    fetch_retry_delay: Duration::from_millis(50),
+                    term_length: TermLength::ONE,
+                },
+            );
+            actor.preflight = Some(Simplex::resolver::<Sha256Digest>(
+                &reader,
+                actor.term_length(),
+            ));
+            let (voter, mut delivered) = mailbox::new(ctx.child("voter"), NZUsize!(2));
+            actor.start(voter::Mailbox::new(voter), tx, rx);
+            inbox.resolve(view.next(), view, Kind::Nullification, Some(source));
+            let fetch = receive(&mut requests).await;
+            assert_eq!(fetch.payload, Payload::Request(view.into()));
+            let response = Wire {
+                id: fetch.id,
+                payload: Payload::Response(proof.encode()),
+            };
+            peer.send(Recipients::One(observer), response.encode(), true);
+            assert!(matches!(delivered.recv().await,
+                Some(voter::Message::Verified { certificate, .. }) if certificate == proof
+            ));
+            assert!(proof.verify(&mut ctx, &verifier, &Sequential));
+            assert!(network.blocked().await.unwrap().is_empty());
+        });
     }
 
     /// A peer reading a cold section must leave incoming repair and other peers free to progress.

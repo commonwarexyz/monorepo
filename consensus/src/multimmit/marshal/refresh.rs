@@ -157,3 +157,91 @@ impl<H: Hasher, S: Suite, P: PublicKey, E: EpochConfig, V: Variant>
         self.proof_preflight(&self.next, mailbox, |(_, witness)| witness)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        multimmit::{
+            epoch::fixtures::{leader_for, quorum_for},
+            types::{ClosingReport, PaymentReport, ReportBase, TipRecord, genesis_history},
+        },
+        wots_c::{
+            RepairStatus,
+            tests::cold::{self, Multimmit},
+        },
+    };
+    use commonware_codec::Encode;
+    use commonware_cryptography::Sha256;
+    use commonware_parallel::Sequential;
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+    use std::time::Duration;
+
+    #[test]
+    fn historical_closing_proof_repairs_the_embedded_payment_certificate() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut ctx| async move {
+            let cold::Payment {
+                protocol,
+                signer,
+                verifier,
+                certificate,
+                source,
+                reader,
+                ..
+            } = cold::payment(ctx.child("forests")).await;
+            let report =
+                PaymentReport::new(ReportBase::Certified(certificate.clone()), vec![], 0).unwrap();
+            let reports = ClosingReport::new(vec![report]).encode();
+            // A separate generation for the closing vote prevents it from
+            // incidentally satisfying the embedded receipt's dependency.
+            drop(
+                Multimmit::reserve(&signer, cold::SLOTS, false)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            let reserved = Multimmit::reserve(&signer, 1, true).await.unwrap().unwrap();
+            let lqc = quorum_for(&[reserved], &signer, leader_for(&protocol, 5), &[reports]);
+            let refs = verifier
+                .references::<Sha256>(&Artifact::Lqc(lqc.clone()))
+                .unwrap();
+            assert_eq!(refs.iter().len(), 2);
+            assert!(
+                refs.iter()
+                    .all(|(issuer, id)| !reader.catalog().contains(issuer, id))
+            );
+            let genesis = protocol.genesis();
+            let record =
+                TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
+                    .unwrap();
+            let proof = Proof {
+                lqc: Arc::new(lqc),
+                record: Arc::new(record),
+            };
+            let key = Key::Proofs { after: None };
+            let check = verifier.marshal_preflight::<Sha256>(&reader).unwrap();
+            let wrong = Proof {
+                lqc: proof.lqc.clone(),
+                record: Arc::new(
+                    TipRecord::at_tips(
+                        proof.record.commitment::<Sha256>(),
+                        genesis.tips().to_vec(),
+                    )
+                    .unwrap(),
+                ),
+            };
+            assert!(check(&source, &key, &wrong.encode()).is_none());
+            let bytes = proof.encode();
+            let Some(RepairCheck::Pending(repair)) = check(&source, &key, &bytes) else {
+                panic!("both signing forests must be cold");
+            };
+            assert_eq!(repair.await, RepairStatus::Ready);
+            assert!(verifier.verify_receipt(&mut ctx, &certificate, &Sequential));
+            assert_eq!(
+                verifier.verify_standalone_lqc::<Sha256>(&mut ctx, &proof.lqc, &Sequential),
+                Some(proof.lqc.id::<Sha256>())
+            );
+            assert!(check(&source, &key, &bytes).is_none());
+        });
+    }
+}

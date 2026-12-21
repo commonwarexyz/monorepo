@@ -9,16 +9,18 @@ use super::{
 use crate::{
     Epochable as _,
     multimmit::{
+        Planes,
         actors::voter::{Inbox, Mailbox as VoterMailbox, Message as VoterMessage},
         machine::{CertificateJob, Generation, ResolutionJob, ViewRequirement},
         mocks::{
             Committee, FnDsa, Mock, RecordingBlocker,
-            cluster::{QUOTA, link_all, start_network},
+            cluster::{BOUNDED_QUOTA, QUOTA, link_all, start_network},
         },
         testing::{SpanRecorder, expect_before, expect_within, metric_total},
         types::{ChainId, DaCertificate, TransactionBlockHeader, ViewProof},
     },
     types::{Epoch, Height, Round, View},
+    wots_c::tests::cold,
 };
 use bytes::{Bytes, BytesMut};
 use commonware_actor::{
@@ -1276,5 +1278,78 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
 
         task.abort();
         let _ = task.await;
+    });
+}
+
+#[test]
+fn cold_da_certificate_repairs_before_delivery_to_the_voter() {
+    Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let cold::Payment {
+            verifier,
+            certificate,
+            network,
+            source,
+            observer,
+            reader,
+            ..
+        } = cold::payment(context.child("forests")).await;
+        let control = network.control(observer.clone());
+        let planes = Planes {
+            data: control.register(1, BOUNDED_QUOTA).await.unwrap(),
+            consensus: control.register(2, BOUNDED_QUOTA).await.unwrap(),
+            certificates: control.register(3, BOUNDED_QUOTA).await.unwrap(),
+            resolver: control.register(4, BOUNDED_QUOTA).await.unwrap(),
+        };
+        let (planes, check) = verifier.with_refresh::<Sha256, _, _>(&reader, planes);
+        let (mut peer, mut requests) = network
+            .control(source)
+            .register(4, BOUNDED_QUOTA)
+            .await
+            .unwrap();
+        let (mut actor, mailbox) = Actor::<_, Sha256, _, _, _, _>::new(
+            context.child("resolver"),
+            Config {
+                scheme: verifier.clone(),
+                blocker: control,
+                strategy: Sequential,
+                fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                mailbox_size: NonZeroUsize::new(8).unwrap(),
+            },
+        );
+        actor.preflight = Some(check);
+        let voter_context = context.child("voter");
+        let (voter, mut inbox) = VoterMailbox::<Ed25519PublicKey, _, _>::new(
+            &voter_context,
+            &context,
+            NonZeroUsize::new(8).unwrap(),
+        );
+        actor.start(voter.into_endpoints().resolutions, planes.resolver);
+        let chain = certificate.header().chain();
+        let after = Height::zero();
+        let job = CertificateJob::issue(1, Generation::new(0), chain, after);
+        assert!(
+            mailbox
+                .resolve_certificate(CertificateRequest {
+                    root: Span::none(),
+                    span: Span::none(),
+                    job,
+                })
+                .accepted()
+        );
+        let (_, request) = requests.recv().await.unwrap();
+        let key = ResolverKey::Certificate { chain, after };
+        peer.send(
+            Recipients::One(observer),
+            resolver_value_response(request, key, certificate.encode()),
+            true,
+        );
+        let Some(VoterMessage::Certificate { completion, .. }) = inbox.resolutions.recv().await
+        else {
+            panic!("expected the requested certificate");
+        };
+        assert_eq!(completion.job(), job);
+        assert_eq!(completion.certificate(), &certificate);
+        assert!(verifier.verify_receipt(&mut context, completion.certificate(), &Sequential));
+        assert!(network.blocked().await.unwrap().is_empty());
     });
 }

@@ -35,7 +35,7 @@ struct Proof<V: Variant> {
     forest: ForestId,
 }
 
-fn protocol<V: Variant>(epoch: u64, payments: bool) -> EpochProtocol<Digest> {
+pub(super) fn protocol<V: Variant>(epoch: u64, payments: bool) -> EpochProtocol<Digest> {
     let base = keys::test_config(
         epoch,
         NS,

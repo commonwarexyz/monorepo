@@ -1,4 +1,5 @@
 mod boundary;
+pub(crate) mod cold;
 
 use super::*;
 use crate::{
@@ -26,7 +27,7 @@ use crate::{
 use commonware_codec::{DecodeExt, Encode, FixedSize};
 use commonware_cryptography::{
     Sha256, Signer as _,
-    certificate::{Bundler as _, Claim, Roster as _, Scheme as _, Term},
+    certificate::{Bundler as _, Claim, Roster as _, Scheme as _, Signers, Term, Verifier as _},
     ed25519,
     sha256::Digest,
 };
@@ -34,18 +35,20 @@ use commonware_cryptography_wots_c::{
     WotsCBlake3_256, WotsCBlake3W256, WotsCSha256W256Balanced, WotsCSha256W512,
     consensus::{Epoch2p4Roots2, Epoch2p17Roots64, Epoch2p23Roots16384},
 };
+use commonware_macros::select;
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
 use commonware_resolver::{Consumer as _, Delivery, Outcome};
 use commonware_runtime::{
-    Clock as _, Runner as _, Supervisor as _,
+    Clock as _, Quota, Runner as _, Supervisor as _,
     buffer::paged::{self, CacheRef},
     deterministic,
 };
 use commonware_utils::{
-    NZDuration, NZU64, NZUsize, Participant, TestRng, channel::oneshot, non_empty, non_empty_vec,
-    ordered::Set,
+    NZDuration, NZU32, NZU64, NZUsize, Participant, TestRng, channel::oneshot, non_empty,
+    non_empty_vec, ordered::Set,
 };
+use futures::FutureExt as _;
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -206,11 +209,7 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
                 Digest([4; 32]),
             ),
             certificate: Certificate {
-                signers: commonware_cryptography::certificate::Signers::new(
-                    1,
-                    [Participant::new(0)],
-                )
-                .unwrap(),
+                signers: Signers::new(1, [Participant::new(0)]).unwrap(),
                 signatures: vec![signature.clone()],
             },
         }
@@ -511,13 +510,13 @@ fn crash_discards_unpublished_and_unissued_keys_in_the_synced_range() {
         drop(Nullify::<S>::sign::<Digest>(&signer, round(2)).unwrap());
         (registration, vote)
     });
-    deterministic::Runner::from(checkpoint).start(|ctx| async move {
+    deterministic::Runner::from(checkpoint).start(|mut ctx| async move {
         let catalog =
             Catalog::new(Protocol::Simplex, NS, EPOCH, vec![(id(0), registration)]).unwrap();
         let (actor, _) = Actor::open(ctx.child("reopen"), config("crash"), catalog, Sequential)
             .await
             .unwrap();
-        let (_actor, session) = actor.signer(Authority::from_seed(95), None).await.unwrap();
+        let (actor, session) = actor.signer(Authority::from_seed(95), None).await.unwrap();
         let signer = S::signer(session).unwrap();
         assert_eq!(
             signer.recover_signature(vote.attestation.signature.get().unwrap()),
@@ -528,6 +527,28 @@ fn crash_discards_unpublished_and_unissued_keys_in_the_synced_range() {
         assert_eq!(signature.vote.slot, 4);
         signature.vote.slot = 7;
         assert!(signer.recover_signature(&signature).is_none());
+
+        // Resume built just the first eight-leaf subtree. Exhaust it before
+        // starting the worker, then require a wakeup and usable rebuilt paths.
+        for slot in 5..8 {
+            let vote = Nullify::<S>::sign::<Digest>(&signer, round(slot)).unwrap();
+            assert_eq!(
+                vote.attestation.signature.get().unwrap().vote.slot,
+                slot as u32
+            );
+        }
+        let mut ready = std::pin::pin!(signer.signing_ready());
+        assert!(futures::poll!(&mut ready).is_pending());
+        actor.start_local();
+        assert!(ready.await);
+        for slot in 8..13 {
+            assert!(signer.signing_ready().await);
+            let vote = Nullify::<S>::sign::<Digest>(&signer, round(slot)).unwrap();
+            let sig = vote.attestation.signature.get().unwrap();
+            assert_eq!(sig.forest, signature.forest);
+            assert_eq!(sig.vote.slot, slot as u32);
+            assert!(vote.verify::<_, Digest>(&mut ctx, &signer, &Sequential));
+        }
     });
 }
 
@@ -564,9 +585,9 @@ struct Committee {
     keys: Vec<(Authority, Initial<E>)>,
 }
 
-fn committee(protocol: Protocol) -> Committee {
+fn committee(protocol: Protocol, size: u64) -> Committee {
     let mut rng = TestRng::new(57);
-    let mut peers = vec![id(1), id(2)];
+    let mut peers: Vec<_> = (1..=size).map(id).collect();
     peers.sort();
     let mut roster = Vec::new();
     let mut keys = Vec::new();
@@ -584,13 +605,80 @@ fn committee(protocol: Protocol) -> Committee {
 }
 
 #[test]
+fn malformed_certificates_do_not_shift_batch_verdicts() {
+    runner().start(|mut ctx| async move {
+        let Committee { roster, keys, .. } = committee(Protocol::Simplex, 4);
+        let catalog = || Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let verifier = S::verifier(catalog()).unwrap();
+        let mut attestations = Vec::new();
+        for (i, (key, initial)) in keys.into_iter().take(3).enumerate() {
+            let (actor, _) = Actor::open(
+                ctx.child("issuer").with_attribute("index", i),
+                config(&format!("issuer_{i}")),
+                catalog(),
+                Sequential,
+            )
+            .await
+            .unwrap();
+            let (_actor, session) = actor.signer(key, Some(initial)).await.unwrap();
+            let signer = S::signer(session).unwrap();
+            attestations.push(
+                Nullify::<S>::sign::<Digest>(&signer, round(1))
+                    .unwrap()
+                    .attestation,
+            );
+        }
+        let valid = verifier
+            .assemble(non_empty![@attestations.clone().into_iter()], &Sequential)
+            .unwrap();
+        let mut short = valid.clone();
+        short.signatures.pop();
+        let mut minority = short.clone();
+        minority.signers = Signers::new(4, [Participant::new(0), Participant::new(1)]).unwrap();
+        let mut wrong_owner = valid.clone();
+        // Fail after staging the first two signatures of this certificate.
+        wrong_owner.signatures[2] = valid.signatures[0].clone();
+        let subject = || Subject::Nullify { round: round(1) };
+        let batch = [
+            (subject(), &valid),
+            (subject(), &short),
+            (subject(), &minority),
+            (subject(), &wrong_owner),
+            (Subject::Nullify { round: round(2) }, &valid),
+            (subject(), &valid),
+        ];
+        let results = verifier.verify_certificates::<_, Digest>(&mut ctx, &batch, &Sequential);
+        assert_eq!(results, [true, false, false, false, false, true]);
+        for ((subject, cert), result) in batch.into_iter().zip(results) {
+            assert_eq!(
+                verifier.verify_certificate::<_, Digest>(&mut ctx, subject, cert, &Sequential),
+                result
+            );
+        }
+        let mut bad = attestations[1].clone();
+        bad.signature = attestations[0].signature.clone();
+        let result = verifier.verify_attestations::<_, Digest, _>(
+            &mut ctx,
+            subject(),
+            [attestations[0].clone(), bad, attestations[2].clone()],
+            &Sequential,
+        );
+        assert_eq!(result.invalid, [Participant::new(1)]);
+        assert_eq!(
+            result.verified,
+            [attestations[0].clone(), attestations[2].clone()]
+        );
+    });
+}
+
+#[test]
 fn live_multimmit_finalizes_across_refresh_without_announcements() {
     runner().start(|ctx| async move {
         let Committee {
             peers,
             roster,
             keys,
-        } = committee(Protocol::Multimmit);
+        } = committee(Protocol::Multimmit, 2);
         let reader = id(3);
         let mut network = peers.clone();
         network.push(reader.clone());
@@ -755,25 +843,41 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
 
 #[test]
 fn live_simplex_finalizes_across_refresh() {
-    run_simplex(true);
+    run_simplex(SimplexStart::Ready);
+}
+
+#[test]
+fn simplex_reconsiders_votes_after_advancing_with_an_empty_lease() {
+    run_simplex(SimplexStart::Delayed);
 }
 
 #[test]
 #[should_panic(expected = "refreshable schemes require Engine::new_with_refresh")]
 fn simplex_refuses_ungated_refresh_signers() {
-    run_simplex(false);
+    run_simplex(SimplexStart::Ungated);
 }
 
-fn run_simplex(with_refresh: bool) {
+enum SimplexStart {
+    Ready,
+    Delayed,
+    Ungated,
+}
+
+fn run_simplex(start: SimplexStart) {
     runner().start(|ctx| async move {
+        // With four validators the other three can finalize while one waits for keys.
+        // At epoch 7 the round-robin leaders of views 1, 2 and 3 are members 0, 1 and 2.
+        const DELAYED_LEADER: usize = 2;
+        let delayed = matches!(start, SimplexStart::Delayed);
         let Committee {
             peers,
             roster,
             keys,
-        } = committee(Protocol::Simplex);
+        } = committee(Protocol::Simplex, if delayed { 4 } else { 2 });
         let oracle = start_network(&ctx, peers.clone(), 4 * 1024 * 1024).await;
         let relay = Arc::new(mocks::relay::Relay::<Digest, _>::new());
         let mut reporters = Vec::new();
+        let mut paused = None;
         for (i, (authority, initial)) in keys.into_iter().enumerate() {
             let node = ctx.child("validator").with_attribute("node", i);
             let control = oracle.control(peers[i].clone());
@@ -781,19 +885,20 @@ fn run_simplex(with_refresh: bool) {
             let (cs, cr) = control.register(1, BOUNDED_QUOTA).await.unwrap();
             let (rs, rr) = control.register(2, BOUNDED_QUOTA).await.unwrap();
             let catalog = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
-            let (actor, mailbox) = Actor::open(
-                node.child("refresh"),
-                config(&format!("simplex_keys_{i}")),
-                catalog,
-                Sequential,
-            )
-            .await
-            .unwrap();
+            let cfg = config(&format!("simplex_keys_{i}"));
+            let lease = cfg.lease.get();
+            let (actor, mailbox) = Actor::open(node.child("refresh"), cfg, catalog, Sequential)
+                .await
+                .unwrap();
             let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
-            actor.start(
-                control.register(3, BOUNDED_QUOTA).await.unwrap(),
-                control.clone(),
-            );
+            let network = control.register(3, BOUNDED_QUOTA).await.unwrap();
+            if delayed && i == DELAYED_LEADER {
+                drop(session.issuer.reserve(lease, true).await.unwrap());
+                assert!(session.issuer.take_one(true).unwrap().is_none());
+                paused = Some((actor, network, control.clone()));
+            } else {
+                actor.start(network, control.clone());
+            }
             let scheme = S::signer(session).unwrap();
             let elector = RoundRobin::<Sha256>::default();
             let reporter = mocks::reporter::Reporter::new(
@@ -845,7 +950,7 @@ fn run_simplex(with_refresh: bool) {
                 forward: consensus_simplex::ForwardPolicy::Disabled,
                 track_historical_votes: false,
             };
-            if !with_refresh {
+            if matches!(start, SimplexStart::Ungated) {
                 let _engine =
                     consensus_simplex::Engine::new(node.child("ungated"), engine_config());
                 return;
@@ -883,6 +988,37 @@ fn run_simplex(with_refresh: bool) {
             engine.start((vs, vr), (cs, cr), (rs, rr));
         }
         link_all(&oracle, &peers).await;
+        if let Some((actor, network, control)) = paused {
+            let reporter = &reporters[DELAYED_LEADER];
+            let leader = &peers[DELAYED_LEADER];
+            let view = View::new(3);
+            while !reporter.finalizations.lock().contains_key(&View::new(2)) {
+                ctx.sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(reporter.leaders.lock().get(&view), Some(leader));
+            // Let the application finish its proposal while the lease is empty.
+            // No peer can drive the next vote until this leader publishes it.
+            ctx.sleep(Duration::from_millis(100)).await;
+            assert!(!reporter.notarizes.lock().contains_key(&view));
+            let deadline = ctx.current() + Duration::from_millis(500);
+            actor.start(network, control);
+            while !reporter.finalizations.lock().contains_key(&view) {
+                assert!(
+                    ctx.current() < deadline,
+                    "refill must unblock the original view before timeout"
+                );
+                ctx.sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                reporter.notarizes.lock()[&view]
+                    .values()
+                    .any(|voters| voters.contains(leader))
+            );
+            // Reconsidering the older pending views must respect the new finality floor.
+            assert!(reporter.finalizes.lock().iter().all(|(v, proposals)| {
+                *v >= view || proposals.values().all(|voters| !voters.contains(leader))
+            }));
+        }
         for reporter in reporters {
             while reporter.finalizations.lock().len() < 12 {
                 ctx.sleep(Duration::from_millis(20)).await;
@@ -1088,6 +1224,104 @@ fn refresh_faults_are_attributed_to_the_signer_or_the_supplier() {
         assert!(!blocked.contains(&(reader, relay)));
         assert!(mail.catalog().contains(issuer, first.id()));
         assert!(mail.catalog().contains(issuer, second.id()));
+    });
+}
+
+#[test]
+fn withholding_suppliers_cannot_crowd_out_member_repairs() {
+    runner().start(|mut ctx| async move {
+        let [owner, reader, first, second] = [id(1), id(2), id(3), id(4)];
+        let peers = vec![owner.clone(), reader.clone(), first.clone(), second.clone()];
+        let network = start_network(&ctx, peers.clone(), 32768).await;
+        let key = Authority::from_seed(11);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(owner.clone(), initial.registration(&key))];
+        let catalog = || Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let mut cfg = config("receiver");
+        cfg.capacity = NZUsize!(4);
+        let retry = cfg.retry;
+        let (actor, mailbox) = Actor::open(ctx.child("receiver"), cfg, catalog(), Sequential)
+            .await
+            .unwrap();
+        let control = network.control(reader.clone());
+        actor.start(
+            control.register(0, BOUNDED_QUOTA).await.unwrap(),
+            control.clone(),
+        );
+        let (_, rx) = control
+            .register(1, Quota::per_second(NZU32!(1)))
+            .await
+            .unwrap();
+        let issuer = Participant::new(0);
+        let mut gate = mailbox.gate(rx, move |_, bytes| {
+            let mut refs = References::default();
+            refs.insert(issuer, ForestId::decode(bytes).unwrap());
+            Ok(refs)
+        });
+        assert_eq!(gate.capacity().get(), 4);
+        let (server, archive) =
+            Actor::open(ctx.child("server"), config("server"), catalog(), Sequential)
+                .await
+                .unwrap();
+        let control = network.control(owner.clone());
+        server.start(
+            control.register(0, BOUNDED_QUOTA).await.unwrap(),
+            control.clone(),
+        );
+        let (mut honest, _rx) = control.register(1, BOUNDED_QUOTA).await.unwrap();
+        let mut silent = Vec::new();
+        for peer in [first.clone(), second] {
+            let control = network.control(peer);
+            let (_, requests) = control.register(0, BOUNDED_QUOTA).await.unwrap();
+            let (sender, _) = control.register(1, BOUNDED_QUOTA).await.unwrap();
+            silent.push((sender, requests));
+        }
+        link_all(&network, &peers).await;
+
+        // Two withholding suppliers fill the four shared slots. Each tries
+        // to exceed its own share. Observe the actual GETs before proceeding.
+        for (i, (sender, _)) in silent.iter_mut().enumerate() {
+            for j in 0..3 {
+                sender.send(
+                    Recipients::One(reader.clone()),
+                    Digest([(3 * i + j) as u8; 32]).encode(),
+                    true,
+                );
+            }
+        }
+        select! {
+            result = gate.recv() => panic!("unexpected delivery: {result:?}"),
+            _ = ctx.sleep(retry / 2) => {},
+        }
+        for (_, requests) in &mut silent {
+            for _ in 0..2 {
+                assert_eq!(requests.recv().now_or_never().unwrap().unwrap().0, reader);
+            }
+            assert!(requests.recv().now_or_never().is_none());
+        }
+        assert!(matches!(
+            mailbox.ensure(first, issuer, Digest([9; 32])).await,
+            Err(Error::Busy)
+        ));
+
+        // The member must make progress repeatedly before any waiter times out.
+        let start = ctx.current();
+        for serial in 1..=3 {
+            let roots = Initial::<E>::generate(&mut ctx, &Sequential)
+                .registration(&key)
+                .roots;
+            let manifest =
+                Manifest::sign(&key, mailbox.catalog().commitment(), issuer, serial, roots);
+            let wanted = manifest.id();
+            archive.install(manifest).await.unwrap();
+            honest.send(Recipients::One(reader.clone()), wanted.encode(), true);
+            let (from, bytes) = gate.recv().await.unwrap();
+            assert_eq!(from, owner);
+            assert_eq!(ForestId::decode(bytes).unwrap(), wanted);
+            assert!(mailbox.catalog().contains(issuer, wanted));
+        }
+        assert!(ctx.current() < start + 2 * retry);
+        assert!(network.blocked().await.unwrap().is_empty());
     });
 }
 
