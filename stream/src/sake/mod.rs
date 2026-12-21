@@ -7,8 +7,8 @@
 //! # Protocol
 //!
 //! A [Suite] selects the public key type, KEM and transcript hasher. It also determines which key
-//! the peer must hold. In V0 and V1 ([Legacy]), the peer's name encodes that key. In [Version::V2],
-//! the suite carries the key and the name can be a label.
+//! the peer must hold. In V0 and V1 ([KeyedVersion]), the peer's name encodes that key.
+//! In [Version::V2], the suite carries the key and the name can be a label.
 //!
 //! The dialer sends its name in a cleartext prelude. Under [Version::V2] it also sends the scheme
 //! byte and the hashes of both public keys, dialer first.
@@ -23,7 +23,7 @@
 //! returns no suites. Under V2, it finds the dialer's key among the accepted suites with the
 //! claimed byte and its own key among the signers it holds, each by its hash, and refuses the
 //! dialer before reading the `Syn` if either is missing ([Sake]). It then checks the `Syn`
-//! once. When no scheme is claimed (legacy V0 or V1), it checks the accepted legacy suites
+//! once. When no scheme is claimed (V0 or V1), it checks the accepted keyed suites
 //! whose `Syn` size matches in order. Only the suite it answers under needs a configuration.
 //!
 //! The peers then exchange SAKE's `Syn`, `SynAck`, and `Ack`. The listener verifies the signed
@@ -67,7 +67,7 @@
 
 mod protocol;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
-pub use protocol::{Error, Identity, Keyed, Legacy, Named, Sake, Suite};
+pub use protocol::{Error, Identity, Keyed, KeyedVersion, Named, Sake, Suite};
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;

@@ -1,0 +1,55 @@
+[package]
+name = "commonware-multilog"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+version.workspace = true
+license.workspace = true
+description = "Order blocks from independent producers in a single log with Multimmit."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/multilog"
+
+[lints]
+workspace = true
+
+[features]
+# Order chains with zero proposal depth and zero extension bound first in each sweep.
+# Their producers can collect n - f data availability votes for a receipt.
+payments = []
+
+[dependencies]
+bytes.workspace = true
+clap = { workspace = true, features = ["derive"] }
+commonware-actor.workspace = true
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-broadcast.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography.workspace = true
+commonware-cryptography-fn-dsa.workspace = true
+commonware-deployer.workspace = true
+commonware-macros.workspace = true
+commonware-math.workspace = true
+commonware-p2p.workspace = true
+commonware-parallel.workspace = true
+commonware-resolver.workspace = true
+commonware-runtime = { workspace = true, features = ["mimalloc"] }
+commonware-storage.workspace = true
+commonware-stream.workspace = true
+commonware-utils.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+commonware-consensus = { workspace = true, features = ["mocks"] }
+
+[[bin]]
+name = "commonware-multilog"
+bench = false

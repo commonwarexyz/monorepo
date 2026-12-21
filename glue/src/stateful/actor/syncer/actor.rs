@@ -433,6 +433,81 @@ mod tests {
         });
     }
 
+    /// A selected floor can be pruned before marshal learns its round. State sync
+    /// must follow the processed block when marshal proves the selection stale.
+    #[test]
+    fn resolve_follows_processed_block_after_pruning_selected_floor() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            let prefix = "syncer-pruned-selection";
+            let fixture = scheme_mocks::fixture(&mut context, prefix.as_bytes(), 1);
+            let mut blocks = vec![TestBlock::new(0, 0)];
+            for height in 1..=6 {
+                blocks.push(TestBlock::child(blocks.last().unwrap(), height));
+            }
+            let selected = fixtures::finalization(&fixture, 1, blocks[1].digest());
+            let tip = fixtures::finalization(&fixture, 6, blocks[6].digest());
+
+            // Store block 1 only in the finalized archive. Process through 4 under
+            // the certificate at 6, leaving 5 and 6 unacknowledged.
+            let reporter = fixtures::FixtureReporter::new(false);
+            let first = fixtures::prunable_marshal_fixture_with_reporter(
+                context.child("first"),
+                prefix,
+                fixture.schemes[0].clone(),
+                Some(&blocks[1]),
+                None,
+                NZUsize!(7),
+                reporter.clone(),
+            )
+            .await;
+            let mut marshal = first.mailbox.clone();
+            for block in &blocks[2..] {
+                let round = Round::new(Epoch::zero(), View::new(block.height().get()));
+                assert!(marshal.verified(round, digested(block.clone())).await);
+            }
+            marshal.report(Activity::Finalization(tip));
+            for height in 0..=4 {
+                while reporter.pending_ack_heights().is_empty() {
+                    reschedule().await;
+                }
+                assert_eq!(reporter.acknowledge_next(), Some(Height::new(height)));
+            }
+            let processed = Some(Processed::Block(Height::new(4)));
+            while marshal.get_processed().await != processed {
+                reschedule().await;
+            }
+            marshal.prune(Height::new(4));
+            assert_eq!(marshal.get_processed().await, processed);
+            assert!(marshal.get_block(Height::new(1)).await.is_none());
+            first.abort().await;
+            drop(marshal);
+
+            // The startup snapshot predates the decision to discard the selection.
+            let resumed = fixtures::prunable_marshal_fixture(
+                context.child("resumed"),
+                prefix,
+                fixture.schemes[0].clone(),
+                None,
+                Some(selected.clone()),
+                NZUsize!(1),
+                false,
+            )
+            .await;
+            assert_eq!(resumed.floor.processed(), processed);
+            assert!(!resumed.floor.cutoff().covers(selected.round()));
+            let block = commonware_macros::select! {
+                block = resolve(&resumed.mailbox, resumed.floor, &selected) => {
+                    block.expect("marshal must confirm the processed block")
+                },
+                _ = context.sleep(Duration::from_secs(1)) => {
+                    panic!("state sync must resume without the pruned block")
+                },
+            };
+            assert_eq!(block.digest(), blocks[4].digest());
+            resumed.abort().await;
+        });
+    }
+
     /// Resuming state sync after a floor install resolves to the retained floor block only when
     /// it is the selected finalization.
     #[rstest::rstest]
@@ -784,8 +859,7 @@ mod tests {
         (stateful.start(), mailbox, snapshot_subscriber)
     }
 
-    /// A commitment subscription can deliver the floor before its flush ends.
-    /// Losing that flush must leave the floor available for a retry after a crash.
+    /// A floor whose flush is interrupted must leave the plan available for retry.
     #[test]
     fn interrupted_floor_keeps_state_sync_in_progress() {
         let prefix = "interrupted-floor";

@@ -246,9 +246,9 @@ fn main() {
         ));
 
         // Every validator is named by its Ed25519 key and connects under one suite.
-        let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
-            upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
-        let suite = legacy.suite(&());
+        let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+            upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+        let suite = keyed.suite(&());
         let upgrader = Timeout::new(upgrader, NZDuration!(Duration::from_secs(5)));
         loop {
             // Listen for connection

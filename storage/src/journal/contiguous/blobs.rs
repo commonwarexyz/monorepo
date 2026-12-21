@@ -21,8 +21,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
 };
 use commonware_utils::{futures::try_join_all, radix::Map};
-use futures::future;
-use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, future::Future, num::NonZeroUsize, ops::Range};
 use tracing::{debug, warn};
 
 /// Metrics for a journal's blobs.
@@ -524,18 +523,24 @@ impl<B: RBlob> Warm<B> {
         }
     }
 
-    /// Read every page the ranges cover that is not already cached or being read, one batched
-    /// read per blob (see [Expectation::warm]), recording each read.
-    pub(super) async fn run(self) {
+    /// Read the missing pages in one batch per blob (see [Expectation::warm]).
+    pub(super) async fn run(self) -> Result<(), RError> {
         let expectation = self.expectation;
         let reads = self
             .groups
-            .into_iter()
-            .map(|(blob, ranges)| async move { expectation.warm(&blob, &ranges).await });
-        for result in future::join_all(reads).await {
-            self.metrics.record(result);
-        }
+            .iter()
+            .map(|(blob, ranges)| expectation.warm(blob, ranges));
+        warm_all(&self.metrics, reads).await
     }
+}
+
+/// Record each completed read even if the caller drops the remaining work.
+pub(super) async fn warm_all(
+    metrics: &PrefetchMetrics,
+    reads: impl Iterator<Item = impl Future<Output = Result<usize, WarmError>>>,
+) -> Result<(), RError> {
+    try_join_all(reads.map(|read| async move { metrics.record(read.await) })).await?;
+    Ok(())
 }
 
 /// What a prefetch expects of the pages it warms until their first read.

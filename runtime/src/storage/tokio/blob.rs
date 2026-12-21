@@ -1733,6 +1733,17 @@ mod tests {
                 assert_eq!(bufs.coalesce().as_ref(), &data[offset..offset + len]);
             }
 
+            // A single nonempty range keeps its index and shares the aligned read buffer.
+            let reads = blob
+                .start_read_many(&[(0, 0), (1, BLOCK)], ReadOptions::DONT_CACHE)
+                .await
+                .await
+                .unwrap();
+            let bytes = reads[1].as_single().unwrap().as_ref();
+            assert_eq!(bytes, &data[1..=BLOCK]);
+            let physical = blob.data_offset as usize + 1;
+            assert_eq!(bytes.as_ptr().addr() % BLOCK, physical % BLOCK);
+
             // A range ending one byte past the end fails as read_at does.
             let result = blob
                 .read_many(&[(LEN as u64 - 100, 101)], ReadOptions::DONT_CACHE)
@@ -2100,6 +2111,18 @@ mod tests {
             let buf = read.as_single().unwrap();
             assert_eq!(buf.as_ref().as_ptr(), ptr, "{label}");
             assert_eq!(buf.as_ref(), expected, "{label}");
+
+            // A lone batched read must discard any prefix from the short direct file
+            // and return the complete range exactly once.
+            let mut reads = blob
+                .read_many(&[(OFFSET, BLOCK)], ReadOptions::DONT_CACHE)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let (index, read) = reads.pop().unwrap();
+            assert_eq!(index, 0);
+            assert_eq!(read.coalesce().as_ref(), expected, "{label}");
+            assert!(reads.is_empty());
 
             // The fallback left direct reads enabled, so a range the descriptor's file covers is
             // read directly.

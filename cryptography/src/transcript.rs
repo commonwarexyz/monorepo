@@ -245,11 +245,11 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(summary, resumed.summarize());
     /// ```
     pub fn resume(summary: Summary, version: Version) -> Self {
-        Self::derive(StartTag::Resume, summary, version)
+        Self::derive(StartTag::Resume, &summary, version)
     }
 
     /// Start at a packet boundary. The tag distinguishes resuming from forking the same summary.
-    fn derive(tag: StartTag, summary: Summary, version: Version) -> Self {
+    fn derive(tag: StartTag, summary: &Summary, version: Version) -> Self {
         Self {
             hasher: H::derive(tag as u8, &summary.hash),
             pending: 0,
@@ -318,6 +318,12 @@ impl<H: Hasher> Transcript<H> {
         self
     }
 
+    /// Wipe the parent summary before the fork absorbs its label.
+    #[inline(never)]
+    fn start_fork(&self) -> Self {
+        Self::derive(StartTag::Fork, &self.parent(), self.version)
+    }
+
     /// Start a branch from the current summary and commit `label` as its first packet.
     ///
     /// The label separates the branch's summaries and noise from other branches.
@@ -328,7 +334,7 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
     pub fn fork(&self, label: &'static [u8]) -> Self {
-        let mut out = Self::derive(StartTag::Fork, self.summarize(), self.version);
+        let mut out = self.start_fork();
         out.commit(label);
         out
     }
@@ -342,11 +348,12 @@ impl<H: Hasher> Transcript<H> {
         let length = self
             .version
             .encode_length(Widen::widen(label.len()), &mut buf);
-        H::noise(
-            StartTag::Noise as u8,
-            &self.summarize().hash,
-            [label, length],
-        )
+        H::noise(StartTag::Noise as u8, &self.parent().hash, [label, length])
+    }
+
+    /// Fork and noise can use the summary as key material. Wipe it even if the provider panics.
+    fn parent(&self) -> Zeroizing<Summary> {
+        Zeroizing::new(self.summarize())
     }
 
     /// Shuffle a slice deterministically, based on this transcript.
@@ -463,7 +470,7 @@ impl Summary {
 }
 
 /// A 32-byte commitment to a transcript. The protocol fixes the hasher and framing.
-#[derive(Debug, Clone, Copy, Eq, Hash, FixedArray)]
+#[derive(Debug, Clone, Copy, Eq, Hash, FixedArray, Zeroize)]
 #[allow(clippy::derived_hash_with_manual_eq)]
 pub struct Summary {
     hash: [u8; 32],
