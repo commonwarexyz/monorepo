@@ -1,6 +1,6 @@
 #![no_main]
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use blake3::{CHUNK_LEN, Hasher as RefBlake3};
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{
@@ -8,12 +8,16 @@ use commonware_cryptography::{
     blake3::{Blake3 as OurBlake3, Digest},
     fuzz::Plan,
 };
-use commonware_parallel::{Rayon, mocks::Explorer, rayon::ThreadPoolBuilder};
-use commonware_utils::{NZUsize, TestRng};
+use commonware_math::algebra::Random as _;
+use commonware_parallel::{Rayon, Sequential, mocks::Explorer, rayon::ThreadPoolBuilder};
+use commonware_utils::{FuzzRng, NZUsize, TestRng};
 use libfuzzer_sys::fuzz_target;
 use rand::Rng as _;
 use std::sync::LazyLock;
 use zeroize::Zeroize;
+
+/// Longest message `Digest::arbitrary` hashes.
+const MAX_ARBITRARY_MESSAGE: usize = 256;
 
 /// A four-worker explorer that takes every split a hasher offers it. It is built once and reused
 /// across invocations because starting a thread pool is expensive.
@@ -64,6 +68,14 @@ fn fuzz_basic_hashing(chunks: &[Vec<u8>]) {
     // The one-shot API should agree with streaming.
     let parts: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
     assert_eq!(OurBlake3::hash(&parts), our_result);
+
+    // Hashing the chunks as separate messages gives each one's reference digest, in order.
+    let expected: Vec<Digest> = chunks
+        .iter()
+        .map(|chunk| Digest::from(RefBlake3::new().update(chunk).finalize()))
+        .collect();
+    assert_eq!(OurBlake3::hash_many(chunks, &Sequential), expected);
+    assert_eq!(OurBlake3::hash_many(chunks, &*STRATEGY), expected);
 }
 
 fn fuzz_reset_functionality(chunks: &[Vec<u8>]) {
@@ -132,6 +144,43 @@ fn fuzz_digest_operations(data: &[u8]) {
     let mut mutable_digest = digest_from_hash;
     mutable_digest.zeroize();
     assert_eq!(mutable_digest.as_ref(), &[0u8; 32]);
+
+    // Digests order as their bytes do.
+    let other = OurBlake3::hash(&[hash_result.as_ref()]);
+    for (a, b) in [(hash_result, other), (other, hash_result), (other, other)] {
+        let expected = a.as_ref().cmp(b.as_ref());
+        assert_eq!(a.cmp(&b), expected);
+        assert_eq!(a.partial_cmp(&b), Some(expected));
+    }
+
+    // A random digest depends only on the generator's output.
+    assert_eq!(
+        Digest::random(FuzzRng::new(data.to_vec())),
+        Digest::random(FuzzRng::new(data.to_vec()))
+    );
+
+    // An arbitrary digest is the BLAKE3 of the message of at most `MAX_ARBITRARY_MESSAGE` bytes
+    // it reads after its length: drawing the same length and bytes from a second cursor and hashing them with the
+    // reference must give the same digest, leave the same bytes unread, and run out of input
+    // exactly when it does.
+    let mut model = Unstructured::new(data);
+    let expected = model
+        .int_in_range(0..=MAX_ARBITRARY_MESSAGE)
+        .and_then(|len| model.bytes(len))
+        .map(|message| *RefBlake3::new().update(message).finalize().as_bytes());
+    let mut u = Unstructured::new(data);
+    match (Digest::arbitrary(&mut u), expected) {
+        (Ok(drawn), Ok(expected)) => {
+            assert_eq!(
+                drawn.as_ref(),
+                &expected,
+                "{drawn} is not the message's digest"
+            );
+            assert_eq!(u.len(), model.len(), "the draw read another length");
+        }
+        (Err(arbitrary::Error::NotEnoughData), Err(arbitrary::Error::NotEnoughData)) => {}
+        (drawn, expected) => panic!("{} bytes drew {drawn:?}, expected {expected:?}", data.len()),
+    }
 }
 
 fn fuzz_encode_decode(data: &[u8]) {

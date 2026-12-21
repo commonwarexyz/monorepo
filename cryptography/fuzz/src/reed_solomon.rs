@@ -7,8 +7,8 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_cryptography::reed_solomon::{
-    Decoder,
-    engine::{Engine, GF_ORDER, GfElement, Naive, SHARD_CHUNK_BYTES, ShardsRefMut},
+    Decoder, Error, Plan,
+    engine::{DefaultEngine, Engine, GF_ORDER, GfElement, Naive, SHARD_CHUNK_BYTES, ShardsRefMut},
     rate::{DefaultRateDecoder, DefaultRateEncoder, RateDecoder, RateEncoder},
 };
 use commonware_utils::TestRng;
@@ -16,6 +16,17 @@ use rand::{RngExt as _, seq::SliceRandom};
 
 const MAX_SHARDS: usize = 256;
 const MAX_SHARD_BYTES: usize = 3 * SHARD_CHUNK_BYTES;
+
+/// The departures from the received indices a scenario's [`Plan`] may take, one per scenario,
+/// picked by the seed.
+const DEPARTURES: [Departure; 6] = [
+    Departure::None,
+    Departure::InvalidOriginal,
+    Departure::InvalidRecovery,
+    Departure::RepeatedOriginal,
+    Departure::RepeatedRecovery,
+    Departure::TooFew,
+];
 
 #[derive(Debug)]
 pub struct FuzzInput {
@@ -218,6 +229,23 @@ fn missing_indices(received: &[bool]) -> Vec<usize> {
         .collect()
 }
 
+/// Checks the default engine's `eval_poly` against [`Naive`] on the erasure indicator of
+/// `input`, laid out over the whole field. Decoders evaluate the whole field only when the
+/// shard positions span more than half of it, far past [`MAX_SHARDS`], so the driver calls it
+/// directly.
+fn check_default_eval_poly(input: &FuzzInput) {
+    let mut erasures = Box::new([0; GF_ORDER]);
+    let received = input
+        .original_received
+        .iter()
+        .chain(&input.recovery_received);
+    for (erasure, received) in erasures.iter_mut().zip(received) {
+        *erasure = GfElement::from(!received);
+    }
+    let truncated_size = input.original_count + input.recovery_count;
+    <Checked<DefaultEngine> as Engine>::eval_poly(&mut erasures, truncated_size);
+}
+
 fn encode<E: Engine>(engine: E, input: &FuzzInput, original: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut encoder = DefaultRateEncoder::new(
         input.original_count,
@@ -310,6 +338,129 @@ fn decode_default(
     })
 }
 
+/// A departure of a [`Plan`]'s indices from the received shards.
+#[derive(Clone, Copy)]
+enum Departure {
+    None,
+    InvalidOriginal,
+    InvalidRecovery,
+    RepeatedOriginal,
+    RepeatedRecovery,
+    TooFew,
+}
+
+impl Departure {
+    /// Picks one of [`DEPARTURES`] from the seed. The seed also places the erasures, but a
+    /// scenario takes a single departure, and every departure applies to every placement.
+    fn from_seed(seed: u64) -> Self {
+        DEPARTURES[(seed % DEPARTURES.len() as u64) as usize]
+    }
+}
+
+/// Builds a [`Plan`] from the received indices after the departure the seed picks. A plan of the
+/// received indices must restore what ordinary decoding restored. Otherwise [`Plan::new`] must
+/// return the documented error: an index at or past its count is invalid, an index given twice
+/// is a duplicate, and fewer indices than originals are not enough shards. The departure is
+/// appended after the received indices, which hold no error, so it is the first error found.
+fn check_plan(
+    input: &FuzzInput,
+    original: &[Vec<u8>],
+    recovery: &[Vec<u8>],
+    restored: &Option<Restored>,
+) {
+    let (original_count, recovery_count) = (input.original_count, input.recovery_count);
+    let mut originals = received_indices(&input.original_received);
+    let mut recoveries = received_indices(&input.recovery_received);
+    // How far past its count an invalid index lands.
+    let past = usize::from(input.seed.to_be_bytes()[0]);
+    let departure = Departure::from_seed(input.seed);
+    let expected = match departure {
+        Departure::None => None,
+        Departure::InvalidOriginal => {
+            let index = original_count + past;
+            originals.push(index);
+            Some(Error::InvalidOriginalShardIndex {
+                original_count,
+                index,
+            })
+        }
+        Departure::InvalidRecovery => {
+            let index = recovery_count + past;
+            recoveries.push(index);
+            Some(Error::InvalidRecoveryShardIndex {
+                recovery_count,
+                index,
+            })
+        }
+        // A scenario receives at least one shard, so when one kind is absent the other repeats.
+        Departure::RepeatedOriginal | Departure::RepeatedRecovery => {
+            let prefer_original = matches!(departure, Departure::RepeatedOriginal);
+            if !originals.is_empty() && (prefer_original || recoveries.is_empty()) {
+                let index = originals[0];
+                originals.push(index);
+                Some(Error::DuplicateOriginalShardIndex { index })
+            } else {
+                let index = recoveries[0];
+                recoveries.push(index);
+                Some(Error::DuplicateRecoveryShardIndex { index })
+            }
+        }
+        Departure::TooFew => {
+            if originals.len() == original_count {
+                originals.pop();
+                recoveries.clear();
+            } else {
+                recoveries.truncate(original_count - originals.len() - 1);
+            }
+            Some(Error::NotEnoughShards {
+                original_count,
+                original_received_count: originals.len(),
+                recovery_received_count: recoveries.len(),
+            })
+        }
+    };
+
+    let plan = Plan::new(
+        original_count,
+        recovery_count,
+        originals.iter().copied(),
+        recoveries.iter().copied(),
+    );
+    match (expected, plan) {
+        (None, Ok(plan)) => {
+            let mut decoder =
+                Decoder::new(original_count, recovery_count, input.shard_bytes).unwrap();
+            for (index, shard) in received(&input.original_received, original) {
+                decoder.add_original_shard(index, shard).unwrap();
+            }
+            for (index, shard) in received(&input.recovery_received, recovery) {
+                decoder.add_recovery_shard(index, shard).unwrap();
+            }
+            let planned = decoder
+                .decode_with_plan(&plan)
+                .unwrap()
+                .map(|result| result.original_iter().map(owned).collect::<Restored>());
+            assert_eq!(
+                &planned, restored,
+                "decoding with a plan restored other shards"
+            );
+        }
+        (Some(expected), Err(err)) => assert_eq!(err, expected),
+        (expected, plan) => panic!(
+            "a plan of originals {originals:?} and recoveries {recoveries:?} returned {:?}, expected {expected:?}",
+            plan.err()
+        ),
+    }
+}
+
+fn received_indices(mask: &[bool]) -> Vec<usize> {
+    mask.iter()
+        .enumerate()
+        .filter(|(_, received)| **received)
+        .map(|(index, _)| index)
+        .collect()
+}
+
 fn assert_restored(restored: &Restored, missing: &[usize], truth: &[Vec<u8>], kind: &str) {
     let indices = restored.iter().map(|(index, _)| *index).collect::<Vec<_>>();
     assert_eq!(indices, missing, "restored {kind} indices are wrong");
@@ -323,6 +474,8 @@ fn assert_restored(restored: &Restored, missing: &[usize], truth: &[Vec<u8>], ki
 
 /// Encodes and decodes `input` through `E` with every engine operation checked against
 /// [`Naive`], then asserts the restored shards match the data that was encoded.
+/// With `compute_recovery`, the default engine must also encode the same recovery shards,
+/// restore the same shards and agree with [`Naive`] on `eval_poly`.
 pub fn fuzz<E: Engine + Default>(input: FuzzInput) {
     let original = original_shards(&input);
 
@@ -334,8 +487,15 @@ pub fn fuzz<E: Engine + Default>(input: FuzzInput) {
         Some(restored) => assert_restored(restored, &missing_original, &original, "original"),
         None => assert!(missing_original.is_empty()),
     }
+    check_plan(&input, &original, &recovery, &restored);
 
     if input.compute_recovery {
+        assert_eq!(
+            encode(Checked::<DefaultEngine>::default(), &input, &original),
+            recovery,
+            "default engine recovery shards differ"
+        );
+        check_default_eval_poly(&input);
         let (restored_original, restored_recovery) =
             decode_default(&input, &original, &recovery).unzip();
         assert_eq!(

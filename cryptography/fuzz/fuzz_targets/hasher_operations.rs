@@ -9,8 +9,9 @@
 //! - a layout a hasher reports, and one `strided::layout` builds, follows the layout rules;
 //! - a digest encodes as its bytes, decodes back, orders and compares as its bytes, formats as
 //!   their lowercase hex, and zeroizes to the empty digest;
-//! - a digested value carries the digest of its contents, compares by it, and encodes as its
-//!   contents;
+//! - a digested value carries the digest of its contents, compares by it, encodes as its
+//!   contents through every writer, and debug-prints both; an arbitrary one pairs the contents
+//!   drawn from the same bytes with their digest;
 //! - hashing many messages through a byte-array kernel returns one digest per message, in order.
 
 use arbitrary::{Arbitrary, Unstructured};
@@ -21,6 +22,7 @@ use commonware_cryptography::{
 };
 use commonware_math::algebra::Random;
 use commonware_parallel::{Sequential, Strategy as _};
+use commonware_runtime::iobuf::EncodeExt as _;
 use commonware_utils::{FuzzRng, sync::Mutex};
 use core::num::NonZeroUsize;
 use libfuzzer_sys::fuzz_target;
@@ -334,7 +336,7 @@ where
 }
 
 /// Bytes whose digest is their SHA-256 hash.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Arbitrary, Clone, Debug, PartialEq, Eq)]
 struct Message(Vec<u8>);
 
 impl Digestible for Message {
@@ -381,6 +383,38 @@ fn check_digested(message: Vec<u8>, other: Vec<u8>) {
     let shared = Arc::new(message.clone());
     assert_eq!(shared.digest(), digest);
     assert_eq!(shared.digest_across(&Sequential), digest);
+
+    // Writers that may append chunks see the contents' encoding and inline size.
+    assert_eq!(computed.encode_inline_size(), message.encode_inline_size());
+    assert_eq!(
+        computed.encode_iobufs().coalesce().as_ref(),
+        message.encode().as_ref()
+    );
+
+    let debug = format!("{computed:?}");
+    assert!(
+        debug.contains(&format!("{digest:?}")),
+        "{debug} omits the digest"
+    );
+    assert!(
+        debug.contains(&format!("{message:?}")),
+        "{debug} omits the value"
+    );
+
+    // An arbitrary digested value holds the contents drawn from the same bytes, with their digest.
+    let mut u = Unstructured::new(&other.0);
+    let mut model = Unstructured::new(&other.0);
+    match (
+        Digested::<Message>::arbitrary(&mut u),
+        Message::arbitrary(&mut model),
+    ) {
+        (Ok(drawn), Ok(expected)) => {
+            assert_eq!(drawn.digest(), expected.digest());
+            assert_eq!(drawn.inner(), &expected);
+            assert_eq!(u.len(), model.len());
+        }
+        (drawn, expected) => assert_eq!(drawn.err(), expected.err()),
+    }
 
     let inner: Arc<Message> = computed.into();
     assert!(Arc::ptr_eq(&inner, &clone.inner_shared()));
