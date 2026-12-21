@@ -1,12 +1,12 @@
-# Build the Multimmit log example
+# Build commonware-multilog
 
-Run `just build` from `examples/log-multimmit`. Docker Buildx builds the example with the
+Run `just build` from `examples/multilog`. Docker Buildx builds the example with the
 workspace lockfile and the `release-with-debug` profile. It writes two binaries to `deploy/`.
 
 | File | Use |
 | --- | --- |
-| `commonware-log-multimmit` | Deploy this stripped binary to the validators. |
-| `commonware-log-multimmit-debug` | Keep this matching binary locally to resolve symbols in profiles. |
+| `commonware-multilog` | Deploy this stripped binary to the validators. |
+| `commonware-multilog-debug` | Keep this matching binary locally to resolve symbols in profiles. |
 
 The recipe accepts the Linux platform, output directory, and target CPU, in that order. Use the
 generic CPU unless every validator supports the features of the selected CPU.

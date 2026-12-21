@@ -19,13 +19,9 @@ use config::{RunArgs, RunConfig};
 #[global_allocator]
 static ALLOCATOR: MiMalloc = MiMalloc::new(Config::DEFAULT);
 
-/// Log target of the progress and startup lines, kept stable for tooling that selects them by
-/// target.
-const LOG_TARGET: &str = "commonware_log_multimmit";
-
-/// Generate secret logs across concurrent producer chains with Multimmit.
+/// Order blocks from independent producers in a single log with Multimmit.
 #[derive(Parser)]
-#[command(name = "commonware-log-multimmit", subcommand_negates_reqs = true)]
+#[command(name = "commonware-multilog", subcommand_negates_reqs = true)]
 struct Cli {
     /// Generate deployment artifacts.
     #[command(subcommand)]
@@ -65,7 +61,7 @@ mod tests {
 
     #[test]
     fn deploy_does_not_require_run_arguments() {
-        assert!(Cli::try_parse_from(["log-multimmit", "deploy"]).is_ok());
-        assert!(Cli::try_parse_from(["log-multimmit"]).is_err());
+        assert!(Cli::try_parse_from(["commonware-multilog", "deploy"]).is_ok());
+        assert!(Cli::try_parse_from(["commonware-multilog"]).is_err());
     }
 }

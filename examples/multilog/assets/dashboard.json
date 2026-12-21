@@ -10982,8 +10982,8 @@
     ]
   },
   "timezone": "browser",
-  "title": "Log Multimmit Consensus",
-  "uid": "log-multimmit",
+  "title": "Multilog Consensus",
+  "uid": "multilog",
   "version": 2,
   "weekStart": ""
 }

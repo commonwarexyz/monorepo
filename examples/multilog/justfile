@@ -6,7 +6,7 @@ build platform="linux/arm64" deployment_dir=default_deployment_dir target_cpu="g
     docker buildx build \
         --platform "{{ platform }}" \
         --build-arg "TARGET_CPU={{ target_cpu }}" \
-        --file "{{ workspace_root }}/examples/log-multimmit/assets/docker/Dockerfile" \
+        --file "{{ workspace_root }}/examples/multilog/assets/docker/Dockerfile" \
         --target binary \
         --output "type=local,dest={{ deployment_dir }}" \
         "{{ workspace_root }}"

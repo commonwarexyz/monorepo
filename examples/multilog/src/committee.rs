@@ -22,7 +22,7 @@ pub const PAYMENTS: bool = cfg!(feature = "payments");
 pub type Suite = fn_dsa::Scheme<ed25519::PublicKey, FnDsa512>;
 
 /// Signature namespace for this example's consensus deployment.
-const CONSENSUS_NAMESPACE: &[u8] = b"_COMMONWARE_LOG_MULTIMMIT_CONSENSUS";
+const CONSENSUS_NAMESPACE: &[u8] = b"_COMMONWARE_MULTILOG_CONSENSUS";
 
 /// Seed every node uses to derive the same committee material.
 const COMMITTEE_SEED: u64 = 42;

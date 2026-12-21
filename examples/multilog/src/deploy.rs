@@ -17,7 +17,7 @@ use tracing::info;
 use uuid::Uuid;
 
 /// Default filename of the deployable binary in the output directory.
-const BINARY_FILE: &str = "commonware-log-multimmit";
+const BINARY_FILE: &str = "commonware-multilog";
 
 /// Deployer configuration file in the output directory.
 const CONFIG_FILE: &str = "config.yaml";
@@ -311,7 +311,7 @@ impl Deploy {
             .collect();
 
         aws::Config {
-            tag: format!("log-multimmit-{}", Uuid::new_v4()),
+            tag: format!("multilog-{}", Uuid::new_v4()),
             monitoring: aws::MonitoringConfig {
                 instance_type: self.monitoring_instance_type.clone(),
                 storage_size: self.monitoring_storage_size,

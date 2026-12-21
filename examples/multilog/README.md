@@ -1,10 +1,10 @@
-# commonware-log-multimmit
+# commonware-multilog
 
 Order blocks from independent producers in a single log with Multimmit.
 
 ## Usage
 
-Run the example from `examples/log-multimmit` with [Rust](https://www.rust-lang.org/tools/install).
+Run the example from `examples/multilog` with [Rust](https://www.rust-lang.org/tools/install).
 Six validators agree on one log. Participants 0 and 1 each produce blocks on their own chain.
 The chains can advance at different rates, but all six validators deliver their blocks in
 the same order.
@@ -24,7 +24,7 @@ in bold. Compare a log index visible in two panes. Both should show the same cha
 and block digest. The newest blocks appear first.
 
 Press `Down` for older blocks, `Up` for newer ones, and `Esc` to quit. Restart a pane to
-recover the node from its own directory under `/tmp/commonware-log-multimmit`.
+recover the node from its own directory under `/tmp/commonware-multilog`.
 
 ### Run one node per terminal
 
@@ -33,7 +33,7 @@ Start participant 0 first so the others can connect to it.
 ```bash
 cargo run --release -- \
   --me 0@3000 --participants 0,1,2,3,4,5 --producers 0,1 \
-  --storage-dir /tmp/commonware-log-multimmit/0
+  --storage-dir /tmp/commonware-multilog/0
 ```
 
 Run this command in five more terminals, setting `id` to a different number from 1 through 5
@@ -44,7 +44,7 @@ id=1
 cargo run --release -- \
   --me "$id@$((3000 + id))" --bootstrappers 0@127.0.0.1:3000 \
   --participants 0,1,2,3,4,5 --producers 0,1 \
-  --storage-dir "/tmp/commonware-log-multimmit/$id"
+  --storage-dir "/tmp/commonware-multilog/$id"
 ```
 
 Use the same ordered lists on every node. In `--participants`, each number is a unique label
@@ -147,7 +147,7 @@ committee size (at least six). `--port` sets the peer port opened in the validat
 group. Validator gp3 volumes default to 16,000 IOPS and 1,250 MiB/s. Configure monitoring
 storage separately. Run `cargo run --release -- deploy --help` for deployment options.
 
-Build the [Linux binaries](https://github.com/commonwarexyz/monorepo/tree/main/examples/log-multimmit/assets/docker)
+Build the [Linux binaries](https://github.com/commonwarexyz/monorepo/tree/main/examples/multilog/assets/docker)
 for the validators' architecture. From the example directory, create the deployment with
 [commonware-deployer](https://github.com/commonwarexyz/monorepo/tree/main/deployer).
 
@@ -158,11 +158,11 @@ deployer aws create --config config.yaml
 ```
 
 Connect to Grafana from the IP address that created the deployment. Keep the matching
-`commonware-log-multimmit-debug` binary locally to resolve symbols in profiles. From the
+`commonware-multilog-debug` binary locally to resolve symbols in profiles. From the
 `deploy` directory, capture a profile of validator 0 with the following command.
 
 ```bash
-deployer aws profile --config config.yaml --instance 0 --binary commonware-log-multimmit-debug
+deployer aws profile --config config.yaml --instance 0 --binary commonware-multilog-debug
 ```
 
 When finished, run `deployer aws destroy --config config.yaml` from the same directory.

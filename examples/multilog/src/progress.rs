@@ -1,6 +1,5 @@
 //! Engine progress shared by the headless log and the terminal UI.
 
-use crate::LOG_TARGET;
 use commonware_consensus::multimmit::{Inspection, Inspector};
 use commonware_cryptography::Digest;
 use commonware_runtime::Clock;
@@ -124,7 +123,6 @@ impl Summary {
             )
         });
         info!(
-            target: LOG_TARGET,
             view = self.view,
             floor = self.finality_floor,
             retired = self.retired,

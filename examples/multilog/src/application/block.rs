@@ -12,7 +12,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Digestible, Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 
 /// Hash namespace for body digests and the junk pattern each body repeats.
-const BODY_NAMESPACE: &[u8] = b"_COMMONWARE_LOG_MULTIMMIT_BODY";
+const BODY_NAMESPACE: &[u8] = b"_COMMONWARE_MULTILOG_BODY";
 
 /// Opaque junk data carried by one producer block.
 #[derive(Clone, Debug, PartialEq, Eq)]

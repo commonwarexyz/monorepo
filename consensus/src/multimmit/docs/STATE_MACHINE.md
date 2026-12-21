@@ -407,11 +407,11 @@ let _stopped = running.join().await;
 `ready()` waits for startup or recovery to become durable. Use `inspect()` for diagnostics.
 To stop, call `abort()` and wait for `join()`. An aborted root task returns a runtime error.
 
-The [log example] passes both Marshal and the application to `Reporters::from`. Marshal uses
+The [multilog example] passes both Marshal and the application to `Reporters::from`. Marshal uses
 `Activity::CertificateRecorded` to decide which bodies the engine can release. Missing a
 report can delay reclamation.
 
-[log example]: https://github.com/commonwarexyz/monorepo/blob/main/examples/log-multimmit/src/node.rs
+[multilog example]: https://github.com/commonwarexyz/monorepo/blob/main/examples/multilog/src/node.rs
 
 ### Marshal service lifecycle
 

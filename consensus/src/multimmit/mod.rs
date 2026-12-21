@@ -24,7 +24,7 @@
 //!
 //! # Running an engine
 //!
-//! An [engine](Engine) runs one epoch. The [log example] connects the engine to an application
+//! An [engine](Engine) runs one epoch. The [multilog example] connects the engine to an application
 //! and Marshal.
 //!
 //! ```text
@@ -42,7 +42,7 @@
 //! before relying on startup or recovery. [`Running::abort`] requests shutdown. [`Running::join`]
 //! waits for it to finish.
 //!
-//! [log example]: https://github.com/commonwarexyz/monorepo/tree/main/examples/log-multimmit
+//! [multilog example]: https://github.com/commonwarexyz/monorepo/tree/main/examples/multilog
 //!
 //! # Application contract
 //!

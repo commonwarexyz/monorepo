@@ -20,9 +20,6 @@ use std::{
 };
 use tracing::info;
 
-/// Log target of benchmark events, kept stable for tooling that selects them by target.
-const BENCHMARK_TARGET: &str = "commonware_log_multimmit::application::actor";
-
 /// Exact identity of one producer block.
 type Reference = BlockRef<Sha256Digest>;
 
@@ -327,7 +324,6 @@ impl LatencyMetrics {
             | Sample::Receipt => (None, None),
         };
         info!(
-            target: BENCHMARK_TARGET,
             benchmark_event = sample.event(),
             latency_start = "batch_submission",
             reason = sample.reason(),
@@ -373,7 +369,6 @@ impl LatencyMetrics {
         )
         .unwrap_or(u64::MAX);
         info!(
-            target: BENCHMARK_TARGET,
             benchmark_event = "certificate_covers",
             chain = chain.get(),
             height = height.get(),

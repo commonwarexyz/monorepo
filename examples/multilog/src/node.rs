@@ -1,7 +1,6 @@
 //! Runs a validator with its network, Marshal, application, and progress display.
 
 use crate::{
-    LOG_TARGET,
     application::{self, Body},
     committee,
     config::{Output, RunConfig},
@@ -40,7 +39,7 @@ use std::{
 use tracing::info;
 
 /// Network namespace for this example's authenticated traffic.
-const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_LOG_MULTIMMIT_P2P";
+const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_MULTILOG_P2P";
 
 /// Signed producer headers, data-availability votes, and their certificates.
 const DATA_CHANNEL: u64 = 0;
@@ -67,7 +66,7 @@ const MARSHAL_BROADCAST_CHANNEL: u64 = 5;
 const CHANNEL_RATE: NonZeroU32 = NZU32!(1_024);
 
 /// Storage partition prefix shared by the consensus engine and marshal.
-pub(crate) const PARTITION_PREFIX: &str = "log_multimmit";
+pub(crate) const PARTITION_PREFIX: &str = "multilog";
 
 /// Logical page size of the engine's page cache.
 const ENGINE_PAGE_SIZE: NonZeroU16 = paged::page_size(16_384);
@@ -154,7 +153,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         }
     };
     let identity = committee.identities[index].clone();
-    info!(target: LOG_TARGET, key = ?identity, port, "loaded signer");
+    info!(key = ?identity, port, "loaded signer");
 
     // Start the network with one channel per protocol plane.
     let validators =

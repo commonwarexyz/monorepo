@@ -3,8 +3,8 @@
 target
 **/target
 benchmark-tracking-results
-examples/log-multimmit/deploy
-examples/log-multimmit/deploy-*
+examples/multilog/deploy
+examples/multilog/deploy-*
 **/fuzz/artifacts
 **/fuzz/corpus
 **/fuzz/coverage

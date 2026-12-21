@@ -620,7 +620,7 @@ mod tests {
 
     /// Required arguments for a local node, before applying the option under test.
     const LOCAL: [&str; 7] = [
-        "log-multimmit",
+        "commonware-multilog",
         "--me",
         "0@3000",
         "--participants",
@@ -658,7 +658,7 @@ mod tests {
         assert!(parse(["--trace-endpoint", "http://localhost:4318/v1/traces"]).is_err());
         assert!(
             Cli::try_parse_from([
-                "log-multimmit",
+                "commonware-multilog",
                 "--config",
                 "node.yaml",
                 "--hosts",
@@ -714,7 +714,7 @@ mod tests {
         }
         assert!(
             Cli::try_parse_from([
-                "log-multimmit",
+                "commonware-multilog",
                 "--config",
                 "node.yaml",
                 "--hosts",

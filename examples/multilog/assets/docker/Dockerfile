@@ -22,10 +22,10 @@ RUN case "$TARGETARCH" in \
         amd64) rust_target=x86_64-unknown-linux-gnu ;; \
         *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
-    && cargo build --locked --target "$rust_target" --profile release-with-debug --package commonware-log-multimmit \
-    && cp "target/$rust_target/release-with-debug/commonware-log-multimmit" /commonware-log-multimmit-debug \
-    && strip -o /commonware-log-multimmit /commonware-log-multimmit-debug
+    && cargo build --locked --target "$rust_target" --profile release-with-debug --package commonware-multilog \
+    && cp "target/$rust_target/release-with-debug/commonware-multilog" /commonware-multilog-debug \
+    && strip -o /commonware-multilog /commonware-multilog-debug
 
 FROM scratch AS binary
-COPY --from=builder /commonware-log-multimmit /commonware-log-multimmit
-COPY --from=builder /commonware-log-multimmit-debug /commonware-log-multimmit-debug
+COPY --from=builder /commonware-multilog /commonware-multilog
+COPY --from=builder /commonware-multilog-debug /commonware-multilog-debug

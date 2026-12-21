@@ -479,7 +479,7 @@ mod tests {
             limits: marshal::Limits,
         ) -> Self {
             let committee = Committee::<Suite>::builder(7, PARTICIPANTS)
-                .namespace(b"_COMMONWARE_LOG_MULTIMMIT_ACTOR_TEST")
+                .namespace(b"_COMMONWARE_MULTILOG_ACTOR_TEST")
                 .producers(vec![Participant::new(0), Participant::new(1)])
                 .limits(PathLimits::new(8, 4))
                 .build();
@@ -522,7 +522,7 @@ mod tests {
             broadcast_engine.start(broadcast_network);
             let config = marshal::Config::new(
                 &committee.config,
-                "log_multimmit_actor_test".into(),
+                "multilog_actor_test".into(),
                 CacheRef::new(NZU16!(1024), NZUsize!(8)),
                 Body::codec_config(BODY_SIZE),
             )

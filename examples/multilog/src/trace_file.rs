@@ -121,7 +121,7 @@ impl FileWriter {
         let (queue, receiver) = sync_channel(QUEUE_CAPACITY);
         let state = Arc::new(State::new(queue));
         let worker = thread::Builder::new()
-            .name("log-multimmit-trace".to_owned())
+            .name("multilog-trace".to_owned())
             .spawn(move || write_events(file, receiver))?;
         Ok((
             Self {
@@ -255,7 +255,7 @@ mod tests {
     #[test]
     fn trace_file_shutdown_drains_accepted_events() {
         let path = std::env::temp_dir().join(format!(
-            "commonware-log-multimmit-trace-{}.json",
+            "commonware-multilog-trace-{}.json",
             uuid::Uuid::new_v4()
         ));
         let (writer, guard) = FileWriter::new(&path).unwrap();

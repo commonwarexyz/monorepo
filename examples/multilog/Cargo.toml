@@ -1,14 +1,14 @@
 [package]
-name = "commonware-log-multimmit"
+name = "commonware-multilog"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
 version.workspace = true
 license.workspace = true
-description = "Commit to a secret log across concurrent producer chains with Multimmit."
+description = "Order blocks from independent producers in a single log with Multimmit."
 readme = "README.md"
 homepage.workspace = true
-repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/log-multimmit"
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/multilog"
 
 [lints]
 workspace = true
@@ -51,5 +51,5 @@ uuid = { workspace = true, features = ["v4"] }
 commonware-consensus = { workspace = true, features = ["mocks"] }
 
 [[bin]]
-name = "commonware-log-multimmit"
+name = "commonware-multilog"
 bench = false
