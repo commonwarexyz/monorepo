@@ -57,6 +57,10 @@ struct Reader(Waker);
 
 impl Wake for Reader {
     fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
         self.0.wake_by_ref();
     }
 }
@@ -345,10 +349,10 @@ impl Shared {
             }
         }
 
-        poll_fn(|cx| {
+        super::storage_wait(poll_fn(|cx| {
             let waker = Waker::from(Arc::new(Reader(cx.waker().clone())));
             Pin::new(&mut wait).poll(&mut Context::from_waker(&waker))
-        })
+        }))
         .await
         .unwrap_or(false)
     }
@@ -373,67 +377,63 @@ impl Deref for Shared {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+impl Shared {
+    /// Retain a file and directory hold for requests issued outside any open.
+    pub(crate) fn detached(file: File, hold: Arc<Hold>) -> Arc<Self> {
+        Arc::new(Self {
+            direct: OnceCell::new(),
+            file: Some(Held::new(file, hold)),
+            opening: Mutex::default(),
+            pool: None,
+            tracker: Tracker::default(),
+            durability: Arc::new(AsyncMutex::new(())),
+            pending: Arc::new(Pending::default()),
+            key: (String::new(), Vec::new()),
+            promise: OnceLock::new(),
+            dont_cache_supported: AtomicBool::new(true),
+        })
+    }
 
-    impl Shared {
-        /// Retain a file and directory hold for requests issued outside any open.
-        pub(crate) fn detached(file: File, hold: Arc<Hold>) -> Arc<Self> {
-            Arc::new(Self {
-                direct: OnceCell::new(),
-                file: Some(Held::new(file, hold)),
-                opening: Mutex::default(),
-                pool: None,
-                tracker: Tracker::default(),
-                durability: Arc::new(AsyncMutex::new(())),
-                pending: Arc::new(Pending::default()),
-                key: (String::new(), Vec::new()),
-                promise: OnceLock::new(),
-                dont_cache_supported: AtomicBool::new(true),
-            })
-        }
+    /// Check whether any buffered mutation remains uncovered.
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.tracker.is_dirty()
+    }
 
-        /// Check whether any buffered mutation remains uncovered.
-        pub(crate) fn is_dirty(&self) -> bool {
-            self.tracker.is_dirty()
-        }
+    /// Record completion of a mutation in a test fixture.
+    pub(crate) fn complete_mutation(&self) {
+        self.tracker.complete();
+    }
 
-        /// Record completion of a mutation in a test fixture.
-        pub(crate) fn complete_mutation(&self) {
-            self.tracker.complete();
-        }
+    /// Install a retained failure in a test fixture.
+    pub(super) fn poison(&self, error: &Error) {
+        self.tracker.poison(error);
+    }
 
-        /// Install a retained failure in a test fixture.
-        pub(in crate::storage::iouring) fn poison(&self, error: &Error) {
-            self.tracker.poison(error);
-        }
+    /// Count syncs skipped because the open was clean.
+    pub(super) fn skipped_syncs(&self) -> u64 {
+        self.tracker.skipped()
+    }
 
-        /// Count syncs skipped because the open was clean.
-        pub(in crate::storage::iouring) fn skipped_syncs(&self) -> u64 {
-            self.tracker.skipped()
-        }
+    /// Run the predecessor flush to exercise its error settlement.
+    pub(super) fn complete_for_test(&self) -> Result<(), Error> {
+        self.complete()
+    }
 
-        /// Run the predecessor flush to exercise its error settlement.
-        pub(in crate::storage::iouring) fn complete_for_test(&self) -> Result<(), Error> {
-            self.complete()
-        }
+    /// Whether the direct descriptor has yet to be opened or rejected.
+    pub(super) fn direct_slot_empty(&self) -> bool {
+        self.direct.get().is_none()
+    }
 
-        /// Whether the direct descriptor has yet to be opened or rejected.
-        pub(in crate::storage::iouring) fn direct_slot_empty(&self) -> bool {
-            self.direct.get().is_none()
-        }
+    /// Simulate the result of opening the direct descriptor.
+    pub(super) fn set_direct_slot(&self, result: Option<File>) {
+        assert!(self.direct.set(result).is_ok());
+    }
 
-        /// Simulate the result of opening the direct descriptor.
-        pub(in crate::storage::iouring) fn set_direct_slot(&self, result: Option<File>) {
-            assert!(self.direct.set(result).is_ok());
-        }
-
-        /// Use `file` as the direct descriptor.
-        pub(crate) fn set_direct(&self, file: File) {
-            assert!(
-                self.direct.set(Some(file)).is_ok(),
-                "the direct descriptor must not be set yet"
-            );
-        }
+    /// Use `file` as the direct descriptor.
+    pub(crate) fn set_direct(&self, file: File) {
+        assert!(
+            self.direct.set(Some(file)).is_ok(),
+            "the direct descriptor must not be set yet"
+        );
     }
 }

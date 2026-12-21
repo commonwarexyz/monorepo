@@ -179,8 +179,9 @@
 //! a task left behind find theirs closed. A worker that fails is replaced by a
 //! new one. [`blocking`] describes how blocking threads wait for tasks.
 //!
-//! I/O and sleeps register directly with the worker that first polls them,
-//! except that a blocking worker hands its I/O to the blocking I/O worker. I/O
+//! I/O and sleeps register on the polling worker. An uncached read may first
+//! wait for its descriptor and resume on another worker before registering.
+//! A blocking worker hands its I/O to the blocking I/O worker. I/O
 //! on a worker's own ring is observed on that worker until its first poll on
 //! another thread, which has the worker forward the result through a channel
 //! that every later poll uses. A blocking task's I/O is observed through such a

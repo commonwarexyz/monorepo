@@ -124,6 +124,13 @@ use std::{
 pub(crate) mod open;
 mod pool;
 
+/// Worker zero can be running inside a synchronous call to Runner::start
+/// from a Tokio task. That task cannot replenish its cooperative budget
+/// until the runner returns. Poll native storage waits independently.
+fn storage_wait<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    tokio::task::unconstrained(future)
+}
+
 /// Configuration for a [Storage].
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -422,7 +429,11 @@ impl crate::Storage for Storage {
         // An outstanding request may need this worker to make progress.
         // Wait without holding a directory turn or a filesystem thread.
         if owed {
-            Pending::wait(wait).await?;
+            // The watch receiver must make progress even if the calling thread
+            // is running the native driver inside a budget-exhausted Tokio task.
+            if wait.is_some() {
+                storage_wait(Pending::wait(wait)).await?;
+            }
             logical_len = blob.complete().await?;
         }
         Ok((blob, logical_len, blob_version))
@@ -1397,6 +1408,47 @@ mod tests {
             }
         });
         storage.shutdown();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Worker zero runs on the calling thread. The enclosing executor cannot
+    /// replenish its budget until the native runner returns.
+    #[tokio::test]
+    async fn test_storage_progress_without_enclosing_budget() {
+        let cfg = iouring::Config::default().with_worker_threads(NZUsize!(1));
+        let directory = cfg.storage_directory().clone();
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::consume_budget().await;
+        }
+
+        iouring::Runner::new(cfg).start(|ctx| async move {
+            let work = async {
+                let (blob, _) = ctx.open("p", b"x").await.unwrap();
+                blob.write_at(0, b"dirty", WriteOptions::default())
+                    .await
+                    .unwrap();
+                drop(blob);
+
+                // A dirty reopen and the first direct read each await a
+                // filesystem reply before returning to this worker.
+                let (blob, len) = ctx.open("p", b"x").await.unwrap();
+                assert_eq!(len, 5);
+                let data = blob.read_at(0, 5, ReadOptions::DONT_CACHE).await.unwrap();
+                assert_eq!(data.coalesce().as_ref(), b"dirty");
+            };
+            // Poll the native timeout directly. A Tokio select would itself
+            // suspend on the exhausted cooperative budget.
+            let mut work = pin!(work);
+            let mut deadline = pin!(ctx.sleep(Duration::from_secs(10)));
+            poll_fn(|cx| {
+                assert!(
+                    deadline.as_mut().poll(cx).is_pending(),
+                    "storage reply stalled"
+                );
+                work.as_mut().poll(cx)
+            })
+            .await;
+        });
         fs::remove_dir_all(directory).unwrap();
     }
 

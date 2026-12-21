@@ -179,7 +179,10 @@ impl Pool {
         self.submit(move || {
             let _ = send.send(catch_unwind(AssertUnwindSafe(f)));
         })?;
-        match receive.await.map_err(|_| Error::Closed)? {
+        match super::storage_wait(receive)
+            .await
+            .map_err(|_| Error::Closed)?
+        {
             Ok(result) => result,
             Err(panic) => resume_unwind(panic),
         }
