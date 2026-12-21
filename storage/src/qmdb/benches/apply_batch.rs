@@ -124,6 +124,26 @@ async fn bench_apply_with_uncommitted_ancestor(ctx: &Context, updates: u64) -> D
 }
 
 #[boxed]
+async fn bench_ord_apply_with_uncommitted_ancestor(ctx: &Context, updates: u64) -> Duration {
+    let db = open_ord_db(ctx).await;
+    let db = seed_db(db, NUM_KEYS).await;
+
+    let mut rng = TestRng::new(7);
+    let parent = write_updates::<ODb>(db.new_batch(), updates, &mut rng);
+    let parent = parent.merkleize(&db).await.unwrap();
+
+    let child = write_updates::<ODb>(parent.new_batch(), updates, &mut rng);
+    let child = child.merkleize(&db).await.unwrap();
+
+    let start = Instant::now();
+    let db = db.apply_batch(child).await.unwrap();
+    let elapsed = start.elapsed();
+
+    db.destroy().await.unwrap();
+    elapsed
+}
+
+#[boxed]
 async fn bench_apply_with_committed_ancestor(ctx: &Context, updates: u64) -> Duration {
     let db = open_db(ctx).await;
     let db = seed_db(db, NUM_KEYS).await;
@@ -185,6 +205,32 @@ async fn bench_apply_multi_uncommitted(ctx: &Context, updates: u64) -> Duration 
     let b = b.merkleize(&db).await.unwrap();
 
     let c = write_updates::<Db>(b.new_batch(), updates, &mut rng);
+    let c = c.merkleize(&db).await.unwrap();
+
+    drop(a);
+    drop(b);
+
+    let start = Instant::now();
+    let db = db.apply_batch(c).await.unwrap();
+    let elapsed = start.elapsed();
+
+    db.destroy().await.unwrap();
+    elapsed
+}
+
+#[boxed]
+async fn bench_ord_apply_multi_uncommitted(ctx: &Context, updates: u64) -> Duration {
+    let db = open_ord_db(ctx).await;
+    let db = seed_db(db, NUM_KEYS).await;
+
+    let mut rng = TestRng::new(7);
+    let a = write_updates::<ODb>(db.new_batch(), updates, &mut rng);
+    let a = a.merkleize(&db).await.unwrap();
+
+    let b = write_updates::<ODb>(a.new_batch(), updates, &mut rng);
+    let b = b.merkleize(&db).await.unwrap();
+
+    let c = write_updates::<ODb>(b.new_batch(), updates, &mut rng);
     let c = c.merkleize(&db).await.unwrap();
 
     drop(a);
@@ -315,6 +361,10 @@ fn bench_apply_batch(c: &mut Criterion) {
             bench_apply_with_uncommitted_ancestor
         );
         apply_case!(
+            "case=uncomm_ancestor variant=any::ordered::p256::fixed::mmb",
+            bench_ord_apply_with_uncommitted_ancestor
+        );
+        apply_case!(
             "case=comm_ancestor variant=any::unordered::fixed::mmb",
             bench_apply_with_committed_ancestor
         );
@@ -325,6 +375,10 @@ fn bench_apply_batch(c: &mut Criterion) {
         apply_case!(
             "case=multi_uncomm variant=any::unordered::fixed::mmb",
             bench_apply_multi_uncommitted
+        );
+        apply_case!(
+            "case=multi_uncomm variant=any::ordered::p256::fixed::mmb",
+            bench_ord_apply_multi_uncommitted
         );
         apply_case!(
             "case=direct variant=immutable::fixed::mmb",

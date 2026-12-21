@@ -209,15 +209,16 @@
 //! Once forwarded, their reads can finish while the actor writes or waits for a sync.
 //!
 //! ```text
-//!  lookup by height --> reader task --hit--------------------------> caller
+//!  lookup by height --> reader task --hit-----------------> caller
 //!                            |
-//!                            +--miss, failed read, pending floor--> actor --> caller
+//!                            +--miss or pending floor-----> actor --> caller
 //!
-//!  peer request     --> actor --> reader task --hit--> peer    (anything else is dropped)
+//!  peer request     --> actor --> reader task --hit-------> peer
 //! ```
 //!
 //! Each store publishes writes by the time their sync completes. A hit can precede durability.
-//! Unanswered lookups join the actor's queue behind earlier messages.
+//! A local miss joins the actor's queue behind earlier messages. If a read is interrupted, the
+//! reader drops the reply and both tasks stop.
 //!
 //! A prune request leaves the published views available. Each store removes heights from
 //! its view as it prunes. A read that already loaded a view may still return a removed
@@ -253,8 +254,8 @@
 //! before it delivers the block in an [`Update::Block`]. When consensus reports a finalization,
 //! marshal first syncs it into its cache.
 //!
-//! If a storage worker stops during a sync, Marshal withholds deliveries that depend on
-//! that sync. A write failure is fatal even if another worker stops.
+//! If either archive sync is interrupted, the actor stops without delivering the block
+//! or waiting for the other sync. A write failure returned to the actor is fatal.
 //!
 //! ```text
 //!                                 marshal waits    both syncs in flight

@@ -5,8 +5,8 @@
 //! failure is fatal because consensus cannot treat lost local state as a rejection.
 
 use crate::types::{Height, Round};
-use commonware_runtime::{Error, Handle};
-use futures::FutureExt as _;
+use commonware_runtime::Handle;
+use futures::{FutureExt as _, future::BoxFuture, stream::FuturesUnordered, try_join};
 use std::{collections::BTreeMap, future::Future};
 use tracing::{Instrument as _, debug, info_span};
 
@@ -24,7 +24,7 @@ impl Durable for Handle<()> {
         round: Round,
         name: &'static str,
     ) -> impl Future<Output = bool> + Send + Unpin {
-        wait(self, Some(round), name)
+        wait(self, Some(round), name).map(|result| result.is_ok())
     }
 }
 
@@ -34,7 +34,7 @@ pub(super) fn wait(
     handle: Handle<()>,
     round: Option<Round>,
     name: &'static str,
-) -> impl Future<Output = bool> + Send + Unpin {
+) -> impl Future<Output = Result<(), Interrupted>> + Send + Unpin {
     let span = info_span!(
         "marshal.durable",
         round = round.map(tracing::field::display),
@@ -42,10 +42,10 @@ pub(super) fn wait(
     );
     handle
         .map(move |result| match result {
-            Ok(()) => true,
-            Err(Error::Closed | Error::Aborted) => {
+            Ok(()) => Ok(()),
+            Err(err) if err.is_closed_or_aborted() => {
                 debug!(name, "runtime shutdown before sync completed");
-                false
+                Err(Interrupted)
             }
             Err(e) => round.map_or_else(
                 || panic!("{name} sync must succeed: {e}"),
@@ -53,6 +53,26 @@ pub(super) fn wait(
             ),
         })
         .instrument(span)
+}
+
+/// A successful finalized sync returns the sequence it covers. Cache writes release no deliveries.
+pub(super) type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrupted>>>;
+
+/// A storage operation or application acknowledgement was interrupted.
+pub(crate) struct Interrupted;
+
+/// A report is durable only once every write it covers succeeds.
+pub(super) async fn observe(
+    round: Option<Round>,
+    (first, name): (Handle<()>, &'static str),
+    second: Option<(Handle<()>, &'static str)>,
+) -> Result<(), Interrupted> {
+    let first = wait(first, round, name);
+    let Some((second, name)) = second else {
+        return first.await;
+    };
+    try_join!(first, wait(second, round, name))?;
+    Ok(())
 }
 
 /// Defers application dispatch of finalized-archive writes until a sync
@@ -121,7 +141,7 @@ impl DispatchGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_runtime::{Runner as _, deterministic};
+    use commonware_runtime::{Error, Runner as _, deterministic};
 
     #[test]
     fn test_durable_resolves_true_on_success() {

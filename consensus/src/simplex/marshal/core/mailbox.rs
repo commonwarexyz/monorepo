@@ -1,4 +1,4 @@
-use super::{Processed, Variant, durability::Durable as _, reader};
+use super::{Floor, Processed, Variant, durability::Durable as _, reader};
 use crate::{
     Reporter,
     simplex::{
@@ -68,12 +68,14 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         /// A channel to send the retrieved finalization.
         response: oneshot::Sender<Option<Finalization<S, V::Commitment>>>,
     },
-    /// A request to retrieve the latest processed position.
-    GetProcessed {
+    /// A request for the durable floor.
+    GetFloor {
         /// The span carried with this request.
         span: Span,
-        /// A channel to send the latest processed position.
-        response: oneshot::Sender<Option<Processed>>,
+        /// Wait for a pending floor request and any replacements to settle.
+        wait: bool,
+        /// Receives the processed position and the round cutoff together.
+        response: oneshot::Sender<Floor>,
     },
     /// A request to retrieve the latest processed position and the stored block that backs it.
     GetAnchor {
@@ -229,7 +231,8 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
     },
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
-    /// The block at the given height is kept, and storage may keep some older blocks.
+    /// The block at the given height is kept. Older blocks may also be kept so
+    /// marshal can recognize a stale floor after a restart.
     /// Requests above the processed height are ignored, so the processed block is never
     /// pruned. The newest finalization at or below the processed height is also kept, so its
     /// height stays queryable after its block is gone. Unlike [Message::SetFloor], this does
@@ -237,7 +240,7 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
     Prune {
         /// The span carried with this request.
         span: Span,
-        /// The minimum height to keep (blocks below this are pruned).
+        /// The requested lower bound for retained blocks.
         height: Height,
     },
     /// A notarization from the consensus engine.
@@ -351,7 +354,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             | Self::Notarization { span, .. }
             | Self::Finalization { span, .. }
             | Self::Certification { span, .. }
-            | Self::GetProcessed { span, .. }
+            | Self::GetFloor { span, .. }
             | Self::GetAnchor { span, .. }
             | Self::HintFinalized { span, .. }
             | Self::HintNotarized { span, .. }
@@ -366,7 +369,8 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             Self::GetInfo { .. } => "get_info",
             Self::GetBlock { .. } => "get_block",
             Self::GetFinalization { .. } => "get_finalization",
-            Self::GetProcessed { .. } => "get_processed",
+            Self::GetFloor { wait: false, .. } => "get_processed",
+            Self::GetFloor { wait: true, .. } => "wait_for_floor",
             Self::GetAnchor { .. } => "get_anchor",
             Self::HintFinalized { .. } => "hint_finalized",
             Self::SubscribeByDigest { .. } => "subscribe_by_digest",
@@ -411,7 +415,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
                 identifier: Identifier::Digest(_) | Identifier::Latest,
                 ..
             }
-            | Self::GetProcessed { .. }
+            | Self::GetFloor { .. }
             | Self::GetAnchor { .. } => false,
             Self::HintNotarized { .. } => false,
             Self::SubscribeByDigest { .. }
@@ -434,7 +438,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
                 response.is_closed()
             }
             Self::GetFinalization { response, .. } => response.is_closed(),
-            Self::GetProcessed { response, .. } => response.is_closed(),
+            Self::GetFloor { response, .. } => response.is_closed(),
             Self::GetAnchor { response, .. } => response.is_closed(),
             Self::SubscribeByDigest { response, .. }
             | Self::SubscribeByCommitment { response, .. } => response.is_closed(),
@@ -764,7 +768,7 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 /// return before the actor handles earlier messages or the write becomes durable.
 /// [`Update::Block`](crate::simplex::marshal::Update::Block) signals durable delivery.
 ///
-/// - On a miss or read error, the lookup joins the actor's queue behind earlier messages.
+/// - A miss joins the actor's queue behind earlier messages. An interrupted read ends the lookup.
 /// - [Pruning](Self::prune) takes effect as each store publishes its new view. An earlier read can
 ///   still return a removed height.
 /// - After [set_floor](Self::set_floor) returns, the actor handles height lookups until it applies
@@ -805,14 +809,16 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         }
     }
 
-    /// Try the reader first. A dropped reply sends the lookup to the actor.
+    /// Once the reader accepts a lookup, only a `None` reply defers it to the actor.
     async fn read<T>(
         &self,
-        request: impl FnOnce(oneshot::Sender<T>) -> reader::Message<S, V>,
-    ) -> Option<T> {
+        request: impl FnOnce(oneshot::Sender<Option<T>>) -> reader::Message<S, V>,
+    ) -> Result<Option<T>, oneshot::error::RecvError> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.reader.enqueue(request(response));
-        receiver.await.ok()
+        if !self.reader.enqueue(request(response)).accepted() {
+            return Ok(None);
+        }
+        receiver.await
     }
 
     /// Returns the maximum number of application blocks marshal can dispatch before
@@ -836,6 +842,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                     response,
                 })
                 .await
+                .ok()?
         {
             return Some(info);
         }
@@ -854,7 +861,23 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         &self,
         identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
     ) -> Option<V::Block> {
-        let identifier = identifier.into();
+        self.lookup_block(identifier.into()).await.ok().flatten()
+    }
+
+    /// Like [Self::get_block], distinguishing a confirmed miss from a dropped reply.
+    ///
+    /// The reply can be dropped on shutdown or when a queued prune supersedes the lookup.
+    pub async fn try_get_block(
+        &self,
+        identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
+    ) -> Result<Option<V::Block>, oneshot::error::RecvError> {
+        self.lookup_block(identifier.into()).await
+    }
+
+    async fn lookup_block(
+        &self,
+        identifier: Identifier<<V::Block as Digestible>::Digest>,
+    ) -> Result<Option<V::Block>, oneshot::error::RecvError> {
         let span = info_span!("marshal.mailbox.get_block");
         if let Identifier::Height(height) = identifier
             && let Some(block) = self
@@ -863,9 +886,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                     height,
                     response,
                 })
-                .await
+                .await?
         {
-            return Some(block);
+            return Ok(Some(block));
         }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetBlock {
@@ -873,7 +896,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
             identifier,
             response,
         });
-        receiver.await.ok().flatten()
+        receiver.await
     }
 
     /// A best-effort attempt to retrieve a given [Finalization] from local
@@ -887,6 +910,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                 response,
             })
             .await
+            .ok()?
         {
             return Some(finalization);
         }
@@ -903,12 +927,32 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     ///
     /// Use [Self::get_anchor] to also read the stored block that backs it.
     pub async fn get_processed(&self) -> Option<Processed> {
+        self.get_floor(info_span!("marshal.mailbox.get_processed"), false)
+            .await?
+            .processed()
+    }
+
+    /// Returns the durable floor once marshal has applied or discarded the startup
+    /// floor and any earlier [`Self::set_floor`] requests, including their replacements.
+    ///
+    /// A missing anchor can keep this call pending until its block arrives or
+    /// marshal can prove it was already processed. Use [`Self::get_processed`] to
+    /// read the current position without waiting for the anchor. Returns `None`
+    /// if marshal stops before replying.
+    pub async fn wait_for_floor(&self) -> Option<Floor> {
+        self.get_floor(info_span!("marshal.mailbox.wait_for_floor"), true)
+            .await
+    }
+
+    /// If `wait` is set, marshal takes the snapshot once no floor request is pending.
+    async fn get_floor(&self, span: Span, wait: bool) -> Option<Floor> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::GetProcessed {
-            span: info_span!("marshal.mailbox.get_processed"),
+        let _ = self.sender.enqueue(Message::GetFloor {
+            span,
+            wait,
             response,
         });
-        receiver.await.ok().flatten()
+        receiver.await.ok()
     }
 
     /// Retrieve the latest processed position and the stored block that backs it, if any.
@@ -1222,7 +1266,8 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
 
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
-    /// The block at the given height is kept, and storage may keep some older blocks.
+    /// The block at the given height is kept. Older blocks may also be kept so
+    /// marshal can recognize a stale floor after a restart.
     /// Requests above the processed height are ignored, so the processed block is never
     /// pruned. The newest finalization at or below the processed height is also kept, so its
     /// height stays queryable after its block is gone. Unlike [Self::set_floor], this does not
@@ -1805,8 +1850,9 @@ mod tests {
             response,
         };
         let (response, _processed_rx) = oneshot::channel();
-        let processed = TestMessage::GetProcessed {
+        let processed = TestMessage::GetFloor {
             span: Span::none(),
+            wait: false,
             response,
         };
 
@@ -1840,7 +1886,7 @@ mod tests {
             &drained[2],
             TestMessage::HintNotarized { round: hinted, .. } if *hinted == round(1)
         ));
-        assert!(matches!(&drained[3], TestMessage::GetProcessed { .. }));
+        assert!(matches!(&drained[3], TestMessage::GetFloor { .. }));
     }
 
     #[test]

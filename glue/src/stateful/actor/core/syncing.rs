@@ -32,7 +32,6 @@ use commonware_utils::{
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
 };
-use futures::FutureExt as _;
 use std::{collections::VecDeque, mem, ops::ControlFlow};
 use tracing::{Instrument as _, debug, info_span};
 
@@ -290,7 +289,7 @@ where
                 }
                 FinalizedHandoff::Apply(block, acknowledgement) => {
                     if !processor.redelivered(&block) {
-                        let Some(Applied { barrier, prune }) = until_stopped(
+                        let Some(Ok(Applied { barrier, prune })) = until_stopped(
                             context,
                             processor.finalize(context, &self.marshal, &block, false),
                         )
@@ -318,15 +317,9 @@ where
             let Some(barrier) = until_stopped(context, processor.start_sync()).await else {
                 return;
             };
-            let mut flush = std::pin::pin!(barrier.durable());
-            let Some(durable) = until_stopped(context, &mut flush).await else {
-                // Shutdown cancels the acknowledgements but cannot hide a ready failure.
-                let _ = flush.now_or_never();
+            let Some(true) = until_stopped(context, barrier.durable()).await else {
                 return;
             };
-            if !durable {
-                return;
-            }
             for acknowledgement in pending_acknowledgements {
                 acknowledgement.acknowledge();
             }
@@ -430,7 +423,7 @@ mod tests {
         classify,
     };
     use crate::stateful::{
-        PruneConfig,
+        ExecutionError, PruneConfig,
         actor::{
             metrics::Metrics as StatefulMetrics,
             processor::Pruning,
@@ -887,17 +880,23 @@ mod tests {
         });
     }
 
-    /// A handoff barrier the runtime aborted ends the handoff. Marshal's acknowledgement is
-    /// cancelled and completion is not recorded.
-    #[test]
-    fn aborted_handoff_flush_cancels_ack_and_keeps_sync_incomplete() {
+    #[rstest::rstest]
+    #[case::read(true)]
+    #[case::flush(false)]
+    fn interrupted_handoff_cancels_ack_and_keeps_sync_incomplete(#[case] read: bool) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let harness = TestHarness::new(context.child("harness")).await;
-            let artifact = artifact(
-                anchor(7, 9),
-                TestDb::with_sync(Handle::ready(Err(RuntimeError::Aborted))),
-            );
+            // Interrupt reconstruction or the barrier that would make the handoff durable.
+            let mut harness = TestHarness::new(context.child("harness")).await;
+            let database = if read {
+                harness.syncing.application =
+                    TestApp::default().with_process_hook(|| Err(ExecutionError::Closed));
+                TestDb::default()
+            } else {
+                TestDb::with_sync(Handle::ready(Err(RuntimeError::Aborted)))
+            };
+            let artifact = artifact(anchor(7, 9), database);
 
+            // Hand off the first block above the sync anchor.
             let (acknowledgement, waiter) = Exact::handle();
             let sync_done = harness.syncing.metrics.sync_done.clone();
             let syncing = harness.syncing;
@@ -912,8 +911,9 @@ mod tests {
             });
             transition
                 .await
-                .expect("handoff must stop when its flush is aborted");
+                .expect("an interrupted handoff must stop quietly");
 
+            // Marshal must redeliver the block and restart must resume the sync.
             assert!(
                 waiter.await.is_err(),
                 "an aborted handoff must cancel marshal's acknowledgement",
@@ -937,10 +937,7 @@ mod tests {
     /// cancelled and completion is not recorded.
     #[rstest::rstest]
     fn stopping_during_handoff_flush_cancels_ack(#[values(false, true)] failed: bool) {
-        let config = deterministic::Config::new()
-            .with_timeout(Some(Duration::from_secs(10)))
-            .with_catch_panics(true);
-        deterministic::Runner::new(config).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let harness = TestHarness::new(context.child("harness")).await;
             let control = FlushControl::default();
             let artifact = artifact(anchor(7, 9), TestDb::gated(control.clone()));
@@ -958,16 +955,16 @@ mod tests {
                 )
             });
 
-            // Make shutdown and any storage failure visible in the same poll.
+            // Stop before the handoff can observe the result of its flush.
             let held = control.next_flush().await;
             let mut stop = std::pin::pin!(context.child("stopper").stop(0, None));
             assert!(poll!(&mut stop).is_pending());
             if failed {
                 held.send(Err(RuntimeError::WriteFailed)).unwrap();
-                assert!(matches!(transition.await, Err(RuntimeError::Exited)));
-            } else {
-                transition.await.expect("the handoff must end on stop");
             }
+
+            // Cancellation leaves the handoff unacknowledged and resumable.
+            transition.await.expect("the handoff must end on stop");
             assert!(
                 waiter.await.is_err(),
                 "a stopped handoff must cancel marshal's acknowledgement",

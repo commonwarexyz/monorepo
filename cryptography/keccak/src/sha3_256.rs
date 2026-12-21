@@ -1,12 +1,13 @@
 //! SHA3-256 and Keccak-256 share the same rate and use distinct domain suffixes.
 
 use crate::{
-    Permute, SHAKE256, Sha3, Shake, hash_parts, permute_hybrid, permute_many,
+    Permute, SHAKE256, Sha3, Shake, Squeeze, hash_parts, permute_hybrid, permute_many,
     sponge::{SHA3_SUFFIX, copy_bytes},
 };
 use commonware_cryptography::{StridedLayout, strided};
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
-use core::fmt;
+use core::{convert::Infallible, fmt};
+use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // SHA3-256 and SHAKE256 absorb 136 bytes per permutation. Their suffixes differ.
@@ -69,6 +70,36 @@ impl Hasher {
         out
     }
 }
+
+pub(super) fn noise(parts: &[&[u8]]) -> impl CryptoRng + ZeroizeOnDrop + use<> {
+    let mut shake = Shake::<SHAKE256>::new();
+    for part in parts {
+        shake.update(part);
+    }
+    Noise(shake.finish())
+}
+
+#[derive(ZeroizeOnDrop)]
+struct Noise(Squeeze<RATE>);
+
+impl TryRng for Noise {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        next_word_via_fill(self)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        next_word_via_fill(self)
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read(dest);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for Noise {}
 
 /// Computes SHA3-256 over one byte slice.
 pub fn hash(input: &[u8]) -> [u8; 32] {
@@ -371,7 +402,6 @@ mod tests {
     use commonware_simd::{
         check_consistent,
         emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C},
-        test_dispatch,
     };
     use core::array;
     use sha3::{Digest as _, Keccak256, Sha3_256};
@@ -468,8 +498,7 @@ mod tests {
             .map(|m| Keccak256::digest(m).into())
             .collect();
         let expected = (sha3, keccak);
-        assert_eq!(test_dispatch(Check(messages)), expected);
-        check_consistent(|| Check(messages));
+        assert_eq!(check_consistent(|| Check(messages)), expected);
 
         // Check the selected hardware profile and the public output order.
         let mut out = vec![[0xa5; 32]; messages.len()];

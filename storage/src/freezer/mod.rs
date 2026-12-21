@@ -215,6 +215,7 @@
 mod conformance;
 mod storage;
 
+use crate::Error as StorageError;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_utils::Array;
 use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
@@ -238,6 +239,16 @@ pub enum Error {
     Codec(#[from] commonware_codec::Error),
     #[error("checkpoint does not match stored data")]
     CheckpointMismatch,
+}
+
+impl StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Codec(_) | Self::CheckpointMismatch => false,
+        }
+    }
 }
 
 /// Configuration for [Freezer].

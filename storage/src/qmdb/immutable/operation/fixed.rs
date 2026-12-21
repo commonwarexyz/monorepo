@@ -52,23 +52,21 @@ impl<F: Family, K: Array, V: FixedValue> Write for Operation<F, K, FixedEncoding
 impl<F: Family, K: Array, V: FixedValue> Read for Operation<F, K, FixedEncoding<V>> {
     type Cfg = ();
 
-    fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
         let total = total_op_size::<K, V>();
         at_least(buf, total)?;
 
-        match u8::read(buf)? {
-            SET_CONTEXT => {
-                let key = K::read(buf)?;
+        match super::read_key_prefix(buf, cfg)? {
+            Some(key) => {
                 let value = V::read(buf)?;
                 ensure_zeros(buf, total - set_op_size::<K, V>())?;
                 Ok(Self::Set(key, value))
             }
-            COMMIT_CONTEXT => {
+            None => {
                 let (value, floor_loc) = read_commit_fixed(buf)?;
                 ensure_zeros(buf, total - commit_fixed_operation_size::<V>())?;
                 Ok(Self::Commit(value, floor_loc))
             }
-            e => Err(CodecError::InvalidEnum(e)),
         }
     }
 }

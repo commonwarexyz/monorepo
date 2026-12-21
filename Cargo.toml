@@ -12,6 +12,7 @@ members = [
     "codec",
     "codec/macros",
     "coding",
+    "coding/reed-solomon",
     "collector",
     "conformance",
     "conformance/macros",
@@ -50,6 +51,7 @@ members = [
     "examples/chat",
     "examples/estimator",
     "examples/log",
+    "examples/multilog",
     "examples/upgrade",
 
     # Fuzz builds
@@ -88,7 +90,7 @@ homepage = "https://commonware.xyz"
 rust-version = "1.95.0"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(benchmark_tracking)', 'cfg(generate_conformance_tests)', 'cfg(commonware_stability_WIP)', 'cfg(commonware_stability_ALPHA)', 'cfg(commonware_stability_BETA)', 'cfg(commonware_stability_GAMMA)', 'cfg(commonware_stability_DELTA)', 'cfg(commonware_stability_EPSILON)', 'cfg(commonware_stability_RESERVED)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(benchmark_tracking)', 'cfg(fuzzing)', 'cfg(generate_conformance_tests)', 'cfg(commonware_stability_WIP)', 'cfg(commonware_stability_ALPHA)', 'cfg(commonware_stability_BETA)', 'cfg(commonware_stability_GAMMA)', 'cfg(commonware_stability_DELTA)', 'cfg(commonware_stability_EPSILON)', 'cfg(commonware_stability_RESERVED)'] }
 unused_must_use = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }
 warnings = "deny"
@@ -151,6 +153,7 @@ commonware-clearing = { version = "2026.11.0", path = "clearing" }
 commonware-codec = { version = "2026.11.0", path = "codec", default-features = false }
 commonware-codec-macros = { version = "2026.11.0", path = "codec/macros" }
 commonware-coding = { version = "2026.11.0", path = "coding" }
+commonware-coding-reed-solomon = { version = "2026.11.0", path = "coding/reed-solomon", default-features = false }
 commonware-collector = { version = "2026.11.0", path = "collector" }
 commonware-conformance = { version = "2026.11.0", path = "conformance" }
 commonware-conformance-macros = { version = "2026.11.0", path = "conformance/macros" }
@@ -337,6 +340,9 @@ opt-level = 3
 [profile.test.package.chacha20poly1305]
 opt-level = 3
 
+[profile.test.package.commonware-coding-reed-solomon]
+opt-level = 3
+
 [profile.test.package.commonware-cryptography]
 opt-level = 3
 
@@ -371,6 +377,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-wots-c]
+opt-level = 3
+
+[profile.test.package.commonware-simd]
 opt-level = 3
 
 [profile.test.package.commonware-stream-wots-c]

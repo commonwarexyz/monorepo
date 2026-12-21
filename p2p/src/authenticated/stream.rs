@@ -1,7 +1,7 @@
 //! Connection upgrades shared by the dialer and listener actors.
 
 #[cfg(test)]
-use commonware_cryptography::{ChaCha20Poly1305, Signer};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer};
 use commonware_runtime::{Clock, Sink, Stream};
 use commonware_stream::{Admission, Upgrader};
 #[cfg(test)]
@@ -122,7 +122,7 @@ pub(super) fn test_upgrader<S: Signer>(
     synchrony_bound: Duration,
     max_handshake_age: Duration,
 ) -> SakeCups<S::PublicKey, ChaCha20Poly1305> {
-    let identity = Identity::new(signer.public_key()).with(signer, sake::X25519);
+    let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
     SakeCups::new(Sake::new(identity, synchrony_bound, max_handshake_age))
 }
 
@@ -180,9 +180,9 @@ mod tests {
                         NAMESPACE,
                         LIMIT,
                         |_| async move {
-                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             )]
                             .into()
@@ -195,9 +195,9 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key.clone(),
-                        SakeCupsSuite::keyed::<PublicKey, _>(
+                        SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                             sake::X25519,
-                            sake::Legacy::V1,
+                            sake::KeyedVersion::V1,
                             cups::Version::V1,
                         ),
                         None,

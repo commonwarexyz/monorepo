@@ -12,6 +12,7 @@ ML-KEM-1024. The chain keeps finalizing through all five eras:
   epochs          0 .. A-1      A .. B-1      B .. C-1      C .. D-1      D ..
   handshake       SAKE V0       SAKE V2 (0)   SAKE V2 (1)   SAKE V2 (1)   SAKE V2 (2)
   key exchange    X25519        ML-KEM-768    ML-KEM-768    ML-KEM-768    ML-KEM-1024
+  transcript      BLAKE3        SHA3-256      SHA3-256      SHA3-256      SHA3-256
   handshake key   Ed25519       ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
   records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1
   certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
@@ -21,13 +22,16 @@ ML-KEM-1024. The chain keeps finalizing through all five eras:
 ```
 
 `FN-DSA-512'` is a second FN-DSA-512 key of each node. The number after `SAKE V2` is the scheme
-byte. It names an entry of the network's protocol registry: a key type, a key exchange, and a
-record protocol. It does not name a key. Each boundary changes something else:
+byte. Each byte identifies a key type, key exchange, transcript hasher and record protocol.
+The classical suite keeps BLAKE3 while the V2 suites use SHA3-256 for the two public key
+hashes and the signed handshake transcript. CUPS derives both traffic keys from that same
+transcript, using SHAKE256 for the V2 suites. A node can serve both kinds of connection
+while it tracks peer sets on either side of epoch `A`.
 
 ```text
   at   changes                                                     stays
   A    entry, key, records, certificate scheme and keys, marshal,  names
-       hash of blocks and of the leader order
+       transcript hasher, hash of blocks and of the leader order
   B    entry (key type, scheme byte), key, certificate scheme      key exchange, records, marshal
   C    key of every node, for handshakes and certificates          entry and its scheme byte
   D    entry (key exchange, scheme byte)                           keys, records, certificates
@@ -128,22 +132,23 @@ restarted. The last column lists the suites it accepts from a peer it has no lin
 
 ## Nodes That Are Behind
 
-Nodes learn peer sets at different times: a node that stopped, or that joins late, has not
-registered the newest sets of the others. It still connects, from either side, while the others
-track a set it shares with them:
+A node that restarts or joins late first dials with the keys of its own era. A peer that
+has moved ahead can still answer while it tracks a set of that era. In the other direction,
+the peer tries its newest pair first. The node may already accept it because it registers
+the next era in advance. With the default schedule, an epoch 10 dialer tries these
+pairs in order when neither end has a link and the listener is free to accept one.
 
 ```text
-  the node dials      the pair of its own era. The others answer under it while they track
-                      a set of that era, although they have moved to new keys or a new entry.
-  the others dial     their newest pair first, which the node refuses before the handshake.
-                      Each failed dial moves to the pair of the next older set, until one
-                      names keys and an entry the node registered. The newest such pair is
-                      that of the era after the node's, which it registered one era ahead.
+  dialer's set   pair         listener at epoch 9     listener at epoch 5
+  21             Rekeyed      accepts from set 18     refuses
+  20             MlKem1024                            refuses
+  19             FnDsa                                accepts from set 10
 ```
 
-Once connected, the node catches up one epoch at a time, and each link moves to the newest pair
-both ends track. A node in an era connects while the others track a set of that era or of the
-next:
+Each failed dial advances to the next distinct pair. A registration that changes the dial
+order starts it over. The grace period below must allow time for retries before the last
+shared set expires. Once connected, the node catches up one epoch at a time and each link
+moves to the newest pair both ends track.
 
 ```text
   the node is in   the others reach it until they enter epoch   A = 2, B = 6, C = 10, D = 14
@@ -153,10 +158,8 @@ next:
   Rekeyed          always
 ```
 
-After that the node can no longer connect, so the number of tracked peer sets is its grace
-period. Within it, connecting can take several attempts. Every dial starts the `lookup`
-connection cooldown for that peer on the dialing side, whether or not it connects, and a dial
-that arrives from the peer during the cooldown is turned down.
+Every dial starts the `lookup` connection cooldown for that peer on the dialing side.
+A dial that arrives from the peer during the cooldown cannot reserve a connection.
 
 A name is only as strong as the weakest suite still accepted, so a longer grace period keeps old
 keys and old entries accepted for longer. The `lookup` documentation describes this overlap.
@@ -203,10 +206,10 @@ syncs every block from genesis:
 cargo run --release --bin commonware-upgrade -- validator --index 4
 ```
 
-Every node dials every other at `127.0.0.1` on port `3000 + index`, so the validators can always
-dial the observer. Each node logs `entered epoch` with the cryptography of each epoch it enters,
-and `connected` with the suites of each connection. A validator that stops and starts later
-registers its tracked peer sets again, enters each epoch it missed in turn, and catches up, as
-the observer does.
+Every node dials every other at `127.0.0.1` on port `3000 + index`. Each node logs
+`entered epoch` with the cryptography of each epoch and `handshake completed` with the
+suites the two peers authenticated. Lookup can still refuse the connection before it
+carries traffic. A restarted validator registers its tracked peer sets again and catches
+up one epoch at a time, as the observer does.
 
 Each node keeps its storage in `./data/node-<index>`. Remove `./data` to start a new network.
