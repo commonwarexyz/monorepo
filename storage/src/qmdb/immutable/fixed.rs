@@ -240,6 +240,7 @@ mod tests {
                 },
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(8),
+                apply_batch_size: NZU64!(8),
                 db_config: cfg,
                 update_rx: None,
                 finish_rx: None,

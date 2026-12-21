@@ -159,6 +159,7 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                     snapshot_publisher: Publisher::new(&publication_context).0,
                     sync_config: SyncEngineConfig {
                         fetch_batch_size: NZU64!(1),
+                        apply_batch_size: NZU64!(1),
                         max_outstanding_requests: NZUsize!(1),
                     },
                     prune_config: None,

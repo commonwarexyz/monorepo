@@ -17,6 +17,7 @@ use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
 use commonware_utils::range::NonEmptyRange;
+use std::num::NonZeroU64;
 
 impl<F, E, K, V, C, H, T, S> sync::Database for immutable::Db<F, E, K, V, C, H, T, S>
 where
@@ -99,6 +100,7 @@ where
         log: C,
         pinned_nodes: Option<Vec<H::Digest>>,
         range: NonEmptyRange<Location<F>>,
+        apply_batch_size: NonZeroU64,
     ) -> Result<Self, Error<F>> {
         let hasher = qmdb::hasher::<H>();
 
@@ -109,7 +111,7 @@ where
             hasher,
             range.start(),
             pinned_nodes.unwrap_or_default(),
-            authenticated::APPLY_BATCH_SIZE,
+            apply_batch_size,
         )
         .await?;
 

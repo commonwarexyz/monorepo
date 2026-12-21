@@ -1464,6 +1464,7 @@ fn out_of_order_certifications_complete_on_qmdb() {
                 resolvers: NoopQmdbResolver,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
+                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
                 prune_config: None,
@@ -1590,6 +1591,7 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
                 resolvers: NoopQmdbResolver,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
+                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
                 snapshot_publisher,
@@ -1795,6 +1797,7 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                 resolvers: NoopQmdbResolver,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
+                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
                 prune_config: None,
@@ -1968,6 +1971,7 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
                 resolvers: (NoopQmdbResolver, NoopCompactQmdbResolver),
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
+                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
                 prune_config: None,
@@ -2449,6 +2453,7 @@ macro_rules! start_qmdb_node {
                 resolvers: $resolvers,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
+                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
                 prune_config: $prune_config,
@@ -3300,6 +3305,7 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
                 resolvers: (NoopQmdbResolver, NoopCompactQmdbResolver),
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
+                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
                 // The first prune runs at block 4 and targets block 3's floor,

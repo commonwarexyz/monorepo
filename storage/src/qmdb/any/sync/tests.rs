@@ -96,6 +96,7 @@ where
             },
             context: context.child("client"),
             source: Arc::new(target_db),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: None,
             finish_rx: None,
@@ -147,6 +148,7 @@ where
                 range: non_empty_range!(initial_lower_bound, upper_bound),
             },
             source: target_db.clone(),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(10),
             update_rx: Some(update_receiver),
             finish_rx: None,
@@ -216,6 +218,7 @@ where
             fetch_batch_size: NZU64!(10),
             target: initial_target.clone(),
             source: target_db.clone(),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: Some(update_receiver),
             finish_rx: Some(finish_receiver),
@@ -348,6 +351,7 @@ where
             fetch_batch_size: NZU64!(2),
             target: initial_target.clone(),
             source: target_db.clone(),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: Some(update_receiver),
             finish_rx: Some(finish_receiver),
@@ -454,6 +458,7 @@ where
             fetch_batch_size: NZU64!(3),
             target: target.clone(),
             source: target_db.clone(),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: None,
             finish_rx: Some(finish_receiver),
@@ -509,6 +514,7 @@ where
                 range: non_empty_range!(lower_bound, upper_bound),
             },
             source: target_db.clone(),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: None,
             finish_rx: Some(finish_receiver),
@@ -555,6 +561,7 @@ where
                 range: non_empty_range!(lower_bound, upper_bound),
             },
             source: target_db.clone(),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: None,
             finish_rx: None,
@@ -602,6 +609,7 @@ where
             },
             context: context.child("client"),
             source: target_db.clone(),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: None,
             finish_rx: None,
@@ -656,6 +664,7 @@ where
             journal,
             Some(pinned_nodes),
             non_empty_range!(sync_lower_bound, sync_upper_bound),
+            NZU64!(1024),
         )
         .await
         .unwrap();
@@ -728,6 +737,7 @@ where
             journal,
             Some(pinned_nodes),
             non_empty_range!(sync_lower_bound, sync_upper_bound),
+            NZU64!(1024),
         )
         .await
         .unwrap();
@@ -787,6 +797,7 @@ where
             journal,
             Some(pinned_nodes),
             non_empty_range!(lower_bound, upper_bound),
+            NZU64!(1024),
         )
         .await
         .unwrap();
@@ -832,6 +843,7 @@ where
             journal,
             None,
             non_empty_range!(Location::new(0), Location::new(1)),
+            NZU64!(1024),
         )
         .await
         .unwrap();
@@ -963,6 +975,7 @@ where
             },
             context: context.child("client"),
             source,
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: None,
             finish_rx: None,
@@ -1132,6 +1145,7 @@ where
             fetch_batch_size: NZU64!(1),
             target: old_target.clone(),
             source,
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(2),
             update_rx: Some(update_receiver),
             finish_rx: Some(finish_receiver),
@@ -1306,6 +1320,7 @@ where
                 log: log.clone(),
             },
             fetch_batch_size: NZU64!(32),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(OUTSTANDING),
             update_rx: Some(update_rx),
             finish_rx: None,

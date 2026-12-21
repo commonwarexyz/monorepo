@@ -26,10 +26,6 @@ use std::{
     sync::Arc,
 };
 
-// Only the pins survive each batch. Limit the temporary tree to about 16K
-// nodes, or 512 KiB of node digests with SHA-256.
-const PIN_BATCH_SIZE: usize = 1 << 13;
-
 /// Type alias for sync engine errors
 type Error<DB, S> =
     qmdb::sync::Error<<DB as Database>::Family, <S as Source>::Error, <DB as Database>::Digest>;
@@ -164,6 +160,8 @@ where
     pub max_outstanding_requests: NonZeroUsize,
     /// Maximum operations to fetch per batch
     pub fetch_batch_size: NonZeroU64,
+    /// Maximum operations per Merkle update when advancing pins or rebuilding the database.
+    pub apply_batch_size: NonZeroU64,
     /// Database-specific configuration
     pub db_config: DB::Config,
     /// Channel for receiving sync target updates.
@@ -201,6 +199,10 @@ where
     /// Pinned merkle nodes at `target.range.start()`, used for database construction.
     pinned_nodes: Option<Vec<DB::Digest>>,
 
+    /// Leaves applied to each temporary tree while advancing the boundary.
+    #[cfg(test)]
+    pub(super) pin_batch_sizes: Vec<u64>,
+
     /// The current sync target (root digest and operation bounds)
     target: Target<DB::Family, DB::Digest>,
 
@@ -209,6 +211,9 @@ where
 
     /// Maximum operations to fetch in a single batch
     fetch_batch_size: NonZeroU64,
+
+    /// Number of operations to apply in a single batch
+    apply_batch_size: NonZeroU64,
 
     /// Journal that operations are applied to during sync
     journal: DB::Journal,
@@ -309,9 +314,12 @@ where
             outstanding_requests: Requests::new(),
             fetched_operations: BTreeMap::new(),
             pinned_nodes,
+            #[cfg(test)]
+            pin_batch_sizes: Vec::new(),
             target: config.target,
             max_outstanding_requests: config.max_outstanding_requests,
             fetch_batch_size: config.fetch_batch_size,
+            apply_batch_size: config.apply_batch_size,
             journal,
             source: Arc::new(config.source),
             context: config.context,
@@ -435,17 +443,20 @@ where
         let config = self.config.journal_config();
 
         // Several small batches can share the digests from one journal read.
+        let batch_size = usize::try_from(self.apply_batch_size.get()).unwrap_or(usize::MAX);
         while start < new_start {
             let leaves = self
                 .journal
                 .replay_leaves(&config, start..new_start, &hasher)
                 .await?;
-            for chunk in leaves.chunks(PIN_BATCH_SIZE) {
+            for chunk in leaves.chunks(batch_size) {
                 let base = Mem::from_components(Vec::new(), start, pins)?;
                 let tree = base
                     .new_batch()
                     .add_leaf_digests(chunk.iter().copied())
                     .merkleize(&base, &hasher);
+                #[cfg(test)]
+                self.pin_batch_sizes.push(*tree.leaves() - *start);
                 start = tree.leaves();
                 pins = tree.pinned_nodes_at(&base, start)?;
             }
@@ -778,6 +789,7 @@ where
             self.journal,
             self.pinned_nodes,
             self.target.range,
+            self.apply_batch_size,
         )
         .await?;
 
@@ -949,6 +961,7 @@ pub(crate) mod tests {
             _journal: TestJournal,
             _pinned_nodes: Option<Vec<sha256::Digest>>,
             _range: commonware_utils::range::NonEmptyRange<Location<MmrFamily>>,
+            _apply_batch_size: NonZeroU64,
         ) -> Result<Self, qmdb::Error<MmrFamily>> {
             Ok(Self)
         }
@@ -1014,6 +1027,7 @@ pub(crate) mod tests {
             },
             max_outstanding_requests: NZUsize!(1),
             fetch_batch_size: NZU64!(1),
+            apply_batch_size: NZU64!(1),
             db_config: TestConfig {
                 journal_size,
                 local_state_discards: Arc::new(AtomicUsize::new(0)),
@@ -1042,6 +1056,7 @@ pub(crate) mod tests {
             },
             max_outstanding_requests: NZUsize!(1),
             fetch_batch_size: NZU64!(1),
+            apply_batch_size: NZU64!(1),
             update_rx: None,
             finish_rx: None,
             reached_target_tx: None,
@@ -1351,6 +1366,7 @@ pub(crate) mod tests {
                 target: target.clone(),
                 context,
                 source: target_db.clone(),
+                apply_batch_size: NZU64!(1024),
                 max_outstanding_requests: NZUsize!(1),
                 update_rx: None,
                 finish_rx: None,
@@ -1418,6 +1434,7 @@ pub(crate) mod tests {
                 target: target.clone(),
                 context,
                 source: target_db.clone(),
+                apply_batch_size: NZU64!(1024),
                 max_outstanding_requests: NZUsize!(1),
                 update_rx: None,
                 finish_rx: None,

@@ -100,6 +100,7 @@ where
             },
             context: context.child("client"),
             source: target_db.clone(),
+            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: None,
             finish_rx: None,

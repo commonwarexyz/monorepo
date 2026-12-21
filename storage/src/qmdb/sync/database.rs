@@ -14,7 +14,7 @@ use commonware_codec::{Encode, EncodeShared};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_utils::{non_empty_range, range::NonEmptyRange};
-use std::future::Future;
+use std::{future::Future, num::NonZeroU64};
 
 /// Database configuration that can produce the configuration for its sync journal.
 pub trait Config {
@@ -139,6 +139,7 @@ pub(in crate::qmdb) trait Hooks<DB: Database>: Sized + Send {
         journal: DB::Journal,
         pinned_nodes: Option<Vec<DB::Digest>>,
         range: NonEmptyRange<Location<DB::Family>>,
+        apply_batch_size: NonZeroU64,
     ) -> impl Future<Output = Result<Self, Error<DB::Family>>> + Send;
 
     /// Persist any state that must remain provisional until the engine verifies the rebuilt root.
@@ -249,7 +250,7 @@ mod tests {
     use super::{Journal as _, journal_covers_range, local_pinned_nodes};
     use crate::{
         journal::{authenticated, contiguous::fixed},
-        merkle::{Location, batch::BATCH_LEAVES, mmr::Family as MmrFamily},
+        merkle::{Location, mmr::Family as MmrFamily},
         qmdb::{
             self,
             keyless::{self, fixed::Operation},
@@ -361,6 +362,7 @@ mod tests {
                     },
                     max_outstanding_requests: NZUsize!(1),
                     fetch_batch_size: NZU64!(10),
+                    apply_batch_size: NZU64!(10),
                     db_config: config.clone(),
                     update_rx: None,
                     finish_rx: None,
@@ -405,15 +407,20 @@ mod tests {
         });
     }
 
-    #[test]
-    fn advancing_pins_shares_one_read_across_batches() {
+    #[rstest]
+    #[case::small_batches(4096, &[4096, 4096, 3])]
+    #[case::whole_prefix(u64::MAX, &[8195])]
+    fn advancing_pins_shares_one_read_across_batches(
+        #[case] limit: u64,
+        #[case] expected: &'static [u64],
+    ) {
         deterministic::Runner::default().start(|context| async move {
             // Keep the retired prefix and a few surviving operations in one blob.
             let mut config = keyless_config("-pin-batches");
             config.log.items_per_blob = NZU64!(1 << 15);
             config.log.replay_buffer = NZUsize!(2 << 20);
             config.log.page_cache = CacheRef::new(NZU16!(4096), NZUsize!(5));
-            let start = Location::new(2 * 8192 + 3);
+            let start = Location::new(8195);
             let values: Vec<_> = (0..*start + 3).collect();
             let db = keyless_db(context.child("seed"), config.clone(), 0, &[&values]).await;
             let target = sync::Database::target(&db);
@@ -448,6 +455,7 @@ mod tests {
                 source: SequenceSource::new(vec![reply]),
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(1),
+                apply_batch_size: NZU64!(limit),
                 update_rx: Some(rx),
                 finish_rx: None,
                 reached_target_tx: None,
@@ -456,14 +464,13 @@ mod tests {
             .unwrap();
             assert!(tx.send_lossy(next.clone()));
             recordings.clear();
-            BATCH_LEAVES.set(Some(Vec::new()));
             let NextStep::Continue(engine) = engine.step().await.unwrap() else {
                 panic!("the new commit is still missing");
             };
-            assert_eq!(BATCH_LEAVES.take().unwrap(), [8192, 8192, 3]);
+            assert_eq!(engine.pin_batch_sizes, expected);
             assert_eq!(recordings.snapshot().reads.len(), 1);
 
-            // Both full batches and the short tail contribute to the authenticated boundary.
+            // Splitting the prefix must preserve the authenticated boundary.
             let synced = engine.sync().await.unwrap();
             assert_eq!(sync::Database::target(&synced), next);
             assert_eq!(synced.pinned_nodes_at(start).await.unwrap(), pins);
@@ -553,6 +560,7 @@ mod tests {
                 },
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(1),
+                apply_batch_size: NZU64!(1),
                 db_config: local_config.clone(),
                 update_rx: None,
                 finish_rx: None,
@@ -597,6 +605,7 @@ mod tests {
                     target: target.clone(),
                     max_outstanding_requests: NZUsize!(1),
                     fetch_batch_size: NZU64!(4),
+                    apply_batch_size: NZU64!(4),
                     db_config: local_config.clone(),
                     update_rx: None,
                     finish_rx: None,
@@ -617,6 +626,7 @@ mod tests {
                 target: target.clone(),
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(4),
+                apply_batch_size: NZU64!(4),
                 db_config: local_config.clone(),
                 update_rx: None,
                 finish_rx: None,
@@ -678,6 +688,7 @@ mod tests {
                 },
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(1),
+                apply_batch_size: NZU64!(1),
                 db_config: local_config.clone(),
                 update_rx: None,
                 finish_rx: None,
@@ -739,6 +750,7 @@ mod tests {
                 target: target.clone(),
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(2),
+                apply_batch_size: NZU64!(2),
                 db_config: local_config.clone(),
                 update_rx: None,
                 finish_rx: None,
@@ -831,6 +843,7 @@ mod tests {
                 target,
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(2),
+                apply_batch_size: NZU64!(2),
                 db_config: local.clone(),
                 update_rx,
                 finish_rx: None,

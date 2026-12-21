@@ -134,6 +134,7 @@ where
         fetch_batch_size: NZU64!((fetch_batch_size % 100) + 1),
         target,
         source,
+        apply_batch_size: NZU64!(100),
         max_outstanding_requests: NZUsize!(10),
     };
 
