@@ -22,7 +22,7 @@ use crate::{
 };
 use commonware_macros::{select, stability};
 #[stability(BETA)]
-use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+use commonware_parallel::{Rayon, RayonPools, rayon::ThreadPoolBuilder};
 use commonware_utils::{NZDuration, NZUsize, NonZeroDuration, sync::Mutex, sys_rng};
 use rand_core::{Rng, TryCryptoRng, TryRng};
 use std::{
@@ -324,6 +324,7 @@ impl Default for Config {
 
 /// Runtime based on [Tokio](https://tokio.rs).
 pub struct Executor {
+    rayon: RayonPools,
     registry: Registry,
     metrics: Arc<Metrics>,
     runtime: RuntimeHandle,
@@ -473,6 +474,7 @@ impl crate::Runner for Runner {
 
         // Initialize executor
         let executor = Arc::new(Executor {
+            rayon: RayonPools::default(),
             registry,
             metrics,
             runtime: runtime.handle().clone(),
@@ -684,7 +686,10 @@ impl crate::Strategizer for Context {
         if let Some(hook) = self.executor.thread_start_hook.clone() {
             builder = builder.start_handler(move |_| hook());
         }
-        Rayon::new(builder).expect("the Tokio Rayon thread pool must build")
+        self.executor
+            .rayon
+            .build(builder)
+            .expect("the Tokio Rayon thread pool must build")
     }
 }
 

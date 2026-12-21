@@ -1477,6 +1477,8 @@ commonware_macros::stability_scope!(BETA {
     }
 });
 commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
+    pub use topology::RayonPools;
+
     /// A shared [`rayon::ThreadPool`].
     pub type ThreadPool = Arc<rayon::ThreadPool>;
 
@@ -1509,9 +1511,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
     /// the call, within its own affinity mask. The caller's own code in that call, such as a
     /// [`Strategy::run_batches`] body, runs under that mask, and threads it creates inherit it.
     ///
-    /// A pool keeps the CPUs of the thread that creates it. To give several pools their own CPUs,
-    /// create each from a thread pinned to its share. A pool created from inside a job or a
-    /// strategy call gets only the CPUs that thread was kept to, so it can end up in one domain.
+    /// A pool inherits the CPUs of the thread that creates it. Use [`RayonPools`] to coordinate
+    /// placement across pools. A pool created inside a job or a strategy call can inherit a
+    /// single domain from that thread.
     ///
     /// A worker's nested calls, joins, and spawned jobs inherit its placement. A job that
     /// [`Strategy::spawn`] hands to the pool from outside it can start on any idle worker and

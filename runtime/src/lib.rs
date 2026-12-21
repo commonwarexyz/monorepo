@@ -18,6 +18,10 @@
 //! `Runner` trait and drives execution of a runtime. The `Context` implements any number of the
 //! other traits to provide core functionality.
 //!
+//! In Tokio and io_uring, each call to [`Strategizer::strategy`] creates a compute pool.
+//! Pools in the same runner coordinate worker placement through [`commonware_parallel::RayonPools`].
+//! Clone a strategy to share its workers.
+//!
 //! # Status
 //!
 //! Stability varies by primitive. See [README](https://github.com/commonwarexyz/monorepo#stability) for details.
