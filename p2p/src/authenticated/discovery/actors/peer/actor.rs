@@ -214,12 +214,13 @@ where
             .context
             .child("receiver")
             .spawn(move |context| async move {
+                let signatures = &self.info_verifier.signatures;
                 let cfg = types::PayloadConfig {
                     max_bit_vec: self.max_bit_vec,
                     max_peers: self.max_peers,
                     max_data_length: self.max_message_size,
-                    max_signature_size: self.info_verifier.max_signature_size,
-                    keyed: self.info_verifier.keyed_signature_size,
+                    max_signature_size: signatures.max_named_size(),
+                    keyed: signatures.keyed_size(),
                 };
 
                 // Taking this handle on the first greeting keeps the per-frame

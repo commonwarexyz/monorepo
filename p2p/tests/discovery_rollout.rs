@@ -111,9 +111,8 @@ type Keyed<U> = Arc<Mutex<Vec<(<U as Upgrader>::Name, <U as Upgrader>::Name)>>>;
 #[derive(Clone)]
 struct Observed<U: Upgrader> {
     recorded: Recorded<U>,
-    /// All connections of a network share the two sizes read at startup.
-    max_size_read: Arc<AtomicBool>,
-    keyed_size_read: Arc<AtomicBool>,
+    /// Shared by every connection of one network instance.
+    signatures_read: Arc<AtomicBool>,
     /// Dials that failed, as (local name, peer name, suite).
     failed: Used<U>,
     /// Address records verified under a suite, as (local name, name of the record, suite).
@@ -226,12 +225,25 @@ impl<U: discovery::Upgrader> discovery::Records<U::Name, U::Suite> for Observed<
 where
     U::Suite: Clone + Send + Sync + 'static,
 {
-    fn max_signature_size(&self) -> usize {
+    fn signatures(&self) -> discovery::Signatures<U::Name> {
         assert!(
-            !self.max_size_read.swap(true, Ordering::Relaxed),
-            "discovery read the maximum signature size twice"
+            !self.signatures_read.swap(true, Ordering::Relaxed),
+            "discovery must reuse the signature formats it read at startup"
         );
-        self.recorded.inner.identity().max_signature_size()
+        let mut signatures = self.recorded.inner.identity().signatures();
+        if let discovery::Signatures::Both { verify_keyed, .. } = &mut signatures {
+            let inner = verify_keyed.clone();
+            let local = self.recorded.name();
+            let keyed = self.keyed.clone();
+            *verify_keyed = Arc::new(move |name, namespace, message, signature| {
+                let valid = inner(name, namespace, message, signature);
+                if valid {
+                    keyed.lock().push((local.clone(), name.clone()));
+                }
+                valid
+            });
+        }
+        signatures
     }
 
     fn sign(
@@ -268,32 +280,6 @@ where
 
     fn scheme(&self, suite: &U::Suite) -> Option<u8> {
         self.recorded.inner.identity().scheme(suite)
-    }
-
-    fn keyed_signature_size(&self) -> Option<usize> {
-        assert!(
-            !self.keyed_size_read.swap(true, Ordering::Relaxed),
-            "discovery read the keyed signature width twice"
-        );
-        self.recorded.inner.identity().keyed_signature_size()
-    }
-
-    fn verify_keyed(
-        &self,
-        name: &U::Name,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        let verified = self
-            .recorded
-            .inner
-            .identity()
-            .verify_keyed(name, namespace, message, signature);
-        if verified {
-            self.keyed.lock().push((self.recorded.name(), name.clone()));
-        }
-        verified
     }
 }
 
@@ -454,11 +440,9 @@ fn start(
         ),
         Level::Multi => rollout(peer.name.clone(), peer.ed25519.clone(), peer.key.clone()),
     };
-    let max_size_read = Arc::new(AtomicBool::new(false));
-    let keyed_size_read = Arc::new(AtomicBool::new(false));
+    let signatures_read = Arc::new(AtomicBool::new(false));
     let upgrader = Observed {
-        max_size_read: max_size_read.clone(),
-        keyed_size_read: keyed_size_read.clone(),
+        signatures_read: signatures_read.clone(),
         recorded: Recorded {
             inner: inner.clone(),
             dialed: world.dialed.clone(),
@@ -471,8 +455,8 @@ fn start(
     };
     let (oracle, tasks) = launch(context, world, upgrader, peer.port, bootstrapper);
     assert!(
-        max_size_read.load(Ordering::Relaxed) && keyed_size_read.load(Ordering::Relaxed),
-        "discovery must read both signature sizes before the first peer set"
+        signatures_read.load(Ordering::Relaxed),
+        "discovery must know the signature formats before the first peer set"
     );
     peer.node = Some(Node {
         oracle,

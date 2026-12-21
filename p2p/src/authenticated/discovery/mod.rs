@@ -205,8 +205,7 @@
 //! ```
 //!
 //! The node signs once per own suite, on first use, and keeps the signature.
-//! [`Network::new`] reads the [maximum signature size](Records::max_signature_size) and
-//! [keyed signature width](Records::keyed_signature_size) once, before tracking any sets.
+//! [`Network::new`] reads [`Records::signatures`] once to size frames and decode records.
 //! A keyed `Peers` reply carries neither a set index nor a signature length, so the
 //! receiver uses the same fixed width for every keyed suite.
 //!
@@ -612,6 +611,7 @@ use commonware_stream::{
     sake::{Identity, Sake},
 };
 use commonware_utils::{Array, NonEmptyBytes};
+use std::sync::Arc;
 
 mod actors;
 mod config;
@@ -628,13 +628,58 @@ pub use actors::tracker::Oracle;
 pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
+/// Signature formats configured at startup. Each peer set can use any supported format.
+#[derive(Clone)]
+pub enum Signatures<N> {
+    /// Accept only named records. Reject keyed `Greeting` and `Peers` messages at decode time.
+    NamedOnly {
+        /// Maximum encoded signature size in bytes for named records.
+        max_named_size: usize,
+    },
+    /// Accept both named and keyed records.
+    Both {
+        /// Maximum encoded signature size in bytes for named records.
+        max_named_size: usize,
+        /// Fixed signature width in bytes shared by all keyed suites.
+        keyed_size: usize,
+        /// Verifies a keyed record using the peer's name as its public key.
+        verify_keyed: Arc<VerifyKeyed<N>>,
+    },
+}
+
+impl<N> Signatures<N> {
+    fn max_size(&self) -> usize {
+        self.max_named_size().max(self.keyed_size().unwrap_or(0))
+    }
+
+    const fn max_named_size(&self) -> usize {
+        match self {
+            Self::NamedOnly { max_named_size } | Self::Both { max_named_size, .. } => {
+                *max_named_size
+            }
+        }
+    }
+
+    const fn keyed_size(&self) -> Option<usize> {
+        match self {
+            Self::NamedOnly { .. } => None,
+            Self::Both { keyed_size, .. } => Some(*keyed_size),
+        }
+    }
+}
+
+/// Verifies a keyed record under the peer's name. Arguments are the name, namespace,
+/// signed message and encoded signature. Invalid names and signatures must return false.
+pub type VerifyKeyed<N> = dyn Fn(&N, NonEmptyBytes<'_>, &[u8], &[u8]) -> bool + Send + Sync;
+
 /// Signs and verifies discovery address records under the key a suite `S` gives a peer `N`.
 ///
 /// Discovery uses nonempty namespaces. Implementations must keep record signatures separate
 /// from any signatures used to authenticate connections.
 pub trait Records<N: Array, S>: Send + Sync + 'static {
-    /// Returns an upper bound on the encoded size of a signature under any suite.
-    fn max_signature_size(&self) -> usize;
+    /// Returns the signature formats of all configured suites, including those a later
+    /// peer set may use. [Network::new] reads this once before tracking any sets.
+    fn signatures(&self) -> Signatures<N>;
 
     /// Signs `message` in `namespace` with the key the own suite `own` names for the local
     /// name, returning the encoded signature bytes.
@@ -657,22 +702,9 @@ pub trait Records<N: Array, S>: Send + Sync + 'static {
         signature: &[u8],
     ) -> bool;
 
-    /// Returns the scheme byte for named records or `None` for keyed records.
+    /// Returns the scheme byte for named records. A suite that returns `None` uses
+    /// the keyed format in [`Self::signatures`].
     fn scheme(&self, suite: &S) -> Option<u8>;
-
-    /// Returns the fixed signature width in bytes for keyed records, or `None` if
-    /// the identity only supports named records.
-    fn keyed_signature_size(&self) -> Option<usize>;
-
-    /// Verifies a keyed record using the peer's name as its public key.
-    /// Returns `false` if keyed records are unsupported or the name is invalid.
-    fn verify_keyed(
-        &self,
-        name: &N,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool;
 }
 
 /// Provides the identity that authenticates this node's connections.
@@ -716,8 +748,19 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
 
 /// CUPS selects record framing. The handshake suite selects the identity key.
 impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
-    fn max_signature_size(&self) -> usize {
-        self.max_signature_size()
+    fn signatures(&self) -> Signatures<N> {
+        let max_named_size = self.max_signature_size();
+        let Some(keyed_size) = self.keyed_signature_size() else {
+            return Signatures::NamedOnly { max_named_size };
+        };
+        let identity = self.clone();
+        Signatures::Both {
+            max_named_size,
+            keyed_size,
+            verify_keyed: Arc::new(move |name, namespace, message, signature| {
+                identity.verify_keyed(name, namespace, message, signature)
+            }),
+        }
     }
 
     fn sign(
@@ -742,20 +785,6 @@ impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
 
     fn scheme(&self, suite: &SakeCupsSuite) -> Option<u8> {
         suite.handshake().scheme()
-    }
-
-    fn keyed_signature_size(&self) -> Option<usize> {
-        self.keyed_signature_size()
-    }
-
-    fn verify_keyed(
-        &self,
-        name: &N,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        self.verify_keyed(name, namespace, message, signature)
     }
 }
 
@@ -3282,8 +3311,10 @@ mod tests {
                 &signature
             ));
         }
-        assert!(!Records::verify_keyed(
-            &identity,
+        let Signatures::Both { verify_keyed, .. } = identity.signatures() else {
+            panic!("expected keyed and named signatures");
+        };
+        assert!(!verify_keyed(
             &key,
             GOSSIP_NAMESPACE,
             summary.as_ref(),
@@ -3293,7 +3324,10 @@ mod tests {
         // A secp256r1 name is not the encoding of an Ed25519 key.
         let name = standard::PrivateKey::from_seed(0).public_key();
         let identity = Identity::new(name.clone()).with::<Blake3>(signer, sake::X25519);
-        assert_eq!(Records::keyed_signature_size(&identity), None);
+        assert!(matches!(
+            identity.signatures(),
+            Signatures::NamedOnly { .. }
+        ));
         let signature =
             Records::sign(&identity, &labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |suite| {
@@ -3758,7 +3792,7 @@ mod tests {
                 info.signature.0.as_ref(),
             )
         };
-        let width = Records::keyed_signature_size(multi.identity()).unwrap();
+        let width = multi.identity().signatures().keyed_size().unwrap();
         let read_by_multi =
             types::Info::<ed25519::PublicKey>::decode_cfg(stock_record.encode(), &width).unwrap();
         assert!(verifies(&multi, &read_by_multi));
