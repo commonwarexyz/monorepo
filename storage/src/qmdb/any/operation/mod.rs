@@ -36,10 +36,10 @@ pub trait OperationCodec<F: Family, S: Update<ValueEncoding = Self>>: ValueEncod
 pub(in crate::qmdb) fn read_key_prefix<K: Read>(
     buf: &mut impl Buf,
     cfg: &K::Cfg,
-) -> Result<Option<(K, bool)>, CodecError> {
+) -> Result<Option<(bool, K)>, CodecError> {
     match u8::read(buf)? {
         tag @ (UPDATE_CONTEXT | DELETE_CONTEXT) => {
-            Ok(Some((K::read_cfg(buf, cfg)?, tag == DELETE_CONTEXT)))
+            Ok(Some((tag == DELETE_CONTEXT, K::read_cfg(buf, cfg)?)))
         }
         COMMIT_CONTEXT => Ok(None),
         tag => Err(CodecError::InvalidEnum(tag)),
@@ -54,7 +54,7 @@ impl<K: Read> Read for UpdateKey<K> {
     type Cfg = K::Cfg;
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
-        let Some((key, false)) = read_key_prefix(buf, cfg)? else {
+        let Some((false, key)) = read_key_prefix(buf, cfg)? else {
             return Err(CodecError::Invalid("UpdateKey", "expected an update"));
         };
         buf.advance(buf.remaining());
@@ -192,7 +192,7 @@ mod tests {
         let prefix = 1 + value.key().map_or(0, EncodeSize::encode_size);
         let len = encoded.len();
         let key = read_key_prefix::<S::Key>(&mut encoded, cfg.key_config()).unwrap();
-        assert_eq!(key, value.key().cloned().map(|k| (k, value.is_delete())));
+        assert_eq!(key, value.key().cloned().map(|k| (value.is_delete(), k)));
         assert_eq!(len - encoded.len(), prefix);
     }
 
