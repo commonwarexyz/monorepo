@@ -361,9 +361,11 @@ cfg_if::cfg_if! {
                     return None;
                 }
 
-                // Give narrower masks first choice within each pass. Reserve full
-                // groups across all pools before a remainder can split one up.
-                plans.sort_by_cached_key(|plan| plan.allowed.cpus().count());
+                // Give narrower masks first choice. On ties, single-worker pools
+                // go last because they cannot take a home.
+                plans.sort_by_cached_key(|plan| (plan.allowed.cpus().count(), plan.workers() == 1));
+
+                // Reserve full groups across all pools before a remainder can split one up.
                 let mut taken = CpuSet::empty();
                 if plans.iter_mut().all(|plan| plan.reserve_homes(&mut taken).is_some())
                     && plans.iter_mut().all(|plan| plan.reserve_groups(&mut taken).is_some())
@@ -2385,6 +2387,35 @@ mod tests {
         }
 
         #[test]
+        fn split_places_single_worker_pools_last_on_ties() {
+            let lists: Vec<_> = (0..8).map(|cpu| (cpu, (cpu / 4).to_string())).collect();
+            let topology = Topology::from_lists(&lists).unwrap();
+            let allowed = cpu_set(0..8);
+
+            // A and B can share one cache when the four workers in C arrive.
+            //
+            //   cache 0   cache 1
+            //   AAAA      BBBB
+            //   CCCC      ABAA
+            let mut plans = [1, 1, 4].map(|n| allocation(&topology, &allowed, n));
+            Allocation::split(&mut plans[..2]);
+            assert_share(&plans[0], 0..4);
+            assert_share(&plans[1], 4..8);
+            Allocation::split(&mut plans);
+            assert_share(&plans[2], 0..4);
+
+            // A single worker with fewer choices still picks first.
+            let narrow = cpu_set([0, 1, 4]);
+            let mut plans = [
+                allocation(&topology, &allowed, 4),
+                allocation(&topology, &narrow, 1),
+            ];
+            Allocation::split(&mut plans);
+            assert_share(&plans[0], 4..8);
+            assert_share(&plans[1], 0..2);
+        }
+
+        #[test]
         fn split_breaks_capacity_ties_with_previous_placement() {
             let lists: Vec<_> = (0..24).map(|cpu| (cpu, (cpu / 8).to_string())).collect();
             let topology = Topology::from_lists(&lists).unwrap();
@@ -3167,17 +3198,20 @@ mod tests {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
                 let topology = cache_layout(a, b);
 
-                // The third pool takes the last CPU of each cache. The fourth cannot fit.
+                // Two single-worker pools take one spare each before the extra pool joins.
                 let first = build_pool(&pools, topology, a.len() - 1);
                 let second = build_pool(&pools, topology, b.len() - 1);
-                let third = build_pool(&pools, topology, 2);
+                let third = build_pool(&pools, topology, 1);
+                let fourth = build_pool(&pools, topology, 1);
                 let _extra = build_pool(&pools, topology, cpus.len());
                 assert_masks(&first, &a[..a.len() - 1]);
                 assert_masks(&second, &b[..b.len() - 1]);
 
-                // The split can shrink even while the fourth pool runs independently.
+                // Each cache regains its spare while the extra pool runs independently.
                 drop(third);
                 assert_masks(&first, a);
+                assert_masks(&second, &b[..b.len() - 1]);
+                drop(fourth);
                 assert_masks(&second, b);
                 drop(second);
                 assert_masks(&first, cpus);
@@ -3223,13 +3257,15 @@ mod tests {
                 assert_masks(&first, a);
                 assert_masks(&second, b);
 
-                // A third pool needs exactly those two CPUs.
-                let third = build_pool(&pools, topology, 2);
+                // Two single-worker pools take one spare each.
+                let third = build_pool(&pools, topology, 1);
+                let fourth = build_pool(&pools, topology, 1);
                 let (a_spare, a_used) = a.split_last().unwrap();
                 let (b_spare, b_used) = b.split_last().unwrap();
                 assert_masks(&first, a_used);
                 assert_masks(&second, b_used);
-                assert_masks(&third, &[*a_spare, *b_spare]);
+                assert_masks(&third, &[*a_spare]);
+                assert_masks(&fourth, &[*b_spare]);
 
                 // A job retains its pool even after the strategy and builder go away.
                 let job = third.wide();
@@ -3238,6 +3274,7 @@ mod tests {
                 assert_masks(&first, a_used);
                 drop(job);
                 assert_masks(&first, a);
+                drop(fourth);
                 assert_masks(&second, b);
             });
         }
