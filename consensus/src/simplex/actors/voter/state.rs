@@ -1926,7 +1926,10 @@ mod tests {
         simplex::{
             elector::{Config as _, Dynamic, RoundRobin, RoundRobinElector, Terms},
             mocks,
-            scheme::{ed25519, wots_c},
+            scheme::{
+                ed25519,
+                wots_c::{self, fallback},
+            },
             types::{
                 Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
             },
@@ -1936,7 +1939,7 @@ mod tests {
     use commonware_cryptography::{
         Hasher as _,
         certificate::{Roster as _, mocks::Fixture},
-        ed25519::PublicKey,
+        ed25519::{PrivateKey, PublicKey},
         sha256::{Digest as Sha256Digest, Sha256},
     };
     use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
@@ -2082,12 +2085,8 @@ mod tests {
         });
     }
 
-    type TestState = State<
-        deterministic::Context,
-        ed25519::Scheme<PublicKey>,
-        RoundRobinElector<ed25519::Scheme<PublicKey>>,
-        Sha256Digest,
-    >;
+    type TestState<S = ed25519::Scheme<PublicKey>> =
+        State<deterministic::Context, S, RoundRobinElector<S>, Sha256Digest>;
 
     fn setup_state(
         context: &mut deterministic::Context,
@@ -2161,17 +2160,16 @@ mod tests {
         (fixture, state)
     }
 
-    /// Builds the state [setup_state_with] returns for an existing signer's `scheme`, so a test
-    /// can rebuild that validator's state.
-    fn build_state(
+    /// Builds a voter with the supplied signer and a fresh genesis state.
+    fn build_state<S: Scheme<Sha256Digest>>(
         context: deterministic::Context,
-        scheme: ed25519::Scheme<PublicKey>,
+        scheme: S,
         epoch: u64,
         view_retention: u64,
         term_length: TermLength,
         optimistic_views: ViewDelta,
         skip_budget: u64,
-    ) -> TestState {
+    ) -> TestState<S> {
         let elector = if term_length == TermLength::ONE {
             round_robin(&scheme)
         } else {
@@ -4302,6 +4300,50 @@ mod tests {
             // Dropped, not requeued: a fetchless requeue would also return
             // empty outputs forever, so inspect the candidate set itself.
             assert!(state.certification_candidates.is_empty());
+        });
+    }
+
+    /// An optimistic child cannot spend the key needed to abandon its parent.
+    #[test]
+    fn optimistic_notarize_preserves_the_current_timeout() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // Two keys cover one view. The next view is in the same leader's term.
+            let Fixture {
+                schemes, verifier, ..
+            } = fallback::fixture::<WotsCBlake3W16, TreeLayout<1, 1>, PrivateKey, _>(
+                &mut context,
+                b"ns",
+                Epoch::new(9),
+                fallback::Policy::Counter,
+                4,
+            );
+            let mut state = build_state(
+                context.child("voter"),
+                schemes[0].clone(),
+                9,
+                10,
+                TermLength::new(NZU32!(2)),
+                ViewDelta::new(1),
+                4,
+            );
+
+            // Vote for both proposals before either one has a certificate.
+            for proposal in [fetch_proposal(1, 0, 1), fetch_proposal(2, 1, 2)] {
+                let view = proposal.view();
+                assert!(state.set_proposal(view, &proposal));
+                assert!(matches!(state.try_verify(), Verify::Ready(_, p) if p == proposal));
+                assert!(state.verified(view));
+                let vote = state.construct_notarize(view).unwrap();
+                assert!(vote.verify(&mut context, &verifier, &Sequential));
+            }
+
+            // View 1 still requires a one-time signature even after voting for view 2.
+            assert_eq!(state.current_view(), View::new(1));
+            let (_, timeout) = state
+                .construct_nullify(View::new(1), TimeoutReason::CertificationTimeout)
+                .expect("the current view must still be able to time out");
+            assert!(timeout.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
+            assert_eq!(schemes[0].next_slot(), Some(2));
         });
     }
 
