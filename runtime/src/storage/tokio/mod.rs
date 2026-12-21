@@ -250,7 +250,10 @@ impl Partitions {
         // back, at the cost of closing them inside the turn.
         let path = directory.join(partition);
         let dir = match self.open_dir(&path, partition, name) {
-            Err(Error::BlobOpenFailed(..)) if !unlinked.0.is_empty() => {
+            Err(Error::BlobOpenFailed(_, _, err))
+                if !unlinked.0.is_empty()
+                    && matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+            {
                 unlinked.0.clear();
                 self.open_dir(&path, partition, name)?
             }
@@ -1719,10 +1722,15 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// A batch that cannot open its partition directory while it holds unlinked blobs open, as
-    /// when they hold the last descriptors, closes them and opens the directory again.
+    #[rstest::rstest]
+    #[case::process_limit(libc::EMFILE, true)]
+    #[case::system_limit(libc::ENFILE, true)]
+    #[case::io_failure(libc::EIO, false)]
     #[tokio::test]
-    async fn test_remove_reopens_directory_after_closing_held_blobs() {
+    async fn test_remove_reopens_directory_only_at_descriptor_limit(
+        #[case] errno: i32,
+        #[case] retry: bool,
+    ) {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let storage_directory =
                 env::temp_dir().join(format!("storage_tokio_remove_reopen_{}", random_suffix()));
@@ -1732,8 +1740,7 @@ mod tests {
                 drop(storage.open("partition", name).await.unwrap());
             }
 
-            // Hold the batch once it has unlinked its first blob, then fail its next directory
-            // open as a descriptor limit would.
+            // Fail the second directory open while the batch still holds the first blob open.
             let (entering, release) = pause_sync(&storage);
             let removed = storage
                 .start_remove_many(vec![removal(b"a"), removal(b"b")], None)
@@ -1742,16 +1749,28 @@ mod tests {
             storage.partitions.sync_hook.lock().fail_open = Some(Error::BlobOpenFailed(
                 "partition".to_string(),
                 "directory".to_string(),
-                Arc::new(io::Error::from_raw_os_error(libc::EMFILE)),
+                Arc::new(io::Error::from_raw_os_error(errno)),
             ));
             release.send(()).unwrap();
 
-            // The batch met the failure and still removed both blobs.
-            removed.await.unwrap();
+            // Check which names survived the batch.
+            let result = removed.await;
             assert!(storage.partitions.sync_hook.lock().fail_open.is_none());
-            assert!(storage.scan("partition").await.unwrap().is_empty());
+            let remaining = storage.scan("partition").await.unwrap();
             drop(storage);
             fs::remove_dir_all(storage_directory).unwrap();
+
+            // Only descriptor exhaustion lets the batch proceed to the second unlink.
+            if retry {
+                result.unwrap();
+                assert!(remaining.is_empty());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::BlobOpenFailed(_, _, source)) if source.raw_os_error() == Some(errno)
+                ));
+                assert_eq!(remaining, [b"b".to_vec()]);
+            }
         })
         .await
         .unwrap();

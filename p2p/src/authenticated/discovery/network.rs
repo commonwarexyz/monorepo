@@ -79,18 +79,6 @@ where
             .checked_add(MAX_PAYLOAD_OVERHEAD)
             .expect("maximum frame size overflow");
 
-        // Peer discovery messages share each connection's stream with application data, so the
-        // frame carries the larger of an application payload at the limit and the gossip message
-        // bound. The payload limit alone bounds application data, so peers whose gossip sizes
-        // differ admit the same application payloads.
-        let gossip = u32::try_from(cfg.max_gossip_size()).expect("gossip size must fit in u32");
-        assert!(
-            gossip <= U::MAX_SIZE,
-            "largest peer discovery message exceeds stream limit"
-        );
-        let max_frame_size = data_frame.max(gossip);
-        let max_peer_set_size: u64 = Widen::widen(cfg.max_peers_per_set.get());
-
         // Bootstrappers persist outside the tracked peer-set window. Reserve capacity for each
         // distinct remote identity without folding them into the per-set limit.
         let local = cfg.handshake.name();
@@ -106,6 +94,8 @@ where
             cfg.tracked_peer_sets,
             persistent_peers,
         );
+
+        // Use the same identity for local records and peer verification.
         let ip_namespace = union(&union(&cfg.namespace, TRACKER_SUFFIX), IP_SUFFIX);
         let identity = Arc::new(cfg.handshake.identity().clone());
         let myself = Myself {
@@ -123,6 +113,20 @@ where
             ip_namespace,
         );
 
+        // Peer discovery messages share each connection's stream with application data, so the
+        // frame carries the larger of an application payload at the limit and the gossip message
+        // bound. The payload limit alone bounds application data, so peers whose gossip sizes
+        // differ admit the same application payloads.
+        let gossip = u32::try_from(cfg.max_gossip_size(info_verifier.signatures.max_size()))
+            .expect("gossip size must fit in u32");
+        assert!(
+            gossip <= U::MAX_SIZE,
+            "largest peer discovery message exceeds stream limit"
+        );
+        let max_frame_size = data_frame.max(gossip);
+        let max_peer_set_size: u64 = Widen::widen(cfg.max_peers_per_set.get());
+
+        // Start with no tracked peer sets.
         let (tracker, tracker_mailbox, oracle) = tracker::Actor::new(
             context.child("tracker"),
             tracker::Config {
@@ -333,10 +337,10 @@ mod tests {
             types::{Error as InfoError, Info, RawSignature, Signed},
         },
     };
-    use commonware_codec::Encode;
+    use commonware_codec::{Encode, FixedSize as _};
     use commonware_cryptography::{
         Blake3, ChaCha20Poly1305, Signer,
-        ed25519::{PrivateKey, PublicKey},
+        ed25519::{PrivateKey, PublicKey, Signature},
     };
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_stream::{
@@ -361,7 +365,7 @@ mod tests {
         #[case] stream: &'static [u8],
     ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
-            // Register the legacy key first so the default key differs from the local name.
+            // Register the key that names this node before its other signing key.
             let signer = PrivateKey::from_seed(0);
             let peer_signer = PrivateKey::from_seed(1);
             let local = signer.public_key();
@@ -375,9 +379,9 @@ mod tests {
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             ));
-            let legacy = upgrader.keyed::<PublicKey, _, Blake3>(
+            let entry = upgrader.keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
-                sake::Legacy::V1,
+                sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
             let cfg = Config::local(
@@ -417,11 +421,11 @@ mod tests {
 
             // Check that the greeting uses the upgrader's identity and the gossip namespace.
             network.tracker.start();
-            let keyed = legacy.suite(&());
+            let keyed = entry.suite(&());
             let mut oracle = oracle;
             oracle.track(
                 0,
-                legacy.peers(Set::try_from([local.clone(), peer.clone()]).unwrap()),
+                entry.peers(Set::try_from([local.clone(), peer.clone()]).unwrap()),
             );
             let _reservation = network
                 .tracker_mailbox
@@ -467,7 +471,7 @@ mod tests {
             network.tracker.start();
             let keyed = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
-                sake::Legacy::V1,
+                sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
             assert_eq!(
@@ -502,7 +506,8 @@ mod tests {
         // limit and grows with capacity.
         let data_frame: usize = Widen::widen(MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD);
         let capacities = [NZUsize!(2), NZUsize!(200_000)];
-        let sizes = capacities.map(|capacity| make_config(capacity).max_gossip_size());
+        let sizes =
+            capacities.map(|capacity| make_config(capacity).max_gossip_size(Signature::SIZE));
         assert!(data_frame < sizes[0] && sizes[0] < sizes[1]);
 
         // Each network keeps the configured payload limit and sizes its frame for its own gossip.

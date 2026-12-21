@@ -502,7 +502,7 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
         }
     }
 
-    /// Returns the newest legacy keyed record held under any suite.
+    /// Returns the newest keyed record held under any suite.
     pub fn keyed_record(&self) -> Option<&Signed<N>> {
         self.records
             .iter()

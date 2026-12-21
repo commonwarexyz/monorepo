@@ -14,6 +14,7 @@ use crate::{
         any::{
             BITMAP_CHUNK_BYTES,
             batch::PendingRead,
+            operation::UpdateKey,
             read_many_map,
             unordered::{Update, variable::Operation},
         },
@@ -21,7 +22,7 @@ use crate::{
         delete_known_loc,
         floor::{Action, Entry, Limits, Policy, Proportional, Walk},
         metrics::Metrics,
-        operation::{Committable as _, Key, Operation as _},
+        operation::{Committable as _, Key},
         selection_error, update_known_loc, validate_initialization_bound,
         validate_initialization_commit,
         value::{VariableEncoding, VariableValue},
@@ -60,8 +61,10 @@ pub struct Config<T: Translator, C, S: Strategy> {
     /// The strategy used to parallelize batched reads.
     pub strategy: S,
 
-    /// Tasks that initialization builds the index on. With 1, initialization spawns nothing and
-    /// builds on the calling task.
+    /// Tasks used to rebuild the index. With one task, the caller builds it inline.
+    ///
+    /// The index decodes only the keys it needs. A value above the configured limit
+    /// can fail to decode on lookup even after a successful open.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -664,12 +667,13 @@ where
             candidates.sort_unstable_by_key(|(loc, _)| *loc);
             positions.clear();
             positions.extend(candidates.iter().map(|(loc, _)| **loc));
-            let read = self.log.read_many(&positions).await?;
+            let keys = self
+                .log
+                .read_many_as::<UpdateKey<K>>(&positions, |cfg| &cfg.0)
+                .await?;
 
-            // A read update resolves its key when the batch writes that key. A collision sibling
-            // the batch leaves alone is passed over.
-            for ((loc, index), op) in candidates.iter().zip(read) {
-                let key = op.into_key().expect("index operation has key");
+            // Only a full key match resolves a write. Other keys can share the bucket.
+            for ((loc, index), UpdateKey(key)) in candidates.iter().zip(keys) {
                 if diff.contains_key(&key) {
                     resolved.insert(key, *loc);
                     buckets[*index].pending -= 1;
@@ -804,6 +808,7 @@ mod test {
     use super::*;
     use crate::{
         index,
+        journal::Error as JournalError,
         qmdb::{
             any::{
                 batch::tests::{CountedValue, Evict, Growing},
@@ -821,6 +826,7 @@ mod test {
         translator::{OneCap, TwoCap},
         utils::task_metrics::{SPAWNED, tasks},
     };
+    use commonware_codec::Error as CodecError;
     use commonware_cryptography::{
         Hasher as _, Sha256,
         blake3::{Blake3, Digest},
@@ -1767,6 +1773,46 @@ mod test {
         });
     }
 
+    /// Rebuilding the index and resolving writes both leave value decoding to lookups.
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_store_restart_and_write_resolution_skip_values(
+        #[values(1, 4)] tasks: usize,
+        #[values(None, Some(3))] compression: Option<u8>,
+    ) {
+        deterministic::Runner::default().start(|mut context| async move {
+            // End with a synced commit so recovery has no pending values to decode.
+            let mut cfg = test_config_full(TwoCap, tasks);
+            cfg.log.compression = compression;
+            let db = PartitionedStore::init(context.child("seed"), cfg.clone(), None)
+                .await
+                .unwrap();
+            let keys: Vec<_> = (0..128).map(|_| Digest::random(&mut context)).collect();
+            let batch = keys.iter().map(|&key| (key, Some(vec![7; 64]))).collect();
+            let db = db.apply_batch_with(batch, &mut Hold).await.unwrap();
+            drop(db.sync().await.unwrap());
+
+            // The stricter limit distinguishes key-only replay from a full decode.
+            cfg.log.codec_config.1 = ((..=0).into(), ());
+            let db = PartitionedStore::init(context.child("reopen"), cfg, None)
+                .await
+                .unwrap();
+            assert_eq!(db.active_keys, keys.len());
+            assert!(matches!(
+                db.get(&keys[0]).await,
+                Err(Error::Journal(JournalError::Codec(
+                    CodecError::InvalidLength(64)
+                )))
+            ));
+
+            // Hold the floor so only write resolution reads the old updates.
+            let writes = keys.iter().map(|&key| (key, Some(Vec::new()))).collect();
+            let db = db.apply_batch_with(writes, &mut Hold).await.unwrap();
+            assert_eq!(db.active_keys, keys.len());
+            assert_eq!(db.get(&keys[0]).await.unwrap(), Some(Vec::new()));
+        });
+    }
+
     /// A partitioned store rebuilds the same state at every build concurrency as the
     /// unpartitioned store rebuilds serially.
     #[test_traced("WARN")]
@@ -2524,7 +2570,7 @@ mod test {
                     write_buffer: NZUsize!(64 * 1024),
                     replay_buffer: NZUsize!(64 * 1024),
                     compression: None,
-                    codec_config: (((0..=64).into(), ()), ((0..=10000).into(), ())),
+                    codec_config: (((0..=64).into(), ()), ((0..=2).into(), ())),
                     items_per_section: NZU64!(7),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 },
@@ -2562,6 +2608,15 @@ mod test {
                     .unwrap();
             assert_eq!(db.get(&short).await.unwrap(), Some(vec![1]));
             assert_eq!(db.get(&long).await.unwrap(), Some(vec![2]));
+
+            // Resolve both colliding keys with the journal's key length limit.
+            let writes = [(short.clone(), None), (long.clone(), Some(vec![3]))];
+            let db = db
+                .apply_batch_with(writes.into_iter().collect(), &mut Hold)
+                .await
+                .unwrap();
+            assert_eq!(db.get(&short).await.unwrap(), None);
+            assert_eq!(db.get(&long).await.unwrap(), Some(vec![3]));
             db.destroy().await.unwrap();
         });
     }
