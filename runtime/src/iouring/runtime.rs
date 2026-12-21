@@ -261,6 +261,9 @@
 //!                                  take a worker failure sent meanwhile
 //!                                                    |
 //!                                                    v
+//!                                  drain admitted storage jobs and closes
+//!                                                    |
+//!                                                    v
 //!                                        return result or resume panic
 //! ```
 //!
@@ -2194,8 +2197,9 @@ fn fail_runner(failures: &Panicker, pool: &Pool, panic: Panic) {
 /// dedicated ones on threads of their own, and blocking ones on blocking
 /// threads. The runner waits for every pool worker, the cleanup of dedicated
 /// and blocking tasks, every blocking thread, the blocking I/O worker, and
-/// retained writes, syncs, and resizes before returning or resuming a panic.
-/// Native thread-local destruction may follow.
+/// retained writes, syncs, and resizes. It then drains admitted storage work
+/// before returning or resuming a panic. Blobs held beyond shutdown keep a
+/// storage thread for their final close. Native thread-local destruction may follow.
 pub struct Runner {
     /// Settings validated before any runtime resources are created.
     cfg: Config,

@@ -16,9 +16,9 @@
 //! leaves a failure that the open retains for every later durability request and for the next open.
 //!
 //! The open also holds the lazily opened `O_DIRECT` descriptor and the flag that records whether
-//! the cache bypass hint is still worth submitting. The adapter opens the descriptor
-//! ([`Shared::open_direct`]), and a direct read takes it from the open that it retains
-//! ([`Shared::direct_file`]), so the descriptor outlives the read.
+//! the cache bypass hint is still worth submitting. Concurrent readers share a storage job
+//! ([`Shared::prepare_direct`]). Each registered read retains the open, so its descriptor
+//! ([`Shared::direct_file`]) outlives the read.
 //!
 //! This module imports nothing from `crate::iouring`, so the engine's requests use it without the
 //! engine and the storage adapter importing each other.
@@ -41,19 +41,32 @@ use commonware_utils::{
 use once_cell::sync::OnceCell;
 use std::{
     fs::File,
+    future::poll_fn,
     ops::Deref,
+    pin::Pin,
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Wake, Waker},
 };
+
+/// A shared attempt clones its registered wakers under a lock. A reader's
+/// own waker can cancel a sibling when cloned, so only clone this Arc there.
+struct Reader(Waker);
+
+impl Wake for Reader {
+    fn wake(self: Arc<Self>) {
+        self.0.wake_by_ref();
+    }
+}
 
 /// A blob's file with the writes no completed sync covers.
 ///
 /// Every request issued through the open retains it, so it carries the directory hold into the
 /// ring and keeps the open's settlement pending until the kernel has finished with the file.
-/// Dropping the last reference performs no I/O: it records what the open left unflushed for the
-/// next open of the blob to establish before that open returns.
+/// The last reference publishes any debt for the next open, then queues both descriptors
+/// for closing. The storage thread releases the directory hold after closing them.
 pub(crate) struct Shared {
     /// The `O_DIRECT` descriptor on `file`'s inode, memoized by [open_direct]. Empty until an open
     /// succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this open.
@@ -297,23 +310,26 @@ impl Shared {
             return result.is_some();
         }
 
-        let (send, receive) = oneshot::channel();
-        let (wait, first) = {
+        let mut start = None;
+        let mut wait = {
             let mut opening = self.opening.lock();
             if let Some(result) = self.direct.get() {
                 return result.is_some();
             }
 
-            let first = opening.is_none();
-            let wait = opening.get_or_insert_with(|| SharedFuture::new(receive));
-            (wait.clone(), first)
+            opening
+                .get_or_insert_with(|| {
+                    let (send, receive) = oneshot::channel();
+                    start = Some(send);
+                    SharedFuture::new(receive)
+                })
+                .clone()
         };
 
-        if first {
+        if let Some(send) = start {
             let shared = self.clone();
-            let pool = self.pool.as_ref().expect("a blob belongs to storage");
-            let submitted = pool.submit(move || {
-                let direct = shared.open_direct().is_some();
+            let submitted = self.pool().submit(move || {
+                let direct = open_direct(&shared.direct, &shared).is_some();
 
                 // A transient failure leaves the descriptor undecided. The
                 // next read can retry as soon as this attempt finishes.
@@ -328,12 +344,17 @@ impl Shared {
             }
         }
 
-        wait.await.unwrap_or(false)
+        poll_fn(|cx| {
+            let waker = Waker::from(Arc::new(Reader(cx.waker().clone())));
+            Pin::new(&mut wait).poll(&mut Context::from_waker(&waker))
+        })
+        .await
+        .unwrap_or(false)
     }
 
-    /// Return the direct descriptor, opening it with [open_direct] on first use.
-    pub(super) fn open_direct(&self) -> Option<&File> {
-        open_direct(&self.direct, self)
+    /// Storage jobs always belong to the pool that opened the file.
+    pub(super) fn pool(&self) -> &Pool {
+        self.pool.as_deref().expect("a blob belongs to storage")
     }
 
     /// Return the direct descriptor if it is already open.
