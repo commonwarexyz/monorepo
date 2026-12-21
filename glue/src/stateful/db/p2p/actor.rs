@@ -2048,7 +2048,8 @@ mod tests {
     fn pruned_snapshot_request_is_declined(#[case] error: fn() -> QmdbError<mmr::Family>) {
         deterministic::Runner::default().start(|context| async move {
             // The source reports pruning at the database level.
-            let (mut publisher, subscriber) = Publisher::new(&context.child("publication"));
+            let publication_context = context.child("publication");
+            let (mut publisher, subscriber) = Publisher::new(&publication_context);
             publisher.publish(Height::zero(), Arc::new(FailedSnapshot(error)));
             let (mut actor, _mailbox) =
                 Actor::new(context.child("actor"), test_config(), subscriber);
