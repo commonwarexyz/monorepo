@@ -215,7 +215,7 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
 mod tests {
     use super::*;
     use crate::sha256::hash;
-    use commonware_simd::{check_consistent, test_dispatch};
+    use commonware_simd::check_consistent;
     use core::array;
 
     struct Check<'a>(&'a [&'a [u8]]);
@@ -235,8 +235,7 @@ mod tests {
     fn check(messages: &[&[u8]]) {
         // Compare the entire output, including the final partial group.
         let expected: Vec<[u8; 32]> = messages.iter().map(|m| hash(m)).collect();
-        check_consistent(|| Check(messages));
-        assert_eq!(test_dispatch(Check(messages)), expected);
+        assert_eq!(check_consistent(|| Check(messages)), expected);
         let mut out = vec![[0xa5; 32]; messages.len()];
         hash_many(messages, &mut out);
         assert_eq!(out, expected);

@@ -3405,7 +3405,7 @@ pub(crate) mod tests {
             operation::Operation as OperationTrait,
             value::FixedEncoding,
         },
-        translator::OneCap,
+        translator::{OneCap, OrderedTranslator, Translator},
     };
     use commonware_codec::{Buf, FixedSize, Read, Write};
     use commonware_cryptography::{Sha256, sha256};
@@ -3414,11 +3414,12 @@ pub(crate) mod tests {
         mocks::{Explorer, explore},
     };
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{bitmap::Readable as _, test_rng};
+    use commonware_utils::{bitmap::Readable as _, sync::Mutex, test_rng};
     use rand::RngExt as _;
     use std::{
         cell::Cell,
         fmt::Debug,
+        hash::BuildHasher,
         sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
@@ -5524,6 +5525,52 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingTranslator(Arc<Mutex<Vec<u8>>>);
+
+    impl Translator for RecordingTranslator {
+        type Key = u8;
+
+        fn transform(&self, key: &[u8]) -> u8 {
+            let prefix = OneCap.transform(key);
+            self.0.lock().push(prefix);
+            prefix
+        }
+    }
+
+    impl OrderedTranslator for RecordingTranslator {}
+
+    impl BuildHasher for RecordingTranslator {
+        type Hasher = <OneCap as BuildHasher>::Hasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            OneCap.build_hasher()
+        }
+    }
+
+    #[test]
+    fn ordered_apply_visits_pending_updates_in_key_order() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = fixed_db_config::<RecordingTranslator>("ordered-apply");
+            let visits = Arc::clone(&cfg.translator.0);
+            let db = OrderedFixedDb::<mmr::Family, _, _, _, Sha256, _, _>::init(context, cfg, None)
+                .await
+                .unwrap();
+
+            // Update existing keys with the floor held fixed to avoid link repairs and moves.
+            let put = |key, value| (Sha256::fill(key), Some(Sha256::fill(value)));
+            let db = hold(db, &[1, 2, 3, 4].map(|key| put(key, 0))).await;
+            let parent = hold_batch(&db, db.new_batch(), &[put(1, 1), put(3, 1)]).await;
+            let child = hold_batch(&db, parent.new_batch(), &[put(2, 2), put(4, 2)]).await;
+
+            // Separate passes over the parent and child would visit 1, 3, 2, 4.
+            visits.lock().clear();
+            let db = db.apply_batch(child).await.unwrap();
+            assert_eq!(*visits.lock(), [1, 2, 3, 4]);
+            db.destroy().await.unwrap();
+        });
     }
 
     // Recreating a deleted key must leave a single live location.

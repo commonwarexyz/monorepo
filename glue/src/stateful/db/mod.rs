@@ -93,8 +93,9 @@
 //! pruning. Blocks applied during a barrier become visible when the next barrier starts.
 //!
 //! [`p2p`] resolvers can serve a snapshot before it is durable because peers verify the data
-//! against a finalized root. After a crash, replay restores that state. A read that starts during
-//! an unpublished apply can retry once after publication.
+//! against a finalized root. After a crash, replay restores that state. A request reads at most
+//! one snapshot. During an apply, a request beyond the snapshot's known tip waits for the next
+//! publication before reading.
 //!
 //! # Failures
 //!
