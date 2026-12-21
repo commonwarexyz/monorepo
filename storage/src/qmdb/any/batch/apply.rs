@@ -75,22 +75,6 @@ fn apply_diff<F: Family, I: UnorderedIndex<Value = Location<F>>, const N: usize>
     }
 }
 
-/// Probe the keys of `chunk` (see [`probe_index`]), then apply its entries in order.
-fn apply_chunk<'a, F, K, I, const N: usize>(
-    index: &mut I,
-    bitmap: &mut bitmap::Prunable<N>,
-    chunk: impl Iterator<Item = &'a (K, DiffEntry<F>)> + Clone,
-) where
-    F: Family,
-    K: Key + 'a,
-    I: UnorderedIndex<Value = Location<F>>,
-{
-    probe_index(index, chunk.clone().map(|(key, _)| key));
-    for (key, entry) in chunk {
-        apply_diff(index, bitmap, key.as_ref(), entry);
-    }
-}
-
 /// The entries of several diffs, each sorted by key, in key order. A key that more than one diff
 /// holds is yielded once per diff, in the order the diffs were given.
 struct Merged<'a, K, F: Family> {
@@ -110,25 +94,27 @@ impl<'a, K: Ord, F: Family> Iterator for Merged<'a, K, F> {
             .filter_map(|(i, diff)| Some((&diff.first()?.0, i)))
             .min()?;
         let (entry, rest) = self.diffs[next].split_first()?;
-        self.diffs[next] = rest;
+        if rest.is_empty() {
+            // Removing in place keeps the order the remaining diffs were given in.
+            self.diffs.remove(next);
+        } else {
+            self.diffs[next] = rest;
+        }
         Some(entry)
     }
 }
 
 impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H, U, S> {
     /// Each diff replaces the locations left by the previous one, so a key's entries apply
-    /// oldest diff first. The retained ancestors run newest first, so replay the pending prefix
-    /// in reverse before the tip.
+    /// oldest diff first. The retained ancestors run newest first, so the pending prefix is taken
+    /// in reverse, ahead of the tip.
     ///
     /// ```text
     /// chain       A -> B -> C -> D
     /// database         ^
     /// ancestors       [C, B, A]
-    /// replay           C -> D
+    /// apply            C, D
     /// ```
-    ///
-    /// Entries of different keys touch disjoint index entries and bits, so the pending diffs are
-    /// merged by key and the index is walked once in key order, however many diffs are pending.
     fn apply_to_index<I: UnorderedIndex<Value = Location<F>>, const N: usize>(
         &self,
         index: &mut I,
@@ -140,27 +126,29 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
         bitmap.extend_to(tip);
 
         // The database already contains the remaining ancestors.
-        if pending == 0 {
-            for chunk in self.diff.chunks(PROBE_CHUNK) {
-                apply_chunk(index, bitmap, chunk.iter());
+        let diffs = self.ancestor_diffs[..pending]
+            .iter()
+            .rev()
+            .chain(iter::once(&self.diff));
+        if pending == 0 || I::LOOKUP_WARMS_UPDATE {
+            for diff in diffs {
+                for chunk in diff.chunks(PROBE_CHUNK) {
+                    probe_index(index, chunk.iter().map(|(key, _)| key));
+                    for (key, entry) in chunk {
+                        apply_diff(index, bitmap, key.as_ref(), entry);
+                    }
+                }
             }
         } else {
-            let mut merged = Merged {
-                diffs: self.ancestor_diffs[..pending]
-                    .iter()
-                    .rev()
-                    .chain(iter::once(&self.diff))
-                    .map(|diff| diff.as_slice())
-                    .collect(),
+            // An entry inserts, replaces or removes only its own key's location and bits, so
+            // entries of different keys apply in any order. An index that gains nothing from the
+            // probe descends by key, and its updates are cheaper when successive keys are close,
+            // so the diffs' entries apply in one key-ordered sequence.
+            let merged = Merged {
+                diffs: diffs.map(|diff| diff.as_slice()).collect(),
             };
-            let mut chunk = Vec::with_capacity(PROBE_CHUNK);
-            loop {
-                chunk.clear();
-                chunk.extend(merged.by_ref().take(PROBE_CHUNK));
-                if chunk.is_empty() {
-                    break;
-                }
-                apply_chunk(index, bitmap, chunk.iter().copied());
+            for (key, entry) in merged {
+                apply_diff(index, bitmap, key.as_ref(), entry);
             }
         }
 
