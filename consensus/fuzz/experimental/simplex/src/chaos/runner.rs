@@ -33,6 +33,11 @@
 //! before anything reads its partition again the writes and resizes no sync
 //! covered are cut as a crash cuts them, so the durable restart replays the
 //! torn journal (`consensus/fuzz/experimental/specs/single-node-torn-writes.md`).
+//!
+//! The loop itself ([`episode`]) does not know how a validator crashes: it
+//! enacts Kill, Start and Reload through a [`Crashes`] backend. [`run`] crashes
+//! a validator inside the episode's one runtime with [`Tears`];
+//! [`super::hosts`] crashes the validator's own host.
 
 use super::{
     log,
@@ -72,7 +77,7 @@ use std::{collections::HashSet, fmt::Write as _, sync::Arc, time::Duration};
 
 /// Base episode step count; the hard cap is `max(CHAOS_EPISODE_STEPS,
 /// required_containers)` so the episode can attempt its finalization budget.
-const CHAOS_EPISODE_STEPS: usize = 12;
+pub(super) const CHAOS_EPISODE_STEPS: usize = 12;
 /// Per-step reactive boundary timeout: a step ends on the first finalization
 /// past its baseline, or after this deterministic timeout if the schedule
 /// suppressed progress. Exceeds the reload downtime so a restart never eats the
@@ -80,7 +85,7 @@ const CHAOS_EPISODE_STEPS: usize = 12;
 const CHAOS_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Fixed deterministic downtime inside a [`Action::Reload`], between abort and
 /// rebuild.
-const CHAOS_RESTART_DOWNTIME: Duration = Duration::from_secs(2);
+pub(super) const CHAOS_RESTART_DOWNTIME: Duration = Duration::from_secs(2);
 /// Upper bound of the RNG-drawn jitter before each enactment, roughly one view
 /// time: the fuzzer controls the protocol phase a fault lands in.
 const CHAOS_JITTER_MS: u64 = 2_000;
@@ -92,6 +97,10 @@ const CHAOS_LIVENESS_WINDOW: Duration = Duration::from_secs(120);
 /// gets to emit any conflicting or invalid activity before the root future
 /// returns.
 pub(crate) const CHAOS_FINISH_SETTLE: Duration = CHAOS_STEP_TIMEOUT;
+/// Leader timeout of every chaos validator.
+pub(super) const CHAOS_LEADER_TIMEOUT: Duration = Duration::from_secs(1);
+/// Certification timeout of every chaos validator.
+pub(super) const CHAOS_CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) fn all_nodes_reached(latest: &[u64], nodes: &HashSet<usize>, target: u64) -> bool {
     nodes.iter().all(|node| latest[*node] >= target)
@@ -304,6 +313,11 @@ pub(crate) mod seams {
         /// tear plan is clean, so a tear cuts every write since the node's
         /// last open. Never spent.
         TearForgetsSyncs,
+        /// At the first restart on hosts after a crash under a torn plan, the
+        /// voter journal gets a record torn after its first byte, which the
+        /// durability read then replays as a recovery that accepted a torn
+        /// record would.
+        ReplayTornRecord,
     }
 
     /// View of the planted proposal request: far above any view an episode
@@ -444,6 +458,91 @@ impl Tears {
     }
 }
 
+/// How an episode crashes and restarts a validator: the three lifecycle
+/// actions of the [`Schedule`], each on the validator `mv` drives.
+pub(super) trait Crashes<P: Simplex> {
+    /// [`Action::Kill`]: crash `mv` and leave it down.
+    async fn kill(&mut self, mv: &mut ChaosValidator<P>, context: &deterministic::Context);
+
+    /// [`Action::Start`]: restart the crashed `mv` on its durable storage.
+    async fn start(
+        &mut self,
+        mv: &mut ChaosValidator<P>,
+        context: &deterministic::Context,
+        oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &[PublicKeyOf<P>],
+        relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
+        input: &commonware_consensus_fuzz_core::FuzzInput,
+    );
+
+    /// [`Action::Reload`]: crash `mv` and restart it on its durable storage
+    /// after [`CHAOS_RESTART_DOWNTIME`].
+    async fn reload(
+        &mut self,
+        mv: &mut ChaosValidator<P>,
+        context: &deterministic::Context,
+        oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &[PublicKeyOf<P>],
+        relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
+        input: &commonware_consensus_fuzz_core::FuzzInput,
+    );
+}
+
+impl<P: Simplex> Crashes<P> for Tears {
+    async fn kill(&mut self, mv: &mut ChaosValidator<P>, context: &deterministic::Context) {
+        let plan = self.plan(context, mv.partition()).await;
+        lifecycle::crash_stop(mv).await;
+        self.tear(context, mv.idx(), mv.partition(), plan).await;
+    }
+
+    async fn start(
+        &mut self,
+        mv: &mut ChaosValidator<P>,
+        context: &deterministic::Context,
+        oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &[PublicKeyOf<P>],
+        relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
+        input: &commonware_consensus_fuzz_core::FuzzInput,
+    ) {
+        restart_durable(
+            mv,
+            context,
+            oracle,
+            participants,
+            relay,
+            input,
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    async fn reload(
+        &mut self,
+        mv: &mut ChaosValidator<P>,
+        context: &deterministic::Context,
+        oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &[PublicKeyOf<P>],
+        relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
+        input: &commonware_consensus_fuzz_core::FuzzInput,
+    ) {
+        // The tear lands after the abort and before the restart reads the
+        // journal, whose own abort is then a no-op.
+        let plan = self.plan(context, mv.partition()).await;
+        lifecycle::abort_tasks(mv).await;
+        self.tear(context, mv.idx(), mv.partition(), plan).await;
+        restart_durable(
+            mv,
+            context,
+            oracle,
+            participants,
+            relay,
+            input,
+            CHAOS_RESTART_DOWNTIME,
+        )
+        .await
+    }
+}
+
 /// Durable restart: abort both handles (no-op after a crash), wait `downtime`,
 /// re-register (overwriting mailboxes disconnects the dead incarnation), and
 /// rebuild on the SAME partition with the RETAINED reporter, so the engine
@@ -493,8 +592,8 @@ pub(crate) async fn restart_durable<P: Simplex>(
             input.optimistic_views,
         ),
         relay.clone(),
-        Duration::from_secs(1),
-        Duration::from_secs(2),
+        CHAOS_LEADER_TIMEOUT,
+        CHAOS_CERTIFICATION_TIMEOUT,
         input.mailbox_size,
         input.forwarding,
         mv.partition().to_string(),
@@ -512,7 +611,7 @@ pub(crate) async fn restart_durable<P: Simplex>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn enact<P: Simplex>(
+async fn enact<P: Simplex, C: Crashes<P>>(
     action: Action,
     managed: &mut [ChaosValidator<P>],
     net: &mut Connectivity<PublicKeyOf<P>>,
@@ -521,42 +620,19 @@ async fn enact<P: Simplex>(
     participants: &[PublicKeyOf<P>],
     relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
     input: &commonware_consensus_fuzz_core::FuzzInput,
-    tears: &mut Tears,
+    crashes: &mut C,
 ) {
     match action {
-        Action::Kill(i) => {
-            let plan = tears.plan(context, managed[i].partition()).await;
-            lifecycle::crash_stop(&mut managed[i]).await;
-            tears.tear(context, i, managed[i].partition(), plan).await;
-        }
+        Action::Kill(i) => crashes.kill(&mut managed[i], context).await,
         Action::Start(i) => {
-            restart_durable(
-                &mut managed[i],
-                context,
-                oracle,
-                participants,
-                relay,
-                input,
-                Duration::ZERO,
-            )
-            .await
+            crashes
+                .start(&mut managed[i], context, oracle, participants, relay, input)
+                .await
         }
         Action::Reload(i) => {
-            // The tear lands after the abort and before the restart reads the
-            // journal, whose own abort is then a no-op.
-            let plan = tears.plan(context, managed[i].partition()).await;
-            lifecycle::abort_tasks(&mut managed[i]).await;
-            tears.tear(context, i, managed[i].partition(), plan).await;
-            restart_durable(
-                &mut managed[i],
-                context,
-                oracle,
-                participants,
-                relay,
-                input,
-                CHAOS_RESTART_DOWNTIME,
-            )
-            .await
+            crashes
+                .reload(&mut managed[i], context, oracle, participants, relay, input)
+                .await
         }
         Action::Disconnect(i) => net.disconnect(i).await,
         Action::Reconnect(i) => net.reconnect(i).await,
@@ -702,7 +778,7 @@ fn check_safety_at<P: Simplex>(
 /// judged on the log prefixes recorded here at each step boundary, as a full
 /// check there would.
 #[allow(clippy::too_many_arguments)]
-async fn paced_enact<P: Simplex>(
+async fn paced_enact<P: Simplex, C: Crashes<P>>(
     action: Action,
     managed: &mut [ChaosValidator<P>],
     net: &mut Connectivity<PublicKeyOf<P>>,
@@ -715,7 +791,7 @@ async fn paced_enact<P: Simplex>(
     conditions: &[Condition],
     stops: &mut [Vec<usize>],
     reporters: &[ChaosReporter<P>],
-    tears: &mut Tears,
+    crashes: &mut C,
 ) -> StepBoundary {
     enact(
         action,
@@ -726,7 +802,7 @@ async fn paced_enact<P: Simplex>(
         participants,
         relay,
         input,
-        tears,
+        crashes,
     )
     .await;
 
@@ -768,6 +844,18 @@ pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) 
     run_with::<P>(input, steps);
 }
 
+/// Pins what every Chaos episode runs, in one runtime or on hosts, whatever the
+/// input decoded: four honest validators, fully connected at setup, every node
+/// certifying. The schedule owns every fault, and certify slack is mandatory
+/// because a sampled non-certifier plus one killed node would be a guaranteed
+/// stall.
+pub(super) fn pin_input(input: &mut commonware_consensus_fuzz_core::FuzzInput) {
+    input.configuration = N4F0C4;
+    input.partition = Partition::Connected;
+    input.degraded_network = false;
+    input.certify = CertifyChoice::Always;
+}
+
 /// [`run`] with an explicit hard step cap, returning the runtime's auditor
 /// state at the end of the episode. Production derives the cap from
 /// `required_containers`; the ignored integration tests pass a short count so a
@@ -777,13 +865,7 @@ fn run_with<P: Simplex>(
     mut input: commonware_consensus_fuzz_core::FuzzInput,
     steps: usize,
 ) -> String {
-    // Four honest validators, fully connected at setup, every node certifying:
-    // the schedule owns every fault, and certify slack is mandatory because a
-    // sampled non-certifier plus one killed node would be a guaranteed stall.
-    input.configuration = N4F0C4;
-    input.partition = Partition::Connected;
-    input.degraded_network = false;
-    input.certify = CertifyChoice::Always;
+    pin_input(&mut input);
 
     log::clear();
 
@@ -803,8 +885,6 @@ fn run_with<P: Simplex>(
         );
 
         let n = input.configuration.n as usize;
-        let quorum = bounds::quorum(input.configuration.n) as usize;
-        let required_containers = input.required_containers;
         let term_length = P::effective_term_length(input.term_length);
         let relay = Arc::new(relay::Relay::new());
 
@@ -825,8 +905,8 @@ fn run_with<P: Simplex>(
                 validator,
                 P::elector(term_length, input.optimistic_views),
                 relay.clone(),
-                Duration::from_secs(1),
-                Duration::from_secs(2),
+                CHAOS_LEADER_TIMEOUT,
+                CHAOS_CERTIFICATION_TIMEOUT,
                 input.mailbox_size,
                 input.forwarding,
                 partition,
@@ -839,226 +919,261 @@ fn run_with<P: Simplex>(
             ));
         }
 
-        let mut net = Connectivity::new(
-            oracle.clone(),
-            participants.clone(),
-            commonware_consensus_fuzz_core::default_link(),
-        );
-        let reporters: Vec<ChaosReporter<P>> = managed.iter().map(|m| m.reporter()).collect();
-
-        // Persistent finalization clock: subscribe ONCE per reporter and keep
-        // the monitors so each step drains them synchronously. A durable
-        // restart reuses its reporter, so its monitor keeps delivering.
-        let mut clock = FinalizationClock {
-            latest: vec![0u64; n],
-            monitors: Vec::with_capacity(n),
-        };
-        for (node, managed_validator) in managed.iter().enumerate() {
-            let (latest, monitor): (View, ViewReceiver<View>) =
-                managed_validator.reporter().subscribe().await;
-            clock.latest[node] = latest.get();
-            clock.monitors.push((node, monitor));
-        }
-
-        let mut schedule = Schedule::new(n, quorum);
-        let mut stops: Vec<Vec<usize>> = vec![Vec::new(); n];
-
-        let finalization_budget = required_containers as usize;
-        let mut observed_finalizations: HashSet<u64> = HashSet::new();
-        let mut step = 0usize;
-        loop {
-            step += 1;
-
-            let action = schedule.next_action(&mut context);
-            let jitter = Duration::from_millis(context.random_range(0..=CHAOS_JITTER_MS));
-            context.sleep(jitter).await;
-
-            log::push(format!(
-                "step={step} action={action:?} conditions={:?} live={}/{n}",
-                schedule.conditions(),
-                schedule.live_count(),
-            ));
-
-            let boundary = paced_enact::<P>(
-                action,
-                &mut managed,
-                &mut net,
-                &mut context,
-                &mut oracle,
-                &participants,
-                &relay,
-                &input,
-                &mut clock,
-                &schedule.conditions(),
-                &mut stops,
-                &reporters,
-                &mut tears,
-            )
-            .await;
-
-            if let StepBoundary::Finalized { view, .. } = boundary {
-                observed_finalizations.insert(view);
-            }
-            if observed_finalizations.len() >= finalization_budget || step >= steps {
-                break;
-            }
-        }
-
-        // Finishing phase: stop drawing faults and drain every pending heal
-        // through the same paced, safety-checked path, so a recovery scheduled
-        // by the last drawn fault (whose due step the episode budget cut short)
-        // still exercises restart / journal replay / reconnection safety.
-        while let Some(heal) = schedule.drain_heal() {
-            step += 1;
-            log::push(format!(
-                "finish step={step} action={heal:?} conditions={:?} live={}/{n}",
-                schedule.conditions(),
-                schedule.live_count(),
-            ));
-            paced_enact::<P>(
-                heal,
-                &mut managed,
-                &mut net,
-                &mut context,
-                &mut oracle,
-                &participants,
-                &relay,
-                &input,
-                &mut clock,
-                &schedule.conditions(),
-                &mut stops,
-                &reporters,
-                &mut tears,
-            )
-            .await;
-        }
-
-        clog::release_all().await;
-
-        let conditions = schedule.conditions();
-        assert!(
-            conditions
-                .iter()
-                .all(|condition| *condition == Condition::Healthy),
-            "chaos harness: finishing phase left unhealthy nodes: {conditions:?}",
-        );
-
-        // Terminal liveness is sound only after every scheduled heal has
-        // restored the all-honest, fully connected committee. Demand one fresh
-        // finalization above the highest post-heal frontier from every node, so
-        // a single healthy reporter cannot hide another node wedged by its last
-        // trigger or restart.
-        clock.drain();
-        let live: HashSet<usize> = (0..n).collect();
-        let max_baseline = clock.baseline(&live);
-        let target = liveness_target(required_containers, max_baseline);
-        #[cfg(test)]
-        let target = if seams::take(|plant| plant == seams::Plant::StalledViolation).is_some() {
-            seams::plant_foreign_proposal::<P>(&reporters[0]);
-            u64::MAX
-        } else {
-            target
-        };
-        let deadline = context.current() + CHAOS_LIVENESS_WINDOW;
-        loop {
-            clock.drain();
-            if all_nodes_reached(&clock.latest, &live, target) {
-                break;
-            }
-            let lagging: HashSet<usize> = live
-                .iter()
-                .copied()
-                .filter(|node| clock.latest[*node] < target)
-                .collect();
-            if matches!(
-                wait_for_step_boundary(
-                    &mut context,
-                    &mut clock,
-                    &lagging,
-                    target.saturating_sub(1),
-                    deadline,
-                )
-                .await,
-                StepBoundary::Timeout
-            ) {
-                // Safety first: a violation the logs already hold is reported
-                // instead of the liveness failure.
-                check_safety_at::<P>(
-                    &mut Checker::new(),
-                    &reporters,
-                    term_length,
-                    input.optimistic_views,
-                    input.handoff,
-                    &stops,
-                );
-                clock.drain();
-                let mut diag = String::new();
-                for (node, reporter) in reporters.iter().enumerate() {
-                    let reporter = reporter.inner();
-                    let finalization = reporter
-                        .finalizations
-                        .lock()
-                        .keys()
-                        .copied()
-                        .max()
-                        .unwrap_or_else(View::zero);
-                    let notarization = reporter
-                        .notarizations
-                        .lock()
-                        .keys()
-                        .copied()
-                        .max()
-                        .unwrap_or_else(View::zero);
-                    let nullification = reporter
-                        .nullifications
-                        .lock()
-                        .keys()
-                        .copied()
-                        .max()
-                        .unwrap_or_else(View::zero);
-                    let _ = write!(
-                        diag,
-                        " node{node}={{finalization={finalization} \
-                         notarization={notarization} nullification={nullification}}}"
-                    );
-                }
-                panic!(
-                    "chaos: no post-heal progress from every node within \
-                     {CHAOS_LIVENESS_WINDOW:?} (target={target} \
-                     max_baseline={max_baseline});{diag}"
-                );
-            }
-        }
-
-        // All reporters crossed the terminal frontier. Keep a short fixed
-        // window so any still-runnable work emits before the final safety check.
-        context.sleep(CHAOS_FINISH_SETTLE).await;
-        clock.drain();
-        check_safety_at::<P>(
-            &mut Checker::new(),
-            &reporters,
-            term_length,
-            input.optimistic_views,
-            input.handoff,
-            &stops,
-        );
-        let state = context.auditor().state();
-        #[cfg(test)]
-        if let Some(seams::Plant::Block { by, of }) =
-            seams::take(|plant| matches!(plant, seams::Plant::Block { .. }))
-        {
-            let mut control = oracle.control(participants[by].clone());
-            #[allow(clippy::disallowed_methods, reason = "a planted fault")]
-            let _ = commonware_p2p::Blocker::block(&mut control, participants[of].clone());
-        }
-        // Every participant is honest.
-        crate::check_honest_blocks(&oracle, &participants, &HashSet::new()).await;
-        state
+        episode::<P, _>(
+            &mut context,
+            &mut oracle,
+            &participants,
+            &mut managed,
+            &relay,
+            &input,
+            steps,
+            &mut tears,
+        )
+        .await
     })
 }
 
+/// One chaos episode over the validators `managed`, built and running on a
+/// fully connected network, from the first step to the final checks: the fault
+/// loop, the finishing phase that drains every pending heal, the terminal
+/// liveness gate, the settle window and the full safety suite. Kill, Start and
+/// Reload go through `crashes`; everything else, including every check, is
+/// the same for every [`Crashes`] backend. Returns the auditor state.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
+    context: &mut deterministic::Context,
+    oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    managed: &mut [ChaosValidator<P>],
+    relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
+    input: &commonware_consensus_fuzz_core::FuzzInput,
+    steps: usize,
+    crashes: &mut C,
+) -> String {
+    let n = input.configuration.n as usize;
+    let quorum = bounds::quorum(input.configuration.n) as usize;
+    let required_containers = input.required_containers;
+    let term_length = P::effective_term_length(input.term_length);
+
+    let mut net = Connectivity::new(
+        oracle.clone(),
+        participants.to_vec(),
+        commonware_consensus_fuzz_core::default_link(),
+    );
+    let reporters: Vec<ChaosReporter<P>> = managed.iter().map(|m| m.reporter()).collect();
+
+    // Persistent finalization clock: subscribe ONCE per reporter and keep
+    // the monitors so each step drains them synchronously. A durable
+    // restart reuses its reporter, so its monitor keeps delivering.
+    let mut clock = FinalizationClock {
+        latest: vec![0u64; n],
+        monitors: Vec::with_capacity(n),
+    };
+    for (node, managed_validator) in managed.iter().enumerate() {
+        let (latest, monitor): (View, ViewReceiver<View>) =
+            managed_validator.reporter().subscribe().await;
+        clock.latest[node] = latest.get();
+        clock.monitors.push((node, monitor));
+    }
+
+    let mut schedule = Schedule::new(n, quorum);
+    let mut stops: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    let finalization_budget = required_containers as usize;
+    let mut observed_finalizations: HashSet<u64> = HashSet::new();
+    let mut step = 0usize;
+    loop {
+        step += 1;
+
+        let action = schedule.next_action(context);
+        let jitter = Duration::from_millis(context.random_range(0..=CHAOS_JITTER_MS));
+        context.sleep(jitter).await;
+
+        log::push(format!(
+            "step={step} action={action:?} conditions={:?} live={}/{n}",
+            schedule.conditions(),
+            schedule.live_count(),
+        ));
+
+        let boundary = paced_enact::<P, C>(
+            action,
+            managed,
+            &mut net,
+            context,
+            oracle,
+            participants,
+            relay,
+            input,
+            &mut clock,
+            &schedule.conditions(),
+            &mut stops,
+            &reporters,
+            crashes,
+        )
+        .await;
+
+        if let StepBoundary::Finalized { view, .. } = boundary {
+            observed_finalizations.insert(view);
+        }
+        if observed_finalizations.len() >= finalization_budget || step >= steps {
+            break;
+        }
+    }
+
+    // Finishing phase: stop drawing faults and drain every pending heal
+    // through the same paced, safety-checked path, so a recovery scheduled
+    // by the last drawn fault (whose due step the episode budget cut short)
+    // still exercises restart / journal replay / reconnection safety.
+    while let Some(heal) = schedule.drain_heal() {
+        step += 1;
+        log::push(format!(
+            "finish step={step} action={heal:?} conditions={:?} live={}/{n}",
+            schedule.conditions(),
+            schedule.live_count(),
+        ));
+        paced_enact::<P, C>(
+            heal,
+            managed,
+            &mut net,
+            context,
+            oracle,
+            participants,
+            relay,
+            input,
+            &mut clock,
+            &schedule.conditions(),
+            &mut stops,
+            &reporters,
+            crashes,
+        )
+        .await;
+    }
+
+    clog::release_all().await;
+
+    let conditions = schedule.conditions();
+    assert!(
+        conditions
+            .iter()
+            .all(|condition| *condition == Condition::Healthy),
+        "chaos harness: finishing phase left unhealthy nodes: {conditions:?}",
+    );
+
+    // Terminal liveness is sound only after every scheduled heal has
+    // restored the all-honest, fully connected committee. Demand one fresh
+    // finalization above the highest post-heal frontier from every node, so
+    // a single healthy reporter cannot hide another node wedged by its last
+    // trigger or restart.
+    clock.drain();
+    let live: HashSet<usize> = (0..n).collect();
+    let max_baseline = clock.baseline(&live);
+    let target = liveness_target(required_containers, max_baseline);
+    #[cfg(test)]
+    let target = if seams::take(|plant| plant == seams::Plant::StalledViolation).is_some() {
+        seams::plant_foreign_proposal::<P>(&reporters[0]);
+        u64::MAX
+    } else {
+        target
+    };
+    let deadline = context.current() + CHAOS_LIVENESS_WINDOW;
+    loop {
+        clock.drain();
+        if all_nodes_reached(&clock.latest, &live, target) {
+            break;
+        }
+        let lagging: HashSet<usize> = live
+            .iter()
+            .copied()
+            .filter(|node| clock.latest[*node] < target)
+            .collect();
+        if matches!(
+            wait_for_step_boundary(
+                context,
+                &mut clock,
+                &lagging,
+                target.saturating_sub(1),
+                deadline,
+            )
+            .await,
+            StepBoundary::Timeout
+        ) {
+            // Safety first: a violation the logs already hold is reported
+            // instead of the liveness failure.
+            check_safety_at::<P>(
+                &mut Checker::new(),
+                &reporters,
+                term_length,
+                input.optimistic_views,
+                input.handoff,
+                &stops,
+            );
+            clock.drain();
+            let mut diag = String::new();
+            for (node, reporter) in reporters.iter().enumerate() {
+                let reporter = reporter.inner();
+                let finalization = reporter
+                    .finalizations
+                    .lock()
+                    .keys()
+                    .copied()
+                    .max()
+                    .unwrap_or_else(View::zero);
+                let notarization = reporter
+                    .notarizations
+                    .lock()
+                    .keys()
+                    .copied()
+                    .max()
+                    .unwrap_or_else(View::zero);
+                let nullification = reporter
+                    .nullifications
+                    .lock()
+                    .keys()
+                    .copied()
+                    .max()
+                    .unwrap_or_else(View::zero);
+                let _ = write!(
+                    diag,
+                    " node{node}={{finalization={finalization} \
+                     notarization={notarization} nullification={nullification}}}"
+                );
+            }
+            panic!(
+                "chaos: no post-heal progress from every node within \
+                 {CHAOS_LIVENESS_WINDOW:?} (target={target} \
+                 max_baseline={max_baseline});{diag}"
+            );
+        }
+    }
+
+    // All reporters crossed the terminal frontier. Keep a short fixed
+    // window so any still-runnable work emits before the final safety check.
+    context.sleep(CHAOS_FINISH_SETTLE).await;
+    clock.drain();
+    check_safety_at::<P>(
+        &mut Checker::new(),
+        &reporters,
+        term_length,
+        input.optimistic_views,
+        input.handoff,
+        &stops,
+    );
+    let state = context.auditor().state();
+    #[cfg(test)]
+    if let Some(seams::Plant::Block { by, of }) =
+        seams::take(|plant| matches!(plant, seams::Plant::Block { .. }))
+    {
+        let mut control = oracle.control(participants[by].clone());
+        #[allow(clippy::disallowed_methods, reason = "a planted fault")]
+        let _ = commonware_p2p::Blocker::block(&mut control, participants[of].clone());
+    }
+    // Every participant is honest.
+    crate::check_honest_blocks(oracle, participants, &HashSet::new()).await;
+    state
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use commonware_consensus::{Handoff, simplex::ForwardPolicy};
     use commonware_consensus_fuzz_core::{
@@ -1072,7 +1187,7 @@ mod tests {
     /// safety checks, finishes in seconds.
     const TEST_STEPS: usize = 3;
 
-    fn chaos_input(seed: u64) -> FuzzInput {
+    pub(in crate::chaos) fn chaos_input(seed: u64) -> FuzzInput {
         let mut raw_bytes = seed.to_le_bytes().to_vec();
         raw_bytes.extend_from_slice(&[0xc7u8; 96]);
         FuzzInput {

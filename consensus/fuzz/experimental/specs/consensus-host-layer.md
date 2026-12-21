@@ -4,8 +4,9 @@ This note covers the consensus host layer
 (`consensus/fuzz/experimental/core/src/hosts.rs`, `Cluster`): one simulated
 machine for the simulated network and the harness, one for each validator, a
 crash barrier between a host crash and the simulated network, and crash and
-restart helpers with a torn plan per host. No fuzz target uses it yet; the
-targets that will are listed under "Follow-up".
+restart helpers with a torn plan per host. Its first fuzz target is
+`exp_simplex_cert_mock_chaos_hosts` (`simplex-chaos-on-hosts.md`); the targets
+that will follow are listed under "Follow-up".
 
 ## Decision
 
@@ -227,7 +228,11 @@ The runtime's tear differs from the single-node tear in two ways:
    until the first failed draw at the plan's retention `r`, a run of
    `r / (100 - r)` bytes on average (1 at 50, 99 at 99), so only retention 100
    keeps a long prefix; the single-node tear cuts at a uniform point in
-   `0..=len`.
+   `0..=len`. Storage behind the paged writer, which rewrites a page from its
+   start and resubmits the page's durable prefix byte for byte, therefore
+   almost never sees a `Prefix` plan below retention 100 change a durable
+   byte: there the torn class is `Subset` in effect
+   (`simplex-chaos-on-hosts.md`, calibration).
 
 Neither the plan nor the layer waits for an unsynced write before a crash
 (the single-node tear's `target_unsynced`): the crash tears whatever is
@@ -317,20 +322,19 @@ the run without a crash (19 against 22 ms), so a crash and restart adds no
 measurable cost. The fourteen tests of the module run in 0.76 s together under
 `just test` (the slowest, the smoke's replay test, 0.76 s).
 
-No fuzz target uses the layer yet, so there is no exec/s to compare; the
-targets of the follow-up steps measure it against their single-host
-versions.
+The targets on the layer measure their exec/s against their single-host
+versions; for Chaos see `simplex-chaos-on-hosts.md`.
 
 ## Follow-up
 
 These steps build on the layer; each comes with its own spec and controls.
 
-1. **Simplex Chaos on hosts.** A Chaos target whose restarts go through
-   `Host::crash` and `Host::restart`, with a torn plan on each crash. It also
-   moves the conversion of a mock reporter's records for
-   `check_reported_durable` into `durability.rs` and shares the crash classes
-   with the single-node tear; this step keeps local copies of both so that
-   `durability.rs` and `single_node_tear.rs` stay unchanged.
+1. **Simplex Chaos on hosts.** Done: `exp_simplex_cert_mock_chaos_hosts`,
+   see `simplex-chaos-on-hosts.md`. It keeps Chaos's own durability check
+   (`check_reported_votes_durable`), so the conversion of a mock reporter's
+   records for `check_reported_durable` stays in the host smoke, the crash
+   classes keep their copy in `hosts.rs`, and `durability.rs` and
+   `single_node_tear.rs` stay unchanged.
 2. **Marshal on hosts.** The disrupter crash targets (standard and coding) and
    the store harness, where a crash takes the whole stack and the recovery
    bracket runs over torn archives and journals.
