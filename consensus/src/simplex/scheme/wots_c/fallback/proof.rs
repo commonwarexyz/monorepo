@@ -91,7 +91,7 @@ pub struct Certificate<W, F> {
 
 impl<W, F> Certificate<W, F> {
     // A view selects one scheme for the whole committee.
-    pub(super) fn proof(&self) -> Option<Proof<&W, &F>> {
+    pub(super) const fn proof(&self) -> Option<Proof<&W, &F>> {
         match (&self.wots, &self.fallback) {
             (Some(w), None) => Some(Proof::Wots(w)),
             (None, Some(f)) => Some(Proof::Fallback(f)),
