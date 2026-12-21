@@ -102,7 +102,7 @@ mod scheme;
 mod signing;
 mod wire;
 
-pub use crate::repair::{Preflight, Repair};
+pub use crate::repair::{Preflight, Repair, Repairable};
 pub use actor::{Actor, Config, Mailbox};
 pub use catalog::{Catalog, Protocol, Registration};
 use commonware_cryptography::{Secret, sha256::Digest};

@@ -2,9 +2,9 @@
 
 use bytes::Bytes;
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
-use commonware_resolver::{Consumer, Outcome, p2p};
+use commonware_resolver::{Consumer, Delivery, Outcome, p2p};
 use commonware_runtime::{Clock, Handle, Metrics, Spawner};
-use commonware_utils::Array;
+use commonware_utils::{Array, channel::oneshot};
 use futures::future::BoxFuture;
 use rand_core::Rng;
 
@@ -17,10 +17,23 @@ use rand_core::Rng;
 pub type Preflight<N, K> =
     Box<dyn Fn(&N, &K, &Bytes) -> Option<BoxFuture<'static, bool>> + Send + Sync>;
 
+/// A byte consumer that accepts the resolver's original verdict sender.
+///
+/// Sending or dropping the verdict must be visible to the resolver immediately,
+/// even if it handles a refetch or cancellation before the next task runs.
+pub trait Repairable: Consumer<Value = Bytes> {
+    /// Submit the response for validation and pass `verdict` to the decision maker.
+    fn deliver_to(
+        &mut self,
+        delivery: Delivery<Self::Key, Self::Subscriber>,
+        value: Bytes,
+        verdict: oneshot::Sender<Self::Outcome>,
+    );
+}
+
 commonware_macros::stability_scope!(ALPHA {
     use commonware_macros::select;
-    use commonware_resolver::Delivery;
-    use commonware_utils::channel::{fallible::OneshotExt as _, oneshot};
+    use commonware_utils::channel::fallible::OneshotExt as _;
     use std::sync::Arc;
 
     /// A resolver consumer that fetches missing manifests from the peer that
@@ -28,12 +41,12 @@ commonware_macros::stability_scope!(ALPHA {
     ///
     /// Pass this as the consumer to [p2p::Engine::new_with_source]. Keep the
     /// original producer, which serves ordinary response bytes.
-    pub struct Repair<E, N, C: Consumer> {
+    pub struct Repair<E, N, C: Repairable> {
         inner: C,
         shared: Arc<(E, Preflight<N, C::Key>)>,
     }
 
-    impl<E, N, C: Consumer> Clone for Repair<E, N, C> {
+    impl<E, N, C: Repairable> Clone for Repair<E, N, C> {
         fn clone(&self) -> Self {
             Self {
                 inner: self.inner.clone(),
@@ -42,7 +55,7 @@ commonware_macros::stability_scope!(ALPHA {
         }
     }
 
-    impl<E, N, C: Consumer> Repair<E, N, C> {
+    impl<E, N, C: Repairable> Repair<E, N, C> {
         /// Wraps a consumer. Only responses with missing dependencies spawn a task.
         pub fn new(context: E, inner: C, check: Preflight<N, C::Key>) -> Self {
             Self {
@@ -56,7 +69,7 @@ commonware_macros::stability_scope!(ALPHA {
     where
         E: Spawner,
         N: Array,
-        C: Consumer<Value = Bytes, Outcome = Outcome>,
+        C: Repairable<Outcome = Outcome>,
     {
         type Key = C::Key;
         type Subscriber = C::Subscriber;
@@ -84,15 +97,7 @@ commonware_macros::stability_scope!(ALPHA {
                         }
                     },
                 }
-                let verdict = inner.deliver(delivery, bytes);
-                select! {
-                    _ = reply.closed() => {},
-                    outcome = verdict => {
-                        if let Ok(outcome) = outcome {
-                            reply.send_lossy(outcome);
-                        }
-                    },
-                }
+                inner.deliver_to(delivery, bytes, reply);
             });
             result
         }
@@ -111,7 +116,7 @@ where
     N: Array,
     D: Provider<Name = N>,
     B: Blocker<Name = N>,
-    C: Consumer<Value = Bytes, Outcome = Outcome>,
+    C: Repairable<Outcome = Outcome>,
     C::Subscriber: Ord,
     P: p2p::Producer<Key = C::Key>,
 {

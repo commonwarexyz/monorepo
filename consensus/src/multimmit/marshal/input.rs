@@ -433,6 +433,18 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Consumer for Bridge<H, S, B> {
         value: Self::Value,
     ) -> oneshot::Receiver<Self::Outcome> {
         let (verdict, receiver) = oneshot::channel();
+        crate::repair::Repairable::deliver_to(self, delivery, value, verdict);
+        receiver
+    }
+}
+
+impl<H: Hasher, S: Scheme, B: Body<H>> crate::repair::Repairable for Bridge<H, S, B> {
+    fn deliver_to(
+        &mut self,
+        delivery: Delivery<Self::Key, Self::Subscriber>,
+        value: Bytes,
+        verdict: oneshot::Sender<Self::Outcome>,
+    ) {
         match self.decode(delivery.key, value, verdict) {
             Ok(delivered) => {
                 if let Err(error) = self.deliveries.try_send(delivered) {
@@ -455,7 +467,6 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Consumer for Bridge<H, S, B> {
                 let _ = verdict.send(Outcome::Invalid);
             }
         }
-        receiver
     }
 }
 

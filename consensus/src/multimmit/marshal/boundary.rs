@@ -173,6 +173,18 @@ impl Consumer for Responses {
 
     fn deliver(&mut self, delivery: Delivery<U64, ()>, bytes: Bytes) -> oneshot::Receiver<Outcome> {
         let (verdict, receiver) = oneshot::channel();
+        crate::repair::Repairable::deliver_to(self, delivery, bytes, verdict);
+        receiver
+    }
+}
+
+impl crate::repair::Repairable for Responses {
+    fn deliver_to(
+        &mut self,
+        delivery: Delivery<Self::Key, Self::Subscriber>,
+        bytes: Bytes,
+        verdict: oneshot::Sender<Self::Outcome>,
+    ) {
         let response = Response {
             key: delivery.key,
             bytes,
@@ -181,7 +193,6 @@ impl Consumer for Responses {
         if let Err(err) = self.0.try_send(response) {
             let _ = err.into_inner().verdict.send(Outcome::Unresolved);
         }
-        receiver
     }
 }
 

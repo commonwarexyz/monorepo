@@ -234,7 +234,7 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
         assert!(deliveries.try_recv().is_err());
         link_all(&oracle, &peers).await;
         ctx.sleep(Duration::from_millis(20)).await;
-        let verdict = repair.deliver(request(), response());
+        let mut verdict = repair.deliver(request(), response());
         let Some(handler::Message::Deliver {
             value, response, ..
         }) = deliveries.recv().await
@@ -245,7 +245,9 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
         assert!(remote.contains(Participant::new(0), signature.forest));
         // The inner consumer still owns the verdict on the proof itself.
         response.send(Outcome::Invalid).unwrap();
-        assert_eq!(verdict.await.unwrap(), Outcome::Invalid);
+        // A refetch or cancellation can arrive immediately after this send.
+        // The resolver must see the verdict without another scheduling turn.
+        assert_eq!(verdict.try_recv().unwrap(), Outcome::Invalid);
         assert!(deliveries.try_recv().is_err());
 
         // A different cold forest must also resolve on the broadcast path.
