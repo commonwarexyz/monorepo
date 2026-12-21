@@ -319,9 +319,7 @@ cfg_if::cfg_if! {
             fn split(plans: &mut [Self]) {
                 // Sort references so the caller still receives each pool's own share.
                 let mut ordered: Vec<_> = plans.iter_mut().collect();
-                let mut taken = if let Some(taken) = Self::place(&mut ordered) {
-                    taken
-                } else {
+                let mut taken = Self::place(&mut ordered).unwrap_or_else(|| {
                     // Only pools from the last split keep a share. Rebuild the set of
                     // CPUs they still use before handing out any that became free.
                     let mut taken = CpuSet::empty();
@@ -336,7 +334,7 @@ cfg_if::cfg_if! {
                         true
                     });
                     taken
-                };
+                });
 
                 // Spares return to the pools using their cache. The last pool in a
                 // split regains its independent placement even if others never fit.

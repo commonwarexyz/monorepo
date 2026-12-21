@@ -111,6 +111,8 @@ impl Default for NetworkConfig {
     }
 }
 
+/// Each thread the runtime creates calls this hook once before running user work.
+/// Threads that start together can call it concurrently.
 type ThreadStartHook = Arc<dyn Fn() + Send + Sync + RefUnwindSafe>;
 
 /// Configuration for the `tokio` runtime.
