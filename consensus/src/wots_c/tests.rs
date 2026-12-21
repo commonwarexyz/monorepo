@@ -24,7 +24,7 @@ use crate::{
 use commonware_codec::{DecodeExt, Encode, FixedSize};
 use commonware_cryptography::{
     Sha256, Signer as _,
-    certificate::{Aggregator as _, Claim, Roster as _, Scheme as _, Term},
+    certificate::{Bundler as _, Claim, Roster as _, Scheme as _, Term},
     ed25519,
     sha256::Digest,
 };
@@ -355,36 +355,40 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
                 subject: crate::multimmit::scheme::OrdinarySubject::novote(round(i)),
                 known: Some(attestation),
             }];
-            let aggregate = scheme
-                .ordinary()
-                .aggregate(non_empty![attestation])
-                .unwrap();
-            let claims = [Claim::Aggregate {
+            let bundle = scheme.ordinary().bundle(non_empty![attestation]).unwrap();
+            let claims = [Claim::Bundle {
                 terms: &terms,
-                aggregate: &aggregate,
+                bundle: &bundle,
             }];
             assert_eq!(
                 scheme
                     .ordinary()
-                    .verify_aggregates::<_, Digest>(&mut ctx, &claims, &Sequential),
+                    .verify_claims::<_, Digest>(&mut ctx, &claims, &Sequential),
                 [true]
             );
             let have = cold.contains(attestation.signer, sig.forest);
             assert_eq!(
                 verifier
                     .ordinary()
-                    .verify_aggregates::<_, Digest>(&mut ctx, &claims, &Sequential),
+                    .verify_claims::<_, Digest>(&mut ctx, &claims, &Sequential),
                 [have]
+            );
+            assert_eq!(
+                verifier.ordinary().verify_bundle::<_, Digest>(
+                    &mut ctx,
+                    &terms,
+                    &bundle,
+                    &Sequential
+                ),
+                have
             );
             if !have {
                 let proof = scheme.ordinary().catalog().manifest(sig.forest).unwrap();
                 cold.import(sig.forest, proof.as_ref().clone()).unwrap();
                 assert_eq!(
-                    verifier.ordinary().verify_aggregates::<_, Digest>(
-                        &mut ctx,
-                        &claims,
-                        &Sequential
-                    ),
+                    verifier
+                        .ordinary()
+                        .verify_claims::<_, Digest>(&mut ctx, &claims, &Sequential),
                     [true]
                 );
             }
@@ -614,7 +618,7 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
                 offset += events.len();
                 if let Some(proof) = events.iter().find_map(|event| match event {
                     Activity::Proven { proof, .. }
-                        if proof.lqc().signature().iter().all(|signature| {
+                        if proof.lqc().bundle().signatures().iter().all(|signature| {
                             catalog.manifest(signature.get().unwrap().forest).is_some()
                         }) =>
                     {

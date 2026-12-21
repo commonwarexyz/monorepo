@@ -55,11 +55,11 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         for check in extracted.checks.ordinary {
             match check {
                 OrdinaryCheck::Attestation { attestation, .. } => refs.attestation(attestation)?,
-                OrdinaryCheck::Aggregate { terms, aggregate } => {
-                    if terms.len() != aggregate.len() {
+                OrdinaryCheck::Bundle { terms, bundle } => {
+                    if terms.len() != bundle.signatures().len() {
                         return Err(Error::Invalid);
                     }
-                    for (term, sig) in terms.iter().zip(aggregate) {
+                    for (term, sig) in terms.iter().zip(bundle.signatures()) {
                         refs.insert(term.signer, sig.get().ok_or(Error::Invalid)?.forest);
                     }
                 }

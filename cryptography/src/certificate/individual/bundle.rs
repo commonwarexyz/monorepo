@@ -96,21 +96,21 @@ impl<S: CodecFixed<Cfg = ()> + Eq> Bundle<S> {
 
     /// Pairs each input with its decoded signature. The caller checks the counts before
     /// preparing any messages.
-    pub(super) fn verify_each<T>(
-        &self,
+    pub(super) fn verify_each<'r, T>(
+        &'r self,
         inputs: impl IntoIterator<Item = T>,
-        verify: impl Fn(T, &S) -> bool,
+        mut verify: impl FnMut(T, &'r S) -> bool,
     ) -> bool {
         zip_eq(inputs, &self.signatures)
             .all(|(input, signature)| signature.get().is_some_and(|s| verify(input, s)))
     }
 
     /// Checks each signature against its term unless the caller already verified that signature.
-    pub(crate) fn verify<'a, P, T, D>(
-        &self,
+    pub(crate) fn verify<'r, 'a, P, T, D>(
+        &'r self,
         participants: &Set<P>,
         terms: &[Term<'a, T, D>],
-        verify: impl Fn(Participant, &T::Subject<'a, D>, &S) -> bool,
+        mut verify: impl FnMut(Participant, &T::Subject<'a, D>, &'r S) -> bool,
     ) -> bool
     where
         T: Scheme<Signature = S>,

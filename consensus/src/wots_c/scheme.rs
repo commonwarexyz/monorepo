@@ -15,12 +15,12 @@ use super::{
     signing::{Issuer, Key},
 };
 use crate::types::Epoch;
-use commonware_codec::{FixedSize, MaxEncodeSize, Read, types::lazy::Lazy, varint::UInt};
+use commonware_codec::{FixedSize, Read};
 use commonware_cryptography::{
     Digest, PublicKey,
     certificate::{
-        self, Aggregator, AssemblyError, Attestation, Claim, Membership, Namespace, Roster,
-        Signers, Subject, UnboundedCodec, Verification, Verifier,
+        self, AssemblyError, Attestation, Bundler, Claim, Membership, Namespace, Roster, Signers,
+        Subject, Term, UnboundedCodec, Verification, Verifier,
     },
 };
 use commonware_cryptography_wots_c::{
@@ -29,7 +29,7 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
-    Faults, Participant,
+    Faults, Participant, Widen,
     bitmap::BitMap,
     iter::NonEmpty,
     ordered::{Quorum, Set},
@@ -480,17 +480,27 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
     }
 }
 
-impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Aggregator for Scheme<P, E, R, V> {
-    type Aggregate = Vec<Lazy<Signature<E, V>>>;
+impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Bundler for Scheme<P, E, R, V> {
+    type Bundle = certificate::individual::Bundle<Signature<E, V>>;
 
-    fn aggregate<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Aggregate, AssemblyError>
+    fn bundle<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Bundle, AssemblyError>
     where
         I: Iterator<Item = &'a Attestation<Self>>,
     {
         certificate::list_signatures(self.participants(), attestations)
     }
 
-    fn verify_aggregates<G: CryptoRng, D: Digest>(
+    fn verify_bundle<G: CryptoRng, D: Digest>(
+        &self,
+        rng: &mut G,
+        terms: &[Term<'_, Self, D>],
+        bundle: &Self::Bundle,
+        strategy: &impl Strategy,
+    ) -> bool {
+        self.verify_claims(rng, &[Claim::Bundle { terms, bundle }], strategy)[0]
+    }
+
+    fn verify_claims<G: CryptoRng, D: Digest>(
         &self,
         _rng: &mut G,
         claims: &[Claim<'_, '_, Self, D>],
@@ -504,8 +514,8 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Aggregator for Scheme<P,
             // A shortcut must never let this node accept a proof whose public
             // dependencies it cannot serve to another reader, or accept an
             // unrecognized signature attributed to itself.
-            if let Claim::Aggregate { terms, aggregate } = claim
-                && terms.iter().zip(*aggregate).any(|(term, listed)| {
+            if let Claim::Bundle { terms, bundle } = claim
+                && terms.iter().zip(bundle.signatures()).any(|(term, listed)| {
                     term.known.is_some()
                         && !listed.get().is_some_and(|signature| {
                             self.catalog.contains(term.signer, signature.forest)
@@ -535,13 +545,11 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Aggregator for Scheme<P,
         valid
     }
 
-    fn max_aggregate_size(terms: u32) -> usize {
-        (terms as usize)
-            .saturating_mul(Signature::<E, V>::SIZE)
-            .saturating_add(UInt::<u32>::MAX_ENCODE_SIZE)
+    fn max_bundle_size(terms: u32) -> usize {
+        Self::Bundle::max_encode_size(terms)
     }
 
-    fn aggregate_codec_config(terms: u32) -> <Self::Aggregate as Read>::Cfg {
-        certificate::listed_codec_config(terms)
+    fn bundle_codec_config(terms: u32) -> <Self::Bundle as Read>::Cfg {
+        Widen::widen(terms)
     }
 }

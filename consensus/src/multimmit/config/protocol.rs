@@ -259,7 +259,10 @@ impl Parameters {
             .chain_ids()
             .filter(|&chain| self.payment_chain(chain))
             .map(|chain| {
-                let limits = self.chain_limits.get(chain).expect("every chain must have path limits");
+                let limits = self
+                    .chain_limits
+                    .get(chain)
+                    .expect("every chain must have path limits");
                 (chain, limits.pipeline_window() as usize)
             })
     }
