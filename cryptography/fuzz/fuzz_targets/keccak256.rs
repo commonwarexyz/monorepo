@@ -4,7 +4,9 @@ use arbitrary::{Arbitrary, Unstructured};
 use commonware_codec::{
     Copying, DecodeExt as _, EncodeFixed as _, Error, FixedSize, ReadExt as _, Write as _,
 };
-use commonware_cryptography::{CoreKeccak256, Hasher, Keccak256, keccak256::Digest};
+use commonware_cryptography::{
+    CoreKeccak256, Hasher, Keccak256, keccak256::Digest, transcript::Hasher as TranscriptHasher,
+};
 use commonware_math::algebra::Random;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner, deterministic};
@@ -49,6 +51,13 @@ const MAX_EXTRA: usize = 8;
 /// most [`MAX_ARBITRARY_MESSAGE`] bytes.
 const MAX_ARBITRARY_LEN_BYTES: usize = 2;
 const MAX_ARBITRARY_MESSAGE: usize = 256;
+
+/// Longest noise label, short enough that its length fits the one byte that encodes it.
+const MAX_LABEL: usize = 64;
+
+/// Noise bytes compared per draw: more than a digest, and enough for a 4-byte and an 8-byte
+/// integer draw.
+const NOISE_BYTES: usize = 48;
 
 /// Bytes of the stream a plan is sampled from, more than the largest plan, of the input's head
 /// that seeds the stream, and of the stream's tail that seeds the runtime.
@@ -158,6 +167,21 @@ enum Op {
     Sample(#[arbitrary(with = sample)] Vec<u8>),
     /// Draws a digest from the runtime.
     Random,
+    /// Uses the hasher as a transcript hasher.
+    Transcript(TranscriptUse),
+}
+
+/// Two messages streamed through a state and its clone, and a noise draw bound to a tag, a
+/// parent summary and a label, read in two parts split at `cut`.
+#[derive(Arbitrary, Debug)]
+struct TranscriptUse {
+    message: Message,
+    more: Message,
+    tag: u8,
+    parent: [u8; DIGEST_LEN],
+    #[arbitrary(with = label)]
+    label: Vec<u8>,
+    cut: u8,
 }
 
 /// Returns a length up to `max`: empty, next to a multiple of the rate, or anywhere.
@@ -183,6 +207,11 @@ fn messages(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<Message>> {
     (0..u.int_in_range(1..=MAX_MESSAGES)?)
         .map(|_| u.arbitrary())
         .collect()
+}
+
+fn label(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<u8>> {
+    let len = u.int_in_range(0..=MAX_LABEL)?;
+    Ok(u.bytes(len)?.to_vec())
 }
 
 /// Returns bytes for `Digest::arbitrary`, which runs out of them only below its longest read.
@@ -460,6 +489,94 @@ fn check_sample(input: &[u8], digests: &mut Vec<Digest>) {
     }
 }
 
+/// Streams `message` into a fresh hasher.
+fn streamed(message: &Message) -> Keccak256 {
+    let mut hasher = Keccak256::default();
+    for chunk in split(&message.data, &message.cuts) {
+        hasher.update(chunk);
+    }
+    hasher
+}
+
+/// Fills `NOISE_BYTES` from a noise stream.
+fn noise_bytes(tag: u8, parent: &[u8; DIGEST_LEN], label: [&[u8]; 2]) -> [u8; NOISE_BYTES] {
+    let mut bytes = [0; NOISE_BYTES];
+    <Keccak256 as TranscriptHasher>::noise(tag, parent, label).fill_bytes(&mut bytes);
+    bytes
+}
+
+/// Checks the transcript hasher against what its trait promises: a snapshot is the digest of
+/// what was streamed and leaves the running state alone, a clone streams apart from its
+/// original, zeroizing clears the state and buffered input, and noise is one deterministic byte
+/// stream bound to its tag and parent, whose integer draws read the next bytes little-endian.
+fn check_transcript(input: &TranscriptUse, digests: &mut Vec<Digest>) {
+    let TranscriptUse {
+        message,
+        more,
+        tag,
+        parent,
+        label,
+        cut,
+    } = input;
+    let (tag, parent, cut) = (*tag, *parent, *cut);
+    let hasher = streamed(message);
+    let snapshot = hasher.snapshot();
+    assert_eq!(
+        snapshot,
+        backend(&message.data).0,
+        "snapshot is not the digest"
+    );
+
+    let mut clone = hasher.clone();
+    for chunk in split(&more.data, &more.cuts) {
+        clone.update(chunk);
+    }
+    let joined = [message.data.as_slice(), more.data.as_slice()].concat();
+    assert_eq!(clone.snapshot(), backend(&joined).0);
+    assert_eq!(hasher.snapshot(), snapshot, "a clone changed its original");
+
+    clone.zeroize();
+    assert_eq!(clone.snapshot(), backend(&[]).0, "zeroize kept the state");
+    clone.update(&more.data);
+    let (_, fresh) = clone.finalize();
+    assert_eq!(fresh, backend(&more.data), "zeroize kept buffered input");
+
+    let (_, digest) = hasher.finalize();
+    assert_eq!(digest.0, snapshot, "a snapshot changed the running state");
+    check_digest(&digest);
+    digests.push(digest);
+
+    let length = [u8::try_from(label.len()).expect("labels are short")];
+    let label = [label.as_slice(), length.as_slice()];
+    let whole = noise_bytes(tag, &parent, label);
+    let cut = usize::from(cut) % (NOISE_BYTES + 1);
+    let mut parts = [0; NOISE_BYTES];
+    let mut noise = <Keccak256 as TranscriptHasher>::noise(tag, &parent, label);
+    noise.fill_bytes(&mut parts[..cut]);
+    noise.fill_bytes(&mut parts[cut..]);
+    assert_eq!(parts, whole, "noise read in two parts is another stream");
+
+    let mut noise = <Keccak256 as TranscriptHasher>::noise(tag, &parent, label);
+    let first = u32::from_le_bytes(whole[..4].try_into().unwrap());
+    let second = u64::from_le_bytes(whole[4..12].try_into().unwrap());
+    assert_eq!(noise.next_u32(), first);
+    assert_eq!(noise.next_u64(), second);
+
+    // A sponge collision is the only way a changed tag or parent keeps the stream.
+    let mut other = parent;
+    other[usize::from(tag) % DIGEST_LEN] ^= 1;
+    assert_ne!(
+        noise_bytes(tag, &other, label),
+        whole,
+        "noise ignores the parent"
+    );
+    assert_ne!(
+        noise_bytes(tag.wrapping_add(1), &parent, label),
+        whole,
+        "noise ignores the tag"
+    );
+}
+
 /// Checks that digests sort, deduplicate, and hash as their bytes do.
 fn check_set(digests: &[Digest]) {
     let mut sorted = digests.to_vec();
@@ -496,6 +613,7 @@ fn run(plan: Plan) {
                     check_digest(&digest);
                     digests.push(digest);
                 }
+                Op::Transcript(input) => check_transcript(&input, &mut digests),
             }
         }
         check_set(&digests);
