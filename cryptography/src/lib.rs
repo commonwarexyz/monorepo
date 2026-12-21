@@ -594,7 +594,6 @@ commonware_macros::stability_scope!(BETA {
 
         /// Computes the same digest as [`Hasher::hash`] and wipes the working
         /// state on return or unwind. The caller owns the input and output.
-        #[commonware_macros::stability(ALPHA)]
         fn hash_secret(parts: &[&[u8]]) -> Self::Digest {
             let mut state = zeroize::Zeroizing::new(Self::default());
             for part in parts {
