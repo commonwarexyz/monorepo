@@ -942,6 +942,11 @@ mod tests {
             assert!(run.mailbox().get_info(removed).await.is_none());
             assert!(run.mailbox().get_finalization(removed).await.is_none());
             run.assert_stored(20).await;
+
+            // A peer can still ask for a height below the published prune boundary.
+            assert!(run.request(19).await.is_err());
+            assert_eq!(failed(&context), 0);
+            assert_eq!(run.request(20).await.unwrap(), run.response(20));
         });
     }
 
