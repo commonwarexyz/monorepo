@@ -9,10 +9,9 @@
 //!
 //! [Policy::Assigned] fixes the key for each vote. [Policy::Counter] saves
 //! keys across skipped views. Once fallback is eligible, a counter quorum can
-//! contain both kinds of signature. A peer can check the view but cannot tell
-//! how many one-time keys another signer has spent. Until finalization covers
-//! the last WOTS+C-only view, counter signers use fallback for later views.
-//! This reserves keys for timeouts and delayed certifications in the window.
+//! contain both kinds of signature. Until finalization covers the last
+//! WOTS+C-only view, counter signers use fallback for later views. This
+//! reserves keys for timeouts and delayed certifications in the window.
 //!
 //! Register both keys for each identity before the epoch. Use a fresh tree and
 //! voter partition per epoch. The application namespace identifies the network
@@ -29,6 +28,30 @@
 //! signatures before signing. Use [commonware_cryptography::certificate::Scheme::sign_after]
 //! with the last finalized view to spend saved keys beyond the window.
 //! [commonware_cryptography::certificate::Scheme::sign] assumes no finalization.
+//!
+//! # Counter votes across a stable leader change
+//!
+//! Suppose each leader serves eight views and each signer has 16 keys
+//! (`TreeLayout<2, 3>`). A nullification certificate for view 1 skips views
+//! 2 through 8. Peers now accept fallback in view 9 even though this signer
+//! has cast just one vote.
+//!
+//! ```text
+//!              Nullification(1)               Finalization(9)
+//!  Nullify(1)  --------------->  Notarize(9)  --------------->  Notarize(10)
+//!    slot 0                       fallback                         slot 1
+//! 15 keys left                  15 keys left                    14 keys left
+//! ```
+//!
+//! The signer uses fallback in view 9 and resumes spending one-time keys
+//! after seeing `Finalization(9)`. Peers can check the signed view, but
+//! cannot tell how many keys the signer has left or which finalizations it
+//! has seen. A Byzantine signer can keep choosing SLH-DSA from view 9 onward.
+//!
+//! Excluding certificate framing, a W512 vote with this tree takes 292 bytes
+//! (4 for the slot, 240 for the signature and 48 for the path). The default
+//! SLH-DSA signature takes 7,856 bytes. Even one fallback vote adds the full
+//! fallback key roster to a light proof.
 
 mod light;
 mod proof;
