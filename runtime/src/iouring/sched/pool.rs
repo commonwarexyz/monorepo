@@ -715,8 +715,9 @@ pub mod tests {
             queue::CAPACITY,
             queues::HALF,
             task::{
-                Task,
+                AfterPoll, Task,
                 tests::{queue, refs, task_of},
+                with_root_poll,
             },
             tasks::Tasks,
         },
@@ -848,6 +849,207 @@ pub mod tests {
         let (task, runnable) = task(set);
         assert!(pool.push(runnable).is_ok());
         task
+    }
+
+    /// Worker zero of a pool, placing new tasks' runnables. A task is named by
+    /// how many the worker placed before it.
+    struct Placer {
+        /// The worker's pool.
+        pool: Pool,
+        /// The set the tasks belong to.
+        set: Tasks,
+        /// The worker's run queue.
+        ready: Ready,
+        /// Every task placed, in order.
+        tasks: Vec<Task>,
+    }
+
+    /// Where [`Placer::place`] put a task's runnable.
+    #[derive(Debug, Eq, PartialEq)]
+    enum Put {
+        /// Into the worker's run queue.
+        Local,
+        /// Handed back for the global queue alone.
+        Global(usize),
+        /// Handed back for the global queue behind an earlier spawn.
+        Pair(usize, usize),
+    }
+
+    impl Placer {
+        /// Worker zero of a pool of `workers` workers, with nothing placed.
+        fn new(workers: usize) -> Self {
+            let pool = pool(workers);
+            let ready = ready(&pool, 0);
+            Self {
+                pool,
+                set: Tasks::new(1),
+                ready,
+                tasks: Vec::new(),
+            }
+        }
+
+        /// Place a new task's runnable as a delivery for `origin` does,
+        /// discarding what the caller would push into the global queue.
+        fn place(&mut self, origin: Origin) -> Put {
+            let (task, runnable) = task(&self.set);
+            self.tasks.push(task);
+            match self.pool.place(&mut self.ready, origin, runnable) {
+                Placed::Local => Put::Local,
+                Placed::Global(runnable) => Put::Global(self.discard(runnable)),
+                Placed::GlobalPair(first, second) => {
+                    Put::Pair(self.discard(first), self.discard(second))
+                }
+            }
+        }
+
+        /// Discard `runnable` and return its task's name.
+        fn discard(&self, runnable: Runnable) -> usize {
+            let polled = task_of(&runnable).as_ptr();
+            runnable.discard();
+            self.tasks
+                .iter()
+                .position(|task| task.as_ptr() == polled)
+                .unwrap()
+        }
+
+        /// Check that the run queue holds the runnables of `tasks`, oldest
+        /// first, then dispose of every task.
+        fn finish(mut self, tasks: &[usize]) {
+            let mut queued = Vec::new();
+            while let Some(runnable) = self.ready.pop() {
+                queued.push(self.discard(runnable));
+            }
+            assert_eq!(queued, tasks);
+
+            for task in self.tasks {
+                task.clear();
+            }
+        }
+    }
+
+    /// A poll's second spawn exports its first with it, and later spawns are
+    /// exported alone.
+    #[test]
+    fn test_second_spawn_of_a_poll_exports_the_first() {
+        let mut placer = Placer::new(3);
+
+        with_root_poll(|| {
+            assert_eq!(placer.place(Origin::Spawn), Put::Local);
+            assert_eq!(placer.place(Origin::Spawn), Put::Pair(0, 1));
+            assert_eq!(placer.place(Origin::Spawn), Put::Global(2));
+        });
+
+        placer.finish(&[]);
+    }
+
+    /// A poll's second spawn takes back no lone wake queued after a thief took
+    /// its first.
+    #[test]
+    fn test_second_spawn_leaves_a_wake_behind_a_stolen_first() {
+        let mut placer = Placer::new(3);
+        let mut thief = ready(&placer.pool, 1);
+
+        with_root_poll(|| {
+            assert_eq!(placer.place(Origin::Spawn), Put::Local);
+            assert_eq!(placer.pool.queue(0).steal_into(&mut thief), 1);
+            assert_eq!(placer.place(Origin::Wake), Put::Local);
+            assert_eq!(placer.place(Origin::Spawn), Put::Global(2));
+        });
+
+        assert_eq!(placer.discard(thief.pop().unwrap()), 0);
+        placer.finish(&[1]);
+    }
+
+    /// A poll's second spawn leaves its first in the run queue once a wake is
+    /// queued beside it.
+    #[test]
+    fn test_second_spawn_leaves_a_first_beside_a_wake() {
+        let mut placer = Placer::new(3);
+
+        with_root_poll(|| {
+            assert_eq!(placer.place(Origin::Spawn), Put::Local);
+            assert_eq!(placer.place(Origin::Wake), Put::Local);
+            assert_eq!(placer.place(Origin::Spawn), Put::Global(2));
+        });
+
+        placer.finish(&[0, 1]);
+    }
+
+    /// A root poll that unwinds leaves no record, so the spawns after it belong
+    /// to no poll.
+    #[test]
+    fn test_unwound_root_poll_leaves_no_record() {
+        let mut placer = Placer::new(3);
+
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            with_root_poll(|| {
+                assert_eq!(placer.place(Origin::Spawn), Put::Local);
+                assert_eq!(placer.place(Origin::Spawn), Put::Pair(0, 1));
+                panic!("the root poll unwinds");
+            })
+        }));
+        assert!(unwound.is_err());
+
+        // A spawn outside a poll stays local in an empty run queue, and the
+        // next takes nothing back.
+        assert_eq!(placer.place(Origin::Spawn), Put::Local);
+        assert_eq!(placer.place(Origin::Spawn), Put::Global(3));
+
+        placer.finish(&[2]);
+    }
+
+    /// Each task poll tracks its own spawns, and an outer poll keeps its
+    /// record.
+    #[test]
+    fn test_each_task_poll_starts_a_fresh_record() {
+        let placer = Arc::new(Mutex::new(Placer::new(3)));
+        let spawn = {
+            let placer = placer.clone();
+            move || placer.lock().place(Origin::Spawn)
+        };
+
+        // Poll a task that spawns twice and completes.
+        let set = Tasks::new(1);
+        let burst = |pair| {
+            let spawn = spawn.clone();
+            let future = async move {
+                assert_eq!(spawn(), Put::Local);
+                assert_eq!(spawn(), pair);
+            };
+            let (_, runnable) = Task::new(future, &set, Weak::new());
+            assert!(matches!(runnable.poll(set.id()), AfterPoll::Retire(_)));
+        };
+
+        with_root_poll(|| {
+            assert_eq!(spawn(), Put::Local);
+            assert_eq!(spawn(), Put::Pair(0, 1));
+
+            // Neither the outer poll's spawns nor an earlier task's count.
+            burst(Put::Pair(2, 3));
+            burst(Put::Pair(4, 5));
+
+            // The outer poll has still spawned.
+            assert_eq!(spawn(), Put::Global(6));
+        });
+
+        drop(spawn);
+        let placer = Arc::into_inner(placer).unwrap().into_inner();
+        placer.finish(&[]);
+    }
+
+    /// In a pool of one worker, every spawn of a poll stays in the worker's run
+    /// queue, since no other worker could take it from the global queue sooner.
+    #[test]
+    fn test_one_worker_pool_keeps_every_spawn_of_a_poll_local() {
+        let mut placer = Placer::new(1);
+
+        with_root_poll(|| {
+            for _ in 0..3 {
+                assert_eq!(placer.place(Origin::Spawn), Put::Local);
+            }
+        });
+
+        placer.finish(&[0, 1, 2]);
     }
 
     /// A take preserves FIFO order and bounds its share, including the returned runnable.

@@ -2482,14 +2482,13 @@ mod tests {
     /// pair.
     ///
     /// The root spawns two children with the other workers parked. With three
-    /// workers the two go into the global queue as a pair (see
-    /// `test_burst_export_and_poll_reset` for the take-back itself), and a
-    /// take of the pair alone moves one, so each worker that takes a child
-    /// polls it alone. With two workers a take would move both, so the first
-    /// stays marked in the root's run queue and only the second is exported.
-    /// The first child spins until the second has run. A take that moved both
-    /// into one worker's run queue would leave the second behind the first,
-    /// unmarked, where no other worker could take it.
+    /// workers the two go into the global queue as a pair, and a take of the
+    /// pair alone moves one, so each worker that takes a child polls it alone.
+    /// With two workers a take would move both, so the first stays marked in
+    /// the root's run queue and only the second is exported. The first child
+    /// spins until the second has run. A take that moved both into one worker's
+    /// run queue would leave the second behind the first, unmarked, where no
+    /// other worker could take it.
     #[rstest::rstest]
     #[case(2)]
     #[case(3)]
