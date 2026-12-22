@@ -21,7 +21,9 @@ use super::{
 use alloc::vec::Vec;
 use commonware_codec::Encode;
 use commonware_parallel::Strategy;
-use commonware_utils::{Participant, iter::NonEmpty, non_empty, ordered::Map, union_unique};
+use commonware_utils::{
+    Participant, TryCollect as _, iter::NonEmpty, non_empty, ordered::Map, union_unique,
+};
 use rand_core::CryptoRng;
 
 /// Prepares partial signature evaluations for threshold recovery.
@@ -29,7 +31,11 @@ fn prepare_evaluations<'a, V: Variant>(
     threshold: u32,
     partials: impl IntoIterator<Item = &'a PartialSignature<V>>,
 ) -> Result<Map<Participant, V::Signature>, Error> {
-    let mut out = Map::from_iter_dedup(partials.into_iter().map(|eval| (eval.index, eval.value)));
+    let mut out: Map<_, _> = partials
+        .into_iter()
+        .map(|eval| (eval.index, eval.value))
+        .try_collect()
+        .map_err(|_| Error::InvalidIndex)?;
     let t = threshold as usize;
     out.truncate(t);
     if out.len() < t {
@@ -250,8 +256,8 @@ where
 
 /// Interpolates a candidate signature from partial signatures.
 ///
-/// Requires at least [`Sharing::required`] distinct indices and uses the lowest ones. Any
-/// remaining partials are ignored. Input indices must be unique.
+/// Requires at least [`Sharing::required`] partials and interpolates those with the lowest
+/// indices. Returns [`Error::InvalidIndex`] if any input index repeats.
 ///
 /// Recovery does not verify the partials or the result. When using unverified partials, callers
 /// must verify the result against the expected group key and signing context before accepting it.
@@ -260,8 +266,8 @@ where
 ///
 /// # Determinism
 ///
-/// Recovery is deterministic for a fixed input set with unique indices. For valid partials
-/// under the same sharing, namespace, and message, every quorum recovers the same signature.
+/// Recovery is deterministic for a fixed input set. For valid partials under the same sharing,
+/// namespace, and message, every quorum recovers the same signature.
 pub fn recover<'a, V, I>(
     sharing: &Sharing<V>,
     partials: I,
@@ -722,6 +728,55 @@ mod tests {
     fn test_recover_insufficient() {
         recover_insufficient::<MinPk>();
         recover_insufficient::<MinSig>();
+    }
+
+    fn recover_duplicate_indices<V: Variant>() {
+        let mut rng = test_rng();
+        let (sharing, shares) =
+            dkg::deal_anonymous::<V, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(6));
+        let t = sharing.required() as usize;
+        let partials: Vec<_> = shares
+            .iter()
+            .map(|s| sign_message::<V>(s, b"test", b"payload"))
+            .collect();
+
+        let forged = PartialSignature {
+            index: partials[0].index,
+            value: partials[1].value,
+        };
+        let lowest = [&partials[..t], &partials[..1]].concat();
+        let truncated = [&partials[..], &partials[t..]].concat();
+        let conflicting = [&partials[..t], &[forged]].concat();
+        let short = [&partials[..t - 1], &partials[..1]].concat();
+        for (case, input) in [
+            ("lowest", &lowest),
+            ("truncated", &truncated),
+            ("conflicting", &conflicting),
+            ("short", &short),
+        ] {
+            assert!(
+                matches!(
+                    recover(&sharing, input, &Sequential),
+                    Err(Error::InvalidIndex)
+                ),
+                "repeated index must be rejected: {case}"
+            );
+        }
+
+        assert!(matches!(
+            recover_multiple(&sharing, [&partials[..t], &lowest[..]], &Sequential),
+            Err(Error::InvalidIndex)
+        ));
+        assert!(matches!(
+            recover_pair(&sharing, &partials[..t], &lowest[..], &Sequential),
+            Err(Error::InvalidIndex)
+        ));
+    }
+
+    #[test]
+    fn test_recover_duplicate_indices() {
+        recover_duplicate_indices::<MinPk>();
+        recover_duplicate_indices::<MinSig>();
     }
 
     fn recover_bad_share<V: Variant>() {
