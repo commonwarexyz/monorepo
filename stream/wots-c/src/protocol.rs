@@ -329,7 +329,12 @@ pub struct Sender<O: Sink, V: Variant = WotsCBlake3W256Balanced> {
 }
 
 impl<O: Sink, V: Variant> Sender<O, V> {
-    fn new(sink: O, chain: ChainSigner<V>, namespace: Vec<u8>, max_message_size: u32) -> Self {
+    const fn new(
+        sink: O,
+        chain: ChainSigner<V>,
+        namespace: Vec<u8>,
+        max_message_size: u32,
+    ) -> Self {
         Self {
             sink,
             chain: Some(chain),
