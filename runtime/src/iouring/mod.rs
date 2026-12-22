@@ -35,10 +35,10 @@
 //! do not grow with blocking concurrency. The runner starts one blocking I/O
 //! worker with its pool, a thread with a ring of its own outside the blocking
 //! thread limit, which performs the ring-backed I/O of every blocking task
-//! until the runner shuts down. The blocking thread itself binds sockets
-//! and accepts connections that are already waiting. A failure of the
-//! blocking I/O worker fails the runner, as does a panic in a waker or
-//! buffer destructor it runs for a blocking task's I/O.
+//! until the runner shuts down. Binds and accepts of queued connections run
+//! synchronously on the blocking thread itself. Like a pool worker's failure, a
+//! failure of the blocking I/O worker fails the runner, and so does a panic in
+//! a waker or buffer destructor that it runs for a blocking task's I/O.
 //!
 //! Ring-backed I/O in a blocking task is slower than in an ordinary or
 //! dedicated task, since each operation crosses to the blocking I/O worker's
@@ -96,16 +96,18 @@
 //!
 //! The runtime requires Linux 7.0 or newer. Each ring uses single-issuer mode
 //! with deferred task work and rewinds its submission queue on every enter.
-//! Task polls must return so their worker can service I/O and deadlines.
-//! A blocked worker delays every request on its ring, even for tasks that
-//! have moved elsewhere. The blocking I/O worker polls no tasks, but it
-//! runs their I/O wakers and buffer destructors. Blocking in any of these
-//! delays I/O for all blocking tasks.
-//!
-//! Sleeps stay registered on the worker that first polled them. A busy
-//! pool peer expires a blocked pool worker's sleeps once they are about a
-//! millisecond overdue. Parked peers cannot help, and no peer expires a
-//! dedicated or blocking worker's sleeps.
+//! Task polls must return so their worker can service I/O and deadlines. I/O
+//! stays on the worker that registered the request, or on the blocking I/O
+//! worker for a blocking task, so a poll that blocks one worker also delays its
+//! results for tasks that have moved elsewhere. The blocking I/O worker polls
+//! no task, so a blocking task's I/O is not held up this way. It runs the
+//! wakers and buffer destructors of every blocking task's I/O, though, so a
+//! waker or destructor that blocks delays the I/O of all blocking tasks. Sleeps
+//! stay registered on the worker that first polled them too, but a busy pool
+//! peer expires a blocked pool worker's sleeps once they are about a
+//! millisecond overdue. No peer expires the sleeps of a dedicated or blocking
+//! worker, and while every other pool worker is parked, none expires a
+//! pool worker's either.
 //!
 //! # I/O in Flight
 //!
@@ -137,9 +139,11 @@
 //! spawns whose factories return after shutdown begins, and the I/O of pool
 //! tasks, aborts supervised tasks, and drains registered I/O before returning.
 //! Dedicated and blocking tasks still running can register I/O until they end.
-//! Registered writes, syncs, and resizes run to completion even if their
-//! futures are dropped while still queued. For reads and network operations,
-//! dropping the future or closing the worker requests cancellation.
+//! Except for uncached reads waiting for a direct descriptor, the first poll
+//! registers an I/O request with its worker. Registered storage writes, syncs,
+//! and resizes run to completion even if their futures are dropped while still
+//! queued. For pending reads and network operations, dropping the future or
+//! closing the worker requests cancellation.
 //!
 //! Shutdown waits for all workers to finish runtime cleanup and failure
 //! publication, including the blocking I/O worker, with no timeout. The runner

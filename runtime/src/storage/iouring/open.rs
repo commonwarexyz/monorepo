@@ -1,18 +1,27 @@
-//! File lifetime and durability accounting for one open blob.
+//! The state of one blob open, shared by its blob handle and by the requests issued through it.
 //!
-//! The blob and every request issued through it retain the same [`Shared`]. Its last
-//! reference records unsynced writes and any durability failure before handing the
-//! files to the storage pool to close. A reopen checks that record and flushes any
-//! outstanding writes before returning (see [`Shared::settle_predecessor`]).
+//! The open's handle and every request issued through it hold the same [`Shared`], so the file, the
+//! directory hold and the open's durability accounting live until the handle is dropped and the
+//! kernel has finished with the file. Dropping the last reference records what the open left
+//! unflushed and the failure it retains if any, then queues the descriptors for closing. The next
+//! open of the blob settles that debt before it returns ([`Shared::settle_predecessor`]).
 //!
-//! A plain write or resize records its mutation before registration. A sync or durable
-//! write snapshots the completed mutations it can cover, then acquires [`Shared::gate`]
-//! before staging. It rechecks the open under the gate and holds it until the worker
-//! records the outcome. This keeps durability accounting independent of caller cancellation.
+//! The open counts the mutations that no completed sync covers. The adapter records a plain write
+//! or a resize with [`Shared::record_mutation`] before it issues the request, and asks
+//! [`Shared::needs_sync`] before it issues a sync. A sync or durable write takes its snapshot with
+//! [`Shared::begin_sync`] when it is built, acquires the gate ([`Shared::gate`]) before staging,
+//! checks the open again once it holds it, and holds the gate until its outcome is recorded. Each
+//! write, sync or resize calls the `settle_*` method of its kind when its completion is handled on
+//! its worker, so a caller that stops waiting changes nothing. A failed sync or durable write
+//! leaves a failure that the open retains for every later durability request and for the next open.
 //!
-//! Concurrent uncached reads share one attempt to open a direct descriptor through
-//! [`Shared::prepare_direct`]. Each request keeps that descriptor alive through the
-//! same [`Shared`] as the buffered file.
+//! The open also holds the lazily opened `O_DIRECT` descriptor and the flag that records whether
+//! the cache bypass hint is still worth submitting. Concurrent reads share the attempt to open
+//! the descriptor ([`Shared::prepare_direct`]). A direct read takes it from the open it retains
+//! ([`Shared::direct_file`]), so the descriptor outlives the read.
+//!
+//! This module imports nothing from `crate::iouring`, so the engine's requests use it without the
+//! engine and the storage adapter importing each other.
 
 use super::Pool;
 use crate::{
@@ -42,7 +51,8 @@ use std::{
 /// Declaration order closes the direct descriptor first, then the buffered
 /// file, and finally releases the storage directory hold inside [Held].
 struct Files {
-    /// Unset until the first successful open or a permanent rejection (`None`).
+    /// The `O_DIRECT` descriptor on `file`'s inode, memoized by [open_direct]. Empty until an open
+    /// succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this open.
     direct: OnceCell<Option<File>>,
     /// Buffered descriptor and directory hold.
     file: Held,
@@ -57,7 +67,12 @@ impl Files {
     }
 }
 
-/// One open file and the durability state shared by its handle and requests.
+/// A blob's file with the writes no completed sync covers.
+///
+/// Every request issued through the open retains it, so it carries the directory hold into the
+/// ring and keeps the open's settlement pending until the kernel has finished with the file.
+/// Dropping the last reference performs no I/O: it records what the open left unflushed for the
+/// next open of the blob to establish before that open returns.
 pub(crate) struct Shared {
     /// Taken only on final drop, after every kernel request has retired.
     files: Option<Files>,

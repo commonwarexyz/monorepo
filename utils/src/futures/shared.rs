@@ -1,4 +1,4 @@
-//! Drive one future from several tasks with [Shared].
+//! A cloneable future whose clones share one output (see [Shared]).
 
 use crate::sync::Mutex;
 use futures::task::{ArcWake, waker_ref};
@@ -13,14 +13,16 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-/// Number of wake targets that fit in the inline notification list.
+/// Number of wakers collected without allocating when waking several clones at once.
 const INLINE_WAKES: usize = 4;
 
-/// A future that any of its clones can drive. The output is cloned for each caller.
+/// A cloneable future that drives `F` through whichever clone is polled and resolves every clone
+/// to a clone of its output.
 ///
-/// The inner future needs no task of its own. Once it completes, polling any clone returns
-/// immediately. Dropping the last clone drops the inner future or its output, after which
-/// no [WeakShared] handle can recover it.
+/// Several tasks can wait on one future without a task of its own, and each completes even if the
+/// clone that created the future is never polled again. Clones complete together, and a clone
+/// polled after completion resolves immediately. Dropping the last clone drops the inner future,
+/// or its output, after which no [WeakShared] handle can recover it.
 ///
 /// Polling requires `F` to be [Unpin] (box it first otherwise) and its output to be [Clone].
 /// The shared state is itself the inner future's waker, and a waker must be `'static`, [Send],
@@ -28,13 +30,17 @@ const INLINE_WAKES: usize = 4;
 ///
 /// # Liveness
 ///
-/// Only one clone polls the inner future at a time. If the inner future returns
-/// [Poll::Pending], it is polled again only after a wake, including one received
-/// during the poll. Until then, polling a clone only updates its waker.
-///
-/// A clone that finds a poll in progress registers its waker and returns [Poll::Pending].
-/// When the poll finishes, the waiting clones are notified so that any of them can observe
-/// the result or drive the next poll.
+/// Exactly one clone polls the inner future at a time. A clone polled meanwhile registers its
+/// waker and returns [Poll::Pending] without waiting for that poll. A clone's waker stays
+/// registered until the clone completes or is dropped, and waking the inner future wakes every
+/// registered clone. If the inner future is woken while a clone polls it, or another clone finds
+/// it busy meanwhile, the polling clone wakes every other clone again once it stops polling, so a
+/// clone that went back to sleep after finding the inner future busy observes what that poll did
+/// and polls the inner future if it was woken. Progress therefore never depends on any particular
+/// clone being polled again. A clone may stop polling, because it is dropped or finished through
+/// another path, without stranding the others. A clone polled when the inner future was not woken
+/// since its last poll only registers, so the inner future is polled about once per wake however
+/// many clones are woken.
 ///
 /// # Panics
 ///
@@ -43,12 +49,9 @@ const INLINE_WAKES: usize = 4;
 ///
 /// # Wakers
 ///
-/// Waking the inner future notifies all waiting clones. Wakes for the same clone can
-/// coalesce until it polls again. That poll registers for subsequent wakes even if the
-/// previous callback is still running.
-///
-/// A waker callback can poll or drop another clone. [Shared] clones, wakes, and drops
-/// caller-provided wakers outside the state lock.
+/// Caller-provided wakers are cloned, woken, and dropped outside the shared state lock, so a
+/// waker callback can poll or drop another clone. Wakes for the same clone can coalesce until
+/// it polls again. That poll registers for subsequent wakes even if the callback is still running.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Shared<F: Future> {
     inner: Arc<Inner<F>>,
@@ -158,8 +161,10 @@ impl<F: Future> Drop for Wakes<'_, F> {
 }
 
 impl<F: Future> State<F> {
-    /// Register the caller and return any displaced waker for disposal
-    /// outside the lock.
+    /// Register `waker` for the clone with `key`, assigning the clone a key if it has none.
+    ///
+    /// Returns the waker it replaces, if any, for the caller to drop after releasing the lock,
+    /// since a waker's destructor may run arbitrary code, including dropping another clone.
     #[must_use]
     fn register(&mut self, key: &mut Option<usize>, waker: Waker) -> Option<Waker> {
         if let Some(index) = *key {
@@ -183,7 +188,8 @@ impl<F: Future> State<F> {
         None
     }
 
-    /// Remove a clone's registration and return its waker for disposal outside the lock.
+    /// Remove the registration of the clone with `key`, returning its waker for the caller to
+    /// drop after releasing the lock (see [Self::register]).
     /// A wake in progress owns the slot until its callback returns.
     #[must_use]
     fn deregister(&mut self, key: usize) -> Option<Waker> {
@@ -221,7 +227,8 @@ impl<F: Future> State<F> {
         wakes
     }
 
-    /// The terminal notification consumes the registrations.
+    /// Move to the terminal `stage`, returning the slots for the caller to wake after
+    /// releasing the lock.
     fn finish(&mut self, stage: Stage<F>) -> Vec<WakerSlot> {
         self.stage = stage;
         mem::take(&mut self.slots)

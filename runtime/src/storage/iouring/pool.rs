@@ -39,7 +39,9 @@ const CLOSE_LIMIT: usize = 2;
 /// One synchronous filesystem operation or file close.
 pub(super) type Job = Box<dyn FnOnce() + Send>;
 
-/// A handle shared by storage, its jobs and its open files.
+/// Schedules filesystem jobs and file closes for one storage instance.
+/// The same lock protects queued and running closes so a worker out of
+/// descriptors can take a close or wait for one without missing its completion.
 pub(super) struct Pool(Arc<Queue>);
 
 struct Queue {
@@ -171,7 +173,8 @@ pub(super) struct Turn {
 }
 
 impl Turn {
-    /// Arrange another pickup before this worker enters a slow close.
+    /// Release the directory turn before closing a file. If a successor is
+    /// waiting, wake an idle worker so it can start during the close.
     pub(super) fn release(mut self) {
         self.wake = true;
     }
@@ -195,7 +198,8 @@ impl Drop for Turn {
 }
 
 impl Pool {
-    /// Start the resident worker. The pool grows up to `limit` when all workers are busy.
+    /// Start one resident filesystem worker. The pool grows to at most `limit`
+    /// workers and retires surplus workers after `keep_alive` of idle time.
     pub(super) fn start(limit: usize, keep_alive: Duration) -> Arc<Self> {
         assert!(limit > 0);
         let mut state = State::default();
@@ -218,9 +222,9 @@ impl Pool {
         Arc::new(Self(queue))
     }
 
-    /// Run `f` on a storage worker without taking a directory turn. Return
-    /// its result or resume its panic on the caller. Dropping the future
-    /// does not cancel an accepted job.
+    /// Submit `f` through [Self::submit] on the first poll and await its result.
+    /// Dropping the future leaves an accepted job in the pool. If `f` panics,
+    /// the caller awaiting the result resumes the panic.
     pub(super) async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> Result<T, Error> + Send + 'static,
@@ -236,7 +240,9 @@ impl Pool {
         }
     }
 
-    /// Submit work that has no directory ordering dependency.
+    /// Queue `job` without taking a directory turn. It can run alongside
+    /// directory operations. Returns `Ok(())` on acceptance or [`Error::Closed`]
+    /// once shutdown starts. The job decides how to report completion.
     pub(super) fn submit(&self, job: impl FnOnce() + Send + 'static) -> Result<(), Error> {
         let state = self.0.state.lock();
         if state.closed {
@@ -247,7 +253,13 @@ impl Pool {
         Ok(())
     }
 
-    /// Reserve a turn without occupying a worker while a predecessor runs.
+    /// Queue `f` behind all earlier opens, scans, and removals, including those
+    /// in other partitions. As with [Self::submit], success means the pool
+    /// accepted the job.
+    ///
+    /// Waiting jobs occupy no workers. When `f` starts, it owns the directory
+    /// [Turn]. It can release the turn early to let the next job start while
+    /// it closes a file.
     pub(super) fn submit_ordered(
         &self,
         f: impl FnOnce(Turn) + Send + 'static,
@@ -270,9 +282,9 @@ impl Pool {
         Ok(())
     }
 
-    /// Help the background workers only when the backlog exceeds their
-    /// available slots. The opening job runs this close after releasing
-    /// its directory turn. Leave the oldest files to the background workers.
+    /// Claim the newest queued close for the opening worker, or return `None`
+    /// if the available background slots cover the backlog. Run the close
+    /// after releasing the directory turn and keep the guard until it finishes.
     pub(super) fn take_close(&self) -> Option<(Job, ReclaimGuard)> {
         let mut state = self.0.state.lock();
         if state.closes.len() <= self.0.close_limit - state.closing {
@@ -283,14 +295,20 @@ impl Pool {
         Some((job, ReclaimGuard::new(&self.0, &mut state)))
     }
 
-    /// A completed removal can release its turn before closing its files.
-    /// Count it before a successor can attempt to allocate a descriptor.
+    /// Register a close that this worker will perform after a removal. Acquire
+    /// the guard before releasing the turn so the next job can wait for the
+    /// descriptor. Drop it only after closing the file.
     pub(super) fn reclaiming(&self) -> ReclaimGuard {
         ReclaimGuard::new(&self.0, &mut self.0.state.lock())
     }
 
-    /// Retry on descriptor exhaustion. The operation must be safe to repeat
-    /// after partial progress and must report sync failures separately.
+    /// Run `open` on the current worker. On `EMFILE` or `ENFILE`, close a queued
+    /// file or wait for a close in progress before retrying. Allow at most one
+    /// retry per close outstanding at the first failure, or one if none remain.
+    ///
+    /// The operation must be safe to repeat after partial progress and must
+    /// report sync failures separately. A worker holding a [`ReclaimGuard`]
+    /// could wait for its own close here.
     pub(super) fn retry_open<T>(
         &self,
         mut open: impl FnMut() -> Result<T, Error>,
@@ -338,14 +356,15 @@ impl Pool {
         remaining
     }
 
-    /// Register a file from an admitted open, while the job still keeps
-    /// shutdown from finishing. A surviving file keeps the resident alive
-    /// for its eventual close without delaying the runner's return.
+    /// Register an open before its job finishes. Each registration keeps the
+    /// resident worker alive until [Self::close] queues the files for closing.
     pub(super) fn opened(&self) {
         self.0.state.lock().files += 1;
     }
 
-    /// Replace the open with its close job in the same critical section.
+    /// Retire one registered open and queue its files for closing, even after
+    /// shutdown. A worker short of descriptors can drop `files` itself, so the
+    /// destructor must never wait for a directory turn or another pool job.
     pub(super) fn close(&self, files: impl Send + 'static) {
         let mut state = self.0.state.lock();
         state.files -= 1;
@@ -358,8 +377,9 @@ impl Pool {
         }
     }
 
-    /// Stop accepting jobs and wait for admitted work and queued closes to
-    /// finish. Files still in use can submit their closes after this returns.
+    /// Refuse new jobs and wait for accepted jobs and queued closes to finish.
+    /// Blobs still in use keep one worker for their eventual closes without
+    /// delaying the runner's return.
     pub(super) fn shutdown(&self) {
         let mut state = self.0.state.lock();
         state.closed = true;

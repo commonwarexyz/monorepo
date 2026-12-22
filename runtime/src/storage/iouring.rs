@@ -1,69 +1,83 @@
-//! [crate::Storage] for the Linux [io_uring runtime](crate::iouring).
+//! This module provides an io_uring-based implementation of the [crate::Storage] trait, offering
+//! fast, high-throughput file operations on Linux systems.
 //!
 //! ## Architecture
 //!
-//! Reads, writes, syncs, and resizes use the registering worker's ring. Blocking tasks
-//! send their requests to the blocking I/O worker instead. A blob can move freely between
-//! workers. A registered request stays on its ring without keeping the worker alive.
-//! A registered read first polled after its worker exits returns [crate::Error::Closed].
-//! Empty reads and writes bypass the ring.
+//! Reads, writes, syncs, and resizes register requests with the worker polling the operation,
+//! except that a blocking worker has no ring and hands them to the runtime's blocking I/O worker. A
+//! request stays on the worker whose ring performs it. That worker forwards completion through a
+//! channel when the operation is polled on another thread, and the blocking I/O worker always does.
+//! Storage and blob handles retain no ring identity and can move between workers. Moving a future
+//! does not keep its original worker alive. A registered read first observed after its worker
+//! finishes cleanup returns [crate::Error::Closed]. Empty reads and writes bypass the ring.
 //!
-//! Each request owns its buffers and retains the open file until the kernel is done with
-//! them. Registered writes, syncs, and resizes finish even if the caller drops the future
-//! while the request is still queued. A resize can finish after a later write and truncate
-//! that write. Wait for the resize before issuing operations that depend on it.
+//! The [storage pool](pool) runs synchronous filesystem calls. Opens, scans, and removals take
+//! turns in submission order. A reopen releases its turn before waiting for its predecessor's
+//! requests to finish or flushing any writes they left unsynced.
 //!
-//! The [storage pool](pool) runs synchronous filesystem calls. Opens, scans, and removals
-//! take turns in submission order. The job owns the turn, so the caller can stop polling
-//! without delaying later jobs. A reopen releases its turn before waiting for the previous
-//! open's requests to finish or flushing any writes they left unsynced.
+//! The kernel runs every resize on an io-wq thread. A later operation on the same open can
+//! complete before a pending resize. On XFS, for example, a write issued while a truncation is
+//! pending, or after its future was dropped, lands first and is then truncated.
 //!
-//! The last reference to an open records any unsynced writes and retained error before
-//! queuing its descriptors for closing. The file keeps the directory hold until both the
-//! buffered descriptor and any direct descriptor have closed.
+//! Registered requests retain the open they were issued through, with its file, directory hold, and
+//! durability debt. Dropping a caller never releases them while the kernel can still access the
+//! file. Registered writes, syncs, and resizes finish their logical work after caller cancellation,
+//! including requests still queued for staging capacity or another durability operation on the same
+//! open.
+//!
+//! Dropping the last reference records what the open left unflushed, and the next open of the
+//! blob establishes that durability before it returns. The storage pool retains the directory
+//! hold until the buffered descriptor and any direct descriptor have closed.
 //!
 //! ## Durable Writes
 //!
-//! A nonempty [crate::WriteOptions::SYNC] write issues plain writes until all bytes are
-//! written, then syncs the whole file once. Either phase can consume the kernel's only
-//! report of a writeback error, so a failure in either phase poisons the open.
-//!
-//! The write reports [crate::Error::Io] for a kernel error, [crate::Error::WriteFailed]
-//! if no kernel error is available, or [crate::Error::BlobSyncFailed] if the sync fails.
-//! Later durability requests and opens report a retained kernel error from either phase
-//! as [crate::Error::BlobSyncFailed].
-//!
-//! The file sync also covers earlier completed writes. The [crate::WriteOptions::SYNC]
-//! contract guarantees durability only for the bytes submitted with this write.
+//! A nonempty [crate::WriteOptions::SYNC] write issues plain writes until all of its bytes are
+//! written, then one data sync of the whole file. A failure of either phase poisons the open, since
+//! either may have consumed the kernel's writeback error. A filesystem syncs within a write on a
+//! synchronous file or mount, so a failed write may be the only report of lost data. A failed write
+//! reports the kernel's error as [crate::Error::Io], or [crate::Error::WriteFailed] when the kernel
+//! gave none, and a failed sync reports [crate::Error::BlobSyncFailed]. Later durability requests
+//! and opens report the retained kernel error of either phase as [crate::Error::BlobSyncFailed].
+//! The sync also makes the writes completed before the request durable and the open credits them,
+//! but callers must not rely on that coverage, since `SYNC` is not a barrier for earlier writes.
 //!
 //! ## Uncached Reads
 //!
-//! Reads use the buffered descriptor by default. The first nonempty read with
-//! [crate::ReadOptions::DONT_CACHE] asks the storage pool to open a read-only `O_DIRECT`
-//! descriptor on the same inode. Concurrent readers share the attempt. The worker that
-//! resumes the read registers it, even if the first poll ran elsewhere. A batch registers
-//! all nonempty ranges before yielding a result or returning a handle.
+//! Reads with [crate::ReadOptions::DONT_CACHE] use direct I/O where they can, and other reads are
+//! buffered. The first uncached read of a nonempty range asks the storage pool to open a second,
+//! read-only `O_DIRECT` descriptor on the same file. Concurrent readers share the attempt. On
+//! success, the open keeps the descriptor until it is dropped. The worker that resumes the read
+//! registers it. A batch registers all of its reads together before [crate::Blob::read_many]
+//! yields a result or [crate::Blob::start_read_many] returns its handle.
 //!
-//! A direct read rounds the range out to 4096-byte boundaries and allocates an aligned
-//! buffer of that size. [crate::Blob::read_at], [crate::Blob::read_many] and
-//! [crate::Blob::start_read_many] return a view of the requested bytes, which keeps the
-//! whole buffer alive. [crate::Blob::read_at_buf] copies the bytes into the caller's buffers.
+//! A direct read covers its range's superset aligned to 4096 bytes in an exact-size aligned
+//! buffer. [crate::Blob::read_at], [crate::Blob::read_many] and [crate::Blob::start_read_many]
+//! hand out only the requested bytes of that buffer, so retaining them retains the whole buffer.
+//! [crate::Blob::read_at_buf] copies the requested bytes into the caller's buffers.
 //!
 //! On filesystems that serve `O_DIRECT` natively, such as XFS and ext4, a direct read neither
 //! uses nor evicts the OS page cache, so it reads cached data from the device again. It first
-//! waits for dirty data in the aligned range to be written back. The kernel may retry it on an
+//! waits for dirty data in its superset to be written back, and the kernel may retry it on an
 //! io-wq worker, for example while the range has dirty pages or a buffered write to the file is
 //! in progress. Some filesystems accept `O_DIRECT` but serve these reads from memory or through
 //! buffered I/O internally.
 //!
-//! If opening the direct descriptor fails, the read uses buffered I/O. An `EINVAL` from
-//! the open disables direct I/O for this blob handle. Other errors let a later read try
-//! again. After shutdown, an uncached read on another runner can reuse an existing
-//! direct descriptor. Without one it uses buffered I/O.
+//! An uncached read is buffered, with the `RWF_DONTCACHE` hint, when its superset is not
+//! representable, when the kernel rejects its direct read, or when the direct read reads nothing or
+//! ends short of the range at an unaligned length. Once the filesystem rejects `O_DIRECT` for an
+//! open, every uncached read of that open is buffered. Other failures, such as a permission change
+//! or the descriptor limit, let a later read retry the open. After storage shutdown, a blob without
+//! a direct descriptor uses buffered reads on another runner.
 //!
-//! An unrepresentable aligned range, a rejected direct read, or an empty or unaligned
-//! short read also selects buffered I/O. Buffered uncached reads use `RWF_DONTCACHE`
-//! while the filesystem supports the hint.
+//! ## Memory Safety
+//!
+//! Buffers and file descriptors are owned by the active request state machine inside the io_uring
+//! loop, ensuring that the memory location is valid for the duration of the operation.
+//!
+//! ## Linux Only
+//!
+//! This implementation is only available on Linux systems that support io_uring.
+//! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use super::{
     Generation, Layout, Pending, create_header, hold::Hold, open_partition_dir, resolve_header,
@@ -116,7 +130,8 @@ pub struct Config {
     pub keep_alive: NonZeroDuration,
 }
 
-/// Filesystem storage with one logical open per blob.
+/// Filesystem storage with one logical open per blob. Each ring request executes on the worker
+/// that registers it, or on the blocking I/O worker when a blocking worker registers it.
 ///
 /// The storage pool serializes directory operations across all partitions. Once submitted,
 /// a removal runs even if its caller drops the future before the job starts.
@@ -136,7 +151,9 @@ pub struct Config {
 /// complete.
 #[derive(Clone)]
 pub struct Storage {
-    /// Shared by all clones and by the files they open.
+    /// Thread pool for synchronous filesystem calls. Its workers can make progress
+    /// even when every blocking task is waiting on storage. Open blobs retain the
+    /// pool so it can close their files after the runner exits.
     pool: Arc<Pool>,
     /// Root directory containing blob partitions.
     storage_directory: Arc<PathBuf>,
