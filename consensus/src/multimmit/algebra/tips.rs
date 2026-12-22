@@ -654,23 +654,6 @@ impl<D: Digest> PreparedVotes<D> {
             return Err(Error::Quorum);
         }
         let proposal = self.proposals.chain(chain)?;
-        let max_pos = proposal.len().saturating_sub(1);
-        if self.votes.len() <= crate::multimmit::simd::LANE_WIDTH && max_pos <= u8::MAX as usize {
-            let mut packed = [0u8; crate::multimmit::simd::LANE_WIDTH];
-            for (slot, vote) in self.votes.iter().enumerate() {
-                let position = vote.positions.get(chain.index()).ok_or(Error::Vote)?.get() as usize;
-                if position >= proposal.len() {
-                    return Err(Error::Vote);
-                }
-                packed[slot] = position as u8;
-            }
-            return Ok(crate::multimmit::simd::rank_position_u8(
-                &packed,
-                self.votes.len(),
-                max_pos as u8,
-                rank,
-            ));
-        }
         let mut counts = vec![0usize; proposal.len()];
         for vote in &self.votes {
             let position = vote.positions.get(chain.index()).ok_or(Error::Vote)?;

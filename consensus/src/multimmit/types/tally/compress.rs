@@ -3,7 +3,6 @@
 use super::{Deviation, ExtensionDeviation, PositionDeviation, Tally};
 use crate::multimmit::{
     scheme::Scheme,
-    simd::differing_position_mask,
     types::{ChainId, CodecConfig, DigestedLeader, Error, Extension, Position, VoteBody},
 };
 use commonware_codec::Encode;
@@ -120,28 +119,14 @@ fn deviation_for<D: Digest>(
     reference: &[Extension<D>],
     paths: &[Extension<D>],
 ) -> Option<Deviation> {
-    // Vote validation already established that every position is at or below its tip.
-    let position =
-        |chain: usize| PositionDeviation::new(ChainId::new(chain as u32), body.positions()[chain]);
-    let positions = differing_position_mask(body.positions(), tips).map_or_else(
-        || {
-            body.positions()
-                .iter()
-                .zip(tips)
-                .enumerate()
-                .filter(|(_, (position, tip))| position.get() < **tip)
-                .map(|(chain, _)| position(chain))
-                .collect()
-        },
-        |mut mask| {
-            let mut positions = Vec::with_capacity(mask.count_ones() as usize);
-            while mask != 0 {
-                positions.push(position(mask.trailing_zeros() as usize));
-                mask &= mask - 1;
-            }
-            positions
-        },
-    );
+    let positions = body
+        .positions()
+        .iter()
+        .zip(tips)
+        .enumerate()
+        .filter(|(_, (position, tip))| position.get() < **tip)
+        .map(|(chain, (position, _))| PositionDeviation::new(ChainId::new(chain as u32), *position))
+        .collect::<Vec<_>>();
     let extensions = body
         .extensions()
         .iter()
