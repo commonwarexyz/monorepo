@@ -149,7 +149,8 @@ cfg_if::cfg_if! {
 /// The record also tracks the spawns of the poll that placement can keep on a
 /// pool worker (see [`Pool::place`]). The pinned root's poll installs a record
 /// of its own through [`with_root_poll`], with no task, so its spawns are
-/// tracked as well. Starting a record clears both, with no run queue access.
+/// tracked as well. Starting a record forgets earlier spawns without touching
+/// the run queue.
 ///
 /// The record covers the future's poll, destructors that run inside it, and
 /// destruction of a panic payload caught at the poll boundary. [`Restore`]
@@ -171,8 +172,7 @@ pub(super) struct Polling {
     /// Header of the task whose poll is running on this thread, null for the
     /// pinned root's poll or no poll.
     task: cell::Cell<*const Header>,
-    /// The poll's [`SELF_WAKE`], [`ROOT_POLL`], [`LONE_SPAWN`] and
-    /// [`BURST_SPAWN`] flags.
+    /// The poll's [`SELF_WAKE`], [`ROOT_POLL`] and [`SPAWNED`] flags.
     flags: cell::Cell<u8>,
 }
 
@@ -180,31 +180,17 @@ pub(super) struct Polling {
 const SELF_WAKE: u8 = 1 << 0;
 /// The record belongs to the pinned root's poll, which has no task.
 const ROOT_POLL: u8 = 1 << 1;
-/// The poll's first spawn was queued alone and marked in the worker's run
-/// queue, so the poll's next spawn tries to take it back. A thief may have
-/// taken it, or a wake may have queued another runnable beside it, since.
-/// [`Owner::pop_lone_marked`] finds either, since only the worker pushes into
-/// its run queue, no push of the poll but the first is marked, and every
-/// later tail store clears the mark.
-///
-/// [`Owner::pop_lone_marked`]: super::queue::Owner::pop_lone_marked
-const LONE_SPAWN: u8 = 1 << 2;
-/// The poll has spawned, and its next spawn goes to the global queue alone.
-const BURST_SPAWN: u8 = 1 << 3;
-/// Both spawn flags. At most one of them is set.
-const SPAWN_MASK: u8 = LONE_SPAWN | BURST_SPAWN;
+/// The poll has spawned a task.
+const SPAWNED: u8 = 1 << 2;
 
-/// What the poll that delivers a spawn on a pool worker spawned before it.
-pub(super) enum SpawnPlacement {
+/// Which spawn of the poll running on a pool worker's thread a delivery is.
+pub(super) enum Spawn {
     /// No task or root poll runs on this thread.
-    OutsidePoll,
-    /// This is the poll's first spawn.
+    Outside,
+    /// The poll's first spawn.
     First,
-    /// The poll's first spawn was queued alone and marked in the run queue
-    /// and may still be there.
-    Lone,
-    /// Anything else: the poll's next spawns go to the global queue alone.
-    Burst,
+    /// A later spawn of the poll.
+    Later,
 }
 
 /// Poll the pinned root through `poll` under a fresh record, which tracks
@@ -241,40 +227,23 @@ impl Polling {
         })
     }
 
-    /// Return what the current poll spawned before this spawn, and record that
-    /// it has spawned, so that its next spawn goes to the global queue unless
-    /// [`Self::remember_spawn_candidate`] follows.
-    pub(super) fn take_spawn_placement() -> SpawnPlacement {
+    /// Which spawn of the current poll this one is, recording that the poll
+    /// has spawned.
+    pub(super) fn on_spawn() -> Spawn {
         POLLING
             .try_with(|polling| {
                 let flags = polling.flags.get();
                 if flags & ROOT_POLL == 0 && polling.task.get().is_null() {
-                    return SpawnPlacement::OutsidePoll;
+                    return Spawn::Outside;
                 }
-                if flags & BURST_SPAWN != 0 {
-                    return SpawnPlacement::Burst;
-                }
-
-                polling.flags.set((flags & !SPAWN_MASK) | BURST_SPAWN);
-                if flags & LONE_SPAWN != 0 {
-                    SpawnPlacement::Lone
+                polling.flags.set(flags | SPAWNED);
+                if flags & SPAWNED == 0 {
+                    Spawn::First
                 } else {
-                    SpawnPlacement::First
+                    Spawn::Later
                 }
             })
-            .unwrap_or(SpawnPlacement::OutsidePoll)
-    }
-
-    /// Record that the current poll's first spawn, as
-    /// [`Self::take_spawn_placement`] found it, is queued alone and marked in
-    /// the run queue, for the poll's next spawn to take back.
-    pub(super) fn remember_spawn_candidate() {
-        let _ = POLLING.try_with(|polling| {
-            let flags = polling.flags.get();
-            if flags & BURST_SPAWN != 0 {
-                polling.flags.set((flags & !SPAWN_MASK) | LONE_SPAWN);
-            }
-        });
+            .unwrap_or(Spawn::Outside)
     }
 
     /// Record a wake of `task` if this thread is polling it. Returns whether it
