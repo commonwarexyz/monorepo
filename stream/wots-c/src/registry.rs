@@ -19,7 +19,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Admission, Entry as _, Receiver as _, SakeCups, Sender as _, Upgrader, cups,
     sake::{self, Identity, KeyedVersion, Sake, X25519},
-    signed::Registry,
+    signed::{Half, Registry},
     utils::codec::{recv_frame, send_frame},
 };
 use commonware_utils::{SystemTimeExt as _, test_rng};
@@ -47,22 +47,32 @@ fn registry(index: u64) -> Mixed {
     Mixed::new(handshake(index), SCHEME, PrivateKey::from_seed(index + 10))
 }
 
-/// Each endpoint supplies the suites for the dialer and listener in that order.
+/// Each pair lists the dialer's suite first. The listener must select `pairs[selected]`.
 async fn exchange<D, L>(
     context: &deterministic::Context,
     (dialer, d_own, d_peer): (D, D::Suite, D::Suite),
-    (listener, l_peer, l_own): (L, L::Suite, L::Suite),
-) where
+    listener: L,
+    pairs: &[(L::Suite, L::Suite)],
+    selected: usize,
+) -> (
+    L::Sender<mocks::Stream, mocks::Sink>,
+    L::Receiver<mocks::Stream, mocks::Sink>,
+)
+where
     D: Upgrader<Name = PublicKey>,
     L: Upgrader<Name = PublicKey>,
     D::Suite: Clone + Debug + Eq + Send,
     L::Suite: Clone + Debug + Eq + Send,
 {
-    // Admit exactly the requested pair and check what both sides authenticated.
+    // Offer the listener every admitted pair in preference order.
     let (d_sink, l_stream) = mocks::Channel::init();
     let (l_sink, d_stream) = mocks::Channel::init();
     let name = dialer.name();
-    let pairs = vec![(l_peer.clone(), Some(l_own.clone()))];
+    let admitted = pairs
+        .iter()
+        .cloned()
+        .map(|(peer, own)| (peer, Some(own)))
+        .collect();
     let (dialed, accepted) = join!(
         dialer.dial(
             context.child("dial"),
@@ -80,20 +90,21 @@ async fn exchange<D, L>(
             LIMIT,
             |claimed| {
                 assert_eq!(claimed, name);
-                async move { Admission::new(pairs) }
+                async move { Admission::new(admitted) }
             },
             l_stream,
             l_sink
         )
     );
+
+    // Both sides must report the credentials selected by the dialer.
     let (own, mut d_tx, mut d_rx) = dialed.unwrap();
     let (peer, remote, local, mut l_tx, mut l_rx) = accepted.unwrap();
     assert_eq!(own, d_own);
     assert_eq!(peer, name);
-    assert_eq!(remote, l_peer);
-    assert_eq!(local, l_own);
+    assert_eq!((remote, local), pairs[selected]);
 
-    // One packed send and the reply exercise the selected record layer in both directions.
+    // A batch and a reply exercise the selected record layer in both directions.
     d_tx.send_many([b"one".as_slice(), b"two".as_slice()])
         .await
         .unwrap();
@@ -102,6 +113,7 @@ async fn exchange<D, L>(
     }
     l_tx.send(b"reply".as_slice()).await.unwrap();
     assert_eq!(d_rx.recv().await.unwrap().coalesce().as_ref(), b"reply");
+    (l_tx, l_rx)
 }
 
 #[test]
@@ -130,10 +142,44 @@ fn cups_only_peers_can_dial_and_listen() {
             exchange(
                 &context,
                 (old.clone(), a0.clone(), a1.clone()),
-                (new.clone(), b0.clone(), b1.clone()),
+                new.clone(),
+                &[(b0.clone(), b1.clone())],
+                0,
             )
             .await;
-            exchange(&context, (new.clone(), b1, b0), (old.clone(), a1, a0)).await;
+            exchange(&context, (new.clone(), b1, b0), old.clone(), &[(a1, a0)], 0).await;
+        }
+    });
+}
+
+#[test]
+fn listener_accepts_cups_and_signed_records_for_the_same_peer() {
+    deterministic::Runner::seeded(13).start(|context| async move {
+        // Use the same names and identity keys so only the scheme byte selects the entry.
+        let node = |i| Mixed::new(handshake(i), SCHEME, PrivateKey::from_seed(i));
+        let dialer = node(0);
+        let listener = node(1);
+        let cups = listener.named::<PublicKey, _, Blake3>(X25519, 2, cups::Version::V1);
+        let signed = listener.signed();
+        let pairs = [
+            (cups.suite(&key(0)), cups.suite(&key(1))),
+            (signed.suite(&key(0)), signed.suite(&key(1))),
+        ];
+
+        // Keep admission fixed while dialing once under each peer set.
+        for (selected, (own, peer)) in pairs.iter().cloned().enumerate() {
+            let (tx, rx) = exchange(
+                &context,
+                (dialer.clone(), own, peer),
+                listener.clone(),
+                &pairs,
+                selected,
+            )
+            .await;
+            assert!(matches!(
+                (selected, tx, rx),
+                (0, Half::Cups(_), Half::Cups(_)) | (1, Half::Signed(_), Half::Signed(_))
+            ));
         }
     });
 }
@@ -241,7 +287,9 @@ fn signed_entry_rotates_both_keys_under_the_same_names() {
             exchange(
                 &context,
                 (a.clone(), left.clone(), right.clone()),
-                (b.clone(), left, right),
+                b.clone(),
+                &[(left, right)],
+                0,
             )
             .await;
         }

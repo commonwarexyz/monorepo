@@ -117,6 +117,17 @@
 //! signature into reserved header space and passes the framing and original chunks to the sink
 //! together. The first connection spends one key and the second spends two, each on its own chain.
 //!
+//! ## Received buffers
+//!
+//! A message returned by [`commonware_stream::Receiver::recv`] never keeps the bytes of another
+//! message alive. The receiver copies each message out of a packed record. A message alone in its
+//! record is a view of the received frame and keeps only the signature and length prefixes with it.
+//!
+//! ```text
+//! one entry       [signature | len A | A]               recv -> view of A
+//! packed entries  [signature | len A | A | len B | B]   recv -> copy of A, then copy of B
+//! ```
+//!
 //! ## Validation and errors
 //!
 //! The receiver checks the frame length before reading the body. Its limit is the signature size
