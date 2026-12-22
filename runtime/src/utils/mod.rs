@@ -16,7 +16,7 @@ pub mod signal;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod thread;
 
-mod handle;
+pub(crate) mod handle;
 pub use handle::{AbortOnDrop, Handle, SyncCompletion};
 pub(crate) use handle::{Aborter, MetricHandle};
 

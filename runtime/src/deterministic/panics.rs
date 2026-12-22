@@ -1,8 +1,22 @@
 //! Panic handling for tests running under a world controller.
 
 use super::{Executor, Host, HostSlot, HostState, Label, World};
+use crate::{
+    Handle,
+    utils::{MetricHandle, abort::Aborted, handle::TaskGuard, supervision::Tree},
+};
 use commonware_utils::channel::oneshot;
-use std::{any::Any, net::IpAddr, panic::resume_unwind, sync::Arc};
+use futures::FutureExt as _;
+use pin_project::{pin_project, pinned_drop};
+use std::{
+    any::Any,
+    future::Future,
+    net::IpAddr,
+    panic::{AssertUnwindSafe, resume_unwind},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 type Payload = Box<dyn Any + Send>;
 
@@ -150,12 +164,81 @@ impl HostState {
     }
 }
 
+/// Keep the failed future pinned until the world can revoke its host. An owning
+/// await would drop it as soon as the poll reported the panic.
+#[pin_project(PinnedDrop)]
+struct WorldTask<F, T> {
+    // Close supervision before dropping an unpolled task's captures.
+    _guard: TaskGuard,
+    #[pin]
+    future: Option<F>,
+    sender: Option<oneshot::Sender<T>>,
+    polled: bool,
+}
+
+#[pinned_drop]
+impl<F, T> PinnedDrop for WorldTask<F, T> {
+    fn drop(self: Pin<&mut Self>) {
+        // Once polled, the future owns live work. Keep supervision open through
+        // its destruction, including when a host crash drops it between polls.
+        let mut this = self.project();
+        if *this.polled {
+            this.future.set(None);
+        }
+    }
+}
+
+impl<F, T> Future for WorldTask<F, T>
+where
+    F: Future<Output = Result<std::thread::Result<T>, Aborted>>,
+{
+    type Output = std::thread::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        *this.polled = true;
+        let future = this.future.as_mut().as_pin_mut().unwrap();
+        // Retain a failed poll for host revocation. On success or cancellation,
+        // destroy the future before publishing the result or closing supervision.
+        let result = std::task::ready!(future.poll(cx)).ok().transpose()?;
+        this.future.set(None);
+        if let Some(output) = result {
+            let _ = this.sender.take().unwrap().send(output);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Only an unwind from a host's user poll can reach its controller. The
+/// executor still aborts on a panic in cancellation, delivery or destruction.
+pub(super) fn task<F, T>(
+    future: F,
+    metric: MetricHandle,
+    tree: Arc<Tree>,
+) -> (impl Future<Output = std::thread::Result<()>>, Handle<T>)
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let future = AssertUnwindSafe(future).catch_unwind();
+    let (guard, future, sender, handle) = Handle::register(future, metric, tree);
+    let task = WorldTask {
+        _guard: guard,
+        future: Some(future),
+        sender: Some(sender),
+        polled: false,
+    };
+    (task, handle)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
         Blob as _, Error, ReadOptions, Spawner as _, Storage as _, Supervisor as _, WriteOptions,
         deterministic::{Config, FaultConfig, Runner},
         signal::Signal,
+        telemetry::metrics::raw::Gauge,
+        utils::{MetricHandle, supervision::Tree},
     };
     use futures::FutureExt as _;
     use std::{
@@ -169,6 +252,45 @@ mod tests {
         task::Poll,
         time::Duration,
     };
+
+    /// An unpolled task closes supervision before releasing its captures. Once polled,
+    /// its destructor must still be able to use the subtree, including on cancellation.
+    #[rstest::rstest]
+    #[case::unpolled(false, false)]
+    #[case::suspended(true, false)]
+    #[case::cancelled(true, true)]
+    fn world_task_drop_order(#[case] polled: bool, #[case] cancel: bool) {
+        struct Probe(Arc<Tree>, Arc<AtomicBool>);
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.1.store(Tree::child(&self.0).1, Ordering::Relaxed);
+            }
+        }
+
+        let tree = Tree::root();
+        let closed = Arc::new(AtomicBool::new(polled));
+        let probe = Probe(tree.clone(), closed.clone());
+        let (task, handle) = super::task(
+            async move {
+                let _probe = probe;
+                pending::<()>().await;
+            },
+            MetricHandle::new(Gauge::default()),
+            tree.clone(),
+        );
+        let mut task = Box::pin(task);
+        if polled {
+            assert!(task.as_mut().now_or_never().is_none());
+        }
+        if cancel {
+            handle.abort();
+            task.as_mut().now_or_never().unwrap().unwrap();
+        }
+        drop(task);
+        assert_eq!(closed.load(Ordering::Relaxed), !polled);
+        assert!(Tree::child(&tree).1);
+    }
 
     #[test]
     fn detached_panic_fails_the_test_with_its_original_payload() {

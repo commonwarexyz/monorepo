@@ -1943,7 +1943,7 @@ impl crate::Spawner for Context {
                     let (task, handle) = Handle::init(future, metric, parent);
                     (Box::pin(task.map(Ok)), handle)
                 } else {
-                    let (task, handle) = Handle::init_world(future, metric, parent);
+                    let (task, handle) = panics::task(future, metric, parent);
                     (Box::pin(task), handle)
                 };
             executor.register_task(label, Some(host), Mode::Work(Mutex::new(Some(task))));

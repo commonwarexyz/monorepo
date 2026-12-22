@@ -2,7 +2,7 @@ use crate::{
     Error,
     telemetry::metrics::raw::Gauge,
     utils::{
-        abort::{AbortHandle, AbortRegistration, Abortable},
+        abort::{AbortHandle, Abortable, Aborted},
         guard,
         supervision::Tree,
     },
@@ -21,8 +21,6 @@ use std::{
     vec::IntoIter,
 };
 use tokio::task::coop::{Unconstrained, unconstrained};
-
-commonware_macros::stability_mod!(ALPHA, mod world);
 
 /// Handle to an asynchronous result.
 ///
@@ -80,7 +78,7 @@ where
 }
 
 /// Closes supervision and finishes metrics when a task exits or is discarded.
-struct TaskGuard {
+pub(crate) struct TaskGuard {
     /// Supervision subtree owned by the task.
     tree: Arc<Tree>,
     /// Running-task metric, finished once even if cancellation already updated it.
@@ -171,11 +169,20 @@ impl<T> Handle<T>
 where
     T: Send + 'static,
 {
-    #[inline]
-    fn register(
+    /// Register cancellation before publishing a task. Keep the guard alive
+    /// through the last poll and send the result only after dropping the future.
+    #[inline(always)]
+    pub(crate) fn register<F: Future + Send>(
+        future: F,
         metric: MetricHandle,
         tree: Arc<Tree>,
-    ) -> (TaskGuard, AbortRegistration, oneshot::Sender<T>, Self) {
+    ) -> (
+        TaskGuard,
+        impl Future<Output = Result<F::Output, Aborted>> + Send,
+        oneshot::Sender<T>,
+        Self,
+    ) {
+        let cell = cell::FutureCell::new(future);
         let (sender, receiver) = oneshot::channel();
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         tree.register(Aborter::new(abort_handle.clone(), metric.clone()));
@@ -186,7 +193,7 @@ where
 
         (
             guard,
-            abort_registration,
+            Abortable::task(cell, abort_registration),
             sender,
             Self {
                 state: HandleState::Task {
@@ -212,27 +219,19 @@ where
         F: Future<Output = T> + Send + 'static,
     {
         // Guard the user poll and destruction before any owning await can drop the future.
-        let cell = cell::FutureCell::new(guard::task(f));
-        let (guard, abort_registration, sender, handle) = Self::register(metric, tree);
+        let (guard, future, sender, handle) = Self::register(guard::task(f), metric, tree);
 
         // Tuple fields drop in order, while separate captures drop in an unspecified one. One
         // tuple makes a task destroyed before its first poll close supervision and finish its
         // metric before it destroys the future, whose captures may observe both.
-        let unpolled = (guard, cell);
+        let unpolled = (guard, future);
 
-        // Add abort support and cleanup around the cell.
-        //
-        // Both live in a single async block (and the function is marked #[inline(always)])
-        // rather than a combinator chain, which in debug builds adds a stack slot the size of
-        // the future for every wrapper.
+        // Use a single async block. In debug builds each combinator in a chain
+        // adds a stack slot the size of the future.
         let task = async move {
             // Keep supervision alive through cancellation and destruction of the future.
-            let (_guard, cell) = unpolled;
-
-            // Only this task's wakers poll this block, so the wrapper can skip re-registering
-            // an unchanged one. The future is dropped at the end of this statement, before its
-            // result is sent.
-            let result = Abortable::task(cell, abort_registration).await;
+            let (_guard, future) = unpolled;
+            let result = future.await;
 
             if let Ok(output) = result {
                 let _ = sender.send(output);
@@ -1166,45 +1165,6 @@ mod tests {
                 "expected tasks_running gauge to return to 0 after abort: {metrics}",
             );
         });
-    }
-
-    /// An unpolled task closes supervision before releasing its captures. Once polled,
-    /// its destructor must still be able to use the subtree, including on cancellation.
-    #[rstest]
-    #[case::unpolled(false, false)]
-    #[case::suspended(true, false)]
-    #[case::cancelled(true, true)]
-    fn world_task_drop_order(#[case] polled: bool, #[case] cancel: bool) {
-        struct Probe(Arc<Tree>, Arc<AtomicBool>);
-
-        impl Drop for Probe {
-            fn drop(&mut self) {
-                self.1.store(Tree::child(&self.0).1, Ordering::Relaxed);
-            }
-        }
-
-        let tree = Tree::root();
-        let closed = Arc::new(AtomicBool::new(polled));
-        let probe = Probe(tree.clone(), closed.clone());
-        let (task, handle) = Handle::init_world(
-            async move {
-                let _probe = probe;
-                future::pending::<()>().await;
-            },
-            MetricHandle::new(Gauge::default()),
-            tree.clone(),
-        );
-        let mut task = Box::pin(task);
-        if polled {
-            assert!(task.as_mut().now_or_never().is_none());
-        }
-        if cancel {
-            handle.abort();
-            task.as_mut().now_or_never().unwrap().unwrap();
-        }
-        drop(task);
-        assert_eq!(closed.load(Ordering::Relaxed), !polled);
-        assert!(Tree::child(&tree).1);
     }
 
     /// A task whose supervisor closed before initialization is cancelled before its future can

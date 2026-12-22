@@ -231,9 +231,9 @@ impl<F> Abortable<F, true> {
     /// Wraps the future of a runtime task so the handle paired with `registration` can abort
     /// it, without registering a waker that is already registered.
     ///
-    /// Only `Handle::init` and `Handle::init_world` may construct this wrapper.
-    /// They pass through the executor's task waker, so every registered waker
-    /// wakes the same task even when a later poll supplies a different one.
+    /// Only `Handle::register` constructs this wrapper. The executor passes
+    /// through the task waker, so each registered waker wakes the same task
+    /// even when a later poll supplies a different one.
     pub(super) fn task(future: F, registration: AbortRegistration) -> Self {
         Self {
             future,
