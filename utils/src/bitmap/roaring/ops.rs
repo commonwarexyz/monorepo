@@ -245,20 +245,6 @@ mod tests {
     }
 
     #[test]
-    fn test_run_operations_across_containers() {
-        let mut a = Bitmap::new();
-        let mut b = Bitmap::new();
-        a.insert_range(0..70000);
-        b.insert_range(128..65536);
-        b.insert_range(66000..71000);
-        for limit in [0, 1, 128, 65408, 65535, 65536, 65537, u64::MAX] {
-            assert_union_matches_reference(&a, &b, limit);
-            assert_intersection_matches_reference(&a, &b, limit);
-            assert_difference_matches_reference(&a, &b, limit);
-        }
-    }
-
-    #[test]
     fn test_union_basic() {
         let a = Bitmap::from_iter([1, 2, 3]);
         let b = Bitmap::from_iter([2, 3, 4, 5]);

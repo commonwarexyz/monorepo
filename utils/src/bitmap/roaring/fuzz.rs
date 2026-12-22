@@ -142,33 +142,25 @@ pub enum Plan {
     PrunableOps {
         ops: Vec<PrunableOp>,
     },
-    /// Combine bitmaps built from ranges, so that containers of every kind meet.
+    /// Combine bitmaps built from ranges, so that containers of every kind meet. Each range has a
+    /// start, a length and whether to skip every other value.
     RangeOperations {
-        ranges_a: Vec<ValueRange>,
-        ranges_b: Vec<ValueRange>,
+        ranges_a: Vec<(u16, u16, bool)>,
+        ranges_b: Vec<(u16, u16, bool)>,
         limit: Option<u16>,
     },
 }
 
-/// A range that may cross a container boundary, holding every value or every other value.
-#[derive(Arbitrary, Debug)]
-pub struct ValueRange {
-    start: u16,
-    len: u16,
-    alternate: bool,
-}
-
-fn build_from_ranges(ranges: &[ValueRange]) -> (Bitmap, BitMap) {
+fn build_from_ranges(ranges: &[(u16, u16, bool)]) -> (Bitmap, BitMap) {
     let mut bitmap = Bitmap::new();
     let mut reference = BitMap::zeroes(2 << 16);
-    for range in ranges.iter().take(4) {
-        let start = u64::from(range.start);
-        let values = start..start + u64::from(range.len);
-        let step = if range.alternate { 2 } else { 1 };
+    for &(start, len, skip) in ranges.iter().take(4) {
+        let values = u64::from(start)..u64::from(start) + u64::from(len);
+        let step = if skip { 2 } else { 1 };
         for value in values.clone().step_by(step) {
             reference.set(value, true);
         }
-        if range.alternate {
+        if skip {
             bitmap.extend(values.step_by(step));
         } else {
             bitmap.insert_range(values);
