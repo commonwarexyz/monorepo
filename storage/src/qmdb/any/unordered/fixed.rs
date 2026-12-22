@@ -517,10 +517,8 @@ pub(crate) mod test {
             // Drop one merkleize after a single poll and race another against a timer, so the
             // future is abandoned at whatever stage it reached (possibly mid-hashing-job).
             for delay in [None, Some(Duration::from_millis(1))] {
-                // Fork the abandoned batch off a two-deep unapplied chain: the hashing job
-                // reaches the grandparent only through Weak references, so dropping the chain
-                // below exercises a mid-job truncation (any resulting panic is caught and
-                // discarded by `Strategy::spawn`).
+                // Drop the whole unapplied chain while hashing may still be in flight.
+                // The journal job retains the ancestors it needs until hashing finishes.
                 let grandparent = db
                     .new_batch()
                     .write(Digest::random(&mut rng), Some(Digest::random(&mut rng)))
