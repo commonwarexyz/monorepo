@@ -1,5 +1,5 @@
 //! Exercise two progress policies with the same vote exchange and durable archive.
-//! Each partition and pair of channels belongs to one committee and signing domain.
+//! Each committee has separate storage and channels for votes, requests and proofs.
 
 mod adversarial;
 mod archive;

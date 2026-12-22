@@ -389,7 +389,7 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
         verifier
     });
 
-    // Delete the journal, but interrupt cleanup before the cursor sync.
+    // Delete the journal, then fail cleanup before it records the deletion.
     let ((), state) = Runner::from(state).start_and_recover(|context| async move {
         let mut marks = records(&context).await;
         let different = Assignment {
@@ -684,6 +684,20 @@ fn parked_recovery_validates_each_store_and_can_run_without_a_journal() {
             heights: Height::new(1)..=Height::new(1),
             ..old()
         };
+        assert!(matches!(
+            recovery
+                .recover(
+                    &mut context,
+                    &assignment,
+                    None::<&super::Archive>,
+                    corrupt,
+                    |_, _, _| -> std::future::Ready<Option<Proof>> {
+                        panic!("fetched a replacement for a corrupt archive proof")
+                    },
+                )
+                .await,
+            Err(RecoveryError::Archive(CoverageError::Invalid(h))) if h == Height::new(1)
+        ));
         let destination = archive(&context, 3).await;
         let (durable, gap) = recovery
             .recover(
@@ -945,9 +959,9 @@ fn a_vote_or_execution_can_wake_parked_recovery_before_the_next_tick() {
             assert!(futures::poll!(&mut exchange).is_pending());
 
             // The only credit is held by the live request. The other epoch
-            // must wake without another retry, then continue past its hole.
+            // must wake without another retry, then continue past both gaps.
             let target = Assignment {
-                heights: Height::new(4)..=Height::new(5),
+                heights: Height::new(4)..=Height::new(6),
                 ..later()
             };
             let recovery = Recovery {
@@ -974,7 +988,7 @@ fn a_vote_or_execution_can_wake_parked_recovery_before_the_next_tick() {
                                 < Duration::from_millis(25)
                         );
                     }
-                    ready((h == Height::new(5)).then(|| proof_at(&committee, epoch, 5)))
+                    ready((h == Height::new(6)).then(|| proof_at(&committee, epoch, 6)))
                 }
             ));
             // Yield once before reading the archive, then queue for credit.
@@ -990,8 +1004,8 @@ fn a_vote_or_execution_can_wake_parked_recovery_before_the_next_tick() {
             assert!(futures::poll!(&mut exchange).is_pending());
             let (disk, first_gap) = repair.await.unwrap();
             assert_eq!(first_gap, Some(Height::new(4)));
-            assert!(disk.get(&U64::new(5)).is_some());
-            assert_eq!(fetches.load(Ordering::Relaxed), 2);
+            assert!(disk.get(&U64::new(6)).is_some());
+            assert_eq!(fetches.load(Ordering::Relaxed), 3);
         });
     }
 }

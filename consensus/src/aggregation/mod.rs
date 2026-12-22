@@ -14,7 +14,7 @@
 //! Use a distinct signing namespace for each chain and checkpoint schedule.
 
 mod aggregator;
-pub use aggregator::{Aggregator, Error};
+pub use aggregator::{Aggregator, BatchResult, Error};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod budget;
 #[cfg(not(target_arch = "wasm32"))]

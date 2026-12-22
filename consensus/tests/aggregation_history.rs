@@ -18,7 +18,7 @@ use commonware_cryptography::{
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_storage::metadata::{Config, Metadata};
-use commonware_utils::{non_empty, sequence::U64};
+use commonware_utils::{non_empty, sequence::U64, test_rng};
 use std::num::NonZeroUsize;
 
 type Scheme = bls12381_threshold::Scheme<PublicKey, MinSig>;
@@ -49,6 +49,54 @@ async fn archive(
     )
     .await
     .unwrap()
+}
+
+#[test]
+fn reports_invalid_matching_vote_when_quorum_triggers_verification() {
+    let mut rng = test_rng();
+    let committee = bls12381_threshold::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4);
+    let mut history = batch(&committee.schemes[0], 1);
+    let item = Item {
+        epoch: EPOCH,
+        height: Height::new(1),
+        digest: Sha256::hash(&[b"progress 1"]),
+    };
+    assert!(history.local(item.height, item.digest, &Sequential));
+
+    let mut invalid_vote = Ack::sign(
+        &committee.schemes[1],
+        Item {
+            digest: Sha256::hash(&[b"different progress"]),
+            ..item.clone()
+        },
+    )
+    .unwrap();
+    invalid_vote.item = item.clone();
+    let invalid_signer = invalid_vote.attestation.signer;
+    let invalid = history
+        .ack(
+            &mut rng,
+            &committee.participants[1],
+            invalid_vote,
+            &Sequential,
+        )
+        .unwrap();
+    assert!(invalid.is_empty());
+    assert!(history.pending().next().is_none());
+
+    let vote = Ack::sign(&committee.schemes[2], item.clone()).unwrap();
+    let invalid = history
+        .ack(&mut rng, &committee.participants[2], vote, &Sequential)
+        .unwrap();
+    assert_eq!(invalid, [invalid_signer]);
+    assert!(history.pending().next().is_none());
+
+    let vote = Ack::sign(&committee.schemes[1], item.clone()).unwrap();
+    let invalid = history
+        .ack(&mut rng, &committee.participants[1], vote, &Sequential)
+        .unwrap();
+    assert!(invalid.is_empty());
+    assert!(history.pending().map(|proof| &proof.item).eq([&item]));
 }
 
 #[test]
@@ -85,7 +133,7 @@ fn repair_a_missing_summary_after_restarting_with_a_smaller_window() {
                 }
                 for peer in 1..=2 {
                     let vote = Ack::sign(&committee.schemes[peer], item.clone()).unwrap();
-                    history
+                    let invalid = history
                         .ack(
                             &mut context,
                             &committee.participants[peer],
@@ -93,6 +141,7 @@ fn repair_a_missing_summary_after_restarting_with_a_smaller_window() {
                             &Sequential,
                         )
                         .unwrap();
+                    assert!(invalid.is_empty());
                 }
             }
             assert_eq!(history.own().count(), 1);

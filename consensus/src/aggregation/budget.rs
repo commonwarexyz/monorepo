@@ -42,8 +42,8 @@ pub struct Budget {
 
 impl Budget {
     /// Use a timeout longer than the longest interval between retry polls.
-    /// A stalled exchange loses its queued turn and outstanding credit after
-    /// this interval, even when it stops polling altogether.
+    /// Queued turns and outstanding credit expire when the runtime clock reaches
+    /// their deadlines. A backward clock adjustment can delay expiry.
     ///
     /// # Panics
     ///

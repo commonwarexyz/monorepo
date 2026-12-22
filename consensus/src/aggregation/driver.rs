@@ -431,9 +431,10 @@ where
     ///
     /// Supply deterministic, finalized digests through `local`. Notify the driver
     /// when each result becomes available, including results that arrive after
-    /// recovery of a proof. Retries also poll active heights. Check any execution
-    /// whose notice is still queued at return against the archive too. Keep a
-    /// completed driver running to serve lagging peers until another source takes over.
+    /// recovery of a proof. Retries also poll active heights that still need a
+    /// certificate. Check any execution whose notice is still queued at return
+    /// against the archive too. Keep a completed driver running to serve lagging
+    /// peers until another source takes over.
     ///
     /// On cancellation or error, reopen the archive and recreate the history.
     pub async fn drive<S, D, A>(
@@ -747,7 +748,7 @@ where
                         continue;
                     };
                     let height = vote.item.height;
-                    let result = window.optimistic_ack(rng, &peer, vote, &self.strategy);
+                    let result = window.ack(rng, &peer, vote, &self.strategy);
                     window.release_if_idle(&mut lane, checked);
                     if !requests.is_empty() && !window.needs_proof(window.epoch, height, checked) {
                         requests.remove(&height);

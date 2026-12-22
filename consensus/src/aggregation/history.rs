@@ -218,36 +218,22 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
     }
 
     /// Checks an authenticated vote for a height that still needs a certificate.
+    ///
+    /// Checks early votes and dissent immediately. Batchable schemes can defer
+    /// votes that match the local digest until a quorum. Returns the indices of
+    /// invalid votes found in the batch, including votes from earlier calls.
     pub fn ack(
         &mut self,
         rng: &mut impl CryptoRng,
         sender: &S::Name,
         ack: Ack<S, D>,
         strategy: &impl Strategy,
-    ) -> Result<(), Error> {
-        if let Some(Slot::Collecting(aggregator)) = self.window.get_mut(&ack.item.height) {
-            let activity = aggregator.ack(rng, sender, ack, strategy)?;
-            self.record(activity);
-        }
-        Ok(())
-    }
-
-    /// Batches matching votes until a quorum can certify the local digest.
-    /// Checks early votes and dissent immediately. An error identifies the sender.
-    /// A successful call returns the indices of any invalid votes found in the batch,
-    /// which can include votes from earlier calls.
-    pub fn optimistic_ack(
-        &mut self,
-        rng: &mut impl CryptoRng,
-        sender: &S::Name,
-        ack: Ack<S, D>,
-        strategy: &impl Strategy,
     ) -> Result<Vec<Participant>, Error> {
-        let mut invalid = Vec::new();
-        if let Some(Slot::Collecting(aggregator)) = self.window.get_mut(&ack.item.height) {
-            let activity = aggregator.collect(rng, sender, ack, strategy, Some(&mut invalid))?;
-            self.record(activity);
-        }
+        let Some(Slot::Collecting(aggregator)) = self.window.get_mut(&ack.item.height) else {
+            return Ok(Vec::new());
+        };
+        let (activity, invalid) = aggregator.ack(rng, sender, ack, strategy)?;
+        self.record(activity);
         Ok(invalid)
     }
 
@@ -461,9 +447,10 @@ mod tests {
         let mut early = new();
         for signer in 1..=2 {
             let vote = Ack::sign(&f.schemes[signer], other.clone()).unwrap();
-            early
+            let invalid = early
                 .ack(&mut rng, &f.participants[signer], vote, &Sequential)
                 .unwrap();
+            assert!(invalid.is_empty());
         }
         early
             .certificate(&mut rng, proof(&f, expected.clone()), &Sequential)
@@ -533,7 +520,7 @@ mod tests {
         invalid.item = expected.clone();
         let signer = invalid.attestation.signer;
         let mut submit = |history: &mut History<TestScheme, Digest>, index: usize, ack| {
-            history.optimistic_ack(&mut rng, &f.participants[index], ack, &Sequential)
+            history.ack(&mut rng, &f.participants[index], ack, &Sequential)
         };
         assert_eq!(
             submit(&mut history, 1, invalid.clone()),
@@ -572,7 +559,7 @@ mod tests {
         let mut submit = |history: &mut History<TestScheme, Digest>, index: usize, value| {
             let ack = Ack::sign(&f.schemes[index], item(1, value)).unwrap();
             history
-                .optimistic_ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .ack(&mut rng, &f.participants[index], ack, &Sequential)
                 .unwrap();
         };
         submit(&mut history, 1, 2);
@@ -581,6 +568,33 @@ mod tests {
         assert!(history.diverged().is_none());
         submit(&mut history, 3, 3);
         assert_eq!(history.diverged(), Some(&expected));
+    }
+
+    #[test]
+    fn conflicting_certificates_at_an_active_height_stop_history() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let first = item(1, 1);
+        let second = item(1, 2);
+        let mut history = History::new(
+            EPOCH,
+            first.height..=first.height,
+            NonZeroUsize::MIN,
+            &f.schemes[0],
+        );
+        history
+            .certificate(&mut rng, proof(&f, first.clone()), &Sequential)
+            .unwrap();
+        assert!(history.pending().map(|c| &c.item).eq([&first]));
+
+        history
+            .certificate(&mut rng, proof(&f, second.clone()), &Sequential)
+            .unwrap();
+        assert_eq!(history.diverged(), Some(&first));
+        assert!(history.pending().next().is_none());
+        assert!(!history.durable(&first));
+        assert!(!history.durable(&second));
+        assert!(!history.complete());
     }
 
     #[test]
@@ -595,9 +609,10 @@ mod tests {
         );
         let mut vote = |history: &mut History<TestScheme, Digest>, index: usize, item| {
             let ack = Ack::sign(&f.schemes[index], item).unwrap();
-            history
+            let invalid = history
                 .ack(&mut rng, &f.participants[index], ack, &Sequential)
                 .unwrap();
+            assert!(invalid.is_empty());
         };
         for _ in 0..2 {
             vote(&mut history, 1, item(1, 1));
