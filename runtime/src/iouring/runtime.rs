@@ -220,8 +220,7 @@
 //! run queue, no more than it has room for and no more than would fill it to
 //! half. A pool worker that finds both queues empty after a service pass
 //! tries to steal before parking, or relies on workers already holding search
-//! counts when the search cap refuses it. Several workers can recheck the same
-//! queue.
+//! counts when the search cap refuses it.
 //!
 //! Before parking, the worker checks readiness again because polls and
 //! callbacks can produce more work. Pool workers coordinate through

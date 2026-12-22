@@ -10,8 +10,9 @@
 //! spawned or woken from outside the pool go to the global queue that any
 //! worker takes from. When the pool has more than one worker, so do tasks
 //! spawned on a worker with other work queued, and every spawn of a poll after
-//! its first. The second also moves the first there if it is still queued
-//! alone, and the pair wakes up to two parked workers.
+//! its first. With three or more workers, the second also moves the first
+//! there if it is still queued alone, and the pair wakes up to two parked
+//! workers.
 //!
 //! Each worker has a bounded run queue. A push into a full run queue sends its
 //! newest half and the new task to the global queue, or only the new task
@@ -21,8 +22,8 @@
 //! queued alone behind a long poll waits for it. A push that sees only one
 //! task queued does not wake a parked peer.
 //!
-//! A task should return from each poll within about 100 us of wall time.
-//! Longer CPU work belongs on a strategy that offloads it, through
+//! A poll should not hold its worker with long CPU work, which belongs on a
+//! strategy that offloads it, through
 //! [`Strategy::spawn`](commonware_parallel::Strategy::spawn), or on a
 //! dedicated task ([`crate::Spawner::dedicated`]), awaiting its result.
 //! `Strategy::spawn` can run the work inline instead, as `Sequential` and a
