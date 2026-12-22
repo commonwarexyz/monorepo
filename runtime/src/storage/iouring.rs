@@ -11,9 +11,10 @@
 //! does not keep its original worker alive. A registered read first observed after its worker
 //! finishes cleanup returns [crate::Error::Closed]. Empty reads and writes bypass the ring.
 //!
-//! The [storage pool](pool) runs synchronous filesystem calls. Opens, scans, and removals take
-//! turns in submission order. A reopen releases its turn before waiting for its predecessor's
-//! requests to finish or flushing any writes they left unsynced.
+//! The [storage pool](pool) runs synchronous filesystem calls. Opens, scans, and removals
+//! take turns in submission order within each partition. The job owns the turn, so the
+//! caller can stop polling without delaying later jobs. A reopen releases its turn before
+//! waiting for the previous open's requests or flushing any writes they left unsynced.
 //!
 //! The kernel runs every resize on an io-wq thread. A later operation on the same open can
 //! complete before a pending resize. On XFS, for example, a write issued while a truncation is
@@ -133,8 +134,9 @@ pub struct Config {
 /// Filesystem storage with one logical open per blob. Each ring request executes on the worker
 /// that registers it, or on the blocking I/O worker when a blocking worker registers it.
 ///
-/// The storage pool serializes directory operations across all partitions. Once submitted,
-/// a removal runs even if its caller drops the future before the job starts.
+/// Opens, scans, and removals submit on first poll. They run in submission order within
+/// a partition and can run concurrently across partitions. A submitted removal runs
+/// even if its caller drops the future before the job starts.
 /// [crate::Storage::start_remove_many] removes its whole batch before it returns.
 ///
 /// A removal that keeps a file open across unlink releases its turn and reports the durable result
@@ -237,13 +239,16 @@ impl Storage {
     /// Once admitted, the job finishes even if the caller cancels.
     async fn dispatch<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&Self, &mut Cleanup) -> Result<T, Error> + Send + 'static,
+        partition: &str,
+        work: impl FnOnce(&Self, &str, &mut Cleanup) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let storage = self.clone();
         let (send, receive) = oneshot::channel();
-        self.pool.submit_ordered(move |turn| {
+        self.pool.submit_ordered(partition, move |turn| {
             let mut cleanup = Cleanup::default();
-            let result = catch_unwind(AssertUnwindSafe(|| work(&storage, &mut cleanup)));
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                work(&storage, turn.partition(), &mut cleanup)
+            }));
 
             if let Some(file) = cleanup.unlinked {
                 // Register the close before the next job can run out of
@@ -331,12 +336,10 @@ impl crate::Storage for Storage {
         super::validate_names(partition, Some(name))?;
 
         // The job can outlive the borrowed arguments if the caller cancels.
-        let partition = partition.to_owned();
         let name = name.to_vec();
 
         let (blob, mut logical_len, blob_version, wait, owed) = self
-            .dispatch(move |storage, cleanup| {
-                let partition = partition.as_str();
+            .dispatch(partition, move |storage, partition, cleanup| {
                 let name = name.as_slice();
 
                 let path = storage.storage_directory.join(partition).join(hex(name));
@@ -455,13 +458,12 @@ impl crate::Storage for Storage {
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         super::validate_names(partition, name)?;
 
-        let partition = partition.to_owned();
         let name = name.map(<[u8]>::to_vec);
 
         // Keep unlink and the directory sync in the same turn. Transfer any
         // retained descriptor to the worker even on a failed sync.
-        self.dispatch(move |storage, cleanup| {
-            storage.remove_entry(&partition, name.as_deref(), &mut cleanup.unlinked)
+        self.dispatch(partition, move |storage, partition, cleanup| {
+            storage.remove_entry(partition, name.as_deref(), &mut cleanup.unlinked)
         })
         .await
     }
@@ -469,11 +471,8 @@ impl crate::Storage for Storage {
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         super::validate_names(partition, None)?;
 
-        let partition = partition.to_owned();
-
         // The directory iterator stays on the filesystem worker for the entire scan.
-        self.dispatch(move |storage, _| {
-            let partition = partition.as_str();
+        self.dispatch(partition, |storage, partition, _| {
             let path = storage.storage_directory.join(partition);
 
             // Distinguish missing partitions from other filesystem failures.
@@ -1233,6 +1232,73 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A stalled partition cannot tie up a worker for each waiter. A
+    /// dropped removal, an unpolled scan and a dropped open still run in
+    /// submission order when the partition becomes available.
+    #[test]
+    fn test_partition_progress_and_submission_order() {
+        let (storage, directory) = test_storage(NZU32!(2));
+        iouring::Runner::default().start(|_| async {
+            drop(storage.open("a", b"old").await.unwrap());
+            let (release, gate) = mpsc::channel();
+            storage
+                .pool
+                .submit_ordered("a", move |_turn| {
+                    gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                })
+                .unwrap();
+
+            // Reserve three positions behind the gate. Nobody polls
+            // these operations while the queue drains.
+            assert!(storage.remove("a", None).now_or_never().is_none());
+            let mut scan = pin!(storage.scan("a"));
+            assert!(futures::poll!(&mut scan).is_pending());
+            assert!(storage.open("a", b"new").now_or_never().is_none());
+
+            // The second worker can still service every operation on b.
+            drop(storage.open("b", b"other").await.unwrap());
+            assert_eq!(storage.scan("b").await.unwrap(), [b"other".to_vec()]);
+            storage.remove("b", None).await.unwrap();
+            assert!(directory.join("a").join(hex(b"old")).exists());
+            assert!(!directory.join("a").join(hex(b"new")).exists());
+            release.send(()).unwrap();
+
+            // The first scan saw the gap between removal and recreation.
+            // The abandoned open released its claim before the retry.
+            assert_eq!(storage.scan("a").await.unwrap(), [b"new".to_vec()]);
+            assert!(matches!(scan.await, Err(Error::PartitionMissing(_))));
+            drop(storage.open("a", b"new").await.unwrap());
+        });
+        storage.shutdown();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Rejecting a job must drop its captures outside the pool lock. An
+    /// escaped blob retires its identity and reenters the pool to close.
+    #[test]
+    fn test_rejected_directory_job_releases_open() {
+        let (storage, directory) = single_threaded_storage();
+        let (blob, _) = futures::executor::block_on(storage.open("p", b"x")).unwrap();
+        let identity = Arc::downgrade(&blob.generation);
+        storage.shutdown();
+
+        let pool = storage.pool.clone();
+        let (send, receive) = mpsc::channel();
+        let submitter = thread::spawn(move || {
+            let result = pool.submit_ordered("p", move |_| drop(blob));
+            send.send(result).unwrap();
+        });
+
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(Error::Closed)
+        ));
+        submitter.join().unwrap();
+        assert!(identity.upgrade().is_none());
+        storage.shutdown();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     /// A cancelled creation must finish the header and release the logical
     /// open before another operation can claim the name. A second operation
     /// that stops polling cannot delay the scan behind it.
@@ -1299,10 +1365,10 @@ mod tests {
             // Hold the removal job inside its turn.
             let (started, start) = oneshot::channel();
             let (resume, gate) = mpsc::channel::<()>();
-            let mut remove = Box::pin(storage.dispatch(move |storage, cleanup| {
+            let mut remove = Box::pin(storage.dispatch("p", move |storage, partition, cleanup| {
                 started.send(()).unwrap();
                 let _ = gate.recv_timeout(Duration::from_secs(10));
-                storage.remove_entry("p", Some(b"file"), &mut cleanup.unlinked)
+                storage.remove_entry(partition, Some(b"file"), &mut cleanup.unlinked)
             }));
             assert!(futures::poll!(&mut remove).is_pending());
             start.await.unwrap();
