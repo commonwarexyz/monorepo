@@ -10,28 +10,30 @@
 //! spawned or woken from outside the pool go to the global queue that any
 //! worker takes from. When the pool has more than one worker, so do tasks
 //! spawned on a worker with other work queued, and every spawn of a poll after
-//! its first. While that queue is empty, the second also moves the first
-//! there if it is still queued alone, and the pair wakes up to two parked
+//! its first. While that queue is empty, the second also moves a task queued
+//! alone there, normally the first, and the two wake up to two parked
 //! workers.
 //!
 //! Each worker has a bounded run queue. A push into a full run queue sends its
-//! newest half and the new task to the global queue, or only the new task
-//! while another worker is stealing from it. Before parking, a worker can
-//! steal half of another worker's queued tasks, rounded down. It takes a task
-//! queued alone if a spawn or an in-poll wake marked it. The in-poll wake also
-//! tries to wake a parked peer, so the task can run while the waking poll
-//! continues. A lone spawn is available to peers already looking for work.
+//! newest half and the new task to the global queue, or only the new task while
+//! another worker is stealing from it. Before parking, a worker can steal half
+//! of another worker's queued tasks, rounded down. It takes a task queued alone
+//! only if a spawn queued it there, or a wake from the poll of another task or
+//! of the root. Such a wake also tries to wake a parked worker, so the woken
+//! task can run while the waking poll continues. A lone spawn wakes no worker,
+//! so only one that is already looking for work steals it.
 //!
 //! A poll should not hold its worker with long CPU work, which belongs on a
 //! strategy that offloads it, through
 //! [`Strategy::spawn`](commonware_parallel::Strategy::spawn), or on a
 //! dedicated task ([`crate::Spawner::dedicated`]), awaiting its result.
 //! `Strategy::spawn` can run the work inline instead, as `Sequential` and a
-//! single-threaded Rayon pool do. A lone unmarked runnable can still wait
-//! behind a longer poll. Callback wakes and self-requeues are unmarked, as are
-//! the runnables a steal moves, a share taken from the global queue, and the
-//! half an overflow leaves in the run queue. For example, a peer that steals
-//! two runnables can leave the second waiting alone while it polls the first.
+//! single-threaded Rayon pool do. A task queued alone can still wait behind a
+//! longer poll when no other worker may steal it. That holds for a task woken
+//! by a callback or by the completion of a task it awaits, for one that woke
+//! itself, and for one that a steal, a take from the global queue, or an
+//! overflow left in the run queue. For example, a worker that steals two tasks
+//! can leave the second waiting alone while it polls the first.
 //!
 //! Each dedicated task runs as the root of a dedicated worker, on a thread with
 //! an io_uring ring of its own. Blocking tasks run on up to
