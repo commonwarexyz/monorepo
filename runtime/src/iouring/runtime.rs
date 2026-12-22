@@ -208,9 +208,9 @@
 //! Deferred callbacks run between these phases. A turn observes its worker's
 //! word after the polls and before it checks any source of work. A pool
 //! worker's batch lasts about [`pool::BATCH_TIME`] and at most 64 polls, and
-//! less if a deadline comes due or the latest service pass left work behind
-//! (see [`Worker::poll_pool`]). Its service also expires the due timers of a
-//! peer stalled in a long poll (see [`super::sched::timers`]).
+//! less if a deadline comes due, submissions wait, or the latest service pass
+//! left work behind (see [`Worker::poll_pool`]). Its service also expires the
+//! due timers of a peer stalled in a long poll (see [`super::sched::timers`]).
 //!
 //! A pool worker looks at the global queue first at least once every
 //! [`Config::with_global_queue_interval`] picks, and sooner when its polls are

@@ -42,6 +42,12 @@ use std::{
 /// (see [`Worker::poll_pool`]).
 pub(super) const BATCH_TIME: Duration = Duration::from_micros(500);
 
+/// Time from the first poll that returns with pending submissions until the
+/// batch can end once the run queue has room. Work queued within a long poll
+/// waits for that poll to return before the slice starts. The slice also
+/// applies after an idle wait.
+pub(super) const SUBMIT_SLICE: Duration = Duration::from_micros(200);
+
 /// Time a pool worker spends on a batch instead of [`BATCH_TIME`] while its
 /// latest service pass left work behind (see [`Worker::backlog`]).
 ///
@@ -131,7 +137,8 @@ impl Worker {
     /// [`Worker::backlog`]). It ends sooner if the worker's next sleep or
     /// request deadline comes due in between, since only a pass fires it. That
     /// deadline is the cached bound at the start, which can be early, costing
-    /// an extra pass, and misses registrations made during the batch.
+    /// an extra pass, and misses registrations made during the batch. Pending
+    /// submissions end it [`SUBMIT_SLICE`] after a poll first leaves them.
     ///
     /// The batch times itself. It reads the clock at its start, after its first
     /// poll, and then where [`recheck`] places the next read from the rate of
@@ -167,6 +174,7 @@ impl Worker {
 
         let mut polled = 0;
         let mut check = 1;
+        let mut submit_end = None;
         while polled < BATCH_SIZE {
             if polled == check {
                 let now = Instant::now();
@@ -203,6 +211,18 @@ impl Worker {
                 // The future is gone, so releasing the set's reference and
                 // the runnable's runs no user code.
                 AfterPoll::Retire(task) => drop(self.shared.tasks.remove(&task)),
+            }
+
+            let local = self.local.borrow();
+            if local.has_pending_submissions() {
+                let now = Instant::now();
+                if now >= *submit_end.get_or_insert_with(|| now + SUBMIT_SLICE)
+                    && local.ready().room() > 0
+                {
+                    break;
+                }
+            } else {
+                submit_end = None;
             }
         }
     }
@@ -315,12 +335,12 @@ impl Worker {
 mod tests {
     use super::{BACKLOG_SLICE, BATCH_TIME, recheck};
     use crate::{
-        IoBufMut, Runner as _,
+        IoBufMut, IoBufs, Runner as _,
         iouring::{
             engine::{
                 driver::{MAX_FLUSHES, tests::in_flight},
                 park::tests::notifications,
-                request::{RecvRequest, Request, RequestOutput},
+                request::{RecvRequest, Request, RequestOutput, SendRequest},
             },
             operation::Operation,
             runtime::{tests::*, *},
@@ -345,7 +365,7 @@ mod tests {
     use std::{
         cell::Cell,
         collections::{HashMap, HashSet},
-        io::Write as _,
+        io::{Read as _, Write as _},
         os::{fd::OwnedFd, unix::net::UnixStream},
         sync::{Barrier, OnceLock, atomic::AtomicUsize},
         task::Wake,
@@ -1618,6 +1638,52 @@ mod tests {
                 kept.count() >= gaps.len() / 2,
                 "interval {interval}: waited {gaps:?}"
             );
+        });
+    }
+
+    /// A send registered at the start of a burst after an idle wait reaches
+    /// its peer before the first full batch of polls would have ended.
+    #[test]
+    fn test_send_flushes_during_the_first_batch_after_idle() {
+        Runner::new(config()).start(|context| async move {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let (started, task) = oneshot::channel();
+            let watcher = thread::spawn(move || {
+                wait_until_every_worker_waits(&context.shared.pool);
+                let sender = context.child("sender").spawn(move |context| async move {
+                    let send = Operation::register(Request::Send(SendRequest {
+                        fd: Arc::new(OwnedFd::from(socket)),
+                        write: IoBufs::from(vec![1]).into(),
+                        deadline: None,
+                    }));
+                    let burst = context.child("burst").spawn(move |_| async move {
+                        for poll in 1..BATCH_SIZE {
+                            if poll == BATCH_SIZE / 2 {
+                                let mut byte = [0];
+                                assert_eq!(
+                                    peer.read(&mut byte)
+                                        .unwrap_or_else(|err| {
+                                            panic!("the send must reach its peer by burst poll {poll} ({err})")
+                                        }),
+                                    1
+                                );
+                                assert_eq!(byte, [1]);
+                            }
+                            let start = Instant::now();
+                            while start.elapsed() < Duration::from_micros(25) {
+                                std::hint::spin_loop();
+                            }
+                            reschedule().await;
+                        }
+                    });
+                    assert!(matches!(send.await, Ok(RequestOutput::Send(Ok(())))));
+                    burst.await.unwrap();
+                });
+                assert!(started.send(sender).is_ok());
+            });
+            task.await.unwrap().await.unwrap();
+            watcher.join().unwrap();
         });
     }
 
@@ -3617,6 +3683,90 @@ mod tests {
 
             for task in backlog.tasks {
                 task.await.unwrap();
+            }
+        });
+    }
+
+    /// A send is queued in the first poll of a batch with a full run queue and
+    /// a storm of due sleeps. The send slice must wait until the first poll
+    /// leaves room for a timer wake, even though it runs out earlier.
+    #[test]
+    fn test_submit_slice_waits_for_room_during_an_expiry_storm() {
+        const FIRST_ROOM: usize = BATCH_SIZE / 4;
+
+        Runner::new(config()).start(|context| async move {
+            let pool = context.shared.pool.clone();
+            // Fewer than a batch of initial polls, so the worker retains its
+            // initial batch size. All their timers become due in the burst.
+            let sleepers = Recorded::spawn(&context, BATCH_SIZE / 2);
+            every_worker_waits(&pool).await;
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let mut storm = Some((
+                socket,
+                mem::take(&mut *sleepers.wakers.lock()),
+                pool.clone(),
+            ));
+            let polls = Arc::new(AtomicUsize::new(0));
+
+            let tasks: Vec<_> = (1..=CAPACITY)
+                .map(|index| {
+                    let storm = storm.take();
+                    let polls = polls.clone();
+                    context.child("requeuer").spawn(move |_| async move {
+                        polls.fetch_add(1, Ordering::Relaxed);
+                        let send = storm.map(|(socket, wakers, pool)| {
+                            let send = Operation::register(Request::Send(SendRequest {
+                                fd: Arc::new(OwnedFd::from(socket)),
+                                write: IoBufs::from(vec![1]).into(),
+                                deadline: None,
+                            }));
+                            {
+                                let local = Local::current().unwrap();
+                                let mut local = local.borrow_mut();
+                                for waker in wakers {
+                                    local.timers_mut().insert_due(waker);
+                                }
+                            }
+                            on_next_park(&pool, 0, ParkPoint::AfterMessages, {
+                                let pool = pool.clone();
+                                move || {
+                                    assert!(
+                                        !pool.has_global(),
+                                        "the submit slice overflowed a full run queue"
+                                    );
+                                    assert_eq!(
+                                        polls.load(Ordering::Relaxed),
+                                        FIRST_ROOM,
+                                        "the submit slice must end at the first room"
+                                    );
+                                }
+                            });
+                            send
+                        });
+
+                        if index == FIRST_ROOM {
+                            return;
+                        }
+                        // The submission slice runs out while polls still
+                        // requeue, several polls before one leaves room.
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_micros(50) {
+                            std::hint::spin_loop();
+                        }
+                        reschedule().await;
+                        if let Some(send) = send {
+                            assert!(matches!(send.await, Ok(RequestOutput::Send(Ok(())))));
+                        }
+                    })
+                })
+                .collect();
+            assert_eq!(Local::current().unwrap().borrow().ready().room(), 0);
+
+            for task in tasks {
+                task.await.unwrap();
+            }
+            for sleeper in sleepers.tasks {
+                sleeper.await.unwrap();
             }
         });
     }
