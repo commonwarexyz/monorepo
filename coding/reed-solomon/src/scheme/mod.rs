@@ -152,13 +152,11 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         let prefix = (data.remaining() as u32).to_be_bytes();
         let mut input = prefix.as_slice().chain(data);
         let mut shards = Vec::with_capacity(k + m);
-        let contiguous = loop {
-            let chunk = input.chunk();
-            if chunk.len() == input.remaining() {
-                break chunk;
-            }
+        let mut rest = input.chunk();
+        while rest.len() < input.remaining() {
             shards.push(read_original(&mut input, width));
-        };
+            rest = input.chunk();
+        }
 
         // Borrow whole shards directly from the input. Padding can span
         // more than one shard, so assemble the entire suffix.
@@ -168,7 +166,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         // workers          [ copies          | parity ]
         // wire      [ head | copies          | tail | parity ]
         // ```
-        let middle = contiguous.chunks_exact(width);
+        let middle = rest.chunks_exact(width);
         let start = shards.len();
         let end = start + middle.len();
         let mut tail = middle.remainder();
