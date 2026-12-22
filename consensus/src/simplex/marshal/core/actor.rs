@@ -1223,9 +1223,10 @@ where
         let mut produces = Vec::new();
         let mut delivers = Vec::new();
 
-        // Drain up to max_repair resolver messages. Block deliveries are handled
-        // immediately, certificate-bearing deliveries are batched for verification,
-        // and produce responses wait until repair has had a chance to fill gaps.
+        // Drain up to max_repair messages from the queue, which holds one kind. Block
+        // deliveries are handled immediately, certificate-bearing deliveries are batched
+        // for verification, and produce responses wait until repair has had a chance to
+        // fill gaps.
         for msg in std::iter::once(message)
             .chain(std::iter::from_fn(|| queue.try_recv().ok()))
             .take(self.max_repair.get())
@@ -1278,8 +1279,8 @@ where
             .verify_delivered(delivers, buffer, application, resolver)
             .await?;
 
-        // Flush repairs before serving requests from the same batch. A batch has no
-        // single round, so label its sync with the newest witnessed round.
+        // Flush repairs before serving requests. A batch has no single round, so label
+        // its sync with the newest witnessed round.
         let round = self.floor.witnessed();
         self = self
             .start_finalized_sync(round, syncs, buffer, application, resolver)

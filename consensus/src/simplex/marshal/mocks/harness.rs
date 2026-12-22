@@ -5990,8 +5990,8 @@ pub fn actor_config<H: TestHarness>(
 pub struct Marshal<H: TestHarness> {
     /// Mailbox of the running actor.
     pub mailbox: Mailbox<S, H::Variant>,
-    /// Records the actor's requests and holds its handler channel, so a case can deliver
-    /// responses through it.
+    /// Records the actor's requests and holds its handler, so a case can deliver responses
+    /// through it.
     pub resolver: RecordingResolver<H::Commitment>,
     /// Runs the actor until aborted.
     pub handle: Handle<()>,
