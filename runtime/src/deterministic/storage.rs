@@ -34,20 +34,20 @@ impl Oracle {
         self.change(|current| *current = config);
     }
 
-    /// Suspend calls that would return an injected fault. The first such call
-    /// signals the receiver. Other errors still reach the caller.
+    /// Leave calls that would return an injected error pending. The first such
+    /// call notifies the receiver. Other errors still reach the caller.
     ///
-    /// Run faultable work in host tasks. Await the receiver outside the host
+    /// Run storage operations in host tasks. Await the receiver outside the host
     /// and call [`Host::crash`](super::Host::crash) to cancel those tasks.
-    /// A controller that awaits a parked call itself cannot act on the signal.
+    /// A controller waiting on a parked operation cannot respond to the signal.
     ///
-    /// Dropping the receiver or clearing fault rates does not resume parked
-    /// calls. A deferred mutation can take effect without notifying the
-    /// controller if its caller was dropped.
+    /// Dropping the receiver or clearing fault rates does not resume parked calls.
+    /// A deferred write or resize can take effect without sending a notification
+    /// if its caller dropped the future.
     ///
-    /// Stop listening before restarting the host so an old signal cannot crash
-    /// its replacement. The new host keeps its fault rates but returns errors
-    /// normally. Clear the rates or arm a new receiver before resuming work.
+    /// Stop listening before restart so a late signal cannot crash the new host.
+    /// The new host inherits the fault rates and returns errors normally until
+    /// you call this method again.
     ///
     /// # Panics
     ///

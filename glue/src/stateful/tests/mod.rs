@@ -440,7 +440,6 @@ where
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
-    // Fail syncs from 1s to 2s, then check agreement at height 100 after restart.
     finalize_plan(engine)
         .timeout(Duration::from_secs(45))
         .run_with_sync_failures(Duration::from_secs(1), probability!(0.01));
@@ -566,8 +565,8 @@ where
     D: EngineDefinition<Name = ed25519::PublicKey>,
     LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
-    // A missing validator can leave peers waiting for a view timeout.
-    // Inject faults from startup while there are still syncs to fail.
+    // With the late joiner offline, peers can spend the fault window waiting
+    // for a view timeout. Start injection while they are still syncing.
     state_sync_plan(engine)
         .timeout(Duration::from_secs(90))
         .run_with_sync_failures(Duration::ZERO, probability!(0.1));

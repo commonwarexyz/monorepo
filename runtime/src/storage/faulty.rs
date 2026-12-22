@@ -131,6 +131,7 @@ const DEFAULT_REOPEN_FLUSH_RATE: Probability = probability!(0.5);
 ///
 /// Injected faults return [Error::Io] unless the host is configured to
 /// [park on faults](crate::deterministic::storage::Oracle::park_on_fault).
+///
 /// [Config::default] injects no faults, reorders pending mutations, and makes a dropped
 /// open's unsynced mutations durable on the next open half of the time, as the io_uring and Tokio
 /// backends may. Neither is a fault, so replacing the configuration with [Config::default] to
@@ -168,11 +169,10 @@ pub struct Config {
     /// take effect, one half by default.
     ///
     /// A nonzero rate models the [crate::Blob] contract as the io_uring and Tokio backends
-    /// exercise it on in-memory storage. Non-memory backends apply mutations in call order, and
-    /// the reordering policy never defers reads, syncs, opens, removes, or scans.
-    /// A deferred mutation is accepted on its first poll with the fault policy active at that
-    /// call and takes effect at a later point chosen from the shared RNG, either on a poll of
-    /// its own future or during a later storage call that drives pending mutations.
+    /// exercise it on in-memory storage. Non-memory backends apply mutations in call order.
+    /// Only writes and resizes can be deferred. A deferred mutation is accepted on its
+    /// first poll with the fault policy active at that call and takes effect at a later point
+    /// chosen by the shared RNG during a poll of its own future or a later storage call.
     /// Concurrent pending mutations therefore take effect in any order, and
     /// dropping a mutation's future does not cancel it. A concurrent read sees each pending
     /// mutation monotonically, either before or after it takes effect. A mutation's future
@@ -322,7 +322,7 @@ impl Config {
 #[error("injected storage fault")]
 struct Injected;
 
-/// Suspends faulted calls and notifies the controller on the first one.
+/// Parks calls that observe an injected fault. The first one wakes the controller.
 #[derive(Default)]
 pub(crate) struct FaultGate(OnceLock<Mutex<Option<oneshot::Sender<()>>>>);
 
@@ -343,12 +343,15 @@ impl FaultGate {
             && let Some(gate) = self.0.get()
             && error.get_ref().is_some_and(|cause| cause.is::<Injected>())
         {
+            // A synchronous wake can reenter storage, so send outside the lock.
             let sender = gate.lock().take();
             if let Some(sender) = sender {
                 let _ = sender.send(());
             }
+
             return std::future::pending().await;
         }
+
         result
     }
 }
@@ -1116,7 +1119,8 @@ impl<B: crate::Blob> Blob<B> {
             result: result.clone(),
             retired,
         });
-        poll_fn(|cx| {
+
+        let outcome = poll_fn(|cx| {
             // A crash must see the operation either before selection or after
             // application. A driver must never sample from a detached queue.
             let _retired = {
@@ -1144,7 +1148,10 @@ impl<B: crate::Blob> Blob<B> {
             cx.waker().wake_by_ref();
             Poll::Pending
         })
-        .await
+        .await;
+
+        // Another call can apply this mutation. Only its own caller observes the fault.
+        self.ctx.gate.observe(outcome).await
     }
 
     fn memory_blob(&self) -> Option<&memory::Blob> {
@@ -1460,6 +1467,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         if !self.preflight_read(offset, len)? {
             return read.await;
         }
+
         let result = self.ctx.apply(&self.accepted, Some(Op::Read), read).await;
         self.ctx.gate.observe(result).await
     }
@@ -1480,6 +1488,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         if !self.preflight_read(offset, len)? {
             return read.await;
         }
+
         let result = self.ctx.apply(&self.accepted, Some(Op::Read), read).await;
         self.ctx.gate.observe(result).await
     }
@@ -1501,24 +1510,23 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         // guarded future, even if a fault draw panics while the future is polled.
         let (write_policy, sync_rate) = self.ctx.write_policy();
         let mut owners = vec![bufs.clone()];
-        let result = if self.should_defer() {
-            // The queued mutation can outlive its caller.
-            let blob = self.handle();
-            let write = async move {
-                let mut retired = Vec::new();
-                let result = blob
-                    .write_now(offset, bufs, options, write_policy, sync_rate, &mut retired)
-                    .await;
-                (result, retired)
-            };
-            self.defer(write.boxed(), owners).await
-        } else {
+        if !self.should_defer() {
             let write = self.write_now(offset, bufs, options, write_policy, sync_rate, &mut owners);
             let result = self.ctx.apply(&self.accepted, None, write).await;
             drop(owners);
-            result
+            return self.ctx.gate.observe(result).await;
+        }
+
+        // The queued mutation can outlive its caller.
+        let blob = self.handle();
+        let write = async move {
+            let mut retired = Vec::new();
+            let result = blob
+                .write_now(offset, bufs, options, write_policy, sync_rate, &mut retired)
+                .await;
+            (result, retired)
         };
-        self.ctx.gate.observe(result).await
+        self.defer(write.boxed(), owners).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
@@ -1529,16 +1537,18 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
             return self.inner.resize(len).await;
         }
         let policy = self.ctx.resize_policy();
-        let result = if self.should_defer() {
-            let blob = self.handle();
-            let resize = async move { (blob.resize_now(len, policy).await, Vec::new()) };
-            self.defer(resize.boxed(), Vec::new()).await
-        } else {
-            self.ctx
+        if !self.should_defer() {
+            let result = self
+                .ctx
                 .apply(&self.accepted, None, self.resize_now(len, policy))
-                .await
-        };
-        self.ctx.gate.observe(result).await
+                .await;
+
+            return self.ctx.gate.observe(result).await;
+        }
+
+        let blob = self.handle();
+        let resize = async move { (blob.resize_now(len, policy).await, Vec::new()) };
+        self.defer(resize.boxed(), Vec::new()).await
     }
 
     async fn sync(&self) -> Result<(), Error> {

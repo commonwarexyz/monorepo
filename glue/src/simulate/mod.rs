@@ -6,11 +6,16 @@
 //!
 //! # Components
 //!
-//! - [`EngineDefinition`](engine::EngineDefinition) builds and starts one validator.
-//! - [`Plan`](plan::Plan) specifies which failures to simulate, when to stop,
-//!   and which properties to check.
-//! - [`Team`](team::Team) starts, crashes, and restarts validators.
-//! - [`ProgressTracker`](tracker::ProgressTracker) tracks finalization and agreement.
+//! - [`EngineDefinition`]: Trait for defining how to wire up a validator's
+//!   service stack.
+//! - [`Plan`]: Declarative test configuration with action injection.
+//! - [`Team`]: Manages running validators (start, crash, restart).
+//! - [`ProgressTracker`]: Monitors finalization progress and agreement.
+//!
+//! [`EngineDefinition`]: engine::EngineDefinition
+//! [`Plan`]: plan::Plan
+//! [`Team`]: team::Team
+//! [`ProgressTracker`]: tracker::ProgressTracker
 
 pub mod action;
 pub mod engine;

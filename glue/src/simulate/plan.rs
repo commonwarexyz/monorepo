@@ -217,7 +217,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
     }
 
     /// Enable deterministic storage fault injection for the simulation.
-    /// An unhandled storage failure terminates the run.
+    /// If a validator panics on a storage error, the simulation ends.
     pub const fn with_storage_fault(mut self, faults: deterministic::FaultConfig) -> Self {
         self.storage_fault = Some(faults);
         self
@@ -499,7 +499,7 @@ impl<D: EngineDefinition> Plan<D> {
         })
     }
 
-    /// Start the network and seed the initial peer set.
+    /// Start the simulated network.
     fn network(
         &self,
         ctx: &deterministic::Context,
@@ -515,6 +515,7 @@ impl<D: EngineDefinition> Plan<D> {
         );
         network.start();
 
+        // Seed initial peers so resolver subscriptions can reconcile immediately.
         let mut manager = oracle.manager();
         manager.track(
             0,
@@ -528,11 +529,13 @@ impl<D: EngineDefinition> Plan<D> {
         oracle
     }
 
+    /// Run the simulation. This is the main async entry point.
     async fn run_inner(&self, ctx: deterministic::Context) -> Result<PlanResult<D>, String> {
         let oracle = self.network(&ctx);
         let mut team = Team::new(self.engine.clone(), self.participants.clone());
         let (monitor_tx, monitor_rx) = mpsc::unbounded_channel();
         let delayed = self.delayed_participants();
+
         if let Some(storage_fault) = &self.storage_fault {
             ctx.storage().set_config(storage_fault.clone());
             info!(
@@ -554,7 +557,7 @@ impl<D: EngineDefinition> Plan<D> {
             .await
     }
 
-    /// Observe the entire report stream, including any reports queued during startup.
+    /// Run scheduled actions and check progress, including reports queued during startup.
     async fn drive(
         &self,
         mut ctx: deterministic::Context,
