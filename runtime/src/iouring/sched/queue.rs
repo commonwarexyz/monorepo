@@ -648,11 +648,27 @@ impl<T> Owner<T> {
         if word & MARKED == 0 {
             return None;
         }
-        let (real, _) = unpack(self.0.head.load(Ordering::Acquire));
-        if (word as u32).wrapping_sub(real as u32) != 1 {
-            return None;
+        let mut head = self.0.head.load(Ordering::Acquire);
+        loop {
+            let (real, gap) = unpack(head);
+            if (word as u32).wrapping_sub(real as u32) != 1 {
+                return None;
+            }
+
+            // A claim can take a marked value, so only an exchange pops it, as
+            // in [`Self::pop`], from the head already loaded.
+            let next = pack(real.wrapping_add(1), if gap == 0 { 0 } else { gap + 1 });
+            match self
+                .0
+                .head
+                .compare_exchange(head, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                // SAFETY: the exchange gave the owner this initialized slot,
+                // and the mutable borrow excludes writes.
+                Ok(_) => return Some(unsafe { self.0.read(real as u32) }),
+                Err(actual) => head = actual,
+            }
         }
-        self.pop()
     }
 
     /// Take the oldest value available to the owner.
