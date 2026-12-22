@@ -700,7 +700,24 @@ fn parked_recovery_validates_each_store_and_can_run_without_a_journal() {
                 .await,
             Err(RecoveryError::Archive(CoverageError::Invalid(h))) if h == Height::new(1)
         ));
-        let destination = archive(&context, 3).await;
+        // The same committee can sign other epochs and heights.
+        let mut destination = archive(&context, 3).await;
+        for misplaced in [proof_at(&committee, NEXT, 1), proof(&committee, 2)] {
+            let (disk, gap) = recovery
+                .recover(
+                    &mut context,
+                    &assignment,
+                    None::<&super::Archive>,
+                    destination,
+                    |_, _, _| ready(Some(misplaced.clone())),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gap, Some(Height::new(1)));
+            assert!(disk.get(&U64::new(1)).is_none());
+            assert!(disk.get(&U64::new(2)).is_none());
+            destination = disk;
+        }
         let (durable, gap) = recovery
             .recover(
                 &mut context,
