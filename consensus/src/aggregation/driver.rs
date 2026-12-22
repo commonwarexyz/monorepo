@@ -17,8 +17,8 @@
 //! Reserve capacity for each honest peer on all three channels. Size messages for
 //! the largest encoded vote and proof reply of the committee.
 //!
-//! Each round requests up to one missing proof per authority. Each authority
-//! answers at most once per peer per round. Only queue replies for proofs that are
+//! Each round sends at most one proof request to each peer. Each peer answers
+//! a requester at most once per round. Only queue replies for proofs that are
 //! already durable. The oldest such request takes precedence over a vote.
 //! Budget for round trips, signature checks and storage when sizing the window.
 //! Startup verifies the archive from the beginning of the supplied range.
@@ -459,6 +459,8 @@ where
     /// Collect and serve exact certificates using asynchronous execution and proof reads.
     ///
     /// Supply the same deterministic digests and per-height notifications as [Driver::drive].
+    /// Return `None` from `local` if the height has not executed. Waiting for future
+    /// execution stops packet processing and retries.
     /// The progress callback sees the durable prefix even when another batch is
     /// ready. Return true to stop when no writes remain.
     /// The archive must have one writer. Reopen it after interruption or failure.

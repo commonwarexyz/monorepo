@@ -6,7 +6,7 @@
 //!
 //! # Available Schemes
 //!
-//! - [`ed25519`]: Attributable signatures with individual verification. HSM-friendly,
+//! - [`ed25519`]: Attributable signatures with batch verification. HSM-friendly,
 //!   no trusted setup required.
 //! - [`secp256r1`]: Attributable signatures with individual verification. HSM-friendly,
 //!   no trusted setup required.
