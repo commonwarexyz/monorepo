@@ -96,14 +96,16 @@ impl Hasher {
 
     /// Returns the digest without consuming the current state.
     pub fn finalize(&self) -> [u8; 32] {
-        self.finalize_in(&mut [[0; 64]; 2])
+        self.finalize_in(&mut [0; 8], &mut [[0; 64]; 2])
     }
 
-    // The caller supplies two zeroed blocks so a secret snapshot can wipe the padded input.
-    pub(crate) fn finalize_in(&self, tail: &mut [[u8; 64]; 2]) -> [u8; 32] {
+    // The caller supplies zeroed scratch so a secret snapshot can wipe the state words and the
+    // padded input.
+    pub(crate) fn finalize_in(&self, state: &mut [u32; 8], tail: &mut [[u8; 64]; 2]) -> [u8; 32] {
+        *state = self.state;
         let used = self.bytes as usize % 64;
         tail[0][..used].copy_from_slice(&self.block[..used]);
-        finish(self.state, tail, used, self.bytes)
+        finish(state, tail, used, self.bytes)
     }
 }
 
@@ -125,19 +127,19 @@ pub(super) fn hash_general(parts: &[&[u8]]) -> [u8; 32] {
         tail.as_flattened_mut()[used..used + part.len()].copy_from_slice(part);
         used += part.len();
     }
-    finish(IV, &mut tail, used, used as u64)
+    finish(&mut { IV }, &mut tail, used, used as u64)
 }
 
 /// Complete a zero-padded tail. The byte count includes all previously compressed blocks.
 #[inline(always)]
-fn finish(mut state: [u32; 8], tail: &mut [[u8; 64]; 2], used: usize, bytes: u64) -> [u8; 32] {
+fn finish(state: &mut [u32; 8], tail: &mut [[u8; 64]; 2], used: usize, bytes: u64) -> [u8; 32] {
     // The length occupies the last eight bytes of the final block.
     let last = usize::from(used >= 56);
     tail.as_flattened_mut()[used] = 0x80;
     tail[last][56..].copy_from_slice(&(bytes << 3).to_be_bytes());
 
     // Emit the chaining words in digest order.
-    dispatch(Blocks(&mut state, &tail[..=last]));
+    dispatch(Blocks(state, &tail[..=last]));
     let mut out = [0u8; 32];
     for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         *dst = word.to_be_bytes();

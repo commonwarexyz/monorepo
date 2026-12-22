@@ -243,16 +243,18 @@ impl private::HashSuite for Blake3 {
             h.update(part);
         }
 
-        // Whole-block reads write directly into the guarded buffer.
+        // Whole-block reads write directly into the buffer.
         let mut reader = h.finalize_xof();
-        let mut block = Zeroizing::new([0; BLOCK_LEN]);
+        let mut block = [0; BLOCK_LEN];
         for chunk in out.chunks_mut(BLOCK_LEN) {
-            reader.fill(&mut *block);
+            reader.fill(&mut block);
             chunk.copy_from_slice(&block[..chunk.len()]);
         }
 
         // Moving the reader into a guard could leave a copy of the last input block.
         reader.zeroize();
+        block = [0; BLOCK_LEN];
+        zeroize::optimization_barrier(&block);
     }
 
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
@@ -1281,8 +1283,9 @@ impl<V: Variant> PreparedKey<V> {
         // Use the same salt search as a prepared key.
         let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
         let signature = &mut sig_bytes[..V::Signature::SIZE];
-        let salt_key = Zeroizing::new(compute_salt_key::<V::Hasher>(seed, &label, counter));
+        let mut salt_key = compute_salt_key::<V::Hasher>(seed, &label, counter);
         let digits = grind_salt::<V>(&salt_key, &label, counter, msg_digest, &mut signature[..n]);
+        salt_key.zeroize();
 
         // Advance each chain only as far as its selected digit.
         let key = derive_key_tweak::<V::Hasher>(&label, counter);

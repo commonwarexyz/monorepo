@@ -11,7 +11,7 @@ use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // Two independent vectors share each round. Armv9 also runs one scalar compression.
 struct Layout(usize);
@@ -58,22 +58,16 @@ impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
 
 impl SecretHasher for Blake3 {
     fn snapshot(&self) -> Self::Digest {
-        // A read of one whole block fills the guarded buffer directly.
-        let mut block = Zeroizing::new([0; crate::BLOCK_LEN]);
-        let reader = WipeOnDrop(&mut self.hasher.finalize_xof());
-        reader.0.fill(&mut *block);
-        Digest(*block.first_chunk().unwrap())
+        Digest(*self.hasher.snapshot().as_bytes())
     }
 }
 
 impl transcript::Hasher for Blake3 {
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         // BLAKE3 keys each branch with its parent and absorbs the operation tag first.
-        let mut state = Self {
-            hasher: crate::Hasher::new_keyed(parent),
-        };
-        state.update(&[tag]);
-        state
+        Self {
+            hasher: crate::Hasher::new_keyed_with(parent, tag),
+        }
     }
 
     fn noise(
@@ -81,10 +75,10 @@ impl transcript::Hasher for Blake3 {
         parent: &[u8; 32],
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-        // Build the state that `derive` returns in place. The reader also holds the parent key.
-        let state = WipeOnDrop(&mut crate::Hasher::new_keyed(parent));
-        state.0.update(&[tag]).update(label).update(length);
-        let reader = WipeOnDrop(&mut state.0.finalize_xof());
+        // The reader holds the parent key as well.
+        let state = WipeOnDrop(&mut Self::derive(tag, parent));
+        state.0.update(label).update(length);
+        let reader = WipeOnDrop(&mut state.0.hasher.finalize_xof());
         reader.0.clone().into_rng()
     }
 }

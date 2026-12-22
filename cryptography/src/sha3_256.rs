@@ -19,6 +19,11 @@ use zeroize::Zeroize;
 pub type CoreSha3_256 = sha3::Sha3_256;
 
 /// SHA3-256 with the FIPS 202 domain suffix. Transcripts use SHAKE256 for noise.
+///
+/// This type does not yet meet the wiping requirements of [crate::SecretHasher] and
+/// [crate::transcript::Hasher]. The underlying implementation copies the last input block to pad
+/// it, and leaves the copies in memory after a snapshot or after deriving noise.
+/// `commonware_cryptography_keccak::Sha3_256` computes the same digests and wipes these buffers.
 #[derive(Clone, Debug, Default)]
 pub struct Sha3_256(pub(super) CoreSha3_256);
 

@@ -217,6 +217,12 @@ impl<const RATE: usize> Shake<RATE> {
     /// Ends the input and returns the state that squeezes the output.
     #[inline]
     pub fn finish(mut self) -> Squeeze<RATE> {
+        self.reader()
+    }
+
+    /// Ends the input like [Self::finish] but leaves the state in place for its owner to clear.
+    #[inline]
+    pub(super) fn reader(&mut self) -> Squeeze<RATE> {
         // Defer the permutation until the first read.
         self.pad_block(0x1f);
         Squeeze {
@@ -403,7 +409,7 @@ pub fn shake256(parts: &[&[u8]], output: &mut [u8]) {
     for part in parts {
         shake.update(part);
     }
-    shake.finish().read(output);
+    shake.reader().read(output);
 }
 
 /// Computes SHA3-256 or SHA3-512 over the concatenation of `parts` on the

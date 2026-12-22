@@ -62,6 +62,11 @@ pub type CoreBlake3 = blake3::Hasher;
 const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 
 /// BLAKE3 hasher.
+///
+/// This type does not yet meet the wiping requirements of [crate::SecretHasher] and
+/// [crate::transcript::Hasher]. A snapshot leaves copies of the key or chaining value and the last
+/// input block in memory. Deriving noise also leaves a copy of the parent summary.
+/// `commonware_cryptography_blake3::Blake3` computes the same digests and wipes these buffers.
 #[derive(Clone, Debug, Default, Zeroize)]
 pub struct Blake3 {
     hasher: CoreBlake3,

@@ -14,7 +14,10 @@
 //! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
 //! ```
 
-use crate::sha3_256::{LANES, strided_layout};
+use crate::{
+    sha3_256::{LANES, strided_layout},
+    sponge::SHA3_SUFFIX,
+};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
@@ -32,11 +35,15 @@ pub struct Sha3_256(crate::Hasher);
 
 impl SecretHasher for Sha3_256 {
     fn snapshot(&self) -> Self::Digest {
-        Digest(self.0.finalize())
+        Digest(self.0.snapshot(SHA3_SUFFIX))
     }
 }
 
 impl transcript::Hasher for Sha3_256 {
+    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
+        Self(crate::sha3_256::derive(tag, parent))
+    }
+
     fn noise(
         tag: u8,
         parent: &[u8; 32],

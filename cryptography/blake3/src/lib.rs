@@ -517,6 +517,15 @@ commonware_macros::stability_scope!(ALPHA {
             Self::new_internal(words_from_le_bytes_32(key), KEYED_HASH)
         }
 
+        /// Constructs a new keyed BLAKE3 hasher that has absorbed `first`.
+        #[inline]
+        pub(crate) const fn new_keyed_with(key: &[u8; KEY_LEN], first: u8) -> Self {
+            let mut hasher = Self::new_keyed(key);
+            hasher.chunk_state.buf[0] = first;
+            hasher.chunk_state.buf_len = 1;
+            hasher
+        }
+
         /// Constructs a new key-derivation BLAKE3 hasher for context.
         #[inline]
         pub fn new_derive_key(context: &str) -> Self {
@@ -680,6 +689,24 @@ commonware_macros::stability_scope!(ALPHA {
                 "set_input_offset must be used with finalize_non_root"
             );
             Hash(self.final_output().root_hash_bytes())
+        }
+
+        /// Returns the same digest as [Self::finalize] and clears the root input and output.
+        #[inline]
+        pub(crate) fn snapshot(&self) -> Hash {
+            assert_eq!(
+                self.initial_chunk_counter, 0,
+                "set_input_offset must be used with finalize_non_root"
+            );
+            let mut output = self.final_output();
+            let mut block = [0; BLOCK_LEN];
+            output.root_block(&mut block);
+            let hash = Hash(*block.first_chunk().unwrap());
+
+            output.zeroize();
+            block = [0; BLOCK_LEN];
+            zeroize::optimization_barrier(&block);
+            hash
         }
 
         /// Finalizes and returns an extendable-output reader without mutating the hasher.

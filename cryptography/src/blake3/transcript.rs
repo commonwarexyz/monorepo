@@ -1,8 +1,5 @@
-use super::{Blake3, CoreBlake3, Digest};
-use crate::{
-    Hasher as _, SecretHasher,
-    transcript::{self, WipeOnDrop},
-};
+use super::{Blake3, CoreBlake3};
+use crate::{Hasher as _, SecretHasher, transcript};
 use blake3::BLOCK_LEN;
 use core::convert::Infallible;
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
@@ -10,11 +7,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 impl SecretHasher for Blake3 {
     fn snapshot(&self) -> Self::Digest {
-        // A read of one whole block fills the guarded buffer directly.
-        let mut block = Zeroizing::new([0; BLOCK_LEN]);
-        let reader = WipeOnDrop(&mut self.hasher.finalize_xof());
-        reader.0.fill(&mut *block);
-        Digest(*block.first_chunk().unwrap())
+        self.hasher.finalize().into()
     }
 }
 
@@ -33,11 +26,9 @@ impl transcript::Hasher for Blake3 {
         parent: &[u8; 32],
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-        // Build the state that `derive` returns in place. The reader also holds the parent key.
-        let state = WipeOnDrop(&mut CoreBlake3::new_keyed(parent));
-        state.0.update(&[tag]).update(label).update(length);
-        let reader = WipeOnDrop(&mut state.0.finalize_xof());
-        reader.0.clone().into_rng()
+        let mut state = Zeroizing::new(Self::derive(tag, parent));
+        state.update(label).update(length);
+        state.hasher.finalize_xof().into_rng()
     }
 }
 

@@ -15,13 +15,27 @@ use zeroize::Zeroize;
 pub(crate) const MAX_STACK_DEPTH: usize = 54;
 
 /// The last compression input. A root can produce any output block by varying its counter.
-#[derive(Clone, Zeroize)]
+#[derive(Clone)]
 pub(crate) struct Output {
     pub input_cv: [u32; 8],
     pub block: [u8; BLOCK_LEN],
     pub block_len: u8,
     pub counter: u64,
     pub flags: u32,
+}
+
+impl Zeroize for Output {
+    fn zeroize(&mut self) {
+        // Assigning whole arrays clears them with vector stores instead of a loop over bytes.
+        *self = Self {
+            input_cv: [0; 8],
+            block: [0; BLOCK_LEN],
+            block_len: 0,
+            counter: 0,
+            flags: 0,
+        };
+        zeroize::optimization_barrier(self);
+    }
 }
 
 impl Output {
@@ -39,17 +53,23 @@ impl Output {
 
     #[inline]
     pub(crate) fn root_hash_bytes(&self) -> [u8; 32] {
-        debug_assert_eq!(self.counter, 0);
         let mut out = [0u8; 64];
+        self.root_block(&mut out);
+        out[..32].try_into().unwrap()
+    }
+
+    /// Writes the first output block, which starts with the digest.
+    #[inline]
+    pub(crate) fn root_block(&self, out: &mut [u8; 64]) {
+        debug_assert_eq!(self.counter, 0);
         fill_xof_blocks(
             &self.input_cv,
             &self.block,
             self.block_len as u32,
             self.flags,
             0,
-            &mut out,
+            out,
         );
-        out[..32].try_into().unwrap()
     }
 
     pub(crate) fn root_output_bytes(
@@ -248,7 +268,7 @@ impl ChunkState {
     }
 
     #[inline]
-    pub(crate) fn output(&self) -> Output {
+    pub(crate) const fn output(&self) -> Output {
         Output {
             input_cv: self.cv,
             block: self.buf,

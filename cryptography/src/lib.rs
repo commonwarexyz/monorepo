@@ -589,8 +589,8 @@ commonware_macros::stability_scope!(BETA {
     ///
     /// [`Zeroize::zeroize`] must clear both, even after a partial block.
     ///
-    /// Wiping covers the buffers an implementation owns. Registers, copies made by the compiler
-    /// and buffers inside a third-party hasher may keep traces of the input or state.
+    /// Wiping must cover every buffer that holds secret input or state, including copies the code
+    /// makes. It does not cover registers or copies made by the compiler.
     pub trait SecretHasher: Hasher + Zeroize {
         /// Returns the current digest without changing the running state.
         /// Implementations must wipe any temporary hashers used for the snapshot.

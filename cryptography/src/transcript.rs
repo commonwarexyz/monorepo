@@ -56,7 +56,7 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
 }
 
 /// Wipes a borrowed secret on drop. Moving the value into an owning guard could leave a copy.
-pub(crate) struct WipeOnDrop<'a, T: Zeroize>(pub(crate) &'a mut T);
+struct WipeOnDrop<'a, T: Zeroize>(&'a mut T);
 
 impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
     fn drop(&mut self) {

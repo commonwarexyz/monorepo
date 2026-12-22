@@ -1,6 +1,6 @@
 use crate::{
     keccak256_many,
-    sha3_256::{LANES, strided_layout},
+    sha3_256::{KECCAK_SUFFIX, LANES, strided_layout},
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -19,11 +19,15 @@ pub struct Keccak256(crate::Hasher);
 
 impl SecretHasher for Keccak256 {
     fn snapshot(&self) -> Self::Digest {
-        Digest(self.0.finalize_keccak256())
+        Digest(self.0.snapshot(KECCAK_SUFFIX))
     }
 }
 
 impl transcript::Hasher for Keccak256 {
+    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
+        Self(crate::sha3_256::derive(tag, parent))
+    }
+
     fn noise(
         tag: u8,
         parent: &[u8; 32],
