@@ -2979,6 +2979,8 @@ dependencies = [
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
  "commonware-cryptography-ml-kem",
+ "commonware-cryptography-slh-dsa",
+ "commonware-cryptography-wots-c",
  "commonware-macros",
  "commonware-math",
  "commonware-p2p",
@@ -2986,11 +2988,13 @@ dependencies = [
  "commonware-runtime",
  "commonware-storage",
  "commonware-stream",
+ "commonware-stream-wots-c",
  "commonware-utils",
  "futures",
  "rand 0.10.2",
  "rand_core 0.10.1",
  "rstest",
+ "thiserror 2.0.18",
  "tracing",
 ]
 

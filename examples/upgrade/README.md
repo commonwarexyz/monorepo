@@ -5,7 +5,7 @@ Upgrade a running network to new cryptography.
 Validators are named by an Ed25519 public key that never changes. The network moves from
 classical cryptography to ML-DSA at epoch `A` and from ML-DSA to FN-DSA at epoch `B`. At epoch `C`
 every node changes its FN-DSA key, and at epoch `D` the handshake moves from ML-KEM-768 to
-ML-KEM-1024. The chain keeps finalizing through all five eras:
+ML-KEM-1024. These are the five default eras.
 
 ```text
                   Classical     MlDsa         FnDsa         Rekeyed       MlKem1024
@@ -41,6 +41,20 @@ At `C` every node gets a new key under the entry it already runs, so the byte st
 same keys move to a new entry, so the byte changes. A node holds every key from the start and is
 configured for every entry it will use (`Keys` and `Entries` in `src/keys.rs`).
 
+## Optional hash-based upgrade
+
+At epoch `E` the network can switch to SLH-DSA-SHA2-128f identities, WOTS+C signed
+plaintext streams and WOTS+C votes. The Ed25519 public keys remain stable peer names.
+Each name maps to one SLH-DSA public key. In a network configured for this upgrade,
+a one-byte prefix selects SAKE or WOTS+C before the handshake authenticates the peers.
+Lookup can replace each link independently while the chain keeps finalizing.
+
+Each validator has a fresh tree of 128 one-time keys per epoch. Simplex assigns two
+keys to each of the first 64 views. Later views use SLH-DSA so timeouts cannot exhaust
+the signing keys. The voter restores spent slots from its journal on restart.
+
+This demo derives the trees from public inputs. Never use these keys outside the example.
+
 ## Certificates
 
 The standard and coding marshals share one indexed verifier type. Each has its own
@@ -71,7 +85,7 @@ The leader order changes hash at the same boundary. Each epoch orders its commit
 of the epoch number together with each validator's index, which every node derives alike. The
 hash is SHA-256 before `A` and BLAKE3 from `A` on.
 
-The epoch of a certificate selects the committee that verifies it, and its bytes never do:
+The epoch selects the committee that verifies a certificate. The default schedule is
 
 ```text
   epochs       0 .. A-1    A .. B-1    B .. C-1     C ..
@@ -81,8 +95,8 @@ The epoch of a certificate selects the committee that verifies it, and its bytes
 ```
 
 The `FnDsa` and `Rekeyed` committees run one scheme over two sets of keys, and their certificates
-encode alike. A certificate of an epoch before `C` verifies only under the first keys, and one of
-`C` or later only under the second. A node writes the era of each epoch to disk when it enters
+encode alike. A certificate of an epoch before `C` verifies only under the first keys. An FN-DSA certificate
+from `C` onward verifies only under the second keys. A node writes the era of each epoch to disk when it enters
 it, so its stored certificates keep their committee across restarts.
 
 A node that joins late syncs every block from genesis and verifies the epochs before `A` under
@@ -96,15 +110,15 @@ again a block whose acknowledgement was not yet durable.
 ## Tracked Peer Sets
 
 A peer set registers every node under one registry entry, with one key each. In each epoch
-before `D`, a node registers the set of the next era first and the set of its own era on top, in
-separate messages. From `D` on it registers one set per epoch. The first epochs of the eras
+before the last upgrade, a node registers the next era first and its own era on top, in
+separate messages. In the last era it registers one set per epoch. The first epochs of the eras
 strictly increase, so each upgrade moves to the era the earlier sets already name.
 
 A node dials a peer under the suite of its newest set first. While it has no link to the peer,
 it accepts the peer under the suite of every set it tracks. While it has a link, it accepts only
 a pair that ranks ahead of the pair of the link, and that connection replaces the link. It tracks
 16 peer sets (`TRACKED_PEER_SETS` in `src/config.rs`) and can accept the suite of an era until it
-evicts the last set that names it. With `A = 2`, `B = 6`, `C = 10`, and `D = 14`:
+evicts the last set that names it. These windows assume the default schedule without `E`.
 
 ```text
   last set of   id   evicted on entering epoch
@@ -199,7 +213,12 @@ An epoch is 40 blocks, and `A`, `B`, `C`, and `D` are 2, 6, 10, and 14. Change t
 `--epoch-length`, `--ml-dsa-epoch`, `--fn-dsa-epoch`, `--rekeyed-epoch`, and
 `--ml-kem-1024-epoch`, with the same values on every node.
 
-Start the observer before the validators enter epoch 13. It follows the chain without voting and
+To enable the hash-based upgrade, add `--wots-c-epoch 15 --run-id "$run"` to every
+node, including the observer. Choose an epoch after `D`. Generate the shared run id
+once with `run=$(date +%s%N)` and keep it with the network's data. A restart must
+use the same value. A fresh chain must use a fresh value to avoid reusing one-time keys.
+
+With the default schedule, start the observer before the validators enter epoch 13. It follows the chain without voting and
 syncs every block from genesis:
 
 ```bash

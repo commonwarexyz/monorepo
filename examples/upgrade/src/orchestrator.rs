@@ -651,6 +651,17 @@ where
                 )
                 .await
             }
+            (Committee::WotsC, Some((floor, application))) => {
+                self.engine::<Blake3, _, _, _, _>(
+                    epoch,
+                    floor,
+                    self.schemes.wots_c.scheme(epoch).as_ref().clone(),
+                    Certificate::WotsC,
+                    application.clone(),
+                    channels,
+                )
+                .await
+            }
             (committee, _) => unreachable!("the plan runs {committee:?} on the other marshal"),
         };
         let handle = match started {

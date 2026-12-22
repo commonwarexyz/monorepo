@@ -1,4 +1,4 @@
-//! End-to-end runs of the five eras on the deterministic runtime, over real lookup networking.
+//! End-to-end runs of the upgrade schedule on the deterministic runtime, over real lookup networking.
 //!
 //! # Timing
 //!
@@ -34,7 +34,9 @@ use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
 use commonware_p2p::Provider as _;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic, mocks};
-use commonware_stream::{Admission, Receiver as _, Upgrader as _, cups, sake};
+use commonware_stream::{
+    Admission, Receiver as _, SakeCupsSuite, Sender as _, Upgrader as _, cups, sake,
+};
 use commonware_utils::{NZU64, channel::oneshot, test_rng};
 use rstest::rstest;
 use std::{
@@ -120,28 +122,38 @@ const fn dead(index: u64) -> SocketAddr {
 impl Identity {
     /// Build the suite specified for this era independently of the registered entries.
     pub(super) fn expected_suite(&self, era: Era) -> Suite {
-        match era {
-            Era::Classical => Suite::keyed::<PublicKey, _, Blake3>(
+        Suite::Sake(match era {
+            Era::Classical => SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::KeyedVersion::V0,
                 cups::Version::V0,
             ),
-            Era::MlDsa => {
-                Suite::named::<_, _, Sha3_256>(self.ml_dsa.clone(), MlKem768, 0, cups::Version::V1)
-            }
-            Era::FnDsa => {
-                Suite::named::<_, _, Sha3_256>(self.fn_dsa.clone(), MlKem768, 1, cups::Version::V1)
-            }
-            Era::Rekeyed => {
-                Suite::named::<_, _, Sha3_256>(self.rekeyed.clone(), MlKem768, 1, cups::Version::V1)
-            }
-            Era::MlKem1024 => Suite::named::<_, _, Sha3_256>(
+            Era::MlDsa => SakeCupsSuite::named::<_, _, Sha3_256>(
+                self.ml_dsa.clone(),
+                MlKem768,
+                0,
+                cups::Version::V1,
+            ),
+            Era::FnDsa => SakeCupsSuite::named::<_, _, Sha3_256>(
+                self.fn_dsa.clone(),
+                MlKem768,
+                1,
+                cups::Version::V1,
+            ),
+            Era::Rekeyed => SakeCupsSuite::named::<_, _, Sha3_256>(
+                self.rekeyed.clone(),
+                MlKem768,
+                1,
+                cups::Version::V1,
+            ),
+            Era::MlKem1024 => SakeCupsSuite::named::<_, _, Sha3_256>(
                 self.rekeyed.clone(),
                 MlKem1024,
                 2,
                 cups::Version::V1,
             ),
-        }
+            Era::WotsC => return Suite::WotsC(self.slh_dsa.clone()),
+        })
     }
 }
 
@@ -179,7 +191,9 @@ impl World {
             connections: Connections::default(),
             nodes: NODES.iter().map(|_| None).collect(),
             identities: network.peers().map(|peer| peer.identity.clone()).collect(),
-            provider: network.provider(&Keys::from_seed(OBSERVER), schedule.clone()),
+            provider: network
+                .schemes(&Keys::from_seed(OBSERVER))
+                .provider(schedule.clone()),
             schedule,
             runs: vec![0; NODES.len()],
             listening: vec![None; NODES.len()],
@@ -319,7 +333,7 @@ impl World {
     /// Stops the node at position `index` once it has entered `era`, and checks that it is
     /// still in the first epoch of it.
     async fn stop_in(&mut self, index: u64, era: Era) {
-        let epoch = self.plan.start(era).get();
+        let epoch = self.plan.start(era).unwrap().get();
         self.enter(&[index], epoch).await;
         let tip = self.tip(index);
         assert!(
@@ -372,7 +386,7 @@ impl World {
     /// Returns the first epoch in which a node that ran from genesis tracks no set of `era`, so
     /// it accepts no handshake under a suite of it.
     fn evicted(&self, era: Era) -> u64 {
-        (self.plan.start(era).get()..)
+        (self.plan.start(era).unwrap().get()..)
             .find(|&epoch| {
                 let tracked = self.plan.tracked(Epoch::new(epoch));
                 tracked.iter().all(|(_, named)| *named != era)
@@ -402,6 +416,7 @@ impl World {
                     | (Committee::MlDsa, Certificate::MlDsa(_))
                     | (Committee::FnDsa, Certificate::FnDsa(_))
                     | (Committee::Rekeyed, Certificate::Rekeyed(_))
+                    | (Committee::WotsC, Certificate::WotsC(_))
             ),
             "node {index} must store a certificate of {committee:?} for {payload:?} in {epoch}"
         );
@@ -696,7 +711,7 @@ fn upgrade(seed: u64) -> String {
         // Once the validators run ML-DSA on the coding marshal, start a node that has never
         // run. It syncs every block from genesis across both marshals.
         world
-            .enter(&validators, UPGRADE_PLAN.start(Era::MlDsa).get())
+            .enter(&validators, UPGRADE_PLAN.start(Era::MlDsa).unwrap().get())
             .await;
         world.launch(OBSERVER, Reach::Both).await;
 
@@ -746,7 +761,7 @@ fn upgrade(seed: u64) -> String {
             );
             assert_eq!(modes.len(), 2);
             for era in [Era::FnDsa, Era::Rekeyed, Era::MlKem1024] {
-                let epoch = UPGRADE_PLAN.start(era).get();
+                let epoch = UPGRADE_PLAN.start(era).unwrap().get();
                 world.coding_chain_continues(index, epoch).await;
             }
         }
@@ -865,7 +880,7 @@ fn rejoin(seed: u64, run: Rejoin) {
 
         // Stop the validator in its era and let the others enter theirs.
         world.stop_in(RESTARTED, behind).await;
-        world.enter(&others, plan.start(ahead).get()).await;
+        world.enter(&others, plan.start(ahead).unwrap().get()).await;
         if let Some(era) = retired {
             world.enter(&others, world.evicted(era)).await;
         }
@@ -928,17 +943,21 @@ fn restart(seed: u64, plan: Plan, era: Era, behind: Era) {
             world.launch(index, Reach::Both).await;
         }
         world.stop_in(OBSERVER, behind).await;
-        world.enter(&validators, plan.start(era).get()).await;
+        world
+            .enter(&validators, plan.start(era).unwrap().get())
+            .await;
 
         // Only the observer may initiate this connection. Even a dial to its old port
         // reserves the observer and can cause lookup to refuse the incoming handshake.
         world.stop(RESTARTED).await;
         world.launch(RESTARTED, Reach::DialsValidators).await;
-        world.wait_for_peer_sets(RESTARTED, plan.start(era)).await;
+        world
+            .wait_for_peer_sets(RESTARTED, plan.start(era).unwrap())
+            .await;
 
         // The certificates it stored before the restart still decode as the committee of
         // their epoch and verify under the keys of that committee.
-        let stored = world.first(plan.start(era).get());
+        let stored = world.first(plan.start(era).unwrap().get());
         let (committees, _) = world.check_finalizations(RESTARTED, stored).await;
         assert!(committees.contains(&Committee::FnDsa));
         assert!(committees.contains(&behind.committee()));

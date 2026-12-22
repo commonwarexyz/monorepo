@@ -1,12 +1,12 @@
 //! Observe the suites each node authenticates during a handshake.
 
 use crate::{
-    keys::{Entries, Handshake, Network, Suite},
+    keys::{Entries, Handshake, Network, SakeStream, SlhPublicKey, Suite, WotsStream},
     types::{Era, PublicKey},
 };
-use commonware_runtime::{Clock, Sink, Stream};
+use commonware_runtime::{Buf as _, Clock, Sink, Stream};
 use commonware_stream::{Admission, Upgrader};
-use commonware_utils::sync::Mutex;
+use commonware_utils::{TryFromIterator as _, ordered::BiMap, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -14,6 +14,9 @@ use std::{
     sync::Arc,
 };
 use tracing::info;
+
+mod stream;
+use stream::{Error, Receiver, SAKE, Sender, Tagged, WOTS_C};
 
 #[cfg(test)]
 mod traffic;
@@ -137,13 +140,35 @@ type Suites = BTreeMap<PublicKey, [(Suite, Era); Era::ALL.len()]>;
 #[derive(Clone)]
 pub struct Observed {
     inner: Handshake,
+    identities: Option<Arc<BiMap<PublicKey, SlhPublicKey>>>,
     suites: Arc<Suites>,
     connections: Connections,
 }
 
 impl Observed {
     /// Records handshakes completed by `inner` in `connections`.
+    ///
+    /// # Panics
+    ///
+    /// With WOTS+C enabled, each node must have a distinct SLH-DSA identity and the
+    /// local key must match the registered identity.
     pub fn new(inner: Handshake, network: &Network, connections: Connections) -> Self {
+        // Each authenticated SLH-DSA key names exactly one stable lookup peer.
+        let identities = network.plan.start(Era::WotsC).map(|_| {
+            let keys = BiMap::try_from_iter(
+                network
+                    .peers()
+                    .map(|peer| (peer.identity.name.clone(), peer.identity.slh_dsa.clone())),
+            )
+            .expect("every peer must have a distinct name and SLH-DSA key");
+            assert_eq!(
+                keys.get_value(&inner.sake.name()),
+                Some(&inner.wots_c.name())
+            );
+            Arc::new(keys)
+        });
+
+        // Translate authenticated suites back to the eras shown in the log.
         let entries = Entries::new(&inner);
         let suites = network
             .peers()
@@ -156,6 +181,7 @@ impl Observed {
             .collect();
         Self {
             inner,
+            identities,
             suites: Arc::new(suites),
             connections,
         }
@@ -184,7 +210,7 @@ impl Observed {
         suite: Suite,
         receiver: R,
     ) -> ObservedReceiver<R> {
-        let local = self.inner.name();
+        let local = self.inner.sake.name();
         let completed = Completed {
             own: Self::lookup_era(&self.suites, &local, own),
             era: Self::lookup_era(&self.suites, &peer, &suite),
@@ -200,20 +226,28 @@ impl Observed {
 }
 
 impl Upgrader for Observed {
-    const MAX_SIZE: u32 = <Handshake as Upgrader>::MAX_SIZE;
+    const MAX_SIZE: u32 = if SakeStream::MAX_SIZE < WotsStream::MAX_SIZE {
+        SakeStream::MAX_SIZE
+    } else {
+        WotsStream::MAX_SIZE
+    };
 
     type Name = PublicKey;
     type Suite = Suite;
-    type Error = <Handshake as Upgrader>::Error;
-    type Sender<I: Stream, O: Sink> = <Handshake as Upgrader>::Sender<I, O>;
-    type Receiver<I: Stream, O: Sink> = ObservedReceiver<<Handshake as Upgrader>::Receiver<I, O>>;
+    type Error = Error;
+    type Sender<I: Stream, O: Sink> = Sender<O>;
+    type Receiver<I: Stream, O: Sink> = ObservedReceiver<Receiver<I>>;
 
     fn name(&self) -> PublicKey {
-        self.inner.name()
+        self.inner.sake.name()
     }
 
     fn pairs(own: &Suite, peer: &Suite) -> bool {
-        <Handshake as Upgrader>::pairs(own, peer)
+        match (own, peer) {
+            (Suite::Sake(own), Suite::Sake(peer)) => SakeStream::pairs(own, peer),
+            (Suite::WotsC(_), Suite::WotsC(_)) => true,
+            _ => false,
+        }
     }
 
     async fn dial<C, I, O>(
@@ -232,20 +266,65 @@ impl Upgrader for Observed {
         I: Stream,
         O: Sink,
     {
-        let (own, sender, receiver) = self
-            .inner
-            .clone()
-            .dial(
-                context,
-                namespace,
-                max_message_size,
-                peer.clone(),
-                suite.clone(),
-                own,
-                stream,
-                sink,
-            )
-            .await?;
+        // Only networks scheduled to switch protocols need a selector.
+        let (own, sender, receiver) = match &suite {
+            Suite::Sake(remote) => {
+                let local = match own {
+                    Some(Suite::Sake(key)) => Some(key),
+                    Some(Suite::WotsC(_)) => return Err(Error::Rejected),
+                    None => None,
+                };
+                let sink = Tagged {
+                    sink,
+                    tag: self.identities.as_ref().map(|_| &[SAKE]),
+                };
+                let (own, tx, rx) = self
+                    .inner
+                    .sake
+                    .clone()
+                    .dial(
+                        context,
+                        namespace,
+                        max_message_size,
+                        peer.clone(),
+                        remote.clone(),
+                        local,
+                        stream,
+                        sink,
+                    )
+                    .await?;
+                (Suite::Sake(own), Sender::Cups(tx), Receiver::Cups(rx))
+            }
+            Suite::WotsC(key) => {
+                let identities = self.identities.as_ref().ok_or(Error::Rejected)?;
+                let local = Suite::WotsC(self.inner.wots_c.name());
+                if identities.get_value(&peer) != Some(key) || own.is_some_and(|own| own != local) {
+                    return Err(Error::Rejected);
+                }
+                let sink = Tagged {
+                    sink,
+                    tag: Some(&[WOTS_C]),
+                };
+                let ((), tx, rx) = self
+                    .inner
+                    .wots_c
+                    .clone()
+                    .dial(
+                        context,
+                        namespace,
+                        max_message_size,
+                        key.clone(),
+                        (),
+                        None,
+                        stream,
+                        sink,
+                    )
+                    .await?;
+                (local, Sender::WotsC(tx), Receiver::WotsC(rx, peer.clone()))
+            }
+        };
+
+        // Only a successful handshake establishes the peer's identity.
         let receiver = self.record(peer, Role::Dialer, &own, suite, receiver);
         Ok((own, sender, receiver))
     }
@@ -256,7 +335,7 @@ impl Upgrader for Observed {
         namespace: &[u8],
         max_message_size: u32,
         bouncer: B,
-        stream: I,
+        mut stream: I,
         sink: O,
     ) -> Result<
         (
@@ -275,11 +354,78 @@ impl Upgrader for Observed {
         B: FnOnce(PublicKey) -> F + Send,
         F: Future<Output = Admission<Suite>> + Send,
     {
-        let (peer, suite, own, sender, receiver) = self
-            .inner
-            .clone()
-            .listen(context, namespace, max_message_size, bouncer, stream, sink)
-            .await?;
+        // The selector only routes the call. The selected upgrader checks admission
+        // against the peer sets and authenticates both endpoints.
+        let protocol = if self.identities.is_some() {
+            stream.recv(1).await?.get_u8()
+        } else {
+            SAKE
+        };
+        let sink = Tagged { sink, tag: None };
+        let (peer, suite, own, sender, receiver) = match protocol {
+            SAKE => {
+                let admit = |peer| async move {
+                    let pairs =
+                        bouncer(peer)
+                            .await
+                            .pairs
+                            .into_iter()
+                            .filter_map(|pair| match pair {
+                                (Suite::Sake(peer), Some(Suite::Sake(own))) => {
+                                    Some((peer, Some(own)))
+                                }
+                                (Suite::Sake(peer), None) => Some((peer, None)),
+                                _ => None,
+                            });
+                    Admission::new(pairs.collect())
+                };
+                let (peer, remote, local, tx, rx) = self
+                    .inner
+                    .sake
+                    .clone()
+                    .listen(context, namespace, max_message_size, admit, stream, sink)
+                    .await?;
+                (
+                    peer,
+                    Suite::Sake(remote),
+                    Suite::Sake(local),
+                    Sender::Cups(tx),
+                    Receiver::Cups(rx),
+                )
+            }
+            WOTS_C => {
+                let identities = self.identities.as_ref().ok_or(Error::Rejected)?;
+                let local = Suite::WotsC(self.inner.wots_c.name());
+                let own = &local;
+                let admit = |key: SlhPublicKey| async move {
+                    let Some(peer) = identities.get_key(&key) else {
+                        return Admission::from(vec![]);
+                    };
+                    let remote = Suite::WotsC(key);
+                    let allowed = bouncer(peer.clone())
+                        .await
+                        .pairs
+                        .iter()
+                        .any(|(suite, local)| {
+                            suite == &remote
+                                && local.as_ref().is_none_or(|selected| selected == own)
+                        });
+                    Admission::from(if allowed { vec![()] } else { vec![] })
+                };
+                let (key, (), (), tx, rx) = self
+                    .inner
+                    .wots_c
+                    .clone()
+                    .listen(context, namespace, max_message_size, admit, stream, sink)
+                    .await?;
+                let peer = identities.get_key(&key).ok_or(Error::Rejected)?.clone();
+                let rx = Receiver::WotsC(rx, peer.clone());
+                (peer, Suite::WotsC(key), local, Sender::WotsC(tx), rx)
+            }
+            _ => return Err(Error::Rejected),
+        };
+
+        // A handshake can complete before lookup installs the connection.
         let receiver = self.record(peer.clone(), Role::Listener, &own, suite.clone(), receiver);
         Ok((peer, suite, own, sender, receiver))
     }

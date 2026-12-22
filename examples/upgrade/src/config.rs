@@ -1,7 +1,8 @@
 //! The upgrade plan and shared parameters.
 //!
 //! ML-DSA-65 and then FN-DSA-512 authenticate handshakes and sign consensus certificates. The
-//! post-quantum eras exchange keys with ML-KEM-768, and the last one with ML-KEM-1024.
+//! key exchange moves from ML-KEM-768 to ML-KEM-1024. An optional last upgrade uses
+//! SLH-DSA identities and WOTS+C for both streams and consensus votes.
 //!
 //! ```text
 //!   Plan::era(epoch) --> Era::committee --> engine's certificate scheme
@@ -84,9 +85,9 @@ pub const MAILBOX_SIZE: NonZeroUsize = NZUsize!(128);
 
 /// Number of peer sets a node tracks.
 ///
-/// A set is evicted once this many newer sets are tracked. Epochs before `D` register two sets
-/// each and epochs from `D` on register one ([Plan::peer_sets]). A node accepts the suite of an
-/// era until it evicts the last set that names it. With `A = 2`, `B = 6`, `C = 10`, and `D = 14`:
+/// A node accepts a suite until it evicts the last set that names it. Each epoch
+/// registers two sets until the last upgrade and one thereafter ([Plan::peer_sets]).
+/// These are the eviction epochs with the default schedule.
 ///
 /// ```text
 ///   suite of    last set     evicted on entering epoch
@@ -138,14 +139,13 @@ pub fn supports_validators(validators: u16) -> bool {
 /// When the network changes its cryptography. Every node must hold the same plan.
 ///
 /// ```text
-///   epochs    0 .. A-1    A .. B-1   B .. C-1   C .. D-1   D ..
-///   era       Classical   MlDsa      FnDsa      Rekeyed    MlKem1024
-///   marshal   standard    coding     coding     coding     coding
+///   epochs    0 .. A-1    A .. B-1   B .. C-1   C .. D-1   D ..        E .. (optional)
+///   era       Classical   MlDsa      FnDsa      Rekeyed    MlKem1024   WotsC
+///   marshal   standard    coding     coding     coding     coding      coding
 /// ```
 ///
 /// The first epochs strictly increase, so each upgrade moves to the era the peer sets of the
-/// epochs before it already name ([Plan::peer_sets]). Only [Plan::new] builds a plan, so every
-/// plan has passed its checks.
+/// epochs before it already name ([Plan::peer_sets]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// Number of heights in an epoch. It exceeds one.
@@ -162,6 +162,9 @@ pub struct Plan {
 
     /// First epoch of [Era::MlKem1024] (`D`).
     ml_kem_1024_epoch: Epoch,
+
+    /// First epoch of [Era::WotsC] (`E`) and the run id that separates signing trees.
+    wots_c: Option<(Epoch, u64)>,
 }
 
 impl Plan {
@@ -187,7 +190,27 @@ impl Plan {
             fn_dsa_epoch: Epoch::new(b),
             rekeyed_epoch: Epoch::new(c),
             ml_kem_1024_epoch: Epoch::new(d),
+            wots_c: None,
         }
+    }
+
+    /// Starts WOTS+C streams and votes at `epoch`. Reuse `run` on restart and choose
+    /// a fresh value for each new network so no two runs spend the same keys.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `epoch` does not follow the ML-KEM-1024 upgrade.
+    pub const fn with_wots_c(mut self, epoch: u64, run: u64) -> Self {
+        assert!(
+            epoch > self.ml_kem_1024_epoch.get(),
+            "WOTS+C must follow ML-KEM-1024"
+        );
+        self.wots_c = Some((Epoch::new(epoch), run));
+        self
+    }
+
+    pub(crate) fn wots_c_run(&self) -> Option<u64> {
+        self.wots_c.map(|(_, run)| run)
     }
 
     /// Returns the number of heights in an epoch.
@@ -200,15 +223,21 @@ impl Plan {
         FixedEpocher::new(self.epoch_length)
     }
 
-    /// Returns the first epoch of `era`.
-    pub const fn start(&self, era: Era) -> Epoch {
-        match era {
+    /// Returns the first epoch of `era`, or `None` if the plan omits it.
+    pub const fn start(&self, era: Era) -> Option<Epoch> {
+        Some(match era {
             Era::Classical => Epoch::zero(),
             Era::MlDsa => self.ml_dsa_epoch,
             Era::FnDsa => self.fn_dsa_epoch,
             Era::Rekeyed => self.rekeyed_epoch,
             Era::MlKem1024 => self.ml_kem_1024_epoch,
-        }
+            Era::WotsC => {
+                return match self.wots_c {
+                    Some((epoch, _)) => Some(epoch),
+                    None => None,
+                };
+            }
+        })
     }
 
     /// Returns the era `epoch` belongs to.
@@ -222,6 +251,10 @@ impl Plan {
             Era::FnDsa
         } else if epoch < self.ml_kem_1024_epoch.get() {
             Era::Rekeyed
+        } else if let Some((start, _)) = self.wots_c
+            && epoch >= start.get()
+        {
+            Era::WotsC
         } else {
             Era::MlKem1024
         }
@@ -235,7 +268,7 @@ impl Plan {
     /// Returns the peer sets a node registers when it enters `epoch`, as the id of each set and
     /// the era of the suites it names, in the order to register them.
     ///
-    /// An epoch before `D` registers the set of the next era first and the set of its own era
+    /// An epoch before the last upgrade registers the next era first and its own era
     /// on top. Lookup dials a peer under the suite of its newest set first, and accepts a peer
     /// it has no link to under the suite of any tracked set:
     ///
@@ -244,7 +277,8 @@ impl Plan {
     ///   A <= e < B   set 2e: FnDsa       set 2e + 1: MlDsa       dials MlDsa
     ///   B <= e < C   set 2e: Rekeyed     set 2e + 1: FnDsa       dials FnDsa
     ///   C <= e < D   set 2e: MlKem1024   set 2e + 1: Rekeyed     dials Rekeyed
-    ///   e >= D       set 2e: MlKem1024   -                       dials MlKem1024
+    ///   D <= e < E   set 2e: WotsC       set 2e + 1: MlKem1024   dials MlKem1024
+    ///   last era     set 2e: current     -                       dials current
     /// ```
     pub fn peer_sets(&self, epoch: Epoch) -> Vec<(u64, Era)> {
         let first = epoch
@@ -252,10 +286,12 @@ impl Plan {
             .checked_mul(2)
             .expect("peer set id must fit in u64");
         let era = self.era(epoch);
-        era.next().map_or_else(
-            || vec![(first, era)],
-            |next| vec![(first, next), (first + 1, era)],
-        )
+        era.next()
+            .filter(|next| self.start(*next).is_some())
+            .map_or_else(
+                || vec![(first, era)],
+                |next| vec![(first, next), (first + 1, era)],
+            )
     }
 
     /// Returns the peer sets a node that ran from genesis tracks once it has entered `epoch`,
@@ -311,9 +347,25 @@ mod tests {
             assert_eq!(PLAN.era(Epoch::new(epoch)), era);
             assert_eq!(PLAN.dissemination(Epoch::new(epoch)), dissemination);
         }
+        assert_eq!(PLAN.start(Era::WotsC), None);
+        assert_eq!(PLAN.peer_sets(Epoch::new(9)), [(18, Era::MlKem1024)]);
+
+        // Admit the new keys one era ahead, then prefer them at the scheduled epoch.
+        let plan = PLAN.with_wots_c(11, 7);
+        assert_eq!(
+            plan.peer_sets(Epoch::new(10)),
+            [(20, Era::WotsC), (21, Era::MlKem1024)]
+        );
+        assert_eq!(plan.peer_sets(Epoch::new(11)), [(22, Era::WotsC)]);
         for era in Era::ALL {
-            assert_eq!(PLAN.era(PLAN.start(era)), era);
+            assert_eq!(plan.era(plan.start(era).unwrap()), era);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "WOTS+C must follow ML-KEM-1024")]
+    fn wots_c_must_follow_ml_kem_1024() {
+        let _ = PLAN.with_wots_c(9, 7);
     }
 
     /// Checks that a plan rejects an epoch of one height.
@@ -334,17 +386,18 @@ mod tests {
     /// last era names the next era first, and that every epoch ends on its own era.
     #[test]
     fn peer_sets_increase_and_end_on_the_era() {
+        let plan = PLAN.with_wots_c(11, 7);
         let mut last = None;
         for epoch in (0..12).map(Epoch::new) {
-            let era = PLAN.era(epoch);
-            let sets = PLAN.peer_sets(epoch);
+            let era = plan.era(epoch);
+            let sets = plan.peer_sets(epoch);
             for (id, _) in &sets {
                 assert!(last < Some(*id));
                 last = Some(*id);
             }
             assert_eq!(sets[0].1, era.next().unwrap_or(era));
             assert_eq!(sets.last().unwrap().1, era);
-            assert_eq!(sets.len(), if era == Era::MlKem1024 { 1 } else { 2 });
+            assert_eq!(sets.len(), if era == Era::WotsC { 1 } else { 2 });
         }
     }
 
@@ -367,7 +420,7 @@ mod tests {
     fn evictions(plan: Plan) -> [u64; 4] {
         let eras = [Era::Classical, Era::MlDsa, Era::FnDsa, Era::Rekeyed];
         eras.map(|era| {
-            (plan.start(era).get()..)
+            (plan.start(era).unwrap().get()..)
                 .find(|&epoch| {
                     run_through(plan, epoch)
                         .iter()
@@ -403,6 +456,7 @@ mod tests {
     fn restart_registers_the_tracked_window() {
         for plan in [
             PLAN,
+            PLAN.with_wots_c(11, 7),
             Plan::new(NZU64!(40), [2, 6, 10, 14]),
             Plan::new(NZU64!(5), [1, 2, 3, 4]),
         ] {
