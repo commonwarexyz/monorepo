@@ -18,17 +18,20 @@
 //! newest half and the new task to the global queue, or only the new task
 //! while another worker is stealing from it. Before parking, a worker can
 //! steal half of another worker's queued tasks, rounded down. It takes a task
-//! queued alone only if that task was just spawned there, so a woken task
-//! queued alone behind a long poll waits for it. A push that sees only one
-//! task queued does not wake a parked peer.
+//! queued alone if a spawn or an in-poll wake marked it. The in-poll wake also
+//! tries to wake a parked peer, so the task can run while the waking poll
+//! continues. A lone spawn is available to peers already looking for work.
 //!
 //! A poll should not hold its worker with long CPU work, which belongs on a
 //! strategy that offloads it, through
 //! [`Strategy::spawn`](commonware_parallel::Strategy::spawn), or on a
 //! dedicated task ([`crate::Spawner::dedicated`]), awaiting its result.
 //! `Strategy::spawn` can run the work inline instead, as `Sequential` and a
-//! single-threaded Rayon pool do. A task queued behind a longer poll can wait
-//! for it, since no worker steals a woken task queued alone.
+//! single-threaded Rayon pool do. A lone unmarked runnable can still wait
+//! behind a longer poll. Callback wakes and self-requeues are unmarked, as are
+//! the runnables a steal moves, a share taken from the global queue, and the
+//! half an overflow leaves in the run queue. For example, a peer that steals
+//! two runnables can leave the second waiting alone while it polls the first.
 //!
 //! Each dedicated task runs as the root of a dedicated worker, on a thread with
 //! an io_uring ring of its own. Blocking tasks run on up to

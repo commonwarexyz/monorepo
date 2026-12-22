@@ -276,7 +276,7 @@ impl Queues {
     /// `index`'s empty run queue, with `start` inside the pool. A pending claim
     /// can leave insufficient room even in an empty destination.
     ///
-    /// A lone runnable is taken only if a spawn queued it.
+    /// A lone runnable is taken only if its push marked it.
     #[inline]
     pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
         let workers = self.locals.len();
