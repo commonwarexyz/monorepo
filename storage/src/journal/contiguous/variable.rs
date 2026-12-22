@@ -1333,6 +1333,27 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
         }
         Ok(items)
     }
+
+    /// Read `position` from storage, for callers that already missed the page cache. `offset` is
+    /// the frame's offset, if the caller found it in the offsets journal without I/O.
+    ///
+    /// The future is boxed for the same reason as the fixed journal's `read_miss`.
+    #[boxed]
+    async fn read_miss(&self, position: u64, offset: Option<u64>) -> Result<V, Error> {
+        let _timer = self.metrics.read_timer();
+        let offset = match offset {
+            Some(offset) => offset,
+            None => self.offsets.read_miss(position).await?,
+        };
+        let blob = self
+            .data
+            .get(position_to_blob(position, self.items_per_blob.get()))
+            .expect("position in bounds maps to a retained blob");
+        self.metrics.cache_misses.inc();
+        let item = self.read_at_offset(&blob, offset).await?;
+        self.metrics.items_read.inc();
+        Ok(item)
+    }
 }
 
 impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
@@ -1372,19 +1393,7 @@ impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
             return Ok(item);
         }
 
-        let _timer = self.metrics.read_timer();
-        let offset = match cached_offset {
-            Some(offset) => offset,
-            None => self.offsets.read_miss(position).await?,
-        };
-        let blob = self
-            .data
-            .get(position_to_blob(position, self.items_per_blob.get()))
-            .expect("position in bounds maps to a retained blob");
-        self.metrics.cache_misses.inc();
-        let item = self.read_at_offset(&blob, offset).await?;
-        self.metrics.items_read.inc();
-        Ok(item)
+        self.read_miss(position, cached_offset).await
     }
 
     async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {

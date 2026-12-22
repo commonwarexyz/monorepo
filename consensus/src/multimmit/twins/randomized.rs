@@ -25,7 +25,7 @@ use commonware_actor::Feedback;
 use commonware_codec::Encode as _;
 use commonware_cryptography::Hasher as _;
 use commonware_p2p::Sender as _;
-use commonware_utils::{TestRng, test_rng};
+use commonware_utils::{NZU32, TestRng, test_rng};
 use std::{
     collections::{BTreeSet, VecDeque},
     time::SystemTime,
@@ -1185,7 +1185,7 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
     } else {
         PARTICIPANTS
     };
-    let faults = usize::from(schedule.byte() % N5f1::max_faults(participants) as u8) + 1;
+    let faults = usize::from(schedule.byte() % N5f1::max_faults(NZU32!(participants)) as u8) + 1;
     let mut placement = (0..participants as usize).collect::<Vec<_>>();
     schedule.shuffle(&mut placement);
     let byzantine = placement[..faults].to_vec();

@@ -614,7 +614,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .leader(View::new(view.get().checked_add(1)?));
         if certificates.is_empty()
             || recipient == me
-            || !forwards_at(view, me, self.profile.codec().participants())
+            || !forwards_at(view, me, self.profile.codec())
         {
             return None;
         }
