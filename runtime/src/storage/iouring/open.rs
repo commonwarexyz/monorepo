@@ -23,7 +23,7 @@
 //! This module imports nothing from `crate::iouring`, so the engine's requests use it without the
 //! engine and the storage adapter importing each other.
 
-use super::Pool;
+use super::{Pool, pool::Reclaim};
 use crate::{
     Error,
     storage::{
@@ -47,10 +47,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(test)]
+use std::{sync::mpsc, time::Duration};
 
 /// Declaration order closes the direct descriptor first, then the buffered
 /// file, and finally releases the storage directory hold inside [Held].
-struct Files {
+pub(super) struct Files {
+    /// Dropped first so tests can pause the close with both descriptors live.
+    #[cfg(test)]
+    pause: Option<Mutex<SlowClose>>,
     /// The `O_DIRECT` descriptor on `file`'s inode, memoized by [open_direct]. Empty until an open
     /// succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this open.
     direct: OnceCell<Option<File>>,
@@ -59,8 +64,10 @@ struct Files {
 }
 
 impl Files {
-    const fn new(file: File, hold: Arc<Hold>) -> Self {
+    pub(super) const fn new(file: File, hold: Arc<Hold>) -> Self {
         Self {
+            #[cfg(test)]
+            pause: None,
             direct: OnceCell::new(),
             file: Held::new(file, hold),
         }
@@ -112,20 +119,21 @@ impl Drop for Shared {
         }
 
         // A partition removal may already have unlinked a still-registered file.
-        self.pool.close(self.files.take());
+        self.pool
+            .close(self.files.take().expect("files present until drop"));
     }
 }
 
 impl Shared {
-    /// Construct an open backed by a namespace generation.
-    pub(super) fn new(
+    /// Register an open and return any queued close for the opening worker.
+    pub(super) fn open(
         file: File,
         hold: Arc<Hold>,
         generation: &Generation,
         pool: Arc<Pool>,
-    ) -> Arc<Self> {
-        pool.opened();
-        Arc::new(Self {
+    ) -> (Arc<Self>, Option<Reclaim<Files>>) {
+        let reclaim = pool.opened();
+        let shared = Arc::new(Self {
             files: Some(Files::new(file, hold)),
             opening: Mutex::default(),
             pool,
@@ -135,7 +143,9 @@ impl Shared {
             key: generation.key.clone(),
             promise: OnceLock::new(),
             dont_cache_supported: AtomicBool::new(true),
-        })
+        });
+
+        (shared, reclaim)
     }
 
     /// Both descriptors remain available until the last request releases this open.
@@ -382,12 +392,35 @@ impl Deref for Shared {
     }
 }
 
+/// Pause a test close before either descriptor is released.
+#[cfg(test)]
+struct SlowClose(mpsc::Sender<()>, mpsc::Receiver<()>);
+
+#[cfg(test)]
+impl Drop for SlowClose {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+        let _ = self.1.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+#[cfg(test)]
+impl Files {
+    /// Signal when this close starts and wait for the test to release it.
+    pub(super) fn pause_close(&mut self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        self.pause = Some(Mutex::new(SlowClose(entered, wait)));
+        (started, release)
+    }
+}
+
 #[cfg(test)]
 impl Shared {
     /// Retain a file and directory hold for requests issued outside any open.
     pub(crate) fn detached(file: File, hold: Arc<Hold>) -> Arc<Self> {
         let pool = Pool::new();
-        pool.opened();
+        assert!(pool.opened().is_none());
 
         Arc::new(Self {
             files: Some(Files::new(file, hold)),

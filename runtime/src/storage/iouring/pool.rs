@@ -16,6 +16,7 @@
 //! worker stays to close them. Workers own only the [`Queue`], so they
 //! cannot keep the [`Pool`] alive while waiting for work.
 
+use super::open::Files;
 use crate::Error;
 use commonware_utils::{
     bitmap::BitMap,
@@ -26,6 +27,7 @@ use commonware_utils::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::VecDeque,
+    fs::File,
     io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::Arc,
@@ -36,8 +38,15 @@ use std::{
 /// Maximum number of workers taking closes from the background queue.
 const CLOSE_LIMIT: usize = 2;
 
-/// One synchronous filesystem operation or file close.
-pub(super) type Job = Box<dyn FnOnce() + Send>;
+/// A synchronous filesystem operation submitted to the pool.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Work selected for a storage worker. Only background closes count
+/// against the close limit.
+enum Work {
+    Job(Job),
+    Close(Files),
+}
 
 /// Schedules filesystem jobs and file closes for one storage instance.
 /// The same lock protects queued and running closes so a worker out of
@@ -62,17 +71,28 @@ struct Queue {
     fail_growth: AtomicBool,
 }
 
-/// Counts a foreground close until its descriptors drop. Workers short of
-/// descriptors may wait for it, so the close must finish without waiting
-/// for a directory turn or another job.
-pub(super) struct ReclaimGuard(Arc<Queue>);
+/// A file or set of descriptors to close on the current worker. Field order
+/// ensures the descriptors close before the guard wakes waiting openers.
+/// A worker short of descriptors may wait for this close while holding the
+/// directory turn, so drop it before waiting for a turn or another job.
+#[must_use]
+pub(super) struct Reclaim<T> {
+    _files: T,
+    _guard: ReclaimGuard,
+}
 
-impl ReclaimGuard {
-    fn new(queue: &Arc<Queue>, state: &mut State) -> Self {
+impl<T> Reclaim<T> {
+    fn new(files: T, queue: &Arc<Queue>, state: &mut State) -> Self {
         state.reclaiming += 1;
-        Self(queue.clone())
+        Self {
+            _files: files,
+            _guard: ReclaimGuard(queue.clone()),
+        }
     }
 }
+
+/// Counts a foreground close until its descriptors have been released.
+struct ReclaimGuard(Arc<Queue>);
 
 impl Drop for ReclaimGuard {
     fn drop(&mut self) {
@@ -87,7 +107,7 @@ struct State {
     /// Foreground jobs in the order they became runnable.
     jobs: VecDeque<Job>,
     /// Deferred closes. Background workers take the oldest, helpers the newest.
-    closes: VecDeque<Job>,
+    closes: VecDeque<Files>,
     /// Background closes counting against [`Queue::close_limit`].
     closing: usize,
     /// Foreground closes tracked by [`ReclaimGuard`], outside the background limit.
@@ -139,21 +159,21 @@ impl State {
         self.jobs.len() + self.closes.len().min(close_limit - self.closing)
     }
 
-    /// Choose a job and whether it counts against the close limit.
-    fn next(&mut self, close_limit: usize) -> Option<(Job, bool)> {
+    /// Alternate between ready jobs and closes while background slots are free.
+    fn next(&mut self, close_limit: usize) -> Option<Work> {
         if self.closing < close_limit
             && (self.prefer_close || self.jobs.is_empty())
             && let Some(close) = self.closes.pop_front()
         {
             self.closing += 1;
             self.prefer_close = false;
-            return Some((close, true));
+            return Some(Work::Close(close));
         }
 
         // Give a queued close the next opportunity after each foreground job.
         let job = self.jobs.pop_front()?;
         self.prefer_close = true;
-        Some((job, false))
+        Some(Work::Job(job))
     }
 
     /// Let every idle worker recheck the shutdown condition.
@@ -225,7 +245,7 @@ impl Pool {
     /// Submit `f` through [Self::submit] on the first poll and await its result.
     /// Dropping the future leaves an accepted job in the pool. If `f` panics,
     /// the caller awaiting the result resumes the panic.
-    pub(super) async fn run<T: Send + 'static>(
+    pub(super) async fn submit_and_wait<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
@@ -282,24 +302,27 @@ impl Pool {
         Ok(())
     }
 
-    /// Claim the newest queued close for the opening worker, or return `None`
-    /// if the available background slots cover the backlog. Run the close
-    /// after releasing the directory turn and keep the guard until it finishes.
-    pub(super) fn take_close(&self) -> Option<(Job, ReclaimGuard)> {
+    /// Register an open and keep the resident worker alive for its final close.
+    /// If the background workers cannot take all queued closes, return one
+    /// for the opener to drop after releasing its directory turn.
+    #[must_use = "drop the returned files after releasing the directory turn"]
+    pub(super) fn opened(&self) -> Option<Reclaim<Files>> {
         let mut state = self.0.state.lock();
+        state.files += 1;
+
         if state.closes.len() <= self.0.close_limit - state.closing {
             return None;
         }
 
-        let job = state.closes.pop_back()?;
-        Some((job, ReclaimGuard::new(&self.0, &mut state)))
+        // Leave the oldest closes to the background workers.
+        let files = state.closes.pop_back()?;
+        Some(Reclaim::new(files, &self.0, &mut state))
     }
 
-    /// Register a close that this worker will perform after a removal. Acquire
-    /// the guard before releasing the turn so the next job can wait for the
-    /// descriptor. Drop it only after closing the file.
-    pub(super) fn reclaiming(&self) -> ReclaimGuard {
-        ReclaimGuard::new(&self.0, &mut self.0.state.lock())
+    /// Track an unlinked file until this worker closes it. Register it before
+    /// releasing the directory turn so the next job can wait for the descriptor.
+    pub(super) fn track_close(&self, file: File) -> Reclaim<File> {
+        Reclaim::new(file, &self.0, &mut self.0.state.lock())
     }
 
     /// Run `open` on the current worker. On `EMFILE` or `ENFILE`, close a queued
@@ -307,7 +330,7 @@ impl Pool {
     /// retry per close outstanding at the first failure, or one if none remain.
     ///
     /// The operation must be safe to repeat after partial progress and must
-    /// report sync failures separately. A worker holding a [`ReclaimGuard`]
+    /// report sync failures separately. A worker holding a [`Reclaim`]
     /// could wait for its own close here.
     pub(super) fn retry_open<T>(
         &self,
@@ -341,11 +364,11 @@ impl Pool {
             .min(state.closes.len() + running)
             .saturating_sub(1);
 
-        if let Some(close) = state.closes.pop_back() {
+        if let Some(files) = state.closes.pop_back() {
             // Even the only worker can reclaim a queued descriptor.
-            let _guard = ReclaimGuard::new(&self.0, &mut state);
+            let close = Reclaim::new(files, &self.0, &mut state);
             drop(state);
-            close();
+            drop(close);
         } else if running != 0 {
             // Only a completed close notifies this condition variable, and
             // parking_lot has no spurious wakes. The running count need not
@@ -356,19 +379,12 @@ impl Pool {
         remaining
     }
 
-    /// Register an open before its job finishes. Each registration keeps the
-    /// resident worker alive until [Self::close] queues the files for closing.
-    pub(super) fn opened(&self) {
-        self.0.state.lock().files += 1;
-    }
-
-    /// Retire one registered open and queue its files for closing, even after
-    /// shutdown. A worker short of descriptors can drop `files` itself, so the
-    /// destructor must never wait for a directory turn or another pool job.
-    pub(super) fn close(&self, files: impl Send + 'static) {
+    /// Retire a registered open and queue its descriptors for closing. The
+    /// last reference can drop on any thread, even after shutdown.
+    pub(super) fn close(&self, files: Files) {
         let mut state = self.0.state.lock();
         state.files -= 1;
-        state.closes.push_back(Box::new(move || drop(files)));
+        state.closes.push_back(files);
 
         // One pickup starts the chain for the whole burst. Each worker
         // checks for more work before it enters a blocking call.
@@ -481,9 +497,9 @@ impl Queue {
 
         loop {
             let idle = Instant::now();
-            let (job, closing) = loop {
-                if let Some(job) = state.next(self.close_limit) {
-                    break job;
+            let work = loop {
+                if let Some(work) = state.next(self.close_limit) {
+                    break work;
                 }
 
                 // Keep the last available worker while peers are busy.
@@ -526,7 +542,11 @@ impl Queue {
 
             // A result receiver can run arbitrary wake code. Never lose a
             // worker or its slot to an observer's panic.
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(job)) {
+            let closing = matches!(work, Work::Close(_));
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| match work {
+                Work::Job(job) => job(),
+                Work::Close(files) => drop(files),
+            })) {
                 mem::forget(panic);
             }
 
@@ -550,7 +570,11 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use crate::storage::{hold::Hold, iouring::tests::create_test_directory};
+    use std::{
+        fs,
+        sync::{Weak, mpsc},
+    };
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -558,6 +582,15 @@ mod tests {
         /// A small pool for opens constructed directly by tests.
         pub(crate) fn new() -> Arc<Self> {
             Self::start(2, TIMEOUT)
+        }
+
+        /// Queue a file that pauses its worker before closing the descriptor.
+        pub(crate) fn pause_close(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (mut files, _) = test_files();
+            let gate = files.pause_close();
+            assert!(self.opened().is_none());
+            self.close(files);
+            gate
         }
 
         /// Occupy a worker until the test releases it.
@@ -573,6 +606,17 @@ mod tests {
             receive.await.unwrap();
             release
         }
+    }
+
+    /// Give each close a distinct directory hold so tests can observe its release.
+    fn test_files() -> (Files, Weak<Hold>) {
+        let directory = create_test_directory();
+        let hold = Hold::acquire(&directory).unwrap();
+        fs::remove_dir_all(directory).unwrap();
+
+        let observer = Arc::downgrade(&hold);
+        let files = Files::new(File::open("/dev/null").unwrap(), hold);
+        (files, observer)
     }
 
     /// Descriptor exhaustion can reclaim queued files even with one worker.
@@ -591,10 +635,10 @@ mod tests {
         let pool = Pool::start(1, TIMEOUT);
         let release = futures::executor::block_on(pool.pause());
         let queue = || {
-            let (send, receive) = mpsc::channel::<()>();
-            pool.opened();
-            pool.close(send);
-            receive
+            let (files, hold) = test_files();
+            assert!(pool.opened().is_none());
+            pool.close(files);
+            hold
         };
         let mut closed = (0..files).map(|_| queue()).collect::<Vec<_>>();
 
@@ -606,9 +650,9 @@ mod tests {
             // A competitor takes each freed descriptor and immediately
             // queues its own close. The opener must still return.
             if attempts > 1
-                && let Some(file) = closed.pop()
+                && let Some(hold) = closed.pop()
             {
-                assert_eq!(file.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+                assert!(hold.upgrade().is_none());
                 closed.push(queue());
             }
 
@@ -627,44 +671,33 @@ mod tests {
     #[case::background(false)]
     #[case::removal(true)]
     fn test_descriptor_pressure_during_close(#[case] removal: bool) {
-        struct Closing {
-            entered: mpsc::Sender<()>,
-            wait: mpsc::Receiver<()>,
-            _file: mpsc::Sender<()>,
-        }
-
-        impl Drop for Closing {
-            fn drop(&mut self) {
-                self.entered.send(()).unwrap();
-                self.wait.recv_timeout(TIMEOUT).unwrap();
-            }
-        }
-
-        // The last sender represents a descriptor owned by the running close.
         let pool = Pool::start(2, TIMEOUT);
-        let (entered, started) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        let (file, closed) = mpsc::channel();
-        let close = Closing {
-            entered,
-            wait,
-            _file: file,
-        };
 
-        // Both a removal and the background queue can own the final close.
-        if removal {
+        // A removal keeps its own descriptor. A background worker picks
+        // up the file and directory hold from the queue.
+        let (started, release, hold) = if removal {
+            let (entered, started) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
             let worker = pool.clone();
             pool.submit(move || {
-                let _guard = worker.reclaiming();
+                let close = worker.track_close(File::open("/dev/null").unwrap());
+                entered.send(()).unwrap();
+                wait.recv_timeout(TIMEOUT).unwrap();
                 drop(close);
             })
             .unwrap();
+
+            (started, release, None)
         } else {
-            pool.opened();
-            pool.close(close);
-        }
+            let (mut files, hold) = test_files();
+            let (started, release) = files.pause_close();
+            assert!(pool.opened().is_none());
+            pool.close(files);
+            (started, release, Some(hold))
+        };
 
         started.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(pool.0.state.lock().reclaiming, usize::from(removal));
 
         // Model the first failed allocation. The close can finish on
         // either side of the opener acquiring the pool lock.
@@ -676,13 +709,52 @@ mod tests {
                 return Err(io::Error::from_raw_os_error(libc::EMFILE).into());
             }
 
-            assert_eq!(closed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            if let Some(hold) = &hold {
+                assert!(hold.upgrade().is_none());
+            }
+            assert_eq!(pool.0.state.lock().reclaiming, 0);
             Ok(())
         });
 
         result.unwrap();
         assert_eq!(attempts, 2);
         pool.shutdown();
+    }
+
+    /// A successful open takes only the excess close and keeps it visible
+    /// to workers short of descriptors until the file actually closes.
+    #[test]
+    fn test_opened_tracks_close_until_file_drops() {
+        let pool = Pool::start(1, TIMEOUT);
+        let resume = futures::executor::block_on(pool.pause());
+
+        // One queued file fits in the background slot. The second creates
+        // a backlog, so the third open must pick up the newer file.
+        let (first, older) = test_files();
+        let (mut second, newer) = test_files();
+        let (started, release) = second.pause_close();
+        assert!(pool.opened().is_none());
+        pool.close(first);
+        assert!(pool.opened().is_none());
+        pool.close(second);
+
+        let close = pool.opened().unwrap();
+        let worker = thread::spawn(move || drop(close));
+        started.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(pool.0.state.lock().reclaiming, 1);
+        assert!(newer.upgrade().is_some());
+
+        // The foreground credit must be returned after the descriptors.
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(newer.upgrade().is_none());
+        assert!(older.upgrade().is_some());
+        assert_eq!(pool.0.state.lock().reclaiming, 0);
+
+        pool.close(test_files().0);
+        resume.send(()).unwrap();
+        pool.shutdown();
+        assert!(older.upgrade().is_none());
     }
 
     /// A failed start must return its slot. The resident can pick up
@@ -773,44 +845,27 @@ mod tests {
     /// still gets its turn after capacity becomes available.
     #[test]
     fn test_reclamation_leaves_room_for_the_directory() {
-        struct Close(usize, mpsc::Sender<usize>, mpsc::Receiver<()>);
-
-        impl Drop for Close {
-            fn drop(&mut self) {
-                self.1.send(self.0).unwrap();
-                self.2.recv_timeout(TIMEOUT).unwrap();
-            }
-        }
-
         // Fill the two background slots and queue a third close.
         let pool = Pool::start(3, TIMEOUT);
-        let (send, receive) = mpsc::channel();
-        let mut gates = Vec::new();
-
-        for i in 0..3 {
-            let (release, wait) = mpsc::channel();
-            gates.push(release);
-            pool.opened();
-            pool.close(Close(i, send.clone(), wait));
-        }
+        let (first, release_first) = pool.pause_close();
+        let (second, release_second) = pool.pause_close();
+        let (third, release_third) = pool.pause_close();
+        first.recv_timeout(TIMEOUT).unwrap();
+        second.recv_timeout(TIMEOUT).unwrap();
 
         // Both reclaimers are gated. The third close must wait even
         // though another worker can run a directory operation.
-        let mut running = [
-            receive.recv_timeout(TIMEOUT).unwrap(),
-            receive.recv_timeout(TIMEOUT).unwrap(),
-        ];
-        running.sort_unstable();
-        assert_eq!(running, [0, 1]);
-        pool.submit_ordered(move |_| send.send(3).unwrap()).unwrap();
-        assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 3);
+        let (send, receive) = mpsc::channel();
+        pool.submit_ordered(move |_| send.send(()).unwrap())
+            .unwrap();
+        receive.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(third.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         // Release one close. Its successor can now use the returned slot.
-        gates[0].send(()).unwrap();
-        assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 2);
-        for gate in &gates[1..] {
-            gate.send(()).unwrap();
-        }
+        release_first.send(()).unwrap();
+        third.recv_timeout(TIMEOUT).unwrap();
+        release_second.send(()).unwrap();
+        release_third.send(()).unwrap();
         pool.shutdown();
     }
 
@@ -822,18 +877,18 @@ mod tests {
         let mut state = State::default();
         for _ in 0..3 {
             state.jobs.push_back(Box::new(|| {}));
-            state.closes.push_back(Box::new(|| {}));
+            state.closes.push_back(test_files().0);
         }
 
         for expected in [false, true, false, true, false] {
-            let (_, close) = state.next(2).unwrap();
-            assert_eq!(close, expected);
+            let work = state.next(2).unwrap();
+            assert_eq!(matches!(work, Work::Close(_)), expected);
         }
 
         // The last close waits for a slot even though no other job is ready.
         assert!(state.next(2).is_none());
         state.closing -= 1;
-        assert!(state.next(2).unwrap().1);
+        assert!(matches!(state.next(2), Some(Work::Close(_))));
     }
 
     /// Seal admission while the first job holds its turn. The second
@@ -853,13 +908,14 @@ mod tests {
         .unwrap();
         receive.recv_timeout(TIMEOUT).unwrap();
 
-        // The second job hands its sender to the close queue. The channel
-        // disconnects only when the last close completes.
+        // The second job hands its file to the close queue. Only the
+        // final close releases the file's directory hold.
+        let (files, hold) = test_files();
         let closing = pool.clone();
         pool.submit_ordered(move |_turn| {
-            closing.opened();
+            assert!(closing.opened().is_none());
             done.send(()).unwrap();
-            closing.close(done);
+            closing.close(files);
         })
         .unwrap();
 
@@ -881,7 +937,7 @@ mod tests {
         release.send(()).unwrap();
         join.join().unwrap();
         result.try_recv().expect("the second job ran");
-        assert_eq!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(hold.upgrade().is_none());
         assert_eq!(pool.0.state.lock().threads, 0);
     }
 }

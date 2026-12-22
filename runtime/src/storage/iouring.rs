@@ -99,8 +99,8 @@ use futures::{
     FutureExt as _, Stream, StreamExt as _,
     stream::{self, FuturesUnordered},
 };
-use open::Shared;
-use pool::Pool;
+use open::{Files, Shared};
+use pool::{Pool, Reclaim};
 use std::{
     fs::{self, File},
     future::Future,
@@ -171,7 +171,7 @@ struct Cleanup {
     /// A removal retains its descriptor even if the directory sync fails.
     unlinked: Option<File>,
     /// A successful open can take one outstanding close from the pool.
-    reclaim: Option<(pool::Job, pool::ReclaimGuard)>,
+    reclaim: Option<Reclaim<Files>>,
 }
 
 impl Storage {
@@ -222,14 +222,13 @@ impl Storage {
             if let Some(file) = cleanup.unlinked {
                 // A removal waits for its own close, but the next directory
                 // job can start while this worker frees the blocks.
-                let guard = storage.pool.reclaiming();
+                let close = storage.pool.track_close(file);
                 turn.release();
 
                 #[cfg(test)]
                 storage.pending.before_close();
 
-                drop(file);
-                drop(guard);
+                drop(close);
                 let _ = send.send(result);
                 return;
             }
@@ -238,9 +237,9 @@ impl Storage {
             // failed send drops the blob here so a retry can open the name.
             let _ = send.send(result);
 
-            if let Some((close, _guard)) = cleanup.reclaim {
+            if let Some(close) = cleanup.reclaim {
                 turn.release();
-                close();
+                drop(close);
             }
         })?;
 
@@ -398,17 +397,21 @@ impl crate::Storage for Storage {
                         .ok_or(Error::BlobInsufficientLength)?;
                 }
 
-                let blob = Blob::new(
+                // Leave any deferred close for dispatch to run after it
+                // delivers the blob and releases the directory turn.
+                let (shared, reclaim) = Shared::open(
                     file,
                     storage.hold.clone(),
-                    data_offset,
-                    generation,
+                    &generation,
                     storage.pool.clone(),
                 );
+                cleanup.reclaim = reclaim;
 
-                // Pair each new descriptor with at most one queued close.
-                // Reclaim after handing the turn to the next directory job.
-                cleanup.reclaim = storage.pool.take_close();
+                let blob = Blob {
+                    shared,
+                    generation,
+                    data_offset,
+                };
                 Ok((blob, logical_len, blob_version, wait, owed))
             })
             .await?;
@@ -503,22 +506,6 @@ impl Drop for Blob {
 }
 
 impl Blob {
-    /// Construct a blob handle that retains its file and storage directory hold.
-    fn new(
-        file: File,
-        hold: Arc<Hold>,
-        data_offset: u64,
-        generation: Arc<Generation>,
-        pool: Arc<Pool>,
-    ) -> Self {
-        let shared = Shared::new(file, hold, &generation, pool);
-        Self {
-            shared,
-            generation,
-            data_offset,
-        }
-    }
-
     /// Establish what the settled predecessor left unflushed, then read the captured file's
     /// length. A failed flush is retained until the name is removed or recreated.
     async fn complete(&self) -> Result<u64, Error> {
@@ -532,7 +519,7 @@ impl Blob {
         // the captured file after its outstanding mutations are durable.
         self.shared
             .pool()
-            .run(move || {
+            .submit_and_wait(move || {
                 shared.settle_predecessor(&identity)?;
 
                 shared
@@ -971,7 +958,7 @@ mod tests {
     }
 
     /// Build a fresh temporary directory without constructing storage.
-    fn create_test_directory() -> PathBuf {
+    pub(super) fn create_test_directory() -> PathBuf {
         let storage_directory = env::temp_dir().join(format!(
             "commonware_iouring_storage_{}_{}",
             std::process::id(),
@@ -1067,17 +1054,33 @@ mod tests {
         (blob, data)
     }
 
+    /// Build a blob over a test descriptor with its own storage pool.
+    fn test_blob(
+        file: File,
+        hold: Arc<Hold>,
+        data_offset: u64,
+        generation: Arc<Generation>,
+    ) -> Blob {
+        let (shared, reclaim) = Shared::open(file, hold, &generation, Pool::new());
+        assert!(reclaim.is_none());
+
+        Blob {
+            shared,
+            generation,
+            data_offset,
+        }
+    }
+
     /// A blob over a regular file opened read-only, whose truncation the kernel rejects with
     /// `EINVAL` while its data syncs succeed.
     fn read_only_blob(directory: &std::path::Path, pending: &Arc<Pending>) -> Blob {
         let path = directory.join("read_only");
         fs::write(&path, [0; 16]).unwrap();
-        Blob::new(
+        test_blob(
             File::open(path).unwrap(),
             Hold::acquire(directory).unwrap(),
             Layout::V0.data_offset(),
             pending.admit("partition", b"blob", false).unwrap().0,
-            Pool::new(),
         )
     }
 
@@ -1175,16 +1178,6 @@ mod tests {
 
         async fn start_sync(&self) -> Handle<()> {
             self.inner.start_sync().await
-        }
-    }
-
-    /// Stand in for a slow final close until its test releases the file.
-    struct SlowClose(mpsc::Sender<()>, mpsc::Receiver<()>);
-
-    impl Drop for SlowClose {
-        fn drop(&mut self) {
-            let _ = self.0.send(());
-            let _ = self.1.recv_timeout(Duration::from_secs(10));
         }
     }
 
@@ -1308,20 +1301,17 @@ mod tests {
     #[test]
     fn test_scan_progress_during_open_reclamation() {
         let (storage, directory) = test_storage(NZU32!(4));
-        let (entered, started) = mpsc::channel();
         let mut releases = Vec::new();
 
         // Occupy both background closers and queue a third file for the open.
-        for i in 0..3 {
-            let (release, wait) = mpsc::channel();
+        for _ in 0..2 {
+            let (started, release) = storage.pool.pause_close();
             releases.push(release);
-            storage.pool.opened();
-            storage.pool.close(SlowClose(entered.clone(), wait));
-
-            if i < 2 {
-                started.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
         }
+
+        let (started, release) = storage.pool.pause_close();
+        releases.push(release);
 
         // The opener needs its result and a free directory turn. A fourth
         // worker can run the scan while the other three are closing files.
@@ -1373,10 +1363,7 @@ mod tests {
         let (blob, _) = futures::executor::block_on(storage.open("p", b"x")).unwrap();
 
         // Keep the only background closer busy so the blob stays queued.
-        let (start, started) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        storage.pool.opened();
-        storage.pool.close(SlowClose(start, wait));
+        let (started, release) = storage.pool.pause_close();
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(blob);
 
@@ -1410,10 +1397,7 @@ mod tests {
         let (storage, directory) = test_storage(NZU32!(2));
         iouring::Runner::default().start(|_| async {
             // Occupy the only background close slot.
-            let (start, started) = mpsc::channel();
-            let (release, wait) = mpsc::channel();
-            storage.pool.opened();
-            storage.pool.close(SlowClose(start, wait));
+            let (started, release) = storage.pool.pause_close();
             started.recv_timeout(Duration::from_secs(10)).unwrap();
 
             // Every open after the first can retire its predecessor.
@@ -1733,7 +1717,7 @@ mod tests {
     fn test_large_contiguous_write_returns_kernel_error() {
         let directory = create_test_directory();
         let hold = Hold::acquire(&directory).unwrap();
-        let blob = Blob::new(
+        let blob = test_blob(
             File::options().write(true).open("/dev/full").unwrap(),
             hold,
             0,
@@ -1741,7 +1725,6 @@ mod tests {
                 .admit("partition", b"large", false)
                 .unwrap()
                 .0,
-            Pool::new(),
         );
 
         // Zeroed allocation stays demand-paged on Linux. The erroring device
@@ -1763,12 +1746,11 @@ mod tests {
         let hold = Hold::acquire(&directory).unwrap();
         let pending = Arc::new(Pending::default());
         let open = |file, name: &[u8]| {
-            Blob::new(
+            test_blob(
                 file,
                 hold.clone(),
                 0,
                 pending.admit("partition", name, false).unwrap().0,
-                Pool::new(),
             )
         };
         let path = directory.join("file");
@@ -2810,7 +2792,7 @@ mod tests {
             let storage_directory = create_test_directory();
             let (socket, _peer) = UnixStream::pair().unwrap();
             let file = File::from(OwnedFd::from(socket));
-            let blob = Blob::new(
+            let blob = test_blob(
                 file,
                 Hold::acquire(&storage_directory).unwrap(),
                 Layout::V0.data_offset(),
@@ -2818,7 +2800,6 @@ mod tests {
                     .admit("partition", b"blob", false)
                     .unwrap()
                     .0,
-                Pool::new(),
             );
 
             // A length the file cannot represent fails before the kernel, without recording a
@@ -3109,7 +3090,7 @@ mod tests {
                 let storage_directory = create_test_directory();
                 let (socket, _peer) = UnixStream::pair().unwrap();
                 let file = File::from(OwnedFd::from(socket));
-                let blob = Blob::new(
+                let blob = test_blob(
                     file,
                     Hold::acquire(&storage_directory).unwrap(),
                     Layout::V0.data_offset(),
@@ -3117,7 +3098,6 @@ mod tests {
                         .admit("partition", b"blob", false)
                         .unwrap()
                         .0,
-                    Pool::new(),
                 );
 
                 // A clean open skips the sync, so record an uncovered mutation first. Syncing
@@ -3338,12 +3318,11 @@ mod tests {
                 let file = File::options().write(true).open("/dev/null").unwrap();
                 (file, libc::EINVAL)
             };
-            let blob = Blob::new(
+            let blob = test_blob(
                 file,
                 hold,
                 0,
                 pending.admit("partition", b"blob", false).unwrap().0,
-                Pool::new(),
             );
             let retained = move |result: Result<(), Error>| {
                 matches!(
