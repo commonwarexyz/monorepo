@@ -265,7 +265,7 @@ where
     retry_timeout: NonZeroDuration,
     epoch: Epoch,
     codec: <S::Certificate as Read>::Cfg,
-    /// First checkpoint whose block is available after state sync.
+    /// First checkpoint this committee may sign at or above the retained base.
     first: Height,
     /// The newest durable checkpoint and the encoded message that serves its certificate.
     latest: Option<(Item<B::Digest>, Bytes)>,
@@ -509,8 +509,8 @@ where
         Ok(())
     }
 
-    /// Asks again for the missing digests, asks one validator for a certificate that
-    /// moves the window, and sends this node's votes again.
+    /// Retries missing digests, pending requests, replies and votes.
+    /// Selects one roster entry for a new request.
     fn retry(&mut self, sender: &mut impl Sender<Name = S::Name>) {
         self.subscribe();
         self.turn = self.turn.wrapping_add(1);
@@ -660,7 +660,7 @@ where
         else {
             return Ok(());
         };
-        match aggregator.optimistic_ack(self.context.as_present_mut(), &peer, ack, &self.strategy) {
+        match aggregator.ack(self.context.as_present_mut(), &peer, ack, &self.strategy) {
             Ok((activity, invalid)) => {
                 for index in invalid {
                     let offender = self.scheme.participants()[usize::from(index)].clone();
