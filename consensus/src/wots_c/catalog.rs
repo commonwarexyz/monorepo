@@ -102,6 +102,7 @@ pub struct Catalog<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVari
     pub(crate) members: Set<P>,
     pub(super) keys: Vec<Registration<E, V>>,
     pub(super) initial: Vec<ForestId>,
+    registered: BTreeSet<ForestId>,
     pub(super) protocol: Protocol,
     pub(crate) epoch: Epoch,
     pub(crate) namespace: Vec<u8>,
@@ -153,6 +154,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             context,
             members,
             keys,
+            registered: initial.iter().copied().collect(),
             initial,
             protocol,
             epoch,
@@ -198,6 +200,11 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         self.check_reference(signer, id).is_ok()
     }
 
+    /// Returns whether `id` needs no repair, whichever member issued it.
+    pub(crate) fn knows(&self, id: ForestId) -> bool {
+        self.manifests.lock().proofs.contains_key(&id) || self.registered.contains(&id)
+    }
+
     /// Only an unknown forest can be repaired. A forest already bound to a
     /// different signer cannot become valid by fetching another manifest.
     pub(crate) fn check_reference(&self, signer: Participant, id: ForestId) -> Result<(), Error> {
@@ -225,7 +232,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             return Ok(Some(proof));
         }
         // Only cold misses need to search the other generation-zero IDs.
-        if self.initial.contains(&id) {
+        if self.registered.contains(&id) {
             return Err(Error::Invalid);
         }
         Err(Error::Missing(id))

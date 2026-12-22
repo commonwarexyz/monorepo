@@ -130,7 +130,7 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
 /// The four network channels one engine runs over, as `(sender, receiver)` pairs.
 ///
 /// Every participant must register the same four distinct channels.
-pub struct Planes<Sn, R, ResolverRx = R> {
+pub struct Planes<Sn, R> {
     /// Carries transaction-block headers, data-availability votes, and data-availability
     /// certificates.
     ///
@@ -151,7 +151,7 @@ pub struct Planes<Sn, R, ResolverRx = R> {
     ///
     /// A node can ask how a view ended, request a nullification for a skipped view, or fetch
     /// a chain's latest durable DA certificate above a given height.
-    pub resolver: (Sn, ResolverRx),
+    pub resolver: (Sn, R),
 }
 
 /// The engine stopped before it became ready.
@@ -559,10 +559,7 @@ where
     ///
     /// The returned handle's [`Running::ready`] resolves after startup or recovery is durable and
     /// the initial producer wake is submitted.
-    pub fn start<Sn, Rx>(
-        self,
-        planes: Planes<Sn, Rx, impl Receiver<Name = P>>,
-    ) -> Running<H::Digest>
+    pub fn start<Sn, Rx>(self, planes: Planes<Sn, Rx>) -> Running<H::Digest>
     where
         Sn: Sender<Name = P>,
         Rx: Receiver<Name = P>,
@@ -750,11 +747,10 @@ where
         mut self,
         planes: Planes<Sn, Rx>,
     ) -> Running<H::Digest> {
-        let resolver = &mut self.engine.actors.resolver;
-        let (planes, check) = resolver
-            .scheme
-            .with_refresh::<H, _, _>(&self.mailbox, planes);
-        resolver.preflight = Some(check);
+        let actors = &mut self.engine.actors;
+        let (evidence, preflight) = actors.resolver.scheme.repairs::<H>(&self.mailbox);
+        actors.ingress.evidence = Some(evidence);
+        actors.resolver.preflight = Some(preflight);
         self.engine.start(planes)
     }
 }

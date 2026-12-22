@@ -1643,7 +1643,7 @@ fn queued_archive_precedes_a_fresh_retry_from_an_earlier_peer() {
 }
 
 #[test]
-fn invalid_sibling_cannot_bypass_a_cold_parents_repair() {
+fn a_response_settles_the_owner_of_a_misattributed_forest() {
     runner().start(|mut ctx| async move {
         let owner = id(1);
         let other = id(2);
@@ -1665,17 +1665,6 @@ fn invalid_sibling_cannot_bypass_a_cold_parents_repair() {
         let remote = catalog();
         let issuer = Participant::from_usize(remote.members.position(&owner).unwrap());
         let wrong = Participant::new(1 - issuer.get());
-        let initial = remote.initial[usize::from(issuer)];
-        let manifest = Manifest::sign(
-            &authority,
-            remote.commitment(),
-            issuer,
-            1,
-            Initial::<E>::generate(&mut ctx, &Sequential)
-                .registration(&authority)
-                .roots,
-        );
-        let parent = manifest.id();
         let (server, copies) =
             Actor::open(ctx.child("server"), config("server"), catalog(), Sequential)
                 .await
@@ -1692,22 +1681,7 @@ fn invalid_sibling_cannot_bypass_a_cold_parents_repair() {
         let b = network.control(other.clone());
         let _server = server.start(a.register(0, BOUNDED_QUOTA).await.unwrap(), a.clone());
         let _client = client.start(b.register(0, BOUNDED_QUOTA).await.unwrap(), b.clone());
-        let (mut send, _rx) = a.register(1, BOUNDED_QUOTA).await.unwrap();
-        let (_tx, receive) = b.register(1, BOUNDED_QUOTA).await.unwrap();
         link_all(&network, &peers).await;
-        copies.install(manifest).await.unwrap();
-        // Ingress will judge the parent V-QC and proposal independently.
-        let mut gate = inbox.gate_grouped(receive, move |_, _| {
-            let mut certificate = References::default();
-            certificate.insert(issuer, parent)?;
-            let mut proposal = References::default();
-            proposal.insert(wrong, initial)?;
-            Ok([certificate, proposal])
-        });
-        assert!(!remote.contains(issuer, parent));
-        send.send(Recipients::One(other), parent.encode(), true);
-        gate.recv().await.unwrap();
-        assert!(remote.contains(issuer, parent));
 
         // A solicited response authenticates its actual owner even when the
         // first reference to this cold ID names another member.
@@ -1715,7 +1689,7 @@ fn invalid_sibling_cannot_bypass_a_cold_parents_repair() {
             &authority,
             remote.commitment(),
             issuer,
-            2,
+            1,
             Initial::<E>::generate(&mut ctx, &Sequential)
                 .registration(&authority)
                 .roots,

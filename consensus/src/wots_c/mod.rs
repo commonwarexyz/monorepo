@@ -115,6 +115,7 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_storage::Error as StorageError;
 pub use gate::{Gate, References, both};
+pub(crate) use gate::{Parked, Pending};
 pub use scheme::{Role, Scheme};
 pub use signing::{Initial, Session};
 pub use wire::{Certificate, Manifest, Signature};

@@ -210,6 +210,16 @@ mod tests {
                 refs.iter()
                     .all(|(issuer, id)| !reader.catalog().contains(issuer, id))
             );
+
+            // The closing vote's own forest is not enough. Ingress must also
+            // see the certificate inside its report.
+            let evidence = verifier.repairs::<Sha256>(&reader).0;
+            let artifact = Artifact::Lqc(lqc.clone());
+            let voting = lqc.bundle().signatures()[0].get().unwrap().forest;
+            let manifest = signer.ordinary().catalog().manifest(voting).unwrap();
+            reader.install((*manifest).clone()).await.unwrap();
+            assert!(evidence(&source, &artifact).is_some());
+
             let genesis = protocol.genesis();
             let record =
                 TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
@@ -233,7 +243,7 @@ mod tests {
             assert!(check(&source, &key, &wrong.encode()).is_none());
             let bytes = proof.encode();
             let Some(RepairCheck::Pending(repair)) = check(&source, &key, &bytes) else {
-                panic!("both signing forests must be cold");
+                panic!("the embedded certificate must be cold");
             };
             assert_eq!(repair.await, RepairStatus::Ready);
             assert!(verifier.verify_receipt(&mut ctx, &certificate, &Sequential));
@@ -242,6 +252,7 @@ mod tests {
                 Some(proof.lqc.id::<Sha256>())
             );
             assert!(check(&source, &key, &bytes).is_none());
+            assert!(evidence(&source, &artifact).is_none());
         });
     }
 }

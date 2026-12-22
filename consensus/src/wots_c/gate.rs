@@ -17,9 +17,9 @@ use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_macros::select;
 use commonware_p2p::{Message, Receiver};
 use commonware_runtime::IoBuf;
-use commonware_utils::{Participant, futures::Pool};
-use futures::{StreamExt as _, TryStreamExt as _, stream};
-use std::{collections::BTreeMap, fmt, num::NonZeroUsize};
+use commonware_utils::{Array, Participant, futures::Pool};
+use futures::{StreamExt as _, TryStreamExt as _, future::BoxFuture, stream};
+use std::{collections::BTreeMap, fmt, future::pending, num::NonZeroUsize};
 
 /// Forests needed to verify an object, each with the participant that signed under it.
 #[derive(Default, Debug, Clone)]
@@ -106,8 +106,65 @@ pub fn both<P: PublicKey, K: 'static>(
     )
 }
 
-// Each entry is verified independently. A proposal may include its parent.
-type Inspect<P> = Box<dyn Fn(&P, IoBuf) -> Result<[References; 2], Error> + Send + Sync>;
+type Inspect<P> = Box<dyn Fn(&P, IoBuf) -> Result<References, Error> + Send + Sync>;
+
+/// A pending repair of the manifests one message needs.
+pub(crate) type Pending = BoxFuture<'static, RepairStatus>;
+
+/// Bounded pool of messages waiting for manifests from their senders.
+///
+/// Keeps one reserved slot per committee member even when the shared backlog
+/// is saturated, and caps any single peer at half the shared bound so one
+/// withholding peer cannot crowd out others.
+pub(crate) struct Parked<P, T> {
+    pending: Pool<'static, (P, Option<T>)>,
+    by_peer: BTreeMap<P, usize>,
+    bound: usize,
+}
+
+impl<P: Array, T: Send + 'static> Parked<P, T> {
+    pub(crate) fn new(bound: NonZeroUsize) -> Self {
+        Self {
+            pending: Pool::default(),
+            by_peer: BTreeMap::new(),
+            bound: bound.get(),
+        }
+    }
+
+    /// Holds `message` until `repair` finishes, or drops it if `source` has no slot left.
+    pub(crate) fn park(&mut self, source: P, member: bool, message: T, repair: Pending) {
+        let current = self.by_peer.get(&source).copied().unwrap_or(0);
+        if self.pending.len() >= self.bound && (current > 0 || !member) {
+            return;
+        }
+        if current >= self.bound.div_ceil(2) {
+            return;
+        }
+        self.by_peer.insert(source.clone(), current + 1);
+        self.pending.push(async move {
+            let status = repair.await;
+            (source, (status != RepairStatus::Unavailable).then_some(message))
+        });
+    }
+
+    /// Returns the next message whose repair finished, dropping those that stay unavailable.
+    ///
+    /// Never resolves while the pool is empty. Cancellation loses no message.
+    pub(crate) async fn next(&mut self) -> T {
+        while !self.pending.is_empty() {
+            let (source, message) = self.pending.next_completed().await;
+            let count = self.by_peer.get_mut(&source).expect("pending peer");
+            *count -= 1;
+            if *count == 0 {
+                self.by_peer.remove(&source);
+            }
+            if let Some(message) = message {
+                return message;
+            }
+        }
+        pending().await
+    }
+}
 
 /// Bounded [`Receiver`] wrapper that repairs missing manifests before delivery.
 ///
@@ -127,8 +184,7 @@ where
     inner: R,
     mailbox: Mailbox<R::Name, E, V>,
     inspect: Inspect<R::Name>,
-    pending: Pool<'static, (Message<R::Name>, bool)>,
-    by_peer: BTreeMap<R::Name, usize>,
+    parked: Parked<R::Name, Message<R::Name>>,
 }
 
 impl<R: Receiver, E: EpochConfig, V: Variant> fmt::Debug for Gate<R, E, V>
@@ -137,41 +193,8 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Gate")
-            .field("pending", &self.pending.len())
+            .field("parked", &self.parked.pending.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl<R: Receiver, E: EpochConfig, V: Variant> Gate<R, E, V>
-where
-    R::Name: PublicKey,
-{
-    /// Admits one cold frame from `source` within the gate's shared and per-peer bounds.
-    ///
-    /// Keeps one reserved slot per authenticated committee member even when the
-    /// shared backlog is saturated, and caps any single peer at half the
-    /// channel capacity so one withholding peer cannot crowd out others.
-    fn try_admit(&mut self, source: &R::Name) -> bool {
-        let bound = self.inner.capacity().get();
-        let current = self.by_peer.get(source).copied().unwrap_or(0);
-        if self.pending.len() >= bound
-            && (current > 0 || self.mailbox.catalog.members.position(source).is_none())
-        {
-            return false;
-        }
-        if current >= bound.div_ceil(2) {
-            return false;
-        }
-        *self.by_peer.entry(source.clone()).or_default() += 1;
-        true
-    }
-
-    fn release(&mut self, source: &R::Name) {
-        let count = self.by_peer.get_mut(source).expect("pending peer");
-        *count -= 1;
-        if *count == 0 {
-            self.by_peer.remove(source);
-        }
     }
 }
 
@@ -186,30 +209,17 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
         inner: R,
         inspect: impl Fn(&P, IoBuf) -> Result<References, Error> + Send + Sync + 'static,
     ) -> Gate<R, E, V> {
-        self.gate_grouped(inner, move |sender, bytes| {
-            Ok([inspect(sender, bytes)?, References::default()])
-        })
-    }
-
-    /// Gate a frame with up to two independently judged artifacts. A bad
-    /// reference in one must never bypass repair of its sibling.
-    pub(crate) fn gate_grouped<R: Receiver<Name = P>>(
-        &self,
-        inner: R,
-        inspect: impl Fn(&P, IoBuf) -> Result<[References; 2], Error> + Send + Sync + 'static,
-    ) -> Gate<R, E, V> {
         Gate {
+            parked: Parked::new(inner.capacity()),
             inner,
             mailbox: self.clone(),
             inspect: Box::new(inspect),
-            pending: Pool::default(),
-            by_peer: BTreeMap::new(),
         }
     }
 
-    /// Builds a resolver preflight future for a matched response from `source`.
+    /// Builds the repair of one object received from `source`.
     ///
-    /// A resolver response has a single verdict. A known owner mismatch
+    /// The object has a single verdict. A known owner mismatch
     /// suffices to reject the whole proof, even if other roots are missing.
     pub(crate) fn preflight(&self, source: &P, mut refs: References) -> Option<RepairCheck> {
         match self.classify(&mut refs) {
@@ -277,42 +287,20 @@ where
 
     async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         loop {
-            let input = if self.pending.is_empty() {
-                self.inner.recv().await?
-            } else {
-                select! {
-                    (message, ready) = self.pending.next_completed() => {
-                        self.release(&message.0);
-                        if ready {
-                            return Ok(message);
-                        }
-                        continue;
-                    },
-                    received = self.inner.recv() => received?,
-                }
+            let input = select! {
+                message = self.parked.next() => return Ok(message),
+                received = self.inner.recv() => received?,
             };
-            let Ok(groups) = (self.inspect)(&input.0, input.1.clone()) else {
+            let Ok(refs) = (self.inspect)(&input.0, input.1.clone()) else {
                 // The protocol decoder owns attribution for malformed objects.
                 return Ok(input);
             };
-            let repairs = groups.map(|mut refs| {
-                (self.mailbox.classify(&mut refs) == RepairStatus::Unavailable).then_some(refs)
-            });
-            if repairs.iter().all(Option::is_none) {
+            let Some(RepairCheck::Pending(repair)) = self.mailbox.preflight(&input.0, refs) else {
                 return Ok(input);
-            }
-            if !self.try_admit(&input.0) {
-                continue;
-            }
-            let mailbox = self.mailbox.clone();
-            self.pending.push(async move {
-                for refs in repairs.into_iter().flatten() {
-                    if mailbox.repair(&input.0, refs).await == RepairStatus::Unavailable {
-                        return (input, false);
-                    }
-                }
-                (input, true)
-            });
+            };
+            let source = input.0.clone();
+            let member = self.mailbox.catalog.members.position(&source).is_some();
+            self.parked.park(source, member, input, repair);
         }
     }
 

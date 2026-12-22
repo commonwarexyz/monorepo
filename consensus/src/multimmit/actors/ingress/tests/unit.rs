@@ -14,9 +14,10 @@ use crate::{
         },
         mocks::{Committee, FnDsa},
         types::{Artifact, ChainId},
-        wire::{ConsensusMessage, Envelope, EnvelopeConfig, Plane},
+        wire::{ConsensusMessage, DataMessage, Envelope, EnvelopeConfig, Plane},
     },
     types::{Participant, View},
+    wots_c::RepairStatus,
 };
 use bytes::Bytes;
 use commonware_codec::{Decode as _, Encode as _};
@@ -24,8 +25,17 @@ use commonware_cryptography::{Hasher, Sha256, ed25519};
 use commonware_p2p::Receiver;
 use commonware_parallel::{Rayon, Sequential, Strategy, mocks, rayon::ThreadPoolBuilder};
 use commonware_runtime::{Clock as _, IoBuf, Runner as _, Supervisor as _, deterministic};
+use commonware_utils::sync::Mutex;
 use futures::FutureExt as _;
-use std::{collections::VecDeque, future::pending, num::NonZeroUsize, sync::Arc};
+use std::{
+    collections::VecDeque,
+    future::pending,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 type IngressActor<H = Sha256, T = Sequential> =
     Actor<deterministic::Context, H, ed25519::PublicKey, FnDsa, T, Sequential>;
@@ -417,6 +427,101 @@ fn ingress_reports_one_outcome_per_frame() {
             })
         ));
         assert!(receiver.recv().await.is_none());
+    });
+}
+
+/// A receiver that yields queued frames and then stays open.
+#[derive(Debug)]
+struct OpenReceiver(RawReceiver);
+
+impl Receiver for OpenReceiver {
+    type Error = std::io::Error;
+    type Name = ed25519::PublicKey;
+
+    fn capacity(&self) -> NonZeroUsize {
+        self.0.capacity()
+    }
+
+    async fn recv(&mut self) -> Result<(Self::Name, IoBuf), Self::Error> {
+        match self.0.recv().await {
+            Ok(message) => Ok(message),
+            Err(_) => pending().await,
+        }
+    }
+}
+
+#[test]
+fn cold_groups_wait_outside_the_decode_slots() {
+    deterministic::Runner::default().start(|context| async move {
+        let committee = Committee::<FnDsa>::builder(40, 6).build();
+        let mut actor =
+            ingress_actor::<Sha256, _>(context.child("batcher"), &committee, Sequential);
+        let epoch = committee.config.epoch();
+        let peer = committee.identities[1].clone();
+        let parent = committee.vqc(View::new(1));
+        let block = committee.leader_block_with_parent(View::new(2), &parent);
+        let open = |frames: Vec<Bytes>| {
+            let frames = frames.into_iter().map(IoBuf::from);
+            OpenReceiver(RawReceiver(frames.map(|frame| (peer.clone(), frame)).collect()))
+        };
+        let consensus = open(vec![
+            Envelope::new(
+                epoch,
+                ConsensusMessage::Proposal {
+                    parent: Some(Box::new(parent)),
+                    block: Box::new(block),
+                },
+            )
+            .encode(),
+            Envelope::new(
+                epoch,
+                ConsensusMessage::<FnDsa, <Sha256 as Hasher>::Digest>::NoVote(
+                    committee.novote(Participant::new(1), View::new(1)),
+                ),
+            )
+            .encode(),
+        ]);
+
+        // Another member relays this vote, so it must be dropped without a fetch.
+        let header = committee.transaction_header(ChainId::new(1), Sha256::hash(&[b"data"]));
+        let vote = committee.da_vote(Participant::new(2), header);
+        let data = open(vec![
+            Envelope::new(epoch, DataMessage::<FnDsa, _>::DaVote(vote)).encode(),
+        ]);
+
+        // Only the parent of the proposal lacks evidence.
+        let (supply, supplied) = futures::channel::oneshot::channel();
+        let supplied = Mutex::new(Some(supplied));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let checked = Arc::clone(&checks);
+        actor.evidence = Some(Arc::new(move |from, artifact| {
+            assert_eq!(from, &committee.identities[1]);
+            checked.fetch_add(1, Ordering::Relaxed);
+            let supplied = match artifact {
+                Artifact::Vqc(_) => supplied.lock().take().expect("the parent decodes once"),
+                Artifact::DaVote(_) => {
+                    return Some(async { panic!("fetched for a relayed vote") }.boxed());
+                }
+                _ => return None,
+            };
+            Some(async move { supplied.await.unwrap() }.boxed())
+        }));
+        let mut ingress = actor.ingress(data, consensus, open(Vec::new()));
+        let settle = |ingress: &mut Ingress<_, _, _, _, _, _, _, _, _>| {
+            while let Some(arrival) = ingress.recv().now_or_never() {
+                ingress
+                    .drain_ready(arrival.unwrap(), 1, &actor.metrics)
+                    .unwrap();
+            }
+            assert!(ingress.data.jobs.is_empty() && ingress.consensus.jobs.is_empty());
+            ingress.lanes.items()
+        };
+
+        // The later vote overtakes the proposal, which arrives whole once repaired.
+        assert_eq!(settle(&mut ingress), 1);
+        assert!(supply.send(RepairStatus::Ready).is_ok());
+        assert_eq!(settle(&mut ingress), 3);
+        assert_eq!(checks.load(Ordering::Relaxed), 4);
     });
 }
 

@@ -20,6 +20,7 @@ use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt, Write};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_runtime::telemetry::metrics::EncodeLabelValue;
+#[cfg(any(test, feature = "mocks"))]
 use std::iter::once;
 
 /// The Multimmit wire-format version.
@@ -317,6 +318,7 @@ impl<S: Scheme, D: Digest> ConsensusMessage<S, D> {
     /// Returns this message's untrusted artifacts in observation order.
     ///
     /// An attached proposal parent precedes its leader block so the dependency is observed first.
+    #[cfg(any(test, feature = "mocks"))]
     pub fn into_artifacts(self) -> impl Iterator<Item = Artifact<S, D>> {
         let (parent, artifact) = match self {
             Self::Proposal { parent, block } => {
