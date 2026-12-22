@@ -208,9 +208,8 @@ impl Pool {
     ///
     /// A new thread is created under the lock and before the task is queued, so
     /// it can take the task only once the lock is released, and a failure
-    /// leaves the task with the caller. A thread creation failure aborts the
-    /// process after the caller destroys the task outside the lock. Existing
-    /// threads may be waiting for this task and cannot take it from the queue.
+    /// leaves the task with the caller. Abort before destroying it or releasing
+    /// the reservation, with the lock released for diagnostic hooks.
     pub(super) fn submit(&self, launch: Launch<Reservation>) -> Result<(), Launch<Reservation>> {
         let mut state = self.state.lock();
         if state.closed {
@@ -229,8 +228,7 @@ impl Pool {
             && let Err(error) = Self::start_thread(&mut state, &launch.shared, Parker::new(), false)
         {
             drop(state);
-            drop(launch);
-            panic!("failed to spawn thread: {error}");
+            guard::run(|| panic!("failed to spawn thread: {error}"));
         }
 
         state.queue.push_back(launch);

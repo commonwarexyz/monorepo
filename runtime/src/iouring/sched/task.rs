@@ -966,8 +966,7 @@ impl Task {
     /// Drop the future in place, or mark a running task for its poller to
     /// drop. Does nothing to a completed task.
     ///
-    /// The future's destructor may panic. Callers hold no worker borrow and
-    /// choose the panic boundary.
+    /// The destructor can reenter the runtime. Callers must release worker borrows first.
     pub fn clear(&self) {
         // Terminal first, so a late wake cannot publish a runnable.
         if !self.state.clear() {

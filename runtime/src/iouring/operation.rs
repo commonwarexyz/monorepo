@@ -109,8 +109,8 @@ impl Operation {
 
     /// Release the operation before destroying a channel's observer waker.
     fn release(&mut self) {
-        // Consume the identity before cleanup can unwind. Publish cancellation
-        // before dropping the receiver, whose waker destructor may run user code.
+        // Publish cancellation before dropping the receiver, whose waker
+        // destructor may reenter the runtime.
         match mem::replace(&mut self.state, State::Done) {
             State::Waiting {
                 mailbox,
@@ -133,8 +133,7 @@ impl Future for Operation {
     type Output = Result<RequestOutput, Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Pending polls retain the owner and ID so Drop can still release the
-        // request if polling unwinds.
+        // Retain the owner and ID across pending polls so Drop can release the request.
         let this = self.get_mut();
         let (mailbox, id, receiver) = match &mut this.state {
             State::Waiting {
@@ -359,7 +358,6 @@ pub mod tests {
 
         /// Panic if `callback` is the one armed, disarming it first.
         fn panic_once(&self, callback: usize) {
-            // Disarm before unwinding so cleanup can use the remaining wakers.
             if self
                 .panic_callback
                 .compare_exchange(callback, 0, Ordering::Relaxed, Ordering::Relaxed)
@@ -753,7 +751,7 @@ pub mod tests {
                     assert!(operation.poll_unpin(&mut cx).is_pending());
                     callbacks.panic_callback.store(callback, Ordering::Relaxed);
                     if callback == Reentrant::DROP {
-                        // Replacing an observer queues its destructor. The
+                        // Replacing an observer queues its destructor.
                         assert!(
                             operation
                                 .poll_unpin(&mut Context::from_waker(Waker::noop()))

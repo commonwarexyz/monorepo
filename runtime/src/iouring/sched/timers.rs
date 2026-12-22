@@ -1289,9 +1289,8 @@ impl Sleeper {
         None
     }
 
-    /// Destroy `waker`, if any, in the current worker's next callback batch,
-    /// whose failures that worker retains, or at once on a thread without a
-    /// worker. The caller holds no worker borrow and no timers' lock.
+    /// Destroy `waker` in the current worker's next callback batch, or immediately
+    /// on a thread without a worker. The caller holds no worker borrow or timer lock.
     #[inline]
     fn release(waker: Option<Waker>) {
         let Some(waker) = waker else {
