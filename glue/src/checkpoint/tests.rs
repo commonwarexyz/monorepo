@@ -32,10 +32,18 @@ fn checkpoint(block: Executed) -> (Authority<Reader>, (Executed, Bytes)) {
 }
 
 fn checkpoint_at(epoch: Epoch, block: Executed) -> (Authority<Reader>, (Executed, Bytes)) {
+    signed_checkpoint(epoch, block.height(), block)
+}
+
+fn signed_checkpoint(
+    epoch: Epoch,
+    index: Height,
+    block: Executed,
+) -> (Authority<Reader>, (Executed, Bytes)) {
     let f = bls12381_threshold::fixture::<MinSig, _>(&mut test_rng(), NS, 4);
     let item = Item {
         epoch,
-        height: block.height(),
+        height: index,
         digest: block.digest(),
     };
     let votes = f
@@ -358,6 +366,55 @@ fn only_eligible_offers_can_set_the_first_pin() {
         let pins = certify(pins, base.clone(), &base_authority).await;
         let pins = certify(pins, newer, &newer_authority).await;
         assert_eq!(pins.get(), Some(&(base.0, Some(base.1))));
+    });
+}
+
+#[test]
+fn a_checkpoint_can_cover_the_last_frozen_block_but_not_a_payment_tail() {
+    Runner::default().start(|mut context| async move {
+        let fixture = committee::Fixture::new();
+        let old = &fixture.old;
+        let mut tips = old.config.genesis().tips().to_vec();
+        for tip in &mut tips[..3] {
+            *tip = old
+                .transaction_header(tip.chain(), Digest::from([11; 32]))
+                .block_ref::<Sha256>();
+        }
+        let frozen = committee::candidate(old, tips);
+        let payment = committee::payment_candidate();
+        assert_eq!((frozen.through(), frozen.tail_len()), (3, 0));
+        assert_eq!((payment.through(), payment.tail_len()), (3, 1));
+
+        let block = Executed::new(3, 13);
+        let (mut authority, pair) = signed_checkpoint(CLOSING, Height::new(1), block.clone());
+        authority.interval = NonZeroU64::new(2).unwrap();
+        let pins = open(context.child("pins")).await;
+        let pins = pins
+            .certified(
+                &payment,
+                pair.clone(),
+                |_, _| Some(OutputIndex::zero()),
+                &authority,
+                &mut context,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        assert!(pins.get().is_none());
+        let pins = pins
+            .certified(
+                &frozen,
+                pair,
+                |_, _| Some(OutputIndex::zero()),
+                &authority,
+                &mut context,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pins.get().map(|(base, _)| base), Some(&block));
+        assert!(pins.holds(&frozen, |_, _| Some(OutputIndex::zero())));
+        assert!(!pins.holds(&payment, |_, _| Some(OutputIndex::zero())));
     });
 }
 

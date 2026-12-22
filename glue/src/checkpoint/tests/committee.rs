@@ -6,11 +6,11 @@ use commonware_consensus::{
         marshal::epochs::Epochs,
         mocks::{Committee, Fixture as _, MlDsa},
         types::{
-            BlockRef, CertificateId, ClosingReport, Extension, LeaderBlock, Lqc, Position,
-            TipRecord, VoteBody, genesis_history,
+            BlockRef, CertificateId, ClosingReport, Context, Extension, LeaderBlock, Lqc,
+            PathLimits, PaymentReport, Position, ReportBase, TipRecord, VoteBody, genesis_history,
         },
     },
-    types::{Round, View},
+    types::{Height, Round, View},
 };
 use commonware_cryptography::{Sha256, sha256::Digest as D};
 use commonware_parallel::Sequential;
@@ -89,7 +89,10 @@ pub(super) fn candidate(committee: &Committee<MlDsa>, tips: Vec<BlockRef<D>>) ->
 }
 
 fn committee(epoch: u64) -> Committee<MlDsa> {
-    let mut committee = Committee::builder(epoch, 6).build();
+    close_at_first_view(Committee::builder(epoch, 6).build())
+}
+
+fn close_at_first_view(mut committee: Committee<MlDsa>) -> Committee<MlDsa> {
     let parameters = committee
         .config
         .parameters()
@@ -102,6 +105,24 @@ fn committee(epoch: u64) -> Committee<MlDsa> {
             .unwrap();
     configure(&mut committee);
     committee
+}
+
+pub(super) fn payment_candidate() -> Arc<Candidate<D>> {
+    let mut limits = vec![PathLimits::new(2, 1); 6];
+    limits[0] = PathLimits::new(0, 0).with_pipeline_window(4).unwrap();
+    let committee = close_at_first_view(
+        Committee::builder(7, 6)
+            .payments(true)
+            .chain_limits(limits)
+            .build(),
+    );
+    let mut tips = committee.config.genesis().tips().to_vec();
+    for tip in &mut tips[1..=2] {
+        *tip = committee
+            .transaction_header(tip.chain(), D::from([11; 32]))
+            .block_ref::<Sha256>();
+    }
+    candidate(&committee, tips)
 }
 
 fn configure(committee: &mut Committee<MlDsa>) {
@@ -127,13 +148,25 @@ fn closing(
         codec,
     )
     .unwrap();
-    // The public vote constructor omits closing reports. Decode a vote with an empty report.
+    // The public vote constructor omits closing reports. Decode the signed fields together.
+    let mut reports = Vec::new();
+    for &base in genesis.tips() {
+        if committee.config.payment_chain(base.chain()) {
+            let payment =
+                Context::new(genesis.epoch(), base.chain(), Height::new(1), base.digest())
+                    .unwrap()
+                    .payment(genesis.lqc())
+                    .header(D::from([12; 32]));
+            reports
+                .push(PaymentReport::new(ReportBase::Inherited(base), vec![payment], 1).unwrap());
+        }
+    }
     let encoded = (
         leader.round(),
         leader.digest::<Sha256>(),
         vec![Position::new(0); codec.chains()],
         vec![Extension::<D>::empty(); codec.chains()],
-        ClosingReport::<MlDsa, D>::new(vec![]).encode(),
+        ClosingReport::<MlDsa, D>::new(reports).encode(),
     )
         .encode();
     let body = VoteBody::<D>::decode_cfg(encoded, &codec).unwrap();

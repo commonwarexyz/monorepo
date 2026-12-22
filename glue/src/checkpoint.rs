@@ -51,7 +51,8 @@ pub struct Authority<V> {
     pub epoch: Epoch,
     /// Eligible executed block heights.
     pub heights: RangeInclusive<Height>,
-    /// Number of blocks per checkpoint, counted from genesis.
+    /// Number of blocks per checkpoint. Checkpoint index `i` certifies block
+    /// height `(i + 1) * interval - 1`.
     pub interval: NonZeroU64,
     /// Historical committee verifier or threshold group key.
     pub verifier: V,
