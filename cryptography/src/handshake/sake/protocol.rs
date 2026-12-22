@@ -9,8 +9,6 @@ use commonware_codec::{
 use core::{marker::PhantomData, ops::Range};
 use rand_core::CryptoRng;
 
-pub(super) const LABEL_CONFIRMATION_D2L: &[u8] = b"confirmation_d2l";
-
 /// Transcript schema used by a SAKE handshake.
 ///
 /// Both peers must agree on the version out of band.
@@ -297,10 +295,9 @@ pub struct DialState<P, K: Exchange = X25519, H: Hasher = Blake3> {
     ok_timestamps: Range<u64>,
 }
 
-/// Retains the KEM transcript until the listener verifies the dialer's confirmation.
-pub struct ListenState<H: Hasher = Blake3> {
-    pub(super) transcript: Transcript<H>,
-}
+/// State maintained by the listener during handshake.
+/// Withholds the session until [listen_end] verifies the dialer's acknowledgement.
+pub struct ListenState<K: Exchange = X25519, H: Hasher = Blake3>(K::Pending<H>);
 
 /// Local inputs for starting a handshake. Both peers must agree on the namespace,
 /// [Version], exchange `K` and transcript hasher `H`.
@@ -435,7 +432,7 @@ pub fn listen_start<S: Signer, P: PublicKey, K: Exchange, H: Hasher>(
     ctx: Context<S, P, K, H>,
     names: Names<'_>,
     msg: Syn<P::Signature, K>,
-) -> Result<(K::Pending<H>, SynAck<S::Signature, K>), Error> {
+) -> Result<(ListenState<K, H>, SynAck<S::Signature, K>), Error> {
     let Context {
         version,
         current_time,
@@ -470,9 +467,9 @@ pub fn listen_start<S: Signer, P: PublicKey, K: Exchange, H: Hasher>(
         .commit(current_time.encode())
         .commit(reply.encode())
         .sign(&my_identity);
-    let (state, confirmation) = K::confirm(response, transcript);
+    let (pending, confirmation) = K::confirm(response, transcript);
     Ok((
-        state,
+        ListenState(pending),
         SynAck {
             time_ms: current_time,
             reply,
@@ -482,14 +479,13 @@ pub fn listen_start<S: Signer, P: PublicKey, K: Exchange, H: Hasher>(
     ))
 }
 
-/// Verifies the dialer's KEM confirmation and returns the shared secret transcript.
-pub fn listen_end<H: Hasher>(state: ListenState<H>, msg: Ack) -> Result<Transcript<H>, Error> {
-    let confirmation_d2l = state.transcript.fork(LABEL_CONFIRMATION_D2L).summarize();
-    if msg.confirmation != confirmation_d2l {
-        return Err(Error::InvalidConfirmation);
-    }
-
-    Ok(state.transcript)
+/// Completes a handshake as the listener.
+/// Verifies the dialer's acknowledgement before releasing the session.
+pub fn listen_end<K: Exchange, H: Hasher>(
+    state: ListenState<K, H>,
+    msg: K::Ack,
+) -> Result<K::Output<H>, Error> {
+    K::finish_listen(state.0, msg)
 }
 
 #[cfg(test)]
