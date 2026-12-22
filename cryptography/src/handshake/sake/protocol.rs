@@ -318,6 +318,10 @@ impl<S, P, K: Exchange, H: Hasher> Context<S, P, K, H> {
     /// Creates a context from the application namespace, the local time, the accepted range of
     /// peer timestamps (both in milliseconds), the local signer, the expected peer identity, and
     /// the [Version].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `K` exchanges signing keys and `version` is not [Version::V2].
     pub fn new(
         namespace: &[u8],
         current_time_ms: u64,
@@ -331,7 +335,7 @@ impl<S, P, K: Exchange, H: Hasher> Context<S, P, K, H> {
         if let Some(modes) = modes![version] {
             transcript.commit(modes.encode());
         }
-        K::bind(&mut transcript);
+        K::bind(&mut transcript, version);
         Self {
             exchange: PhantomData,
             version,

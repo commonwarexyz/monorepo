@@ -4,20 +4,20 @@
 //! kinds under one name, so a node changes record protocols by tracking a new peer set.
 //!
 //! ```text
-//!   entry                        SAKE                     records
-//!   keyed,        named          KEM  -> shared secret    CUPS
-//!   signed_keyed, signed_named   keys -> session          signed plaintext
+//!   entry    SAKE                              records
+//!   keyed    V0, V1   KEM  -> shared secret    CUPS
+//!   named    V2       KEM  -> shared secret    CUPS
+//!   signed   V2       keys -> session          signed plaintext
 //! ```
 //!
-//! Each entry fixes its own identity key type, exchange and transcript hasher. The keyed
-//! kinds run SAKE V0 or V1 and the named kinds run V2 with a scheme byte.
+//! Each entry fixes its own identity key type, exchange and transcript hasher.
 
-use crate::{Admission, Receiver, SakeCups, Sender, Upgrader, cups, sake};
+use crate::{Admission, Receiver, SakeCups, Secret, Sender, Upgrader, cups, sake};
 use commonware_codec::CodecFixedShared;
 use commonware_cryptography::{
     Cipher, Kem, PublicKey,
     handshake::sake::signing::{Keys, Session, Signing},
-    transcript::Hasher,
+    transcript::{Hasher, Transcript},
 };
 use commonware_macros::boxed;
 use commonware_runtime::{Clock, IoBufs, Sink, Stream};
@@ -57,20 +57,23 @@ pub trait Records: Keys + Sized {
     ) -> (Self::Sender<O>, Self::Receiver<I>);
 }
 
-impl<R: Keys> From<Session<R>> for sake::Material {
-    fn from(session: Session<R>) -> Self {
-        Self::Signed(Box::new(session))
+/// What a handshake establishes for the records of its entry.
+pub enum Material<R: Keys> {
+    /// The secret of a KEM, for CUPS.
+    Shared(Secret),
+    /// The record keys of a signing exchange.
+    Signed(Session<R>),
+}
+
+impl<R: Keys, H: Hasher> From<Transcript<H>> for Material<R> {
+    fn from(transcript: Transcript<H>) -> Self {
+        Self::Shared(transcript.into())
     }
 }
 
-impl sake::Material {
-    fn signed<R: Keys>(self) -> Result<Session<R>, sake::Error> {
-        let Self::Signed(keys) = self else {
-            return Err(sake::Error::Unsupported);
-        };
-        keys.downcast::<Session<R>>()
-            .map(|keys| *keys)
-            .map_err(|_| sake::Error::Unsupported)
+impl<R: Keys> From<Session<R>> for Material<R> {
+    fn from(session: Session<R>) -> Self {
+        Self::Signed(session)
     }
 }
 
@@ -100,7 +103,7 @@ impl Suite {
         }
     }
 
-    /// Builds the suite of a [SakeSigned::signed_named] entry without a local signer.
+    /// Builds the suite of a [SakeSigned::signed] entry without a local signer.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn signed<R: Records, H: Hasher>(key: impl PublicKey, scheme: u8) -> Self {
         Self {
@@ -158,26 +161,26 @@ impl<E: crate::Entry<Suite = sake::Suite>> crate::Entry for Entry<E> {
 ///
 /// Like [cups::Cups], panics if a caller supplies an own suite that does not pair with the
 /// suite of the peer.
-pub struct SakeSigned<N, C, R> {
+pub struct SakeSigned<N, C, R: Keys> {
     /// Handshake shared by all entries.
-    pub handshake: sake::Sake<N>,
+    pub handshake: sake::Sake<N, Material<R>>,
 
-    // `fn()` keeps the upgrader `Send` and `Sync` for any record types.
-    records: PhantomData<fn() -> (C, R)>,
+    // `fn()` keeps the upgrader `Send` and `Sync` for any cipher.
+    cipher: PhantomData<fn() -> C>,
 }
 
-impl<N: Clone, C, R> Clone for SakeSigned<N, C, R> {
+impl<N: Clone, C, R: Keys> Clone for SakeSigned<N, C, R> {
     fn clone(&self) -> Self {
         Self::new(self.handshake.clone())
     }
 }
 
-impl<N, C, R> SakeSigned<N, C, R> {
+impl<N, C, R: Keys> SakeSigned<N, C, R> {
     /// Runs `handshake`, then the records of the selected entry.
-    pub const fn new(handshake: sake::Sake<N>) -> Self {
+    pub const fn new(handshake: sake::Sake<N, Material<R>>) -> Self {
         Self {
             handshake,
-            records: PhantomData,
+            cipher: PhantomData,
         }
     }
 }
@@ -223,35 +226,19 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> SakeSigned<N,
     /// # Panics
     ///
     /// Panics if the identity has no signer registered under `(P, Signing<R>, H)`.
-    pub fn signed_named<P: PublicKey, H: Hasher>(
+    pub fn signed<P: PublicKey, H: Hasher>(
         &self,
         scheme: u8,
     ) -> Entry<sake::Named<P, Signing<R>, H>> {
         Entry {
-            handshake: self.handshake.named_entry(scheme),
-            cups: None,
-        }
-    }
-
-    /// Creates an entry for signed records at SAKE V0 or V1.
-    ///
-    /// # Panics
-    ///
-    /// Panics unless the identity holds a signer for `(P, Signing<R>, H)` whose public key
-    /// matches the local name's encoding.
-    pub fn signed_keyed<P: PublicKey, H: Hasher>(
-        &self,
-        version: sake::KeyedVersion,
-    ) -> Entry<sake::Keyed<P, Signing<R>, H>> {
-        Entry {
-            handshake: self.handshake.keyed_entry(version),
+            handshake: self.handshake.named(Signing::<R>::default(), scheme),
             cups: None,
         }
     }
 
     #[allow(clippy::type_complexity)]
     fn split<I: Stream, O: Sink>(
-        material: sake::Material,
+        material: Material<R>,
         cups: Option<cups::Version>,
         role: Role,
         stream: I,
@@ -264,19 +251,22 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> SakeSigned<N,
         ),
         sake::Error,
     > {
-        if let Some(version) = cups {
-            let secret = material.secret()?;
-            let (l2d, d2l) = SakeCups::<N, C>::ciphers(secret, version);
-            let (send, recv) = match role {
-                Role::Dialer => (d2l, l2d),
-                Role::Listener => (l2d, d2l),
-            };
-            let (tx, rx) = SakeCups::<N, C>::split(version, send, recv, stream, sink, limit);
-            return Ok((Half::Cups(tx), Half::Cups(rx)));
+        match (cups, material) {
+            (Some(version), Material::Shared(secret)) => {
+                let (l2d, d2l) = SakeCups::<N, C>::ciphers(secret, version);
+                let (send, recv) = match role {
+                    Role::Dialer => (d2l, l2d),
+                    Role::Listener => (l2d, d2l),
+                };
+                let (tx, rx) = SakeCups::<N, C>::split(version, send, recv, stream, sink, limit);
+                Ok((Half::Cups(tx), Half::Cups(rx)))
+            }
+            (None, Material::Signed(session)) => {
+                let (tx, rx) = R::split(session, role, stream, sink, limit);
+                Ok((Half::Signed(Box::new(tx)), Half::Signed(Box::new(rx))))
+            }
+            _ => unreachable!("an entry pairs each exchange with its records"),
         }
-
-        let (tx, rx) = R::split(material.signed()?, role, stream, sink, limit);
-        Ok((Half::Signed(Box::new(tx)), Half::Signed(Box::new(rx))))
     }
 }
 

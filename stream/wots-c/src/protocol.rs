@@ -531,7 +531,7 @@ mod tests {
         Clock as _, IoBuf, Runner as _, Spawner as _, Supervisor as _, deterministic, mocks,
     };
     use commonware_stream::{
-        Admission, Entry as _, Handshake as _, Upgrader,
+        Admission, Entry, Handshake as _, Upgrader,
         sake::{self, Identity, KeyedVersion, Sake, X25519},
         signed::{Half, Records as _, SakeSigned},
         utils::codec::send_frame,
@@ -568,22 +568,28 @@ mod tests {
 
     type Node<P, V> = SakeSigned<P, ChaCha20Poly1305, Chains<V>>;
 
-    /// Returns a node named by its key that only signs records, and the suite its entry gives
-    /// every peer. SAKE V1 hashes with `H` and accepts timestamps within `bound`.
+    /// Returns a node named by its key that only signs records, and its entry. SAKE hashes
+    /// with `H` and accepts timestamps within `bound`.
     fn node_with<V: Variant, H: Hasher, S: IdentitySigner>(
         signer: S,
         bound: Duration,
-    ) -> (Node<S::PublicKey, V>, signed::Suite) {
+    ) -> (
+        Node<S::PublicKey, V>,
+        impl Entry<Suite = signed::Suite, Key = S::PublicKey>,
+    ) {
         let identity =
             Identity::new(signer.public_key()).with::<H>(signer, Signing::<Chains<V>>::default());
-        let node = Node::<_, V>::new(Sake::new(identity, bound, bound));
-        let suite = node
-            .signed_keyed::<S::PublicKey, H>(KeyedVersion::V1)
-            .suite(&());
-        (node, suite)
+        let node = Node::new(Sake::new(identity, bound, bound));
+        let entry = node.signed::<S::PublicKey, H>(1);
+        (node, entry)
     }
 
-    fn node<V: Variant, S: IdentitySigner>(signer: S) -> (Node<S::PublicKey, V>, signed::Suite) {
+    fn node<V: Variant, S: IdentitySigner>(
+        signer: S,
+    ) -> (
+        Node<S::PublicKey, V>,
+        impl Entry<Suite = signed::Suite, Key = S::PublicKey>,
+    ) {
         node_with::<V, Blake3, S>(signer, Duration::from_secs(60))
     }
 
@@ -648,9 +654,9 @@ mod tests {
         deterministic::Runner::seeded(61).start(|ctx| async move {
             // Both peers use the empty connection namespace.
             let expected = dialer.public_key();
-            let (dialer, d_suite) =
+            let (dialer, d_entry) =
                 node_with::<WotsCBlake3W16, D, _>(dialer, Duration::from_secs(60));
-            let (listener, l_suite) =
+            let (listener, l_entry) =
                 node_with::<WotsCBlake3W16, L, _>(listener, Duration::from_secs(60));
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
@@ -662,7 +668,7 @@ mod tests {
                     b"",
                     4096,
                     listener.name(),
-                    d_suite,
+                    d_entry.suite(&listener.name()),
                     None,
                     d_stream,
                     d_sink
@@ -671,7 +677,7 @@ mod tests {
                     ctx.child("listener"),
                     b"",
                     4096,
-                    move |peer| async move { admit(peer == expected, l_suite) },
+                    move |peer| async move { admit(peer == expected, l_entry.suite(&peer)) },
                     l_stream,
                     l_sink
                 ),
@@ -716,12 +722,8 @@ mod tests {
         let dialer = ed25519::PrivateKey::from_seed(1);
         let listener = ed25519::PrivateKey::from_seed(2);
         let (dialed, listened) = handshake_errors::<Sha3_256, Blake3>(dialer, listener);
-        assert!(matches!(
-            listened,
-            Some(sake::Error::HandshakeError(
-                HandshakeError::InvalidSignature
-            ))
-        ));
+        // The dialer names its key by a hash the listener's entry does not produce.
+        assert!(matches!(listened, Some(sake::Error::UnacceptedKey)));
         assert!(dialed.is_some());
     }
 
@@ -741,8 +743,8 @@ mod tests {
             let (l_sink, d_stream) = mocks::Channel::init();
 
             // The identity keys authenticate the initial WOTS+C keys in the handshake.
-            let (dialer, d_suite) = node::<WotsCBlake3W256Balanced, _>(dialer_key);
-            let (listener, l_suite) = node::<WotsCBlake3W256Balanced, _>(listener_key);
+            let (dialer, d_entry) = node::<WotsCBlake3W256Balanced, _>(dialer_key);
+            let (listener, l_entry) = node::<WotsCBlake3W256Balanced, _>(listener_key);
 
             // Admit only the expected dialer and authenticate the listener by its public key.
             let expected_d = dialer_pk.clone();
@@ -752,7 +754,7 @@ mod tests {
                     NS,
                     4096,
                     listener_pk.clone(),
-                    d_suite,
+                    d_entry.suite(&listener_pk),
                     None,
                     d_stream,
                     d_sink
@@ -761,7 +763,7 @@ mod tests {
                     ctx.child("listener"),
                     NS,
                     4096,
-                    move |pk| async move { admit(pk == expected_d, l_suite) },
+                    move |pk| async move { admit(pk == expected_d, l_entry.suite(&pk)) },
                     l_stream,
                     l_sink,
                 ),
@@ -821,8 +823,8 @@ mod tests {
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
-                let (dialer, d_suite) = node::<WotsCBlake3W16, _>(d_key.clone());
-                let (listener, l_suite) = node::<WotsCBlake3W16, _>(l_key.clone());
+                let (dialer, d_entry) = node::<WotsCBlake3W16, _>(d_key.clone());
+                let (listener, l_entry) = node::<WotsCBlake3W16, _>(l_key.clone());
 
                 // Refuse admission even though the dialer has the expected listener key.
                 let (d_res, l_res) = join!(
@@ -831,7 +833,7 @@ mod tests {
                         NS,
                         1024,
                         l_key.public_key(),
-                        d_suite,
+                        d_entry.suite(&l_key.public_key()),
                         None,
                         d_stream,
                         d_sink
@@ -840,7 +842,7 @@ mod tests {
                         ctx.child("l1"),
                         NS,
                         1024,
-                        |_| async move { admit(false, l_suite) },
+                        |peer| async move { admit(false, l_entry.suite(&peer)) },
                         l_stream,
                         l_sink,
                     ),
@@ -855,17 +857,17 @@ mod tests {
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
-                let (dialer, d_suite) = node::<WotsCBlake3W16, _>(d_key.clone());
-                let (listener, l_suite) = node::<WotsCBlake3W16, _>(l_key.clone());
+                let (dialer, d_entry) = node::<WotsCBlake3W16, _>(d_key.clone());
+                let (listener, l_entry) = node::<WotsCBlake3W16, _>(l_key.clone());
 
-                // Let the dialer sign Syn for the third key and deliver it to the real listener.
+                // Dial the third key and deliver the claim to the real listener.
                 let (d_res, l_res) = join!(
                     dialer.dial(
                         ctx.child("d2"),
                         NS,
                         1024,
                         wrong_key.public_key(),
-                        d_suite,
+                        d_entry.suite(&wrong_key.public_key()),
                         None,
                         d_stream,
                         d_sink,
@@ -874,19 +876,14 @@ mod tests {
                         ctx.child("l2"),
                         NS,
                         1024,
-                        |_| async move { admit(true, l_suite) },
+                        |peer| async move { admit(true, l_entry.suite(&peer)) },
                         l_stream,
                         l_sink,
                     ),
                 );
 
-                // The listener rebuilds the transcript with its own key, so the signature fails.
-                assert!(matches!(
-                    l_res,
-                    Err(sake::Error::HandshakeError(
-                        HandshakeError::InvalidSignature
-                    ))
-                ));
+                // The claim names a listener key this node does not hold.
+                assert!(matches!(l_res, Err(sake::Error::UnheldKey)));
                 assert!(d_res.is_err());
             }
 
@@ -894,8 +891,8 @@ mod tests {
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
-                let (dialer, d_suite) = node::<WotsCSha256W16, _>(d_key.clone());
-                let (listener, l_suite) = node::<WotsCSha256W16, _>(l_key.clone());
+                let (dialer, d_entry) = node::<WotsCSha256W16, _>(d_key.clone());
+                let (listener, l_entry) = node::<WotsCSha256W16, _>(l_key.clone());
 
                 // Allow admission and keep both peers on the same WOTS+C profile.
                 let (d_res, l_res) = join!(
@@ -904,7 +901,7 @@ mod tests {
                         b"ns-a",
                         1024,
                         l_key.public_key(),
-                        d_suite,
+                        d_entry.suite(&l_key.public_key()),
                         None,
                         d_stream,
                         d_sink
@@ -913,7 +910,7 @@ mod tests {
                         ctx.child("l3"),
                         b"ns-b",
                         1024,
-                        |_| async move { admit(true, l_suite) },
+                        |peer| async move { admit(true, l_entry.suite(&peer)) },
                         l_stream,
                         l_sink,
                     ),
@@ -933,9 +930,9 @@ mod tests {
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
-                let (dialer, d_suite) =
+                let (dialer, d_entry) =
                     node_with::<WotsCBlake3W16, Blake3, _>(d_key.clone(), Duration::from_secs(5));
-                let (listener, l_suite) =
+                let (listener, l_entry) =
                     node_with::<WotsCBlake3W16, Blake3, _>(l_key.clone(), Duration::from_secs(5));
                 let d_ctx = ctx.child("d4");
                 let l_ctx = ctx.child("l4");
@@ -947,7 +944,7 @@ mod tests {
                         NS,
                         1024,
                         l_key.public_key(),
-                        d_suite,
+                        d_entry.suite(&l_key.public_key()),
                         None,
                         d_stream,
                         d_sink
@@ -960,7 +957,7 @@ mod tests {
                                 l_ctx,
                                 NS,
                                 1024,
-                                |_| async move { admit(true, l_suite) },
+                                |peer| async move { admit(true, l_entry.suite(&peer)) },
                                 l_stream,
                                 l_sink,
                             )
@@ -1017,8 +1014,8 @@ mod tests {
             let l_key = ed25519::PrivateKey::random(&mut ctx);
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
-            let (dialer, d_suite) = node::<WotsCBlake3W16, _>(d_key);
-            let (listener, l_suite) = node::<WotsCBlake3W16, _>(l_key.clone());
+            let (dialer, d_entry) = node::<WotsCBlake3W16, _>(d_key);
+            let (listener, l_entry) = node::<WotsCBlake3W16, _>(l_key.clone());
 
             // Each side applies its own limit after SAKE completes.
             let (d_res, l_res) = join!(
@@ -1027,7 +1024,7 @@ mod tests {
                     NS,
                     64,
                     l_key.public_key(),
-                    d_suite,
+                    d_entry.suite(&l_key.public_key()),
                     None,
                     d_stream,
                     d_sink
@@ -1036,7 +1033,7 @@ mod tests {
                     ctx.child("l"),
                     NS,
                     64,
-                    |_| async move { admit(true, l_suite) },
+                    |peer| async move { admit(true, l_entry.suite(&peer)) },
                     l_stream,
                     l_sink,
                 ),
@@ -1118,10 +1115,10 @@ mod tests {
             // Open a fresh connection to test a size error on the receiving side.
             let (d_sink2, l_stream2) = mocks::Channel::init();
             let (l_sink2, d_stream2) = mocks::Channel::init();
-            let (dialer2, d_suite2) =
+            let (dialer2, d_entry2) =
                 node::<WotsCBlake3W16, _>(ed25519::PrivateKey::random(&mut ctx));
             let l_key2 = ed25519::PrivateKey::random(&mut ctx);
-            let (listener2, l_suite2) = node::<WotsCBlake3W16, _>(l_key2.clone());
+            let (listener2, l_entry2) = node::<WotsCBlake3W16, _>(l_key2.clone());
 
             // Both peers accept 40 bytes. Only the sender accepts the packed record.
             let (d_res2, l_res2) = join!(
@@ -1130,7 +1127,7 @@ mod tests {
                     NS,
                     128,
                     l_key2.public_key(),
-                    d_suite2,
+                    d_entry2.suite(&l_key2.public_key()),
                     None,
                     d_stream2,
                     d_sink2,
@@ -1139,7 +1136,7 @@ mod tests {
                     ctx.child("l2"),
                     NS,
                     64,
-                    |_| async move { admit(true, l_suite2) },
+                    |peer| async move { admit(true, l_entry2.suite(&peer)) },
                     l_stream2,
                     l_sink2,
                 ),
@@ -1161,10 +1158,10 @@ mod tests {
             let (mut raw_tx3, l_stream3) = mocks::Channel::init();
             let (l_sink3, d_stream3) = mocks::Channel::init();
             let (d_sink3, mut intercept_rx3) = mocks::Channel::init();
-            let (dialer3, d_suite3) =
+            let (dialer3, d_entry3) =
                 node::<WotsCBlake3W16, _>(ed25519::PrivateKey::random(&mut ctx));
             let l_key3 = ed25519::PrivateKey::random(&mut ctx);
-            let (listener3, l_suite3) = node::<WotsCBlake3W16, _>(l_key3.clone());
+            let (listener3, l_entry3) = node::<WotsCBlake3W16, _>(l_key3.clone());
 
             // Forward the claim, Syn and Ack. SynAck travels directly to the dialer.
             let fwd3 = ctx.child("fwd3").spawn(move |_| async move {
@@ -1183,7 +1180,7 @@ mod tests {
                     NS,
                     64,
                     l_key3.public_key(),
-                    d_suite3,
+                    d_entry3.suite(&l_key3.public_key()),
                     None,
                     d_stream3,
                     d_sink3,
@@ -1192,7 +1189,7 @@ mod tests {
                     ctx.child("l3"),
                     NS,
                     64,
-                    |_| async move { admit(true, l_suite3) },
+                    |peer| async move { admit(true, l_entry3.suite(&peer)) },
                     l_stream3,
                     l_sink3,
                 ),
@@ -1220,8 +1217,8 @@ mod tests {
             let (mut raw_tx, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
             let (d_sink, mut intercept_rx) = mocks::Channel::init();
-            let (dialer, d_suite) = node::<WotsCBlake3W16, _>(d_key);
-            let (listener, l_suite) = node::<WotsCBlake3W16, _>(l_key.clone());
+            let (dialer, d_entry) = node::<WotsCBlake3W16, _>(d_key);
+            let (listener, l_entry) = node::<WotsCBlake3W16, _>(l_key.clone());
 
             // Forward the handshake unchanged so the peers agree on the initial keys.
             let mitm = ctx.child("mitm").spawn(move |_| async move {
@@ -1242,7 +1239,7 @@ mod tests {
                     NS,
                     256,
                     l_key.public_key(),
-                    d_suite,
+                    d_entry.suite(&l_key.public_key()),
                     None,
                     d_stream,
                     d_sink
@@ -1251,7 +1248,7 @@ mod tests {
                     ctx.child("l"),
                     NS,
                     256,
-                    |_| async move { admit(true, l_suite) },
+                    |peer| async move { admit(true, l_entry.suite(&peer)) },
                     l_stream,
                     l_sink,
                 ),
@@ -1304,8 +1301,8 @@ mod tests {
             };
 
             // Both profiles encode the same size offer but commit different target sums.
-            let (dialer, d_suite) = node::<WotsCBlake3W256Balanced, _>(d_key);
-            let (listener, l_suite) = node::<WotsCBlake3W256, _>(l_key.clone());
+            let (dialer, d_entry) = node::<WotsCBlake3W256Balanced, _>(d_key);
+            let (listener, l_entry) = node::<WotsCBlake3W256, _>(l_key.clone());
 
             // Admit the dialer so the listener reaches signature verification.
             let (d_res, l_res) = join!(
@@ -1314,7 +1311,7 @@ mod tests {
                     NS,
                     1024,
                     l_key.public_key(),
-                    d_suite,
+                    d_entry.suite(&l_key.public_key()),
                     None,
                     d_stream,
                     d_sink,
@@ -1323,7 +1320,7 @@ mod tests {
                     ctx.child("l"),
                     NS,
                     1024,
-                    |_| async move { admit(true, l_suite) },
+                    |peer| async move { admit(true, l_entry.suite(&peer)) },
                     l_stream,
                     counted_l_sink,
                 ),
@@ -1353,15 +1350,15 @@ mod tests {
             let (l_sink, d_stream) = mocks::Channel::init();
 
             // Complete both sides of the handshake before polling the receiver.
-            let (dialer, d_suite) = node::<WotsCBlake3W256Balanced, _>(d_key);
-            let (listener, l_suite) = node::<WotsCBlake3W256Balanced, _>(l_key.clone());
+            let (dialer, d_entry) = node::<WotsCBlake3W256Balanced, _>(d_key);
+            let (listener, l_entry) = node::<WotsCBlake3W256Balanced, _>(l_key.clone());
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
                     NS,
                     256,
                     l_key.public_key(),
-                    d_suite,
+                    d_entry.suite(&l_key.public_key()),
                     None,
                     d_stream,
                     d_sink
@@ -1370,7 +1367,7 @@ mod tests {
                     ctx.child("l"),
                     NS,
                     256,
-                    |_| async move { admit(true, l_suite) },
+                    |peer| async move { admit(true, l_entry.suite(&peer)) },
                     l_stream,
                     l_sink
                 ),
@@ -1502,15 +1499,15 @@ mod tests {
             };
 
             // Set a 64-byte limit on both peers to exercise the packing boundary.
-            let (dialer, d_suite) = node::<WotsCBlake3W16, _>(d_key);
-            let (listener, l_suite) = node::<WotsCBlake3W16, _>(l_key.clone());
+            let (dialer, d_entry) = node::<WotsCBlake3W16, _>(d_key);
+            let (listener, l_entry) = node::<WotsCBlake3W16, _>(l_key.clone());
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
                     NS,
                     64,
                     l_key.public_key(),
-                    d_suite,
+                    d_entry.suite(&l_key.public_key()),
                     None,
                     d_stream,
                     d_tap
@@ -1519,7 +1516,7 @@ mod tests {
                     ctx.child("l"),
                     NS,
                     64,
-                    |_| async move { admit(true, l_suite) },
+                    |peer| async move { admit(true, l_entry.suite(&peer)) },
                     l_stream,
                     l_sink
                 ),
@@ -1625,9 +1622,9 @@ mod tests {
             let (l_sink, d_stream) = mocks::Channel::init();
 
             // Delay admission for twice the clock tolerance.
-            let (dialer, d_suite) =
+            let (dialer, d_entry) =
                 node_with::<WotsCBlake3W16, Blake3, _>(d_key, Duration::from_secs(5));
-            let (listener, l_suite) =
+            let (listener, l_entry) =
                 node_with::<WotsCBlake3W16, Blake3, _>(l_key.clone(), Duration::from_secs(5));
             let bouncer_ctx = ctx.child("bouncer");
 
@@ -1638,7 +1635,7 @@ mod tests {
                     NS,
                     256,
                     l_key.public_key(),
-                    d_suite,
+                    d_entry.suite(&l_key.public_key()),
                     None,
                     d_stream,
                     d_sink
@@ -1647,9 +1644,9 @@ mod tests {
                     ctx.child("l"),
                     NS,
                     256,
-                    move |_| async move {
+                    move |peer| async move {
                         bouncer_ctx.sleep(Duration::from_secs(10)).await;
-                        admit(true, l_suite)
+                        admit(true, l_entry.suite(&peer))
                     },
                     l_stream,
                     l_sink,
@@ -1677,15 +1674,15 @@ mod tests {
             let (l_sink, d_stream) = mocks::Channel::init();
 
             // Allow enough room for both messages to share one signed record.
-            let (dialer, d_suite) = node::<WotsCBlake3W16, _>(d_key);
-            let (listener, l_suite) = node::<WotsCBlake3W16, _>(l_key.clone());
+            let (dialer, d_entry) = node::<WotsCBlake3W16, _>(d_key);
+            let (listener, l_entry) = node::<WotsCBlake3W16, _>(l_key.clone());
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
                     NS,
                     1024,
                     l_key.public_key(),
-                    d_suite,
+                    d_entry.suite(&l_key.public_key()),
                     None,
                     d_stream,
                     d_sink
@@ -1694,7 +1691,7 @@ mod tests {
                     ctx.child("l"),
                     NS,
                     1024,
-                    |_| async move { admit(true, l_suite) },
+                    |peer| async move { admit(true, l_entry.suite(&peer)) },
                     l_stream,
                     l_sink,
                 ),
