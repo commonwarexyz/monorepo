@@ -245,7 +245,8 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
         assert!(check(&a, &wrong_round, &proof).is_none());
         assert!(check(&a, &finalized, &proof).is_some());
         let mut gate = S::votes::<Digest, _>(&mailbox, receive);
-        let (mut deliveries, consumer) = handler::init(ctx.child("marshal"), NZUsize!(4));
+        let (handler::Receiver { mut deliveries, .. }, consumer) =
+            handler::init(ctx.child("marshal"), NZUsize!(4));
         let mut repair = Repair::new(ctx.child("repair"), consumer, check);
         let request = || Delivery {
             key: handler::Key::Notarized { round: round(2) },

@@ -3,7 +3,6 @@
 use crate::simplex::marshal::resolver::handler::{
     self, Annotation, Key, Receiver as HandlerReceiver,
 };
-use commonware_actor::mailbox;
 use commonware_cryptography::Digest;
 use commonware_p2p::{Blocker, Provider, Receiver as P2pReceiver, Sender};
 use commonware_resolver::p2p;
@@ -112,9 +111,9 @@ where
     N: Array,
 {
     // Every handler entry is one message the network admitted on the backfill channel, and peer
-    // requests are dropped once the ready queue is full, so hold as many as the channel.
-    let (sender, receiver) = mailbox::new(context.child("handler"), backfill.1.capacity());
-    let handler = handler::Handler::new(sender);
+    // requests are dropped once their ready queue is full, so each queue holds as many as the
+    // channel.
+    let (receiver, handler) = handler::init(context.child("handler"), backfill.1.capacity());
     let (_, resolver) = crate::repair::start(
         context.child("resolver"),
         p2p::Config {
@@ -132,5 +131,5 @@ where
         backfill,
         check,
     );
-    (HandlerReceiver::new(receiver), resolver)
+    (receiver, resolver)
 }
