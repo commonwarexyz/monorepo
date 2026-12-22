@@ -213,9 +213,9 @@
 //! also expires the due timers of a peer stalled in a long poll (see
 //! [`super::sched::timers`]).
 //!
-//! A pool worker looks at the global queue first at most every
-//! [`Config::with_global_queue_interval`] picks, and about every
-//! [`GLOBAL_CHECK`] of polling when its polls are long. On other picks it
+//! A pool worker looks at the global queue first at least once every
+//! [`Config::with_global_queue_interval`] picks, and sooner when its polls are
+//! long, aiming for a look every [`GLOBAL_CHECK`] of polling. On other picks it
 //! tries the global queue if its run queue is empty and the global mirror is
 //! nonzero. Taking a share returns one runnable to poll next and queues the
 //! rest in the run queue, no more than it has room for and no more than would
@@ -430,8 +430,8 @@ pub struct Config {
     /// How long a blocking thread beyond the minimum waits idle for another
     /// task before it exits, defaulting to 10 seconds.
     blocking_keep_alive: NonZeroDuration,
-    /// A busy pool worker looks at the global queue first at most every Nth
-    /// poll, defaulting to 31.
+    /// A busy pool worker looks at the global queue first at least once every N
+    /// polls, defaulting to 31.
     global_queue_interval: NonZeroU32,
     /// SQ entries of each worker's ring, defaulting to 1024, or 128 in tests.
     ring_size: NonZeroU32,
@@ -556,12 +556,14 @@ impl Config {
     }
 
     /// Set how often a busy pool worker looks at the global queue first: at
-    /// most every `interval`th poll. Defaults to 31.
+    /// least once every `interval` polls. Defaults to 31.
     ///
-    /// A worker whose polls are long looks sooner, about every 200 us of
-    /// polling but at most every other poll, so global work waits about as long
-    /// behind long polls as behind short ones. An interval of 2 or less is not
-    /// paced.
+    /// A worker whose polls are long looks sooner, aiming for a look every 200
+    /// us of polling but never more often than every other poll, so polls over
+    /// 100 us leave the looks further apart. It measures its polls only as it
+    /// looks, so the pace follows a change in their length a look or two later.
+    /// An interval of 1 or 2 is not paced, so the looks come exactly that
+    /// often.
     ///
     /// A smaller interval starts tasks in the global queue sooner at the cost
     /// of more synchronization. At 1, a busy worker checks the global queue
@@ -730,7 +732,7 @@ impl Config {
     }
 
     /// Return how often a busy pool worker looks at the global queue first:
-    /// at most every Nth poll.
+    /// at least once every N polls.
     pub const fn global_queue_interval(&self) -> NonZeroU32 {
         self.global_queue_interval
     }

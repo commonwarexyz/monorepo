@@ -693,9 +693,9 @@ pub struct Shift<'a> {
 }
 
 impl<'a> Shift<'a> {
-    /// A cadence for a worker of `pool` that looks at the global queue first
-    /// at most every `interval` picks, and about every [`GLOBAL_CHECK`] when
-    /// its polls are long. `interval` must be nonzero.
+    /// A cadence for a worker of `pool` that looks at the global queue first at
+    /// least once every `interval` picks, and sooner when its polls are long,
+    /// aiming for [`GLOBAL_CHECK`] between looks. `interval` must be nonzero.
     pub const fn new(pool: &'a Pool, interval: u32) -> Self {
         Self {
             pool,
