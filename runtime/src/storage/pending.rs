@@ -65,8 +65,8 @@ pub(super) struct Hooks {
     /// Pause the next admission before it inspects the name's entry, letting predecessor work
     /// retire.
     pub(super) before_admit: Mutex<Option<(OneshotSender<()>, MpscReceiver<()>)>>,
-    /// Pause the next removal that kept a blob open across its unlink once it has released the
-    /// namespace, before it closes the blob.
+    /// Pause the next removal that kept a blob open across its unlink once it has delivered its
+    /// result and released the namespace, before it closes the blob.
     pub(super) before_close: Mutex<Option<(OneshotSender<()>, MpscReceiver<()>)>>,
 }
 
