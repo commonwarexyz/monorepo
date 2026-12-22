@@ -372,6 +372,9 @@ commonware_macros::stability_scope!(ALPHA {
     /// Panics if inputs.len() != outputs.len().
     pub fn hash_many<T: AsRef<[u8]>>(inputs: &[T], outputs: &mut [[u8; OUT_LEN]]) {
         assert_eq!(inputs.len(), outputs.len());
+        #[cfg(test)]
+        tests::record(tests::Kernel::Batch(inputs.len()));
+
         let mut i = 0usize;
         while i < inputs.len() {
             let first = inputs[i].as_ref();
@@ -924,12 +927,105 @@ commonware_macros::stability_scope!(ALPHA {
         use super::{hazmat::*, *};
         use crate::compress::HashSingleChunkOp;
         use blake3::hazmat::HasherExt as _;
-        use commonware_simd::{ArmV9, Operation, Simd, check_consistent, dispatch};
-        use core::array;
-        use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+        use commonware_cryptography::Hasher as _;
+        use commonware_parallel::{Rayon, mocks::Explorer, rayon::ThreadPoolBuilder};
+        use commonware_simd::{
+            ArmV9, Operation, Simd, check_consistent, dispatch, emulated::EmulatedX86V4C,
+        };
+        use commonware_utils::NZUsize;
+        use core::{array, cell::RefCell};
+        use std::{
+            io::{ErrorKind, Read as _, Seek as _, SeekFrom},
+            sync::Arc,
+        };
+
+        use Kernel::{Batch, Subtree};
+
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        pub(super) enum Kernel {
+            Batch(usize),
+            Subtree(u64, usize),
+        }
+
+        thread_local! {
+            static CALLS: RefCell<Option<Vec<Kernel>>> = const { RefCell::new(None) };
+        }
+
+        pub(super) fn record(kernel: Kernel) {
+            CALLS.with_borrow_mut(|calls| {
+                if let Some(calls) = calls {
+                    calls.push(kernel);
+                }
+            });
+        }
+
+        fn kernels(parallelism: usize, run: impl FnOnce(&Explorer) + Send) -> Vec<Kernel> {
+            // Run every batch on one worker so the trace belongs to this call alone.
+            let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap());
+            let strategy = Rayon::with_pool(pool.clone()).with_parallelism(NZUsize!(parallelism));
+            pool.install(|| {
+                CALLS.replace(Some(Vec::new()));
+                run(&Explorer::parallel(&strategy));
+                let mut calls = CALLS.take().unwrap();
+                calls.sort_unstable();
+                calls
+            })
+        }
 
         fn pattern(len: usize) -> Vec<u8> {
             (0..len).map(|i| (i % 251) as u8).collect()
+        }
+
+        #[test]
+        fn four_chunk_batches_keep_kernel_groups_together() {
+            // Only the eight-message kernel groups four-chunk inputs.
+            assert_eq!(EmulatedX86V4C.execute(simd::FourChunkWidth), Some(NZUsize!(8)));
+            if dispatch(simd::FourChunkWidth).is_none() {
+                return;
+            }
+
+            // Seven full groups leave a single six-message tail.
+            let data = pattern(4 * CHUNK_LEN);
+            let expected = commonware_cryptography::Blake3::hash(&[&data]);
+            let calls = kernels(8, |strategy| {
+                assert_eq!(Blake3::hash_many(&[&data; 62], strategy), [expected; 62]);
+            });
+            assert_eq!(calls[0], Batch(6));
+            assert_eq!(calls[1..], [Batch(8); 7]);
+        }
+
+        #[test]
+        fn parallel_subtrees_split_only_at_part_boundaries() {
+            // Both halves of a contiguous message fit in one dispatch each.
+            const HALF: usize = 64 * CHUNK_LEN;
+            let data = pattern(2 * HALF - 1);
+            let expected = commonware_cryptography::Blake3::hash(&[&data]);
+            let calls = kernels(2, |s| {
+                assert_eq!(Blake3::hash_across(&[&data], s), expected);
+            });
+            assert_eq!(calls, [Subtree(0, HALF), Subtree(64, HALF - 1)]);
+
+            // A slice boundary inside the last chunk splits only the right subtree.
+            let (body, tail) = data.split_at(data.len() - 8);
+            let calls = kernels(2, |s| {
+                assert_eq!(Blake3::hash_across(&[body, &[], tail], s), expected);
+            });
+            assert_eq!(
+                calls,
+                [Subtree(0, HALF), Subtree(64, HALF / 2), Subtree(96, HALF / 2 - 1)]
+            );
+        }
+
+        #[test]
+        fn streaming_keeps_the_largest_aligned_subtree() {
+            // One byte remains for finalization after the entire subtree.
+            let data = pattern(128 * CHUNK_LEN + 1);
+            let calls = kernels(1, |_| {
+                let mut state = Hasher::new();
+                state.update(&data);
+                assert_eq!(state.finalize().as_bytes(), blake3::hash(&data).as_bytes());
+            });
+            assert_eq!(calls, [Subtree(0, 128 * CHUNK_LEN)]);
         }
 
         #[test]
@@ -1003,7 +1099,7 @@ commonware_macros::stability_scope!(ALPHA {
         #[test]
         fn xof_output_and_seek_match_reference() {
             // Start both output readers from the same input.
-            for len in [0, 32, 64, 1024, 4096, 35000] {
+            for len in [0, 32, 64, 1024, 4096, 35000, 128 * CHUNK_LEN + 1] {
                 let data = pattern(len);
                 let mut h_ref = blake3::Hasher::new();
                 h_ref.update(&data);

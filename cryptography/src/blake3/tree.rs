@@ -8,6 +8,28 @@ use blake3::{CHUNK_LEN, hazmat::ChainingValue};
 use commonware_parallel::Strategy;
 use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
 
+// Keep a partial chunk with the last complete one. Empty messages take no
+// units, so appending one leaves the other messages' boundaries intact.
+fn message_units(len: usize) -> usize {
+    (len / CHUNK_LEN).max(usize::from(len != 0))
+}
+
+// Estimate bytes per unit independently of where the batch can split.
+fn batch_work<M: AsRef<[u8]>>(messages: &[M]) -> Option<(usize, usize)> {
+    if messages.iter().all(|m| m.as_ref().len() < 2 * CHUNK_LEN) {
+        return None;
+    }
+
+    let mut units = 0usize;
+    let mut bytes = 0usize;
+    for message in messages {
+        let len = message.as_ref().len();
+        units = units.checked_add(message_units(len))?;
+        bytes = bytes.saturating_add(len);
+    }
+    Some((units, bytes.div_ceil(units)))
+}
+
 /// Hash independent messages in order. `hash` must return one digest per whole
 /// message in input order, using the same BLAKE3 mode as `H`.
 pub fn hash_many<H: Backend, M: AsRef<[u8]> + Sync>(
@@ -15,74 +37,71 @@ pub fn hash_many<H: Backend, M: AsRef<[u8]> + Sync>(
     hash: impl Fn(&[M]) -> Vec<Digest> + Sync,
     strategy: &impl Strategy,
 ) -> Vec<Digest> {
-    // Keep the single-message path and the whole-message kernels for short inputs.
+    // Use whole messages when none can split or overlapping inputs overflow the unit count.
     if let [message] = messages {
         return Vec::from([H::hash_across(&[message.as_ref()], strategy)]);
     }
-    if messages.iter().all(|m| m.as_ref().len() < 2 * CHUNK_LEN) {
+    let Some((units, multiplier)) = batch_work(messages) else {
         return crate::hash_batches(messages, 1, strategy, hash);
-    }
+    };
 
-    // A partial chunk stays with the last complete chunk. Empty messages take
-    // no units, so appending one leaves the other messages' boundaries intact.
-    //
-    //   message   A A A A | A B B B
-    //   unit      0 1 2 3 | 4 5 6 7
-    //   batch     0..4    | 4..8
-    let mut inputs = Vec::with_capacity(messages.len());
-    let mut units = 0usize;
-    for message in messages {
-        let bytes = message.as_ref();
-        let count = (bytes.len() / CHUNK_LEN).max(usize::from(!bytes.is_empty()));
-        let Some(end) = units.checked_add(count) else {
-            // Overlapping inputs can exceed the address space in aggregate.
-            return crate::hash_batches(messages, 1, strategy, hash);
-        };
-        inputs.push((units..end, bytes));
-        units = end;
-    }
-
-    strategy.run_batches(units, NonZeroUsize::MIN, CHUNK_LEN, |batches| {
+    strategy.run_batches(units, NonZeroUsize::MIN, multiplier, |batches| {
         if batches.is_whole() {
             return hash(messages);
         }
 
-        // A batch owns messages ending in its range, including empty messages
-        // at its right edge. The first batch also owns any leading empty inputs.
+        // Walk the ordered cuts once. A batch owns each message ending in its
+        // range, including empty messages at the cut and any leading empties.
+        //
+        //   message   A A A A | A B B B
+        //   unit      0 1 2 3 | 4 5 6 7
+        //   batch     0..4    | 4..8
         let batches = batches.map_collect_vec(
-            |ranges| ranges,
-            |range| {
-                let mut first =
-                    inputs.partition_point(|(span, _)| range.start != 0 && span.end <= range.start);
-                let end = inputs.partition_point(|(span, _)| span.end <= range.end);
-
+            |ranges| {
+                let mut next = 0;
+                let mut base = 0;
+                ranges.into_iter().map(move |range| {
+                    let first = next;
+                    let first_base = base;
+                    while let Some(message) = messages.get(next) {
+                        let end = base + message_units(message.as_ref().len());
+                        if end > range.end {
+                            break;
+                        }
+                        base = end;
+                        next += 1;
+                    }
+                    (range, first..next, first_base, base)
+                })
+            },
+            |(range, mut whole, first_base, end_base)| {
                 // Only the first and last messages can be partial. Both cuts
                 // can fall in the same message, which then ends in a later batch.
-                let fragment = |i: usize| {
-                    let (span, bytes) = &inputs[i];
-                    let start = range.start.saturating_sub(span.start);
-                    let stop = range.end.min(span.end) - span.start;
+                let fragment = |i: usize, base| {
+                    let bytes = messages[i].as_ref();
+                    let full = bytes.len() / CHUNK_LEN;
+                    let start = range.start.saturating_sub(base);
+                    let stop = (range.end - base).min(full);
                     let input = Input {
-                        parts: &[*bytes],
+                        parts: &[bytes],
                         base: 0,
                     };
                     (
                         i,
-                        stop == span.len(),
+                        (stop == full).then(|| bytes.len().div_ceil(CHUNK_LEN)),
                         input.hash::<H>(start..stop, bytes.len()),
                     )
                 };
                 let mut parts = Vec::new();
-                if first < end && inputs[first].0.start < range.start {
-                    parts.push(fragment(first));
-                    first += 1;
+                if !whole.is_empty() && first_base < range.start {
+                    parts.push(fragment(whole.start, first_base));
+                    whole.start += 1;
                 }
-                if end < inputs.len() && inputs[end].0.start < range.end {
-                    parts.push(fragment(end));
+                if end_base < range.end {
+                    parts.push(fragment(whole.end, end_base));
                 }
 
                 // Whole messages stay together for the batch kernel.
-                let whole = first..end;
                 let digests = if whole.is_empty() {
                     Vec::new()
                 } else {
@@ -97,10 +116,9 @@ pub fn hash_many<H: Backend, M: AsRef<[u8]> + Sync>(
         let mut nodes = Vec::new();
         for (whole, digests, parts) in batches {
             out[whole].copy_from_slice(&digests);
-            for (i, last, part) in parts {
+            for (i, chunks, part) in parts {
                 nodes.extend(part);
-                if last {
-                    let chunks = inputs[i].1.len().div_ceil(CHUNK_LEN);
+                if let Some(chunks) = chunks {
                     out[i] = Digest(reduce::<H>(&mut nodes.drain(..).peekable(), chunks, true));
                 }
             }
@@ -281,4 +299,19 @@ pub fn hash_across<H: Backend>(parts: &[&[u8]], strategy: &impl Strategy) -> Dig
         let mut nodes = batches.into_iter().flatten().peekable();
         Digest(reduce::<H>(&mut nodes, len.div_ceil(CHUNK_LEN), true))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_batches_use_average_bytes_per_unit() {
+        let data = [0; 2 * CHUNK_LEN];
+        assert_eq!(batch_work(&[&data[..32], &[], &data[1..]]), None);
+        let work = |len| batch_work(&[&data[..len], &[], &data]);
+        assert_eq!(work(32), Some((3, (2 * CHUNK_LEN + 32).div_ceil(3))));
+        assert_eq!(work(CHUNK_LEN), Some((3, CHUNK_LEN)));
+        assert_eq!(work(0), Some((2, CHUNK_LEN)));
+    }
 }
