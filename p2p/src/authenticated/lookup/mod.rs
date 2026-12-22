@@ -4527,7 +4527,10 @@ mod tests {
             // Only the two secondary peers dial. Both connect to the broadcaster.
             let keys = [10, 11, 12].map(ed25519::PrivateKey::from_seed);
             let address = |i: usize| SocketAddr::from(([127, 0, 0, 1], 12_000 + i as u16));
-            let peer = |i: usize| (keys[i].public_key(), Address::Symmetric(address(i)));
+            let peer = |i: usize| {
+                let key = keys[i].public_key();
+                (key.clone(), (Address::Symmetric(address(i)), key))
+            };
             let peers = TrackedPeers::new(
                 Map::try_from([peer(0)]).unwrap(),
                 Map::try_from([peer(1), peer(2)]).unwrap(),
@@ -4540,8 +4543,7 @@ mod tests {
                 let handshake = SakeSigned::<_, ChaCha20Poly1305, Chains>::new(sake::Sake::new(
                     identity, bound, bound,
                 ));
-                let entry =
-                    handshake.signed_keyed::<ed25519::PublicKey, Blake3>(sake::KeyedVersion::V1);
+                let entry = handshake.signed::<ed25519::PublicKey, Blake3>(1);
                 let cfg = Config::local(
                     handshake,
                     b"fanout",

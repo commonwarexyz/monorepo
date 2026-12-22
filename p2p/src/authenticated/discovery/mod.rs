@@ -604,9 +604,11 @@
 //! });
 //! ```
 
+#[commonware_macros::stability(ALPHA)]
+use commonware_cryptography::handshake::sake::signing::Keys;
 use commonware_runtime::IoBuf;
 #[commonware_macros::stability(ALPHA)]
-use commonware_stream::signed::SakeSigned;
+use commonware_stream::signed::{Material, SakeSigned};
 use commonware_stream::{
     Upgrader as StreamUpgrader,
     cups::Cups,
@@ -749,8 +751,8 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<N: Clone, C, R> HasIdentity for SakeSigned<N, C, R> {
-    type Identity = Identity<N>;
+impl<N: Clone, C, R: Keys> HasIdentity for SakeSigned<N, C, R> {
+    type Identity = Identity<N, Material<R>>;
 
     fn identity(&self) -> &Self::Identity {
         self.handshake.identity()
@@ -758,7 +760,7 @@ impl<N: Clone, C, R> HasIdentity for SakeSigned<N, C, R> {
 }
 
 /// The handshake suite selects the identity key, whatever records follow the handshake.
-impl<N: Array, S: AsRef<sake::Suite>> Records<N, S> for Identity<N> {
+impl<N: Array, S: AsRef<sake::Suite>, M: 'static> Records<N, S> for Identity<N, M> {
     fn signatures(&self) -> Signatures<N> {
         let max_named_size = self.max_signature_size();
         let Some(keyed_size) = self.keyed_signature_size() else {
@@ -3284,7 +3286,8 @@ mod tests {
         );
 
         // A peer named by its key verifies under a keyed suite.
-        let identity = Identity::new(key.clone()).with::<Blake3>(signer.clone(), sake::X25519);
+        let identity: Identity<_> =
+            Identity::new(key.clone()).with::<Blake3>(signer.clone(), sake::X25519);
         let signature = Records::sign(&identity, &keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |name, suite| {
             Records::verify(
@@ -3334,7 +3337,8 @@ mod tests {
 
         // A secp256r1 name is not the encoding of an Ed25519 key.
         let name = standard::PrivateKey::from_seed(0).public_key();
-        let identity = Identity::new(name.clone()).with::<Blake3>(signer, sake::X25519);
+        let identity: Identity<_> =
+            Identity::new(name.clone()).with::<Blake3>(signer, sake::X25519);
         assert!(matches!(
             Records::<_, SakeCupsSuite>::signatures(&identity),
             Signatures::NamedOnly { .. }
@@ -3362,7 +3366,7 @@ mod tests {
         let key = ed25519::PrivateKey::from_seed(10);
         let next = ed25519::PrivateKey::from_seed(11);
         let local = peers.signed(0, [key.clone(), next.clone()]);
-        let entry = local.signed_named::<ed25519::PublicKey, Blake3>(3);
+        let entry = local.signed::<ed25519::PublicKey, Blake3>(3);
         let own = entry.suite(&key.public_key());
         let identity = local.identity();
         let signature = Records::sign(identity, &own, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
@@ -3672,7 +3676,7 @@ mod tests {
                 sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
-            let signed = first.signed_named::<_, Blake3>(3);
+            let signed = first.signed::<_, Blake3>(3);
 
             // Only the first two nodes know the keyed set.
             let mut nodes = Vec::new();
@@ -3747,7 +3751,7 @@ mod tests {
                         Duration::from_secs(10),
                     ));
                 }
-                let entry = transport.signed_named::<_, Blake3>(3);
+                let entry = transport.signed::<_, Blake3>(3);
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {

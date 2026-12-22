@@ -71,13 +71,12 @@
 //! # Versions
 //!
 //! Peers must agree on the [Version] and transcript hasher out of band. The version determines
-//! which packets each signature covers. All versions share the same message formats.
+//! which packets each signature covers. All versions share the same message formats. Every version
+//! runs a KEM. Signing keys require [Version::V2].
 //!
 //! - [Version::V0] uses `_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE` and
-//!   [transcript::Version::V0](crate::transcript::Version::V0). The packet layout must be
-//!   unambiguous across V0 exchanges in the same application namespace. For signing exchanges,
-//!   this includes the record protocol's domain and parameters.
-//!   V0 commits `D` after `sig_D`, so it requires a signature scheme with
+//!   [transcript::Version::V0](crate::transcript::Version::V0). The fixed packet schema makes this
+//!   framing unambiguous. V0 commits `D` after `sig_D`, so it requires a signature scheme with
 //!   conservative exclusive ownership. If a signature also verifies under a different public key, a
 //!   dialer can complete the exchange under that key when the listener admits it.
 //! - [Version::V1] uses `_COMMONWARE_CRYPTOGRAPHY_SAKE` and

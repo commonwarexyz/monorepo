@@ -1491,7 +1491,7 @@ mod tests {
 
         // A secp256r1 name is a label until the identity also has a secp256r1 signer.
         let signer = PrivateKey::from_seed(0);
-        let identity = Identity::new(signer.public_key())
+        let identity: Identity<_> = Identity::new(signer.public_key())
             .with::<Blake3>(ed25519::PrivateKey::from_seed(1), X25519);
         let config = |signatures: Signatures<PublicKey>| PayloadConfig {
             max_bit_vec: 8,
