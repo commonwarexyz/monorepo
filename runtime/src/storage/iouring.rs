@@ -111,7 +111,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -202,39 +202,6 @@ fn retry_on_fd_exhaustion<T>(
             }
             result => return result,
         }
-    }
-}
-
-/// The result of a batch and the signal that wakes its observers.
-///
-/// A oneshot send can run the receiver's waker immediately. A successor
-/// must see the result as soon as it gets a turn, but the waker may itself
-/// need that turn. Publish first, release the turns, then send.
-struct BatchReply {
-    /// Read directly by both [Removal::peek] and polling observers.
-    outcome: Arc<OnceLock<Result<(), Error>>>,
-    /// Wakes observers that polled before the outcome was available.
-    notify: oneshot::Sender<()>,
-}
-
-impl BatchReply {
-    /// Pair the worker's reply with the caller's cloneable completion.
-    fn new() -> (Self, Removal) {
-        let (notify, receive) = oneshot::channel();
-        let outcome = Arc::new(OnceLock::new());
-        let removal = Removal::published(outcome.clone(), receive);
-
-        (Self { outcome, notify }, removal)
-    }
-
-    /// Complete the batch, including a failure before it acquired every turn.
-    fn finish(self, result: Result<(), Error>, reservation: pool::Reservation) {
-        self.outcome
-            .set(result)
-            .expect("the batch publishes only once");
-
-        drop(reservation);
-        let _ = self.notify.send(());
     }
 }
 
@@ -358,14 +325,16 @@ impl Storage {
             Err(error) => return (Removal::ready(Err(error)), None),
         };
 
-        let (reply, result) = BatchReply::new();
+        let (send, receive) = oneshot::channel();
+        let result = Removal::submitted(async move { receive.await.unwrap_or(Err(Error::Closed)) });
         let storage = self.clone();
 
         // A failed dependency releases even the positions still queued
         // behind other operations, without submitting a filesystem job.
         let submit = move |dependency| {
             if let Err(error) = dependency {
-                reply.finish(Err(error), reservation);
+                drop(reservation);
+                let _ = send.send(Err(error));
                 return;
             }
 
@@ -382,7 +351,10 @@ impl Storage {
                 // Retained files cannot release descriptors until the batch
                 // is done with all of its own directory opens.
                 let close = storage.pool.track_close(unlinked);
-                reply.finish(outcome, reservation);
+
+                // Sending can wake a caller that needs one of these partitions.
+                drop(reservation);
+                let _ = send.send(outcome);
 
                 // Keep the storage hold until the retained files have closed.
                 storage.reclaim(close);
@@ -1078,6 +1050,7 @@ mod tests {
             atomic::{AtomicU64, Ordering},
             mpsc,
         },
+        task::{Wake, Waker},
         thread,
         time::Duration,
     };
@@ -2406,34 +2379,58 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// After a pending peek, publication must be visible in the window
-    /// between releasing the partition and waking the shared completion.
+    /// A completion waker can immediately need the batch's partitions.
+    /// Check the turns from inside the callback, before the sender returns.
     #[test]
-    fn test_batch_peek_before_notification() {
-        let (reply, batch) = BatchReply::new();
-        assert!(batch.peek().is_none());
-
-        let mut waiter = batch.clone();
-        assert!((&mut waiter).now_or_never().is_none());
-
-        // Stop between publication and notification. Both a fresh clone
-        // and an existing waiter must agree with peek in this window.
-        reply.outcome.set(Err(Error::WriteFailed)).unwrap();
-        assert!(matches!(batch.peek(), Some(Err(Error::WriteFailed))));
-
-        for observer in [batch.clone(), waiter] {
-            assert!(matches!(
-                observer.now_or_never(),
-                Some(Err(Error::WriteFailed))
-            ));
+    fn test_batch_releases_turns_before_wake() {
+        struct CheckTurns {
+            pool: Arc<Pool>,
+            observed: mpsc::Sender<bool>,
         }
 
-        // Losing the notification cannot overwrite a published error.
-        drop(reply);
-        assert!(matches!(
-            futures::executor::block_on(batch),
-            Err(Error::WriteFailed)
-        ));
+        impl Wake for CheckTurns {
+            fn wake(self: Arc<Self>) {
+                let released = !self.pool.has_turn("a") && !self.pool.has_turn("b");
+                self.observed.send(released).unwrap();
+            }
+        }
+
+        let (storage, dir) = single_threaded_storage();
+        for partition in ["a", "b"] {
+            fs::create_dir(dir.join(partition)).unwrap();
+            fs::write(dir.join(partition).join(hex(b"x")), []).unwrap();
+        }
+
+        // Fail the dependency first so the second batch can remove both files.
+        for dependency in [Err(Error::WriteFailed), Ok(())] {
+            let items = ["a", "b"].map(|p| (p.to_owned(), b"x".to_vec()));
+            let (send, receive) = oneshot::channel();
+            let after = Removal::submitted(async move { receive.await.unwrap() });
+            let (mut batch, wait) = storage.submit_batch(items.into(), Some(after));
+
+            // Register the observer while the batch owns both turns.
+            let (observed, released) = mpsc::channel();
+            let waker = Waker::from(Arc::new(CheckTurns {
+                pool: storage.pool.clone(),
+                observed,
+            }));
+            assert!(
+                batch
+                    .poll_unpin(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert!(storage.pool.has_turn("a") && storage.pool.has_turn("b"));
+
+            let success = dependency.is_ok();
+            send.send(dependency).unwrap();
+            assert!(wait.unwrap().now_or_never().is_some());
+
+            assert!(released.recv_timeout(Duration::from_secs(10)).unwrap());
+            assert_eq!(batch.now_or_never().unwrap().is_ok(), success);
+        }
+
+        storage.shutdown();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A completed dependency needs no runtime poll before the storage
@@ -2464,7 +2461,7 @@ mod tests {
     }
 
     /// Cloning a waker can peek at the same batch while it is pending.
-    /// The scan then fences the removal before the next peek.
+    /// A later scan observes the deletion independently of the ticket.
     #[test]
     fn test_batch_observer_can_peek_during_registration() {
         let cfg = iouring::Config::default();
@@ -2485,11 +2482,11 @@ mod tests {
                     .is_pending()
             );
 
-            // The scan cannot run until the batch publishes and releases p.
+            // The scan can finish between the turn release and the send.
             drop(first);
             assert!(ctx.scan("p").await.unwrap().is_empty());
+            (&mut batch).await.unwrap();
             assert!(matches!(batch.peek(), Some(Ok(()))));
-            batch.await.unwrap();
         });
 
         fs::remove_dir_all(dir).unwrap();
