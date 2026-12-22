@@ -283,7 +283,8 @@ impl Pool {
         ReclaimGuard::new(&self.0, &mut self.0.state.lock())
     }
 
-    /// Retry only a failed descriptor allocation, never a mutation or sync.
+    /// Retry on descriptor exhaustion. The operation must be safe to repeat
+    /// after partial progress and must report sync failures separately.
     pub(super) fn retry_open<T>(
         &self,
         mut open: impl FnMut() -> Result<T, Error>,

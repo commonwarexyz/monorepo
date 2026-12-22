@@ -282,6 +282,10 @@ impl Storage {
             } else {
                 // The caller may have cancelled an open since admission.
                 let waker = Reply::publish(sender, result);
+
+                // Waking the opener before each close could let a loop of
+                // sequential opens tie up the whole pool with slow closes.
+                // A caller polled for another reason can still take the result.
                 if let Some((close, _guard)) = cleanup.reclaim {
                     turn.release();
                     close();
@@ -330,10 +334,14 @@ impl Storage {
             return sync_open_dir(&dir, &path);
         }
 
-        // Distinguish missing partitions from other filesystem failures.
-        fs::remove_dir_all(&path).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-            _ => Error::Io(error.into()),
+        // Opening the partition can exhaust descriptors before the first unlink.
+        // If traversal later needs another descriptor, the turn still excludes
+        // new entries, so a retry removes only the remaining contents.
+        self.pool.retry_open(|| {
+            fs::remove_dir_all(&path).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
+                _ => Error::Io(error.into()),
+            })
         })?;
 
         // Retire the removed names before the directory sync makes the removal durable.
@@ -1399,6 +1407,63 @@ mod tests {
         assert_eq!(names.unwrap().unwrap(), [b"x".to_vec()]);
 
         drop(open);
+        storage.shutdown();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A dropped blob can still own the descriptor needed to open its
+    /// partition for removal. Exhaust descriptors only in a child process.
+    #[test]
+    fn test_partition_removal_reclaims_queued_descriptor() {
+        const CHILD: &str = "COMMONWARE_TEST_PARTITION_DESCRIPTOR_LIMIT";
+        if env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test = format!("{module}::test_partition_removal_reclaims_queued_descriptor");
+            let output = std::process::Command::new("sh")
+                .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+                .arg(env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}{stderr}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        let (storage, directory) = test_storage(NZU32!(2));
+        let (blob, _) = futures::executor::block_on(storage.open("p", b"x")).unwrap();
+
+        // Keep the only background closer busy so the blob stays queued.
+        let (start, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        storage.pool.opened();
+        storage.pool.close(SlowClose(start, wait));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(blob);
+
+        // The removal worker must reclaim the queued descriptor itself.
+        let mut files = Vec::new();
+        loop {
+            match File::open("/dev/null") {
+                Ok(file) => files.push(file),
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                    break;
+                }
+            }
+            assert!(files.len() < 64);
+        }
+
+        let result = futures::executor::block_on(storage.remove("p", None));
+        drop(files);
+        release.send(()).unwrap();
+        result.unwrap();
+        assert!(!directory.join("p").exists());
+
         storage.shutdown();
         fs::remove_dir_all(directory).unwrap();
     }
