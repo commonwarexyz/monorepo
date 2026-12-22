@@ -22,7 +22,7 @@
 
 use super::{
     Available, DaCertificateOf, DaSubject, Error, Generic, Namespace, NullifyFaults,
-    NullifySubject, Ordinary as OrdinaryMessage, OrdinarySubject, Scheme as Suite,
+    NullifySubject, OrdinarySubject, Scheme as Suite,
 };
 use crate::{
     Epochable,
@@ -59,10 +59,6 @@ impl wots_c::Role for Ordinary {
     fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
         subject.epoch()
     }
-
-    fn control<D: Digest>(subject: &Self::Subject<'_, D>) -> bool {
-        !matches!(subject.0, OrdinaryMessage::TransactionBlock { .. })
-    }
 }
 
 impl wots_c::Role for Availability {
@@ -73,10 +69,6 @@ impl wots_c::Role for Availability {
 
     fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
         subject.epoch()
-    }
-
-    fn control<D: Digest>(_: &Self::Subject<'_, D>) -> bool {
-        false
     }
 }
 

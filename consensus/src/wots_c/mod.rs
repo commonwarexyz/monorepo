@@ -70,12 +70,22 @@
 //! worker scratch. Recovery rebuilds only the current subtree before resuming
 //! signing and reconstructs remaining pages in the background.
 //!
-//! The catalog keeps installed manifests in memory and on disk through epoch
-//! retirement. With `n` members, remote discovery can add up to
-//! `(n + 1) * burst` manifests per interval. The extra budget covers all
-//! non-member suppliers. Multiply by the number of windows and the manifest
-//! size to budget for encoded data. Restarts open fresh windows. Account for
-//! local publications, explicit imports and index overhead separately.
+//! The catalog keeps every installed manifest in memory and on disk until the
+//! epoch retires, since a later certificate can name any of them. Each member
+//! can issue [`GENERATIONS`] replacements by default, or the number given to
+//! [`Catalog::with_generations`]. At the Multimmit defaults, a member that uses
+//! all 128 adds 35 MB to every node. An honest member adds one manifest per
+//! spent forest and one per restart, so size the limit as the epoch's
+//! signatures divided by the data slots of a forest, plus the restarts to
+//! survive. A member that reaches the limit stops signing until the next epoch.
+//!
+//! Only a member that signs two manifests with one serial can exceed the limit.
+//! Its peers block it. Suppliers can still relay its other forests, so
+//! [`Config::burst`] and [`Config::interval`] limit how fast each supplier adds
+//! any manifest. One discovery per minute lets a supplier add 389 MB a day at
+//! the Multimmit defaults. A supplier needs one discovery per forest that its
+//! artifacts name and the receiver lacks, so keep the burst near the committee
+//! size and lengthen the interval instead.
 //!
 //! Each restart skips up to one [lease](Config::lease) of unused slots and
 //! discards any prepared standby. Near exhaustion, data signing may wait for
@@ -114,10 +124,12 @@ use commonware_cryptography_wots_c::{
     consensus::{EpochRoots, refresh::Forest},
 };
 use commonware_storage::Error as StorageError;
+use commonware_utils::NZU32;
 pub use gate::{Gate, References, both};
 pub(crate) use gate::{Parked, Pending};
 pub use scheme::{Role, Scheme};
 pub use signing::{Initial, Session};
+use std::num::NonZeroU32;
 pub use wire::{Certificate, Manifest, Signature};
 
 /// A live engine bound to the refresh service that supplies its verification
@@ -132,6 +144,9 @@ pub type Authority = slh::PrivateKey<SlhDsaSha2_128s>;
 
 /// Public SLH-DSA-SHA2-128s authority key registered in the committee roster.
 pub type AuthorityKey = slh::PublicKey<SlhDsaSha2_128s>;
+
+/// Default number of replacement forests each member can use in one epoch.
+pub const GENERATIONS: NonZeroU32 = NZU32!(128);
 
 /// SHA-256 hash of a forest's canonical descriptor, independent of SLH signature bytes.
 pub type ForestId = Digest;

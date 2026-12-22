@@ -28,7 +28,8 @@ use commonware_storage::{
 use commonware_utils::{Participant, channel::watch, sequence::Unit, sync::Mutex};
 use rand_core::CryptoRng;
 use record::{Cursor, Private};
-use std::{collections::BTreeMap, convert::Infallible, pin::pin, sync::Arc};
+use std::{convert::Infallible, future::pending, pin::pin, sync::Arc};
+use tracing::warn;
 
 /// Initial rebuild batch size so the second subtree after recovery becomes ready quickly.
 const INITIAL_REBUILD_BATCH: usize = 4;
@@ -138,28 +139,6 @@ async fn restore<C: Context + Spawner, E: EpochConfig, V: Variant>(
         .ok_or(Error::Fenced)
 }
 
-fn validate_retired<P: PublicKey, E: EpochConfig, V: Variant>(
-    catalog: &Catalog<P, E, V>,
-    owner: Participant,
-    active_serial: u32,
-    entries: &[(ForestId, u32)],
-) -> Result<BTreeMap<ForestId, u32>, Error> {
-    let mut retired = BTreeMap::new();
-    let mut previous = None;
-    for &(old, limit) in entries {
-        let (serial, _) = catalog.lookup(owner, old).ok_or(Error::Fenced)?;
-        if previous.is_some_and(|prev| prev >= serial)
-            || serial >= active_serial
-            || limit as usize > E::SLOTS
-        {
-            return Err(Error::Fenced);
-        }
-        retired.insert(old, limit);
-        previous = Some(serial);
-    }
-    Ok(retired)
-}
-
 pub(super) type Key<E, V> = (ForestId, Permit<V, E>);
 
 struct Active<E: EpochConfig, V: Variant> {
@@ -168,7 +147,6 @@ struct Active<E: EpochConfig, V: Variant> {
     end: usize,
     reserve: usize,
     low: usize,
-    retired: BTreeMap<ForestId, u32>,
     fenced: bool,
 }
 
@@ -198,18 +176,6 @@ pub(super) struct Issuer<E: EpochConfig, V: Variant> {
 }
 
 impl<E: EpochConfig, V: Variant> Issuer<E, V> {
-    /// Returns whether `(id, slot)` falls within this signer's durable history.
-    ///
-    /// A journal entry may refer to any earlier generation. The local cursor
-    /// never advances based on an untrusted peer signature.
-    pub(super) fn issued(&self, id: ForestId, slot: u32) -> bool {
-        let active = self.active.lock();
-        if active.id == id {
-            return (slot as usize) < active.tree.next();
-        }
-        active.retired.get(&id).is_some_and(|end| slot < *end)
-    }
-
     /// Extract up to `count` available keys under one lock. The callback
     /// only moves keys into the caller's storage. Signing runs after unlock.
     pub(super) fn take(
@@ -237,10 +203,10 @@ impl<E: EpochConfig, V: Variant> Issuer<E, V> {
         Ok(granted)
     }
 
-    /// Direct signers need no heap allocation for a single key.
-    pub(super) fn take_one(&self, control: bool) -> Result<Option<Key<E, V>>, Error> {
+    /// Takes one key without allocating. A direct signer sends control traffic.
+    pub(super) fn take_one(&self) -> Result<Option<Key<E, V>>, Error> {
         let mut key = None;
-        self.take(1, control, |permit| key = Some(permit))?;
+        self.take(1, true, |permit| key = Some(permit))?;
         Ok(key)
     }
 
@@ -352,6 +318,7 @@ pub(super) struct Writer<C: Context, E: EpochConfig, V: Variant> {
     refill: watch::Receiver<()>,
     progress: watch::Sender<()>,
     lease: usize,
+    generations: u32,
 }
 
 impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, V> {
@@ -362,12 +329,13 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         }
     }
 
-    /// Rebuilds the remaining pages and prepares the next forest off the voter.
+    /// Rebuilds the remaining pages and prepares the next forest, if any, off the voter.
     fn prepare(
         &self,
         context: C,
         strategy: impl Strategy,
-    ) -> Handle<Result<PreparedForest<E, V>, Error>> {
+        successor: bool,
+    ) -> Handle<Result<Option<PreparedForest<E, V>>, Error>> {
         let issuer = Arc::clone(&self.issuer);
         let progress = self.progress.clone();
         let authority = self.authority.clone();
@@ -398,6 +366,9 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
             if issuer.refill.is_closed() {
                 return Err(Error::Closed);
             }
+            if !successor {
+                return Ok(None);
+            }
             let initial = Initial::<E, V>::generate(&mut rng, &strategy);
             let manifest = Manifest::sign(
                 &authority,
@@ -406,7 +377,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 serial,
                 Arc::clone(initial.tree.roots()),
             );
-            Ok(PreparedForest { initial, manifest })
+            Ok(Some(PreparedForest { initial, manifest }))
         })
     }
 
@@ -435,7 +406,6 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         )
         .await?;
 
-        let retired = validate_retired(&catalog, owner, cursor.serial, &cursor.retired)?;
         let lease = config.lease.get().min(E::SLOTS);
         let end = tree.next().saturating_add(lease).min(E::SLOTS);
         cursor.end = end as u32;
@@ -454,7 +424,6 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 id,
                 tree,
                 end,
-                retired,
                 reserve: config.control_reserve,
                 low: config.refill_threshold::<E>(),
                 fenced: false,
@@ -469,6 +438,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 refill,
                 progress,
                 lease,
+                generations: catalog.generations.get(),
             },
             Session { catalog, issuer },
         ))
@@ -494,7 +464,6 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 serial: 0,
                 last_prepared: 0,
                 end: 0,
-                retired: Vec::new(),
                 seed: initial.seed,
                 label: initial.tree.roots().label,
             };
@@ -546,11 +515,6 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
             id,
             serial,
         } = standby;
-        // `cursor.end` already bounds every slot that can be issued from the
-        // outgoing forest while `put_sync` runs, including any control vote
-        // taken concurrently before the swap completes.
-        let prior = (self.cursor.id, self.cursor.end);
-        self.cursor.retired.push(prior);
         self.cursor.id = id;
         self.cursor.serial = serial;
         self.cursor.label = initial.tree.roots().label;
@@ -561,7 +525,6 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         {
             let mut active = self.issuer.active.lock();
             active.tree = initial.tree;
-            active.retired.insert(prior.0, prior.1);
             active.id = id;
             active.end = end;
         }
@@ -582,11 +545,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
 
     /// A crash can abandon a standby but cannot fork its serial.
     async fn reserve_serial(mut self) -> Result<Self, Error> {
-        self.cursor.last_prepared = self
-            .cursor
-            .last_prepared
-            .checked_add(1)
-            .ok_or(Error::Fenced)?;
+        self.cursor.last_prepared += 1;
         self.sync_cursor().await
     }
 
@@ -610,7 +569,8 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
     }
 
     /// Keep one successor in preparation or on standby. Lease extensions
-    /// continue during both the build and the public journal sync.
+    /// continue during both the build and the public journal sync. Past the
+    /// last generation, signers spend the active forest and then wait.
     pub(super) async fn run(
         mut self,
         context: C,
@@ -618,10 +578,20 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         strategy: impl Strategy,
     ) -> Result<Infallible, Error> {
         loop {
-            self = self.reserve_serial().await?;
-            let build = self.prepare(context.child("prepare"), strategy.clone());
+            let successor = self.cursor.last_prepared < self.generations;
+            if successor {
+                self = self.reserve_serial().await?;
+            } else {
+                warn!(
+                    generations = self.generations,
+                    "no signing forest left after the active one"
+                );
+            }
+            let build = self.prepare(context.child("prepare"), strategy.clone(), successor);
             let mut publishing = pin!(async {
-                let prepared = build.await.map_err(|_| Error::Closed)??;
+                let Some(prepared) = build.await.map_err(|_| Error::Closed)?? else {
+                    return pending().await;
+                };
                 prepared.publish(&publisher).await
             });
             let standby = loop {

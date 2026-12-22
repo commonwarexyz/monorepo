@@ -21,6 +21,7 @@ use commonware_cryptography_wots_c::{
 use commonware_utils::{Participant, ordered::Set, sync::Mutex};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
     sync::Arc,
 };
 
@@ -106,19 +107,38 @@ pub struct Catalog<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVari
     pub(super) protocol: Protocol,
     pub(crate) epoch: Epoch,
     pub(crate) namespace: Vec<u8>,
+    pub(super) generations: NonZeroU32,
     manifests: Mutex<Inventory<E, V>>,
 }
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
-    /// Constructs a catalog by sorting `roster` by participant identity.
+    /// Constructs a catalog that accepts [`super::GENERATIONS`] replacement
+    /// forests per member.
     ///
-    /// Returns [`Error::Config`] if `roster` is empty, exceeds `u32::MAX`
-    /// members, or contains duplicate participant identities, authority keys
-    /// or initial root sets.
+    /// Returns the same errors as [`Self::with_generations`].
     pub fn new(
         protocol: Protocol,
         namespace: &[u8],
         epoch: Epoch,
+        roster: Vec<(P, Registration<E, V>)>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::with_generations(protocol, namespace, epoch, super::GENERATIONS, roster)
+    }
+
+    /// Constructs a catalog by sorting `roster` by participant identity.
+    ///
+    /// `generations` bounds the replacement forests of each member during the
+    /// epoch. It is part of [`Self::commitment`], so the whole committee must
+    /// agree on it. A member that uses its last forest up stops signing.
+    ///
+    /// Returns [`Error::Config`] if `roster` is empty, exceeds `u32::MAX`
+    /// members, or contains duplicate participant identities, authority keys
+    /// or initial root sets.
+    pub fn with_generations(
+        protocol: Protocol,
+        namespace: &[u8],
+        epoch: Epoch,
+        generations: NonZeroU32,
         mut roster: Vec<(P, Registration<E, V>)>,
     ) -> Result<Arc<Self>, Error> {
         if roster.is_empty() || roster.len() > u32::MAX as usize {
@@ -134,6 +154,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             .update(&(namespace.len() as u64).to_be_bytes())
             .update(namespace)
             .update(&epoch.get().to_be_bytes())
+            .update(&generations.get().to_be_bytes())
             .update(&(roster.len() as u32).to_be_bytes())
             .update(&(P::SIZE as u64).to_be_bytes());
         for (identity, entry) in &roster {
@@ -159,6 +180,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             protocol,
             epoch,
             namespace: namespace.to_vec(),
+            generations,
             manifests: Mutex::new(Inventory {
                 live: false,
                 proofs: BTreeMap::new(),
@@ -256,7 +278,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             .get(usize::from(manifest.issuer))
             .ok_or(Error::Invalid)?;
         if manifest.context != self.context
-            || manifest.serial == 0
+            || !(1..=self.generations.get()).contains(&manifest.serial)
             || manifest.id() != id
             || !owner
                 .authority

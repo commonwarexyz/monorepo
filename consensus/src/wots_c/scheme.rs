@@ -61,15 +61,6 @@ pub trait Role: Clone + fmt::Debug + Send + Sync + 'static {
     /// Signing and verification reject subjects whose epoch differs from the
     /// catalog's epoch.
     fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch;
-
-    /// Returns whether a direct signing request may spend from the control reserve.
-    ///
-    /// Control traffic (such as consensus votes and nullifications) defaults to
-    /// `true` so view progress continues while the next forest is prepared.
-    /// High-volume data roles override this to `false`.
-    fn control<D: Digest>(_subject: &Self::Subject<'_, D>) -> bool {
-        true
-    }
 }
 
 /// Pre-allocated one-time keys shared across role handles for one durable signing job.
@@ -230,14 +221,6 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         matches!(self.signing, Signing::Reserved(_))
     }
 
-    /// Rejects signatures attributed to this validator that were never issued
-    /// by its local durable signing history.
-    fn is_recognized_self_signature(&self, signer: Participant, sig: &Signature<E, V>) -> bool {
-        self.signing
-            .issuer()
-            .is_none_or(|me| me.owner != signer || me.issued(sig.forest, sig.vote.slot))
-    }
-
     fn stage_certificate<'a, D: Digest>(
         &self,
         subject: &R::Subject<'_, D>,
@@ -267,9 +250,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         subject: &R::Subject<'_, D>,
         sig: &'a Signature<E, V>,
     ) -> Option<VerifyItem<'a, E, V>> {
-        if R::epoch::<D>(subject) != self.catalog.epoch
-            || !self.is_recognized_self_signature(signer, sig)
-        {
+        if R::epoch::<D>(subject) != self.catalog.epoch {
             return None;
         }
         let (_, roots) = self.catalog.lookup(signer, sig.forest)?;
@@ -375,10 +356,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Signer for Scheme<P, E, 
         }
         let (signer, (forest, key)) = match &self.signing {
             Signing::Verifier => return None,
-            Signing::Direct(issuer) => (
-                issuer.owner,
-                issuer.take_one(R::control::<D>(&subject)).ok()??,
-            ),
+            Signing::Direct(issuer) => (issuer.owner, issuer.take_one().ok()??),
             Signing::Reserved(batch) => (batch.issuer.owner, batch.take()?),
         };
         let identity = self.participants().get(signer.into())?;
@@ -558,22 +536,6 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Bundler for Scheme<P, E,
         let mut owners = Vec::new();
         let mut valid = vec![true; claims.len()];
         for (index, claim) in claims.iter().enumerate() {
-            // Known terms may have been checked by an independent verifier.
-            // A shortcut must never let this node accept a proof whose public
-            // dependencies it cannot serve to another reader, or accept an
-            // unrecognized signature attributed to itself.
-            if let Claim::Bundle { terms, bundle } = claim
-                && terms.iter().zip(bundle.signatures()).any(|(term, listed)| {
-                    term.known.is_some()
-                        && !listed.get().is_some_and(|signature| {
-                            self.catalog.contains(term.signer, signature.forest)
-                                && self.is_recognized_self_signature(term.signer, signature)
-                        })
-                })
-            {
-                valid[index] = false;
-                continue;
-            }
             let start = items.len();
             if !certificate::stage_listed(self.participants(), claim, |signer, subject, sig| {
                 let Some(item) = self.prepare_item::<D>(signer, subject, sig) else {

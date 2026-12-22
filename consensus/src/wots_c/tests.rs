@@ -438,6 +438,16 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
                     .verify_claims::<_, Digest>(&mut ctx, &claims, &Sequential),
                 [true]
             );
+
+            // Without the known vote, a reader needs the forest itself.
+            let terms = [Term {
+                known: None,
+                ..terms[0].clone()
+            }];
+            let claims = [Claim::Bundle {
+                terms: &terms,
+                bundle: &bundle,
+            }];
             let have = cold.contains(attestation.signer, sig.forest);
             assert_eq!(
                 verifier
@@ -539,15 +549,11 @@ fn crash_discards_unpublished_and_unissued_keys_in_the_synced_range() {
             .await
             .unwrap();
         let (actor, session) = actor.signer(Authority::from_seed(95), None).await.unwrap();
-        let issuer = Arc::clone(&session.issuer);
         let signer = S::signer(session).unwrap();
-        // The lease alone recognizes votes from before the crash.
         assert!(vote.verify::<_, Digest>(&mut ctx, &signer, &Sequential));
         let fresh = Nullify::<S>::sign::<Digest>(&signer, round(3)).unwrap();
         let signature = fresh.attestation.signature.get().unwrap();
         assert_eq!(signature.vote.slot, 4);
-        assert!(issuer.issued(signature.forest, 4));
-        assert!(!issuer.issued(signature.forest, 7));
 
         // Resume built just the first eight-leaf subtree. Exhaust it before
         // starting the worker, then require a wakeup and usable rebuilt paths.
@@ -924,7 +930,7 @@ fn run_simplex(start: SimplexStart) {
             let network = control.register(3, BOUNDED_QUOTA).await.unwrap();
             if delayed && i == DELAYED_LEADER {
                 drop(session.issuer.reserve(lease, true).await.unwrap());
-                assert!(session.issuer.take_one(true).unwrap().is_none());
+                assert!(session.issuer.take_one().unwrap().is_none());
                 paused = Some((actor, network, control.clone()));
             } else {
                 actor.start(network, control.clone());
@@ -1120,11 +1126,51 @@ fn check_data_batch(lease: usize) {
             .await
             .unwrap();
         let (_actor, session) = actor.signer(Authority::from_seed(17), None).await.unwrap();
-        for (id, slot) in &used {
-            assert!(session.issuer.issued(*id, *slot));
-        }
-        let (id, key) = session.issuer.take_one(true).unwrap().unwrap();
+        let (id, key) = session.issuer.take_one().unwrap().unwrap();
         assert!(!used.contains(&(id, key.sign(&[8; 32].into()).slot)));
+    });
+}
+
+#[test]
+fn a_member_cannot_outgrow_its_generations() {
+    runner().start(|mut ctx| async move {
+        let key = Authority::from_seed(19);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(id(1), initial.registration(&key))];
+        let open = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster.clone()).unwrap();
+        let limit = NZU32!(1);
+        let catalog =
+            Catalog::with_generations(Protocol::Multimmit, NS, EPOCH, limit, roster).unwrap();
+        assert_ne!(open.commitment(), catalog.commitment());
+        let excess = Manifest::sign(
+            &key,
+            catalog.commitment(),
+            Participant::new(0),
+            2,
+            Initial::<E>::generate(&mut ctx, &Sequential)
+                .registration(&key)
+                .roots,
+        );
+        let (actor, mailbox) =
+            Actor::open(ctx.child("service"), config("capped"), catalog, Sequential)
+                .await
+                .unwrap();
+        let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
+        let service = actor.start_local();
+        assert!(matches!(mailbox.install(excess).await, Err(Error::Invalid)));
+
+        // The signer spends its only replacement completely, then waits.
+        let data = E::SLOTS - 2;
+        let spent = session.issuer.reserve(2 * data, false).await.unwrap();
+        assert_eq!(spent.iter().map(|(id, _)| id).collect::<BTreeSet<_>>().len(), 2);
+        assert_eq!(session.issuer.reserve(2, true).await.unwrap().len(), 2);
+        for control in [false, true] {
+            select! {
+                _ = session.issuer.reserve(1, control) => panic!("issued a third generation"),
+                _ = ctx.sleep(Duration::from_secs(1)) => {},
+            }
+        }
+        assert!(service.now_or_never().is_none());
     });
 }
 
