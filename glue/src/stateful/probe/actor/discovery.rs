@@ -237,12 +237,9 @@ where
             return;
         };
         let provider = &self.provider;
-        let Some(floor) = self
-            .sample
-            .select(verifier.participants().len(), |finalization| {
-                provider.scoped(finalization.epoch()).is_some()
-            })
-        else {
+        let Some(floor) = self.sample.select(verifier.participants(), |finalization| {
+            provider.scoped(finalization.epoch()).is_some()
+        }) else {
             return;
         };
 

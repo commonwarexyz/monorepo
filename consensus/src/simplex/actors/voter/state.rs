@@ -12,7 +12,7 @@ use crate::{
         scheme::Scheme,
         types::{
             Artifact, Context, Finalization, Finalize, Kind as CertificateKind, Notarization,
-            Notarize, Nullification, Nullify, Proposal, Vote,
+            Notarize, Nullification, Nullify, Proposal, Subject, Vote,
         },
     },
     types::{Epoch, Participant, Round as Rnd, TermLength, View, ViewDelta},
@@ -124,7 +124,7 @@ impl<D: Digest, N: Array> Viewable for ProposalRequest<D, N> {
 }
 
 /// Outcome of [State::try_verify].
-pub enum Verify<S: Scheme<D>, D: Digest> {
+pub enum Verify<S: certificate::Roster, D: Digest> {
     Ready(Context<D, S::Name>, Proposal<D>),
     Resolve {
         proposal: View,
@@ -145,7 +145,7 @@ pub struct CertificateFetch {
 }
 
 /// Configuration for initializing [`State`].
-pub struct Config<S: certificate::Scheme, L: Elector<S>> {
+pub struct Config<S: certificate::StatefulSigner, L: Elector<S>> {
     pub scheme: S,
     pub elector: L,
     pub epoch: Epoch,
@@ -552,16 +552,20 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if view != self.view {
             return None;
         }
-        let round = self.views.get_mut(&view).expect("current round must exist");
-        if round.reserve_nullify()? {
+        let state = self.views.get_mut(&view).expect("current round must exist");
+        if state.reserve_nullify()? {
             return Some((true, self.nullify_vote.as_deref()?.clone()));
         }
 
         // Signing can fail after the timeout has reserved the decision.
-        let vote = Nullify::sign::<D>(self.scheme.as_ref(), Rnd::new(self.epoch, view))?;
+        let round = Rnd::new(self.epoch, view);
+        let attestation = self
+            .scheme
+            .sign_after::<D>(Subject::Nullify { round }, self.last_finalized.get())?;
+        let vote = Nullify { round, attestation };
         self.nullify_vote = Some(Box::new(vote.clone()));
         self.nullify_views.insert(view);
-        if let Some(leader) = round.leader() {
+        if let Some(leader) = state.leader() {
             self.timeouts
                 .get_or_create(&Timeout::new(&leader.key, reason))
                 .inc();
@@ -743,7 +747,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if !self.verification_matches(view) {
             return None;
         }
-        let candidate = self
+        let proposal = self
             .views
             .get_mut(&view)
             .and_then(|round| round.construct_notarize().cloned())?;
@@ -751,7 +755,16 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
         // The round has reserved this vote. A verifier or exhausted signer cannot issue it on a
         // later attempt either.
-        Notarize::sign(self.scheme.as_ref(), candidate)
+        let subject = Subject::Notarize {
+            proposal: &proposal,
+        };
+        let attestation = self
+            .scheme
+            .sign_after::<D>(subject, self.last_finalized.get())?;
+        Some(Notarize {
+            proposal,
+            attestation,
+        })
     }
 
     /// Construct a finalize vote if the round provides a candidate and it is safe to do so.
@@ -796,10 +809,19 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if !self.explicit_parent_ready(proposal) {
             return None;
         }
-        let candidate = self.views.get_mut(&view)?.construct_finalize()?.clone();
+        let proposal = self.views.get_mut(&view)?.construct_finalize()?.clone();
 
         // The finalize decision stands even if a verifier or exhausted signer cannot sign.
-        Finalize::sign(self.scheme.as_ref(), candidate)
+        let subject = Subject::Finalize {
+            proposal: &proposal,
+        };
+        let attestation = self
+            .scheme
+            .sign_after::<D>(subject, self.last_finalized.get())?;
+        Some(Finalize {
+            proposal,
+            attestation,
+        })
     }
 
     /// Returns the proposal for `view` if it is eligible for forwarding
@@ -808,8 +830,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         self.views.get(&view)?.forwardable_proposal().cloned()
     }
 
-    /// Recovers the slot spent by a local vote. Certificates need no separate recovery because the
-    /// voter syncs its own vote before publishing it.
+    /// Applies a local vote and returns its recovery sequence, if any. Peer certificates
+    /// cannot establish which signatures the local voter has already released.
     pub fn recover_artifact(&self, artifact: &Artifact<S, D>) -> Option<u64> {
         let attestation = match artifact {
             Artifact::Notarize(n) => &n.attestation,
@@ -824,21 +846,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             self.is_me(attestation.signer),
             "journaled votes must belong to the local signer"
         );
-        if !self.scheme.is_stateful() {
-            // Stateless schemes can leave the journaled signature undecoded.
-            return None;
-        }
-
-        // A missing slot would let the signer reuse a one-time key.
-        let signature = attestation
-            .signature
-            .get()
-            .expect("the journaled signature must decode");
-        Some(
-            self.scheme
-                .recover_signature(signature)
-                .expect("a stateful signer must recover the slot from its own signature"),
-        )
+        self.scheme.apply_signature(&attestation.signature)
     }
 
     /// Restores a local decision and any binding to the parent's payload.
@@ -1918,7 +1926,10 @@ mod tests {
         simplex::{
             elector::{Config as _, Dynamic, RoundRobin, RoundRobinElector, Terms},
             mocks,
-            scheme::{ed25519, wots_c},
+            scheme::{
+                ed25519,
+                wots_c::{self, fallback},
+            },
             types::{
                 Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
             },
@@ -1928,10 +1939,10 @@ mod tests {
     use commonware_cryptography::{
         Hasher as _,
         certificate::{Roster as _, mocks::Fixture},
-        ed25519::PublicKey,
+        ed25519::{PrivateKey, PublicKey},
         sha256::{Digest as Sha256Digest, Sha256},
     };
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_macros::test_traced;
     use commonware_p2p::Recipients;
     use commonware_parallel::Sequential;
@@ -1942,11 +1953,11 @@ mod tests {
     use rstest::rstest;
     use std::{marker::PhantomData, sync::Arc, time::Duration};
 
-    fn round_robin<S: certificate::Scheme>(scheme: &S) -> RoundRobinElector<S> {
+    fn round_robin<S: certificate::Roster>(scheme: &S) -> RoundRobinElector<S> {
         <RoundRobin>::default().build(scheme.participants())
     }
 
-    fn round_robin_with_term<S: certificate::Scheme>(
+    fn round_robin_with_term<S: certificate::Roster>(
         scheme: &S,
         term_length: TermLength,
         stall_timeout: NonZeroDuration,
@@ -2074,12 +2085,8 @@ mod tests {
         });
     }
 
-    type TestState = State<
-        deterministic::Context,
-        ed25519::Scheme<PublicKey>,
-        RoundRobinElector<ed25519::Scheme<PublicKey>>,
-        Sha256Digest,
-    >;
+    type TestState<S = ed25519::Scheme<PublicKey>> =
+        State<deterministic::Context, S, RoundRobinElector<S>, Sha256Digest>;
 
     fn setup_state(
         context: &mut deterministic::Context,
@@ -2153,17 +2160,16 @@ mod tests {
         (fixture, state)
     }
 
-    /// Builds the state [setup_state_with] returns for an existing signer's `scheme`, so a test
-    /// can rebuild that validator's state.
-    fn build_state(
+    /// Builds a voter with the supplied signer and a fresh genesis state.
+    fn build_state<S: Scheme<Sha256Digest>>(
         context: deterministic::Context,
-        scheme: ed25519::Scheme<PublicKey>,
+        scheme: S,
         epoch: u64,
         view_retention: u64,
         term_length: TermLength,
         optimistic_views: ViewDelta,
         skip_budget: u64,
-    ) -> TestState {
+    ) -> TestState<S> {
         let elector = if term_length == TermLength::ONE {
             round_robin(&scheme)
         } else {
@@ -2214,7 +2220,7 @@ mod tests {
         _phantom: PhantomData<S>,
     }
 
-    impl<S: certificate::Scheme> Elector<S> for RequireCertificateElector<S> {
+    impl<S: certificate::Roster> Elector<S> for RequireCertificateElector<S> {
         type Mode = Dynamic;
 
         fn terms(&self) -> Terms {
@@ -4294,6 +4300,50 @@ mod tests {
             // Dropped, not requeued: a fetchless requeue would also return
             // empty outputs forever, so inspect the candidate set itself.
             assert!(state.certification_candidates.is_empty());
+        });
+    }
+
+    /// An optimistic child cannot spend the key needed to abandon its parent.
+    #[test]
+    fn optimistic_notarize_preserves_the_current_timeout() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // Two keys cover one view. The next view is in the same leader's term.
+            let Fixture {
+                schemes, verifier, ..
+            } = fallback::fixture::<WotsCBlake3W16, TreeLayout<1, 1>, PrivateKey, _>(
+                &mut context,
+                b"ns",
+                Epoch::new(9),
+                fallback::Policy::Counter,
+                4,
+            );
+            let mut state = build_state(
+                context.child("voter"),
+                schemes[0].clone(),
+                9,
+                10,
+                TermLength::new(NZU32!(2)),
+                ViewDelta::new(1),
+                4,
+            );
+
+            // Vote for both proposals before either one has a certificate.
+            for proposal in [fetch_proposal(1, 0, 1), fetch_proposal(2, 1, 2)] {
+                let view = proposal.view();
+                assert!(state.set_proposal(view, &proposal));
+                assert!(matches!(state.try_verify(), Verify::Ready(_, p) if p == proposal));
+                assert!(state.verified(view));
+                let vote = state.construct_notarize(view).unwrap();
+                assert!(vote.verify(&mut context, &verifier, &Sequential));
+            }
+
+            // View 1 still requires a one-time signature even after voting for view 2.
+            assert_eq!(state.current_view(), View::new(1));
+            let (_, timeout) = state
+                .construct_nullify(View::new(1), TimeoutReason::CertificationTimeout)
+                .expect("the current view must still be able to time out");
+            assert!(timeout.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
+            assert_eq!(schemes[0].next_slot(), Some(2));
         });
     }
 
@@ -8286,7 +8336,7 @@ mod tests {
     #[derive(Clone)]
     struct RepeatLeaderElector;
 
-    impl<S: certificate::Scheme> Elector<S> for RepeatLeaderElector {
+    impl<S: certificate::Roster> Elector<S> for RepeatLeaderElector {
         type Mode = crate::simplex::elector::Scheduled;
 
         fn terms(&self) -> Terms {
@@ -10169,6 +10219,31 @@ mod tests {
     }
 
     #[test]
+    fn stateless_recovery_skips_signature_decoding() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // A local timeout passes the journal ownership check.
+            let (_, mut state) = setup_state_with(
+                &mut context,
+                4,
+                0,
+                1,
+                20,
+                TermLength::ONE,
+                ViewDelta::zero(),
+                4,
+            );
+            let (_, mut vote) = state
+                .construct_nullify(state.current_view(), TimeoutReason::LeaderTimeout)
+                .unwrap();
+
+            // Forcing this signature during replay would fail.
+            vote.attestation.signature =
+                certificate::mocks::malformed::<ed25519::Scheme<PublicKey>>();
+            assert_eq!(state.recover_artifact(&Artifact::Nullify(vote)), None);
+        });
+    }
+
+    #[test]
     fn post_restart_nullify_retry_reuses_replayed_signature_without_burning_slot() {
         let runtime = deterministic::Runner::default();
         runtime.start(|context| async move {
@@ -10178,7 +10253,7 @@ mod tests {
             let Fixture {
                 schemes: schemes_before,
                 ..
-            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(
+            } = wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>(
                 &mut rng_before,
                 &namespace,
                 4,
@@ -10189,10 +10264,14 @@ mod tests {
             let Fixture {
                 schemes: schemes_after,
                 ..
-            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng_after, &namespace, 4);
+            } = wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>(
+                &mut rng_after,
+                &namespace,
+                4,
+            );
 
             // Keep the epoch and timeout schedule fixed across the restart.
-            let make_cfg = |scheme: wots_c::Scheme<_, WotsCBlake3W16, Epoch2p4Roots2>| Config {
+            let make_cfg = |scheme: wots_c::Scheme<_, WotsCBlake3W16, TreeLayout<2, 3>>| Config {
                 elector: round_robin(&scheme),
                 skip_budget: scheme.participants().len() as u64,
                 scheme,
@@ -10247,7 +10326,7 @@ mod tests {
             let namespace = b"ns".to_vec();
             let mut rng = TestRng::new(43);
             let Fixture { verifier, .. } =
-                wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng, &namespace, 4);
+                wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>(&mut rng, &namespace, 4);
 
             // Give the leader timeout and retry interval distinct lengths.
             let mut state = State::<_, _, _, Sha256Digest>::new(

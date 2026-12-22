@@ -21,7 +21,7 @@ use arbitrary::Unstructured;
 use commonware_cryptography::{Hasher, Sha256, sha256};
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_invariants::minifuzz;
-use commonware_utils::{Faults, N5f1, TestRng};
+use commonware_utils::TestRng;
 use rand::seq::SliceRandom;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1155,7 +1155,7 @@ impl CrossVotes<'_> {
         alternate: bool,
     ) -> VoteBody<Digest> {
         let participants = self.config.participants();
-        let faults = N5f1::max_faults(participants) as usize;
+        let faults = self.config.max_faults();
         let quorum = self.config.view_quorum();
         let mut positions = vec![Position::new(1); participants];
         let mut extensions = vec![Extension::empty(); participants];
@@ -1256,7 +1256,7 @@ fn cross_case(
     designated_tally: usize,
 ) -> Option<CrossCase> {
     let config = config(participants);
-    let faults = N5f1::max_faults(participants) as usize;
+    let faults = config.max_faults();
     let quorum = config.view_quorum();
     let designation = config.designation_quorum();
 
@@ -1364,7 +1364,7 @@ impl CrossCase {
         pool_signers: Vec<Participant>,
     ) -> Self {
         let participants = config.participants();
-        let faults = N5f1::max_faults(participants) as usize;
+        let faults = config.max_faults();
         let actual_faults = faulty.len();
 
         // The first `f + 1` correct designated signers of the first V-QC vote the higher
@@ -1452,7 +1452,7 @@ impl CrossCase {
             ..
         } = self;
         let participants = config.participants();
-        let faults = N5f1::max_faults(participants) as usize;
+        let faults = config.max_faults();
         let leader = &fixture.leader;
 
         // Correct signers never sign two different votes.
@@ -1546,7 +1546,7 @@ impl CrossCase {
         } = self;
         let actual_faults = faulty.len();
         let pool_size = reference_pool.len();
-        let faults = N5f1::max_faults(config.participants()) as usize;
+        let faults = config.max_faults();
         let designation = config.designation_quorum();
         let branch_tally = 3 * faults + 1;
 
@@ -1666,7 +1666,7 @@ fn cross_certificate_safe_and_final_tips_match_reference() {
 
     for participants in [6, 7, 11, 12] {
         let config = config(participants);
-        let faults = N5f1::max_faults(participants) as usize;
+        let faults = config.max_faults();
         let quorum = config.view_quorum();
         let designation = config.designation_quorum();
 
