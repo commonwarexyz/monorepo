@@ -7,7 +7,7 @@ use commonware_consensus::{
     simplex::{
         marshal::{
             self, Update,
-            core::{Actor as MarshalActor, Floor, Mailbox as MarshalMailbox},
+            core::{Actor as MarshalActor, Buffer, Floor, Mailbox as MarshalMailbox},
             resolver::handler,
         },
         types::{Finalization, Finalize, Proposal},
@@ -15,11 +15,12 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{
-    Digestible as _,
+    Digested, Digestible as _,
     certificate::{ConstantProvider, mocks::Fixture},
     ed25519,
     sha256::Digest as Sha256Digest,
 };
+use commonware_p2p::Recipients;
 use commonware_parallel::Sequential;
 use commonware_resolver::{Fetch, Resolver, TargetedResolver};
 use commonware_runtime::{
@@ -33,6 +34,7 @@ use commonware_storage::{
 use commonware_utils::{
     NZU8, NZU16, NZU32, NZU64, NZUsize,
     acknowledgement::{Acknowledgement as _, Exact},
+    channel::oneshot,
     non_empty,
     sync::Mutex,
     vec::NonEmptyVec,
@@ -91,6 +93,42 @@ struct Options<'a, R> {
     floor: Option<Finalization<TestScheme, Sha256Digest>>,
     max_pending_acks: NonZeroUsize,
     reporter: Option<R>,
+    buffered: Option<Digested<TestBlock>>,
+}
+
+/// Answers every lookup by digest with the held block and holds nothing by commitment.
+///
+/// A coded block can share its digest with a block of another commitment. The standard variant
+/// uses the digest as the commitment, so a held block with another digest stands in for one.
+#[derive(Clone)]
+struct DigestBuffer(Option<Digested<TestBlock>>);
+
+impl Buffer<TestVariant> for DigestBuffer {
+    type Name = ed25519::PublicKey;
+
+    async fn find_by_digest(&self, _: Sha256Digest) -> Option<Digested<TestBlock>> {
+        self.0.clone()
+    }
+
+    async fn find_by_commitment(&self, _: Sha256Digest) -> Option<Digested<TestBlock>> {
+        None
+    }
+
+    fn subscribe_by_digest(
+        &self,
+        _: Sha256Digest,
+    ) -> Option<oneshot::Receiver<Digested<TestBlock>>> {
+        None
+    }
+
+    fn subscribe_by_commitment(
+        &self,
+        _: Sha256Digest,
+    ) -> Option<oneshot::Receiver<Digested<TestBlock>>> {
+        None
+    }
+
+    fn send(&self, _: Round, _: Digested<TestBlock>, _: Recipients<Self::Name>) {}
 }
 
 /// Backfill resolver for a started marshal fixture: its archives are pre-seeded, so
@@ -208,6 +246,9 @@ fn prunable_archive_config(page_cache: CacheRef, partition: &str) -> prunable::C
     }
 }
 
+/// Requests a fixture's marshal mailbox holds before later ones overflow.
+pub(crate) const MARSHAL_MAILBOX_SIZE: NonZeroUsize = NZUsize!(8);
+
 /// A marshal actor fixture over initialized finalization and block archives.
 pub(crate) struct MarshalFixture {
     pub(crate) mailbox: MarshalMailbox<TestScheme, TestVariant>,
@@ -257,6 +298,7 @@ where
             floor: None,
             max_pending_acks,
             reporter: start.then(|| FixtureReporter::new(true)),
+            buffered: None,
         },
     )
     .await
@@ -281,6 +323,7 @@ pub(crate) async fn marshal_fixture_with_finalized_block(
             floor: None,
             max_pending_acks,
             reporter: start.then(|| FixtureReporter::new(true)),
+            buffered: None,
         },
     )
     .await
@@ -308,6 +351,7 @@ pub(crate) async fn marshal_fixture_with_covered_block(
             floor: None,
             max_pending_acks,
             reporter: Some(FixtureReporter::new(true)),
+            buffered: None,
         },
     )
     .await
@@ -333,6 +377,7 @@ pub(crate) async fn marshal_fixture_with_floor(
             floor: Some(finalization),
             max_pending_acks,
             reporter: Some(FixtureReporter::new(false)),
+            buffered: None,
         },
     )
     .await
@@ -359,6 +404,7 @@ where
             floor: None,
             max_pending_acks,
             reporter: Some(reporter),
+            buffered: None,
         },
     )
     .await
@@ -405,6 +451,28 @@ pub(crate) async fn prunable_marshal_fixture_with_reporter(
         floor,
         max_pending_acks,
         reporter: Some(reporter),
+        buffered: None,
+    };
+    let storage = context.child("archives");
+    prunable_fixture(context, storage, prefix, scheme, options).await
+}
+
+/// Starts a prunable marshal at `floor` with dispatched blocks held open. When `buffered` is
+/// set, every lookup by digest returns that block.
+pub(crate) async fn buffered_marshal_fixture(
+    context: deterministic::Context,
+    prefix: &str,
+    scheme: TestScheme,
+    floor: Finalization<TestScheme, Sha256Digest>,
+    buffered: Option<&TestBlock>,
+) -> MarshalFixture {
+    let options = Options {
+        seed: None,
+        block: None,
+        floor: Some(floor),
+        max_pending_acks: NZUsize!(1),
+        reporter: Some(FixtureReporter::new(false)),
+        buffered: buffered.cloned().map(digested),
     };
     let storage = context.child("archives");
     prunable_fixture(context, storage, prefix, scheme, options).await
@@ -424,6 +492,7 @@ pub(crate) async fn pending_floor_fixture(
         floor: Some(floor),
         max_pending_acks: NZUsize!(1),
         reporter: Some(FixtureReporter::new(false)),
+        buffered: None,
     };
     prunable_fixture(context, storage, prefix, scheme, options).await
 }
@@ -565,7 +634,7 @@ where
                 marshal::Start::Floor,
             ),
             partition_prefix: format!("{prefix}-marshal"),
-            mailbox_size: NZUsize!(8),
+            mailbox_size: MARSHAL_MAILBOX_SIZE,
             view_retention: ViewDelta::new(1),
             prunable_items_per_section: NZU64!(4),
             page_cache,
@@ -589,7 +658,11 @@ where
 
     let (resolver_receiver, resolver_handler) =
         handler::init(context.child("resolver_handler"), NZUsize!(8));
-    let handle = actor.start_unbuffered(reporter, (resolver_receiver, IgnoreResolver));
+    let handle = actor.start(
+        reporter,
+        DigestBuffer(options.buffered),
+        (resolver_receiver, IgnoreResolver),
+    );
     MarshalFixture {
         mailbox,
         floor,

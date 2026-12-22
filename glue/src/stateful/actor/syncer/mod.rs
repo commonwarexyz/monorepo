@@ -149,13 +149,34 @@ where
 
     // Only a matching successor can put the selection ahead of the processed
     // block. When the predecessor is absent, the successor is already the anchor.
+    // The settled floor covers the selection, so a match at the next height is
+    // finalized and stored.
+    //
+    // Ask by digest first, because a queued prune can discard a lookup by height.
+    // That lookup also reads the buffer and caches, which can hold the digest
+    // under another commitment. In that case ask the archive, which holds one
+    // block per height. A queued prune can still end that second lookup.
     let commitment = finalization.proposal.payload;
     let selected = match floor.processed() {
-        Some(Processed::Block(height)) => marshal
-            .try_get_block(Identifier::Height(height.next()))
-            .await
-            .ok()?
-            .filter(|block| V::commitment(block) == commitment),
+        Some(Processed::Block(height)) => {
+            let digest = V::commitment_to_inner(commitment);
+            let mut block = marshal
+                .try_get_block(Identifier::Digest(digest))
+                .await
+                .ok()?;
+            if block
+                .as_ref()
+                .is_some_and(|block| V::commitment(block) != commitment)
+            {
+                block = marshal
+                    .try_get_block(Identifier::Height(height.next()))
+                    .await
+                    .ok()?;
+            }
+            block.filter(|block| {
+                block.height() == height.next() && V::commitment(block) == commitment
+            })
+        }
         Some(Processed::Absent(_)) | None => None,
     };
 
