@@ -5987,14 +5987,14 @@ pub fn actor_config<H: TestHarness>(
 }
 
 /// A marshal actor started by [`start_actor`].
-pub struct Marshal<H: TestHarness, T: Send + 'static = ()> {
+pub struct Marshal<H: TestHarness> {
     /// Mailbox of the running actor.
     pub mailbox: Mailbox<S, H::Variant>,
     /// Records the actor's requests and holds its handler, so a case can deliver responses
     /// through it.
     pub resolver: RecordingResolver<H::Commitment>,
     /// Runs the actor until aborted.
-    pub handle: Handle<T>,
+    pub handle: Handle<()>,
     /// Floor the actor recovered from its stores at startup.
     pub floor: Floor,
 }
@@ -6339,7 +6339,7 @@ pub fn finalized_response<H: TestHarness>(
 
 /// Hands marshal a peer's response to the fetch for `key` and returns marshal's verdict on it.
 pub async fn deliver<H: TestHarness>(
-    marshal: &Marshal<H, impl Send + 'static>,
+    marshal: &Marshal<H>,
     key: handler::Key<H::Commitment>,
     subscriber: handler::Annotation,
     value: bytes::Bytes,
@@ -6583,7 +6583,7 @@ pub async fn assert_block_is_delivered<B: crate::Block>(
 /// stored and reported as the tip.
 pub async fn assert_processed_block_is_covered<H: TestHarness>(
     context: &deterministic::Context,
-    marshal: &Marshal<H, impl Send + 'static>,
+    marshal: &Marshal<H>,
     application: &Application<H::ApplicationBlock>,
     (block, finalization): &Finalized<H>,
 ) {
@@ -8109,7 +8109,7 @@ type SyncRelease = oneshot::Sender<Result<(), commonware_runtime::Error>>;
 /// A marshal with independent controls for cache and finalized archive syncs.
 struct HeldSyncRun<H: TestHarness> {
     /// The running actor.
-    marshal: Marshal<H, std::thread::Result<()>>,
+    marshal: Marshal<H>,
     /// Holds the dispatched blocks until the case acknowledges them.
     application: Application<H::ApplicationBlock>,
     /// The syncs of the round cache and stream metadata.
@@ -8151,25 +8151,15 @@ impl<H: TestHarness> HeldSyncRun<H> {
             inner: context.child("held"),
             pending: cache.clone(),
         };
-        let (actor, mailbox, floor) = Actor::<_, H::Variant, _, _, _, _, _>::init(
-            ctx.child("actor"),
+        let marshal = start_actor::<H, _, _, _>(
+            &ctx,
             certificates,
             blocks,
             actor_config::<H>(partition_prefix, provider, NZUsize!(1)),
+            application.clone(),
+            None,
         )
         .await;
-        let (resolver_rx, resolver) = RecordingResolver::holding(ctx.child("resolver"));
-        let handle = actor.start_observed(
-            application.clone(),
-            None::<HeldBlocks<H>>,
-            (resolver_rx, resolver.clone()),
-        );
-        let marshal = Marshal {
-            mailbox,
-            resolver,
-            handle,
-            floor,
-        };
         assert_eq!(application.acknowledged().await, Height::zero());
         let run = Self {
             marshal,
@@ -8306,17 +8296,12 @@ pub fn dispatch_while_next_finalization_syncs<H: TestHarness>() {
     });
 }
 
-/// Check the injected sync failure, rejecting unrelated actor panics.
-pub(crate) fn assert_sync_failure(result: std::thread::Result<()>, expected: &str) {
-    let panic = result.expect_err("a failed write must stop the actor");
-    let message = panic.downcast_ref::<String>().unwrap();
-    assert!(message.contains(expected), "{message}");
-}
-
 /// An interrupted archive sync or failed certificate sync stops delivery while the other waits.
 pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
     let runner = deterministic::Runner::timed(Duration::from_secs(15));
-    runner.start(|mut context| async move {
+    runner.orchestrate(|world| async move {
+        let host = world.host([127, 0, 0, 1].into());
+        let mut context = host.context();
         // Hold the first block's archive write and the next certificate's cache write.
         let (mut run, [one, two]) =
             HeldSyncRun::<H>::start::<2>(&mut context, "archive-shutdown").await;
@@ -8324,20 +8309,18 @@ pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
 
         // Finish only the write that stops the actor.
         if failed {
+            let failure =
+                world.expect_panic(&host, "failed to sync finalization at (0, 2): write failed");
             cache
                 .send(Err(commonware_runtime::Error::WriteFailed))
                 .unwrap();
+            assert_eq!(failure.await.unwrap(), "held_actor");
         } else {
             drop(archive);
-        }
-        let result = run.marshal.handle.await.unwrap();
-        if failed {
-            assert_sync_failure(
-                result,
-                "failed to sync finalization at (0, 2): write failed",
-            );
-        } else {
-            result.expect("a pending cache write must not prevent shutdown");
+            run.marshal
+                .handle
+                .await
+                .expect("a pending cache write must not prevent shutdown");
         }
         assert!(run.application.pending_ack_heights().is_empty());
         assert_eq!(run.application.tip().unwrap().0, H::height(&one.0));
@@ -8364,7 +8347,6 @@ pub fn shutdown_during_floor_cache_sync<H: TestHarness>() {
         run.marshal
             .handle
             .await
-            .unwrap()
             .expect("interrupted sync must stop cleanly");
         assert!(run.application.pending_ack_heights().is_empty());
     });
@@ -8384,7 +8366,9 @@ pub fn shutdown_during_blocking_sync<H: TestHarness>(
     error: commonware_runtime::Error,
 ) {
     let runner = deterministic::Runner::timed(Duration::from_secs(15));
-    runner.start(|mut context| async move {
+    runner.orchestrate(|world| async move {
+        let host = world.host([127, 0, 0, 1].into());
+        let mut context = host.context();
         // Wait for genesis to be durable before arming any write.
         let (mut run, [(one, proof), (two, second)]) =
             HeldSyncRun::<H>::start::<2>(&mut context, "blocking-sync").await;
@@ -8453,13 +8437,16 @@ pub fn shutdown_during_blocking_sync<H: TestHarness>(
 
         // Keep ingress open so only the interrupted write can stop the actor.
         sync.blocked.await.unwrap();
-        let failed = matches!(error, commonware_runtime::Error::WriteFailed);
+        let failure = matches!(error, commonware_runtime::Error::WriteFailed)
+            .then(|| world.expect_panic(&host, "write failed"));
         sync.release.send(Err(error)).unwrap();
-        let result = run.marshal.handle.await.unwrap();
-        if failed {
-            assert_sync_failure(result, "write failed");
+        if let Some(failure) = failure {
+            assert_eq!(failure.await.unwrap(), "held_actor");
         } else {
-            result.expect("interrupted write must stop cleanly");
+            run.marshal
+                .handle
+                .await
+                .expect("interrupted write must stop cleanly");
         }
         assert!(run.application.pending_ack_heights().is_empty());
     });
@@ -8492,7 +8479,6 @@ pub fn shutdown_cancels_archive_wait<H: TestHarness>(failed: bool) {
         run.marshal
             .handle
             .await
-            .unwrap()
             .expect("interrupted sync must stop cleanly");
         assert!(run.application.pending_ack_heights().is_empty());
     });

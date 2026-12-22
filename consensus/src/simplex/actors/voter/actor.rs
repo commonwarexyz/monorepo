@@ -1168,21 +1168,6 @@ impl<
         )
     }
 
-    /// Expose the journal result to tests that must inspect the batcher after a failed sync.
-    #[cfg(test)]
-    pub(super) fn start_observed(
-        mut self,
-        batcher: batcher::Mailbox<S, D>,
-        resolver: resolver::Inbox<E, S, D>,
-        vote_sender: impl Sender<Name = S::Name>,
-        certificate_sender: impl Sender<Name = S::Name>,
-    ) -> Handle<Result<(), journal::Error>> {
-        spawn_cell!(
-            self.context,
-            self.run(batcher, resolver, vote_sender, certificate_sender)
-        )
-    }
-
     /// Core event loop that drives proposal, voting, networking, and recovery.
     async fn run(
         mut self,
