@@ -1,5 +1,5 @@
 use super::{
-    Layout, Pending, Records, Unlinked, create_header, hold::Hold, open_partition_dir,
+    Layout, PartitionDirs, Pending, Unlinked, create_header, hold::Hold, open_partition_dir,
     resolve_header, sync_dir, sync_open_dir,
 };
 use crate::{BlobVersion, Error, Removal};
@@ -203,14 +203,6 @@ impl Partitions {
         self.synced.lock().remove(_path);
     }
 
-    /// Open a partition directory for a blob removal's sync (see [open_partition_dir]), with a
-    /// test hook to fail the open.
-    fn open_dir(&self, path: &Path, partition: &str, name: &[u8]) -> Result<fs::File, Error> {
-        #[cfg(test)]
-        tests::SyncHook::open(&self.sync_hook)?;
-        open_partition_dir(path, partition, name)
-    }
-
     /// Make a partition's inherited directory entries durable on first access.
     #[allow(clippy::missing_const_for_fn)]
     fn sync_once(&self, _path: &Path) -> Result<(), Error> {
@@ -226,31 +218,33 @@ impl Partitions {
     }
 }
 
-/// A blob removal changes a partition's directory and retires the name of a pending open, so
-/// it updates the records of both.
-impl Records for (&Partitions, &Pending) {
-    fn open_dir(&self, path: &Path, partition: &str, name: &[u8]) -> Result<fs::File, Error> {
-        self.0.open_dir(path, partition, name)
-    }
-
-    fn invalidate(&self, path: &Path) {
-        self.0.invalidate(path);
-    }
-
-    fn forget(&self, partition: &str, name: &[u8]) {
-        self.1.forget(partition, Some(name));
-    }
-
-    fn sync_dir(&self, dir: &fs::File, path: &Path) -> Result<(), Error> {
+impl PartitionDirs for Partitions {
+    fn open_for_removal(
+        &self,
+        path: &Path,
+        partition: &str,
+        name: &[u8],
+        _unlinked: &Unlinked,
+    ) -> Result<fs::File, Error> {
         #[cfg(test)]
-        tests::SyncHook::run(&self.0.sync_hook)?;
+        tests::SyncHook::open(&self.sync_hook)?;
 
-        sync_open_dir(dir, path)
+        // Only a successful sync can mark this directory durable again.
+        let dir = open_partition_dir(path, partition, name)?;
+        self.invalidate(path);
+        Ok(dir)
     }
 
-    fn synced(&self, _path: &Path) {
+    fn sync_removal(&self, dir: &fs::File, path: &Path) -> Result<(), Error> {
+        #[cfg(test)]
+        tests::SyncHook::run(&self.sync_hook)?;
+
+        sync_open_dir(dir, path)?;
+
         #[cfg(not(target_os = "linux"))]
-        self.0.synced.lock().insert(_path.to_path_buf());
+        self.synced.lock().insert(path.to_path_buf());
+
+        Ok(())
     }
 }
 
@@ -607,8 +601,9 @@ impl crate::Storage for Storage {
 
         let storage_directory = self.cfg.storage_directory.clone();
         let pending = self.pending.clone();
+
         let batch = self.submit(&partitions, after, drop, move |partitions, unlinked| {
-            unlinked.remove_many(&(partitions, &*pending), &storage_directory, &removals)
+            unlinked.remove_many(partitions, &pending, &storage_directory, &removals)
         });
 
         // A batch has no single caller to unwind, so its panic is reported as closed. Tokio's

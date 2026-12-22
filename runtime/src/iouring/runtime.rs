@@ -1334,15 +1334,17 @@ impl crate::Storage for Context {
         let storage = &self.shared.storage;
         let (removal, wait) = storage.inner().submit_batch(removals, after);
 
-        // The runner owns the dependency wait, independent of the caller's
-        // tree. Clearing the task at shutdown releases the batch's positions
-        // and closes its completion. Storage drives all partition waits.
+        // Only a pending `after` needs a task. Register it with the runner
+        // so dropping the caller or its ticket cannot cancel the batch.
         if let Some(wait) = wait
             && let Err(task) =
                 Task::register(wait, &self.shared.tasks, Arc::downgrade(&self.shared.pool))
         {
+            // Shutdown closed the task set before it took ownership. Drop the
+            // wait here to release its reservations and report Error::Closed.
             task.clear();
         }
+
         storage.submitted(removal)
     }
 

@@ -64,10 +64,14 @@ impl Removal {
         notification: impl Future + Send + 'static,
     ) -> Self {
         let published = Some(outcome.clone());
+
+        // Even if the sender was dropped, a result published before
+        // notification still belongs to every observer.
         let mut removal = Self::submitted(async move {
             let _ = notification.await;
             outcome.get().cloned().unwrap_or(Err(Error::Closed))
         });
+
         removal.published = published;
         removal
     }
@@ -102,6 +106,7 @@ impl Future for Removal {
         let Some(completion) = self.completion.as_mut() else {
             return Poll::Ready(Ok(()));
         };
+
         completion.poll_unpin(cx)
     }
 }
