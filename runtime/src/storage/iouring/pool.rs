@@ -7,8 +7,8 @@
 //! Foreground jobs and deferred closes alternate when both are ready.
 //! At most two workers take background closes at a time. A successful open
 //! can also retire a queued file after its turn to limit descriptor use.
-//! If descriptors run out, a job may need to close a file during its turn
-//! to retry the failed open. It never waits for another worker.
+//! On descriptor exhaustion a worker may reclaim a file during its turn
+//! or wait for a close already in progress. It never waits for queued work.
 //!
 //! Storage and its open files own the pool. Workers retain only the queue,
 //! so the last owner can tell even a parked worker to exit. That owner
@@ -45,6 +45,8 @@ struct Queue {
     state: Mutex<State>,
     /// Wake shutdown when the last job finishes.
     drained: Condvar,
+    /// Only completion of a close wakes workers waiting for a descriptor.
+    reclaimed: Condvar,
     /// Maximum simultaneous filesystem calls.
     limit: usize,
     /// Maximum concurrent background closes. A foreground job can still
@@ -56,6 +58,25 @@ struct Queue {
     fail_growth: AtomicBool,
 }
 
+/// A foreground worker owns the close until the descriptors have dropped.
+/// Only count work that can finish without another turn or pool job.
+pub(super) struct ReclaimGuard(Arc<Queue>);
+
+impl ReclaimGuard {
+    fn new(queue: &Arc<Queue>, state: &mut State) -> Self {
+        state.reclaiming += 1;
+        Self(queue.clone())
+    }
+}
+
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.reclaiming -= 1;
+        self.0.reclaimed.notify_all();
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Ready caller-awaited jobs in submission order.
@@ -64,6 +85,8 @@ struct State {
     closes: VecDeque<Job>,
     /// Workers currently executing deferred closes.
     closing: usize,
+    /// Foreground workers closing files outside the background limit.
+    reclaiming: usize,
     /// Alternate when both queues are ready so neither can starve.
     prefer_close: bool,
     /// While one directory job has the turn, its successors wait here.
@@ -175,6 +198,7 @@ impl Pool {
         let queue = Arc::new(Queue {
             state: Mutex::new(state),
             drained: Condvar::new(),
+            reclaimed: Condvar::new(),
             limit,
             close_limit: limit.saturating_sub(1).clamp(1, CLOSE_LIMIT),
             keep_alive,
@@ -243,33 +267,68 @@ impl Pool {
     /// Help the background workers only when the backlog exceeds their
     /// available slots. The opening job runs this close after releasing
     /// its directory turn. Leave the oldest files to the background workers.
-    pub(super) fn take_close(&self) -> Option<Job> {
+    pub(super) fn take_close(&self) -> Option<(Job, ReclaimGuard)> {
         let mut state = self.0.state.lock();
         if state.closes.len() <= self.0.close_limit - state.closing {
             return None;
         }
 
-        state.closes.pop_back()
+        let job = state.closes.pop_back()?;
+        Some((job, ReclaimGuard::new(&self.0, &mut state)))
     }
 
-    /// Give a failed descriptor acquisition one more chance after
-    /// reclaiming a queued file. Never wait for a closer, retry a mutation
-    /// or repeat a failed sync.
+    /// A completed removal can release its turn before closing its files.
+    /// Count it before a successor can attempt to allocate a descriptor.
+    pub(super) fn reclaiming(&self) -> ReclaimGuard {
+        ReclaimGuard::new(&self.0, &mut self.0.state.lock())
+    }
+
+    /// Retry only a failed descriptor allocation, never a mutation or sync.
     pub(super) fn retry_open<T>(
         &self,
         mut open: impl FnMut() -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let result = open();
-        if let Err(Error::Io(error) | Error::BlobOpenFailed(_, _, error)) = &result
-            && matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
-        {
-            let close = self.0.state.lock().closes.pop_back();
-            if let Some(close) = close {
-                close();
-                return open();
+        let mut remaining = usize::MAX;
+        loop {
+            match open() {
+                Err(Error::Io(error) | Error::BlobOpenFailed(_, _, error))
+                    if remaining != 0
+                        && matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+                {
+                    remaining = self.recover_descriptor(remaining);
+                }
+                result => return result,
             }
         }
-        result
+    }
+
+    /// Give an outstanding close a chance to free a descriptor and return
+    /// the number of retries remaining after the next attempt.
+    #[cold]
+    fn recover_descriptor(&self, remaining: usize) -> usize {
+        let mut state = self.0.state.lock();
+        let running = state.closing + state.reclaiming;
+
+        // Each outstanding close allows one retry. New arrivals cannot
+        // extend the budget. Retry once even with no work left because a
+        // close may have finished between the failed syscall and this lock.
+        let remaining = remaining
+            .min(state.closes.len() + running)
+            .saturating_sub(1);
+
+        if let Some(close) = state.closes.pop_back() {
+            // Even the only worker can reclaim a queued descriptor.
+            let _guard = ReclaimGuard::new(&self.0, &mut state);
+            drop(state);
+            close();
+        } else if running != 0 {
+            // Only a completed close notifies this condition variable, and
+            // parking_lot has no spurious wakes. The running count need not
+            // fall since a worker can start another close before we resume.
+            self.0.reclaimed.wait(&mut state);
+        }
+
+        remaining
     }
 
     /// Register a file from an admitted open, while the job still keeps
@@ -445,6 +504,7 @@ impl Queue {
             state.busy -= 1;
             if closing {
                 state.closing -= 1;
+                self.reclaimed.notify_all();
             }
 
             // The resident and the thread draining the pool may have
@@ -490,35 +550,113 @@ mod tests {
         }
     }
 
-    /// Reclaim only on descriptor exhaustion. The retry can reenter
-    /// the queue and cannot loop even if another caller takes the slot.
-    #[test]
-    fn test_descriptor_pressure_retries_only_the_open() {
-        // Hold the only worker so the retry must reclaim the file itself.
+    /// Descriptor exhaustion can reclaim queued files even with one worker.
+    /// Replacement closes cannot extend the initial retry budget.
+    #[rstest::rstest]
+    #[case::permanent(libc::EIO, 1, 1)]
+    #[case::already_closed(libc::EMFILE, 0, 2)]
+    #[case::one_close(libc::ENFILE, 1, 2)]
+    #[case::competing_opener(libc::EMFILE, 2, 3)]
+    fn test_descriptor_pressure_retries_only_the_open(
+        #[case] code: i32,
+        #[case] files: usize,
+        #[case] expected: usize,
+    ) {
+        // Leave all queued descriptors for the opener to reclaim.
         let pool = Pool::start(1, TIMEOUT);
         let release = futures::executor::block_on(pool.pause());
-
-        for code in [libc::EIO, libc::EMFILE, libc::ENFILE] {
-            let (send, closed) = mpsc::channel::<()>();
+        let queue = || {
+            let (send, receive) = mpsc::channel::<()>();
             pool.opened();
             pool.close(send);
+            receive
+        };
+        let mut closed = (0..files).map(|_| queue()).collect::<Vec<_>>();
 
-            // Fail both attempts. A third would loop if a competing opener
-            // had already consumed the descriptor that was just released.
-            let mut attempts = 0;
-            let result: Result<(), Error> = pool.retry_open(|| {
-                attempts += 1;
-                if attempts == 2 {
-                    assert_eq!(closed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-                }
-                Err(io::Error::from_raw_os_error(code).into())
-            });
+        let mut attempts = 0;
+        let result: Result<(), Error> = pool.retry_open(|| {
+            attempts += 1;
+            assert!(attempts <= expected);
 
-            assert!(matches!(result, Err(Error::Io(error)) if error.raw_os_error() == Some(code)));
-            assert_eq!(attempts, if code == libc::EIO { 1 } else { 2 });
-        }
+            // A competitor takes each freed descriptor and immediately
+            // queues its own close. The opener must still return.
+            if attempts > 1
+                && let Some(file) = closed.pop()
+            {
+                assert_eq!(file.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+                closed.push(queue());
+            }
+
+            Err(io::Error::from_raw_os_error(code).into())
+        });
 
         release.send(()).unwrap();
+        assert!(matches!(result, Err(Error::Io(error)) if error.raw_os_error() == Some(code)));
+        assert_eq!(attempts, expected);
+        pool.shutdown();
+    }
+
+    /// A worker has already taken the last close. A caller that ran out
+    /// of descriptors must give it a chance to release its file.
+    #[rstest::rstest]
+    #[case::background(false)]
+    #[case::removal(true)]
+    fn test_descriptor_pressure_during_close(#[case] removal: bool) {
+        struct Closing {
+            entered: mpsc::Sender<()>,
+            wait: mpsc::Receiver<()>,
+            _file: mpsc::Sender<()>,
+        }
+
+        impl Drop for Closing {
+            fn drop(&mut self) {
+                self.entered.send(()).unwrap();
+                self.wait.recv_timeout(TIMEOUT).unwrap();
+            }
+        }
+
+        // The last sender represents a descriptor owned by the running close.
+        let pool = Pool::start(2, TIMEOUT);
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (file, closed) = mpsc::channel();
+        let close = Closing {
+            entered,
+            wait,
+            _file: file,
+        };
+
+        // Both a removal and the background queue can own the final close.
+        if removal {
+            let worker = pool.clone();
+            pool.submit(move || {
+                let _guard = worker.reclaiming();
+                drop(close);
+            })
+            .unwrap();
+        } else {
+            pool.opened();
+            pool.close(close);
+        }
+
+        started.recv_timeout(TIMEOUT).unwrap();
+
+        // Model the first failed allocation. The close can finish on
+        // either side of the opener acquiring the pool lock.
+        let mut attempts = 0;
+        let result = pool.retry_open(|| {
+            attempts += 1;
+            if attempts == 1 {
+                release.send(()).unwrap();
+                return Err(io::Error::from_raw_os_error(libc::EMFILE).into());
+            }
+
+            assert_eq!(closed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            Ok(())
+        });
+
+        result.unwrap();
+        assert_eq!(attempts, 2);
         pool.shutdown();
     }
 

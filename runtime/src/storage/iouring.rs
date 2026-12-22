@@ -148,8 +148,10 @@ pub struct Config {
 /// It returns after that close. Other handles or links can still keep the file's space in use.
 ///
 /// A final handle drop queues its descriptors for closing. A successful open helps drain any
-/// backlog after releasing its turn. Descriptor exhaustion can still make an operation reclaim
-/// a queued file during its turn or fail if no descriptor is available.
+/// backlog after releasing its turn. When it takes a close, it wakes its caller after that
+/// close finishes. On descriptor exhaustion a worker can reclaim a queued file or wait for
+/// a close already in progress, even during its turn. Another caller can still take the
+/// released descriptor, so retries are bounded by the outstanding closes on first failure.
 ///
 /// Errors from a durability barrier during content sync, or from the filesystem write of a
 /// [crate::WriteOptions::SYNC] request, remain errors on later opens through this instance until
@@ -211,7 +213,7 @@ struct Cleanup {
     /// A removal retains its descriptor even if the directory sync fails.
     unlinked: Option<File>,
     /// A successful open can take one outstanding close from the pool.
-    reclaim: Option<pool::Job>,
+    reclaim: Option<(pool::Job, pool::ReclaimGuard)>,
 }
 
 impl Storage {
@@ -269,6 +271,7 @@ impl Storage {
             let waker = if let Some(file) = cleanup.unlinked {
                 // A removal waits for its own close, but a queued successor
                 // can start on another worker while this one frees the blocks.
+                let _guard = storage.pool.reclaiming();
                 turn.release();
 
                 #[cfg(test)]
@@ -279,7 +282,7 @@ impl Storage {
             } else {
                 // The caller may have cancelled an open since admission.
                 let waker = Reply::publish(sender, result);
-                if let Some(close) = cleanup.reclaim {
+                if let Some((close, _guard)) = cleanup.reclaim {
                     turn.release();
                     close();
                 } else {
