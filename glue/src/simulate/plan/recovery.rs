@@ -21,7 +21,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
     pub(crate) fn run_with_sync_failures(self, delay: Duration, rate: Probability) {
         let mut crashes = 0;
         for &seed in &self.seeds {
-            let _span = tracing::info_span!("recovery", seed).entered();
+            let _span = tracing::info_span!("simulate.sync_recovery", seed).entered();
             let plan = self.build_with_seed(seed);
             let config = deterministic::Config::new()
                 .with_seed(seed)
