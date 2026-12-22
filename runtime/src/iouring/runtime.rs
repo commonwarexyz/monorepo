@@ -2234,6 +2234,11 @@ fn fail_runner(failures: &Panicker, pool: &Pool, panic: Panic) {
 /// Native io_uring runner executing ordinary tasks on a pool of workers, the
 /// first on its calling thread.
 ///
+/// Starting the runner inside another executor's task is unsupported. Use a
+/// separate thread so the executor can keep making progress. For example, a
+/// Tokio task that exhausts its cooperative budget must yield to replenish it,
+/// but [`crate::Runner::start`] holds the calling thread until the runner exits.
+///
 /// The root future doesn't have to be Send and always runs on the calling
 /// thread. Ordinary spawned futures run on whichever pool worker takes them,
 /// dedicated ones on threads of their own, and blocking ones on blocking
