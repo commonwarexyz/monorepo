@@ -150,6 +150,7 @@ where
             inbox.channels(),
             sent_messages,
             self.send_batch_size,
+            self.max_message_size,
         );
 
         // Use half the gossip frequency for rate limiting to allow for timing
@@ -1962,6 +1963,7 @@ mod tests {
                 std::iter::empty(),
                 &sent,
                 1,
+                Widen::<usize>::widen(MAX_MESSAGE_SIZE),
             );
 
             // Both paths close gossip. Only the explicit request should report a kill.
@@ -2007,6 +2009,7 @@ mod tests {
                 std::iter::empty(),
                 &sent,
                 size,
+                Widen::<usize>::widen(MAX_MESSAGE_SIZE),
             );
             if filling {
                 mailbox.bit_vec(bit_vec(0));
