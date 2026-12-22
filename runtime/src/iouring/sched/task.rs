@@ -72,16 +72,17 @@
 //! publishes a runnable queues it on the waking worker when that worker belongs
 //! to the task's pool and is not closing. Otherwise it pushes the runnable into
 //! the pool's global queue, where any worker can take it. When another task's
-//! poll wakes it on a pool worker, its runnable is marked so a peer can steal
-//! it even while alone. A wake of a running task leaves the requeue to the
-//! poller, on the poller's worker. A new task's first
-//! runnable stays on a spawning worker that meets the same condition and either
-//! is its pool's only worker or has nothing else queued, for the first spawn of
-//! a poll or one outside any poll. A poll's second spawn takes the first back
-//! if it is still queued alone and pushes both into the global queue, and the
-//! poll's later spawns go there too (see [`Pool::place`]). A runnable queued on
-//! a worker can still move before it runs. An overflow of that worker's run
-//! queue can send it to the global queue, and another worker can steal it.
+//! poll wakes it on a pool worker before that poll's future has finished, its
+//! runnable is marked so a peer can steal it even while alone (see
+//! [`Finishing`]). A wake of a running task leaves the requeue to the poller,
+//! on the poller's worker. A new task's first runnable stays on a spawning
+//! worker that meets the same condition and either is its pool's only worker or
+//! has nothing else queued, for the first spawn of a poll or one outside any
+//! poll. A poll's second spawn takes the first back if it is still queued alone
+//! and pushes both into the global queue, and the poll's later spawns go there
+//! too (see [`Pool::place`]). A runnable queued on a worker can still move
+//! before it runs. An overflow of that worker's run queue can send it to the
+//! global queue, and another worker can steal it.
 
 use super::{
     local::Local,
@@ -154,6 +155,10 @@ cfg_if::cfg_if! {
 /// tracked as well. Starting a record forgets earlier spawns without touching
 /// the run queue.
 ///
+/// A spawned task's future sets [`FINISHED`] as it returns ready, through
+/// [`Finishing`]. What is left of that poll completes the task, so placement
+/// treats its later wakes as wakes from outside a poll.
+///
 /// The record covers the future's poll, destructors that run inside it, and
 /// destruction of a panic payload caught at the poll boundary. [`Restore`]
 /// restores the previous record on return or unwind, before the runtime
@@ -174,7 +179,8 @@ pub(super) struct Polling {
     /// Header of the task whose poll is running on this thread, null for the
     /// pinned root's poll or no poll.
     task: cell::Cell<*const Header>,
-    /// The poll's [`SELF_WAKE`], [`ROOT_POLL`] and [`SPAWNED`] flags.
+    /// The poll's [`SELF_WAKE`], [`ROOT_POLL`], [`SPAWNED`] and [`FINISHED`]
+    /// flags.
     flags: cell::Cell<u8>,
 }
 
@@ -184,6 +190,9 @@ const SELF_WAKE: u8 = 1 << 0;
 const ROOT_POLL: u8 = 1 << 1;
 /// The poll has spawned a task.
 const SPAWNED: u8 = 1 << 2;
+/// The spawned future returned ready in this poll, which now only completes
+/// the task.
+const FINISHED: u8 = 1 << 3;
 
 /// Which spawn of the poll running on a pool worker's thread a delivery is.
 pub(super) enum Spawn {
@@ -248,14 +257,22 @@ impl Polling {
             .unwrap_or(Spawn::Outside)
     }
 
-    /// Whether this thread is polling a task or root.
+    /// Whether this thread is polling a task or root whose future has not
+    /// finished.
     #[inline]
     pub(super) fn on_wake() -> bool {
         POLLING
             .try_with(|polling| {
-                polling.flags.get() & ROOT_POLL != 0 || !polling.task.get().is_null()
+                let flags = polling.flags.get();
+                flags & FINISHED == 0 && (flags & ROOT_POLL != 0 || !polling.task.get().is_null())
             })
             .unwrap_or(false)
+    }
+
+    /// Record that the future of the task this thread is polling has finished.
+    #[inline]
+    fn finish() {
+        let _ = POLLING.try_with(|polling| polling.flags.set(polling.flags.get() | FINISHED));
     }
 
     /// Record a wake of `task` if this thread is polling it. Returns whether it
@@ -275,6 +292,42 @@ impl Polling {
                 polled
             })
             .unwrap_or(false)
+    }
+}
+
+/// A spawned future that records on the polling thread when it returns ready.
+///
+/// The rest of that poll drops the future and sends its result, which wakes
+/// the task that joins it. That wake comes at the end of the poll, so the
+/// joiner does not wait behind the poll, and a parked worker woken to steal it
+/// would usually arrive after this worker has polled it. A future that panics
+/// or is aborted records nothing, so its joiner is still offered to a parked
+/// worker.
+pub struct Finishing<F>(
+    /// The spawned future, structurally pinned.
+    F,
+);
+
+impl<F> Finishing<F> {
+    /// Wrap the future of a task that is about to be spawned.
+    pub const fn new(future: F) -> Self {
+        Self(future)
+    }
+}
+
+impl<F: Future> Future for Finishing<F> {
+    type Output = F::Output;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: the future is structurally pinned. `Finishing` has no `Drop`
+        // impl, is `Unpin` only when `F` is, and reaches the future only
+        // through this pinned projection.
+        let polled = unsafe { self.map_unchecked_mut(|this| &mut this.0) }.poll(cx);
+        if polled.is_ready() {
+            Polling::finish();
+        }
+        polled
     }
 }
 

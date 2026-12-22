@@ -28,11 +28,13 @@
 //! runs on the worker. A spawn while no such poll runs, as from a callback, is
 //! admitted whenever the run queue is empty. A wake from inside a poll in a
 //! pool with peers marks the runnable and offers it to a parked worker even
-//! while alone. Other wakes, and runnables handed back by a pending poll, are
-//! pushed as [`Pool::enqueue`] describes. Delivery from anywhere else, and a
-//! first runnable refused by placement, use [`Pool::inject`]. Queue exports
-//! use the same path, with a batch when moving the newest half. Other workers
-//! can steal from the run queue.
+//! while alone. Once a spawned future has returned ready, its poll only
+//! completes the task, so a wake after that, as of the task that joins it,
+//! counts as one from outside a poll. Other wakes, and runnables handed back by
+//! a pending poll, are pushed as [`Pool::enqueue`] describes. Delivery from
+//! anywhere else, and a first runnable refused by placement, use
+//! [`Pool::inject`]. Queue exports use the same path, with a batch when moving
+//! the newest half. Other workers can steal from the run queue.
 //!
 //! A poll that spawns twice usually spawns more or goes on running, so its
 //! children would wait behind it. While the global queue is empty, the second
@@ -138,8 +140,9 @@
 //! until a search or last look takes it or the owner polls it. A task woken by
 //! a poll on that worker is also marked, and its push kicks a parked worker
 //! even if it queues just that runnable. The wakee can then run while the
-//! waking poll continues. A self-wake requeue or a wake queued outside a poll
-//! uses the ordinary [`KICK`] threshold and stays with its owner while alone.
+//! waking poll continues. A self-wake requeue, a wake queued outside a poll, or
+//! one from a poll whose future has finished uses the ordinary [`KICK`]
+//! threshold and stays with its owner while alone.
 //!
 //! [`super::queue`] describes the claim and copy, and [`super::idle`]
 //! describes the search cap and how a backlog wakes a worker.
