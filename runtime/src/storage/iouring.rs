@@ -235,8 +235,9 @@ impl Storage {
         self.pool.shutdown();
     }
 
-    /// Run a directory operation in submission order and return its result.
-    /// Once admitted, the job finishes even if the caller cancels.
+    /// Run a directory operation in submission order within its partition
+    /// and return its result. Once admitted, the job finishes even if the
+    /// caller cancels.
     async fn dispatch<T: Send + 'static>(
         &self,
         partition: &str,

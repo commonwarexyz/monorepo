@@ -116,7 +116,7 @@ struct State {
     prefer_close: bool,
     /// Each entry has one runnable or running job. Only its successors
     /// wait here, without occupying a worker.
-    waiting: HashMap<Arc<str>, VecDeque<Job>>,
+    waiting: HashMap<String, VecDeque<Job>>,
     /// Workers started or reserved for spawning, including idle workers.
     threads: usize,
     /// Set bits identify worker numbers in use or reserved for spawning.
@@ -188,7 +188,7 @@ impl State {
 pub(super) struct Turn {
     queue: Arc<Queue>,
     /// Only this partition's next operation becomes eligible on drop.
-    partition: Arc<str>,
+    partition: String,
     /// The worker will remain busy after releasing this turn.
     wake: bool,
 }
@@ -208,18 +208,22 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        let partition = mem::take(&mut self.partition);
         let mut state = self.queue.state.lock();
-        let waiting = state.waiting.get_mut(&self.partition).unwrap();
-        if let Some(job) = waiting.pop_front() {
-            if self.wake {
-                Queue::push(state, job);
-            } else {
-                // Returning directly to the work loop. Take the next job
-                // there instead of waking a second worker to race this one.
-                state.jobs.push_back(job);
-            }
+        let Entry::Occupied(mut entry) = state.waiting.entry(partition) else {
+            unreachable!("a directory turn must have a partition queue");
+        };
+        let Some(job) = entry.get_mut().pop_front() else {
+            entry.remove();
+            return;
+        };
+
+        if self.wake {
+            Queue::push(state, job);
         } else {
-            state.waiting.remove(&self.partition);
+            // Returning directly to the work loop. Take the next job
+            // there instead of waking a second worker to race this one.
+            state.jobs.push_back(job);
         }
     }
 }
@@ -291,7 +295,7 @@ impl Pool {
         partition: &str,
         f: impl FnOnce(Turn) + Send + 'static,
     ) -> Result<(), Error> {
-        let partition: Arc<str> = partition.into();
+        let partition = partition.to_owned();
         let key = partition.clone();
         let queue = self.0.clone();
         let job: Job = Box::new(move || {

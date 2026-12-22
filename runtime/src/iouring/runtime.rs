@@ -560,6 +560,8 @@ impl Config {
 
     /// Set the maximum number of threads for synchronous filesystem calls.
     /// Defaults to 32. Storage starts one thread and grows the pool on demand.
+    ///
+    /// Directory operations on different partitions can occupy every thread.
     /// A removal can return while its thread is still closing the file.
     /// Even sequential removals can keep every thread busy closing files,
     /// delaying other filesystem calls until a thread is free.
