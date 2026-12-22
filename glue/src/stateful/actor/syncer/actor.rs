@@ -789,7 +789,7 @@ mod tests {
                 );
                 marshal.report(Activity::Finalization(finalization));
                 while marshal.get_block(Height::new(height)).await.is_none() {
-                    context.sleep(Duration::from_millis(1)).await;
+                    reschedule().await;
                 }
             }
 
