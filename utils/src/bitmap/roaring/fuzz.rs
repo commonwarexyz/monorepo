@@ -157,7 +157,7 @@ pub enum Plan {
     },
     /// Run every set operation on bitmaps built from ranges, which are usually stored as runs.
     /// Each operation runs without a limit, then with one reduced to fit the result. The number of
-    /// ranges is fixed because an arbitrary `Vec` usually holds only one or two items.
+    /// ranges is fixed because an arbitrary `Vec` is empty about half the time.
     RangeOperations {
         ranges_a: Box<[(u16, u8); 32]>,
         ranges_b: Box<[(u16, u8); 32]>,
@@ -604,7 +604,10 @@ impl Plan {
                     for limit in [u64::MAX, limit] {
                         let result = operation(&a, &b, limit);
                         expected.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-                        assert!(result.iter().eq(expected.iter().copied()), "{name} mismatch");
+                        assert!(
+                            result.iter().eq(expected.iter().copied()),
+                            "{name} mismatch"
+                        );
                         let decoded =
                             Bitmap::decode_cfg(result.encode(), &(..=MAX_CONTAINERS).into())
                                 .unwrap();
