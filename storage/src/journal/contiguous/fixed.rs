@@ -162,7 +162,7 @@ use commonware_runtime::{
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
 };
 use commonware_utils::{Cached, Widen, futures::try_join_all};
-use futures::Stream;
+use futures::{FutureExt as _, Stream};
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, btree_map::Entry},
@@ -2199,7 +2199,10 @@ impl<'a, E: Context, A: CodecFixedShared> Contiguous for Reader<'a, E, A> {
         if let Some(item) = self.try_read_sync(pos) {
             return Ok(item);
         }
-        self.read_miss(pos).await
+
+        // Box the storage read to keep its state out of this future. A caller holds one future per
+        // concurrent read, so its size is a cost of every read, including cache hits.
+        self.read_miss(pos).boxed().await
     }
 
     async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<A>, Error> {
