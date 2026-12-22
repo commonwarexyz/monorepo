@@ -1,6 +1,6 @@
 use super::{
-    Layout, Pending, create_header, hold::Hold, open_partition_dir, resolve_header, sync_dir,
-    sync_open_dir,
+    Layout, Pending, Records, Unlinked, create_header, hold::Hold, open_partition_dir,
+    resolve_header, sync_dir, sync_open_dir,
 };
 use crate::{BlobVersion, Error, Removal};
 use commonware_formatting::{from_hex, hex};
@@ -11,10 +11,10 @@ use commonware_utils::{
 #[cfg(not(target_os = "linux"))]
 use std::collections::HashSet;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     fs,
     future::Future as _,
-    io::{self, ErrorKind},
+    io::ErrorKind,
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -130,29 +130,6 @@ impl Drop for Queue {
     }
 }
 
-/// The blobs a removal batch has unlinked and still holds open.
-///
-/// Closing an unlinked blob can free its blocks, which takes time, so the batch chooses where
-/// that work runs by choosing where it drops this.
-#[derive(Default)]
-struct Unlinked(VecDeque<fs::File>);
-
-impl Unlinked {
-    /// The most blobs a batch holds open, so a batch of any length costs a bounded number of
-    /// descriptors.
-    const LIMIT: usize = 16;
-
-    /// Unlink the blob at `path` and keep it open (see [super::unlink]), first closing the
-    /// oldest blob held once [Self::LIMIT] are.
-    fn unlink(&mut self, path: &Path) -> io::Result<()> {
-        if self.0.len() == Self::LIMIT {
-            self.0.pop_front();
-        }
-        self.0.extend(super::unlink(path)?);
-        Ok(())
-    }
-}
-
 /// The directory operation queues and directory durability of this storage instance's
 /// partitions.
 #[derive(Default)]
@@ -234,51 +211,6 @@ impl Partitions {
         open_partition_dir(path, partition, name)
     }
 
-    /// Unlink one blob and make its removal durable in its partition directory. The blob stays
-    /// open in `unlinked` on success and on a failed directory sync, so the caller decides
-    /// where it is closed.
-    fn remove_blob(
-        &self,
-        pending: &Pending,
-        directory: &Path,
-        partition: &str,
-        name: &[u8],
-        unlinked: &mut Unlinked,
-    ) -> Result<(), Error> {
-        // Open the directory for the sync below before the blob can take a descriptor. The
-        // blobs the batch already holds open may have taken the last one, and they can be given
-        // back, at the cost of closing them inside the turn.
-        let path = directory.join(partition);
-        let dir = match self.open_dir(&path, partition, name) {
-            Err(Error::BlobOpenFailed(_, _, err))
-                if !unlinked.0.is_empty()
-                    && matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
-            {
-                unlinked.0.clear();
-                self.open_dir(&path, partition, name)?
-            }
-            dir => dir?,
-        };
-
-        // Invalidate before unlinking so a failed removal cannot leave the partition marked
-        // durable. Only a surviving partition regains its cache entry after a successful sync.
-        self.invalidate(&path);
-        unlinked
-            .unlink(&path.join(hex(name)))
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => Error::BlobMissing(partition.to_string(), hex(name)),
-                _ => Error::Io(error.into()),
-            })?;
-        pending.forget(partition, Some(name));
-        #[cfg(test)]
-        tests::SyncHook::run(&self.sync_hook)?;
-        sync_open_dir(&dir, &path)?;
-
-        #[cfg(not(target_os = "linux"))]
-        self.synced.lock().insert(path);
-        Ok(())
-    }
-
     /// Make a partition's inherited directory entries durable on first access.
     #[allow(clippy::missing_const_for_fn)]
     fn sync_once(&self, _path: &Path) -> Result<(), Error> {
@@ -291,6 +223,34 @@ impl Partitions {
             self.sync(_path, None)?;
         }
         Ok(())
+    }
+}
+
+/// A blob removal changes a partition's directory and retires the name of a pending open, so
+/// it updates the records of both.
+impl Records for (&Partitions, &Pending) {
+    fn open_dir(&self, path: &Path, partition: &str, name: &[u8]) -> Result<fs::File, Error> {
+        self.0.open_dir(path, partition, name)
+    }
+
+    fn invalidate(&self, path: &Path) {
+        self.0.invalidate(path);
+    }
+
+    fn forget(&self, partition: &str, name: &[u8]) {
+        self.1.forget(partition, Some(name));
+    }
+
+    fn sync_dir(&self, dir: &fs::File, path: &Path) -> Result<(), Error> {
+        #[cfg(test)]
+        tests::SyncHook::run(&self.0.sync_hook)?;
+
+        sync_open_dir(dir, path)
+    }
+
+    fn synced(&self, _path: &Path) {
+        #[cfg(not(target_os = "linux"))]
+        self.0.synced.lock().insert(_path.to_path_buf());
     }
 }
 
@@ -421,7 +381,7 @@ impl Storage {
                     // the hold owned, so a successor storage instance starts only once they
                     // have finished.
                     #[cfg(test)]
-                    if !unlinked.0.is_empty() {
+                    if !unlinked.is_empty() {
                         pending.before_close();
                     }
                     drop(unlinked);
@@ -648,10 +608,7 @@ impl crate::Storage for Storage {
         let storage_directory = self.cfg.storage_directory.clone();
         let pending = self.pending.clone();
         let batch = self.submit(&partitions, after, drop, move |partitions, unlinked| {
-            for (partition, name) in &removals {
-                partitions.remove_blob(&pending, &storage_directory, partition, name, unlinked)?;
-            }
-            Ok(())
+            unlinked.remove_many(&(partitions, &*pending), &storage_directory, &removals)
         });
 
         // A batch has no single caller to unwind, so its panic is reported as closed. Tokio's
@@ -722,8 +679,8 @@ mod tests {
     use std::{
         env,
         future::Future,
-        io::Read as _,
-        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+        io::{self, Read as _},
+        os::unix::fs::PermissionsExt as _,
         pin::Pin,
         sync::mpsc::{self, RecvTimeoutError},
         task::{Context, Poll},
@@ -1592,31 +1549,6 @@ mod tests {
         })
         .await
         .unwrap();
-    }
-
-    /// A batch keeps at most [Unlinked::LIMIT] blobs open, the ones it unlinked last.
-    #[test]
-    fn test_unlinked_holds_bounded_blobs() {
-        let directory = env::temp_dir().join(format!("storage_tokio_unlinked_{}", random_suffix()));
-        fs::create_dir_all(&directory).unwrap();
-        let mut unlinked = Unlinked::default();
-        let mut inodes = Vec::new();
-        for index in 0..Unlinked::LIMIT + 3 {
-            let path = directory.join(index.to_string());
-            fs::write(&path, b"blob").unwrap();
-            inodes.push(fs::metadata(&path).unwrap().ino());
-            unlinked.unlink(&path).unwrap();
-            assert!(!path.exists());
-            assert!(unlinked.0.len() <= Unlinked::LIMIT);
-        }
-        let held: Vec<_> = unlinked
-            .0
-            .iter()
-            .map(|file| file.metadata().unwrap().ino())
-            .collect();
-        assert_eq!(held, inodes[3..]);
-        drop(unlinked);
-        fs::remove_dir_all(directory).unwrap();
     }
 
     /// Unlinking returns the file open only when the unlink left it with no name.
