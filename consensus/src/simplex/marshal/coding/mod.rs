@@ -1085,7 +1085,9 @@ mod tests {
                         .report(Activity::Notarization(proof.clone()))
                         .accepted()
                 );
-                let _ = mailbox.get_processed().await;
+                for _ in 0..2 {
+                    let _ = mailbox.get_processed().await;
+                }
 
                 // Release the proof's index and value. The block precedes any trailing
                 // recovery marker for A, which can finish independently.

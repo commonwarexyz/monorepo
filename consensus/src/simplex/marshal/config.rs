@@ -136,6 +136,10 @@ where
     /// Repair fetches the lowest missing heights above the processed height and moves up as they
     /// fill, so a larger value fills a gap with more parallel requests. Blocks requested by
     /// commitment, hints, and subscriptions are not counted.
+    ///
+    /// It is also the most deliveries marshal handles between two passes over its mailbox. A
+    /// delivered notarized or certified block waits for its own flush, so such a batch can hold
+    /// the next mailbox message for up to this many flushes.
     pub max_repair: NonZeroUsize,
 
     /// Maximum number of dispatched blocks awaiting application acknowledgement,
