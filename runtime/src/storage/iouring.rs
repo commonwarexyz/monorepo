@@ -2444,6 +2444,56 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A panicking observer of the first batch cannot cancel a dependent batch.
+    #[test]
+    fn test_dependent_batch_survives_panicking_observer() {
+        struct PanicsOnWake;
+
+        impl Wake for PanicsOnWake {
+            fn wake(self: Arc<Self>) {
+                panic!("removal observer failed");
+            }
+        }
+
+        let cfg = iouring::Config::default()
+            .with_worker_threads(NZUsize!(1))
+            .with_max_storage_threads(NZU32!(1));
+        let dir = cfg.storage_directory().clone();
+
+        iouring::Runner::new(cfg).start(|ctx| async move {
+            for partition in ["a", "b"] {
+                drop(ctx.open(partition, b"x").await.unwrap());
+            }
+
+            // Hold the first batch until the observer and dependency are in place.
+            let items = |p: &str| vec![(p.to_owned(), b"x".to_vec())];
+            let pool = &ctx.storage().pool;
+            let gate = pool.reserve_removals(&items("a")).unwrap();
+            let mut first = ctx.start_remove_many(items("a"), None).await;
+            let waker = Waker::from(Arc::new(PanicsOnWake));
+            assert!(
+                first
+                    .poll_unpin(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            let second = ctx.start_remove_many(items("b"), Some(first.clone())).await;
+
+            // Let the only storage worker finish sending while the only runtime
+            // worker is still here. The dependency task must poll the result first.
+            drop(gate);
+            let (send, done) = mpsc::channel();
+            pool.submit(move || send.send(()).unwrap()).unwrap();
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Publishing the result wakes the same panicking observer again.
+            second.await.unwrap();
+            assert!(ctx.scan("b").await.unwrap().is_empty());
+            assert!(matches!(first.peek(), Some(Ok(()))));
+        });
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A completed ticket can reach a task that has spent its entire cooperative budget.
     #[test]
     fn test_finished_batch_is_visible_without_budget() {
