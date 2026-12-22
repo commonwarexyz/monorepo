@@ -1129,7 +1129,7 @@ pub mod tests {
     }
 
     /// A search steals half of another worker's backlog, rounded down, and
-    /// leaves a lone runnable that a wake queued with its worker.
+    /// leaves an unmarked lone runnable with its worker.
     #[test]
     fn test_search_steals_half_of_another_run_queue() {
         let pool = pool(3);
@@ -1261,37 +1261,36 @@ pub mod tests {
         other.join().unwrap();
     }
 
-    /// A look reports a lone runnable that a spawn queued as stealable, and a
-    /// steal takes it, through the run queue's mark for the newest spawned
-    /// count.
+    /// A look reports a marked lone runnable as stealable, and a steal takes
+    /// it.
     ///
-    /// One that a wake queued alone is neither reported nor taken, and neither
-    /// is the stolen one, which the steal queued unmarked.
+    /// An unmarked one is neither reported nor taken, and neither is the stolen
+    /// one, which the steal queued unmarked.
     #[test]
-    fn test_has_stealable_takes_only_a_spawned_lone_runnable() {
+    fn test_has_stealable_takes_only_a_marked_lone_runnable() {
         let pool = pool(3);
         let set = Tasks::new(1);
         let (mut zero, mut one, mut two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
 
-        // Spawned alone: stealable and stolen, but not stolen again.
-        let (spawned, runnable) = task(&set);
+        // Marked and alone: stealable and stolen, but not stolen again.
+        let (marked, runnable) = task(&set);
         pool.enqueue_spawned(&mut zero, runnable);
         assert!(pool.has_stealable(1));
         assert!(pool.steal(1, 0, &mut one));
         assert!(!pool.has_stealable(2));
         assert!(!pool.steal(2, 0, &mut two));
         let stolen = one.pop().expect("the lone runnable is stolen");
-        assert_eq!(task_of(&stolen).as_ptr(), spawned.as_ptr());
+        assert_eq!(task_of(&stolen).as_ptr(), marked.as_ptr());
         stolen.discard();
 
-        // Woken alone at the next count: neither reported nor stolen.
-        let (woken, runnable) = task(&set);
+        // Unmarked and alone at the next count: neither reported nor stolen.
+        let (unmarked, runnable) = task(&set);
         pool.enqueue(&mut zero, runnable);
         assert!(!pool.has_stealable(1));
         assert!(!pool.steal(1, 0, &mut one));
         zero.pop().unwrap().discard();
 
-        for task in [spawned, woken] {
+        for task in [marked, unmarked] {
             task.clear();
         }
     }
