@@ -33,8 +33,8 @@
 //!    the extended transcript. A KEM also commits the shared secret and returns a confirmation.
 //! 3. [dial_end] checks `t_L` and verifies `sig_L`. A KEM decapsulates `Y` and checks the
 //!    listener's confirmation. The dialer must send its proof before application data.
-//! 4. The listener verifies the proof before releasing the session. [listen_end] checks
-//!    the KEM tag. A signing exchange verifies the proof with `X` and advances that verifier.
+//! 4. [listen_end] verifies the proof before releasing the session. A KEM checks the tag. A
+//!    signing exchange verifies the proof with `X` and advances that verifier.
 //!
 //! # Transcript
 //!
@@ -71,8 +71,9 @@
 //! # Versions
 //!
 //! Peers must agree on the [Version] and transcript hasher out of band. The version determines
-//! which packets each signature covers. All versions share the same message formats. Every version
-//! runs a KEM. Signing keys require [Version::V2].
+//! which packets each signature covers. It does not change the message formats, which depend on the
+//! exchange and the signature. A KEM runs under every version. Signing keys require
+//! [Version::V2].
 //!
 //! - [Version::V0] uses `_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE` and
 //!   [transcript::Version::V0](crate::transcript::Version::V0). The fixed packet schema makes this
