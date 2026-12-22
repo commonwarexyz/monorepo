@@ -273,6 +273,7 @@ fn gst_after(tape: &[u8]) -> Duration {
 
 /// Mixed into every byte of the scheme stream, so that it differs from the
 /// runtime's stream and every other tagged stream over the same bytes.
+#[cfg(any(feature = "mocks", test))]
 const SCHEME_TAG: u8 = 0x8a;
 
 /// Whether a run over the runtime tape `tape` signs with the attributable
@@ -280,6 +281,7 @@ const SCHEME_TAG: u8 = 0x8a;
 /// the tape (each byte XOR [`SCHEME_TAG`]) through a [`FuzzRng`] of its own, so
 /// the input decodes as before. Under the attributable scheme a certificate
 /// names its signers, so the signer and quorum-size checks judge it.
+#[cfg(any(feature = "mocks", test))]
 pub(crate) fn draws_attributable(tape: &[u8]) -> bool {
     let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ SCHEME_TAG).collect());
     stream.random_ratio(1, 4)

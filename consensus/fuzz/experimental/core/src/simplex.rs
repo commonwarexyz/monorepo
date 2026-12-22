@@ -110,6 +110,7 @@ pub(crate) fn round_robin(term_length: TermLength, optimistic_views: ViewDelta) 
 /// A view of the term with 1-based index `term` at `term_length`: the term's
 /// only view for single-view terms, its second view otherwise, so a stable
 /// leader's term is already under way there.
+#[cfg(any(feature = "mocks", test))]
 pub(crate) fn view_in_term(term: u64, term_length: TermLength) -> View {
     let length = term_length.get();
     View::new(if length == 1 {
