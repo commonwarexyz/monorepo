@@ -205,6 +205,43 @@ where
     (results, misses)
 }
 
+/// Append `position` to `positions`, sorting and deduplicating the buffer first if it is full. The
+/// caller sorts and deduplicates the result.
+///
+/// For `d` distinct positions, the capacity stays within the larger of its initial value and
+/// `4 * d`. A compaction leaves the buffer at most half full, so the pushes since the previous one
+/// number at least half of the entries it sorts.
+///
+/// ```text
+/// full        | c a a b a b c b |
+/// compacted   | a b c . . . . . |                     at most half full: keep the capacity
+///
+/// full        | c a d b e a c b |
+/// compacted   | a b c d e . . . . . . . . . . . |     more than half full: double it
+/// ```
+pub(super) fn push_position(positions: &mut Vec<u64>, position: u64) {
+    if positions.len() == positions.capacity() {
+        positions.sort_unstable();
+        positions.dedup();
+        positions.reserve(positions.len());
+    }
+    positions.push(position);
+}
+
+/// Return the ascending positions `index` holds for the translated keys of `keys`.
+fn key_positions<F: Family, K: AsRef<[u8]>>(
+    index: &impl UnorderedIndex<Value = Location<F>>,
+    keys: impl ExactSizeIterator<Item = K>,
+) -> Vec<u64> {
+    // Extra slack (*3/2) avoids compactions when index collisions cause a few keys to have more
+    // than one location.
+    let mut positions = Vec::with_capacity(keys.len() * 3 / 2);
+    index.get_many(keys, |_, &loc| push_position(&mut positions, *loc));
+    positions.sort_unstable();
+    positions.dedup();
+    positions
+}
+
 /// Type alias for the authenticated journal used by [Db].
 pub(crate) type AuthenticatedLog<F, E, C, H, S> = authenticated::Journal<F, E, C, H, S>;
 
@@ -426,13 +463,7 @@ where
         keys: &[Q],
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S, Q>
     {
-        let mut positions = Vec::with_capacity(keys.len());
-        self.index
-            .get_many(keys.iter().map(Borrow::borrow), |_, &loc| {
-                positions.push(*loc)
-            });
-        positions.sort_unstable();
-        positions.dedup();
+        let positions = key_positions(&self.index, keys.iter().map(Borrow::borrow));
         self.log.prefetch(&positions)
     }
 
@@ -880,5 +911,98 @@ where
         let log;
         (self.log, log) = self.log.snapshot().await?;
         Ok((self, log))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        index::{ordered, partitioned, unordered},
+        merkle::mmr,
+        translator::{OneCap, TwoCap},
+    };
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+
+    /// Check [key_positions] over an empty `index` that translates keys to their first two bytes.
+    fn check_key_positions(mut index: impl UnorderedIndex<Value = Location<mmr::Family>>) {
+        // Interleave the locations of a large and a small bucket, and fill one that no key probes.
+        let mut expected = Vec::new();
+        for i in 0..64u8 {
+            let loc = 2 * u64::from(i);
+            index.insert(&[1, 0, i], Location::new(loc));
+            expected.push(loc);
+        }
+        for i in 0..3u8 {
+            let loc = 2 * u64::from(i) + 1;
+            index.insert(&[3, 0, i], Location::new(loc));
+            expected.push(loc);
+        }
+        index.insert(&[5, 0, 0], Location::new(7));
+        expected.sort_unstable();
+
+        // Probe the large bucket with present and absent keys, the small one with a repeated key,
+        // and an empty one. The probes do not ascend.
+        let keys: Vec<[u8; 3]> = [[3, 0, 0], [2, 0, 0]]
+            .into_iter()
+            .chain((0..128).map(|i| [1, 0, i]))
+            .chain([[3, 0, 0]])
+            .collect();
+        let positions = key_positions(&index, keys.iter());
+        assert_eq!(positions, expected);
+
+        // The capacity shows how many positions were held at once, even if some were removed.
+        let limit = 2 * keys.len() + 4 * expected.len();
+        let capacity = positions.capacity();
+        assert!(capacity <= limit, "capacity={capacity} limit={limit}");
+    }
+
+    /// Repeated positions neither grow the buffer past its bound nor make most pushes sort it,
+    /// including when the distinct positions nearly fill it.
+    #[test]
+    fn test_push_position_bounds_buffer_and_sorting() {
+        const PUSHES: usize = 1024;
+        for initial in [0, 1, 64] {
+            for distinct in 1..=130 {
+                // Cycle through the distinct positions and count the entries full buffers sort.
+                let mut positions = Vec::with_capacity(initial);
+                let initial = positions.capacity();
+                let mut sorted = 0;
+                for i in 0..PUSHES {
+                    if positions.len() == positions.capacity() {
+                        sorted += positions.len();
+                    }
+                    push_position(&mut positions, (i % distinct) as u64);
+                }
+                let capacity = positions.capacity();
+                let case = format!("initial={initial} distinct={distinct}");
+                assert!(sorted <= 2 * PUSHES, "{case} sorted={sorted}");
+                assert!(
+                    capacity <= initial.max(4 * distinct),
+                    "{case} capacity={capacity}"
+                );
+
+                // No position is lost.
+                positions.sort_unstable();
+                positions.dedup();
+                assert!(positions.into_iter().eq(0..distinct as u64), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_key_positions_bounds_buffer() {
+        deterministic::Runner::default().start(|context| async move {
+            check_key_positions(unordered::Index::new(context.child("unordered"), TwoCap));
+            check_key_positions(ordered::Index::new(context.child("ordered"), TwoCap));
+            check_key_positions(partitioned::unordered::Index::<_, _, 1>::new(
+                context.child("partitioned_unordered"),
+                OneCap,
+            ));
+            check_key_positions(partitioned::ordered::Index::<_, _, 1>::new(
+                context.child("partitioned_ordered"),
+                OneCap,
+            ));
+        });
     }
 }

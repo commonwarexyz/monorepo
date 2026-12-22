@@ -1,11 +1,13 @@
 //! Data-availability quorums, payment epochs, and receipts across suites.
 
 use super::*;
+use commonware_utils::NZU32;
 
 #[test]
 fn fault_models_match_the_codec_quorums() {
-    for n in 1..=64usize {
-        let codec = CodecConfig::new(n, 1, PathLimits::new(1, 0)).unwrap();
+    for n in 1..=64u32 {
+        let codec = CodecConfig::new(n as usize, 1, PathLimits::new(1, 0)).unwrap();
+        let n = NZU32!(n);
         assert_eq!(
             Available::quorum(n) as usize,
             codec.da_quorum(),

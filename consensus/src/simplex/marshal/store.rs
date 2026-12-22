@@ -30,7 +30,7 @@ use commonware_storage::{
     archive::{self, Archive, Identifier, Lookup, immutable, prunable},
     translator::Translator,
 };
-use std::{error::Error, future::Future};
+use std::future::Future;
 
 /// Reads [finalizations](Finalization) by height while the [Certificates] store accepts writes.
 ///
@@ -106,7 +106,9 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     type Reader: CertificateReader<Commitment = Self::Commitment, Verifier = Self::Verifier>;
 
     /// Error returned when storing, retrieving, or pruning finalizations.
-    type Error: Error + Send + Sync + 'static;
+    ///
+    /// It reports whether it is an [interruption](StorageError::is_closed_or_aborted) or a failure.
+    type Error: StorageError + Send + Sync + 'static;
 
     /// Returns a reusable reader. Each read observes the effects of syncs and prunes
     /// completed before it started.
@@ -217,7 +219,9 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     type Reader: BlockReader<Block = Self::Block>;
 
     /// Error returned when storing, retrieving, or pruning blocks.
-    type Error: Error + Send + Sync + 'static;
+    ///
+    /// It reports whether it is an [interruption](StorageError::is_closed_or_aborted) or a failure.
+    type Error: StorageError + Send + Sync + 'static;
 
     /// Returns a reusable reader. Each read observes the effects of syncs and prunes
     /// completed before it started.

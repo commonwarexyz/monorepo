@@ -323,6 +323,17 @@ impl<T: Policy> Receiver<T> {
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         try_recv_from(&self.state)
     }
+
+    /// Take every message that waits now, in delivery order.
+    ///
+    /// Returns an empty vector when nothing waits, also after all senders are dropped. Use
+    /// [Self::recv] or [Self::try_recv] to detect disconnection.
+    ///
+    /// Messages sent during the call may be left for a later receive, so the call ends even if
+    /// senders never pause.
+    pub fn drain(&mut self) -> Vec<T> {
+        self.state.take_waiting()
+    }
 }
 
 impl<T: UnreliablePolicy> UnreliableReceiver<T> {
@@ -735,6 +746,24 @@ impl<T, M: Mode<T>> State<T, M> {
         self.ready.pop()
     }
 
+    fn take_waiting(&self) -> Vec<T> {
+        // The lock keeps later messages out of overflow. A message already there was sent after
+        // the same sender's messages in ready, so taking ready first preserves the sender's order.
+        let mutation = Mutation::begin(&self.overflow.activity);
+        let mut overflow = lock(&self.overflow.queue);
+
+        // A sender past its activity check can still fill a freed slot. Stop after one full queue.
+        let mut messages: Vec<_> = std::iter::from_fn(|| self.ready.pop())
+            .take(self.ready.capacity())
+            .collect();
+        overflow.drain(|message| {
+            messages.push(message);
+            None
+        });
+        mutation.publish(overflow.is_empty());
+        messages
+    }
+
     fn is_disconnected(&self) -> bool {
         self.closed.load(Ordering::Acquire) || self.senders.load(Ordering::Acquire) == 0
     }
@@ -934,6 +963,33 @@ mod tests {
         fn wake_by_ref(arc_self: &Arc<Self>) {
             arc_self.wakes.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Numbered(u64);
+
+    impl Policy for Numbered {
+        type Overflow = VecDeque<Self>;
+
+        fn handle(overflow: &mut VecDeque<Self>, message: Self) {
+            overflow.push_back(message);
+        }
+    }
+
+    #[test]
+    fn drain_takes_ready_then_overflow_and_reopens_the_fast_path() {
+        // The ready queue holds the first two messages and overflow the rest.
+        let (sender, mut receiver) = new(NZUsize!(2));
+        for number in 0..5 {
+            assert!(sender.enqueue(Numbered(number)).accepted());
+        }
+        assert!(receiver.drain().into_iter().eq((0..5).map(Numbered)));
+
+        // Nothing is left behind, and a later message does not go through overflow.
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(sender.enqueue(Numbered(5)), Feedback::Ok);
+        assert_eq!(receiver.drain(), [Numbered(5)]);
+        assert!(receiver.drain().is_empty());
     }
 
     #[test]
@@ -1675,6 +1731,62 @@ mod loom_tests {
         // SAFETY: The vtable above reconstructs the same `Arc<AtomicUsize>`
         // type and preserves the raw waker reference-counting contract.
         unsafe { Waker::from_raw(raw) }
+    }
+
+    #[test]
+    fn drain_preserves_sender_order() {
+        loom::model(|| {
+            // Two of the three messages can spill while the receiver drains.
+            let (sender, mut receiver) = new(NZUsize!(1));
+            let handle = thread::spawn(move || {
+                for number in 0..3 {
+                    assert!(sender.enqueue(OrderedMessage::Item(number)).accepted());
+                }
+            });
+            let mut received = receiver.drain();
+            handle.join().unwrap();
+            received.extend(receiver.drain());
+
+            // Every message arrives once and in order.
+            let numbers: Vec<_> = received.into_iter().map(value).collect();
+            assert_eq!(numbers, [0, 1, 2]);
+        });
+    }
+
+    #[test]
+    fn drain_preserves_order_when_a_sender_refills_ready() {
+        // A bound on preemptions keeps the number of schedules small.
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(3);
+        model.check(|| {
+            // Ready starts full. While the receiver drains it, one sender can fill a freed slot
+            // and the other can spill to overflow.
+            let (first, mut receiver) = new(NZUsize!(2));
+            for number in [10, 11] {
+                assert!(first.enqueue(OrderedMessage::Item(number)).accepted());
+            }
+            let second = first.clone();
+            let send = |sender: Sender<OrderedMessage>, numbers: Vec<u8>| {
+                thread::spawn(move || {
+                    for number in numbers {
+                        assert!(sender.enqueue(OrderedMessage::Item(number)).accepted());
+                    }
+                })
+            };
+            let handles = [send(first, vec![12]), send(second, vec![20, 21])];
+            let mut received = receiver.drain();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            received.extend(receiver.drain());
+
+            // Every message arrives once and in the order of its sender.
+            let numbers: Vec<_> = received.into_iter().map(value).collect();
+            let from = |tens: u8| numbers.iter().filter(move |number| **number / 10 == tens);
+            assert!(from(1).eq(&[10, 11, 12]));
+            assert!(from(2).eq(&[20, 21]));
+            assert_eq!(numbers.len(), 5);
+        });
     }
 
     #[test]
