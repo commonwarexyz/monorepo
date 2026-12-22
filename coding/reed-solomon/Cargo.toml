@@ -4,9 +4,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 version.workspace = true
-# The code derived from `reed-solomon-simd` is MIT licensed and the code derived
-# from Leopard is BSD-3-Clause licensed. See `LICENSE`.
-license = "(MIT OR Apache-2.0) AND MIT AND BSD-3-Clause"
+license.workspace = true
 description = "Encode and recover Reed-Solomon shards over GF(2^16) with commonware-simd."
 readme = "README.md"
 homepage.workspace = true
