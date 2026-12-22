@@ -3438,6 +3438,19 @@ mod tests {
         }
     }
 
+    /// Returns when peer `index` connected to `peer`, as its tracker reports it.
+    fn connected_since(
+        context: &deterministic::Context,
+        index: usize,
+        peer: &impl Array,
+    ) -> Option<u64> {
+        let index = format!("index=\"{index}\"");
+        let peer = format!("peer=\"{peer}\"");
+        metric_samples(&context.encode(), "tracker_directory_connected")
+            .find(|(labels, _)| labels.contains(&index) && labels.contains(&peer))
+            .map(|(_, value)| value.parse().unwrap())
+    }
+
     /// Returns every name of `names` but the one at `index`.
     fn others<P: Clone>(names: &[P], index: usize) -> Vec<P> {
         names
@@ -3698,6 +3711,9 @@ mod tests {
             hear_from(&mut nodes[0].1, &names[1..2], 0).await;
 
             // Evict the keyed set so both nodes must use the signed entry.
+            let evicted_at = context.current().epoch_millis();
+            let connected_since = || connected_since(&context, 0, &names[1]);
+            assert!(connected_since().is_some_and(|since| since < evicted_at));
             let set = Map::from_iter_dedup(
                 names
                     .iter()
@@ -3719,6 +3735,9 @@ mod tests {
             );
             oracle.track(1, signed.peers(set));
             hear_from(&mut receiver, &names[..2], 0).await;
+
+            // The first two nodes replaced their CUPS connection.
+            assert!(connected_since().is_some_and(|since| since >= evicted_at));
         });
     }
 
@@ -3895,14 +3914,7 @@ mod tests {
             let names = peers.names();
             let (current, next) = (peers.ed25519_set(), peers.secp256r1_set());
 
-            // When peer 1 connected to peer 2, as its tracker reports it.
-            let connected_since = || -> Option<u64> {
-                let metrics = context.encode();
-                let peer = format!("peer=\"{}\"", names[2]);
-                metric_samples(&metrics, "tracker_directory_connected")
-                    .find(|(labels, _)| labels.contains("index=\"1\"") && labels.contains(&peer))
-                    .map(|(_, value)| value.parse().unwrap())
-            };
+            let connected_since = || connected_since(&context, 1, &names[2]);
 
             // The peers connect under the current suite.
             let stage = Arc::new(AtomicU8::new(0));
