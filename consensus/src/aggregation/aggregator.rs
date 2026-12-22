@@ -121,8 +121,9 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
 
     /// Checks whether verified evidence conflicts with a digest before [Self::local].
     ///
-    /// Each call sees the evidence collected so far. The check holds a weak reference
-    /// and returns `false` once the aggregator and any concurrent readers release the evidence.
+    /// Finish each check before calling [Self::local]. A concurrent check can miss
+    /// evidence that [Self::local] has taken. The check holds a weak reference
+    /// and returns `false` once all owners release the evidence.
     pub fn guard(&self) -> impl Fn(D) -> bool + Send + 'static + use<S, D> {
         let early = match &self.state {
             State::Early(early) => Arc::downgrade(early),
@@ -194,13 +195,16 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
 
     /// Collects a vote from an authenticated sender. Ignores unrelated and redundant votes.
     ///
-    /// Checks early votes and dissent immediately. After local execution, schemes that
-    /// support batch verification defer matching votes until a quorum can form.
+    /// Checks early votes and dissent immediately. After local execution, batchable
+    /// schemes defer matching votes until a quorum can form. They then try to
+    /// produce a verified certificate. Success authenticates the certificate
+    /// without guaranteeing individual verification of each vote. On failure,
+    /// the aggregator keeps verified votes and reports invalid signer indices.
     /// Other schemes check each vote on arrival.
     ///
-    /// An error identifies the sender. A successful call returns the activity, if any,
-    /// and the indices of signers whose votes failed batch verification. These votes
-    /// can come from earlier calls. A batch that never fills can leave votes unchecked.
+    /// An error refers to the current vote. A successful call returns the activity,
+    /// if any, and invalid signer indices, which can come from earlier calls.
+    /// A batch that never fills can leave votes unchecked.
     pub fn ack(
         &mut self,
         rng: &mut impl CryptoRng,
