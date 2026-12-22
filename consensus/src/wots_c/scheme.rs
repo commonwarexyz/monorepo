@@ -19,8 +19,8 @@ use commonware_codec::{FixedSize, Read};
 use commonware_cryptography::{
     Digest, PublicKey,
     certificate::{
-        self, AssemblyError, Attestation, Bundler, Claim, Membership, Namespace, Roster, Signers,
-        Subject, Term, UnboundedCodec, Verification, Verifier,
+        self, AssemblyError, Attestation, Attester, Bundler, Claim, Membership, Namespace, Roster,
+        Signer, Signers, Subject, Term, UnboundedCodec, Verification, Verifier,
     },
 };
 use commonware_cryptography_wots_c::{
@@ -141,7 +141,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> fmt::Debug for Scheme<P,
 
 struct VerifyItem<'a, E: EpochConfig, V: Variant> {
     roots: Arc<Roots<E, V>>,
-    digest: [u8; 32],
+    digest: V::Digest,
     vote: &'a VoteSignature<V, E>,
 }
 
@@ -184,12 +184,29 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         Ok(Reservation::new(Arc::clone(issuer), keys))
     }
 
-    /// Clones this handle so subsequent [`certificate::Scheme::sign`] calls
-    /// consume keys exclusively from `reservation`.
-    pub(crate) fn with_reservation(&self, reservation: Arc<Reservation<E, V>>) -> Self {
-        let mut role = self.clone();
-        role.signing = Signing::Reserved(reservation);
-        role
+    /// Makes subsequent [`Signer::sign`] calls consume keys exclusively from
+    /// `reservation`.
+    pub(crate) fn with_reservation(mut self, reservation: Arc<Reservation<E, V>>) -> Self {
+        self.signing = Signing::Reserved(reservation);
+        self
+    }
+
+    /// Waits until the signer can attempt another signature.
+    ///
+    /// Resolves to `false` once the signing service has closed or the job's
+    /// reservation is spent. A verifier is always ready.
+    ///
+    /// This check reserves no key. A caller that needs the next key must
+    /// serialize access through [`Signer::sign`]. Dropping the wait is safe.
+    pub fn signing_ready(&self) -> impl Future<Output = bool> + Send + use<P, E, R, V> {
+        let signing = self.signing.clone();
+        async move {
+            match signing {
+                Signing::Verifier => true,
+                Signing::Direct(issuer) => issuer.ready().await,
+                Signing::Reserved(batch) => !batch.keys.lock().is_empty(),
+            }
+        }
     }
 
     /// Returns the authenticated public [`Catalog`] shared with the refresh actor.
@@ -349,9 +366,9 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> UnboundedCodec for Schem
     }
 }
 
-impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for Scheme<P, E, R, V> {
-    type Signature = Signature<E, V>;
-
+/// The writer syncs a lease before the signer can spend any of its keys and skips
+/// the rest of that lease on restart, so callers never replay local signatures.
+impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Signer for Scheme<P, E, R, V> {
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
         if R::epoch::<D>(&subject) != self.catalog.epoch {
             return None;
@@ -380,6 +397,10 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
             signature: signature.into(),
         })
     }
+}
+
+impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Attester for Scheme<P, E, R, V> {
+    type Signature = Signature<E, V>;
 
     fn verify_attestation<G: CryptoRng, D: Digest>(
         &self,
@@ -504,27 +525,6 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
 
     fn requires_external_evidence() -> bool {
         true
-    }
-
-    async fn signing_ready(&self) -> bool {
-        match &self.signing {
-            Signing::Verifier => true,
-            Signing::Direct(issuer) => issuer.ready().await,
-            Signing::Reserved(batch) => !batch.keys.lock().is_empty(),
-        }
-    }
-
-    fn is_stateful(&self) -> bool {
-        self.signing.issuer().is_some()
-    }
-
-    fn recover_signature(&self, signature: &Signature<E, V>) -> Option<u64> {
-        let issuer = self.signing.issuer()?;
-        if !issuer.issued(signature.forest, signature.vote.slot) {
-            return None;
-        }
-        let (serial, _) = self.catalog.lookup(issuer.owner, signature.forest)?;
-        Some((u64::from(serial) << 32) | u64::from(signature.vote.slot))
     }
 }
 

@@ -49,10 +49,9 @@ use crate::{
 use commonware_actor::{Feedback, Unreliable, mailbox};
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _, certificate::Scheme as _, ed25519,
-    sha256::Digest as Sha256Digest,
+    Hasher as _, Sha256, Signer as _, ed25519, sha256::Digest as Sha256Digest,
 };
-use commonware_cryptography_wots_c::consensus::Epoch2p4Roots2;
+use commonware_cryptography_wots_c::TreeLayout;
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{
     CheckedSender, LimitedSender, Recipients, Sender,
@@ -343,12 +342,13 @@ fn ready_heartbeat_is_serviced_between_component_quanta() {
 
 #[test]
 fn retired_timeout_cannot_consume_a_refilled_signing_key() {
-    type Suite = crate::multimmit::scheme::wots_c::Scheme<ed25519::PublicKey, Epoch2p4Roots2>;
+    type Forest = TreeLayout<2, 3>;
+    type Suite = crate::multimmit::scheme::wots_c::Scheme<ed25519::PublicKey, Forest>;
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut ctx| async move {
         let namespace = b"_COMMONWARE_CONSENSUS_RETIRED_SIGNING_TEST";
         let epoch = Epoch::new(7);
         let authority = Authority::from_seed(1);
-        let initial = Initial::<Epoch2p4Roots2>::generate(&mut ctx, &Sequential);
+        let initial = Initial::<Forest>::generate(&mut ctx, &Sequential);
         let catalog = Catalog::new(
             wots_c::Protocol::Multimmit,
             namespace,
@@ -443,10 +443,9 @@ fn retired_timeout_cannot_consume_a_refilled_signing_key() {
         };
         let signature = vote.attestation().signature.get().unwrap();
         // Slot zero stays burned. The retired pair must never receive slot one.
-        assert_eq!(
-            crypto.scheme().ordinary().recover_signature(signature),
-            Some(1)
-        );
+        let catalog = crypto.scheme().ordinary().catalog();
+        assert!(catalog.manifest(signature.forest).is_none());
+        assert_eq!(signature.vote.slot, 1);
     });
 }
 

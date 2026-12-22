@@ -6,7 +6,10 @@ use crate::{
     CertifiableAutomaton, Epochable, Relay, Reporter, Viewable,
     types::{Epoch, View, ViewDelta},
 };
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{
+    Digest,
+    certificate::{StatefulSigner, Verifier},
+};
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
 use commonware_runtime::buffer::paged::CacheRef;
@@ -94,14 +97,14 @@ impl ForwardPolicy {
 /// restarts. A lower floor then neither rolls the voter back nor re-enters views
 /// whose vote records were pruned.
 #[derive(Clone, Debug)]
-pub enum Floor<S: Scheme, D: Digest> {
+pub enum Floor<S: Verifier, D: Digest> {
     /// Start from the epoch genesis payload at view 0.
     Genesis(D),
     /// Start from an already-finalized proposal.
     Finalized(Finalization<S, D>),
 }
 
-impl<S: Scheme, D: Digest> Floor<S, D> {
+impl<S: Verifier, D: Digest> Floor<S, D> {
     /// The finalized view the engine starts from (`View::zero()` for genesis).
     pub(crate) fn view(&self) -> View {
         match self {
@@ -113,7 +116,7 @@ impl<S: Scheme, D: Digest> Floor<S, D> {
     fn assert<Rng>(&self, epoch: Epoch, rng: &mut Rng, scheme: &S, strategy: &impl Strategy)
     where
         Rng: CryptoRng,
-        S: super::scheme::Scheme<D>,
+        S: super::scheme::CertificateVerifier<D>,
     {
         if let Self::Finalized(finalization) = self {
             assert_eq!(
@@ -136,7 +139,7 @@ impl<S: Scheme, D: Digest> Floor<S, D> {
 /// Configuration for the consensus engine.
 pub struct Config<S, L, B, D, A, R, F, T>
 where
-    S: Scheme,
+    S: StatefulSigner,
     L: elector::Config<S>,
     B: Blocker<Name = S::Name>,
     D: Digest,
@@ -254,9 +257,9 @@ where
 
     /// Number of views behind the finalized tip to track for recent activity.
     ///
-    /// The [journal](crate::simplex#persistence) keeps the section containing the oldest active
-    /// view and all later sections. A stateful signer also retains the prefix back to the vote that
-    /// spent its highest slot if that vote is older.
+    /// The [journal](crate::simplex#persistence) keeps the oldest active view's section and
+    /// all later sections. If a signer needs an older vote for recovery, retention starts
+    /// at that vote's section.
     pub view_retention: ViewDelta,
 
     /// Policy governing whether `nullify(v)` may be broadcast before the normal round deadlines.
@@ -274,7 +277,7 @@ where
 }
 
 impl<
-    S: Scheme,
+    S: StatefulSigner,
     L: elector::Config<S>,
     B: Blocker<Name = S::Name>,
     D: Digest,

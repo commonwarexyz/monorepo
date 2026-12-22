@@ -16,7 +16,7 @@ use commonware_codec::{DecodeExt, Encode, FixedSize, ReadExt, Write};
 use commonware_cryptography::PublicKey;
 use commonware_cryptography_wots_c::{
     Variant,
-    consensus::{EpochConfig, suite_id},
+    consensus::{EpochConfig, parameters},
 };
 use commonware_formatting::hex;
 use commonware_macros::select;
@@ -60,8 +60,8 @@ pub(super) const ANNOUNCE: u8 = 2;
 pub struct Config {
     /// Deployment-unique partition prefix for this epoch's public and private stores.
     ///
-    /// Must be non-empty. The public journal partition embeds the WOTS+C suite ID
-    /// while the private lease partition stays shared to fence suite mismatches.
+    /// Must be non-empty. The public journal partition embeds the WOTS+C parameters
+    /// while the private lease partition stays shared to fence a change of variant or geometry.
     pub partition: String,
     /// Shared waiting-slot limit and mailbox queue depth.
     ///
@@ -264,16 +264,16 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     ) -> Result<(Self, Mailbox<P, E, V>), Error> {
         config.validate::<E>(context.current())?;
         catalog.bind()?;
-        // Fixed journal recovery can truncate a partial record. Isolate suites
+        // Fixed journal recovery can truncate a partial record. Isolate parameters
         // before opening it, since their root lists can have different widths.
-        // The private lease partition stays shared to fence a change of suite.
+        // The private lease partition stays shared to fence a change of variant.
         let public = fixed::Journal::<_, Manifest<E, V>>::init(
             context.child("manifests"),
             fixed::Config {
                 partition: format!(
                     "{}_wots_public_{}",
                     config.partition,
-                    hex(&suite_id::<V, E>())
+                    hex(&parameters::<V, E>())
                 ),
                 items_per_blob: NZU64!(256),
                 page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(32)),

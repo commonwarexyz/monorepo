@@ -1,7 +1,8 @@
 //! Simplex votes with independently refreshed WOTS+C forests.
 //!
 //! The [fixed-tree scheme](super::Scheme) requires a budget for the entire
-//! epoch. Here a validator prepares the next forest while it spends the
+//! epoch, and the [fallback scheme](super::fallback) signs with a larger
+//! stateless key once the tree is spent. Here a validator prepares the next forest while it spends the
 //! current one. A signature names its forest, so an archive can verify an
 //! older vote after the validator has rotated.
 //!
@@ -22,10 +23,7 @@ use crate::{
 };
 use commonware_codec::{Decode, DecodeExt, Read};
 use commonware_cryptography::{Digest, PublicKey};
-use commonware_cryptography_wots_c::{
-    Variant,
-    consensus::{Epoch2p17Roots64, EpochConfig},
-};
+use commonware_cryptography_wots_c::{TreeLayout, Variant, consensus::EpochConfig};
 use commonware_p2p::Receiver;
 use commonware_utils::{N3f1, sequence::U64};
 
@@ -51,7 +49,7 @@ impl wots_c::Role for Vote {
 ///
 /// All members select one geometry `E` and variant `V` for the epoch. The
 /// defaults provide 131,072 leaves per forest and 484-byte signatures.
-pub type Scheme<P, E = Epoch2p17Roots64, V = wots_c::DefaultVariant> =
+pub type Scheme<P, E = TreeLayout<64, 11>, V = wots_c::DefaultVariant> =
     wots_c::Scheme<P, E, Vote, V>;
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {

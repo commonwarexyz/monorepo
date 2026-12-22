@@ -24,19 +24,21 @@
 //! ```
 //! use commonware_cryptography::{Signer as _, ed25519};
 //! use commonware_cryptography_wots_c::{
-//!     WotsCSha256W512,
-//!     consensus::{Epoch2p4Roots2, refresh},
+//!     TreeLayout, WotsCSha256W512,
+//!     consensus::refresh,
 //! };
 //! use commonware_parallel::Sequential;
 //!
-//! let mut forest = refresh::Forest::<WotsCSha256W512, Epoch2p4Roots2>::build(
+//! type Layout = TreeLayout<2, 3>;
+//!
+//! let mut forest = refresh::Forest::<WotsCSha256W512, Layout>::build(
 //!     [7u8; 32],
 //!     [3u8; 16],
 //!     &Sequential,
 //! );
 //! let signer = ed25519::PrivateKey::from_seed(1).public_key();
 //! let forest_id = [9u8; 32];
-//! let digest = refresh::digest::<WotsCSha256W512, Epoch2p4Roots2>(
+//! let digest = refresh::digest::<WotsCSha256W512, Layout>(
 //!     &forest_id,
 //!     &signer,
 //!     b"votes",
@@ -56,8 +58,8 @@ use super::{
     EpochConfig, EpochRoots, FlatSubtree, VoteSignature, map_vote_batches, slots_per_root,
     verify_votes_chunk, vote_message_digest,
 };
-use crate::{Label, PreparedKey, SEED_LEN, Variant, scheme::private::HashSuite};
-use commonware_cryptography::{PublicKey, Secret};
+use crate::{Label, PreparedKey, SEED_LEN, Variant};
+use commonware_cryptography::{Hasher as _, PublicKey, Secret};
 use commonware_parallel::Strategy;
 use core::marker::PhantomData;
 use std::sync::Arc;
@@ -65,7 +67,7 @@ use std::sync::Arc;
 /// Domain separator binding a refreshed forest ID to a consensus vote digest.
 const DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_REFRESH_VOTE";
 
-/// Computes the 32-byte signing digest bound to `id`, `signer`, `namespace` and `message`.
+/// Computes the signing digest bound to `id`, `signer`, `namespace` and `message`.
 ///
 /// Pass the returned digest to [`Permit::sign`] and to [`verify`]. Binding the
 /// authenticated forest `id` prevents a signature produced under one forest
@@ -75,9 +77,9 @@ pub fn digest<V: Variant, E: EpochConfig>(
     signer: &impl PublicKey,
     namespace: &[u8],
     message: &[u8],
-) -> [u8; 32] {
+) -> V::Digest {
     let original = vote_message_digest::<_, V, E>(namespace, message, signer);
-    V::Suite::hash_32(&[DOMAIN, id, &original])
+    V::Hasher::hash(&[DOMAIN, id, &original])
 }
 
 /// Checked-out authentication path and secret handle for one signing attempt.
@@ -97,7 +99,7 @@ impl<V: Variant, E: EpochConfig> Permit<V, E> {
     ///
     /// Produce `digest` with [`digest`] using the matching forest ID, signer
     /// identity, namespace and message.
-    pub fn sign(self, digest: &[u8; 32]) -> VoteSignature<V, E> {
+    pub fn sign(self, digest: &V::Digest) -> VoteSignature<V, E> {
         let signature = self.seed.expose(|seed| {
             PreparedKey::<V>::sign_stateless_digest(seed, self.label, u64::from(self.slot), digest)
         });
@@ -305,7 +307,7 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
 
 /// Batch-verifies vote signatures against their authenticated roots and digests.
 ///
-/// Each entry pairs the signer's authenticated [`EpochRoots`], the 32-byte
+/// Each entry pairs the signer's authenticated [`EpochRoots`], the
 /// digest computed by [`digest`], and the candidate [`VoteSignature`].
 /// Returned booleans preserve input order.
 pub fn verify<V: Variant, E: EpochConfig>(
@@ -318,13 +320,12 @@ pub fn verify<V: Variant, E: EpochConfig>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        WotsCSha256W512 as W,
-        consensus::{Epoch2p4Roots2 as E, EpochTree},
-    };
-    use commonware_cryptography::{Signer as _, ed25519};
+    use crate::{TreeLayout, WotsCSha256W512 as W, consensus::EpochTree};
+    use commonware_cryptography::{Signer as _, ed25519, sha256::Digest};
     use commonware_parallel::Sequential;
     use std::collections::BTreeSet;
+
+    type E = TreeLayout<2, 3>;
 
     #[test]
     fn cached_paths_match_fixed_tree_and_cannot_rewind() {
@@ -360,7 +361,7 @@ mod tests {
             .map(|vote| (&original, digest, vote))
             .collect::<Vec<_>>();
         batch.reverse();
-        batch[2].1[0] ^= 1;
+        batch[2].1 = Digest([0; 32]);
         let mut expected = vec![true; batch.len()];
         expected[2] = false;
         assert_eq!(verify(&batch, &Sequential), expected);
@@ -376,17 +377,20 @@ mod tests {
         assert_eq!(resumed.prepared(), 8);
         let build = resumed.rebuild(4, Sequential).unwrap();
         let stale = resumed.rebuild(4, Sequential).unwrap();
-        assert_eq!(resumed.take(E::SLOTS).unwrap().sign(&[0; 32]).slot, 7);
+        assert_eq!(
+            resumed.take(E::SLOTS).unwrap().sign(&Digest([0; 32])).slot,
+            7
+        );
         assert!(resumed.take(E::SLOTS).is_none());
         assert_eq!(resumed.next(), 8);
         assert!(resumed.install(build()));
         assert!(!resumed.install(stale()));
         assert!(resumed.rebuild(1, Sequential).is_none());
         for slot in 8..E::SLOTS {
-            let vote = resumed.take(E::SLOTS).unwrap().sign(&[0; 32]);
+            let vote = resumed.take(E::SLOTS).unwrap().sign(&Digest([0; 32]));
             assert_eq!(vote.slot as usize, slot);
             assert_eq!(
-                verify(&[(roots.as_ref(), [0; 32], &vote)], &Sequential),
+                verify(&[(roots.as_ref(), Digest([0; 32]), &vote)], &Sequential),
                 [true]
             );
         }

@@ -11,7 +11,7 @@ use super::{
 };
 use commonware_cryptography::{
     PublicKey,
-    certificate::{Attestation, Scheme},
+    certificate::{Attestation, Attester},
 };
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_macros::select;
@@ -38,7 +38,7 @@ impl References {
     /// Records the forest referenced by a single [`Attestation`].
     ///
     /// Returns [`Error::Invalid`] if the attestation's signature is malformed.
-    pub fn attestation<E: EpochConfig, V: Variant, S: Scheme<Signature = Signature<E, V>>>(
+    pub fn attestation<E: EpochConfig, V: Variant, S: Attester<Signature = Signature<E, V>>>(
         &mut self,
         attestation: &Attestation<S>,
     ) -> Result<(), Error> {

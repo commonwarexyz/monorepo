@@ -337,6 +337,7 @@ commonware_macros::stability_scope!(ALPHA {
     use crate::{simplex::scheme::wots_c::refresh, wots_c};
     use commonware_cryptography::PublicKey;
     use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
+    use futures::FutureExt as _;
     use std::sync::Arc;
 
     type RefreshConfig<P, G, V, L, B, D, A, R, F, T> =
@@ -370,7 +371,9 @@ commonware_macros::stability_scope!(ALPHA {
             {
                 return Err(wots_c::Error::Config);
             }
+            let scheme = cfg.scheme.clone();
             let mut engine = Self::build(context, cfg);
+            engine.voter.refill = Some(Box::new(move || scheme.signing_ready().boxed()));
             let resolver = &mut engine.resolver;
             resolver.preflight = Some(refresh::Scheme::resolver::<D>(
                 &mailbox,

@@ -68,7 +68,9 @@ mod conformance {
         Decode, DecodeExt, Encode,
         conformance::{CodecConformance, generate_value},
     };
-    use commonware_cryptography_wots_c::consensus::Epoch2p17Roots64 as Forest;
+    use commonware_cryptography_wots_c::TreeLayout;
+
+    type Forest = TreeLayout<64, 11>;
 
     commonware_conformance::conformance_tests! {
         CodecConformance<Registration<Forest>> => 32,

@@ -196,11 +196,11 @@ mod tests {
             // incidentally satisfying the embedded receipt's dependency.
             drop(
                 Multimmit::reserve(&signer, cold::SLOTS, false)
-                    .await
                     .unwrap()
+                    .await
                     .unwrap(),
             );
-            let reserved = Multimmit::reserve(&signer, 1, true).await.unwrap().unwrap();
+            let reserved = Multimmit::reserve(&signer, 1, true).unwrap().await.unwrap();
             let lqc = quorum_for(&[reserved], &signer, leader_for(&protocol, 5), &[reports]);
             let refs = verifier
                 .references::<Sha256>(&Artifact::Lqc(lqc.clone()))

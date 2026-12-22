@@ -10,7 +10,7 @@ use crate::{
     types::{Epoch, ViewDelta},
 };
 pub use actor::Actor;
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::StatefulSigner};
 use commonware_p2p::Blocker;
 use commonware_runtime::buffer::paged::CacheRef;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -20,7 +20,7 @@ pub use ingress::Message;
 use std::time::Duration;
 
 pub struct Config<
-    S: Scheme,
+    S: StatefulSigner,
     L: Elector<S>,
     B: Blocker,
     D: Digest,
@@ -65,7 +65,6 @@ mod tests {
             },
             metrics::TimeoutReason,
             mocks::{self, application::Certifier},
-            quorum,
             scheme::{
                 Scheme, bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf,
                 ed25519, secp256r1, wots_c,
@@ -87,7 +86,7 @@ mod tests {
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
     };
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_macros::{select, test_collect_traces, test_traced};
     use commonware_p2p::{
         Channel, Receiver as _, Recipients,
@@ -106,9 +105,11 @@ mod tests {
     };
     use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
     use commonware_utils::{
-        NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
+        N3f1, NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
         channel::{mpsc, oneshot},
-        non_empty, probability,
+        non_empty,
+        ordered::Quorum as _,
+        probability,
         sync::Mutex,
         test_rng,
     };
@@ -251,54 +252,51 @@ mod tests {
     fn build_notarization<S: Scheme<Sha256Digest>>(
         schemes: &[S],
         proposal: &Proposal<Sha256Digest>,
-        count: u32,
     ) -> (
         Vec<Notarize<S, Sha256Digest>>,
         Notarization<S, Sha256Digest>,
     ) {
+        let verifier = &schemes[0];
         let votes: Vec<_> = schemes
             .iter()
-            .take(count as usize)
+            .take(verifier.participants().quorum::<N3f1>() as usize)
             .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
             .collect();
-        let certificate =
-            Notarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
-                .expect("notarization requires a quorum of votes");
+        let certificate = Notarization::from_notarizes(verifier, non_empty![@&votes], &Sequential)
+            .expect("notarization requires a quorum of votes");
         (votes, certificate)
     }
 
     fn build_finalization<S: Scheme<Sha256Digest>>(
         schemes: &[S],
         proposal: &Proposal<Sha256Digest>,
-        count: u32,
     ) -> (
         Vec<Finalize<S, Sha256Digest>>,
         Finalization<S, Sha256Digest>,
     ) {
+        let verifier = &schemes[0];
         let votes: Vec<_> = schemes
             .iter()
-            .take(count as usize)
+            .take(verifier.participants().quorum::<N3f1>() as usize)
             .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
             .collect();
-        let certificate =
-            Finalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
-                .expect("finalization requires a quorum of votes");
+        let certificate = Finalization::from_finalizes(verifier, non_empty![@&votes], &Sequential)
+            .expect("finalization requires a quorum of votes");
         (votes, certificate)
     }
 
     fn build_nullification<S: Scheme<Sha256Digest>>(
         schemes: &[S],
         round: Round,
-        count: u32,
     ) -> (Vec<Nullify<S>>, Nullification<S>) {
+        let verifier = &schemes[0];
         let votes: Vec<_> = schemes
             .iter()
-            .take(count as usize)
+            .take(verifier.participants().quorum::<N3f1>() as usize)
             .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).unwrap())
             .collect();
-        let certificate =
-            Nullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
-                .expect("nullification requires a quorum of votes");
+        let certificate = Nullification::from_nullifies(verifier, non_empty![@&votes], &Sequential)
+            .expect("nullification requires a quorum of votes");
         (votes, certificate)
     }
 
@@ -558,7 +556,6 @@ mod tests {
         relay: &Arc<mocks::relay::Relay<Sha256Digest, PublicKey>>,
     ) -> Proposal<Sha256Digest> {
         let epoch = Epoch::new(333);
-        let quorum = quorum(u32::try_from(schemes.len()).expect("test fixture must fit u32"));
         assert!(matches!(
             batcher_receiver.recv().await.unwrap(),
             batcher::Message::Update { .. }
@@ -578,8 +575,7 @@ mod tests {
                 (proposal_1.round, genesis, 0u64).encode(),
             ),
         );
-        let (_, notarization_1) =
-            build_notarization(&peers(schemes, local_index), &proposal_1, quorum);
+        let (_, notarization_1) = build_notarization(&peers(schemes, local_index), &proposal_1);
         voter_mailbox.recovered(Certificate::Notarization(notarization_1));
 
         let mut certified_view_1 = false;
@@ -1007,7 +1003,7 @@ mod tests {
             assert!(reporter.nullifies.lock()[&round.view()].contains(&participants[0]));
 
             // The certificate belongs beside the vote. The next vote gets its own file.
-            let (_, certificate) = build_nullification(&schemes, round, quorum(n));
+            let (_, certificate) = build_nullification(&schemes, round);
             mailbox.recovered(Certificate::Nullification(certificate));
             wait_for_local_nullify(&mut batcher, round.view().next()).await;
             assert_eq!(journal_sections(&context, &partition).await, [1, 2]);
@@ -1016,7 +1012,6 @@ mod tests {
 
     fn restart_batched_journal(restart_width: NonZeroU64) {
         let n = 5;
-        let quorum = quorum(n);
         let Fixture {
             participants,
             schemes,
@@ -1048,7 +1043,7 @@ mod tests {
             let (mut mailbox, mut batcher, _resolver, _, _) = start(&context, NZU64!(13)).await;
             for view in [10, 9, 13] {
                 let round = Round::new(Epoch::new(333), View::new(view));
-                let (_, certificate) = build_nullification(&schemes, round, quorum);
+                let (_, certificate) = build_nullification(&schemes, round);
                 mailbox.recovered(Certificate::Nullification(certificate));
             }
 
@@ -1086,21 +1081,14 @@ mod tests {
 
             // Ten views of retention keep section zero through floor 12.
             for target in [22, 23] {
-                advance_to_view(
-                    &mut mailbox,
-                    &mut batcher,
-                    &schemes,
-                    quorum,
-                    View::new(target),
-                )
-                .await;
+                advance_to_view(&mut mailbox, &mut batcher, &schemes, View::new(target)).await;
             }
             assert_eq!(journal_sections(&context, &partition).await, [0, 1]);
 
             // At floor 13, view 12 was never tracked. Wait for the next vote to
             // prove the voter ran its prune step even with no round to remove.
             let current = View::new(24);
-            advance_to_view(&mut mailbox, &mut batcher, &schemes, quorum, current).await;
+            advance_to_view(&mut mailbox, &mut batcher, &schemes, current).await;
             mailbox.timeout(
                 Round::new(Epoch::new(333), current),
                 TimeoutReason::LeaderNullify,
@@ -1133,7 +1121,6 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         runner.start(|mut context| async move {
             let n = 5;
-            let quorum = quorum(n);
             let epoch = Epoch::new(333);
             let namespace = b"voter_restart_newer_floor".to_vec();
             let Fixture {
@@ -1155,7 +1142,7 @@ mod tests {
                 old_view.previous().unwrap(),
                 Sha256::hash(&[b"old-journal-finalization"]),
             );
-            let (_, old_finalization) = build_finalization(&schemes, &old_proposal, quorum);
+            let (_, old_finalization) = build_finalization(&schemes, &old_proposal);
             seed_voter_journal(
                 context.child("seed_journal"),
                 partition.clone(),
@@ -1172,7 +1159,7 @@ mod tests {
                 floor_view.previous().unwrap(),
                 Sha256::hash(&[b"newer-floor-finalization"]),
             );
-            let (_, floor_finalization) = build_finalization(&schemes, &floor_proposal, quorum);
+            let (_, floor_finalization) = build_finalization(&schemes, &floor_proposal);
             let (_mailbox, mut batcher_receiver, mut resolver_receiver, _relay, reporter, _handle) =
                 start_voter_with_floor(
                     &mut context,
@@ -1221,7 +1208,6 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         runner.start(|mut context| async move {
             let n = 5;
-            let quorum = quorum(n);
             let epoch = Epoch::new(333);
             let namespace = b"voter_restart_floor_not_resent".to_vec();
             let Fixture {
@@ -1243,7 +1229,7 @@ mod tests {
                     view.previous().unwrap(),
                     Sha256::hash(&[&view.get().to_be_bytes()]),
                 );
-                build_finalization(&schemes, &proposal, quorum).1
+                build_finalization(&schemes, &proposal).1
             };
             let floor_view = View::new(8);
             let floor_finalization = finalization(floor_view);
@@ -1329,7 +1315,6 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         runner.start(|mut context| async move {
             let n = 5;
-            let quorum = quorum(n);
             let epoch = Epoch::new(333);
             let namespace = b"voter_restart_older_floor".to_vec();
             let Fixture {
@@ -1351,7 +1336,7 @@ mod tests {
                 journal_view.previous().unwrap(),
                 Sha256::hash(&[b"newer-journal-finalization"]),
             );
-            let (_, journal_finalization) = build_finalization(&schemes, &journal_proposal, quorum);
+            let (_, journal_finalization) = build_finalization(&schemes, &journal_proposal);
             seed_voter_journal(
                 context.child("seed_journal"),
                 partition.clone(),
@@ -1368,7 +1353,7 @@ mod tests {
                 floor_view.previous().unwrap(),
                 Sha256::hash(&[b"older-floor-finalization"]),
             );
-            let (_, floor_finalization) = build_finalization(&schemes, &floor_proposal, quorum);
+            let (_, floor_finalization) = build_finalization(&schemes, &floor_proposal);
             let (_mailbox, mut batcher_receiver, mut resolver_receiver, _relay, reporter, _handle) =
                 start_voter_with_floor(
                     &mut context,
@@ -1412,7 +1397,6 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         runner.start(|mut context| async move {
             let n = 5;
-            let quorum = quorum(n);
             let epoch = Epoch::new(333);
             let namespace = b"voter_replay_floor_static".to_vec();
             let Fixture {
@@ -1432,7 +1416,7 @@ mod tests {
                 floor_view.previous().unwrap(),
                 Sha256::hash(&[b"static-replay-floor"]),
             );
-            let (_, floor_finalization) = build_finalization(&schemes, &floor_proposal, quorum);
+            let (_, floor_finalization) = build_finalization(&schemes, &floor_proposal);
 
             // Place two above-floor artifacts in the same journal section. The
             // first one advances `last_finalized`, but the second must still
@@ -1444,7 +1428,7 @@ mod tests {
                 Sha256::hash(&[b"same-section-finalize"]),
             );
             let (mut finalizes, journal_finalization) =
-                build_finalization(&schemes, &journal_proposal, quorum);
+                build_finalization(&schemes, &journal_proposal);
             let finalize = finalizes.remove(0);
             let finalized_payload = finalize.proposal.payload;
             seed_voter_journal_artifacts(
@@ -1502,7 +1486,6 @@ mod tests {
         mailbox: &mut Mailbox<S, Sha256Digest>,
         batcher_receiver: &mut mailbox::Receiver<batcher::Message<S, Sha256Digest>>,
         schemes: &[S],
-        quorum: u32,
         target: View,
     ) -> Sha256Digest {
         let prev_view = target.previous().expect("target view must be > 0");
@@ -1512,7 +1495,7 @@ mod tests {
             prev_view.previous().unwrap_or(View::zero()),
             payload,
         );
-        let (_, finalization) = build_finalization(schemes, &proposal, quorum);
+        let (_, finalization) = build_finalization(schemes, &proposal);
         mailbox.recovered(Certificate::Finalization(finalization));
 
         // Wait for target view update
@@ -1545,7 +1528,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"consensus".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|mut context| async move {
@@ -1656,7 +1638,7 @@ mod tests {
                 View::new(50),
                 payload,
             );
-            let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+            let (_, finalization) = build_finalization(&schemes, &proposal);
             mailbox.recovered(Certificate::Finalization(finalization));
 
             // Wait for batcher to be notified
@@ -1702,7 +1684,7 @@ mod tests {
                 View::new(49),
                 payload,
             );
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Send new finalization via voter mailbox (view 300)
@@ -1712,7 +1694,7 @@ mod tests {
                 View::new(100),
                 payload,
             );
-            let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+            let (_, finalization) = build_finalization(&schemes, &proposal);
             mailbox.recovered(Certificate::Finalization(finalization));
 
             // Wait for batcher to be notified
@@ -1787,7 +1769,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"test_prune_panic".to_vec();
         let view_retention = ViewDelta::new(10);
         let executor = deterministic::Runner::timed(Duration::from_secs(20));
@@ -1908,7 +1889,7 @@ mod tests {
                 lf_target.previous().unwrap(),
                 Sha256::hash(&[b"test"]),
             );
-            let (_, finalization) = build_finalization(&schemes, &proposal_lf, quorum);
+            let (_, finalization) = build_finalization(&schemes, &proposal_lf);
             mailbox.recovered(Certificate::Finalization(finalization));
 
             // Wait for batcher to be notified
@@ -1954,7 +1935,7 @@ mod tests {
                 oldest_tracked.previous().unwrap(),
                 Sha256::hash(&[b"test2"]),
             );
-            let (_, first_notarization) = build_notarization(&schemes, &first_proposal, quorum);
+            let (_, first_notarization) = build_notarization(&schemes, &first_proposal);
             mailbox.recovered(Certificate::Notarization(first_notarization));
 
             // Wait for resolver to be notified
@@ -1979,7 +1960,7 @@ mod tests {
                 earlier_view.previous().unwrap(),
                 Sha256::hash(&[b"test3"]),
             );
-            let (_, earlier_notarization) = build_notarization(&schemes, &earlier_proposal, quorum);
+            let (_, earlier_notarization) = build_notarization(&schemes, &earlier_proposal);
             mailbox.recovered(Certificate::Notarization(earlier_notarization));
 
             // Wait for resolver to be notified
@@ -2008,7 +1989,7 @@ mod tests {
                 View::new(99),
                 Sha256::hash(&[b"test4"]),
             );
-            let (_, finalization) = build_finalization(&schemes, &proposal_lf, quorum);
+            let (_, finalization) = build_finalization(&schemes, &proposal_lf);
             mailbox.recovered(Certificate::Finalization(finalization));
 
             // Wait for batcher to be notified
@@ -2078,7 +2059,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"finalization_without_notarization".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -2128,7 +2108,7 @@ mod tests {
                 view.previous().unwrap(),
                 Sha256::hash(&[b"finalize_without_notarization"]),
             );
-            let (_, expected_finalization) = build_finalization(&schemes, &proposal, quorum);
+            let (_, expected_finalization) = build_finalization(&schemes, &proposal);
 
             // Send finalization certificate via voter mailbox
             mailbox.recovered(Certificate::Finalization(expected_finalization.clone()));
@@ -2205,7 +2185,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"certificate_conflicts_proposal_test".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -2266,7 +2245,7 @@ mod tests {
                 view.previous().unwrap(),
                 Sha256::hash(&[b"proposal_b"]),
             );
-            let (_, notarization_b) = build_notarization(&schemes, &proposal_b, quorum);
+            let (_, notarization_b) = build_notarization(&schemes, &proposal_b);
 
             mailbox.recovered(Certificate::Notarization(notarization_b.clone()));
 
@@ -2349,7 +2328,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"proposal_conflicts_certificate_test".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -2396,7 +2374,7 @@ mod tests {
             );
 
             // Send certificate for proposal A FIRST
-            let (_, notarization_a) = build_notarization(&schemes, &proposal_a, quorum);
+            let (_, notarization_a) = build_notarization(&schemes, &proposal_a);
             mailbox.recovered(Certificate::Notarization(notarization_a.clone()));
 
             // Verify the certificate was accepted
@@ -2482,7 +2460,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"certificate_conflicts_proposal_test".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -2586,7 +2563,7 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             // Send certificate for the SAME proposal
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization.clone()));
 
             expect_replayed(&mut resolver_receiver).await;
@@ -2669,7 +2646,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"drop_our_proposal_on_conflict_test".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -2791,7 +2767,7 @@ mod tests {
             let view1_proposal =
                 Proposal::new(view1_round, View::new(0), Sha256::hash(&[b"view1_payload"]));
 
-            let (_, finalization) = build_finalization(&schemes, &view1_proposal, quorum);
+            let (_, finalization) = build_finalization(&schemes, &view1_proposal);
             mailbox.recovered(Certificate::Finalization(finalization));
 
             // Wait for batcher to be notified
@@ -2843,8 +2819,7 @@ mod tests {
             context.sleep(Duration::from_millis(100)).await;
 
             // Add a notarization certificate for conflicting proposal
-            let (_, conflicting_notarization) =
-                build_notarization(&schemes, &conflicting_proposal, quorum);
+            let (_, conflicting_notarization) = build_notarization(&schemes, &conflicting_proposal);
             mailbox.recovered(Certificate::Notarization(conflicting_notarization.clone()));
 
             // Wait for a finalize vote to be broadcast (we drop our own conflicting proposal rather than marking as replaced)
@@ -2879,7 +2854,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"populate_resolver_on_restart_test".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -2992,7 +2966,7 @@ mod tests {
                 view.previous().unwrap(),
                 Sha256::hash(&[b"finalize_without_notarization"]),
             );
-            let (_, expected_finalization) = build_finalization(&schemes, &proposal, quorum);
+            let (_, expected_finalization) = build_finalization(&schemes, &proposal);
 
             // Send finalization certificate via voter mailbox
             mailbox.recovered(Certificate::Finalization(expected_finalization.clone()));
@@ -3155,7 +3129,6 @@ mod tests {
             let runner = deterministic::Runner::timed(Duration::from_secs(30));
             runner.start(|mut context| async move {
                 let n = 5;
-                let quorum = quorum(n);
                 let epoch = Epoch::new(333);
                 let Fixture {
                     participants,
@@ -3180,7 +3153,7 @@ mod tests {
                         notarized.previous().unwrap(),
                         Sha256::hash(&[b"replay-notarized"]),
                     );
-                    let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+                    let (_, notarization) = build_notarization(&schemes, &proposal);
                     certificates.push(Certificate::Notarization(notarization));
                 }
                 let mut finalized = View::zero();
@@ -3191,11 +3164,11 @@ mod tests {
                         notarized,
                         Sha256::hash(&[b"replay-finalized"]),
                     );
-                    let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+                    let (_, finalization) = build_finalization(&schemes, &proposal);
                     certificates.push(Certificate::Finalization(finalization));
                 }
                 let (_, nullification) =
-                    build_nullification(&schemes, Round::new(epoch, nullified), quorum);
+                    build_nullification(&schemes, Round::new(epoch, nullified));
                 certificates.push(Certificate::Nullification(nullification));
                 certificates.sort_by_key(|certificate| certificate.view());
                 let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
@@ -3385,7 +3358,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"startup_update_timeout_hint_nullify".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(20));
         executor.start(|mut context| async move {
@@ -3480,13 +3452,7 @@ mod tests {
             }
 
             let target_view = View::new(3);
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             handle.abort();
@@ -3576,7 +3542,6 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         runner.start(|mut context| async move {
             let n = 5;
-            let quorum = quorum(n);
             let epoch = Epoch::new(333);
             let namespace = b"voter_replay_skip_budget".to_vec();
             let Fixture {
@@ -3595,7 +3560,7 @@ mod tests {
             let skipped_view = View::new(1);
             let skipped_round = Round::new(epoch, skipped_view);
             let (mut nullifies, nullification) =
-                build_nullification(&schemes, skipped_round, quorum);
+                build_nullification(&schemes, skipped_round);
             let local_nullify = nullifies.remove(0);
             seed_voter_journal_artifacts(
                 context.child("seed_journal"),
@@ -3671,7 +3636,7 @@ mod tests {
                 View::zero(),
                 Sha256::hash(&[b"restore-skip-budget"]),
             );
-            let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+            let (_, finalization) = build_finalization(&schemes, &proposal);
             mailbox.recovered(Certificate::Finalization(finalization));
 
             let restored_deadline = context.current() + Duration::from_secs(1);
@@ -3698,7 +3663,6 @@ mod tests {
     #[test_traced]
     fn test_retry_broadcasts_the_best_entry_certificate(#[case] certify: bool) {
         let n = 5;
-        let quorum = quorum(n);
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -3730,7 +3694,7 @@ mod tests {
                 batcher::Message::Update { current, .. } if current == View::new(1)
             ));
 
-            advance_to_view(&mut mailbox, &mut batcher, &schemes, quorum, View::new(2)).await;
+            advance_to_view(&mut mailbox, &mut batcher, &schemes, View::new(2)).await;
             let proposal = loop {
                 if let batcher::Message::Constructed(Vote::Notarize(notarize)) =
                     batcher.recv().await.unwrap()
@@ -3749,9 +3713,9 @@ mod tests {
 
             // The new proof is broadcast once, without the previous floor.
             let entry = if certify {
-                Certificate::Notarization(build_notarization(&schemes, &proposal, quorum).1)
+                Certificate::Notarization(build_notarization(&schemes, &proposal).1)
             } else {
-                Certificate::Nullification(build_nullification(&schemes, proposal.round, quorum).1)
+                Certificate::Nullification(build_nullification(&schemes, proposal.round).1)
             };
             mailbox.recovered(entry.clone());
             let (_, encoded) = certificates.recv().await.unwrap();
@@ -3780,7 +3744,7 @@ mod tests {
             // A late finalization improves the proof without advancing the view.
             if certify {
                 let finalization =
-                    Certificate::Finalization(build_finalization(&schemes, &proposal, quorum).1);
+                    Certificate::Finalization(build_finalization(&schemes, &proposal).1);
                 mailbox.recovered(finalization.clone());
                 let (_, encoded) = certificates.recv().await.unwrap();
                 assert_eq!(encoded, finalization.encode().as_ref());
@@ -3797,7 +3761,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"stall_timeout_nullifies_current_view".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|mut context| async move {
@@ -3860,7 +3823,7 @@ mod tests {
             relay.broadcast(&leader, Recipients::All, (proposal_1.payload, contents));
             mailbox.proposal(proposal_1.clone());
 
-            let (_, notarization_1) = build_notarization(&schemes, &proposal_1, quorum);
+            let (_, notarization_1) = build_notarization(&schemes, &proposal_1);
             mailbox.recovered(Certificate::Notarization(notarization_1));
 
             loop {
@@ -3910,7 +3873,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"finalize_resumes_after_same_term_heal".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|mut context| async move {
@@ -3978,7 +3940,7 @@ mod tests {
                 View::zero(),
                 Sha256::hash(&[b"finalize_resume_view_1"]),
             );
-            let (_, notarization_1) = build_notarization(&schemes, &proposal_1, quorum);
+            let (_, notarization_1) = build_notarization(&schemes, &proposal_1);
             mailbox.recovered(Certificate::Notarization(notarization_1));
 
             let view_2 = View::new(2);
@@ -3987,7 +3949,7 @@ mod tests {
                 view_1,
                 Sha256::hash(&[b"finalize_resume_view_2"]),
             );
-            let (_, notarization_2) = build_notarization(&schemes, &proposal_2, quorum);
+            let (_, notarization_2) = build_notarization(&schemes, &proposal_2);
             mailbox.recovered(Certificate::Notarization(notarization_2));
             loop {
                 match batcher_receiver.recv().await.unwrap() {
@@ -4001,7 +3963,7 @@ mod tests {
 
             // The finalization for view 1 arrives: our nullify can never form
             // a nullification, so the gate heals.
-            let (_, finalization_1) = build_finalization(&schemes, &proposal_1, quorum);
+            let (_, finalization_1) = build_finalization(&schemes, &proposal_1);
             mailbox.recovered(Certificate::Finalization(finalization_1));
 
             // View 3 (same term) notarizes and certifies: with the gate
@@ -4012,7 +3974,7 @@ mod tests {
                 view_2,
                 Sha256::hash(&[b"finalize_resume_view_3"]),
             );
-            let (_, notarization_3) = build_notarization(&schemes, &proposal_3, quorum);
+            let (_, notarization_3) = build_notarization(&schemes, &proposal_3);
             mailbox.recovered(Certificate::Notarization(notarization_3));
             loop {
                 select! {
@@ -4648,9 +4610,9 @@ mod tests {
             // Deliver the child certificate first. The mailbox is FIFO, so by
             // the time the parent's request appears, a child request that did
             // not wait for the parent would already be queued.
-            let (_, child_notarization) = build_notarization(&schemes, &child, 1);
+            let (_, child_notarization) = build_notarization(&schemes, &child);
             mailbox.recovered(Certificate::Notarization(child_notarization));
-            let (_, parent_notarization) = build_notarization(&schemes, &parent, 1);
+            let (_, parent_notarization) = build_notarization(&schemes, &parent);
             mailbox.recovered(Certificate::Notarization(parent_notarization));
             let parent_response =
                 take_certification_request(&context, &requests, View::new(1)).await;
@@ -4909,10 +4871,6 @@ mod tests {
     }
 
     impl<C> HandoffFixture<C> {
-        fn quorum(&self) -> u32 {
-            quorum(u32::try_from(self.schemes.len()).expect("test fixture must fit u32"))
-        }
-
         /// Counts proposal requests the application received for `view`,
         /// including the handoff request.
         fn requests_for(&self, view: View) -> usize {
@@ -4949,7 +4907,7 @@ mod tests {
             &mut self,
             context: &deterministic::Context,
         ) -> oneshot::Sender<bool> {
-            let (_, notarization) = build_notarization(&self.schemes, &self.parent, self.quorum());
+            let (_, notarization) = build_notarization(&self.schemes, &self.parent);
             self.mailbox
                 .recovered(Certificate::Notarization(notarization));
             take_certification_request(context, &self.certification_requests, self.parent.view())
@@ -5298,7 +5256,6 @@ mod tests {
             let (_, finalization) = build_finalization(
                 &peers(&fixture.schemes, fixture.local_index),
                 &fixture.parent,
-                fixture.quorum(),
             );
             fixture
                 .mailbox
@@ -5450,7 +5407,6 @@ mod tests {
             let (_, nullification) = build_nullification(
                 &peers(&fixture.schemes, fixture.local_index),
                 Round::new(Epoch::new(333), View::new(3)),
-                fixture.quorum(),
             );
             fixture
                 .mailbox
@@ -5561,7 +5517,6 @@ mod tests {
             let (votes, nullification) = build_nullification(
                 &peers(&fixture.schemes, fixture.local_index),
                 Round::new(Epoch::new(333), View::new(2)),
-                fixture.quorum(),
             );
             assert!(
                 votes
@@ -5634,8 +5589,7 @@ mod tests {
             );
 
             // Certifying the parent makes the view an ordinary candidate.
-            let (_, notarization) =
-                build_notarization(&fixture.schemes, &fixture.parent, fixture.quorum());
+            let (_, notarization) = build_notarization(&fixture.schemes, &fixture.parent);
             restarted.recovered(Certificate::Notarization(notarization));
             while restarted_requests.lock().is_empty() {
                 select! {
@@ -5667,7 +5621,6 @@ mod tests {
             let (votes, notarization) = build_notarization(
                 &peers(&fixture.schemes, fixture.local_index),
                 &conflicting_parent,
-                fixture.quorum(),
             );
             assert!(
                 votes
@@ -5730,7 +5683,6 @@ mod tests {
             let (_, notarization) = build_notarization(
                 &peers(&fixture.schemes, fixture.local_index),
                 &conflicting_parent,
-                fixture.quorum(),
             );
             fixture
                 .mailbox
@@ -5805,7 +5757,6 @@ mod tests {
             let (_, nullification) = build_nullification(
                 &peers(&fixture.schemes, fixture.local_index),
                 Round::new(Epoch::new(333), View::new(2)),
-                fixture.quorum(),
             );
             fixture
                 .mailbox
@@ -5857,7 +5808,6 @@ mod tests {
             let (_, nullification) = build_nullification(
                 &peers(&fixture.schemes, fixture.local_index),
                 Round::new(Epoch::new(333), View::new(3)),
-                fixture.quorum(),
             );
             fixture
                 .mailbox
@@ -5951,8 +5901,7 @@ mod tests {
                 .await;
             let (_, fresh) = take_proposal_response(&context, &restarted_responses).await;
             drop(fresh);
-            let (_, notarization) =
-                build_notarization(&fixture.schemes, &fixture.parent, fixture.quorum());
+            let (_, notarization) = build_notarization(&fixture.schemes, &fixture.parent);
             restarted.recovered(Certificate::Notarization(notarization));
             wait_for_local_nullify(&mut restarted_batcher, View::new(3)).await;
         });
@@ -6005,8 +5954,7 @@ mod tests {
             observe_handoff_relay(&mut restarted_relayed, rebuilt).await;
 
             // Certifying the parent releases the rebuilt candidate, and the vote names only it.
-            let (_, notarization) =
-                build_notarization(&fixture.schemes, &fixture.parent, fixture.quorum());
+            let (_, notarization) = build_notarization(&fixture.schemes, &fixture.parent);
             restarted.recovered(Certificate::Notarization(notarization));
             observe_handoff_vote(&mut restarted_relayed, &mut restarted_batcher, rebuilt).await;
             assert_handoff_silent(
@@ -6197,7 +6145,6 @@ mod tests {
             let (_, nullification_2) = build_nullification(
                 &peers(&fixture.schemes, fixture.local_index),
                 Round::new(Epoch::new(333), View::new(2)),
-                fixture.quorum(),
             );
             fixture
                 .mailbox
@@ -6402,7 +6349,7 @@ mod tests {
                 Proposal::new(round, View::zero(), Sha256::hash(&[contents.as_ref()]));
             assert_ne!(conflicting.payload, proposals[0].payload);
             let (votes, notarization) =
-                build_notarization(&peers(&schemes, local_index), &conflicting, quorum(n));
+                build_notarization(&peers(&schemes, local_index), &conflicting);
             assert_eq!(votes.len(), 3);
             assert!(
                 votes
@@ -6471,7 +6418,6 @@ mod tests {
     /// in view 2, below the handoff parent.
     struct OutgoingTermHandoff {
         epoch: Epoch,
-        quorum: u32,
         schemes: Vec<ed25519::Scheme<PublicKey>>,
         local_index: usize,
         mailbox: Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
@@ -6487,7 +6433,6 @@ mod tests {
     impl OutgoingTermHandoff {
         async fn new(context: &mut deterministic::Context, namespace: &[u8]) -> Self {
             let n = 5;
-            let quorum = quorum(n);
             let epoch = Epoch::new(333);
             let Fixture {
                 participants,
@@ -6557,7 +6502,7 @@ mod tests {
             // View 1 certifies, and we vote for views 2 and 3. Our vote for the term's
             // final view starts a handoff build for view 4, which the application holds.
             let (_, notarization_1) =
-                build_notarization(&peers(&schemes, local_index), &proposals[0], quorum);
+                build_notarization(&peers(&schemes, local_index), &proposals[0]);
             mailbox.recovered(Certificate::Notarization(notarization_1));
             loop {
                 if matches!(
@@ -6581,14 +6526,13 @@ mod tests {
             let (_, response) = take_proposal_response(context, &handoff_responses).await;
 
             // View 2 notarizes, and the application holds its certification.
-            let (_, notarization_2) = build_notarization(&schemes, &proposals[1], quorum);
+            let (_, notarization_2) = build_notarization(&schemes, &proposals[1]);
             mailbox.recovered(Certificate::Notarization(notarization_2));
             let certified =
                 take_certification_request(context, &certification_requests, View::new(2)).await;
 
             Self {
                 epoch,
-                quorum,
                 schemes,
                 local_index,
                 mailbox,
@@ -6653,7 +6597,6 @@ mod tests {
             let (votes, nullification_3) = build_nullification(
                 &peers(&handoff.schemes, handoff.local_index),
                 Round::new(handoff.epoch, View::new(3)),
-                handoff.quorum,
             );
             assert!(
                 votes
@@ -6712,8 +6655,7 @@ mod tests {
             // Views 2 and 3 then certify, so the waiting request becomes an ordinary request
             // for the same context, and view 4 proposes on view 3.
             handoff.certify_view_2();
-            let (_, notarization_3) =
-                build_notarization(&handoff.schemes, &handoff.proposals[2], handoff.quorum);
+            let (_, notarization_3) = build_notarization(&handoff.schemes, &handoff.proposals[2]);
             handoff
                 .mailbox
                 .recovered(Certificate::Notarization(notarization_3));
@@ -6748,7 +6690,6 @@ mod tests {
     #[test_traced]
     fn test_pipelined_handoff_waiting_request_dropped_after_view_nullify() {
         let n = 5;
-        let quorum = quorum(n);
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(60));
         executor.start(|mut context| async move {
@@ -6792,7 +6733,7 @@ mod tests {
             // Enter view 3 without a certificate for view 1.
             let peers = peers(&schemes, local_index);
             let (votes, nullification_2) =
-                build_nullification(&peers, Round::new(epoch, View::new(2)), quorum);
+                build_nullification(&peers, Round::new(epoch, View::new(2)));
             assert!(
                 votes
                     .iter()
@@ -6808,7 +6749,7 @@ mod tests {
                 View::zero(),
                 Sha256::hash(&[b"pipelined_handoff_view_nullify_3"]),
             );
-            let (votes, notarization_3) = build_notarization(&peers, &proposal_3, quorum);
+            let (votes, notarization_3) = build_notarization(&peers, &proposal_3);
             assert!(
                 votes
                     .iter()
@@ -6822,8 +6763,7 @@ mod tests {
 
             // Nullifying view 3 enters view 4 with the request retained, and our leader
             // timeout then nullifies view 4.
-            let (_, nullification_3) =
-                build_nullification(&peers, Round::new(epoch, View::new(3)), quorum);
+            let (_, nullification_3) = build_nullification(&peers, Round::new(epoch, View::new(3)));
             mailbox.recovered(Certificate::Nullification(nullification_3));
             wait_for_local_nullify(&mut batcher, View::new(4)).await;
 
@@ -6851,7 +6791,6 @@ mod tests {
     #[test_traced]
     fn test_pipelined_handoff_parent_repair_targets_leader() {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"pipelined_handoff_parent_repair_targets_leader".to_vec();
         let epoch = Epoch::new(333);
         let term_length = TermLength::new(NZU32!(2));
@@ -6915,7 +6854,6 @@ mod tests {
             let (_, nullification_2) = build_nullification(
                 &peers(&schemes, local_index),
                 Round::new(epoch, View::new(2)),
-                quorum,
             );
             mailbox.recovered(Certificate::Nullification(nullification_2));
 
@@ -6955,7 +6893,7 @@ mod tests {
             // Deliver the parent as an unrestricted resolver response. The
             // follower must certify it, verify the buffered child, and vote
             // before the term-start view times out.
-            let (_, notarization_2) = build_notarization(&schemes, &proposal_2, quorum);
+            let (_, notarization_2) = build_notarization(&schemes, &proposal_2);
             mailbox.recovered(Certificate::Notarization(notarization_2));
             loop {
                 match batcher_receiver.recv().await.unwrap() {
@@ -6980,7 +6918,6 @@ mod tests {
     #[test_traced]
     fn test_failed_certification_blocks_direct_descendant_verify() {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"failed_certification_blocks_direct_descendant_verify".to_vec();
         let epoch = Epoch::new(333);
         let term_length = TermLength::new(NZU32!(5));
@@ -7091,8 +7028,8 @@ mod tests {
             // Prepare both certificates, but deliver only view 1. Its
             // certification rejection must emit a nullify before view 2
             // becomes directly notarized.
-            let (_, notarization_1) = build_notarization(&schemes, &proposal_1, quorum);
-            let (_, notarization_2) = build_notarization(&schemes, &proposal_2, quorum);
+            let (_, notarization_1) = build_notarization(&schemes, &proposal_1);
+            let (_, notarization_2) = build_notarization(&schemes, &proposal_2);
             mailbox.recovered(Certificate::Notarization(notarization_1));
 
             loop {
@@ -7143,7 +7080,7 @@ mod tests {
             // Nullify the failed ancestor to abandon the term and confirm the
             // voter can advance.
             let (_, nullification) =
-                build_nullification(&schemes, Round::new(epoch, View::new(1)), quorum);
+                build_nullification(&schemes, Round::new(epoch, View::new(1)));
             mailbox.recovered(Certificate::Nullification(nullification));
             loop {
                 select! {
@@ -7171,7 +7108,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"recovered_finalization_is_reported".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -7220,7 +7156,7 @@ mod tests {
                 view.previous().unwrap(),
                 Sha256::hash(&[b"recovered_finalization_is_reported"]),
             );
-            let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+            let (_, finalization) = build_finalization(&schemes, &proposal);
             mailbox.recovered(Certificate::Finalization(finalization.clone()));
 
             // Wait for batcher to be notified of finalization
@@ -7310,9 +7246,9 @@ mod tests {
                 )
             };
             let peers = &schemes[1..];
-            let (_, finalized) = build_finalization(peers, &proposal(10), quorum(4));
-            let (_, recent) = build_notarization(peers, &proposal(11), quorum(4));
-            let (_, late) = build_notarization(peers, &proposal(9), quorum(4));
+            let (_, finalized) = build_finalization(peers, &proposal(10));
+            let (_, recent) = build_notarization(peers, &proposal(11));
+            let (_, late) = build_notarization(peers, &proposal(9));
             mailbox.recovered(Certificate::Finalization(finalized));
             mailbox.recovered(Certificate::Notarization(recent.clone()));
             let verdict = take_certification_request(&context, &requests, view).await;
@@ -7361,7 +7297,7 @@ mod tests {
         let contents = (round, genesis, 0u64).encode();
         let a = Proposal::new(round, View::zero(), Sha256::hash(&[contents.as_ref()]));
         let b = Proposal::new(round, View::zero(), Sha256::hash(&[b"proposal B"]));
-        let (_, proof) = build_notarization(&schemes[1..], &b, quorum(4));
+        let (_, proof) = build_notarization(&schemes[1..], &b);
         let new_cache = || CacheRef::new(NZU16!(64), NZUsize!(1));
 
         // The local voter signs A. The other three validators notarize B.
@@ -7411,7 +7347,7 @@ mod tests {
                 view,
                 Sha256::hash(&[b"child of B"]),
             );
-            let (_, next) = build_notarization(&schemes[1..], &child, quorum(4));
+            let (_, next) = build_notarization(&schemes[1..], &child);
             mailbox.recovered(Certificate::Notarization(next));
             while !matches!(
                 resolver.recv().await.unwrap(),
@@ -7477,7 +7413,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 4;
-        let quorum = quorum(n);
         let namespace = b"missed_notarization_is_fetched".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|mut context| async move {
@@ -7522,9 +7457,9 @@ mod tests {
                     Sha256::hash(&[&view.to_be_bytes()]),
                 )
             };
-            let (_, notarization_1) = build_notarization(&schemes, &proposal(1, 0), quorum);
-            let (_, notarization_2) = build_notarization(&schemes, &proposal(2, 1), quorum);
-            let (_, notarization_3) = build_notarization(&schemes, &proposal(3, 2), quorum);
+            let (_, notarization_1) = build_notarization(&schemes, &proposal(1, 0));
+            let (_, notarization_2) = build_notarization(&schemes, &proposal(2, 1));
+            let (_, notarization_3) = build_notarization(&schemes, &proposal(3, 2));
 
             // Deliver notarization(1) and wait for the voter to certify it and
             // enter view 2.
@@ -7640,7 +7575,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"consensus".to_vec();
         let view_retention = ViewDelta::new(10);
         let executor = deterministic::Runner::timed(Duration::from_secs(5));
@@ -7753,7 +7687,7 @@ mod tests {
 
             let (target_view, leader) = loop {
                 // Send finalization to advance to next view
-                let (_, finalization) = build_finalization(&schemes, &prev_proposal, quorum);
+                let (_, finalization) = build_finalization(&schemes, &prev_proposal);
                 mailbox.recovered(Certificate::Finalization(finalization));
 
                 // Wait for the view update
@@ -7864,7 +7798,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"leader_nullify_timeout_hint_fast_paths_nullify".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(5));
@@ -7967,7 +7900,7 @@ mod tests {
                     current_view.previous().unwrap_or(View::zero()),
                     Sha256::hash(&[&current_view.get().to_be_bytes()]),
                 );
-                let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+                let (_, finalization) = build_finalization(&schemes, &proposal);
                 mailbox.recovered(Certificate::Finalization(finalization));
 
                 loop {
@@ -8072,7 +8005,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"dropped_propose_emits_nullify_immediately".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -8177,7 +8109,7 @@ mod tests {
                     current_view.previous().unwrap_or(View::zero()),
                     Sha256::hash(&[&current_view.get().to_be_bytes()]),
                 );
-                let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+                let (_, finalization) = build_finalization(&schemes, &proposal);
                 mailbox.recovered(Certificate::Finalization(finalization));
 
                 loop {
@@ -8239,7 +8171,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"dropped_verify_emits_nullify_immediately".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -8340,7 +8271,7 @@ mod tests {
                     current_view.previous().unwrap_or(View::zero()),
                     Sha256::hash(&[&current_view.get().to_be_bytes()]),
                 );
-                let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+                let (_, finalization) = build_finalization(&schemes, &proposal);
                 mailbox.recovered(Certificate::Finalization(finalization));
 
                 let (new_view, leader) = loop {
@@ -8449,7 +8380,6 @@ mod tests {
     #[test_traced]
     fn test_finalization_cancels_inflight_verification() {
         let n = 4;
-        let quorum = quorum(n);
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -8519,7 +8449,7 @@ mod tests {
                 "verification must be in flight before finalization arrives"
             );
 
-            let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+            let (_, finalization) = build_finalization(&schemes, &proposal);
             mailbox.recovered(Certificate::Finalization(finalization));
             loop {
                 match batcher_receiver.recv().await.unwrap() {
@@ -8548,7 +8478,6 @@ mod tests {
     #[test_traced]
     fn test_conflicting_notarization_cancels_inflight_verification() {
         let n = 4;
-        let quorum = quorum(n);
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -8610,7 +8539,7 @@ mod tests {
                 parent,
                 Sha256::hash(&[b"proposal_b"]),
             );
-            let (_, notarization) = build_notarization(&schemes, &b, quorum);
+            let (_, notarization) = build_notarization(&schemes, &b);
             mailbox.recovered(Certificate::Notarization(notarization));
             context.sleep(Duration::from_millis(100)).await;
 
@@ -8631,7 +8560,6 @@ mod tests {
     #[test_traced]
     fn test_certification_precludes_verification() {
         let n = 4;
-        let quorum = quorum(n);
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -8700,14 +8628,14 @@ mod tests {
                     (proposal_2.round, proposal_1.payload, 0u64).encode(),
                 ),
             );
-            let (_, notarization_2) = build_notarization(&signers, &proposal_2, quorum);
+            let (_, notarization_2) = build_notarization(&signers, &proposal_2);
             mailbox.recovered(Certificate::Notarization(notarization_2));
             let certified_2 =
                 take_certification_request(&context, &certifications, View::new(2)).await;
             assert!(verify_requests.lock().is_empty());
 
             // View 1's notarization arrives and certifies, so we enter view 2.
-            let (_, notarization_1) = build_notarization(&signers, &proposal_1, quorum);
+            let (_, notarization_1) = build_notarization(&signers, &proposal_1);
             mailbox.recovered(Certificate::Notarization(notarization_1));
             loop {
                 match batcher_receiver.recv().await.unwrap() {
@@ -8753,7 +8681,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"invalid_ancestry_emits_nullify_immediately".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -8800,7 +8727,7 @@ mod tests {
                     current_view.previous().unwrap_or(View::zero()),
                     Sha256::hash(&[&current_view.get().to_be_bytes()]),
                 );
-                let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+                let (_, finalization) = build_finalization(&schemes, &proposal);
                 mailbox.recovered(Certificate::Finalization(finalization));
 
                 loop {
@@ -8902,7 +8829,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"dropped_verify_still_votes_after_prior_participation".to_vec();
         let epoch = Epoch::new(333);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -9024,7 +8950,7 @@ mod tests {
                     current_view.previous().unwrap_or(View::zero()),
                     Sha256::hash(&[&current_view.get().to_be_bytes()]),
                 );
-                let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+                let (_, finalization) = build_finalization(&schemes, &proposal);
                 mailbox.recovered(Certificate::Finalization(finalization));
 
                 loop {
@@ -9075,7 +9001,7 @@ mod tests {
                     current_view.previous().unwrap_or(View::zero()),
                     Sha256::hash(&[&current_view.get().to_be_bytes()]),
                 );
-                let (_, finalization) = build_finalization(&schemes, &proposal, quorum);
+                let (_, finalization) = build_finalization(&schemes, &proposal);
                 mailbox.recovered(Certificate::Finalization(finalization));
 
                 let mut found = None;
@@ -9181,7 +9107,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"no_recertification_after_replay".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -9279,7 +9204,7 @@ mod tests {
                 View::new(1),
                 Sha256::hash(&[b"finalized_payload"]),
             );
-            let (_, finalization) = build_finalization(&schemes, &proposal2, quorum);
+            let (_, finalization) = build_finalization(&schemes, &proposal2);
             mailbox.recovered(Certificate::Finalization(finalization));
 
             // Wait for finalization
@@ -9309,7 +9234,7 @@ mod tests {
             mailbox.proposal(proposal3.clone());
 
             // Send notarization
-            let (_, notarization) = build_notarization(&schemes, &proposal3, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal3);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Wait for view advancement (certification complete)
@@ -9451,7 +9376,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"no_self_verify_when_proposing".to_vec();
         let partition = "no_self_verify_when_proposing".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -9553,13 +9477,7 @@ mod tests {
                     batcher::Message::Constructed(_) => {}
                 }
             }
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Wait for the voter to time out (leader_timeout) and construct a Nullify
@@ -9621,7 +9539,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"no_self_propose_or_verify_after_restart".to_vec();
         let partition = "no_self_propose_or_verify_after_restart".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -9714,13 +9631,7 @@ mod tests {
                     batcher::Message::Constructed(_) => {}
                 }
             }
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Wait for the voter to emit its own notarize (journaled). The captured
@@ -9878,7 +9789,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"nullify_after_crash_in_propose_window".to_vec();
         let partition = "nullify_after_crash_in_propose_window".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
@@ -9987,14 +9897,7 @@ mod tests {
                     batcher::Message::Constructed(_) => {}
                 }
             }
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
-            .await;
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
 
             // Wait for the pre-crash voter to call `automaton.propose` for
             // the leader-owned view. The observer fires before the mock parks
@@ -10169,7 +10072,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"no_self_verify_after_restart".to_vec();
         let partition = "no_self_verify_after_restart".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -10267,13 +10169,7 @@ mod tests {
                     batcher::Message::Constructed(_) => {}
                 }
             }
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            let parent_payload = advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Simulate the leader's proposal: broadcast its payload contents to the
@@ -10448,7 +10344,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"certifies_own_proposal_when_proposing".to_vec();
         let partition = "certifies_own_proposal_when_proposing".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -10548,13 +10443,7 @@ mod tests {
                     batcher::Message::Constructed(_) => {}
                 }
             }
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Capture the leader's local notarize so we can deliver the matching
@@ -10570,7 +10459,7 @@ mod tests {
                     batcher::Message::Constructed(_) => {}
                 }
             };
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox
                 .recovered(Certificate::Notarization(notarization));
 
@@ -10630,7 +10519,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"certifies_own_proposal_after_restart".to_vec();
         let partition = "certifies_own_proposal_after_restart".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(20));
@@ -10723,13 +10611,7 @@ mod tests {
                     batcher::Message::Constructed(_) => {}
                 }
             }
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Wait for the voter to emit and journal its own notarize for the
@@ -10834,7 +10716,7 @@ mod tests {
 
             // Deliver the matching notarization to drive certification on the
             // restarted voter.
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox
                 .recovered(Certificate::Notarization(notarization));
 
@@ -10892,7 +10774,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"certify_observer_fires_for_external_leader_proposal".to_vec();
         let partition = "certify_observer_fires_for_external_leader_proposal".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(20));
@@ -11001,14 +10882,7 @@ mod tests {
                     batcher::Message::Constructed(_) => {}
                 }
             }
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
-            .await;
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
 
             // Craft a proposal the voter could not have built locally
             // (distinct payload) and build its notarization from all validator
@@ -11020,7 +10894,7 @@ mod tests {
                 target_view.previous().unwrap_or(View::zero()),
                 foreign_payload,
             );
-            let (_, foreign_notarization) = build_notarization(&schemes, &foreign_proposal, quorum);
+            let (_, foreign_notarization) = build_notarization(&schemes, &foreign_proposal);
 
             // Deliver the foreign notarization. This seeds the voter's slot
             // with a proposal it never built.
@@ -11092,7 +10966,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"consensus".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|mut context| async move {
@@ -11191,14 +11064,14 @@ mod tests {
             mailbox.proposal(proposal5.clone());
 
             // Send notarization
-            let (_, notarization) = build_notarization(&schemes, &proposal5, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal5);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Wait for certification to start (it will be slow due to latency)
             context.sleep(Duration::from_millis(100)).await;
 
             // Send finalization for view 5 before certification completes
-            let (_, finalization) = build_finalization(&schemes, &proposal5, quorum);
+            let (_, finalization) = build_finalization(&schemes, &proposal5);
             mailbox.recovered(Certificate::Finalization(finalization));
 
             // Wait for finalization to be processed
@@ -11280,7 +11153,6 @@ mod tests {
     #[test_traced]
     fn test_stale_same_parent_verification_failure_does_not_nullify_replacement() {
         let n = 5;
-        let quorum = quorum(n);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
             let Fixture {
@@ -11314,7 +11186,7 @@ mod tests {
             if let batcher::Message::Update { .. } = batcher_receiver.recv().await.unwrap() {}
             let view = View::new(5);
             let parent_payload =
-                advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, quorum, view).await;
+                advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, view).await;
 
             let proposal_a = Proposal::new(
                 Round::new(Epoch::new(333), view),
@@ -11338,7 +11210,7 @@ mod tests {
                 view.previous().unwrap(),
                 Sha256::hash(&[b"proposal-b"]),
             );
-            let (_, notarization) = build_notarization(&schemes, &proposal_b, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal_b);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             loop {
@@ -11390,7 +11262,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"consensus".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|mut context| async move {
@@ -11487,7 +11358,7 @@ mod tests {
 
             // Send proposal and notarization
             mailbox.proposal(proposal5.clone());
-            let (_, notarization) = build_notarization(&schemes, &proposal5, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal5);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Wait for certification to start (it will be slow due to latency)
@@ -11495,7 +11366,7 @@ mod tests {
 
             // Send nullification for the same view before certification completes
             let (_, nullification) =
-                build_nullification(&schemes, Round::new(Epoch::new(333), view5), quorum);
+                build_nullification(&schemes, Round::new(Epoch::new(333), view5));
             mailbox.recovered(Certificate::Nullification(nullification));
 
             // Even after nullification, late certification should still be forwarded to resolver.
@@ -11565,7 +11436,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"late_notarization_after_nullification".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|mut context| async move {
@@ -11598,18 +11468,11 @@ mod tests {
 
             // Move into a concrete current view.
             let target_view = View::new(3);
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
-            .await;
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
 
             // Nullify current view first.
             let (_, nullification) =
-                build_nullification(&schemes, Round::new(Epoch::new(333), target_view), quorum);
+                build_nullification(&schemes, Round::new(Epoch::new(333), target_view));
             mailbox.recovered(Certificate::Nullification(nullification));
 
             // Then provide notarization for that same view.
@@ -11618,7 +11481,7 @@ mod tests {
                 target_view.previous().unwrap(),
                 Sha256::hash(&[b"late_notarization_after_nullification"]),
             );
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             let certified = loop {
@@ -11675,7 +11538,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"certification_after_timeout".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(60));
         executor.start(|mut context| async move {
@@ -11715,14 +11577,7 @@ mod tests {
             // With RoundRobin, epoch=333, n=5: leader = (333 + view) % 5
             // View 3: leader = 1 (not us)
             let target_view = View::new(3);
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
-            .await;
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
             assert_ne!(
                 built_elector.elect(Round::new(Epoch::new(333), target_view), ()),
                 Participant::new(0),
@@ -11751,7 +11606,7 @@ mod tests {
                 target_view.previous().unwrap(),
                 Sha256::hash(&[b"timeout_test"]),
             );
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Verify view advances
@@ -11794,7 +11649,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"certification_after_notarize_timeout_as_follower".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(60));
         executor.start(|mut context| async move {
@@ -11834,14 +11688,8 @@ mod tests {
             // With RoundRobin, epoch=333, n=5: leader = (333 + view) % 5
             // View 3: leader = 1 (not us)
             let target_view = View::new(3);
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
-            .await;
+            let parent_payload =
+                advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
             assert_ne!(
                 built_elector.elect(Round::new(Epoch::new(333), target_view), ()),
                 Participant::new(0),
@@ -11895,7 +11743,7 @@ mod tests {
             }
 
             // Send notarization certificate
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Verify view advances
@@ -11946,7 +11794,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"certification_after_notarize_timeout_as_leader".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(60));
         executor.start(|mut context| async move {
@@ -11986,14 +11833,7 @@ mod tests {
             // With RoundRobin, epoch=333, n=5: leader = (333 + view) % 5
             // View 2: leader = 0 (us)
             let target_view = View::new(2);
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
-            .await;
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
             assert_eq!(
                 built_elector.elect(Round::new(Epoch::new(333), target_view), ()),
                 Participant::new(0),
@@ -12038,7 +11878,7 @@ mod tests {
             }
 
             // Send notarization certificate (as if other participants formed it)
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Verify view advances
@@ -12089,7 +11929,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"consensus".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -12129,13 +11968,7 @@ mod tests {
             // With RoundRobin, epoch=333, n=5: leader = (333 + view) % 5
             // View 3: leader = 1 (not us)
             let target_view = View::new(3);
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            let parent_payload = advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Broadcast the payload contents so verification can complete.
@@ -12151,7 +11984,7 @@ mod tests {
             mailbox.proposal(proposal.clone());
 
             // Build and send notarization so the voter tries to certify
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox
                 .recovered(Certificate::Notarization(notarization));
 
@@ -12229,7 +12062,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"consensus".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -12264,14 +12096,7 @@ mod tests {
             // Advance to view 2, where we are the leader.
             // With RoundRobin, epoch=333, n=5: leader = (333 + view) % 5
             let target_view = View::new(2);
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
-            .await;
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
 
             // Wait for the notarize vote on our own proposal.
             loop {
@@ -12359,7 +12184,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"cancelled_cert_restart_recertify".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(20));
         executor.start(|mut context| async move {
@@ -12453,13 +12277,7 @@ mod tests {
             }
 
             let target_view = View::new(3);
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            let parent_payload = advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             let proposal = Proposal::new(
@@ -12472,7 +12290,7 @@ mod tests {
             relay.broadcast(&leader, Recipients::All, (proposal.payload, contents));
             mailbox.proposal(proposal.clone());
 
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox
                 .recovered(Certificate::Notarization(notarization));
 
@@ -12649,7 +12467,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 4;
-        let quorum = quorum(n);
         let namespace = b"future_notarization_no_rescue".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(60));
         executor.start(|mut context| async move {
@@ -12685,14 +12502,8 @@ mod tests {
 
             // Advance to view 4 so the stuck round is not leader-owned by this validator.
             let view_4 = View::new(4);
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                view_4,
-            )
-            .await;
+            let parent_payload =
+                advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, view_4).await;
 
             let proposal_4 = Proposal::new(
                 Round::new(Epoch::new(333), view_4),
@@ -12704,7 +12515,7 @@ mod tests {
             relay.broadcast(&leader, Recipients::All, (proposal_4.payload, contents));
             mailbox.proposal(proposal_4.clone());
 
-            let (_, notarization_4) = build_notarization(&schemes, &proposal_4, quorum);
+            let (_, notarization_4) = build_notarization(&schemes, &proposal_4);
             mailbox.recovered(Certificate::Notarization(notarization_4));
 
             // Wait for the first nullify vote (confirms stuck state)
@@ -12731,7 +12542,7 @@ mod tests {
                 view_4, // Parent is view 4 (certified by the advanced validators)
                 Sha256::hash(&[b"view_5_proposal"]),
             );
-            let (_, notarization_5) = build_notarization(&schemes, &proposal_5, quorum);
+            let (_, notarization_5) = build_notarization(&schemes, &proposal_5);
 
             // Send the view 5 notarization to the stuck validator
             mailbox.recovered(Certificate::Notarization(notarization_5));
@@ -12785,7 +12596,7 @@ mod tests {
             // the finalization would abort the stuck certification and advance the view.
             //
             // Let's demonstrate this escape route works (if Byzantine cooperate):
-            let (_, finalization_5) = build_finalization(&schemes, &proposal_5, quorum);
+            let (_, finalization_5) = build_finalization(&schemes, &proposal_5);
             mailbox.recovered(Certificate::Finalization(finalization_5));
 
             // Now the validator SHOULD advance (finalization aborts stuck certification)
@@ -12845,7 +12656,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"cert_fail_nullify".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -12886,13 +12696,7 @@ mod tests {
 
             // Advance to view 3 where we're a follower.
             let target_view = View::new(3);
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            let parent_payload = advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Broadcast the payload contents so verification can complete.
@@ -12923,7 +12727,7 @@ mod tests {
             }
 
             // Build and send notarization so the voter tries to certify
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox
                 .recovered(Certificate::Notarization(notarization));
 
@@ -12986,7 +12790,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"pending_cert_nullify".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
@@ -13023,13 +12826,7 @@ mod tests {
 
             // Advance to view 3 where we're a follower.
             let target_view = View::new(3);
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            let parent_payload = advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Broadcast the payload contents so verification can complete.
@@ -13062,7 +12859,7 @@ mod tests {
             }
 
             // Build and send notarization so the voter tries to certify.
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Certification hangs (sender held alive, receiver pending). The voter
@@ -13139,7 +12936,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"proposal_clears_leader_timeout".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(15));
         executor.start(|mut context| async move {
@@ -13174,13 +12970,7 @@ mod tests {
 
             // Advance to a follower view.
             let target_view = View::new(3);
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            let parent_payload = advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Submit proposal quickly so leader timeout is cleared.
@@ -13284,7 +13074,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"recovered_proposal_clears_leader_timeout".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(15));
         executor.start(|mut context| async move {
@@ -13320,13 +13109,7 @@ mod tests {
 
             // Advance to a follower view.
             let target_view = View::new(3);
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Recover a notarization that carries the proposal for this view.
@@ -13335,7 +13118,7 @@ mod tests {
                 target_view.previous().unwrap(),
                 Sha256::hash(&[b"recovered_proposal_clears_leader_timeout"]),
             );
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox
                 .recovered(Certificate::Notarization(notarization));
 
@@ -13417,7 +13200,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"next_view_gets_fresh_timeout_after_prior_view_nullifies".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(15));
         executor.start(|mut context| async move {
@@ -13484,7 +13266,7 @@ mod tests {
 
             // Deliver a nullification certificate for view 1 so the voter enters view 2.
             let (_, nullification) =
-                build_nullification(&schemes, Round::new(Epoch::new(333), View::new(1)), quorum);
+                build_nullification(&schemes, Round::new(Epoch::new(333), View::new(1)));
             mailbox
                 .recovered(Certificate::Nullification(nullification));
 
@@ -13563,7 +13345,6 @@ mod tests {
         L: elector::Config<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"first_view_progress_without_timeout".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(15));
         executor.start(|mut context| async move {
@@ -13648,7 +13429,7 @@ mod tests {
             }
 
             // Deliver quorum notarization and ensure we finalize + advance to view 2 without nullify.
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             let deadline = context.current() + Duration::from_secs(3);
@@ -13745,7 +13526,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"successful_cert_replay".to_vec();
         let partition = "successful_cert_replay".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(20));
@@ -13847,13 +13627,7 @@ mod tests {
             ));
 
             // Advance to follower view 3 (leader = participant 1).
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            let parent_payload = advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Send proposal + payload so verification passes.
@@ -13885,7 +13659,7 @@ mod tests {
             }
 
             // Send notarization to trigger certification.
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization.clone()));
 
             // Wait until the first durability operation reaches the gate. Both artifacts must have
@@ -14162,7 +13936,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"failed_cert_replay".to_vec();
         let partition = "failed_cert_replay".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(20));
@@ -14247,13 +14020,7 @@ mod tests {
 
             // Advance to follower view 3.
             let target_view = View::new(3);
-            let parent_payload = advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
+            let parent_payload = advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view)
             .await;
 
             // Send proposal + payload.
@@ -14268,7 +14035,7 @@ mod tests {
             mailbox.proposal(proposal.clone());
 
             // Send notarization to trigger certification.
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Wait for failed certification result to be reported to resolver.
@@ -14504,7 +14271,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"nullify_nullification_replay".to_vec();
         let partition = "nullify_nullification_replay".to_string();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
@@ -14594,14 +14360,7 @@ mod tests {
 
             // Advance to follower view 3.
             let target_view = View::new(3);
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
-            .await;
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
 
             // Gate the first-attempt nullify's journal sync.
             pending_syncs.arm();
@@ -14647,8 +14406,7 @@ mod tests {
             }
 
             // Send a nullification certificate for this view.
-            let (_, nullification) =
-                build_nullification(&schemes, Round::new(epoch, target_view), quorum);
+            let (_, nullification) = build_nullification(&schemes, Round::new(epoch, target_view));
             mailbox.recovered(Certificate::Nullification(nullification));
 
             // Wait for the voter to process the nullification (advances to next view).
@@ -14795,7 +14553,6 @@ mod tests {
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
-        let quorum = quorum(n);
         let namespace = b"batcher_update_timeout".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(30));
         executor.start(|mut context| async move {
@@ -14879,14 +14636,7 @@ mod tests {
 
             // Advance to follower view 3 using finalization.
             let target_view = View::new(3);
-            advance_to_view(
-                &mut mailbox,
-                &mut batcher_receiver,
-                &schemes,
-                quorum,
-                target_view,
-            )
-            .await;
+            advance_to_view(&mut mailbox, &mut batcher_receiver, &schemes, target_view).await;
 
             // Certify view 3 to advance to view 4.
             let proposal = Proposal::new(
@@ -14898,7 +14648,7 @@ mod tests {
             let contents = (proposal.round, Sha256::hash(&[b"genesis"]), 0u64).encode();
             relay.broadcast(&leader, Recipients::All, (proposal.payload, contents));
             mailbox.proposal(proposal.clone());
-            let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
+            let (_, notarization) = build_notarization(&schemes, &proposal);
             mailbox.recovered(Certificate::Notarization(notarization));
 
             // Wait for the Update for view 4 and simulate the batcher signaling that
@@ -15086,7 +14836,6 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         runner.start(|mut context| async move {
             let n = 5;
-            let quorum = quorum(n);
             let epoch = Epoch::new(333);
             let namespace = b"voter_restart_lower_floor".to_vec();
             let Fixture {
@@ -15103,7 +14852,7 @@ mod tests {
                 floor_view.previous().unwrap(),
                 Sha256::hash(&[b"journaled-floor-finalization"]),
             );
-            let (_, floor) = build_finalization(&schemes, &floor_proposal, quorum);
+            let (_, floor) = build_finalization(&schemes, &floor_proposal);
             restart_resumes_at_floor(
                 &mut context,
                 &participants,
@@ -15124,7 +14873,6 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         runner.start(|mut context| async move {
             let n = 5;
-            let quorum = quorum(n);
             let epoch = Epoch::new(333);
             let namespace = b"voter_restart_same_floor".to_vec();
             let Fixture {
@@ -15142,7 +14890,7 @@ mod tests {
                 floor_view.previous().unwrap(),
                 Sha256::hash(&[b"same-floor-finalization"]),
             );
-            let (_, floor) = build_finalization(&schemes, &floor_proposal, quorum);
+            let (_, floor) = build_finalization(&schemes, &floor_proposal);
             let handle = restart_resumes_at_floor(
                 &mut context,
                 &participants,
@@ -15176,7 +14924,6 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         runner.start(|mut context| async move {
             let n = 5;
-            let quorum = quorum(n);
             let epoch = Epoch::new(333);
             let namespace = b"voter_floor_journaled_votes".to_vec();
             let Fixture {
@@ -15213,7 +14960,7 @@ mod tests {
                 floor_view.previous().unwrap(),
                 Sha256::hash(&[b"floor-below-vote"]),
             );
-            let (_, floor) = build_finalization(&schemes, &floor_proposal, quorum);
+            let (_, floor) = build_finalization(&schemes, &floor_proposal);
             restart_resumes_at_floor(
                 &mut context,
                 &participants,
@@ -15227,20 +14974,312 @@ mod tests {
         });
     }
 
-    type Wots = wots_c::Scheme<PublicKey, WotsCBlake3W16, Epoch2p4Roots2>;
+    type Wots = wots_c::Scheme<PublicKey, WotsCBlake3W16, TreeLayout<2, 3>>;
 
     fn wots_fixture() -> Fixture<Wots> {
         wots_c::fixture(&mut TestRng::new(42), b"wots_c_prune_recovery", 4)
     }
 
-    async fn next_wots_vote(
-        batcher: &mut mailbox::Receiver<batcher::Message<Wots, Sha256Digest>>,
-    ) -> Vote<Wots, Sha256Digest> {
+    async fn next_wots_vote<S: Scheme<Sha256Digest>>(
+        batcher: &mut mailbox::Receiver<batcher::Message<S, Sha256Digest>>,
+    ) -> Vote<S, Sha256Digest> {
         loop {
             if let batcher::Message::Constructed(vote) = batcher.recv().await.unwrap() {
                 return vote;
             }
         }
+    }
+
+    type WithFallback = wots_c::fallback::Scheme<
+        PublicKey,
+        WotsCBlake3W16,
+        TreeLayout<2, 3>,
+        commonware_cryptography::ed25519::PrivateKey,
+    >;
+
+    /// A timeout in view 3 must leave the last key for a delayed vote in view 1.
+    #[test_traced("WARN")]
+    fn wots_c_counter_preserves_late_finalize() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // The first leader can sign exactly two WOTS+C votes.
+            let epoch = Epoch::new(333);
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = wots_c::fallback::fixture::<
+                WotsCBlake3W16,
+                TreeLayout<1, 1>,
+                commonware_cryptography::ed25519::PrivateKey,
+                _,
+            >(
+                &mut context,
+                b"late_finalize",
+                epoch,
+                wots_c::fallback::Policy::Counter,
+                4,
+            );
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let requests = CertificationRequests::default();
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    local_index: 2,
+                    certifier: hold(View::new(1), requests.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            // Two peers vote to finalize while the leader's certification is pending.
+            let Vote::Notarize(first) = next_wots_vote(&mut batcher).await else {
+                panic!("the leader must notarize its proposal");
+            };
+            assert_eq!(first.view(), View::new(1));
+            assert_eq!(schemes[2].next_slot(), Some(1));
+            let others = peers(&schemes, 2);
+            let (_, notarization) = build_notarization(&others, &first.proposal);
+            mailbox.recovered(Certificate::Notarization(notarization));
+            let certify = take_certification_request(&context, &requests, first.view()).await;
+            let mut votes: Vec<_> = others[..2]
+                .iter()
+                .map(|s| Finalize::sign(s, first.proposal.clone()).unwrap())
+                .collect();
+
+            // Nullifying view 2 skips ahead without settling view 1.
+            let (_, skip) = build_nullification(&others, Round::new(epoch, View::new(2)));
+            assert!(skip.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
+            mailbox.recovered(Certificate::Nullification(skip));
+            mailbox.timeout(
+                Round::new(epoch, View::new(3)),
+                TimeoutReason::LeaderNullify,
+            );
+            let Vote::Nullify(timeout) = next_wots_vote(&mut batcher).await else {
+                panic!("the voter must time out in view 3");
+            };
+            assert_eq!(timeout.view(), View::new(3));
+            assert!(timeout.verify::<_, Sha256Digest>(&mut context, &verifier, &Sequential));
+            assert!(matches!(
+                timeout.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Fallback(_))
+            ));
+
+            // The fourth validator withholds its vote, so the delayed vote decides the quorum.
+            certify.send(true).unwrap();
+            let Vote::Finalize(last) = next_wots_vote(&mut batcher).await else {
+                panic!("certification must release the delayed finalize vote");
+            };
+            assert_eq!(last.proposal, first.proposal);
+            assert!(matches!(
+                last.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 1
+            ));
+            votes.push(last);
+            let proof =
+                Finalization::from_finalizes(&verifier, non_empty![@&votes], &Sequential).unwrap();
+            assert!(proof.verify(&mut context, &verifier, &Sequential));
+        });
+    }
+
+    /// A covering finalization releases saved counter keys for both votes on a proposal.
+    #[test_traced("WARN")]
+    fn wots_c_counter_spends_saved_keys_after_finalization() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Validator 0 leads view 11 after its peers finalize beyond the eight-view window.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            }: Fixture<WithFallback> = wots_c::fallback::fixture(
+                &mut context,
+                b"saved_keys",
+                Epoch::new(333),
+                wots_c::fallback::Policy::Counter,
+                4,
+            );
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions::default(),
+            )
+            .await;
+            let others = peers(&schemes, 0);
+            let view = View::new(11);
+            advance_to_view(&mut mailbox, &mut batcher, &others, view).await;
+
+            // The voter can spend a saved key where a direct caller uses fallback.
+            let Vote::Notarize(first) = next_wots_vote(&mut batcher).await else {
+                panic!("the leader must notarize its proposal");
+            };
+            assert_eq!(first.view(), view);
+            assert!(first.verify(&mut context, &verifier, &Sequential));
+            assert!(matches!(
+                first.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 0
+            ));
+            let (_, notarization) = build_notarization(&others, &first.proposal);
+            assert!(notarization.certificate.wots.is_none());
+            assert!(notarization.verify(&mut context, &verifier, &Sequential));
+
+            // Certification of the same proposal spends the next saved key.
+            mailbox.recovered(Certificate::Notarization(notarization));
+            let Vote::Finalize(last) = next_wots_vote(&mut batcher).await else {
+                panic!("the voter must vote to finalize the certified proposal");
+            };
+            assert_eq!(last.proposal, first.proposal);
+            assert!(last.verify(&mut context, &verifier, &Sequential));
+            assert!(matches!(
+                last.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 1
+            ));
+        });
+    }
+
+    /// A restarted voter retries the last WOTS+C timeout and finalizes the next view with fallback.
+    #[test_traced("WARN")]
+    fn wots_c_assigned_restart_at_the_last_timeout() {
+        let epoch = Epoch::new(333);
+        let last = Round::new(epoch, View::new(8));
+        let fixture = || -> Fixture<WithFallback> {
+            wots_c::fallback::fixture(
+                &mut TestRng::new(41),
+                b"assigned_restart",
+                epoch,
+                wots_c::fallback::Policy::Assigned,
+                4,
+            )
+        };
+        let Fixture {
+            participants,
+            schemes,
+            verifier,
+            ..
+        } = fixture();
+        let others = peers(&schemes, 0);
+        let options = || VoterOptions {
+            stall_proposals: true,
+            timeout_retry: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        // Jump to the last WOTS+C view without consuming the skipped keys.
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        let (signed, checkpoint) = runner.start_and_recover(async |context| {
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let pending = PendingSyncs::default();
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &DelayedSyncContext {
+                    inner: context.child("voter"),
+                    pending: pending.clone(),
+                },
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                options(),
+            )
+            .await;
+            advance_to_view(&mut mailbox, &mut batcher, &others, last.view()).await;
+
+            // The timeout owns slot 15 while sync is pending. The batcher has no vote yet.
+            pending.arm();
+            let sync = next_pending_sync(&pending);
+            mailbox.timeout(last, TimeoutReason::LeaderNullify);
+            sync.blocked.await.unwrap();
+            let conflicting = Proposal::new(last, View::new(7), Sha256::hash(&[b"conflict"]));
+            assert!(Finalize::sign(&schemes[0], conflicting).is_none());
+            assert!(batcher.try_recv().is_err());
+
+            // Once the vote is durable, capture the bytes the batcher receives.
+            sync.release.send(Ok(())).unwrap();
+            let Vote::Nullify(vote) = next_wots_vote(&mut batcher).await else {
+                panic!("the last WOTS+C vote must be a timeout");
+            };
+            assert!(matches!(
+                vote.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Wots(s)) if s.slot == 15
+            ));
+            vote.encode()
+        });
+
+        // After restart the batcher must receive the original signed timeout.
+        deterministic::Runner::from(checkpoint).start(async |context| {
+            let schemes = fixture().schemes;
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                options(),
+            )
+            .await;
+            let Vote::Nullify(retry) = next_wots_vote(&mut batcher).await else {
+                panic!("the voter must retry the journaled timeout");
+            };
+            assert_eq!(retry.encode(), signed);
+            let conflict = Proposal::new(last, View::new(7), Sha256::hash(&[b"conflict"]));
+            assert!(Finalize::sign(&schemes[0], conflict).is_none());
+
+            // The recovered timeout completes the last WOTS+C quorum.
+            let mut timeouts = vec![retry];
+            timeouts.extend(
+                others[..2]
+                    .iter()
+                    .map(|s| Nullify::sign::<Sha256Digest>(s, last).unwrap()),
+            );
+            let skip =
+                Nullification::from_nullifies(&verifier, non_empty![@&timeouts], &Sequential)
+                    .unwrap();
+            assert!(skip.verify::<_, Sha256Digest>(&mut test_rng(), &verifier, &Sequential));
+            mailbox.recovered(Certificate::Nullification(skip));
+
+            // The same voter must complete a fallback quorum in the next view.
+            let next = Round::new(epoch, View::new(9));
+            let proposal = Proposal::new(next, View::new(7), Sha256::hash(&[b"fallback"]));
+            let (_, notarization) = build_notarization(&others, &proposal);
+            mailbox.recovered(Certificate::Notarization(notarization));
+            let local = loop {
+                match next_wots_vote(&mut batcher).await {
+                    Vote::Finalize(vote) => break vote,
+                    Vote::Notarize(_) => {}
+                    Vote::Nullify(_) => panic!("the voter must vote to finalize before timing out"),
+                }
+            };
+            assert_eq!(local.proposal, proposal);
+            assert!(matches!(
+                local.attestation.signature.get(),
+                Some(wots_c::fallback::Proof::Fallback(_))
+            ));
+            let mut votes = vec![local];
+            votes.extend(
+                others[..2]
+                    .iter()
+                    .map(|s| Finalize::sign(s, proposal.clone()).unwrap()),
+            );
+            let proof =
+                Finalization::from_finalizes(&verifier, non_empty![@&votes], &Sequential).unwrap();
+            assert!(proof.verify(&mut test_rng(), &verifier, &Sequential));
+        });
     }
 
     #[test_traced("WARN")]
@@ -15282,7 +15321,7 @@ mod tests {
             // Only the local timeout spends a slot on this signer.
             let (mut mailbox, mut batcher, _resolver, _votes, _) = start(&context, &schemes).await;
             let epoch = Epoch::new(333);
-            advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(2)).await;
+            advance_to_view(&mut mailbox, &mut batcher, &others, View::new(2)).await;
             assert_eq!(schemes[0].next_slot(), Some(0));
             mailbox.timeout(
                 Round::new(epoch, View::new(2)),
@@ -15295,19 +15334,19 @@ mod tests {
             assert_eq!(vote.attestation.signature.get().unwrap().slot, 0);
 
             // Peers notarize view 3 and time out before certification finishes.
-            let (_, skipped) = build_nullification(&others, vote.round(), 3);
+            let (_, skipped) = build_nullification(&others, vote.round());
             mailbox.recovered(Certificate::Nullification(skipped));
             let round = Round::new(epoch, View::new(3));
             let proposal = Proposal::new(round, View::new(1), Sha256::hash(&[b"third"]));
-            let (_, notarization) = build_notarization(&others, &proposal, 3);
-            let (_, nullification) = build_nullification(&others, round, 3);
+            let (_, notarization) = build_notarization(&others, &proposal);
+            let (_, nullification) = build_nullification(&others, round);
             mailbox.recovered(Certificate::Notarization(notarization));
             mailbox.recovered(Certificate::Nullification(nullification));
 
             // Processing view 21 requires the prune after view 20 to have finished.
             // It must remove the view 1 certificate but retain the view 2 vote.
             for target in [21, 22] {
-                advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(target)).await;
+                advance_to_view(&mut mailbox, &mut batcher, &others, View::new(target)).await;
             }
             assert_eq!(schemes[0].next_slot(), Some(1));
             assert_eq!(journal_sections(&context, &partition).await, [2, 3, 20, 21]);
@@ -15319,7 +15358,7 @@ mod tests {
                 let schemes = wots_fixture().schemes;
                 let (mut mailbox, mut batcher, _resolver, mut votes, reporter) =
                     start(&context, &schemes).await;
-                advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(23)).await;
+                advance_to_view(&mut mailbox, &mut batcher, &others, View::new(23)).await;
                 assert!(reporter.notarizations.lock().contains_key(&View::new(3)));
                 assert!(reporter.nullifications.lock().contains_key(&View::new(3)));
                 assert_eq!(schemes[0].next_slot(), Some(1));
@@ -15371,6 +15410,46 @@ mod tests {
         #[case] pinned: &[u64],
         #[case] released: &[u64],
     ) {
+        // A counter pins the same sections with and without a fallback key.
+        check_slot_recovery(
+            views_per_section,
+            pinned,
+            released,
+            wots_fixture,
+            Wots::next_slot,
+            |s| s.slot,
+        );
+        check_slot_recovery(
+            views_per_section,
+            pinned,
+            released,
+            || {
+                wots_c::fallback::fixture(
+                    &mut TestRng::new(42),
+                    b"wots_c_prune_recovery",
+                    Epoch::new(333),
+                    wots_c::fallback::Policy::Counter,
+                    4,
+                )
+            },
+            WithFallback::next_slot,
+            |s| match s {
+                wots_c::fallback::Proof::Wots(vote) => vote.slot,
+                wots_c::fallback::Proof::Fallback(_) => {
+                    panic!("the signer must spend a saved counter key")
+                }
+            },
+        );
+    }
+
+    fn check_slot_recovery<S: Scheme<Sha256Digest, Name = PublicKey>>(
+        views_per_section: NonZeroU64,
+        pinned: &[u64],
+        released: &[u64],
+        fixture: fn() -> Fixture<S>,
+        next_slot: fn(&S) -> Option<u64>,
+        slot: fn(&S::Signature) -> u32,
+    ) {
         // All restarts must open the same voter journal.
         const PARTITION: &str = "wots_c_prune_recovery";
 
@@ -15385,8 +15464,8 @@ mod tests {
                     participants,
                     schemes,
                     ..
-                } = wots_fixture();
-                assert_eq!(schemes[0].next_slot(), Some(0));
+                } = fixture();
+                assert_eq!(next_slot(&schemes[0]), Some(0));
                 let oracle =
                     start_test_network_with_peers(ctx.child("network"), participants.clone(), true)
                         .await;
@@ -15416,8 +15495,8 @@ mod tests {
             let others = peers(&schemes, 0);
             let round = Round::new(epoch, View::new(1));
             let proposal = Proposal::new(round, View::zero(), Sha256::hash(&[b"first"]));
-            let (_, notarization) = build_notarization(&others, &proposal, 3);
-            let (_, nullification) = build_nullification(&others, round, 3);
+            let (_, notarization) = build_notarization(&others, &proposal);
+            let (_, nullification) = build_nullification(&others, round);
             mailbox.recovered(Certificate::Nullification(nullification));
             mailbox.timeout(
                 Round::new(epoch, View::new(2)),
@@ -15427,7 +15506,7 @@ mod tests {
                 panic!("the view 2 timeout must produce a nullify vote");
             };
             assert_eq!(nullify.view(), View::new(2));
-            assert_eq!(nullify.attestation.signature.get().unwrap().slot, 0);
+            assert_eq!(slot(nullify.attestation.signature.get().unwrap()), 0);
 
             // Certification still completes for view 1 after the voter signs in view 2.
             mailbox.recovered(Certificate::Notarization(notarization));
@@ -15435,7 +15514,7 @@ mod tests {
                 panic!("late certification must produce a finalize vote for view 1");
             };
             assert_eq!(finalize.view(), View::new(1));
-            assert_eq!(finalize.attestation.signature.get().unwrap().slot, 1);
+            assert_eq!(slot(finalize.attestation.signature.get().unwrap()), 1);
             handle.abort();
             let _ = handle.await;
 
@@ -15446,9 +15525,9 @@ mod tests {
             let floor_view = View::new(20);
             let vote_view = floor_view.next();
             for target in [floor_view, vote_view] {
-                advance_to_view(&mut mailbox, &mut batcher, &others, 3, target).await;
+                advance_to_view(&mut mailbox, &mut batcher, &others, target).await;
             }
-            assert_eq!(schemes[0].next_slot(), Some(2));
+            assert_eq!(next_slot(&schemes[0]), Some(2));
             let floor = reporter.finalizations.lock()[&floor_view].0.clone();
             handle.abort();
             let _ = handle.await;
@@ -15460,16 +15539,16 @@ mod tests {
             expect_restarted_voter_at_floor(&mut context, &mut batcher, &mut resolver, floor_view)
                 .await;
             assert!(reporter.finalizes.lock().is_empty());
-            assert_eq!(schemes[0].next_slot(), Some(2));
+            assert_eq!(next_slot(&schemes[0]), Some(2));
             mailbox.timeout(Round::new(epoch, vote_view), TimeoutReason::LeaderNullify);
             let Vote::Nullify(nullify) = next_wots_vote(&mut batcher).await else {
                 panic!("the restarted voter must sign the next nullify vote");
             };
             assert_eq!(nullify.view(), vote_view);
-            assert_eq!(nullify.attestation.signature.get().unwrap().slot, 2);
+            assert_eq!(slot(nullify.attestation.signature.get().unwrap()), 2);
 
             // Once slot 2 is durable, pruning can advance without another finalization.
-            let (_, certificate) = build_nullification(&others, nullify.round(), 3);
+            let (_, certificate) = build_nullification(&others, nullify.round());
             mailbox.recovered(Certificate::Nullification(certificate));
             assert!(matches!(
                 batcher.recv().await.unwrap(),
@@ -15478,7 +15557,7 @@ mod tests {
             ));
             handle.abort();
             let _ = handle.await;
-            assert_eq!(schemes[0].next_slot(), Some(3));
+            assert_eq!(next_slot(&schemes[0]), Some(3));
             assert_eq!(journal_sections(&context, PARTITION).await, released);
         });
     }
@@ -15527,10 +15606,10 @@ mod tests {
             assert!(batcher.try_recv().is_err());
 
             // Peer certificates leave the listener free to prune to the activity floor.
-            advance_to_view(&mut mailbox, &mut batcher, &schemes, 3, View::new(2)).await;
+            advance_to_view(&mut mailbox, &mut batcher, &schemes, View::new(2)).await;
             assert_eq!(journal_sections(&context, &partition).await, initial);
-            advance_to_view(&mut mailbox, &mut batcher, &schemes, 3, View::new(21)).await;
-            advance_to_view(&mut mailbox, &mut batcher, &schemes, 3, View::new(22)).await;
+            advance_to_view(&mut mailbox, &mut batcher, &schemes, View::new(21)).await;
+            advance_to_view(&mut mailbox, &mut batcher, &schemes, View::new(22)).await;
             assert_eq!(journal_sections(&context, &partition).await, retained);
         });
     }
@@ -15563,7 +15642,7 @@ mod tests {
                         view.previous().unwrap(),
                         Sha256::hash(&[&view.get().to_be_bytes()]),
                     );
-                    Artifact::Finalization(build_finalization(&others, &proposal, 3).1)
+                    Artifact::Finalization(build_finalization(&others, &proposal).1)
                 };
                 seed_voter_journal_artifacts(
                     context.child("seed").with_attribute("view", view),

@@ -30,7 +30,7 @@ use crate::{
     },
     wots_c,
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey, certificate::Scheme as _};
+use commonware_cryptography::{Digest, Hasher, PublicKey, certificate::Attester as _};
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_macros::select;
 use commonware_p2p::{Blocker, Receiver, Sender};

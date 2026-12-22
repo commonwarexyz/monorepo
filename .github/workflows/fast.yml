@@ -434,7 +434,10 @@ jobs:
     - name: Run setup
       uses: ./.github/actions/setup
       with:
-        additional-cache-key: ${{ matrix.flags || 'default' }}${{ matrix.rustflags }}
+        additional-cache-keys: |-
+          ${{ matrix.package }}
+          ${{ matrix.flags }}
+          ${{ matrix.rustflags }}
         kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
@@ -537,7 +540,6 @@ jobs:
     - name: Run setup
       uses: ./.github/actions/setup
       with:
-        additional-cache-key: simd-release
         kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
@@ -1202,7 +1204,10 @@ jobs:
         uses: ./.github/actions/setup
         with:
           toolchain: ${{ steps.toolchain.outputs.version }}
-          rust-cache-save: ${{ matrix.partition.name == 'rest-1' }}
+          # Include the toolchain so kache only prefetches artifacts for this compiler.
+          additional-cache-keys: |-
+            ${{ matrix.partition.name }}
+            ${{ matrix.toolchain }}
           kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
           kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
           kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}

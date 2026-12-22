@@ -67,7 +67,7 @@ macro_rules! certificate_tests {
         use $crate::{
             Signer as _,
             certificate::{
-                AssemblyError, Attestation, Bundler as _, Membership, Roster as _, Scheme as _,
+                AssemblyError, Attestation, Attester as _, Bundler as _, Membership, Roster as _, Signer as _,
                 Signers, Subject, UnboundedCodec, Verifier as _, individual::Generic,
             },
             sha256::Digest as Sha256Digest,
@@ -79,7 +79,7 @@ macro_rules! certificate_tests {
         use commonware_math::algebra::Random;
         use commonware_parallel::Sequential;
         use commonware_utils::{
-            Faults, N3f1, Participant, TryCollect, Widen, non_empty,
+            N3f1, Participant, TryCollect, Widen, non_empty,
             ordered::{BiMap, Quorum as _, Set},
             test_rng,
         };
@@ -205,7 +205,7 @@ macro_rules! certificate_tests {
             }
 
             // A member verifies a certificate assembled by a quorum of signers.
-            let quorum: usize = Widen::widen(N3f1::quorum(schemes.len()));
+            let quorum: usize = Widen::widen(member.participants().quorum::<N3f1>());
             let attestations = sign_all(&schemes[..quorum]);
             let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
@@ -286,7 +286,7 @@ macro_rules! certificate_tests {
                 .map(|sk| Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
                 .collect();
             schemes.sort_by_key(|scheme| scheme.me().unwrap().index());
-            let quorum = N3f1::quorum(schemes.len()) as usize;
+            let quorum = participants.quorum::<N3f1>() as usize;
             let verifier = Scheme::verifier(NAMESPACE, participants);
             let calls = Arc::new(AtomicUsize::new(0));
             let subject = CountingSubject {
@@ -421,7 +421,7 @@ macro_rules! certificate_tests {
         fn test_verify_attestations_filters_invalid() {
             let mut rng = test_rng();
             let (schemes, _) = setup_signers(&mut rng, 5);
-            let quorum = N3f1::quorum(schemes.len()) as usize;
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // All valid attestations pass verification.
             let attestations = sign_all(&schemes[..quorum]);
@@ -498,7 +498,7 @@ macro_rules! certificate_tests {
         fn test_assemble_certificate() {
             let mut rng = test_rng();
             let (schemes, _) = setup_signers(&mut rng, 4);
-            let quorum = N3f1::quorum(schemes.len()) as usize;
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Assemble a certificate from a quorum of attestations.
             let attestations = sign_all(&schemes[..quorum]);
@@ -556,7 +556,7 @@ macro_rules! certificate_tests {
         fn test_verify_certificate() {
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
-            let quorum = N3f1::quorum(schemes.len()) as usize;
+            let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
             let attestations = sign_all(&schemes[..quorum]);
             let certificate = schemes[0]
@@ -575,7 +575,7 @@ macro_rules! certificate_tests {
         fn test_verify_certificate_detects_corruption() {
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
-            let quorum = N3f1::quorum(schemes.len()) as usize;
+            let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
             let attestations = sign_all(&schemes[..quorum]);
             let certificate = schemes[0]
@@ -633,7 +633,7 @@ macro_rules! certificate_tests {
         fn test_certificate_codec_roundtrip() {
             let mut rng = test_rng();
             let (schemes, _) = setup_signers(&mut rng, 4);
-            let quorum = N3f1::quorum(schemes.len()) as usize;
+            let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
 
             // Assemble and encode a certificate within the size bound.
             let attestations = sign_all(&schemes[..quorum]);
@@ -698,7 +698,7 @@ macro_rules! certificate_tests {
         fn test_certificate_rejects_sub_quorum() {
             let mut rng = test_rng();
             let (schemes, _) = setup_signers(&mut rng, 4);
-            let expected = N3f1::quorum(schemes.len());
+            let expected = schemes[0].participants().quorum::<N3f1>();
             let found = expected - 1;
             let found_count = usize::try_from(found).expect("quorum exceeds usize::MAX");
 
@@ -713,8 +713,7 @@ macro_rules! certificate_tests {
         fn test_certificate_rejects_invalid_signer() {
             let mut rng = test_rng();
             let (schemes, _) = setup_signers(&mut rng, 4);
-            let quorum =
-                usize::try_from(N3f1::quorum(schemes.len())).expect("quorum exceeds usize::MAX");
+            let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
             let mut attestations = sign_all(&schemes[..quorum]);
 
             // Corrupt signer index to be out of range.
@@ -731,8 +730,7 @@ macro_rules! certificate_tests {
         fn test_assemble_certificate_rejects_malformed_signature() {
             let mut rng = test_rng();
             let (schemes, _) = setup_signers(&mut rng, 4);
-            let quorum =
-                usize::try_from(N3f1::quorum(schemes.len())).expect("quorum exceeds usize::MAX");
+            let quorum = Widen::widen(schemes[0].participants().quorum::<N3f1>());
             let mut attestations = sign_all(&schemes[..quorum]);
 
             // Replace the first signature with truncated bytes.
@@ -803,7 +801,7 @@ macro_rules! certificate_tests {
         fn test_verify_several_certificates() {
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
-            let quorum = N3f1::quorum(schemes.len()) as usize;
+            let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
             // Assemble certificates for distinct messages.
             let messages: Vec<Bytes> = [b"msg1".as_slice(), b"msg2".as_slice(), b"msg3".as_slice()]
@@ -847,7 +845,7 @@ macro_rules! certificate_tests {
         fn test_verify_several_certificates_detects_failure() {
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
-            let quorum = N3f1::quorum(schemes.len()) as usize;
+            let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
             // Assemble valid certificates for two distinct messages.
             let messages: Vec<Bytes> = [b"msg1".as_slice(), b"msg2".as_slice()]

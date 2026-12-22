@@ -27,13 +27,12 @@ use crate::{
 use commonware_codec::{DecodeExt, Encode, FixedSize};
 use commonware_cryptography::{
     Sha256, Signer as _,
-    certificate::{Bundler as _, Claim, Roster as _, Scheme as _, Signers, Term, Verifier as _},
+    certificate::{Attester as _, Bundler as _, Claim, Roster as _, Signers, Term, Verifier as _},
     ed25519,
     sha256::Digest,
 };
 use commonware_cryptography_wots_c::{
-    WotsCBlake3_256, WotsCBlake3W256, WotsCSha256W256Balanced, WotsCSha256W512,
-    consensus::{Epoch2p4Roots2, Epoch2p17Roots64, Epoch2p23Roots16384},
+    TreeLayout, WotsCBlake3_256, WotsCBlake3W256, WotsCSha256W256Balanced, WotsCSha256W512,
 };
 use commonware_macros::select;
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
@@ -56,7 +55,7 @@ use std::{
 };
 
 type P = ed25519::PublicKey;
-type E = Epoch2p4Roots2;
+type E = TreeLayout<2, 3>;
 type S = simplex::Scheme<P, E>;
 type M = multi::Scheme<P, E>;
 const NS: &[u8] = b"_COMMONWARE_CONSENSUS_REFRESH_TEST";
@@ -92,10 +91,13 @@ fn round(i: u64) -> Round {
 
 #[test]
 fn refreshed_signature_and_manifest_sizes() {
-    assert_eq!(Signature::<Epoch2p17Roots64>::SIZE, 484);
-    assert_eq!(Signature::<Epoch2p23Roots16384>::SIZE, 452);
-    assert_eq!(Signature::<Epoch2p23Roots16384, WotsCSha256W512>::SIZE, 420);
-    assert_eq!(Manifest::<Epoch2p23Roots16384>::SIZE, 270057);
+    assert_eq!(Signature::<TreeLayout<64, 11>>::SIZE, 484);
+    assert_eq!(Signature::<TreeLayout<16384, 9>>::SIZE, 452);
+    assert_eq!(
+        Signature::<TreeLayout<16384, 9>, WotsCSha256W512>::SIZE,
+        420
+    );
+    assert_eq!(Manifest::<TreeLayout<16384, 9>>::SIZE, 270057);
 }
 
 #[test]
@@ -109,7 +111,8 @@ fn same_width_variants_cannot_reinterpret_a_registration_or_reopen_a_signer() {
             Registration::<E>::decode(encoded.clone()).unwrap(),
             registration
         );
-        assert!(Registration::<E, WotsCSha256W256Balanced>::decode(encoded.clone()).is_err());
+        // The encoding names the parameters, not the hash family.
+        let swapped = Registration::<E, WotsCSha256W256Balanced>::decode(encoded.clone()).unwrap();
         assert!(Registration::<E, WotsCBlake3W256>::decode(encoded).is_err());
 
         // Hold the authority, root bytes and geometry fixed. Only the target
@@ -122,6 +125,8 @@ fn same_width_variants_cannot_reinterpret_a_registration_or_reopen_a_signer() {
         let catalog = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
         let wrong = Catalog::new(Protocol::Simplex, NS, EPOCH, vec![(id(1), other)]).unwrap();
         assert_ne!(catalog.commitment(), wrong.commitment());
+        let family = Catalog::new(Protocol::Simplex, NS, EPOCH, vec![(id(1), swapped)]).unwrap();
+        assert_ne!(catalog.commitment(), family.commitment());
         let cfg = config("suite");
         let (actor, _) = Actor::open(ctx.child("init"), cfg.clone(), catalog, Sequential)
             .await
@@ -190,7 +195,11 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
         }
         let vote = votes.pop().unwrap();
         let signature = vote.attestation.signature.get().unwrap();
-        assert!(signer.recover_signature(signature).unwrap() >> 32 >= 2);
+        let (serial, _) = signer
+            .catalog()
+            .lookup(Participant::new(0), signature.forest)
+            .unwrap();
+        assert!(serial >= 2);
         let verifier = S::verifier(remote.clone()).unwrap();
         assert!(!remote.contains(Participant::new(0), signature.forest));
         // Start the reader only after every relevant announcement was lost.
@@ -356,9 +365,9 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
             .is_err()
         );
         let _run = actor.start(channel, oracle.control(id(17)));
-        let cancelled = M::reserve(&scheme, 2, false).await.unwrap().unwrap();
+        let cancelled = M::reserve(&scheme, 2, false).unwrap().await.unwrap();
         drop(cancelled);
-        let handle = M::reserve(&scheme, 2, false).await.unwrap().unwrap();
+        let handle = M::reserve(&scheme, 2, false).unwrap().await.unwrap();
         // A batch cannot use a direct signer for even one role.
         assert!(
             multimmit::scheme::Generic::<M>::new(
@@ -384,10 +393,10 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
         assert_eq!(da.attestation().signature.get().unwrap().vote.slot, 3);
         assert!(handle.sign_novote(round(1)).is_err());
         assert!(!handle.ordinary().signing_ready().await);
-        assert!(M::reserve(&handle, 1, true).await.is_err());
+        assert!(M::reserve(&handle, 1, true).unwrap().await.is_err());
         let nullify = M::reserve(&scheme, 1, true)
-            .await
             .unwrap()
+            .await
             .unwrap()
             .sign_nullify(round(1))
             .unwrap();
@@ -395,7 +404,7 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
         assert!(scheme.verify_da_vote(&mut ctx, &da, &Sequential));
         let mut slots = BTreeSet::new();
         for i in 1..=20 {
-            let batch = M::reserve(&scheme, 1, true).await.unwrap().unwrap();
+            let batch = M::reserve(&scheme, 1, true).unwrap().await.unwrap();
             let vote = batch.sign_novote(round(i)).unwrap();
             let attestation = vote.attestation();
             let sig = attestation.signature.get().unwrap();
@@ -517,16 +526,15 @@ fn crash_discards_unpublished_and_unissued_keys_in_the_synced_range() {
             .await
             .unwrap();
         let (actor, session) = actor.signer(Authority::from_seed(95), None).await.unwrap();
+        let issuer = Arc::clone(&session.issuer);
         let signer = S::signer(session).unwrap();
-        assert_eq!(
-            signer.recover_signature(vote.attestation.signature.get().unwrap()),
-            Some(0)
-        );
+        // The lease alone recognizes votes from before the crash.
+        assert!(vote.verify::<_, Digest>(&mut ctx, &signer, &Sequential));
         let fresh = Nullify::<S>::sign::<Digest>(&signer, round(3)).unwrap();
-        let mut signature = fresh.attestation.signature.get().unwrap().clone();
+        let signature = fresh.attestation.signature.get().unwrap();
         assert_eq!(signature.vote.slot, 4);
-        signature.vote.slot = 7;
-        assert!(signer.recover_signature(&signature).is_none());
+        assert!(issuer.issued(signature.forest, 4));
+        assert!(!issuer.issued(signature.forest, 7));
 
         // Resume built just the first eight-leaf subtree. Exhaust it before
         // starting the worker, then require a wakeup and usable rebuilt paths.
@@ -744,7 +752,7 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
                     ))
                 ));
                 let mut reserved = engine_config();
-                reserved.scheme = M::reserve(&scheme, 1, false).await.unwrap().unwrap();
+                reserved.scheme = M::reserve(&scheme, 1, false).unwrap().await.unwrap();
                 assert!(matches!(
                     multimmit::Engine::open_with_refresh(
                         node.child("reserved"),
@@ -1061,11 +1069,11 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
             .unwrap()
             .pop()
             .unwrap();
-        assert_eq!(control.sign(&[6; 32]).slot, 0);
+        assert_eq!(control.sign(&[6; 32].into()).slot, 0);
         for _ in 0..2 {
             let batch = session.issuer.reserve(5, false).await.unwrap();
             for (id, key) in batch {
-                let slot = key.sign(&[7; 32]).slot;
+                let slot = key.sign(&[7; 32].into()).slot;
                 assert!(slot < 2);
                 assert!(used.insert((id, slot)));
                 forests.insert(id);
@@ -1085,7 +1093,7 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
             assert!(session.issuer.issued(*id, *slot));
         }
         let (id, key) = session.issuer.take_one(true).unwrap().unwrap();
-        assert!(!used.contains(&(id, key.sign(&[8; 32]).slot)));
+        assert!(!used.contains(&(id, key.sign(&[8; 32].into()).slot)));
     });
 }
 
