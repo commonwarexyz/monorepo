@@ -95,12 +95,13 @@ mod tests {
                     block::DigestCounter,
                     harness::{
                         self, B, BLOCKS_PER_EPOCH, Ctx, D, DeferredHarness, EmptyProvider,
-                        InlineHarness, LINK, NAMESPACE, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE,
-                        QUORUM, S, StandardHarness, TEST_QUOTA, TestHarness, UNRELIABLE_LINK,
-                        Unheld, V, ValidatorHandle, answer_parent_request, default_leader,
-                        held_marshal, make_raw_block, opened_cache_epochs, parse_processed_height,
-                        proposed_without_marshal, seed_processed_height, setup_network_links,
-                        setup_network_with_participants, take_proposed, wait_until,
+                        InlineHarness, LINK, NAMESPACE, NUM_VALIDATORS, P, PAGE_CACHE_SIZE,
+                        PAGE_SIZE, QUORUM, S, StandardHarness, TEST_QUOTA, TestHarness,
+                        UNRELIABLE_LINK, Unheld, V, ValidatorHandle, answer_parent_request,
+                        default_leader, held_marshal, make_raw_block, opened_cache_epochs,
+                        parse_processed_height, proposed_without_marshal, seed_processed_height,
+                        setup_network_links, setup_network_with_participants, take_proposed,
+                        wait_until,
                     },
                     store::{Op, PacedStore, Recording},
                     strategy::{Gate, GatedStrategy},
@@ -121,7 +122,7 @@ mod tests {
         },
     };
     use bytes::{BufMut, Bytes};
-    use commonware_actor::{Feedback, mailbox};
+    use commonware_actor::Feedback;
     use commonware_broadcast::{Broadcaster as _, buffered};
     use commonware_codec::{Buf, DecodeExt as _, Encode, FixedSize, Read, Write};
     use commonware_cryptography::{
@@ -143,9 +144,9 @@ mod tests {
         buffer::paged::CacheRef,
         deterministic,
         mocks::{
-            DeferredRemoveContext, DelayedSyncContext, MutationFaultContext, MutationFaults,
-            PendingSyncs, RecordingContext, drive_pending_syncs, next_pending_sync,
-            release_next_pending_syncs,
+            DeferredRemoveContext, DeferredSync, DelayedSyncContext, MutationFaultContext,
+            MutationFaults, PendingSyncs, RecordingContext, drive_pending_syncs, next_pending_sync,
+            release_next_pending_syncs, release_pending_syncs,
         },
         telemetry::metrics::{
             MetricsExt as _,
@@ -838,7 +839,8 @@ mod tests {
                 block.digest(),
                 &ready(block.clone()),
             )
-            .await;
+            .await
+            .unwrap();
         synced.await.expect("seeded notarized block must sync");
     }
 
@@ -1225,6 +1227,16 @@ mod tests {
         #[values(false, true)] proof_first: bool,
     ) {
         harness::live_floor_after_anchor::<H>(proof_first);
+    }
+
+    #[test_traced("WARN")]
+    fn test_standard_anchor_and_successor_follow_finalized_storage() {
+        harness::anchor_and_successor_follow_finalized_storage::<StandardHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_standard_absent_position_has_no_successor() {
+        harness::absent_position_has_no_successor::<StandardHarness>();
     }
 
     #[rstest]
@@ -2136,7 +2148,7 @@ mod tests {
                     (),
                 )
                 .await;
-                let (_mgr, handle) = mgr.put_notarized(round, digest, &block).await;
+                let (_mgr, handle) = mgr.put_notarized(round, digest, &block).await.unwrap();
                 handle.await.expect("failed to sync block");
             }
 
@@ -2166,6 +2178,102 @@ mod tests {
         });
     }
 
+    /// A restarted voter reports certificates from sections the cache already deleted. The cache
+    /// skips those writes and stores every other report.
+    ///
+    /// ```text
+    /// sections of 10 views, prune epoch 1 to view 25
+    ///
+    /// view              5         19        20       24     25
+    /// before restart    deleted   deleted   hidden          kept
+    /// reported again    skipped   skipped   stored   stored
+    /// ```
+    ///
+    /// A prune within the first section, or of an epoch that is not open, deletes nothing.
+    #[rstest]
+    #[case::sections_deleted(None, &[25, 12], Some(20), &[20, 24, 25])]
+    #[case::first_section_kept(None, &[9], None, &[5, 19, 20, 24, 25])]
+    #[case::epoch_not_open(Some(25), &[], None, &[5, 19, 20, 24, 25])]
+    #[test_traced("WARN")]
+    fn test_cache_restart_skips_only_deleted_views(
+        #[case] before_open: Option<u64>,
+        #[case] prunes: &'static [u64],
+        #[case] floor: Option<u64>,
+        #[case] kept: &'static [u64],
+    ) {
+        const PREFIX: &str = "restart-skips-deleted-views";
+        const VIEWS: [u64; 5] = [5, 19, 20, 24, 25];
+        let epoch = Epoch::new(1);
+        let notarize = |schemes: &[S], round: Round| {
+            let payload = Sha256::hash(&[&round.encode()]);
+            StandardHarness::make_notarization(
+                Proposal::new(round, View::zero(), payload),
+                schemes,
+                QUORUM,
+            )
+        };
+
+        // Prune a cache that holds a notarization in its first and last sections.
+        let runner = deterministic::Runner::timed(Duration::from_secs(10));
+        let ((schemes, recorded), checkpoint) =
+            runner.start_and_recover(|mut context| async move {
+                let Fixture { schemes, .. } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let mut cache = init_seed_cache(context, PREFIX).await;
+                if let Some(view) = before_open {
+                    cache = cache
+                        .prune_by_view(Round::new(epoch, View::new(view)))
+                        .await;
+                }
+                for view in [5, 25] {
+                    let round = Round::new(epoch, View::new(view));
+                    let notarization = notarize(&schemes, round);
+                    let sync;
+                    (cache, sync) = cache
+                        .put_notarization(round, notarization.proposal.payload, &notarization)
+                        .await;
+                    sync.await.expect("notarization must sync");
+                }
+                for &view in prunes {
+                    cache = cache
+                        .prune_by_view(Round::new(epoch, View::new(view)))
+                        .await;
+                }
+                let recorded = cache.view_floor();
+                assert_eq!(
+                    recorded,
+                    floor.map(|view| Round::new(epoch, View::new(view)))
+                );
+                (schemes, recorded)
+            });
+
+        // Report every view again, and one from the next epoch.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let mut cache = init_seed_cache(context, PREFIX).await;
+            cache.restore_view_floor(recorded);
+            cache = cache.load_persisted_epochs().await;
+            let next = Round::new(epoch.next(), View::new(5));
+            let rounds = VIEWS.map(|view| Round::new(epoch, View::new(view)));
+            for round in rounds.into_iter().chain([next]) {
+                let notarization = notarize(&schemes, round);
+                let sync;
+                (cache, sync) = cache
+                    .put_notarization(round, notarization.proposal.payload, &notarization)
+                    .await;
+                sync.await.expect("notarization must sync");
+                let expected = round == next || kept.contains(&round.view().get());
+                assert_eq!(
+                    cache.get_notarization(round).await,
+                    expected.then_some(notarization),
+                    "{round:?}"
+                );
+            }
+        });
+    }
+
     /// Undeleted views can return after a crash. Their removal must succeed before teardown.
     #[rstest]
     #[case::removed(false)]
@@ -2183,7 +2291,7 @@ mod tests {
             .start_and_recover(move |context| async move {
                 let (storage, deletes) = DeferredRemoveContext::new(context);
                 let cache = init_seed_cache(storage, prefix).await;
-                let (cache, receipt) = cache.put_notarized(round, digest, &block).await;
+                let (cache, receipt) = cache.put_notarized(round, digest, &block).await.unwrap();
                 receipt.await.unwrap();
                 let cache = cache.prune_by_view(floor).await;
                 assert_eq!(deletes.len(), 1);
@@ -2428,7 +2536,8 @@ mod tests {
             );
             let (mgr, synced) = mgr
                 .put_notarization(old_round, old.digest(), &notarization)
-                .await;
+                .await
+                .unwrap();
             synced.await.expect("notarization must sync");
             assert!(mgr.get_notarization(old_round).await.is_some());
             assert_eq!(opened_cache_epochs(&context, "reopen"), vec![10, 64]);
@@ -2721,7 +2830,10 @@ mod tests {
                     (),
                 )
                 .await;
-                let (mgr, handle) = mgr.put_notarization(round, digest, &notarization).await;
+                let (mgr, handle) = mgr
+                    .put_notarization(round, digest, &notarization)
+                    .await
+                    .unwrap();
                 drop(handle);
                 let (_mgr, sync) = mgr.start_sync_notarizations(round).await;
                 sync.await.expect("failed to sync notarizations");
@@ -4223,6 +4335,785 @@ mod tests {
             verified.is_empty(),
             "an unlinked block and its child must not reach the application: {verified:?}"
         );
+    }
+
+    /// A marshal whose own storage and finalized archives flush only when a case releases them.
+    struct GatedMarshal {
+        provider: P,
+        schemes: Vec<S>,
+        marshal: harness::Marshal<StandardHarness>,
+        buffer: harness::HeldBlocks<StandardHarness>,
+        flushes: PendingSyncs,
+        archives: PendingSyncs,
+    }
+
+    impl GatedMarshal {
+        /// Starts on empty stores and waits until genesis is processed.
+        async fn start(
+            context: &mut deterministic::Context,
+            prefix: &str,
+            application: Application<B>,
+            adjust: impl FnOnce(&mut harness::ActorConfig<StandardHarness>),
+        ) -> Self {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(context, NAMESPACE, NUM_VALIDATORS);
+            let provider = ConstantProvider::new(schemes[0].clone());
+            let mut config =
+                harness::actor_config::<StandardHarness>(prefix, provider.clone(), NZUsize!(1));
+            adjust(&mut config);
+            let held = |label| {
+                let pending = PendingSyncs::default();
+                let context = DelayedSyncContext {
+                    inner: context.child(label),
+                    pending: pending.clone(),
+                };
+                (context, pending)
+            };
+            let (node, flushes) = held("node");
+            let (stores, archives) = held("stores");
+            let buffer = harness::HeldBlocks::default();
+            let start = async {
+                let (certificates, blocks) = <harness::Prunable as harness::Stores<
+                    StandardHarness,
+                    _,
+                >>::open(&stores, prefix)
+                .await;
+                let marshal = harness::start_actor::<StandardHarness, _, _, _>(
+                    &node,
+                    certificates,
+                    blocks,
+                    config,
+                    application.clone(),
+                    Some(buffer.clone()),
+                )
+                .await;
+                while marshal.mailbox.get_processed().await
+                    != Some(Processed::Block(Height::zero()))
+                {
+                    application.acknowledge_next();
+                    reschedule().await;
+                }
+                marshal
+            };
+            let marshal =
+                drive_pending_syncs(&flushes, drive_pending_syncs(&archives, start)).await;
+            Self {
+                provider,
+                schemes,
+                marshal,
+                buffer,
+                flushes,
+                archives,
+            }
+        }
+
+        /// Reports a finalization of a block that no store or buffer holds.
+        async fn report_missing(&self, epoch: u64, view: u64) {
+            let proposal = Proposal::new(
+                Round::new(Epoch::new(epoch), View::new(view)),
+                View::new(view - 1),
+                Sha256::hash(&[&[epoch as u8, view as u8]]),
+            );
+            let finalization = StandardHarness::make_finalization(proposal, &self.schemes, QUORUM);
+            self.report(&finalization).await;
+        }
+
+        /// Reports a finalization.
+        async fn report(&self, finalization: &Finalization<S, D>) {
+            let mut mailbox = self.marshal.mailbox.clone();
+            StandardHarness::report_finalization(&mut mailbox, finalization.clone()).await;
+        }
+
+        /// Reports a notarization of the block that finalization finalizes.
+        async fn notarize(&self, finalization: &Finalization<S, D>) {
+            let mut mailbox = self.marshal.mailbox.clone();
+            let notarization = StandardHarness::make_notarization(
+                finalization.proposal.clone(),
+                &self.schemes,
+                QUORUM,
+            );
+            StandardHarness::report_notarization(&mut mailbox, notarization).await;
+        }
+
+        /// Hands marshal a finalized block as if a peer had answered its fetch.
+        fn deliver(
+            &self,
+            (block, finalization): &harness::Finalized<StandardHarness>,
+        ) -> oneshot::Receiver<Outcome> {
+            let height = block.height();
+            let (response, verdict) = oneshot::channel();
+            let deliver = handler::Message::Deliver {
+                delivery: Delivery {
+                    key: handler::Key::Finalized { height },
+                    subscribers: NonEmptyVec::new((
+                        handler::Annotation::Finalized(handler::Finalized::ByHeight { height }),
+                        tracing::Span::none(),
+                    )),
+                },
+                value: harness::finalized_response::<StandardHarness>(block, finalization),
+                response,
+            };
+            assert!(self.marshal.resolver.enqueue(deliver).accepted());
+            verdict
+        }
+    }
+
+    /// Lets the actor run until it waits for a flush or for more input.
+    async fn settle(context: &impl Clock) {
+        context.sleep(Duration::from_millis(20)).await;
+    }
+
+    /// Ends the parked sync with a runtime error. A closed sync loses its writer.
+    fn end_sync(sync: DeferredSync, error: commonware_runtime::Error) {
+        match error {
+            commonware_runtime::Error::Closed => drop(sync.release),
+            error => sync.release.send(Err(error)).unwrap(),
+        }
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6563.
+    ///
+    /// Slow storage and a steady flow of reports keep marshal's mailbox from ever emptying. Each
+    /// pass over the mailbox still stores a batch of the deliveries that answer marshal's own
+    /// fetches. Deliveries do not hold back the mailbox. A peer request waits until both are empty.
+    #[test_traced("WARN")]
+    fn issue_6563_regression() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // A max_repair of two lets a pass handle at most two deliveries. Only marshal's own
+            // storage waits for a release.
+            let application = Application::<B>::manual_ack();
+            let node = GatedMarshal::start(
+                &mut context,
+                "busy-mailbox",
+                application.clone(),
+                |config| config.max_repair = NZUsize!(2),
+            )
+            .await;
+            node.archives.unblock();
+
+            // Queue a peer request for block 7, then the deliveries of blocks 1 to 7.
+            let chain = harness::finalized_chain::<StandardHarness, 10>(&node.schemes);
+            let (delivered, reported) = chain.split_at(7);
+            let last = &delivered[6].0;
+            let (response, request) = oneshot::channel();
+            let produce = handler::Message::Produce {
+                key: handler::Key::Block(last.digest()),
+                response,
+            };
+            assert!(node.marshal.resolver.enqueue(produce).accepted());
+            let mut verdicts: Vec<_> = delivered.iter().map(|block| node.deliver(block)).collect();
+
+            // Report blocks 8 to 10. Each report arrives while marshal waits for the flush of the
+            // one before it, so the mailbox empties only after the last.
+            //
+            //   report 8 | blocks 1-2 | report 9 | blocks 3-4 | report 10 | blocks 5-6 | 7 | request
+            //   stored:  0            | 2                     | 4                          | block 7
+            let mut stored = Vec::new();
+            for (before, (_, finalization)) in reported.iter().enumerate() {
+                node.report(finalization).await;
+
+                // Marshal fetches the block of each report it handles. Let it handle the earlier
+                // reports, then run until it waits for the flush of this one.
+                while node.marshal.resolver.fetches().len() < before {
+                    release_pending_syncs(&node.flushes);
+                    reschedule().await;
+                }
+                settle(&context).await;
+
+                // The tip rises when marshal stores a delivery. A stored height is readable while
+                // the actor waits.
+                let tip = application.tip().map_or(0, |(height, _)| height.get());
+                let previous = stored.last().copied().unwrap_or(0);
+                for verdict in verdicts.drain(..(tip - previous) as usize) {
+                    assert_eq!(
+                        verdict.await.unwrap(),
+                        Outcome::Resolved(Resolution::Complete)
+                    );
+                }
+                if tip > 0 {
+                    let block = node.marshal.mailbox.get_block(Height::new(tip)).await;
+                    assert!(block.is_some());
+                }
+                stored.push(tip);
+            }
+            assert_eq!(stored, [0, 2, 4]);
+            for verdict in &mut verdicts {
+                assert_eq!(verdict.try_recv(), Err(TryRecvError::Empty));
+            }
+            let served = drive_pending_syncs(&node.flushes, request)
+                .await
+                .expect("the request must wait for the last delivery");
+            assert_eq!(served, last.encode());
+        });
+    }
+
+    /// Stops marshal after every number of completed flushes while more reports arrive.
+    ///
+    /// A block the application received must be in the stores, below a stored finalization.
+    /// Reporting the newest finalization again must deliver the rest.
+    #[test_traced("WARN")]
+    fn test_standard_reports_survive_a_stop_after_any_flush() {
+        const PREFIX: &str = "interrupted-pass";
+        let mut delivered_by = Vec::new();
+        for released in 0.. {
+            // Report six blocks that are in the buffer, and let some of the flushes finish.
+            let runner = deterministic::Runner::timed(Duration::from_secs(30));
+            let ((provider, chain, delivered, idle), checkpoint) =
+                runner.start_and_recover(move |mut context| async move {
+                    let application = Application::<B>::default();
+                    let node =
+                        GatedMarshal::start(&mut context, PREFIX, application.clone(), |_| ())
+                            .await;
+                    let chain = harness::finalized_chain::<StandardHarness, 6>(&node.schemes);
+                    for (block, _) in &chain {
+                        node.buffer.insert(block.clone());
+                    }
+                    let mut reports = chain.iter();
+                    let mut idle = false;
+                    for step in 0..=released {
+                        // The first two reports share a flush. Each later one arrives after one
+                        // more flush, while earlier blocks sync or wait for their acknowledgement.
+                        for (_, report) in reports.by_ref().take(if step == 0 { 2 } else { 1 }) {
+                            node.report(report).await;
+                        }
+                        settle(&context).await;
+
+                        // Finish one flush, the oldest of marshal's own storage first.
+                        let waiting = [&node.flushes, &node.archives]
+                            .into_iter()
+                            .find(|pending| !pending.lock().is_empty());
+                        idle = waiting.is_none();
+                        if let Some(waiting) = waiting.filter(|_| step < released) {
+                            release_next_pending_syncs(waiting, 1);
+                            settle(&context).await;
+                        }
+                    }
+                    let idle = idle && reports.next().is_none();
+                    (node.provider, chain, application.blocks(), idle)
+                });
+            delivered_by.push(delivered.len());
+
+            // Look into the stores before marshal starts, because its startup can repair them.
+            deterministic::Runner::from(checkpoint).start(move |context| async move {
+                let (certificates, blocks) =
+                    <harness::Prunable as harness::Stores<StandardHarness>>::open(&context, PREFIX)
+                        .await;
+                for height in delivered.keys().filter(|height| !height.is_zero()) {
+                    let block = blocks.get(ArchiveID::Index(height.get())).await.unwrap();
+                    assert!(
+                        block.is_some(),
+                        "block {height} was delivered but is not stored"
+                    );
+                    let mut covered = false;
+                    for above in height.get()..=6 {
+                        let certificate = certificates.get(ArchiveID::Index(above)).await.unwrap();
+                        covered |= certificate.is_some();
+                    }
+                    assert!(covered, "no stored finalization covers block {height}");
+                }
+
+                // Supply the blocks and report the newest finalization again.
+                let buffer = harness::HeldBlocks::default();
+                for (block, _) in &chain {
+                    buffer.insert(block.clone());
+                }
+                let marshal = harness::start_actor::<StandardHarness, _, _, _>(
+                    &context,
+                    certificates,
+                    blocks,
+                    harness::actor_config::<StandardHarness>(PREFIX, provider, NZUsize!(1)),
+                    Application::<B>::default(),
+                    Some(buffer),
+                )
+                .await;
+                let mut mailbox = marshal.mailbox.clone();
+                let (_, newest) = &chain[5];
+                StandardHarness::report_finalization(&mut mailbox, newest.clone()).await;
+                while mailbox.get_processed().await != Some(Processed::Block(Height::new(6))) {
+                    context.sleep(Duration::from_millis(1)).await;
+                }
+            });
+            if idle {
+                break;
+            }
+        }
+
+        // The stops fell before the first delivery, between deliveries and after the last.
+        assert_eq!(delivered_by.first(), Some(&1));
+        assert!(delivered_by.iter().any(|count| (2..7).contains(count)));
+        assert_eq!(delivered_by.last(), Some(&7), "{delivered_by:?}");
+    }
+
+    /// Ends the certificate flush of the higher epoch while the flush of the lower epoch, started
+    /// for the same pass, never completes. The actor must end without handling either report.
+    async fn end_higher_epoch_flush(
+        mut context: deterministic::Context,
+        error: commonware_runtime::Error,
+    ) {
+        // Open the caches of both epochs.
+        let application = Application::<B>::default();
+        let node =
+            GatedMarshal::start(&mut context, "epoch-flushes", application.clone(), |_| ()).await;
+        node.archives.unblock();
+        for epoch in 0..2 {
+            node.report_missing(epoch, 1).await;
+        }
+        drive_pending_syncs(&node.flushes, settle(&context)).await;
+        let fetched = node.marshal.resolver.fetches().len();
+        assert_eq!(fetched, 2);
+
+        // Flushes start in epoch order, so the last one belongs to the higher epoch.
+        node.report_missing(1, 2).await;
+        node.report_missing(0, 2).await;
+        settle(&context).await;
+        let higher = node.flushes.lock().pop().unwrap();
+        end_sync(higher, error);
+        select! {
+            result = node.marshal.handle => {
+                result.expect("an interrupted flush must stop cleanly");
+            },
+            _ = context.sleep(Duration::from_secs(1)) => {
+                panic!("the stalled flush of the lower epoch hides the result of the higher epoch")
+            },
+        }
+        assert_eq!(node.marshal.resolver.fetches().len(), fetched);
+        assert_eq!(application.tip(), None);
+    }
+
+    #[rstest]
+    #[case::closed(commonware_runtime::Error::Closed)]
+    #[case::aborted(commonware_runtime::Error::Aborted)]
+    fn test_standard_interrupted_epoch_flush_stops_while_another_stalls(
+        #[case] error: commonware_runtime::Error,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(30))
+            .start(|context| end_higher_epoch_flush(context, error));
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to sync finalization at (1, 2): write failed")]
+    fn test_standard_failed_epoch_flush_panics_while_another_stalls() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| {
+            end_higher_epoch_flush(context, commonware_runtime::Error::WriteFailed)
+        });
+    }
+
+    /// A sync that is interrupted while marshal handles the last message of a pass stops the actor
+    /// before it answers a waiting delivery.
+    #[test_traced("WARN")]
+    fn test_standard_interrupted_sync_precedes_deliveries_of_the_pass() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let application = Application::<B>::default();
+            let node = GatedMarshal::start(&mut context, "end-of-pass", application, |_| ()).await;
+            let chain = harness::finalized_chain::<StandardHarness, 2>(&node.schemes);
+
+            // Park the flush of a notarization, then the write of block 1.
+            node.notarize(&chain[0].1).await;
+            settle(&context).await;
+            assert_eq!(node.flushes.lock().len(), 2);
+            let propose = |(block, finalization): &harness::Finalized<StandardHarness>| {
+                let (ack, receipt) = oneshot::channel();
+                let round = finalization.round();
+                let mailbox = &node.marshal.mailbox;
+                assert!(
+                    mailbox
+                        .proposed(round, block.clone(), Recipients::All, ack)
+                        .accepted()
+                );
+                receipt
+            };
+            let _one = propose(&chain[0]);
+            settle(&context).await;
+            assert_eq!(node.flushes.lock().len(), 4);
+
+            // Block 2 shares a file with block 1, so its handler waits for that write. Meanwhile a
+            // delivery arrives and the notarization flush is interrupted.
+            let _two = propose(&chain[1]);
+            settle(&context).await;
+            let verdict = node.deliver(&chain[0]);
+            let notarization: Vec<_> = node.flushes.lock().drain(..2).collect();
+            drop(notarization);
+            release_pending_syncs(&node.flushes);
+            node.marshal
+                .handle
+                .await
+                .expect("an interrupted flush must stop cleanly");
+            assert!(verdict.await.is_err(), "a stopped actor must not answer");
+        });
+    }
+
+    /// Certificates that a pass buffers can fill the write buffer. The write then waits for the
+    /// sync that an earlier pass started, and an interruption of that sync must stop the actor.
+    async fn end_sync_under_full_buffer(
+        mut context: deterministic::Context,
+        archived: bool,
+        error: commonware_runtime::Error,
+    ) {
+        // Size the cache buffer for one certificate. The archive buffer holds a few.
+        let node = GatedMarshal::start(
+            &mut context,
+            "full-buffer",
+            Application::<B>::default(),
+            |config| config.value_write_buffer = NZUsize!(300),
+        )
+        .await;
+        let chain = harness::finalized_chain::<StandardHarness, 9>(&node.schemes);
+        let pending = if archived {
+            node.flushes.unblock();
+            for (block, _) in &chain {
+                node.buffer.insert(block.clone());
+            }
+            node.report(&chain[0].1).await;
+            &node.archives
+        } else {
+            node.archives.unblock();
+            node.notarize(&chain[0].1).await;
+            &node.flushes
+        };
+        settle(&context).await;
+        assert!(!pending.lock().is_empty());
+
+        // The next pass writes to the same files while that sync is parked.
+        for (_, finalization) in &chain[1..] {
+            if archived {
+                node.report(finalization).await;
+            } else {
+                node.notarize(finalization).await;
+            }
+        }
+        settle(&context).await;
+        let parked: Vec<_> = pending.lock().drain(..).collect();
+        for sync in parked {
+            end_sync(sync, error.clone());
+        }
+        node.marshal
+            .handle
+            .await
+            .expect("an interrupted sync must stop cleanly");
+    }
+
+    #[rstest]
+    #[case::closed(commonware_runtime::Error::Closed)]
+    #[case::aborted(commonware_runtime::Error::Aborted)]
+    fn test_standard_interrupted_sync_stops_a_full_write_buffer(
+        #[case] error: commonware_runtime::Error,
+        #[values(false, true)] archived: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(30))
+            .start(|context| end_sync_under_full_buffer(context, archived, error));
+    }
+
+    #[rstest]
+    #[should_panic(expected = "write failed")]
+    fn test_standard_failed_sync_panics_under_a_full_write_buffer(
+        #[values(false, true)] archived: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| {
+            end_sync_under_full_buffer(context, archived, commonware_runtime::Error::WriteFailed)
+        });
+    }
+
+    /// A reported finalization with a gap below it requests the missing block once.
+    #[test_traced("WARN")]
+    fn test_standard_report_requests_a_gap_once() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let application = Application::<B>::default();
+            let node = GatedMarshal::start(&mut context, "one-request", application, |_| ()).await;
+            node.flushes.unblock();
+            node.archives.unblock();
+            let chain = harness::finalized_chain::<StandardHarness, 3>(&node.schemes);
+            node.buffer.insert(chain[2].0.clone());
+            node.report(&chain[2].1).await;
+            settle(&context).await;
+
+            let fetches = node.marshal.resolver.fetches();
+            assert!(!fetches.is_empty());
+            for (index, fetch) in fetches.iter().enumerate() {
+                assert!(
+                    !fetches[..index]
+                        .iter()
+                        .any(|earlier| earlier.key == fetch.key),
+                    "requested twice: {:?}",
+                    fetch.key
+                );
+            }
+        });
+    }
+
+    /// Returns whether marshal serves the notarized block of each round to a peer.
+    async fn served_notarizations(
+        marshal: &harness::Marshal<StandardHarness>,
+        rounds: [Round; 3],
+    ) -> [bool; 3] {
+        let mut served = [false; 3];
+        for (round, served) in rounds.into_iter().zip(&mut served) {
+            let (response, block) = oneshot::channel();
+            let produce = handler::Message::Produce {
+                key: handler::Key::Notarized { round },
+                response,
+            };
+            assert!(marshal.resolver.enqueue(produce).accepted());
+            *served = block.await.is_ok();
+        }
+        served
+    }
+
+    /// A floor can prune views from the cache while the pass still buffers their notarizations.
+    /// The retained ones reach storage and survive a restart.
+    #[test_traced("WARN")]
+    fn test_standard_prune_of_buffered_notarizations_survives_restart() {
+        const PREFIX: &str = "prune-notarizations";
+        const REPORTED: [usize; 3] = [5, 12, 15];
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        let ((provider, rounds), checkpoint) = runner.start_and_recover(|mut context| async move {
+            let application = Application::<B>::default();
+            let node = GatedMarshal::start(&mut context, PREFIX, application, |config| {
+                config.view_retention = ViewDelta::new(3)
+            })
+            .await;
+            node.flushes.unblock();
+            node.archives.unblock();
+            let chain = harness::finalized_chain::<StandardHarness, 18>(&node.schemes);
+            for (block, _) in &chain {
+                node.buffer.insert(block.clone());
+            }
+            let mailbox = &node.marshal.mailbox;
+            mailbox.set_floor(chain[15].1.clone());
+            settle(&context).await;
+
+            // The second floor keeps three views before the first one, at view 16. Sections hold ten
+            // views, so report 5 loses its section and report 12 is dropped within one.
+            for view in REPORTED {
+                node.notarize(&chain[view - 1].1).await;
+            }
+            mailbox.set_floor(chain[17].1.clone());
+            settle(&context).await;
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(Height::new(18)))
+            );
+            let rounds = REPORTED.map(|view| chain[view - 1].1.round());
+            let served = served_notarizations(&node.marshal, rounds).await;
+            assert_eq!(served, [false, false, true]);
+            (node.provider, rounds)
+        });
+
+        // The buffer is empty now, so only storage can serve the blocks. Storage removes whole
+        // sections, so report 12 is readable again.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let (certificates, blocks) =
+                <harness::Prunable as harness::Stores<StandardHarness>>::open(&context, PREFIX)
+                    .await;
+            let marshal = harness::start_actor::<StandardHarness, _, _, _>(
+                &context,
+                certificates,
+                blocks,
+                harness::actor_config::<StandardHarness>(PREFIX, provider, NZUsize!(1)),
+                Application::<B>::default(),
+                None,
+            )
+            .await;
+            let served = served_notarizations(&marshal, rounds).await;
+            assert_eq!(served, [false, true, true]);
+        });
+    }
+
+    /// A prune can follow a report in the same pass, before the report's block is flushed. A stop
+    /// before or after that flush leaves a store that delivers the block.
+    #[rstest]
+    fn test_standard_prune_after_buffered_block_survives_restart(
+        #[values(false, true)] flushed: bool,
+    ) {
+        const PREFIX: &str = "prune-blocks";
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        let ((provider, chain), checkpoint) =
+            runner.start_and_recover(move |mut context| async move {
+                let application = Application::<B>::default();
+                let node = GatedMarshal::start(&mut context, PREFIX, application, |_| ()).await;
+                node.flushes.unblock();
+                let chain = harness::finalized_chain::<StandardHarness, 16>(&node.schemes);
+                for (block, _) in &chain {
+                    node.buffer.insert(block.clone());
+                }
+                let mailbox = &node.marshal.mailbox;
+                let reach = |height| async move {
+                    while mailbox.get_processed().await
+                        != Some(Processed::Block(Height::new(height)))
+                    {
+                        reschedule().await;
+                    }
+                };
+                drive_pending_syncs(&node.archives, async {
+                    for (_, finalization) in &chain[..15] {
+                        node.report(finalization).await;
+                    }
+                    reach(15).await;
+                    settle(&context).await;
+                })
+                .await;
+
+                // Sections hold ten heights, so the prune also removes a section.
+                node.report(&chain[15].1).await;
+                mailbox.prune(Height::new(12));
+                settle(&context).await;
+                assert!(!node.archives.lock().is_empty());
+                if flushed {
+                    drive_pending_syncs(&node.archives, reach(16)).await;
+                }
+                (node.provider, chain)
+            });
+
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            let (certificates, blocks) =
+                <harness::Prunable as harness::Stores<StandardHarness>>::open(&context, PREFIX)
+                    .await;
+            let block = blocks.get(ArchiveID::Index(16)).await.unwrap();
+            let certificate = certificates.get(ArchiveID::Index(16)).await.unwrap();
+            assert_eq!([block.is_some(), certificate.is_some()], [flushed; 2]);
+            let buffer = harness::HeldBlocks::default();
+            buffer.insert(chain[15].0.clone());
+            let marshal = harness::start_actor::<StandardHarness, _, _, _>(
+                &context,
+                certificates,
+                blocks,
+                harness::actor_config::<StandardHarness>(PREFIX, provider, NZUsize!(1)),
+                Application::<B>::default(),
+                Some(buffer),
+            )
+            .await;
+
+            // Consensus reports its newest finalization again after a restart.
+            let mut mailbox = marshal.mailbox.clone();
+            StandardHarness::report_finalization(&mut mailbox, chain[15].1.clone()).await;
+            while mailbox.get_processed().await != Some(Processed::Block(Height::new(16))) {
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            assert!(mailbox.get_block(Height::new(9)).await.is_none());
+            assert!(mailbox.get_block(Height::new(13)).await.is_some());
+            assert!(mailbox.get_finalization(Height::new(16)).await.is_some());
+        });
+    }
+
+    /// Finalizations that wait together share one certificate flush per epoch, and marshal handles
+    /// none of them before every flush completes.
+    #[test_traced("WARN")]
+    fn test_standard_waiting_finalizations_share_a_flush_per_epoch() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Open both caches, and count the flushes that one report costs. The first report of
+            // an epoch also creates its files.
+            let node = GatedMarshal::start(
+                &mut context,
+                "shared-certificates",
+                Application::<B>::default(),
+                |_| (),
+            )
+            .await;
+            node.archives.unblock();
+            let flushes = &node.flushes;
+            let mut single = 0;
+            for (epoch, view) in [(0, 1), (1, 1), (1, 2)] {
+                let before = flushes.starts();
+                node.report_missing(epoch, view).await;
+                drive_pending_syncs(flushes, settle(&context)).await;
+                single = flushes.starts() - before;
+            }
+            let fetched = node.marshal.resolver.fetches().len();
+            assert_eq!(fetched, 3);
+
+            // Queue three reports of each epoch. The last one belongs to epoch 1.
+            let before = flushes.starts();
+            for view in 3..6 {
+                for epoch in 0..2 {
+                    node.report_missing(epoch, view).await;
+                }
+            }
+            while flushes.lock().len() < 2 * single {
+                reschedule().await;
+            }
+            assert_eq!(flushes.starts() - before, 2 * single);
+
+            // Handling a report fetches its block. One flush is not enough for any of them.
+            for remaining in (1..=2 * single).rev() {
+                assert_eq!(node.marshal.resolver.fetches().len(), fetched);
+                assert_eq!(flushes.lock().len(), remaining);
+                release_next_pending_syncs(flushes, 1);
+                settle(&context).await;
+            }
+            assert_eq!(node.marshal.resolver.fetches().len(), fetched + 6);
+        });
+    }
+
+    /// Notarizations that wait together share one flush. With one flush each, a pass over a slow
+    /// validator's mailbox would take longer the further it falls behind.
+    #[test_traced("WARN")]
+    fn test_standard_waiting_notarizations_share_a_flush() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Compare the cost of one report with that of five that wait together. The first
+            // report also creates the files.
+            let node = GatedMarshal::start(
+                &mut context,
+                "shared-notarizations",
+                Application::<B>::default(),
+                |_| (),
+            )
+            .await;
+            let chain = harness::finalized_chain::<StandardHarness, 7>(&node.schemes);
+            let mut costs = Vec::new();
+            for waiting in [&chain[..1], &chain[1..2], &chain[2..]] {
+                let before = node.flushes.starts();
+                for (_, finalization) in waiting {
+                    node.notarize(finalization).await;
+                }
+                drive_pending_syncs(&node.flushes, settle(&context)).await;
+                costs.push(node.flushes.starts() - before);
+            }
+            assert!(costs[1] > 0);
+            assert_eq!(costs[1], costs[2]);
+        });
+    }
+
+    /// A stale floor whose block is gone waits for no peer when a report ahead of it in the same
+    /// pass completes the stored blocks above it.
+    #[test_traced("WARN")]
+    fn test_standard_stale_floor_finds_repairs_of_waiting_reports() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Start above block 9 and verify blocks 11 and 12, so only the cache holds them.
+            const PREFIX: &str = "stale-floor-pass";
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let chain = harness::finalized_chain::<StandardHarness, 12>(&schemes);
+            let (certificates, blocks) =
+                <harness::Prunable as harness::Stores<StandardHarness>>::open(&context, PREFIX)
+                    .await;
+            let application = Application::<B>::default();
+            let marshal = harness::start_actor::<StandardHarness, _, _, _>(
+                &context,
+                certificates,
+                blocks,
+                Config {
+                    start: Start::Anchor(chain[9].0.clone()),
+                    ..harness::actor_config::<StandardHarness>(
+                        PREFIX,
+                        ConstantProvider::new(schemes[0].clone()),
+                        NZUsize!(1),
+                    )
+                },
+                application.clone(),
+                None,
+            )
+            .await;
+            let mut mailbox = marshal.mailbox.clone();
+            for (block, finalization) in &chain[10..] {
+                assert!(mailbox.verified(finalization.round(), block.clone()).await);
+            }
+
+            // Queue the report for block 12 ahead of a floor at block 9.
+            StandardHarness::report_finalization(&mut mailbox, chain[11].1.clone()).await;
+            mailbox.set_floor(chain[8].1.clone());
+            while !application.blocks().contains_key(&Height::new(12)) {
+                reschedule().await;
+            }
+        });
     }
 
     /// Verifies a block below a round that consensus then finalizes, and returns a `kind`
@@ -7121,8 +8012,8 @@ mod tests {
 
     /// A resolver that records each fetch invocation; other methods are no-ops.
     ///
-    /// `_keepalive` optionally retains a resolver-message sender so the
-    /// actor's corresponding receiver stays alive when nothing else owns it.
+    /// `sender` optionally retains the actor's handler so the actor's receiver
+    /// stays open when nothing else owns it.
     #[derive(Clone, Default)]
     struct RecordingResolver {
         fetches: Arc<Mutex<Vec<FetchRecord>>>,
@@ -7131,14 +8022,14 @@ mod tests {
         retains: Arc<Mutex<usize>>,
         auto_delivery: Arc<Mutex<Option<Bytes>>>,
         delivery_responses: Arc<Mutex<Vec<oneshot::Receiver<Outcome>>>>,
-        sender: Option<mailbox::Sender<handler::Message<D>>>,
+        sender: Option<handler::Handler<D>>,
     }
 
     impl RecordingResolver {
         fn holding(metrics: impl Metrics) -> (handler::Receiver<D>, Self) {
-            let (sender, receiver) = mailbox::new(metrics, NZUsize!(100));
+            let (receiver, sender) = handler::init(metrics, NZUsize!(100));
             (
-                handler::Receiver::new(receiver),
+                receiver,
                 Self {
                     fetches: Arc::new(Mutex::new(Vec::new())),
                     active_fetches: Arc::new(Mutex::new(Vec::new())),
@@ -11067,7 +11958,7 @@ mod tests {
                 buffered::Engine::new(context.child("broadcast"), broadcast_config);
             broadcast_engine.start(network_channel);
 
-            let (resolver_tx, resolver_rx) = mailbox::new(context.child("mailbox"), NZUsize!(100));
+            let (resolver_rx, resolver_tx) = handler::init(context.child("mailbox"), NZUsize!(100));
 
             let (actor, _mailbox, _) = Actor::init(
                 context.child("actor"),
@@ -11079,10 +11970,7 @@ mod tests {
             actor.start(
                 Application::<B>::default(),
                 buffer,
-                (
-                    handler::Receiver::new(resolver_rx),
-                    RecordingResolver::default(),
-                ),
+                (resolver_rx, RecordingResolver::default()),
             );
 
             // Inject a Finalized delivery with garbage payload. The provider has no verifier, so
@@ -12069,8 +12957,10 @@ mod tests {
             // pooled   start 1          -> finish 1 -> start 2
             let [first, second] = verified_pair(&mailbox, &schemes).await;
             StandardHarness::report_finalization(&mut mailbox, first).await;
+            let _ = mailbox.get_processed().await;
             if floor {
                 StandardHarness::report_finalization(&mut mailbox, second.clone()).await;
+                let _ = mailbox.get_processed().await;
             }
             let _ = mailbox.get_processed().await;
             assert_eq!(pending.starts(), if floor { 4 } else { 2 });
@@ -12191,6 +13081,7 @@ mod tests {
                 assert!(mailbox.verified(first.proposal.round, one).await);
                 StandardHarness::report_finalization(&mut mailbox, first).await;
                 assert!(mailbox.get_processed().await.is_some());
+                assert!(mailbox.get_processed().await.is_some());
             })
             .await;
             assert_eq!(finalized.lock().len(), 2);
@@ -12199,13 +13090,17 @@ mod tests {
             let report = StandardHarness::make_notarization(second.proposal, &schemes, QUORUM);
             let starts = pending.starts();
             StandardHarness::report_notarization(&mut mailbox, report.clone()).await;
-            assert!(mailbox.get_processed().await.is_some());
+            for _ in 0..2 {
+                assert!(mailbox.get_processed().await.is_some());
+            }
             assert_eq!(pending.starts(), starts + 2);
 
             // The duplicate covers the same certificate and starts the block writes.
             buffer.insert(block.inner().clone());
             StandardHarness::report_notarization(&mut mailbox, report).await;
-            assert!(mailbox.get_processed().await.is_some());
+            for _ in 0..2 {
+                assert!(mailbox.get_processed().await.is_some());
+            }
             assert_eq!(pending.starts(), starts + 4);
 
             // Interrupt the shared certificate or fail the block while the other write waits.
@@ -12279,9 +13174,10 @@ mod tests {
         });
     }
 
-    /// A floor interruption ends the actor even when a notarization supplied its block.
-    #[rstest]
-    fn test_interrupted_floor_abandons_notarization(#[values(true, false)] failed: bool) {
+    /// A floor interruption ends the actor even when a notarization supplied its block. The
+    /// notarization is still buffered then, and no flush of it starts.
+    #[test]
+    fn test_interrupted_floor_abandons_notarization() {
         deterministic::Runner::timed(Duration::from_secs(15)).start(|mut context| async move {
             // Request a floor whose block is missing.
             let buffer = RecordingBuffer::default();
@@ -12296,12 +13192,9 @@ mod tests {
             assert_eq!(processed, Some(Processed::Block(Height::zero())));
             assert_eq!(buffer.commitment_subscription_count(), 1);
 
-            // Only the notarization's lookup can supply the block. Its certificate
-            // sync starts before ingest waits on the floor archives.
+            // Only the notarization's lookup can supply the block, which then waits on the floor
+            // archives.
             let before = cache.starts();
-            if failed {
-                cache.arm_fail();
-            }
             cache.unblock();
             buffer.insert(block.inner().clone());
             let earliest_block_sync = context.current() + BLOCK_PACE;
@@ -12309,7 +13202,7 @@ mod tests {
             while finalized.starts() < 2 {
                 reschedule().await;
             }
-            assert_eq!(cache.starts(), before + 2);
+            assert_eq!(cache.starts(), before);
 
             // Interrupt the floor proof while the block write is still pending.
             drop(next_pending_sync(&finalized).release);
@@ -12332,7 +13225,9 @@ mod tests {
             let first = StandardHarness::make_notarization(first.proposal, &schemes, QUORUM);
             let before = pending.completions();
             StandardHarness::report_notarization(&mut mailbox, first.clone()).await;
-            let _ = mailbox.get_processed().await;
+            for _ in 0..2 {
+                let _ = mailbox.get_processed().await;
+            }
             release_next_pending_syncs(&pending, 2);
             while pending.completions() < before + 2 {
                 reschedule().await;
@@ -12352,7 +13247,9 @@ mod tests {
                 // A new view writes two data blobs before starting the marker.
                 let next = StandardHarness::make_notarization(second.proposal, &schemes, QUORUM);
                 StandardHarness::report_notarization(&mut mailbox, next).await;
-                let _ = mailbox.get_processed().await;
+                for _ in 0..2 {
+                    let _ = mailbox.get_processed().await;
+                }
                 assert_eq!(pending.lock().len(), 3);
                 let marker = pending.lock().pop().unwrap();
                 drop(marker.release);
