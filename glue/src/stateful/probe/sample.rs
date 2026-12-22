@@ -17,7 +17,10 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::Digest;
-use commonware_utils::{Array, Faults, N3f1};
+use commonware_utils::{
+    Array, N3f1,
+    ordered::{Quorum as _, Set},
+};
 use std::collections::BTreeMap;
 
 /// An `f + 1` sample of a committee's latest finalizations.
@@ -98,14 +101,14 @@ where
     }
 
     /// Selects the highest judgeable reply once `f + 1` replies are judgeable,
-    /// where `f` is derived from `committee_size`.
+    /// where `f` is derived from `committee`.
     ///
     /// Only replies for which `judgeable` returns `true` are counted or
     /// eligible. Returns the floor exactly once, when it is first selected, and
     /// `None` otherwise.
     pub(crate) fn select(
         &mut self,
-        committee_size: usize,
+        committee: &Set<N>,
         judgeable: impl Fn(&Finalization<S, D>) -> bool,
     ) -> Option<Finalization<S, D>> {
         if self.floor.is_some() {
@@ -128,7 +131,7 @@ where
                     (floor, count + 1)
                 });
         let floor = floor?;
-        if count < N3f1::max_faults(committee_size) as usize + 1 {
+        if count <= committee.max_faults::<N3f1>() as usize {
             return None;
         }
 

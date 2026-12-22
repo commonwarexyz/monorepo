@@ -36,7 +36,7 @@ fn where_clause_with(generics: &Generics, predicate: WherePredicate) -> WhereCla
         .expect("make_where_clause should create a where clause")
 }
 
-/// Derives byte-array conversion impls for a fixed-size type.
+/// Derives `FixedArray<SIZE>` and byte-array conversions for a fixed-size type.
 ///
 /// Generates:
 /// - `TryFrom<[u8; SIZE]>` and `TryFrom<&[u8; SIZE]>`, or `From<[u8; SIZE]>` and
@@ -110,6 +110,17 @@ pub fn fixed_array(input: TokenStream) -> TokenStream {
         parse_quote!(#name #ty_generics: #codec::EncodeFixed),
     );
 
+    // Infer the encoded width from the declared array, even through a type alias.
+    // The value itself may convert to arrays of several lengths.
+    let mut array_generics = input.generics.clone();
+    array_generics
+        .params
+        .push(parse_quote!(const __WIDTH: usize));
+    let bounds = &mut array_generics.make_where_clause().predicates;
+    bounds.push(parse_quote!(#bytes: #codec::FixedArray<__WIDTH>));
+    bounds.push(parse_quote!(Self: #codec::EncodeFixed + core::convert::Into<[u8; __WIDTH]>));
+    let (array_impl_generics, _, array_where) = array_generics.split_for_impl();
+
     let from_arrays = if infallible {
         quote! {
             impl #impl_generics core::convert::From<#bytes> for #name #ty_generics #decode_fixed_where {
@@ -147,6 +158,8 @@ pub fn fixed_array(input: TokenStream) -> TokenStream {
 
     let expanded = quote! {
         #from_arrays
+
+        impl #array_impl_generics #codec::FixedArray<__WIDTH> for #name #ty_generics #array_where {}
 
         impl #impl_generics core::convert::TryFrom<&[u8]> for #name #ty_generics #decode_fixed_where {
             type Error = #codec::Error;

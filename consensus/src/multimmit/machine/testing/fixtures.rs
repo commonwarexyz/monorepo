@@ -34,7 +34,7 @@ use {
         },
         types::ViewDelta,
     },
-    commonware_utils::{Faults as _, N5f1, NZUsize},
+    commonware_utils::{Faults as _, N5f1, NZU32, NZUsize},
     core::time::Duration,
 };
 
@@ -301,7 +301,7 @@ pub(crate) fn attestation(signer: u32) -> Attestation<FnDsa> {
 /// Fabricates a signature for a DA vote or nullification.
 pub(crate) fn role_attestation<R>(signer: u32) -> certificate::Attestation<R>
 where
-    R: certificate::Scheme<
+    R: certificate::Attester<
             Signature = commonware_cryptography_fn_dsa::Signature<
                 commonware_cryptography_fn_dsa::FnDsa512,
             >,
@@ -487,6 +487,7 @@ pub(crate) const TEST_RESOURCES: ResourceLimits = ResourceLimits::new(
 /// overflow paths that derivation avoids, so here the window follows from the bounds.
 #[cfg(test)]
 pub(crate) fn retention_for(resources: ResourceLimits, participants: usize) -> ViewDelta {
+    let participants = NZU32!(participants.try_into().unwrap());
     let live = u64::from(N5f1::quorum(participants)) + 3;
     let cache = (resources.max_cached_artifacts() as u64).saturating_sub(live);
     let forwarding = (resources.max_forwarded_certificates() as u64 / 2).saturating_sub(1);

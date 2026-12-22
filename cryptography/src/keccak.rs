@@ -1,7 +1,7 @@
 //! RustCrypto SHA3-256 and Keccak-256 use distinct digest suffixes and SHAKE256 for noise.
 
 use crate::{
-    Hasher, Secret,
+    Hasher, Secret, SecretHasher,
     keccak256::{Digest as KeccakDigest, Keccak256},
     sha3_256::{Digest as Sha3Digest, Sha3_256},
     transcript,
@@ -84,12 +84,14 @@ macro_rules! impl_variant {
             }
         }
 
-        impl transcript::Hasher for $hasher {
-            fn snapshot(&self) -> [u8; 32] {
+        impl SecretHasher for $hasher {
+            fn snapshot(&self) -> Self::Digest {
                 let state = WipeOnDrop(&mut self.0.clone());
-                state.0.finalize_reset().into()
+                $digest(state.0.finalize_reset().into())
             }
+        }
 
+        impl transcript::Hasher for $hasher {
             fn noise(
                 tag: u8,
                 parent: &[u8; 32],
