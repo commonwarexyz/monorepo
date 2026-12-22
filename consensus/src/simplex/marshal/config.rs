@@ -111,7 +111,22 @@ where
     /// ```
     pub view_retention: ViewDelta,
 
-    /// Prunable archive partition prefix.
+    /// Number of views in each section of the round cache, which marshal prunes in whole sections.
+    /// Blocks cached by height use the same number of heights.
+    ///
+    /// On restart, consensus reports every certificate in its oldest journal section again, and
+    /// marshal stores again those whose cache section it had pruned. A multiple of
+    /// [`views_per_section`](crate::simplex::config::Config::views_per_section) avoids most of
+    /// these writes.
+    ///
+    /// ```text
+    /// consensus section of 1,024    | all reported again            |
+    /// cache sections of 16          | pruned, written again  | kept |
+    /// cache section of 1,024        | kept, nothing to write        |
+    /// ```
+    ///
+    /// Keep this value fixed for the life of a [partition prefix](Self::partition_prefix). Startup
+    /// panics if a stored item maps to a different section.
     pub prunable_items_per_section: NonZeroU64,
 
     /// The page cache to use for the freezer journal.

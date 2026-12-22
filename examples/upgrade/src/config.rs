@@ -114,7 +114,7 @@ pub const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(16);
 /// Size of the buffers that journals read and write through.
 pub const IO_BUFFER_SIZE: NonZeroUsize = NZUsize!(2048);
 
-/// Views per voter journal section.
+/// Views per voter journal section and per section of the marshal round caches.
 pub const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(1024);
 
 /// Finalized blocks and certificates per archive section.
