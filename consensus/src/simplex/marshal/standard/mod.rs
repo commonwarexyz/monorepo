@@ -155,7 +155,6 @@ mod tests {
     };
     use commonware_storage::{
         archive::{Archive as _, Identifier as ArchiveID, immutable, prunable},
-        metadata::{self, Metadata},
         translator::EightCap,
     };
     use commonware_utils::{
@@ -2188,8 +2187,7 @@ mod tests {
     /// reported again    skipped   skipped   stored   stored
     /// ```
     ///
-    /// A prune within the first section, or of an epoch that is not open, deletes nothing. The
-    /// recorded floor stays readable as the pair of epochs older releases store.
+    /// A prune within the first section, or of an epoch that is not open, deletes nothing.
     #[rstest]
     #[case::sections_deleted(None, &[25, 12], Some(20), &[20, 24, 25])]
     #[case::first_section_kept(None, &[9], None, &[5, 19, 20, 24, 25])]
@@ -2215,10 +2213,10 @@ mod tests {
 
         // Prune a cache that holds a notarization in its first and last sections.
         let runner = deterministic::Runner::timed(Duration::from_secs(10));
-        let (schemes, checkpoint) = runner.start_and_recover(|mut context| async move {
+        let ((schemes, recorded), checkpoint) = runner.start_and_recover(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let mut cache = init_seed_cache(context.child("cache"), PREFIX).await;
+            let mut cache = init_seed_cache(context, PREFIX).await;
             if let Some(view) = before_open {
                 cache = cache
                     .prune_by_view(Round::new(epoch, View::new(view)))
@@ -2238,32 +2236,16 @@ mod tests {
                     .prune_by_view(Round::new(epoch, View::new(view)))
                     .await;
             }
-            drop(cache);
-
-            // Read the store with the value type of older releases.
-            let metadata: Metadata<_, u8, (Epoch, Epoch)> = Metadata::init(
-                context.child("metadata"),
-                metadata::Config {
-                    partition: format!("{PREFIX}-cache-metadata"),
-                    codec_config: ((), ()),
-                },
-            )
-            .await
-            .expect("older releases must open the metadata");
-            assert_eq!(metadata.get(&0), Some(&(epoch, epoch)));
-            assert_eq!(
-                metadata.get(&1),
-                floor.map(|view| (epoch, Epoch::new(view))).as_ref()
-            );
-            schemes
+            let recorded = cache.view_floor();
+            assert_eq!(recorded, floor.map(|view| Round::new(epoch, View::new(view))));
+            (schemes, recorded)
         });
 
         // Report every view again, and one from the next epoch.
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            let mut cache = init_seed_cache(context, PREFIX)
-                .await
-                .load_persisted_epochs()
-                .await;
+            let mut cache = init_seed_cache(context, PREFIX).await;
+            cache.restore_view_floor(recorded);
+            cache = cache.load_persisted_epochs().await;
             let next = Round::new(epoch.next(), View::new(5));
             let rounds = VIEWS.map(|view| Round::new(epoch, View::new(view)));
             for round in rounds.into_iter().chain([next]) {
@@ -2283,7 +2265,7 @@ mod tests {
         });
     }
 
-    /// Undeleted views stay hidden after a crash. Their removal must succeed before teardown.
+    /// Undeleted views can return after a crash. Their removal must succeed before teardown.
     #[rstest]
     #[case::removed(false)]
     #[case::failed(true)]
@@ -2308,7 +2290,7 @@ mod tests {
             });
 
         deterministic::Runner::from(checkpoint).start(move |context| async move {
-            // Opening the epoch hides the old block and starts its deletion again.
+            // The old block returns on replay. Applying the same floor hides it again.
             let faults = context.storage();
             let (recorded, calls) = RecordingContext::new(context);
             let (storage, deletes) = DeferredRemoveContext::new(recorded);
@@ -2316,6 +2298,8 @@ mod tests {
                 .await
                 .load_persisted_epochs()
                 .await;
+            assert!(cache.find_block_matching(digest, |_| true).await.is_some());
+            let cache = cache.prune_by_view(floor).await;
             assert!(cache.find_block_matching(digest, |_| true).await.is_none());
             assert_eq!(deletes.len(), 1);
 

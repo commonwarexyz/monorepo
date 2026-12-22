@@ -221,7 +221,7 @@ where
             value_write_buffer: config.value_write_buffer,
             key_page_cache: config.page_cache.clone(),
         };
-        let cache = cache::Manager::init(
+        let mut cache = cache::Manager::init(
             context.child("cache"),
             prunable_config,
             config.block_codec_config.clone(),
@@ -234,6 +234,7 @@ where
             format!("{}-application-metadata", config.partition_prefix);
         let mut stream =
             Stream::new(context.child("stream"), &application_metadata_partition).await;
+        cache.restore_view_floor(stream.view_floor());
         let mut last_processed_height = stream.processed_height();
 
         // Finish or clear any local anchor write interrupted before stream metadata synced.
@@ -3170,6 +3171,9 @@ where
         if let Some(previous) = self.floor.witness(round) {
             let retained = retained_from(&self.epocher, previous, self.view_retention);
             self.cache = self.cache.prune_by_view(retained).await;
+
+            // The caller syncs the stream for the round floor, which also covers this.
+            self.stream.set_view_floor(self.cache.view_floor());
         }
 
         // The round floor covers the witnessed round, which retires round-bound requests at or
