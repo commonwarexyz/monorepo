@@ -2947,6 +2947,7 @@ dependencies = [
 name = "commonware-stream-wots-c"
 version = "2026.11.0"
 dependencies = [
+ "arbitrary",
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",

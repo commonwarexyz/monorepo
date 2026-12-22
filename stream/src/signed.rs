@@ -1,264 +1,433 @@
-//! Run SAKE/CUPS and another signed protocol on one listener.
+//! Run encrypted and signed records over a single [SAKE](crate::sake) handshake.
 //!
-//! A [Registry] keeps the node's name as its credentials and record protocol change.
-//! Each peer set supplies one [entry](crate::Entry). Two peers can keep using SAKE
-//! while other links move to the new protocol.
+//! A [Registry] serves CUPS and a [Records] implementation under one name. Each
+//! peer set fixes the entry and credentials before dialing. A named entry binds
+//! its scheme byte and both peer names to SAKE's two identity signatures.
 //!
 //! ```text
-//!   first frame                                   handshake       records
-//!   name                                       -> SAKE V0 or V1 -> CUPS
-//!   name | scheme | dialer hash | listener hash -> SAKE V2       -> CUPS
-//!                                              -> Protocol      -> signed records
+//!   entry       SAKE exchange                    records
+//!   keyed       V0 or V1   KEM  -> secret        CUPS
+//!   named       V2         KEM  -> secret        CUPS
+//!   signed      V2         keys -> session       signed plaintext
 //! ```
 //!
-//! For a named entry, the scheme byte selects the protocol before the signed offer
-//! arrives. Both sides commit the scheme and names to the handshake and authenticate
-//! the keys assigned by the peer set. The prelude alone never authenticates a peer.
-//!
-//! Assign a different byte to every configuration, including the record version,
-//! transcript hasher and signature parameters. A key rotation keeps the same byte.
+//! [Signed] runs the same signing exchange alone at SAKE V1. Both peers then go
+//! by their identity keys. The message limit is local to the record layer.
 
-use crate::{
-    Admission, Receiver, SakeCups, SakeCupsSuite, Sender, Upgrader, cups,
-    prelude::{Claim, key_hash, recv_claim, send_claim},
-    sake,
-};
-use commonware_codec::{CodecFixedShared, Encode};
+use crate::{Admission, Entry as _, Receiver, SakeCups, Sender, Upgrader, cups, sake};
+use commonware_codec::CodecFixedShared;
 use commonware_cryptography::{
-    Cipher, Kem, PublicKey, handshake,
-    transcript::{Hasher, Summary, Transcript},
+    Blake3, Cipher, Kem, PublicKey, Signer,
+    handshake::sake::signing::{Keys, Session, Signing},
+    transcript::Hasher,
 };
 use commonware_macros::boxed;
-use commonware_runtime::{Clock, IoBuf, IoBufs, Sink, Stream};
+use commonware_runtime::{Clock, IoBufs, Sink, Stream};
 use rand_core::CryptoRng;
-use std::{future::Future, marker::PhantomData, sync::Arc};
+use std::{future::Future, marker::PhantomData, time::Duration};
 
-/// The entry and ordered peer names that both sides of a signed handshake authenticate.
-#[derive(Clone)]
-pub struct Binding {
-    scheme: u8,
-    dialer: IoBuf,
-    listener: IoBuf,
+/// The local role determines which direction each record key protects.
+#[derive(Clone, Copy, Debug)]
+pub enum Role {
+    /// Initiated the connection.
+    Dialer,
+    /// Accepted the connection.
+    Listener,
 }
 
-impl Binding {
-    fn new<N: Encode>(scheme: u8, dialer: &N, listener: &N) -> Self {
+/// Ordered, signed plaintext records using the keys authenticated by SAKE.
+pub trait Records: Keys + Sized {
+    /// Largest plaintext message size in bytes.
+    const MAX_SIZE: u32;
+    /// Signs messages in the local sending direction.
+    type Sender<O: Sink>: Sender;
+    /// Verifies messages in the opposite direction.
+    type Receiver<I: Stream>: Receiver;
+
+    /// Bind the sending and receiving directions to separate domains of this session.
+    /// Both halves must enforce the local message limit.
+    fn split<I: Stream, O: Sink>(
+        session: Session<Self>,
+        role: Role,
+        stream: I,
+        sink: O,
+        max_message_size: u32,
+    ) -> (Self::Sender<O>, Self::Receiver<I>);
+}
+
+impl<R: Keys> From<Session<R>> for sake::Material {
+    fn from(session: Session<R>) -> Self {
+        Self::Signed(Box::new(session))
+    }
+}
+
+impl sake::Material {
+    fn signed<R: Keys>(self) -> Result<Session<R>, sake::Error> {
+        let Self::Signed(keys) = self else {
+            return Err(sake::Error::Unsupported);
+        };
+        keys.downcast::<Session<R>>()
+            .map(|keys| *keys)
+            .map_err(|_| sake::Error::Unsupported)
+    }
+}
+
+/// Clock tolerance for a standalone [Signed] connection.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// SAKE accepts timestamps in `[now - bound, now + bound)`.
+    pub synchrony_bound: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
         Self {
-            scheme,
-            dialer: dialer.encode().into(),
-            listener: listener.encode().into(),
+            synchrony_bound: Duration::from_secs(60),
         }
-    }
-
-    /// Commit the same fields in the same order as SAKE V2, before signing either offer.
-    pub fn commit(&self, transcript: &mut Transcript<impl Hasher>) {
-        handshake::commit_names(
-            transcript,
-            self.scheme,
-            self.dialer.as_ref(),
-            self.listener.as_ref(),
-        );
     }
 }
 
-/// A signed stream that authenticates a public key at each end of the connection.
+/// A standalone signed stream. SAKE V1 uses each identity key as its peer name.
 ///
-/// The upgrader's name is its signing key. The registry checks admission under
-/// the stable peer name and gives the upgrader the corresponding key.
-pub trait Protocol: Upgrader<Name: PublicKey, Suite = ()> {
-    /// Hasher for the handshake transcript and the key hashes in the prelude.
-    type Hasher: Hasher;
-
-    /// Bind this connection to the selected entry and both names. Both roles must
-    /// call [Binding::commit] before signing or verifying the first offer.
-    fn bind(self, binding: Binding) -> Self;
-}
-
-/// One peer's credentials for an entry in the registry.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Suite<P> {
-    /// The handshake and record version of a SAKE/CUPS connection.
-    Cups(SakeCupsSuite),
-    /// A signed protocol and the identity key the peer must hold.
-    Signed {
-        /// Scheme byte of this entry.
-        scheme: u8,
-        /// The peer's signing key.
-        key: P,
-    },
-}
-
-impl<P> Suite<P> {
-    /// The scheme byte, absent for SAKE V0 and V1.
-    pub const fn scheme(&self) -> Option<u8> {
-        match self {
-            Self::Cups(suite) => suite.handshake().scheme(),
-            Self::Signed { scheme, .. } => Some(*scheme),
-        }
-    }
-
-    /// Extract the local suite paired with a SAKE/CUPS peer.
-    fn into_cups(self) -> SakeCupsSuite {
-        match self {
-            Self::Cups(suite) => suite,
-            _ => panic!("own suite does not pair with the suite of the peer"),
-        }
-    }
-
-    /// Extract the local key paired with a peer under `scheme`.
-    fn into_key(self, scheme: u8) -> P {
-        match self {
-            Self::Signed { scheme: own, key } if own == scheme => key,
-            _ => panic!("own suite does not pair with the suite of the peer"),
-        }
-    }
-}
-
-/// An entry for a SAKE handshake followed by CUPS records.
-#[derive(Clone, Debug)]
-pub struct CupsEntry<E, P> {
-    inner: cups::Entry<E>,
-    marker: PhantomData<fn(P) -> P>,
-}
-
-impl<E: crate::Entry<Suite = sake::Suite>, P: PublicKey> crate::Entry for CupsEntry<E, P> {
-    type Suite = Suite<P>;
-    type Key = E::Key;
-
-    fn suite(&self, key: &Self::Key) -> Self::Suite {
-        Suite::Cups(self.inner.suite(key))
-    }
-}
-
-/// An entry for a [Protocol] whose peers authenticate with keys of type `P`.
-#[derive(Clone, Debug)]
-pub struct SignedEntry<P> {
-    scheme: u8,
-    marker: PhantomData<fn(P) -> P>,
-}
-
-impl<P: PublicKey> crate::Entry for SignedEntry<P> {
-    type Suite = Suite<P>;
-    type Key = P;
-
-    fn suite(&self, key: &P) -> Self::Suite {
-        Suite::Signed {
-            scheme: self.scheme,
-            key: key.clone(),
-        }
-    }
-}
-
-/// One node's SAKE/CUPS configurations and signing keys for a second protocol.
+/// The registered record type cannot change by coercion.
 ///
-/// Install the registry before activating the new entry. Keep the old peer sets
-/// while peers still need to connect under their old keys. A peer running SAKE
-/// alone sees the ordinary SAKE wire format.
-///
-/// # Panics
-///
-/// A dialer or bouncer must supply only pairs accepted by [Upgrader::pairs].
-/// Both roles require a message limit at most [Upgrader::MAX_SIZE].
-pub struct Registry<N, C, U> {
-    cups: SakeCups<N, C>,
-    scheme: u8,
-    signers: Arc<Vec<(Summary, U)>>,
+/// ```compile_fail
+/// use commonware_cryptography::Signer;
+/// use commonware_stream::signed::Signed;
+/// fn retag<S: Signer>(stream: Signed<S, fn(&())>) -> Signed<S, fn(&'static ())> {
+///     stream
+/// }
+/// ```
+pub struct Signed<S: Signer, R, H = Blake3> {
+    handshake: sake::Sake<S::PublicKey>,
+    entry: sake::Keyed<S::PublicKey, Signing<R>, H>,
 }
 
-impl<N: Clone, C, U> Clone for Registry<N, C, U> {
+impl<S: Signer, R, H> Clone for Signed<S, R, H> {
     fn clone(&self) -> Self {
         Self {
-            cups: self.cups.clone(),
-            scheme: self.scheme,
-            signers: self.signers.clone(),
+            handshake: self.handshake.clone(),
+            entry: self.entry.clone(),
         }
     }
 }
 
-impl<N: CodecFixedShared + Clone + 'static, C: Cipher, U: Protocol> Registry<N, C, U> {
-    /// Use the name of `cups` for both protocols. Reserve `scheme` for `signed` on every node.
-    pub fn new(cups: SakeCups<N, C>, scheme: u8, signed: U) -> Self {
-        let hash = key_hash::<U::Hasher>(&signed.name().encode());
+impl<S: Signer, R: Records, H: Hasher> Signed<S, R, H> {
+    /// Register one identity and the signing keys for its records.
+    pub fn new(signer: S, config: Config) -> Self {
+        let mut identity = sake::Identity::new(signer.public_key());
+        identity.insert::<H, _>(signer, Signing::<R>::default());
+        let bound = config.synchrony_bound;
+        let handshake = sake::Sake::new(identity, bound, bound);
+        let entry = handshake.keyed_entry(sake::KeyedVersion::V1);
+        Self { handshake, entry }
+    }
+}
+
+impl<S: Signer, R: Records, H: Hasher> Upgrader for Signed<S, R, H> {
+    const MAX_SIZE: u32 = R::MAX_SIZE;
+    type Name = S::PublicKey;
+    type Suite = ();
+    type Error = sake::Error;
+    type Sender<I: Stream, O: Sink> = R::Sender<O>;
+    type Receiver<I: Stream, O: Sink> = R::Receiver<I>;
+
+    fn name(&self) -> Self::Name {
+        self.handshake.identity().name().clone()
+    }
+
+    fn pairs(_: &(), _: &()) -> bool {
+        true
+    }
+
+    async fn dial<E, I, O>(
+        self,
+        context: E,
+        namespace: &[u8],
+        max_message_size: u32,
+        peer: Self::Name,
+        (): (),
+        _own: Option<()>,
+        mut stream: I,
+        mut sink: O,
+    ) -> Result<((), Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+    where
+        E: Clock + CryptoRng,
+        I: Stream,
+        O: Sink,
+    {
+        assert!(
+            max_message_size <= Self::MAX_SIZE,
+            "maximum message size exceeds stream limit"
+        );
+        let (_, material) = self
+            .handshake
+            .connect(
+                context,
+                namespace,
+                peer,
+                self.entry.suite(&()),
+                None,
+                &mut stream,
+                &mut sink,
+            )
+            .await?;
+        let (tx, rx) = R::split(
+            material.signed()?,
+            Role::Dialer,
+            stream,
+            sink,
+            max_message_size,
+        );
+        Ok(((), tx, rx))
+    }
+
+    async fn listen<E, I, O, B, F>(
+        self,
+        context: E,
+        namespace: &[u8],
+        max_message_size: u32,
+        bouncer: B,
+        mut stream: I,
+        mut sink: O,
+    ) -> Result<(Self::Name, (), (), Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+    where
+        E: Clock + CryptoRng,
+        I: Stream,
+        O: Sink,
+        B: FnOnce(Self::Name) -> F + Send,
+        F: Future<Output = Admission<()>> + Send,
+    {
+        assert!(
+            max_message_size <= Self::MAX_SIZE,
+            "maximum message size exceeds stream limit"
+        );
+        let admit = |peer| async move {
+            if bouncer(peer).await.pairs.is_empty() {
+                Admission::new(Vec::new())
+            } else {
+                Admission::from(vec![(self.entry.suite(&()), ())])
+            }
+        };
+        let (peer, _, (), _, material) = self
+            .handshake
+            .accept(context, namespace, admit, &mut stream, &mut sink)
+            .await?;
+        let (tx, rx) = R::split(
+            material.signed()?,
+            Role::Listener,
+            stream,
+            sink,
+            max_message_size,
+        );
+        Ok((peer, (), (), tx, rx))
+    }
+}
+
+/// A peer's SAKE credential and the record protocol fixed by its entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suite {
+    handshake: sake::Suite,
+    cups: Option<cups::Version>,
+}
+
+impl Suite {
+    /// The scheme byte sent in a V2 claim, absent for keyed CUPS entries.
+    pub const fn scheme(&self) -> Option<u8> {
+        self.handshake.scheme()
+    }
+
+    // A suite may come from a different node's registry.
+    fn matches_registry(&self, signed: u8) -> bool {
+        match self.cups {
+            Some(_) => self.scheme() != Some(signed),
+            None => self.scheme() == Some(signed),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Suite {
+    /// Build the expected suite of a CUPS entry without a local signer.
+    pub fn cups(suite: crate::SakeCupsSuite) -> Self {
         Self {
-            cups,
-            scheme,
-            signers: Arc::new(vec![(hash, signed)]),
+            handshake: suite.handshake().clone(),
+            cups: Some(suite.version()),
         }
     }
 
-    /// Add a key for the signed entry. A dial with no own suite uses the last key added.
+    /// Build the expected suite of a signed entry without a local signer.
+    pub fn signed<R: Records, H: Hasher>(key: impl PublicKey, scheme: u8) -> Self {
+        Self {
+            handshake: sake::Suite::named::<_, _, H>(key, Signing::<R>::default(), scheme),
+            cups: None,
+        }
+    }
+}
+
+/// A typed SAKE entry with a fixed record protocol.
+#[derive(Clone, Debug)]
+pub struct Entry<E> {
+    handshake: E,
+    cups: Option<cups::Version>,
+}
+
+impl<E: crate::Entry<Suite = sake::Suite>> crate::Entry for Entry<E> {
+    type Suite = Suite;
+    type Key = E::Key;
+
+    fn suite(&self, key: &E::Key) -> Suite {
+        Suite {
+            handshake: self.handshake.suite(key),
+            cups: self.cups,
+        }
+    }
+}
+
+/// One SAKE identity serving CUPS and a named entry for signed records.
+/// `P` and `H` are the signed entry's identity key and transcript hasher.
+///
+/// The signing entry must retain the types checked when the key was registered.
+///
+/// ```compile_fail
+/// use commonware_stream::signed::Registry;
+/// fn retag<N, C, P>(net: Registry<N, C, fn(&()), P>) -> Registry<N, C, fn(&'static ()), P> {
+///     net
+/// }
+/// ```
+pub struct Registry<N, C, R, P, H = Blake3> {
+    handshake: sake::Sake<N>,
+    signed: sake::Named<P, Signing<R>, H>,
+    cipher: PhantomData<fn() -> C>,
+}
+
+impl<N: Clone, C, R, P, H> Clone for Registry<N, C, R, P, H> {
+    fn clone(&self) -> Self {
+        Self {
+            handshake: self.handshake.clone(),
+            signed: self.signed.clone(),
+            cipher: PhantomData,
+        }
+    }
+}
+
+impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records, P: PublicKey, H: Hasher>
+    Registry<N, C, R, P, H>
+{
+    /// Add a signing credential to the local SAKE identity.
+    /// Reserve `scheme` for signed records. All entries share the same clock policy.
+    pub fn new(
+        mut handshake: sake::Sake<N>,
+        scheme: u8,
+        signer: impl Signer<PublicKey = P>,
+    ) -> Self {
+        handshake
+            .identity
+            .insert::<H, _>(signer, Signing::<R>::default());
+        let signed = handshake.named_entry(scheme);
+        Self {
+            handshake,
+            signed,
+            cipher: PhantomData,
+        }
+    }
+
+    /// Add another signing key for rotation. The last one is the default for dialing.
     ///
     /// # Panics
     ///
-    /// Panics if the signed entry already holds this key.
-    pub fn with(mut self, signed: U) -> Self {
-        let hash = key_hash::<U::Hasher>(&signed.name().encode());
-        assert!(
-            !self.signers.iter().any(|(held, _)| *held == hash),
-            "duplicate signing key"
-        );
-        Arc::make_mut(&mut self.signers).push((hash, signed));
+    /// Panics if the signing key is already registered.
+    pub fn with(mut self, signer: impl Signer<PublicKey = P>) -> Self {
+        self.handshake
+            .identity
+            .insert::<H, _>(signer, Signing::<R>::default());
         self
     }
 
-    /// Create a keyed SAKE entry.
+    /// Create a CUPS entry in which peer names encode the identity keys.
     ///
     /// # Panics
     ///
-    /// Panics if the signer required by [SakeCups::keyed] is missing.
-    pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
+    /// Panics unless the local name encodes a key held for this entry.
+    pub fn keyed<Q: PublicKey, K: Kem, T: Hasher>(
         &self,
         kem: K,
         version: sake::KeyedVersion,
         cups: cups::Version,
-    ) -> CupsEntry<sake::Keyed<P, K, H>, U::Name> {
-        CupsEntry {
-            inner: self.cups.keyed(kem, version, cups),
-            marker: PhantomData,
+    ) -> Entry<sake::Keyed<Q, K, T>> {
+        Entry {
+            handshake: self.handshake.keyed(kem, version),
+            cups: Some(cups),
         }
     }
 
-    /// Create a named SAKE entry. Each entry must have its own scheme byte.
+    /// Create a CUPS entry with a scheme byte distinct from the signed entry.
     ///
     /// # Panics
     ///
-    /// Panics if `scheme` selects the signed entry or the signer required by
-    /// [SakeCups::named] is missing.
-    pub fn named<P: PublicKey, K: Kem, H: Hasher>(
+    /// Panics if the scheme byte is reserved for signed records or the identity lacks a signer.
+    pub fn named<Q: PublicKey, K: Kem, T: Hasher>(
         &self,
         kem: K,
         scheme: u8,
         cups: cups::Version,
-    ) -> CupsEntry<sake::Named<P, K, H>, U::Name> {
+    ) -> Entry<sake::Named<Q, K, T>> {
         assert_ne!(
-            scheme, self.scheme,
+            scheme, self.signed.scheme,
             "scheme byte reserved for the signed entry"
         );
-        CupsEntry {
-            inner: self.cups.named(kem, scheme, cups),
-            marker: PhantomData,
+        Entry {
+            handshake: self.handshake.named(kem, scheme),
+            cups: Some(cups),
         }
     }
 
-    /// The signed entry. Each peer set supplies one public key per name.
-    pub const fn signed(&self) -> SignedEntry<U::Name> {
-        SignedEntry {
-            scheme: self.scheme,
-            marker: PhantomData,
+    /// Create the signed entry with SAKE V2 and the registered scheme byte.
+    pub fn signed(&self) -> Entry<sake::Named<P, Signing<R>, H>> {
+        Entry {
+            handshake: self.signed.clone(),
+            cups: None,
         }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn split<I: Stream, O: Sink>(
+        material: sake::Material,
+        cups: Option<cups::Version>,
+        role: Role,
+        stream: I,
+        sink: O,
+        limit: u32,
+    ) -> Result<
+        (
+            Half<cups::Sender<C, O>, R::Sender<O>>,
+            Half<cups::Receiver<C, I>, R::Receiver<I>>,
+        ),
+        sake::Error,
+    > {
+        if let Some(version) = cups {
+            let secret = material.secret()?;
+            let (l2d, d2l) = SakeCups::<N, C>::ciphers(secret, version);
+            let (send, recv) = match role {
+                Role::Dialer => (d2l, l2d),
+                Role::Listener => (l2d, d2l),
+            };
+            let (tx, rx) = SakeCups::<N, C>::split(version, send, recv, stream, sink, limit);
+            return Ok((Half::Cups(tx), Half::Cups(rx)));
+        }
+
+        let (tx, rx) = R::split(material.signed()?, role, stream, sink, limit);
+        Ok((Half::Signed(Box::new(tx)), Half::Signed(Box::new(rx))))
     }
 }
 
-/// A handshake or record error from the selected protocol.
+/// A record error from the selected protocol.
 #[derive(Debug, thiserror::Error)]
 pub enum Error<E> {
-    /// The opening frame, admission check or SAKE exchange failed.
-    #[error(transparent)]
-    Handshake(#[from] sake::Error),
     /// A CUPS record failed.
     #[error(transparent)]
     Cups(#[from] cups::Error),
-    /// The other protocol failed during its handshake or a record exchange.
+    /// A signed record failed.
     #[error(transparent)]
     Signed(E),
 }
@@ -305,29 +474,26 @@ impl<A: Receiver<Error = cups::Error>, B: Receiver> Receiver for Half<A, B> {
     }
 }
 
-impl<N: CodecFixedShared + Clone + 'static, C: Cipher, U: Protocol> Upgrader for Registry<N, C, U> {
-    const MAX_SIZE: u32 = if SakeCups::<N, C>::MAX_SIZE < U::MAX_SIZE {
+impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records, P: PublicKey, H: Hasher> Upgrader
+    for Registry<N, C, R, P, H>
+{
+    const MAX_SIZE: u32 = if SakeCups::<N, C>::MAX_SIZE < R::MAX_SIZE {
         SakeCups::<N, C>::MAX_SIZE
     } else {
-        U::MAX_SIZE
+        R::MAX_SIZE
     };
-
     type Name = N;
-    type Suite = Suite<U::Name>;
-    type Error = Error<U::Error>;
-    type Sender<I: Stream, O: Sink> = Half<cups::Sender<C, O>, U::Sender<I, O>>;
-    type Receiver<I: Stream, O: Sink> = Half<cups::Receiver<C, I>, U::Receiver<I, O>>;
+    type Suite = Suite;
+    type Error = sake::Error;
+    type Sender<I: Stream, O: Sink> = Half<cups::Sender<C, O>, R::Sender<O>>;
+    type Receiver<I: Stream, O: Sink> = Half<cups::Receiver<C, I>, R::Receiver<I>>;
 
     fn name(&self) -> N {
-        self.cups.name()
+        self.handshake.identity().name().clone()
     }
 
-    fn pairs(own: &Self::Suite, peer: &Self::Suite) -> bool {
-        match (own, peer) {
-            (Suite::Cups(own), Suite::Cups(peer)) => SakeCups::<N, C>::pairs(own, peer),
-            (Suite::Signed { scheme: a, .. }, Suite::Signed { scheme: b, .. }) => a == b,
-            _ => false,
-        }
+    fn pairs(own: &Suite, peer: &Suite) -> bool {
+        own.cups == peer.cups && own.handshake.pairs(&peer.handshake)
     }
 
     #[boxed]
@@ -337,84 +503,45 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, U: Protocol> Upgrader for
         namespace: &[u8],
         max_message_size: u32,
         peer: N,
-        suite: Self::Suite,
-        own: Option<Self::Suite>,
-        stream: I,
+        suite: Suite,
+        own: Option<Suite>,
+        mut stream: I,
         mut sink: O,
-    ) -> Result<(Self::Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+    ) -> Result<(Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
     {
-        // The network must be able to send the same payload on either protocol.
+        // Check the record selection before SAKE writes a claim.
         assert!(
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
+        assert!(
+            own.as_ref().is_none_or(|own| Self::pairs(own, &suite)),
+            "own suite does not pair with the suite of the peer"
+        );
+        if !suite.matches_registry(self.signed.scheme) {
+            return Err(sake::Error::Unsupported);
+        }
 
-        // SAKE writes its own prelude, including on a connection to a SAKE-only listener.
-        let (key, local) = match suite {
-            Suite::Cups(remote) if remote.handshake().scheme() != Some(self.scheme) => {
-                let (own, tx, rx) = self
-                    .cups
-                    .dial(
-                        context,
-                        namespace,
-                        max_message_size,
-                        peer,
-                        remote,
-                        own.map(Suite::into_cups),
-                        stream,
-                        sink,
-                    )
-                    .await?;
-                return Ok((Suite::Cups(own), Half::Cups(tx), Half::Cups(rx)));
-            }
-            Suite::Signed { scheme, key } if scheme == self.scheme => {
-                (key, own.map(|s| s.into_key(scheme)))
-            }
-            _ => return Err(sake::Error::Unsupported.into()),
-        };
-
-        // Match an explicit key exactly. Otherwise the newest signer is the default.
-        let scheme = self.scheme;
-        let (hash, signer) = self
-            .signers
-            .iter()
-            .rev()
-            .find(|(_, signer)| local.as_ref().is_none_or(|key| &signer.name() == key))
-            .ok_or(sake::Error::Unsupported)?;
-        let own = Suite::Signed {
-            scheme,
-            key: signer.name(),
-        };
-        let name = self.cups.handshake.identity().name();
-        let claim = Claim {
-            scheme,
-            dialer: *hash,
-            listener: key_hash::<U::Hasher>(&key.encode()),
-        };
-        send_claim(&mut sink, name, Some(claim))
-            .await
-            .map_err(sake::Error::from)?;
-
-        // The selected handshake signs both names and authenticates the dialed key.
-        let bound = signer.clone().bind(Binding::new(scheme, name, &peer));
-        let ((), tx, rx) = bound
-            .dial(
+        // The authenticated exchange determines which records can be opened.
+        let Suite { handshake, cups } = suite;
+        let (handshake, material) = self
+            .handshake
+            .connect(
                 context,
                 namespace,
-                max_message_size,
-                key,
-                (),
-                None,
-                stream,
-                sink,
+                peer,
+                handshake,
+                own.map(|o| o.handshake),
+                &mut stream,
+                &mut sink,
             )
-            .await
-            .map_err(Error::Signed)?;
-        Ok((own, Half::Signed(Box::new(tx)), Half::Signed(Box::new(rx))))
+            .await?;
+        let (tx, rx) = Self::split(material, cups, Role::Dialer, stream, sink, max_message_size)?;
+        Ok((Suite { handshake, cups }, tx, rx))
     }
 
     #[boxed]
@@ -426,105 +553,60 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, U: Protocol> Upgrader for
         bouncer: B,
         mut stream: I,
         mut sink: O,
-    ) -> Result<
-        (
-            N,
-            Self::Suite,
-            Self::Suite,
-            Self::Sender<I, O>,
-            Self::Receiver<I, O>,
-        ),
-        Self::Error,
-    >
+    ) -> Result<(N, Suite, Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(N) -> F + Send,
-        F: Future<Output = Admission<Self::Suite>> + Send,
+        F: Future<Output = Admission<Suite>> + Send,
     {
-        // Read the common prelude once. No signed offer is read before admission.
+        // Keep the record selection attached to the exact pair SAKE admits.
         assert!(
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
-        let (peer, claim) = recv_claim::<N, _>(&mut stream).await?;
-        let Admission { pairs } = bouncer(peer.clone()).await;
-        let pairs = pairs.into_iter();
-
-        // A name alone and every other scheme go through the ordinary SAKE listener.
-        let claim = match claim {
-            Some(claim) if claim.scheme == self.scheme => claim,
-            claim => {
-                let admission =
-                    SakeCups::<N, C>::admit(pairs.filter_map(|(remote, local)| match remote {
-                        Suite::Cups(peer) => Some((peer, local.map(Suite::into_cups))),
-                        Suite::Signed { .. } => None,
-                    }));
-                let accepted = self
-                    .cups
-                    .handshake
-                    .accept(
-                        context,
-                        namespace,
-                        (peer, claim),
-                        admission,
-                        &mut stream,
-                        &mut sink,
-                    )
-                    .await?;
-                let (peer, remote, local, tx, rx) =
-                    SakeCups::<N, C>::incoming(accepted, stream, sink, max_message_size);
-                return Ok((
-                    peer,
-                    Suite::Cups(remote),
-                    Suite::Cups(local),
-                    Half::Cups(tx),
-                    Half::Cups(rx),
-                ));
-            }
+        let scheme = self.signed.scheme;
+        let admit = move |peer| async move {
+            let pairs = bouncer(peer)
+                .await
+                .pairs
+                .into_iter()
+                .filter_map(|(suite, own)| {
+                    assert!(
+                        own.as_ref().is_none_or(|own| Self::pairs(own, &suite)),
+                        "own suite of an admitted pair does not pair with its peer suite"
+                    );
+                    if !suite.matches_registry(scheme) {
+                        return None;
+                    }
+                    Some(((suite.handshake, suite.cups), own.map(|o| o.handshake)))
+                })
+                .collect();
+            Admission::new(pairs)
         };
 
-        // Match both keys against one admitted pair, then locate the signer that was dialed.
-        let keys = pairs.filter_map(|(remote, local)| match remote {
-            Suite::Signed { scheme, key } => Some((scheme, key, local.map(|s| s.into_key(scheme)))),
-            Suite::Cups(_) => None,
-        });
-        let (scheme, key, _) = claim.select(keys, |(scheme, key, local)| {
-            let hash = |key: &U::Name| key_hash::<U::Hasher>(&key.encode());
-            Some((*scheme, hash(key), local.as_ref().map(hash)))
-        })?;
-        let (_, signer) = self
-            .signers
-            .iter()
-            .find(|(hash, _)| *hash == claim.listener)
-            .ok_or(sake::Error::UnheldKey)?;
-        let name = self.cups.handshake.identity().name();
-        let bound = signer.clone().bind(Binding::new(claim.scheme, &peer, name));
-
-        // The key authenticated by the signed offer must be the one admitted for this name.
-        let admit = |claimed| {
-            std::future::ready(Admission::from(if claimed == key {
-                vec![()]
-            } else {
-                vec![]
-            }))
+        // Return only the credentials and record keys of the completed handshake.
+        let (peer, remote, cups, local, material) = self
+            .handshake
+            .accept(context, namespace, admit, &mut stream, &mut sink)
+            .await?;
+        let (tx, rx) = Self::split(
+            material,
+            cups,
+            Role::Listener,
+            stream,
+            sink,
+            max_message_size,
+        )?;
+        let remote = Suite {
+            handshake: remote,
+            cups,
         };
-        let (_, (), (), tx, rx) = bound
-            .listen(context, namespace, max_message_size, admit, stream, sink)
-            .await
-            .map_err(Error::Signed)?;
-        let remote = Suite::Signed { scheme, key };
-        let own = Suite::Signed {
-            scheme,
-            key: signer.name(),
+        let local = Suite {
+            handshake: local,
+            cups,
         };
-        Ok((
-            peer,
-            remote,
-            own,
-            Half::Signed(Box::new(tx)),
-            Half::Signed(Box::new(rx)),
-        ))
+        Ok((peer, remote, local, tx, rx))
     }
 }

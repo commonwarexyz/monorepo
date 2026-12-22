@@ -1,21 +1,27 @@
-//! Exercise the signed registry against independent SAKE and WOTS+C peers.
+//! Exercise both SAKE exchanges through the same registry.
 
-use crate::{Config, Error, WotsC};
+use crate::Chains;
+use commonware_codec::{DecodeExt, Encode, FixedSize};
 use commonware_cryptography::{
     ChaCha20Poly1305, Signer as _,
-    ed25519::{PrivateKey, PublicKey},
+    ed25519::{PrivateKey, PublicKey, Signature},
+    handshake::sake::{
+        Context, Error as HandshakeError, Names, Syn, Version, listen_start, signing::Signing,
+    },
 };
 use commonware_cryptography_blake3::Blake3;
-use commonware_cryptography_wots_c::WotsCBlake3W16;
+use commonware_cryptography_wots_c::{ChainedSignature, WotsCBlake3W16};
 use commonware_runtime::{
-    Error as RuntimeError, IoBufs, Runner as _, Sink, Stream as _, Supervisor as _, deterministic,
-    mocks,
+    Clock as _, Error as RuntimeError, IoBufs, Runner as _, Sink, Stream as _, Supervisor as _,
+    deterministic, mocks,
 };
 use commonware_stream::{
     Admission, Entry as _, Receiver as _, SakeCups, Sender as _, Upgrader, cups,
     sake::{self, Identity, KeyedVersion, Sake, X25519},
-    signed::{self, Registry},
+    signed::Registry,
+    utils::codec::{recv_frame, send_frame},
 };
+use commonware_utils::SystemTimeExt as _;
 use futures::join;
 use std::{fmt::Debug, time::Duration};
 
@@ -23,25 +29,21 @@ const NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_REGISTRY_TESTS";
 const LIMIT: u32 = 1024;
 const SCHEME: u8 = 3;
 type Plain = SakeCups<PublicKey, ChaCha20Poly1305>;
-type Signed = WotsC<PrivateKey, WotsCBlake3W16>;
-type Mixed = Registry<PublicKey, ChaCha20Poly1305, Signed>;
+type Records = Chains<WotsCBlake3W16>;
+type Mixed = Registry<PublicKey, ChaCha20Poly1305, Records, PublicKey, Blake3>;
 
 fn key(index: u64) -> PublicKey {
     PrivateKey::from_seed(index).public_key()
 }
 
-pub(super) fn cups(index: u64) -> Plain {
+pub(super) fn handshake(index: u64) -> Sake<PublicKey> {
     let identity = Identity::new(key(index)).with::<Blake3>(PrivateKey::from_seed(index), X25519);
     let bound = Duration::from_secs(10);
-    Plain::new(Sake::new(identity, bound, bound))
-}
-
-fn signed(index: u64) -> Signed {
-    Signed::new(PrivateKey::from_seed(index), Config::default())
+    Sake::new(identity, bound, bound)
 }
 
 fn registry(index: u64) -> Mixed {
-    Mixed::new(cups(index), SCHEME, signed(index + 10))
+    Mixed::new(handshake(index), SCHEME, PrivateKey::from_seed(index + 10))
 }
 
 /// Each endpoint supplies the suites for the dialer and listener in that order.
@@ -102,10 +104,10 @@ async fn exchange<D, L>(
 }
 
 #[test]
-fn sake_only_peers_can_dial_and_listen() {
+fn cups_only_peers_can_dial_and_listen() {
     deterministic::Runner::seeded(7).start(|context| async move {
         // One node uses only the stock upgrader, including for its first frame.
-        let old = cups(0);
+        let old = Plain::new(handshake(0));
         let new = registry(1);
         let keyed = |v, c| {
             let a = old.keyed::<PublicKey, _, Blake3>(X25519, v, c).suite(&());
@@ -136,11 +138,77 @@ fn sake_only_peers_can_dial_and_listen() {
 }
 
 #[test]
+fn registry_dials_a_direct_sake_listener() {
+    deterministic::Runner::seeded(12).start(|mut context| async move {
+        // The listener uses the SAKE message types directly.
+        let a = registry(0);
+        let remote = a.signed().suite(&key(11));
+        let (sink, mut inbound) = mocks::Channel::init();
+        let (mut outbound, stream) = mocks::Channel::init();
+        let dial = a.dial(
+            context.child("dial"),
+            NAMESPACE,
+            LIMIT,
+            key(1),
+            remote,
+            None,
+            stream,
+            sink,
+        );
+        let listen = async {
+            let claim = recv_frame(&mut inbound, 97).await.unwrap().coalesce();
+            assert_eq!(&claim.as_ref()[..32], key(0).as_ref());
+            assert_eq!(claim.as_ref()[32], SCHEME);
+
+            // One signed offer follows the claim, with no second identity frame.
+            type Offer = Syn<Signature, Signing<Records>>;
+            let frame = recv_frame(&mut inbound, Offer::SIZE as u32).await.unwrap();
+            let now = context.current().epoch_millis();
+            let listener = || {
+                Context::<_, _, Signing<Records>, Blake3>::new(
+                    NAMESPACE,
+                    now,
+                    0..u64::MAX,
+                    PrivateKey::from_seed(11),
+                    key(10),
+                    Version::V2(SCHEME),
+                )
+            };
+            let (local, peer) = (key(1), key(0));
+            let names = Names::new(local.as_ref(), peer.as_ref());
+            let syn = Offer::decode(frame.clone()).unwrap();
+            let (state, reply) = listen_start(&mut context, listener(), names, syn).unwrap();
+            send_frame(&mut outbound, reply.encode(), LIMIT)
+                .await
+                .unwrap();
+
+            // Replaying the same signed Syn produces a fresh listener key. The dialer's
+            // acknowledgement must verify only against the reply it received.
+            let syn = Offer::decode(frame).unwrap();
+            let (replay, _) = listen_start(&mut context, listener(), names, syn).unwrap();
+            let frame = recv_frame(&mut inbound, LIMIT).await.unwrap();
+            let proof = ChainedSignature::decode(frame).unwrap();
+            assert!(matches!(
+                replay.finish(proof.clone()),
+                Err(HandshakeError::InvalidConfirmation)
+            ));
+
+            // Only the dialer spends its first signing key on the confirmation.
+            let session = state.finish(proof).unwrap();
+            assert_eq!(session.verifier.counter(), 1);
+            assert_eq!(session.signer.counter(), 0);
+        };
+        let (dialed, ()) = join!(dial, listen);
+        dialed.unwrap();
+    });
+}
+
+#[test]
 fn signed_entry_rotates_both_keys_under_the_same_names() {
     deterministic::Runner::seeded(8).start(|context| async move {
         // Each endpoint holds both keys. A dial can select the older key on either side.
-        let a = registry(0).with(signed(20));
-        let b = registry(1).with(signed(21));
+        let a = registry(0).with(PrivateKey::from_seed(20));
+        let b = registry(1).with(PrivateKey::from_seed(21));
         let entry = a.signed();
         for (dialer, listener) in [(10, 11), (10, 21), (20, 11), (20, 21)] {
             let left = entry.suite(&key(dialer));
@@ -174,10 +242,7 @@ fn unheld_key_sends_nothing() {
                 sink,
             )
             .await;
-        assert!(matches!(
-            result,
-            Err(signed::Error::Handshake(sake::Error::Unsupported))
-        ));
+        assert!(matches!(result, Err(sake::Error::Unsupported)));
         assert!(incoming.recv(1).await.is_err());
     });
 }
@@ -187,7 +252,7 @@ fn admission_cannot_combine_two_different_pairs() {
     deterministic::Runner::seeded(10).start(|context| async move {
         // Both keys are admitted separately, but never as (10, 11).
         let a = registry(0);
-        let b = registry(1).with(signed(21));
+        let b = registry(1).with(PrivateKey::from_seed(21));
         let suite = |i| a.signed().suite(&key(i));
         let pairs = vec![(suite(10), Some(suite(21))), (suite(20), Some(suite(11)))];
         let remote = suite(11);
@@ -214,69 +279,69 @@ fn admission_cannot_combine_two_different_pairs() {
             )
         );
         assert!(dialed.is_err());
-        assert!(matches!(
-            accepted,
-            Err(signed::Error::Handshake(sake::Error::UnacceptedPair))
-        ));
+        assert!(matches!(accepted, Err(sake::Error::UnacceptedPair)));
     });
 }
 
-/// Forward the dialer's writes, optionally changing its prelude or the key in its offer.
+/// Change one field in the selected dialer frame.
 ///
 /// ```text
-///   offset  0     1       33       34            66
-///           len | name  | scheme | dialer hash | listener hash
+///   0    length | name | scheme | dialer hash | listener hash
+///   1    length | time | chain key | signature
+///   2    length | proof
 /// ```
 struct Relay {
     inner: mocks::Sink,
+    skip: usize,
     rewrite: Option<fn(&mut [u8])>,
-    replace_identity: bool,
 }
 
 impl Sink for Relay {
     async fn send(&mut self, bufs: impl Into<IoBufs> + Send) -> Result<(), RuntimeError> {
-        if let Some(rewrite) = self.rewrite.take() {
-            let mut prelude = bufs.into().coalesce().as_ref().to_vec();
-            assert_eq!(prelude[0], 97);
-            assert_eq!(&prelude[1..33], key(0).as_ref());
-            assert_eq!(prelude[33], SCHEME);
-            rewrite(&mut prelude);
-            return self.inner.send(prelude).await;
+        if self.skip > 0 {
+            self.skip -= 1;
+            return self.inner.send(bufs).await;
         }
-        if std::mem::take(&mut self.replace_identity) {
-            let mut syn = bufs.into().coalesce().as_ref().to_vec();
-            assert_eq!(&syn[..32], key(10).as_ref());
-            syn[..32].copy_from_slice(key(20).as_ref());
-            return self.inner.send(syn).await;
-        }
-        self.inner.send(bufs).await
+
+        let Some(rewrite) = self.rewrite.take() else {
+            return self.inner.send(bufs).await;
+        };
+        let mut frame = bufs.into().coalesce().as_ref().to_vec();
+        rewrite(&mut frame);
+        self.inner.send(frame).await
     }
 }
 
 #[test]
-fn signed_offer_authenticates_the_entry_and_both_names() {
+fn signed_exchange_authenticates_the_claim_chain_key_and_proof() {
     type Rewrite = fn(&mut [u8]);
     deterministic::Runner::seeded(11).start(|context| async move {
         // Change one field at a time while keeping the peer set permissive.
         let rename: Rewrite = |bytes| bytes[1..33].copy_from_slice(key(2).as_ref());
         let retag: Rewrite = |bytes| bytes[33] = SCHEME + 1;
         let unchanged: Rewrite = |_| {};
-        for (rewrite, claim, scheme, dialed, replace_identity) in [
-            (rename, key(2), SCHEME, key(1), false),
-            (retag, key(0), SCHEME + 1, key(1), false),
-            (unchanged, key(0), SCHEME, key(2), false),
-            (unchanged, key(0), SCHEME, key(1), true),
+        let rekey: Rewrite = |bytes| {
+            let start = bytes.len() - Syn::<Signature, Signing<Records>>::SIZE;
+            bytes[start + u64::SIZE] ^= 1;
+        };
+        let corrupt: Rewrite = |bytes| *bytes.last_mut().unwrap() ^= 1;
+        for (skip, rewrite, claim, scheme, dialed) in [
+            (0, rename, key(2), SCHEME, key(1)),
+            (0, retag, key(0), SCHEME + 1, key(1)),
+            (0, unchanged, key(0), SCHEME, key(2)),
+            (1, rekey, key(0), SCHEME, key(1)),
+            (2, corrupt, key(0), SCHEME, key(1)),
         ] {
             let a = registry(0);
-            let b = Mixed::new(cups(1), scheme, signed(11));
+            let b = Mixed::new(handshake(1), scheme, PrivateKey::from_seed(11));
             let remote = a.signed().suite(&key(11));
             let allowed = b.signed().suite(&key(10));
             let (inner, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
             let relay = Relay {
                 inner,
+                skip,
                 rewrite: Some(rewrite),
-                replace_identity,
             };
             let (dialed, accepted) = join!(
                 a.dial(
@@ -301,16 +366,24 @@ fn signed_offer_authenticates_the_entry_and_both_names() {
                     l_sink
                 )
             );
-            assert!(dialed.is_err());
-            if replace_identity {
+
+            // A changed proof is visible only to the listener. A changed offer
+            // prevents the listener from sending its reply at all.
+            if skip == 2 {
+                assert!(dialed.is_ok());
                 assert!(matches!(
                     accepted,
-                    Err(signed::Error::Signed(Error::PeerRejected))
+                    Err(sake::Error::HandshakeError(
+                        HandshakeError::InvalidConfirmation
+                    ))
                 ));
             } else {
+                assert!(dialed.is_err());
                 assert!(matches!(
                     accepted,
-                    Err(signed::Error::Signed(Error::InvalidHandshakeSignature))
+                    Err(sake::Error::HandshakeError(
+                        HandshakeError::InvalidSignature
+                    ))
                 ));
             }
         }

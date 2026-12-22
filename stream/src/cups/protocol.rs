@@ -319,7 +319,7 @@ impl<H, C> Cups<H, C> {
 
 impl<H, C: Cipher> Cups<H, C> {
     /// Derives both traffic keys with the hasher of the confirmed handshake.
-    fn ciphers(mut transcript: Secret, version: Version) -> (C, C) {
+    pub(crate) fn ciphers(mut transcript: Secret, version: Version) -> (C, C) {
         if let Some(modes) = modes![version] {
             transcript = transcript.fork_and_commit(CUPS_NAMESPACE, &modes.encode());
         }
@@ -347,7 +347,7 @@ impl<H, C: Cipher> Cups<H, C> {
     }
 
     /// Splits the derived ciphers into the sender and receiver halves of a connection.
-    const fn split<I: Stream, O: Sink>(
+    pub(crate) const fn split<I: Stream, O: Sink>(
         version: Version,
         send: C,
         recv: C,
@@ -369,53 +369,6 @@ impl<H, C: Cipher> Cups<H, C> {
                 version,
             },
         )
-    }
-}
-
-impl<H: Handshake, C: Cipher> Cups<H, C>
-where
-    H::Suite: Send,
-{
-    /// Attach each admitted record version to the handshake suite that selects it.
-    pub(crate) fn admit(
-        pairs: impl IntoIterator<Item = (Suite<H::Suite>, Option<Suite<H::Suite>>)>,
-    ) -> Admission<(H::Suite, Version), H::Suite> {
-        Admission::new(
-            pairs
-                .into_iter()
-                .map(|(suite, own)| {
-                    assert!(
-                        own.as_ref().is_none_or(|own| Self::pairs(own, &suite)),
-                        "own suite of an admitted pair does not pair with its peer suite"
-                    );
-                    (
-                        (suite.handshake, suite.version),
-                        own.map(|own| own.handshake),
-                    )
-                })
-                .collect(),
-        )
-    }
-
-    /// Both directions use the record version selected by the accepted handshake.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn incoming<I: Stream, O: Sink>(
-        (peer, handshake, version, own, transcript): (H::Name, H::Suite, Version, H::Suite, Secret),
-        stream: I,
-        sink: O,
-        max_message_size: u32,
-    ) -> (
-        H::Name,
-        Suite<H::Suite>,
-        Suite<H::Suite>,
-        Sender<C, O>,
-        Receiver<C, I>,
-    ) {
-        let suite = Suite::new(handshake, version);
-        let own = Suite::new(own, version);
-        let (send, recv) = Self::ciphers(transcript, version);
-        let (sender, receiver) = Self::split(version, send, recv, stream, sink, max_message_size);
-        (peer, suite, own, sender, receiver)
     }
 }
 
@@ -517,13 +470,36 @@ where
             "maximum message size exceeds stream limit"
         );
 
-        // Carry the selected record version through the handshake.
-        let admit = move |peer| async move { Self::admit(bouncer(peer).await.pairs) };
-        let accepted = self
+        // Attach each accepted suite's record version to its handshake suite. The handshake
+        // returns the version attached to the suite it ran. Own suites pass their handshake part.
+        // A connection runs one entry at both ends, so the bouncer admits only pairs that pair.
+        let bouncer = move |peer| async move {
+            let Admission { pairs } = bouncer(peer).await;
+            Admission::new(
+                pairs
+                    .into_iter()
+                    .map(|(suite, own)| {
+                        assert!(
+                            own.as_ref().is_none_or(|own| Self::pairs(own, &suite)),
+                            "own suite of an admitted pair does not pair with its peer suite"
+                        );
+                        (
+                            (suite.handshake, suite.version),
+                            own.map(|own| own.handshake),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let (peer, handshake, version, own, transcript) = self
             .handshake
-            .listen(context, namespace, admit, &mut stream, &mut sink)
+            .listen(context, namespace, bouncer, &mut stream, &mut sink)
             .await?;
-        Ok(Self::incoming(accepted, stream, sink, max_message_size))
+        let suite = Suite { handshake, version };
+        let own = Suite::new(own, version);
+        let (send, recv) = Self::ciphers(transcript, version);
+        let (sender, receiver) = Self::split(version, send, recv, stream, sink, max_message_size);
+        Ok((peer, suite, own, sender, receiver))
     }
 }
 
