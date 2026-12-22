@@ -5,6 +5,7 @@ use futures::task::{ArcWake, waker_ref};
 use std::{
     future::Future,
     mem,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{
         Arc, Weak,
@@ -46,6 +47,9 @@ const INLINE_WAKES: usize = 4;
 ///
 /// A panic while polling the inner future propagates to the polling clone and poisons the future.
 /// Every waiting clone is woken, and polling any clone afterwards panics.
+///
+/// If a waker panics, the other waiters are still notified. The first panic propagates
+/// unless the thread was already unwinding.
 ///
 /// # Wakers
 ///
@@ -128,11 +132,49 @@ struct Wakes<'a, F: Future> {
     spilled: Vec<(usize, Waker)>,
 }
 
-impl<F: Future> Wakes<'_, F> {
-    fn wake(self) {
-        for (_, waker) in self.inline.iter().flatten().chain(&self.spilled) {
-            waker.wake_by_ref();
+/// A waiter may get only one wake. Finish the whole notification before
+/// propagating a callback panic, even if the caller will catch it.
+fn notify_all<T>(items: impl IntoIterator<Item = T>, notify: impl Fn(T)) {
+    let mut first = None;
+    for item in items {
+        let Err(panic) = catch_unwind(AssertUnwindSafe(|| notify(item))) else {
+            continue;
+        };
+
+        // Poisoning already runs during unwinding. A second panic would abort.
+        if first.is_none() && !std::thread::panicking() {
+            first = Some(panic);
+        } else if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+            // A panicking destructor could keep producing new payloads.
+            mem::forget(nested);
         }
+    }
+
+    if let Some(panic) = first {
+        resume_unwind(panic);
+    }
+}
+
+/// On completion or poisoning, consume every registration outside the lock.
+fn wake_waiters(slots: Vec<WakerSlot>, except: Option<usize>) {
+    notify_all(slots.into_iter().enumerate(), |(key, slot)| {
+        if Some(key) != except
+            && let WakerSlot::Waiting(waker) = slot
+        {
+            waker.wake();
+        }
+    });
+}
+
+impl<F: Future> Wakes<'_, F> {
+    fn wake(self, extra: Option<&Waker>) {
+        let waiters = self
+            .inline
+            .iter()
+            .flatten()
+            .chain(&self.spilled)
+            .map(|(_, waker)| waker);
+        notify_all(waiters.chain(extra), Waker::wake_by_ref);
     }
 }
 
@@ -392,28 +434,17 @@ where
                 // A sibling that found us busy may have gone back to sleep.
                 let wakes = state.wakes(&this.inner, this.key);
                 drop(state);
-                wakes.wake();
-                if wake_self {
-                    cx.waker().wake_by_ref();
-                }
+                wakes.wake(wake_self.then_some(cx.waker()));
 
                 Poll::Pending
             }
             Poll::Ready((output, shared)) => {
-                // Do not notify the observer returning the result.
-                let own = this
-                    .key
-                    .take()
-                    .map(|key| mem::replace(&mut state.slots[key], WakerSlot::Vacant));
                 this.inner.waiting.store(false, Ordering::Relaxed);
                 let slots = state.finish(Stage::Ready(shared));
                 drop(state);
-                drop(own);
-                for slot in slots {
-                    if let WakerSlot::Waiting(waker) = slot {
-                        waker.wake();
-                    }
-                }
+
+                // Do not notify the observer returning the result.
+                wake_waiters(slots, this.key.take());
                 Poll::Ready(output)
             }
         }
@@ -451,7 +482,7 @@ where
             state.woken = true;
             state.wakes(arc_self, None)
         };
-        wakes.wake();
+        wakes.wake(None);
     }
 }
 
@@ -462,11 +493,7 @@ impl<F: Future> Drop for Poison<'_, F> {
     fn drop(&mut self) {
         // Wake every waiting clone so it observes the panic instead of waiting forever.
         let slots = self.0.state.lock().finish(Stage::Poisoned);
-        for slot in slots {
-            if let WakerSlot::Waiting(waker) = slot {
-                waker.wake();
-            }
-        }
+        wake_waiters(slots, None);
     }
 }
 
@@ -770,6 +797,46 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(b_wakes.count(), woken + 1);
         let _ = poll(&mut b, &b_waker);
+    }
+
+    /// A panicking waker must not strand later waiters, even during unwinding.
+    #[rstest::rstest]
+    #[case::complete(false)]
+    #[case::poison(true)]
+    fn test_panicking_waker_does_not_strand_other_clones(#[case] poison: bool) {
+        struct PanicsOnWake;
+        impl ArcWake for PanicsOnWake {
+            fn wake_by_ref(_: &Arc<Self>) {
+                panic!("observer failed");
+            }
+        }
+
+        let control = Arc::new(Control::default());
+        let mut driver = Shared::new(control.future());
+        let mut first = driver.clone();
+        let mut second = driver.clone();
+        let (wakes, waker) = counter();
+        assert!(poll(&mut first, &task::waker(Arc::new(PanicsOnWake))).is_pending());
+        assert!(poll(&mut second, &waker).is_pending());
+
+        // A wake borrows the registrations, so the next poll can notify both again.
+        control.ready.store(true, SeqCst);
+        assert!(panic::catch_unwind(AssertUnwindSafe(|| control.wake())).is_err());
+        assert_eq!(wakes.count(), 1);
+
+        // If the inner poll itself panics, its failure must survive the wake.
+        if poison {
+            *control.hook.lock() = Some(Box::new(|| panic!("inner future failed")));
+        }
+        let result = panic::catch_unwind(AssertUnwindSafe(|| poll(&mut driver, Waker::noop())));
+        let panic = result.unwrap_err();
+        assert_eq!(wakes.count(), 2);
+        if poison {
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"inner future failed"));
+        } else {
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"observer failed"));
+            assert_eq!(poll(&mut second, &waker), Poll::Ready(7));
+        }
     }
 
     #[test]
