@@ -94,7 +94,7 @@ use crate::{
         operation::{self, Operation},
     },
 };
-use commonware_formatting::{from_hex, hex};
+use commonware_formatting::hex;
 use commonware_utils::{NonZeroDuration, Widen, channel::oneshot};
 use futures::{
     FutureExt as _, Stream, StreamExt as _,
@@ -590,14 +590,8 @@ impl crate::Storage for Storage {
                 }
 
                 if let Some(name) = entry.file_name().to_str() {
-                    // The general decoder also accepts uppercase digits, prefixes
-                    // and whitespace. Only the canonical spelling is a blob name.
-                    let decoded =
-                        from_hex(name).ok_or_else(|| Error::PartitionCorrupt(partition.into()))?;
-                    if hex(&decoded) != name {
-                        return Err(Error::PartitionCorrupt(partition.into()));
-                    }
-
+                    let decoded = super::decode_name(name)
+                        .ok_or_else(|| Error::PartitionCorrupt(partition.into()))?;
                     blobs.push(decoded);
                 }
             }

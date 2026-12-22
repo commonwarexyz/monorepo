@@ -153,6 +153,32 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         Ok(file.filter(|file| file.metadata().is_ok_and(|metadata| metadata.nlink() == 0)))
     }
 
+    /// Decode a canonical lowercase hex filename during a partition scan.
+    pub(crate) fn decode_name(name: &str) -> Option<Vec<u8>> {
+        // Accept only the digits emitted by hex so we can check the spelling
+        // without re-encoding the decoded name.
+        const fn digit(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                _ => None,
+            }
+        }
+
+        // Reject a trailing half-byte before allocating the output.
+        let (pairs, remainder) = name.as_bytes().as_chunks::<2>();
+        if !remainder.is_empty() {
+            return None;
+        }
+
+        let mut bytes = Vec::with_capacity(pairs.len());
+        for &[hi, lo] in pairs {
+            bytes.push(digit(hi)? << 4 | digit(lo)?);
+        }
+
+        Some(bytes)
+    }
+
     /// Reads a blob's leading bytes and resolves its header (see [header::resolve]).
     pub(crate) fn resolve_header(
         file: &mut File,
@@ -888,6 +914,24 @@ pub(crate) mod tests {
             b"alpha",
             "pre-removal handle must keep observing the removed partition's blob"
         );
+    }
+
+    /// Scans accept exactly the lowercase hex spelling used to create a blob.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_decode_name() {
+        // Cover every hex digit and preserve leading zeroes and byte order.
+        let name = [0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        let filename = commonware_formatting::hex(&name);
+        assert_eq!(super::decode_name(&filename).unwrap(), name);
+
+        // Reject incomplete pairs and invalid digits in either position, even
+        // when the general hex decoder would accept the spelling.
+        for invalid in [
+            "abc", "0x12", "0X12", "ab  cd", "Af", "aF", "g0", "0g", "ab\u{e9}",
+        ] {
+            assert_eq!(super::decode_name(invalid), None, "{invalid:?}");
+        }
     }
 
     /// Test scanning a partition for blobs.
