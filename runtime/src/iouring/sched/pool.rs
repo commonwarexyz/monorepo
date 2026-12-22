@@ -227,8 +227,12 @@ cfg_if::cfg_if! {
 }
 
 /// Run queue length at which an ordinary push offers the backlog to a parked
-/// worker. A wake inside a poll can offer even one runnable.
+/// worker.
 pub const KICK: usize = 2;
+
+/// Run queue length at which a wake inside a poll offers its runnable to a
+/// parked worker, which it does even while that runnable is alone.
+const KICK_IN_POLL: usize = 1;
 
 /// Time a busy pool worker aims to leave between forced checks of the global
 /// queue, so global work waits about as long behind long polls as behind short
@@ -470,7 +474,7 @@ impl Pool {
     pub fn place(&self, ready: &mut Ready, origin: Origin, runnable: Runnable) -> Placed {
         if matches!(origin, Origin::Wake) {
             if self.workers() > 1 && Polling::on_wake() {
-                self.queued(ready.push_marked(runnable), 1);
+                self.queued(ready.push_marked(runnable), KICK_IN_POLL);
             } else {
                 self.enqueue(ready, runnable);
             }
