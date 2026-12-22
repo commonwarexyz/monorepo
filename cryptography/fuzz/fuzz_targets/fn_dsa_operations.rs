@@ -26,8 +26,8 @@ use commonware_codec::{
 use commonware_cryptography::{
     Signer as _, Verifier as _,
     certificate::{
-        AssemblyError, Attestation, Membership, Roster as _, Scheme as _, Signers, Subject,
-        Verifier as _,
+        AssemblyError, Attestation, Attester as _, Membership, Roster as _, Signer as _, Signers,
+        Subject, Verifier as _,
     },
     sha256::Digest as Sha256Digest,
 };

@@ -83,8 +83,8 @@ mod tests {
         for n in 1..=21u32 {
             let expected_f = max_faults(n);
             let expected_q = quorum(n);
-            let actual_f = N3f1::max_faults(n);
-            let actual_q = N3f1::quorum(n);
+            let actual_f = N3f1::max_faults(commonware_utils::NZU32!(n));
+            let actual_q = N3f1::quorum(commonware_utils::NZU32!(n));
 
             assert_eq!(
                 actual_f, expected_f,

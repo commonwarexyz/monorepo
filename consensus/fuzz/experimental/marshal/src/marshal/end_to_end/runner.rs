@@ -143,7 +143,7 @@ use commonware_consensus_fuzz_core::{
 };
 use commonware_cryptography::{
     Committable as _, Digest, Digestible,
-    certificate::{ConstantProvider, Roster as _, Scheme as CertificateScheme},
+    certificate::{Attester as CertificateScheme, ConstantProvider, Roster as _},
     sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients, simulated::Link};

@@ -38,7 +38,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::reach;
 use commonware_cryptography::{
-    Digested, Sha256, certificate::Scheme, sha256::Digest as Sha256Digest,
+    Digested, Sha256, certificate::Attester, sha256::Digest as Sha256Digest,
 };
 use commonware_macros::select;
 use commonware_runtime::{Clock as _, deterministic};
@@ -524,7 +524,7 @@ where
 impl<C, S, B> Application<deterministic::Context> for AlwaysAcceptBlockBuilderApp<C, S, B>
 where
     C: Codec<Cfg = ()> + Epochable + Viewable + Clone + PartialEq + Send + Sync + 'static,
-    S: Scheme,
+    S: Attester,
     B: BuildableBlock<Context = C>,
 {
     type Verifier = S;
@@ -889,7 +889,7 @@ where
 impl<C, S, B> Application<deterministic::Context> for FaultyBlockBuilderApp<C, S, B>
 where
     C: Codec<Cfg = ()> + Epochable + Viewable + Clone + PartialEq + Send + Sync + 'static,
-    S: Scheme,
+    S: Attester,
     B: BuildableBlock<Context = C>,
 {
     type Verifier = S;
@@ -1045,7 +1045,7 @@ where
 impl<C, S, B> Application<deterministic::Context> for SelectedBlockBuilderApp<C, S, B>
 where
     C: Codec<Cfg = ()> + Epochable + Viewable + Clone + PartialEq + Send + Sync + 'static,
-    S: Scheme,
+    S: Attester,
     B: BuildableBlock<Context = C>,
 {
     type Verifier = S;

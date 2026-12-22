@@ -1,7 +1,7 @@
 //! Generic fuzz driver for `commonware-cryptography` certificate schemes.
 //!
 //! A single [`fuzz`] driver exercises the full attestation/certificate surface of the
-//! [`commonware_cryptography::certificate::Scheme`] trait. Cryptographic settings (ed25519,
+//! [`commonware_cryptography::certificate::Attester`] trait. Cryptographic settings (ed25519,
 //! secp256r1, BLS12-381 multisig over each variant) are selected by the [`Fixture`] type
 //! parameter, mirroring the parametrization in `coding/fuzz`.
 // The `impl_certificate_*!` expansions contain `#[cfg(feature = "mocks")]` gated fixture
@@ -19,8 +19,8 @@ use commonware_cryptography::{
         variant::Variant,
     },
     certificate::{
-        AssemblyError, Roster as _, Scheme as CertScheme, Scoped, Subject, UnboundedCodec,
-        Verifier as CertVerifier, individual,
+        AssemblyError, Attester as CertScheme, Roster as _, Scoped, Signer as CertSigner, Subject,
+        UnboundedCodec, Verifier as CertVerifier, individual,
     },
     ed25519::{self, PrivateKey as Ed25519PrivateKey},
     secp256r1::standard::PrivateKey as SecpPrivateKey,
@@ -99,7 +99,7 @@ mod multisig_scheme {
 /// A cryptographic setting: how to build a committee, derive subjects, and corrupt a certificate.
 pub trait Fixture {
     /// Concrete certificate scheme exercised by this setting.
-    type Scheme: CertScheme + UnboundedCodec;
+    type Scheme: CertScheme + CertSigner + UnboundedCodec;
 
     /// Whether the scheme benefits from batch verification (cross-checked against the trait).
     const BATCHABLE: bool;
@@ -391,8 +391,8 @@ where
         <Scoped<F::Scheme> as CertVerifier>::max_certificate_size(n),
         max_certificate
     );
+    let quorum = N3f1::quorum(commonware_utils::NZU32!(n)) as usize;
     let n = n as usize;
-    let quorum = N3f1::quorum(n) as usize;
     let cfg = verifier.certificate_codec_config();
 
     assert!(<F::Scheme as CertScheme>::is_attributable());

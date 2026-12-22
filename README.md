@@ -41,7 +41,8 @@ _Examples may include insecure code (i.e. deriving keypairs from an integer argu
 * [bridge](./examples/bridge/README.md): Send succinct consensus certificates between two networks.
 * [chat](./examples/chat/README.md): Send encrypted messages to a group of friends.
 * [estimator](./examples/estimator/README.md): Simulate mechanism performance under realistic network conditions.
-* [log](./examples/log/README.md): Commit to a secret log and agree to its hash.
+* [log](./examples/log/README.md): Commit to a secret log and agree to its hash with Simplex.
+* [multilog](./examples/multilog/README.md): Order blocks from independent producers in a single log with Multimmit.
 * [upgrade](./examples/upgrade/README.md): Upgrade a running network to new cryptography.
 
 ## Miscellaneous

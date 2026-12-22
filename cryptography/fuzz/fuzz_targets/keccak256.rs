@@ -5,7 +5,8 @@ use commonware_codec::{
     Copying, DecodeExt as _, EncodeFixed as _, Error, FixedSize, ReadExt as _, Write as _,
 };
 use commonware_cryptography::{
-    CoreKeccak256, Hasher, Keccak256, keccak256::Digest, transcript::Hasher as TranscriptHasher,
+    CoreKeccak256, Hasher, Keccak256, SecretHasher as _, keccak256::Digest,
+    transcript::Hasher as TranscriptHasher,
 };
 use commonware_math::algebra::Random;
 use commonware_parallel::Sequential;
@@ -523,7 +524,7 @@ fn check_transcript(input: &TranscriptUse, digests: &mut Vec<Digest>) {
     let snapshot = hasher.snapshot();
     assert_eq!(
         snapshot,
-        backend(&message.data).0,
+        backend(&message.data),
         "snapshot is not the digest"
     );
 
@@ -532,17 +533,17 @@ fn check_transcript(input: &TranscriptUse, digests: &mut Vec<Digest>) {
         clone.update(chunk);
     }
     let joined = [message.data.as_slice(), more.data.as_slice()].concat();
-    assert_eq!(clone.snapshot(), backend(&joined).0);
+    assert_eq!(clone.snapshot(), backend(&joined));
     assert_eq!(hasher.snapshot(), snapshot, "a clone changed its original");
 
     clone.zeroize();
-    assert_eq!(clone.snapshot(), backend(&[]).0, "zeroize kept the state");
+    assert_eq!(clone.snapshot(), backend(&[]), "zeroize kept the state");
     clone.update(&more.data);
     let (_, fresh) = clone.finalize();
     assert_eq!(fresh, backend(&more.data), "zeroize kept buffered input");
 
     let (_, digest) = hasher.finalize();
-    assert_eq!(digest.0, snapshot, "a snapshot changed the running state");
+    assert_eq!(digest, snapshot, "a snapshot changed the running state");
     check_digest(&digest);
     digests.push(digest);
 

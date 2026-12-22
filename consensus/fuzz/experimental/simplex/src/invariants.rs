@@ -922,7 +922,7 @@ fn check_basic_invariants_from<P: Simplex>(
     // does not depend on the fault count, so this is never gated.
     for (notarizations, nullifications, finalizations) in replicas.iter() {
         for (view, data) in nullifications.iter() {
-            if <P::Scheme as certificate::Scheme>::is_attributable() {
+            if <P::Scheme as certificate::Attester>::is_attributable() {
                 let count = data
                     .signature_count
                     .expect("Attributable scheme must have signature count");
@@ -939,7 +939,7 @@ fn check_basic_invariants_from<P: Simplex>(
         }
 
         for (view, data) in notarizations.iter() {
-            if <P::Scheme as certificate::Scheme>::is_attributable() {
+            if <P::Scheme as certificate::Attester>::is_attributable() {
                 let count = data
                     .signature_count
                     .expect("Attributable scheme must have signature count");
@@ -956,7 +956,7 @@ fn check_basic_invariants_from<P: Simplex>(
         }
 
         for (view, data) in finalizations.iter() {
-            if <P::Scheme as certificate::Scheme>::is_attributable() {
+            if <P::Scheme as certificate::Attester>::is_attributable() {
                 let count = data
                     .signature_count
                     .expect("Attributable scheme must have signature count");
@@ -10581,7 +10581,7 @@ mod tests {
     )]
     fn non_attributable_certificate_with_f_plus_one_opposing_votes_is_rejected() {
         assert!(
-            !<ThresholdScheme as commonware_cryptography::certificate::Scheme>::is_attributable()
+            !<ThresholdScheme as commonware_cryptography::certificate::Attester>::is_attributable()
         );
 
         let (participants, schemes) = threshold_vote_fixture();

@@ -17,8 +17,8 @@ use commonware_cryptography::{
         },
     },
     certificate::{
-        AssemblyError, Attestation, ConstantProvider, Membership, Provider, Roster as _,
-        Scheme as CertScheme, Scoped, Signers, Subject, UnboundedCodec, Verifier,
+        AssemblyError, Attestation, Attester as CertScheme, ConstantProvider, Membership, Provider,
+        Roster as _, Scoped, Signer as CertSigner, Signers, Subject, UnboundedCodec, Verifier,
     },
     ed25519::{self, PrivateKey as Ed25519PrivateKey},
     impl_certificate_bls12381_threshold,
@@ -155,7 +155,7 @@ where
         .collect();
     let verifier = Scheme::verifier(NAMESPACE, participants.clone(), polynomial.clone());
     let cert_verifier = CertificateVerifier::<V>::new(NAMESPACE, *polynomial.public());
-    let quorum = N3f1::quorum(n) as usize;
+    let quorum = N3f1::quorum(total) as usize;
     let n = n as usize;
 
     // Accessors and constants.

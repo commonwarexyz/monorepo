@@ -62,7 +62,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digest, Sha256,
-    certificate::{Roster, Scheme as CertificateScheme, ScopeCfg, Verifier},
+    certificate::{Attester as CertificateScheme, Roster, ScopeCfg, Verifier},
     sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::simulated::{Config as NetworkConfig, Link, Network, Oracle};

@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1.7
+ARG RUST_IMAGE=rust:1.95-bookworm
+FROM ${RUST_IMAGE} AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang \
+    cmake \
+    libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /commonware
+COPY . .
+ARG TARGETARCH
+ARG TARGET_CPU=generic
+
+# Frame pointers let perf unwind the stack on a validator running the stripped binary.
+ENV RUSTFLAGS="--cfg commonware_stability_WIP -C force-frame-pointers=yes -C target-cpu=${TARGET_CPU}"
+
+# An explicit target keeps deployment CPU features out of host build scripts and proc macros.
+RUN case "$TARGETARCH" in \
+        arm64) rust_target=aarch64-unknown-linux-gnu ;; \
+        amd64) rust_target=x86_64-unknown-linux-gnu ;; \
+        *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && cargo build --locked --target "$rust_target" --profile release-with-debug --package commonware-multilog \
+    && cp "target/$rust_target/release-with-debug/commonware-multilog" /commonware-multilog-debug \
+    && strip -o /commonware-multilog /commonware-multilog-debug
+
+FROM scratch AS binary
+COPY --from=builder /commonware-multilog /commonware-multilog
+COPY --from=builder /commonware-multilog-debug /commonware-multilog-debug

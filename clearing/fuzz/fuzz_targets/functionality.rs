@@ -68,7 +68,7 @@ use commonware_clearing_fuzz::{
 use commonware_codec::{Decode as _, Encode as _, Write as _, varint::UInt};
 use commonware_cryptography::{
     Digestible as _, Sha256, Signer as _,
-    certificate::Scheme as _,
+    certificate::{Attester as _, Signer as _},
     ed25519::{PrivateKey, PublicKey, Signature},
     sha256::Digest,
 };

@@ -6,9 +6,10 @@ use commonware_codec::{
 use commonware_cryptography::{
     PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake, transcript::Transcript,
 };
+use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::{
-    ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, HashFamily, LABEL_LEN, Label,
-    PublicKey, SEED_LEN, Variant, WotsCBlake3W256Balanced,
+    ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, LABEL_LEN, Label, PublicKey,
+    SEED_LEN, Variant, WotsCBlake3W256Balanced,
 };
 use commonware_runtime::{
     Buf, BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
@@ -27,25 +28,25 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 /// Separates this handshake from other protocols using the same identity.
-const PROTOCOL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM";
+const PROTOCOL: &[u8] = b"_COMMONWARE_STREAM_WOTS_C";
 
 /// Transcript fork signed by the dialer.
-const SYN_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYN";
+const SYN_LABEL: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_SYN";
 
 /// Transcript fork signed by the listener.
-const SYN_ACK_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYNACK";
+const SYN_ACK_LABEL: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_SYNACK";
 
 /// Signing namespace for the dialer's proof under its first one-time key.
-const HANDSHAKE_ACK_NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_ACK";
+const HANDSHAKE_ACK_NS: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_ACK";
 
 /// Transcript fork that derives the session identifier.
-const SESSION_ID_DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SESSION";
+const SESSION_ID_DOMAIN: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_SESSION";
 
 /// Prefix for records from the dialer to the listener.
-const DIR_D2L_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_D2L";
+const DIR_D2L_PREFIX: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_D2L";
 
 /// Prefix for records from the listener to the dialer.
-const DIR_L2D_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_L2D";
+const DIR_L2D_PREFIX: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_L2D";
 
 fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u32, Error> {
     u32::try_from(len)
@@ -70,25 +71,14 @@ fn max_body_size(max_message_size: u32) -> usize {
     entry_size(max_message_size)
 }
 
-/// Identifies the hash family and chain parameters in the transcript. Multi-byte fields use
-/// little-endian encoding.
-const fn suite_id<V: Variant>() -> [u8; 9] {
+/// Encodes the chain parameters in little-endian order.
+const fn chain_parameters<V: Variant>() -> [u8; 8] {
     assert!(V::N <= u8::MAX as usize);
     assert!(V::W <= u16::MAX as usize);
     assert!(V::L <= u8::MAX as usize);
     let w = (V::W as u16).to_le_bytes();
     let s = V::TARGET_SUM.to_le_bytes();
-    [
-        V::Hash::ID,
-        V::N as u8,
-        w[0],
-        w[1],
-        V::L as u8,
-        s[0],
-        s[1],
-        s[2],
-        s[3],
-    ]
+    [V::N as u8, w[0], w[1], V::L as u8, s[0], s[1], s[2], s[3]]
 }
 
 /// Configuration for a [`WotsC`] upgrader.
@@ -199,10 +189,10 @@ impl<V: Variant> Offer<V> {
         namespace: &[u8],
         dialer: &P,
         listener: &P,
-    ) -> Transcript {
-        // Bind the locally selected suite even when two profiles have the same wire size.
-        let suite = const { suite_id::<V>() };
-        let mut transcript = handshake::start_transcript(namespace, PROTOCOL, suite.as_slice());
+    ) -> Transcript<Blake3> {
+        // Equal-width profiles can still have different target sums.
+        let params = const { chain_parameters::<V>() };
+        let mut transcript = handshake::start_transcript(namespace, PROTOCOL, params.as_slice());
         handshake::commit_syn(
             &mut transcript,
             self.timestamp_ms,
@@ -301,7 +291,7 @@ fn timestamp_within_bound(now_ms: u64, peer_ms: u64, bound: Duration) -> bool {
     now_ms.abs_diff(peer_ms) <= bound.as_millis_u64()
 }
 
-fn derive_direction_namespaces(transcript: &Transcript) -> (Vec<u8>, Vec<u8>) {
+fn derive_direction_namespaces(transcript: &Transcript<Blake3>) -> (Vec<u8>, Vec<u8>) {
     let session = transcript.fork(SESSION_ID_DOMAIN).summarize();
     (
         union(DIR_D2L_PREFIX, session.as_ref()),
@@ -848,7 +838,7 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{Blake3, ed25519};
+    use commonware_cryptography::ed25519;
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
     use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
     use commonware_math::algebra::Random;
@@ -857,7 +847,7 @@ mod tests {
     };
     use commonware_stream::{
         Entry as _, Handshake as _,
-        sake::{Identity, Legacy, Sake, X25519},
+        sake::{Identity, KeyedVersion, Sake, X25519},
         utils::codec::send_frame,
     };
     use commonware_utils::NonEmptyBytes;
@@ -872,7 +862,7 @@ mod tests {
     };
 
     /// Connection namespace shared by the test peers.
-    const NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_TEST";
+    const NS: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_TEST";
 
     fn admit(ok: bool) -> Admission<()> {
         if ok {
@@ -908,7 +898,7 @@ mod tests {
             let namespace = NonEmptyBytes::new(namespace).unwrap_or(NonEmptyBytes!(NS));
             let suite = self
                 .0
-                .keyed::<ed25519::PublicKey, _, Blake3>(X25519, Legacy::V1)
+                .keyed::<ed25519::PublicKey, _, Blake3>(X25519, KeyedVersion::V1)
                 .suite(&());
             let signature = self.0.identity().sign(&suite, namespace, msg).unwrap();
             ed25519::Signature::decode(signature).unwrap()
@@ -1987,6 +1977,36 @@ mod tests {
             // A slice still sharing the first payload's allocation could not become mutable.
             assert!(l_rx.pending.is_empty());
             assert!(mem::take(&mut l_rx.pending).try_into_mut().is_ok());
+        });
+    }
+
+    /// A canceled batch may already be on the wire. No later send can reuse its chain.
+    #[test]
+    fn dropped_pending_send_poisons_sender() {
+        deterministic::Runner::seeded(163).start(|_| async move {
+            // The sink writes the record, then waits for the peer to drain its one-byte buffer.
+            let (sink, stream) = mocks::Channel::init_with_buffer_size(1);
+            let chain = ChainSigner::<WotsCBlake3W16>::new([3; SEED_LEN], [4; LABEL_LEN]);
+            let verifier = ChainVerifier::new(chain.label(), chain.public_key());
+            let mut sender = Sender::new(sink, chain, NS.to_vec(), 256, 256);
+            let mut receiver = Receiver::new(stream, verifier, NS.to_vec(), 256);
+
+            // Drop the pending write and verify exactly what the peer could receive.
+            let batch = [b"first".as_slice(), b"second".as_slice()];
+            assert!(sender.send_many(batch).now_or_never().is_none());
+            for message in batch {
+                assert_eq!(receiver.recv().await.unwrap().coalesce(), message);
+            }
+
+            // Neither entry point may submit another record.
+            assert!(matches!(
+                sender.send(b"again").await,
+                Err(Error::StreamClosed)
+            ));
+            assert!(matches!(
+                sender.send_many(batch).await,
+                Err(Error::StreamClosed)
+            ));
         });
     }
 }

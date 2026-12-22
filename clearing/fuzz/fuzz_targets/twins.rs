@@ -64,7 +64,7 @@ use commonware_clearing_fuzz::{
 };
 use commonware_cryptography::{
     Digestible as _, Signer as _,
-    certificate::Scheme as _,
+    certificate::{Attester as _, Signer as _},
     ed25519::{PrivateKey, PublicKey},
     sha256::Digest,
 };

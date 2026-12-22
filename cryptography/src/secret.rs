@@ -14,7 +14,7 @@
 
 use core::{
     fmt::{Debug, Display, Formatter},
-    mem::{ManuallyDrop, MaybeUninit},
+    mem::MaybeUninit,
 };
 use ctutils::CtEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -42,13 +42,15 @@ impl<T> Drop for WipeOnDrop<T> {
 ///
 /// Only use with flat data types that have no pointers (e.g. `[u8; N]`).
 /// See [module-level documentation](self) for details.
-pub struct Secret<T>(ManuallyDrop<T>);
+// After extraction the wiped bytes need not represent a valid T.
+#[repr(transparent)]
+pub struct Secret<T>(MaybeUninit<T>);
 
 impl<T> Secret<T> {
     /// Creates a new `Secret` wrapping the given value.
     #[inline]
     pub const fn new(value: T) -> Self {
-        Self(ManuallyDrop::new(value))
+        Self(MaybeUninit::new(value))
     }
 
     /// Exposes the secret value for read-only access within a closure.
@@ -68,34 +70,36 @@ impl<T> Secret<T> {
     /// [`zeroize::Zeroizing`] if they contain sensitive data.
     #[inline]
     pub fn expose<R>(&self, f: impl for<'a> FnOnce(&'a T) -> R) -> R {
-        f(&self.0)
+        // SAFETY: The value stays initialized until the wrapper is consumed or dropped.
+        f(unsafe { self.0.assume_init_ref() })
     }
 
     /// Mutate the secret in place without letting the borrow escape.
     #[inline]
     pub(crate) fn expose_mut<R>(&mut self, f: impl for<'a> FnOnce(&'a mut T) -> R) -> R {
-        f(&mut self.0)
+        // SAFETY: The value is initialized and the caller has exclusive access.
+        f(unsafe { self.0.assume_init_mut() })
     }
 
-    /// Consumes the [Secret] and returns the inner value, zeroizing the original
-    /// memory location.
+    /// Returns the inner value and wipes the storage of the consumed [Secret].
     ///
-    /// Use this when you need to transfer ownership of the secret value (e.g.,
-    /// for APIs that consume the value).
+    /// Moving the secret before this call or the returned value afterwards may leave copies.
     #[inline]
-    pub fn expose_unwrap(self) -> T {
-        // Skip Secret::drop, which would drop the value a second time.
-        let mut this = ManuallyDrop::new(self);
-        let slot = WipeOnDrop(&raw mut *this.0);
-
+    pub fn expose_unwrap(mut self) -> T {
+        let slot = WipeOnDrop(self.0.as_mut_ptr());
         // SAFETY: Read the initialized value once, then wipe through the same pointer.
-        unsafe { slot.0.read() }
+        let value = unsafe { slot.0.read() };
+        drop(slot);
+
+        // The returned value now owns the destructor. The wiped slot is valid as MaybeUninit.
+        core::mem::forget(self);
+        value
     }
 }
 
 impl<T> Drop for Secret<T> {
     fn drop(&mut self) {
-        let slot = WipeOnDrop(&raw mut *self.0);
+        let slot = WipeOnDrop(self.0.as_mut_ptr());
         // SAFETY: Drop the initialized value once, then wipe through the same pointer.
         unsafe { slot.0.drop_in_place() };
     }
@@ -133,7 +137,7 @@ impl<T: CtEq> Eq for Secret<T> {}
 #[commonware_macros::test_group("miri")]
 mod tests {
     use super::*;
-    use crate::{Hasher as _, Sha3_256, transcript::Hasher as _};
+    use crate::{Hasher as _, SecretHasher as _, Sha3_256};
     use core::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -191,7 +195,7 @@ mod tests {
         let mut hasher = Sha3_256::default();
         hasher.update(b"secret");
         let state = Secret::new(hasher).expose_unwrap();
-        assert_eq!(state.snapshot(), Sha3_256::hash(&[b"secret"]).0);
+        assert_eq!(state.snapshot(), Sha3_256::hash(&[b"secret"]));
         assert_wiped(state, false);
     }
 

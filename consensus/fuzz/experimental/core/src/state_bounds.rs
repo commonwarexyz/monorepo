@@ -179,7 +179,7 @@ pub struct PeerVote<D> {
 
 /// The peer-vote log of the engine of participant `me`: every notarize, nullify and
 /// finalize vote in `events` that another participant signed, in export order.
-pub fn peer_votes<S: certificate::Scheme, D: Digest>(
+pub fn peer_votes<S: certificate::Attester, D: Digest>(
     events: &[RecordedEvent<S, D>],
     me: Participant,
 ) -> Vec<PeerVote<D>> {
@@ -219,7 +219,7 @@ pub fn peer_votes<S: certificate::Scheme, D: Digest>(
 /// The voter prunes at the start of each loop iteration and handles one certificate
 /// per iteration, so when it exports its newest finalization its last finished prune
 /// used the one before.
-pub fn second_finalization<S: certificate::Scheme, D: Digest>(
+pub fn second_finalization<S: certificate::Attester, D: Digest>(
     events: &[RecordedEvent<S, D>],
 ) -> View {
     let views: BTreeSet<View> = events
@@ -244,7 +244,7 @@ pub fn second_finalization<S: certificate::Scheme, D: Digest>(
 /// view `a`, the leader round `a + 1` and the views the optimistic frontier slides
 /// over, up to `a + lookahead + 1` and never past the end of `a`'s term. An event
 /// the recorder judged invalid is no anchor.
-pub fn anchors<S: certificate::Scheme, D: Digest>(
+pub fn anchors<S: certificate::Attester, D: Digest>(
     events: &[RecordedEvent<S, D>],
 ) -> BTreeSet<View> {
     events
@@ -483,7 +483,7 @@ pub struct Measurement<D> {
 /// # Panics
 ///
 /// Panics with the violated invariant's id first.
-pub fn check<S: certificate::Scheme, D: Digest>(
+pub fn check<S: certificate::Attester, D: Digest>(
     metrics: &str,
     node: &Node,
     events: &[RecordedEvent<S, D>],
@@ -511,7 +511,7 @@ pub fn check<S: certificate::Scheme, D: Digest>(
 ///
 /// Panics with the violated invariant's id first.
 #[allow(clippy::too_many_arguments)]
-pub fn check_with_retention<S: certificate::Scheme, D: Digest>(
+pub fn check_with_retention<S: certificate::Attester, D: Digest>(
     metrics: &str,
     node: &Node,
     events: &[RecordedEvent<S, D>],

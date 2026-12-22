@@ -25,7 +25,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use commonware_codec::{Copying, Decode as _, DecodeExt, Encode, FixedSize as _};
 use commonware_cryptography::{
     Recoverable as _, Signer as _, Verifier as _,
-    certificate::{AssemblyError, Roster as _, Scheme as _, Subject, Verifier as _},
+    certificate::{AssemblyError, Attester as _, Roster as _, Signer as _, Subject, Verifier as _},
     secp256r1::{certificate::Certificate, recoverable, standard},
     sha256::Digest as Sha256Digest,
 };
@@ -767,7 +767,9 @@ fn certify(signers: u8, message: &[u8], change: CertificateChange) {
     }
 
     let signed = attestations.len();
-    let quorum = N3f1::quorum(NUM_KEYS) as usize;
+    let quorum = N3f1::quorum(commonware_utils::NZU32!(
+        u32::try_from(NUM_KEYS).expect("committee size fits in u32")
+    )) as usize;
     let Some(attestations) = NonEmpty::try_new(attestations.into_iter()) else {
         return;
     };

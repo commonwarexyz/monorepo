@@ -78,7 +78,7 @@ use commonware_consensus_fuzz_core::{
     utils::Partition,
     yielding_sync,
 };
-use commonware_cryptography::{certificate::Scheme as _, sha256::Digest as Sha256Digest};
+use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{Clock, Metrics as _, Supervisor as _, deterministic};
 use commonware_utils::{Faults as _, FuzzRng, N3f1, NZUsize, channel::ring, probability};
@@ -1164,7 +1164,11 @@ async fn blackout_phase<P: Simplex>(
                 .iter()
                 .filter(|&i| P::slots_left(managed[i].scheme()) != Some(0))
                 .count();
-            if voting < N3f1::quorum(PARTICIPANTS) as usize {
+            if voting
+                < N3f1::quorum(commonware_utils::NZU32!(
+                    u32::try_from(PARTICIPANTS).expect("committee size fits in u32")
+                )) as usize
+            {
                 slots_exhausted = true;
                 break;
             }
@@ -1236,7 +1240,7 @@ async fn blackout_phase<P: Simplex>(
     }
 
     let live_reporters: Vec<ChaosReporter<P>> = live.iter().map(|i| reporters[i].clone()).collect();
-    if schemes.iter().any(|scheme| scheme.is_stateful()) {
+    if schemes.iter().any(|scheme| P::slots_left(scheme).is_some()) {
         let logs: Vec<_> = live_reporters
             .iter()
             .map(|reporter| reporter.audit())
@@ -1350,10 +1354,8 @@ mod tests {
         certificate::Roster as _, ed25519::PublicKey as Ed25519PublicKey,
     };
     use commonware_cryptography_wots_c::{
-        WotsCBlake3W16,
-        consensus::{
-            Certificate as WotsCCertificate, Epoch2p4Roots2, EpochConfig as _, VoteSignature,
-        },
+        TreeLayout, WotsCBlake3W16,
+        consensus::{Certificate as WotsCCertificate, VoteSignature},
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::Runner as _;
@@ -1539,7 +1541,7 @@ mod tests {
     struct SimplexWotsCSmall;
 
     impl Simplex for SimplexWotsCSmall {
-        type Scheme = wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, Epoch2p4Roots2>;
+        type Scheme = wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, TreeLayout<2, 3>>;
         type Elector = RoundRobin;
 
         fn elector(_term_length: TermLength, _optimistic_views: ViewDelta) -> Self::Elector {
@@ -1551,13 +1553,13 @@ mod tests {
             namespace: &[u8],
             n: u32,
         ) -> (Vec<Ed25519PublicKey>, Vec<Self::Scheme>) {
-            let keys = WotsCKeys::<Epoch2p4Roots2>::generate(n);
+            let keys = WotsCKeys::<TreeLayout<2, 3>>::generate(n);
             (keys.participants(), keys.signers(namespace))
         }
 
         fn restart_scheme(scheme: &Self::Scheme, namespace: &[u8]) -> Self::Scheme {
             let n = u32::try_from(scheme.participants().len()).expect("participants fit in u32");
-            WotsCKeys::<Epoch2p4Roots2>::generate(n).restart(scheme, namespace)
+            WotsCKeys::<TreeLayout<2, 3>>::generate(n).restart(scheme, namespace)
         }
 
         fn slots_left(scheme: &Self::Scheme) -> Option<u64> {
@@ -1565,13 +1567,13 @@ mod tests {
         }
 
         fn signature_slot(
-            signature: &VoteSignature<WotsCBlake3W16, Epoch2p4Roots2>,
+            signature: &VoteSignature<WotsCBlake3W16, TreeLayout<2, 3>>,
         ) -> Option<u64> {
             Some(wots_c_signature_slot(signature))
         }
 
         fn certificate_slots(
-            certificate: &WotsCCertificate<WotsCBlake3W16, Epoch2p4Roots2>,
+            certificate: &WotsCCertificate<WotsCBlake3W16, TreeLayout<2, 3>>,
         ) -> Vec<(Participant, u64)> {
             wots_c_certificate_slots(certificate)
         }

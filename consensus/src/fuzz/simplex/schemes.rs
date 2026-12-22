@@ -21,8 +21,8 @@ use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_cryptography_ml_dsa::MlDsa44;
 use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
 use commonware_cryptography_wots_c::{
-    LABEL_LEN, SEED_LEN, Variant, WotsCBlake3W16,
-    consensus::{Epoch2p10Roots4, EpochConfig, EpochRoots, EpochTree},
+    LABEL_LEN, SEED_LEN, TreeLayout, Variant, WotsCBlake3W16,
+    consensus::{EpochConfig, EpochRoots, EpochTree},
 };
 use commonware_math::algebra::Random as _;
 use commonware_runtime::deterministic;
@@ -291,7 +291,7 @@ impl Simplex for SimplexFaest {
 }
 
 /// The WOTS+C epoch tree of the fuzz committee.
-type WotsCEpoch = Epoch2p10Roots4;
+type WotsCEpoch = TreeLayout<4, 8>;
 
 /// What a WOTS+C committee keeps across runs, in participant order: identity keys, tree seeds
 /// and registered roots. It holds no signer, so no slot is spent across runs.
@@ -428,8 +428,10 @@ mod tests {
         types::{Epoch, Round, TermLength, View, ViewDelta},
     };
     use arbitrary::{Arbitrary as _, Unstructured};
-    use commonware_cryptography::certificate::{Attestation, Scheme as _, mocks::Fixture};
-    use commonware_cryptography_wots_c::consensus::{Epoch2p4Roots2, EpochConfig as _};
+    use commonware_cryptography::certificate::{
+        Attestation, Attester as _, Signer as _, StatefulSigner as _, mocks::Fixture,
+    };
+    use commonware_cryptography_wots_c::TreeLayout;
     use commonware_invariants::minifuzz;
     use commonware_macros::{test_group, test_traced};
     use commonware_parallel::Sequential;
@@ -664,7 +666,7 @@ mod tests {
             for (index, scheme) in fixture.schemes.iter().enumerate() {
                 assert_eq!(SimplexWotsC::slots_left(scheme), Some(slots));
                 let attestation = scheme
-                    .sign::<Sha256Digest>(subject)
+                    .sign_after::<Sha256Digest>(subject, 0)
                     .expect("a signer signs");
                 assert_eq!(SimplexWotsC::slots_left(scheme), Some(slots - 1));
                 assert!(fixture.verifier.verify_attestation::<_, Sha256Digest>(
@@ -685,7 +687,7 @@ mod tests {
     struct SimplexWotsCSmall;
 
     impl Simplex for SimplexWotsCSmall {
-        type Scheme = wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, Epoch2p4Roots2>;
+        type Scheme = wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, TreeLayout<2, 3>>;
         type Elector = RoundRobin;
 
         fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
@@ -697,7 +699,7 @@ mod tests {
             namespace: &[u8],
             n: u32,
         ) -> Fixture<Self::Scheme> {
-            wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(context, namespace, n)
+            wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>(context, namespace, n)
         }
 
         fn slots_left(scheme: &Self::Scheme) -> Option<u64> {
@@ -710,7 +712,7 @@ mod tests {
     /// the fuzzing budget finalizes.
     #[test]
     fn test_wots_c_exhaustion_ends_run() {
-        const CONTAINERS: u64 = 3 * Epoch2p4Roots2::SLOTS as u64;
+        const CONTAINERS: u64 = 3 * TreeLayout::<2, 3>::SLOTS as u64;
         for mode in [Mode::Standard, Mode::Twin] {
             let input = connected_input(SEED, CONTAINERS, TermLength::ONE);
             assert_eq!(

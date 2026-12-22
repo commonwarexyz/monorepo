@@ -20,7 +20,7 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Digest, Hasher, Sha256,
     bls12381::primitives::variant::{MinPk, MinSig},
-    certificate::{Scheme as CertificateScheme, mocks::Fixture},
+    certificate::{Attester as CertificateScheme, mocks::Fixture},
     ed25519::PublicKey,
     sha256,
 };

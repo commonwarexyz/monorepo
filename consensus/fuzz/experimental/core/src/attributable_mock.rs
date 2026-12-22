@@ -12,8 +12,8 @@ use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt, Writ
 use commonware_cryptography::{
     Digest,
     certificate::{
-        self, AssemblyError, Attestation, Membership, Roster, Scheme as CertificateScheme, Signers,
-        UnboundedCodec, Verification, Verifier,
+        self, AssemblyError, Attestation, Attester as CertificateScheme, Membership, Roster,
+        Signers, UnboundedCodec, Verification, Verifier,
     },
     ed25519::PublicKey as Ed25519PublicKey,
 };
@@ -169,12 +169,14 @@ impl Roster for Scheme {
     }
 }
 
-impl CertificateScheme for Scheme {
-    type Signature = <Inner as CertificateScheme>::Signature;
-
+impl commonware_cryptography::certificate::Signer for Scheme {
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
         self.inner.sign(subject).map(Self::from_inner)
     }
+}
+
+impl CertificateScheme for Scheme {
+    type Signature = <Inner as CertificateScheme>::Signature;
 
     fn verify_attestation<R, D>(
         &self,

@@ -81,10 +81,10 @@ impl Protocol {
         }
     }
 
-    const fn legacy(self) -> Option<sake::Legacy> {
+    const fn legacy(self) -> Option<sake::KeyedVersion> {
         match self {
-            Self::KeyedV0 => Some(sake::Legacy::V0),
-            Self::KeyedV1 => Some(sake::Legacy::V1),
+            Self::KeyedV0 => Some(sake::KeyedVersion::V0),
+            Self::KeyedV1 => Some(sake::KeyedVersion::V1),
             _ => None,
         }
     }

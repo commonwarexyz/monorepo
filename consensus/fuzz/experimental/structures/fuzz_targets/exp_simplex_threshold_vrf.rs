@@ -17,7 +17,8 @@ use commonware_cryptography::{
         tle,
     },
     certificate::{
-        AssemblyError, Attestation, Membership, Roster as _, Scheme as _, Verifier, mocks::Fixture,
+        AssemblyError, Attestation, Attester as _, Membership, Roster as _, Signer as _, Verifier,
+        mocks::Fixture,
     },
     ed25519::{PrivateKey, PublicKey},
     sha256::Digest,
@@ -132,7 +133,9 @@ fn votes(u: &mut Unstructured<'_>, n: usize) -> arbitrary::Result<Vec<VoteInput>
     let min = if u.ratio(1, 4)? {
         0
     } else {
-        N3f1::quorum(n) as usize
+        N3f1::quorum(commonware_utils::NZU32!(
+            u32::try_from(n).expect("committee size fits in u32")
+        )) as usize
     };
     let mut signers: Vec<_> = (0..n).collect();
     (0..u.int_in_range(min..=n)?)
@@ -435,7 +438,9 @@ impl<V: Variant> Committee<V> {
     }
 
     fn quorum(&self) -> usize {
-        N3f1::quorum(self.signers.len()) as usize
+        N3f1::quorum(commonware_utils::NZU32!(
+            u32::try_from(self.signers.len()).expect("committee size fits in u32")
+        )) as usize
     }
 
     /// Returns the signatures of the participant at `signer` over `subject`.

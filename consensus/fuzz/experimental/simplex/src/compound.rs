@@ -142,7 +142,13 @@ pub(crate) fn prepare(
     let gst = gst_after(input.runtime_tape());
     let temporary = |heal_by| Lifetime::Temporary { heal_by };
 
-    let mut budget = FaultBudget::new(n, N3f1::max_faults(n) as usize).with_barrier(gst);
+    let mut budget = FaultBudget::new(
+        n,
+        N3f1::max_faults(commonware_utils::NZU32!(
+            u32::try_from(n).expect("committee size fits in u32")
+        )) as usize,
+    )
+    .with_barrier(gst);
     if !should_bound_standard_liveness(input) {
         budget.enter(Phase::SafetyOnly);
     }

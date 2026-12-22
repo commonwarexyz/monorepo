@@ -602,15 +602,11 @@ mod fuzz {
 
     impl<'a, V: Variant> Arbitrary<'a> for Sharing<V> {
         fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-            let total: u32 = u.int_in_range(1..=100)?;
+            let total = NZU32!(u.int_in_range(1..=100)?);
             let mode: Mode = u.arbitrary()?;
             let seed: u64 = u.arbitrary()?;
             let poly = Poly::new(TestRng::new(seed), N3f1::quorum(total) - 1);
-            Ok(Self::new(
-                mode,
-                NZU32!(total),
-                Poly::<V::Public>::commit(poly),
-            ))
+            Ok(Self::new(mode, total, Poly::<V::Public>::commit(poly)))
         }
     }
 }

@@ -17,7 +17,7 @@ use commonware_consensus::{
     simplex::types::Activity,
     types::{Attributable as _, View, ViewDelta},
 };
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Attester};
 use commonware_utils::{Participant, sync::Mutex};
 use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData, sync::Arc};
 
@@ -291,7 +291,7 @@ impl<R, S, D> DurabilityTap<R, S, D> {
 impl<R, S, D> Reporter for DurabilityTap<R, S, D>
 where
     R: Reporter<Activity = Activity<S, D>>,
-    S: Scheme,
+    S: Attester,
     D: Digest,
 {
     type Activity = Activity<S, D>;

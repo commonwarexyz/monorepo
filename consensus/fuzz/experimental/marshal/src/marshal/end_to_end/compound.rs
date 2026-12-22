@@ -234,7 +234,13 @@ pub(crate) fn prepare_with<I>(
         input.degraded_network = false;
     }
     let input = &*input;
-    let mut budget = FaultBudget::new(n, N3f1::max_faults(n) as usize).with_barrier(FAULT_PHASE);
+    let mut budget = FaultBudget::new(
+        n,
+        N3f1::max_faults(commonware_utils::NZU32!(
+            u32::try_from(n).expect("committee size fits in u32")
+        )) as usize,
+    )
+    .with_barrier(FAULT_PHASE);
     if liveness(input, coding) == Liveness::SafetyOnly {
         budget.enter(Phase::SafetyOnly);
     }
