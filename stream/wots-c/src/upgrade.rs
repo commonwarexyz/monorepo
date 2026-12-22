@@ -1,14 +1,15 @@
-//! Exercise both SAKE exchanges through the same registry.
+//! Exercise CUPS and signed entries through the same upgrader.
 
 use crate::Chains;
 use commonware_codec::{DecodeExt, Encode, FixedSize};
 use commonware_cryptography::{
-    ChaCha20Poly1305, Signer as _,
+    ChaCha20Poly1305, Sha3_256, Signer as _,
     ed25519::{PrivateKey, PublicKey, Signature},
     handshake::sake::{
         Context, Error as HandshakeError, Names, Syn, Version, dial_end, dial_start, listen_start,
         signing::Signing,
     },
+    secp256r1::standard,
 };
 use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::{ChainedSignature, WotsCBlake3W16};
@@ -19,7 +20,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Admission, Entry as _, Receiver as _, SakeCups, Sender as _, Upgrader, cups,
     sake::{self, Identity, KeyedVersion, Sake, X25519},
-    signed::{Half, Registry},
+    signed::{self, Half, SakeSigned},
     utils::codec::{recv_frame, send_frame},
 };
 use commonware_utils::{SystemTimeExt as _, test_rng};
@@ -31,20 +32,34 @@ const LIMIT: u32 = 1024;
 const SCHEME: u8 = 3;
 type Plain = SakeCups<PublicKey, ChaCha20Poly1305>;
 type Records = Chains<WotsCBlake3W16>;
-type Mixed = Registry<PublicKey, ChaCha20Poly1305, Records, PublicKey, Blake3>;
+type Mixed = SakeSigned<PublicKey, ChaCha20Poly1305, Records>;
 
 fn key(index: u64) -> PublicKey {
     PrivateKey::from_seed(index).public_key()
 }
 
-pub(super) fn handshake(index: u64) -> Sake<PublicKey> {
+/// Names a node by the key it uses for CUPS. `keys` registers any others.
+pub(super) fn handshake(
+    index: u64,
+    keys: impl FnOnce(Identity<PublicKey>) -> Identity<PublicKey>,
+) -> Sake<PublicKey> {
     let identity = Identity::new(key(index)).with::<Blake3>(PrivateKey::from_seed(index), X25519);
     let bound = Duration::from_secs(10);
-    Sake::new(identity, bound, bound)
+    Sake::new(keys(identity), bound, bound)
 }
 
-fn registry(index: u64) -> Mixed {
-    Mixed::new(handshake(index), SCHEME, PrivateKey::from_seed(index + 10))
+/// Returns a node that also holds the `signing` keys for signed records.
+fn node(index: u64, signing: impl IntoIterator<Item = u64>) -> Mixed {
+    Mixed::new(handshake(index, |identity| {
+        signing.into_iter().fold(identity, |identity, seed| {
+            identity.with::<Blake3>(PrivateKey::from_seed(seed), Signing::<Records>::default())
+        })
+    }))
+}
+
+/// The entry [node] registers its signing keys for.
+fn signed(node: &Mixed) -> signed::Entry<sake::Named<PublicKey, Signing<Records>, Blake3>> {
+    node.signed_named(SCHEME)
 }
 
 /// Each pair lists the dialer's suite first. The listener must select `pairs[selected]`.
@@ -120,8 +135,8 @@ where
 fn cups_only_peers_can_dial_and_listen() {
     deterministic::Runner::seeded(7).start(|context| async move {
         // One node uses only the stock upgrader, including for its first frame.
-        let old = Plain::new(handshake(0));
-        let new = registry(1);
+        let old = Plain::new(handshake(0, |identity| identity));
+        let new = node(1, []);
         let keyed = |v, c| {
             let a = old.keyed::<PublicKey, _, Blake3>(X25519, v, c).suite(&());
             let b = new.keyed::<PublicKey, _, Blake3>(X25519, v, c).suite(&());
@@ -152,21 +167,42 @@ fn cups_only_peers_can_dial_and_listen() {
     });
 }
 
+/// One listener serves every entry a rollout can move through. The entries share a name and
+/// differ in record protocol, SAKE version, identity key type and transcript hasher.
 #[test]
-fn listener_accepts_cups_and_signed_records_for_the_same_peer() {
+fn listener_accepts_every_entry_for_the_same_peer() {
     deterministic::Runner::seeded(13).start(|context| async move {
-        // Use the same names and identity keys so only the scheme byte selects the entry.
-        let node = |i| Mixed::new(handshake(i), SCHEME, PrivateKey::from_seed(i));
-        let dialer = node(0);
-        let listener = node(1);
+        // Use one Ed25519 key for four entries so only the entry tells them apart.
+        let p256 = |i| standard::PrivateKey::from_seed(i);
+        let node = |i| {
+            Mixed::new(handshake(i, |identity| {
+                identity
+                    .with::<Blake3>(PrivateKey::from_seed(i), Signing::<Records>::default())
+                    .with::<Sha3_256>(p256(i), Signing::<Records>::default())
+            }))
+        };
+        let (dialer, listener) = (node(0), node(1));
+        let cups_keyed = listener
+            .keyed::<PublicKey, _, Blake3>(X25519, KeyedVersion::V0, cups::Version::V0)
+            .suite(&());
+        let signed_keyed = listener
+            .signed_keyed::<PublicKey, Blake3>(KeyedVersion::V1)
+            .suite(&());
         let cups = listener.named::<PublicKey, _, Blake3>(X25519, 2, cups::Version::V1);
-        let signed = listener.signed();
+        let blake3 = signed(&listener);
+        let sha3 = listener.signed_named::<standard::PublicKey, Sha3_256>(SCHEME + 1);
         let pairs = [
+            (cups_keyed.clone(), cups_keyed),
+            (signed_keyed.clone(), signed_keyed),
             (cups.suite(&key(0)), cups.suite(&key(1))),
-            (signed.suite(&key(0)), signed.suite(&key(1))),
+            (blake3.suite(&key(0)), blake3.suite(&key(1))),
+            (
+                sha3.suite(&p256(0).public_key()),
+                sha3.suite(&p256(1).public_key()),
+            ),
         ];
 
-        // Keep admission fixed while dialing once under each peer set.
+        // Keep admission fixed while dialing once under each entry.
         for (selected, (own, peer)) in pairs.iter().cloned().enumerate() {
             let (tx, rx) = exchange(
                 &context,
@@ -178,7 +214,8 @@ fn listener_accepts_cups_and_signed_records_for_the_same_peer() {
             .await;
             assert!(matches!(
                 (selected, tx, rx),
-                (0, Half::Cups(_), Half::Cups(_)) | (1, Half::Signed(_), Half::Signed(_))
+                (0 | 2, Half::Cups(_), Half::Cups(_))
+                    | (1 | 3 | 4, Half::Signed(_), Half::Signed(_))
             ));
         }
     });
@@ -209,11 +246,11 @@ fn wots_c_keys_complete_sake_v0() {
 }
 
 #[test]
-fn registry_dials_a_direct_sake_listener() {
+fn signed_entry_dials_a_direct_sake_listener() {
     deterministic::Runner::seeded(12).start(|mut context| async move {
         // The listener uses the SAKE message types directly.
-        let a = registry(0);
-        let remote = a.signed().suite(&key(11));
+        let a = node(0, [10]);
+        let remote = signed(&a).suite(&key(11));
         let (sink, mut inbound) = mocks::Channel::init();
         let (mut outbound, stream) = mocks::Channel::init();
         let dial = a.dial(
@@ -278,9 +315,9 @@ fn registry_dials_a_direct_sake_listener() {
 fn signed_entry_rotates_both_keys_under_the_same_names() {
     deterministic::Runner::seeded(8).start(|context| async move {
         // Each endpoint holds both keys. A dial can select the older key on either side.
-        let a = registry(0).with(PrivateKey::from_seed(20));
-        let b = registry(1).with(PrivateKey::from_seed(21));
-        let entry = a.signed();
+        let a = node(0, [10, 20]);
+        let b = node(1, [11, 21]);
+        let entry = signed(&a);
         for (dialer, listener) in [(10, 11), (10, 21), (20, 11), (20, 21)] {
             let left = entry.suite(&key(dialer));
             let right = entry.suite(&key(listener));
@@ -299,8 +336,8 @@ fn signed_entry_rotates_both_keys_under_the_same_names() {
 #[test]
 fn unheld_key_sends_nothing() {
     deterministic::Runner::seeded(9).start(|context| async move {
-        let dialer = registry(0);
-        let entry = dialer.signed();
+        let dialer = node(0, [10]);
+        let entry = signed(&dialer);
         let (sink, mut incoming) = mocks::Channel::init();
         let (_sink, stream) = mocks::Channel::init();
         let result = dialer
@@ -324,9 +361,9 @@ fn unheld_key_sends_nothing() {
 fn admission_cannot_combine_two_different_pairs() {
     deterministic::Runner::seeded(10).start(|context| async move {
         // Both keys are admitted separately, but never as (10, 11).
-        let a = registry(0);
-        let b = registry(1).with(PrivateKey::from_seed(21));
-        let suite = |i| a.signed().suite(&key(i));
+        let a = node(0, [10]);
+        let b = node(1, [11, 21]);
+        let suite = |i| signed(&a).suite(&key(i));
         let pairs = vec![(suite(10), Some(suite(21))), (suite(20), Some(suite(11)))];
         let remote = suite(11);
         let (d_sink, l_stream) = mocks::Channel::init();
@@ -405,10 +442,10 @@ fn signed_exchange_authenticates_the_claim_chain_key_and_proof() {
             (1, rekey, key(0), SCHEME, key(1)),
             (2, corrupt, key(0), SCHEME, key(1)),
         ] {
-            let a = registry(0);
-            let b = Mixed::new(handshake(1), scheme, PrivateKey::from_seed(11));
-            let remote = a.signed().suite(&key(11));
-            let allowed = b.signed().suite(&key(10));
+            let a = node(0, [10]);
+            let b = node(1, [11]);
+            let remote = signed(&a).suite(&key(11));
+            let allowed = b.signed_named::<_, Blake3>(scheme).suite(&key(10));
             let (inner, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
             let relay = Relay {
@@ -461,10 +498,4 @@ fn signed_exchange_authenticates_the_claim_chain_key_and_proof() {
             }
         }
     });
-}
-
-#[test]
-#[should_panic(expected = "scheme byte reserved for the signed entry")]
-fn a_scheme_cannot_select_both_protocols() {
-    registry(0).named::<PublicKey, _, Blake3>(X25519, SCHEME, cups::Version::V1);
 }

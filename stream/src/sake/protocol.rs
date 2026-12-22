@@ -380,7 +380,7 @@ type EntryTypes<P, K, H> = PhantomData<fn(P, K, H) -> (P, K, H)>;
 /// }
 /// ```
 pub struct Named<P, K, H = Blake3> {
-    pub(crate) scheme: u8,
+    scheme: u8,
     types: EntryTypes<P, K, H>,
 }
 
@@ -478,7 +478,7 @@ struct Session<'a> {
 
 /// Only a KEM transcript can supply a CUPS secret. A signing session retains the
 /// concrete record keys of the selected configuration.
-pub(crate) enum Material {
+pub enum Material {
     Shared(Secret),
     #[cfg(not(commonware_stability_BETA))]
     Signed(Box<dyn Any + Send>),
@@ -585,7 +585,7 @@ struct Pair<S, K, H> {
 
 impl<S: Signer, K: Exchange<Output<H>: Into<Material>>, H: Hasher> Pair<S, K, H> {
     /// Caches the V2 key hash before erasing the configuration.
-    fn erased(signer: S) -> (Id, Arc<dyn Mode>) {
+    fn erased(signer: S, _exchange: K) -> (Id, Arc<dyn Mode>) {
         let key = Key::new::<H>(signer.public_key());
         let pair = Self {
             signer,
@@ -861,7 +861,7 @@ impl<S: Signer, K: Exchange<Output<H>: Into<Material>>, H: Hasher> Mode for Pair
 /// ```
 #[derive(Clone)]
 pub struct Sake<N> {
-    pub(crate) identity: Identity<N>,
+    identity: Identity<N>,
     synchrony_bound: Duration,
     max_handshake_age: Duration,
 }
@@ -989,7 +989,8 @@ impl<N> Identity<N> {
         &self.name
     }
 
-    /// Register `signer` for its public key type, the given KEM and transcript hasher `H`.
+    /// Register `signer` for its public key type, the given exchange and transcript hasher `H`.
+    /// The exchange is a KEM or an exchange of record signing keys.
     ///
     /// The same key can serve several configurations. Each configuration can hold several keys
     /// and uses the last signer added as its default.
@@ -997,17 +998,12 @@ impl<N> Identity<N> {
     /// # Panics
     ///
     /// Panics if the configuration already holds this public key.
-    pub fn with<H: Hasher>(mut self, signer: impl Signer, kem: impl Kem) -> Self {
-        self.insert::<H, _>(signer, kem);
-        self
-    }
-
-    pub(crate) fn insert<H: Hasher, K: Exchange<Output<H>: Into<Material>>>(
-        &mut self,
+    pub fn with<H: Hasher>(
+        mut self,
         signer: impl Signer,
-        _exchange: K,
-    ) {
-        let (id, signer) = Pair::<_, K, H>::erased(signer);
+        exchange: impl Exchange<Output<H>: Into<Material>>,
+    ) -> Self {
+        let (id, signer) = Pair::<_, _, H>::erased(signer, exchange);
         let key = signer.key();
         assert!(
             self.holding(&id, key.encoded.as_ref()).is_none(),
@@ -1018,6 +1014,7 @@ impl<N> Identity<N> {
             id.hasher
         );
         Arc::make_mut(&mut self.signers).push((id.types, signer));
+        self
     }
 
     /// Returns the width of the largest encoded signature of any added configuration.

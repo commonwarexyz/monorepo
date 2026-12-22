@@ -606,11 +606,11 @@
 
 use commonware_runtime::IoBuf;
 #[commonware_macros::stability(ALPHA)]
-use commonware_stream::signed;
+use commonware_stream::signed::SakeSigned;
 use commonware_stream::{
-    SakeCupsSuite, Upgrader as StreamUpgrader,
+    Upgrader as StreamUpgrader,
     cups::Cups,
-    sake::{Identity, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{Array, NonEmptyBytes};
 use std::sync::Arc;
@@ -749,51 +749,16 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<N: Clone, C, R, P, H> HasIdentity for signed::Registry<N, C, R, P, H> {
-    type Identity = Self;
+impl<N: Clone, C, R> HasIdentity for SakeSigned<N, C, R> {
+    type Identity = Identity<N>;
 
-    fn identity(&self) -> &Self {
-        self
+    fn identity(&self) -> &Self::Identity {
+        self.handshake.identity()
     }
 }
 
-/// Each address record uses the identity key of its entry, independent of the connection.
-#[commonware_macros::stability(ALPHA)]
-impl<N: Array, C, R, P, H> Records<N, signed::Suite> for signed::Registry<N, C, R, P, H>
-where
-    Self: StreamUpgrader,
-{
-    fn signatures(&self) -> Signatures<N> {
-        self.sake_identity().signatures()
-    }
-
-    fn sign(
-        &self,
-        own: &signed::Suite,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-    ) -> Option<IoBuf> {
-        self.sign(own, namespace, message)
-    }
-
-    fn verify(
-        &self,
-        name: &N,
-        suite: &signed::Suite,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        self.verify(name, suite, namespace, message, signature)
-    }
-
-    fn scheme(&self, suite: &signed::Suite) -> Option<u8> {
-        suite.scheme()
-    }
-}
-
-/// CUPS selects record framing. The handshake suite selects the identity key.
-impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
+/// The handshake suite selects the identity key, whatever records follow the handshake.
+impl<N: Array, S: AsRef<sake::Suite>> Records<N, S> for Identity<N> {
     fn signatures(&self) -> Signatures<N> {
         let max_named_size = self.max_signature_size();
         let Some(keyed_size) = self.keyed_signature_size() else {
@@ -809,28 +774,23 @@ impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
         }
     }
 
-    fn sign(
-        &self,
-        own: &SakeCupsSuite,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-    ) -> Option<IoBuf> {
-        self.sign(own.handshake(), namespace, message)
+    fn sign(&self, own: &S, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
+        self.sign(own.as_ref(), namespace, message)
     }
 
     fn verify(
         &self,
         name: &N,
-        suite: &SakeCupsSuite,
+        suite: &S,
         namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        self.verify(name, suite.handshake(), namespace, message, signature)
+        self.verify(name, suite.as_ref(), namespace, message, signature)
     }
 
-    fn scheme(&self, suite: &SakeCupsSuite) -> Option<u8> {
-        suite.handshake().scheme()
+    fn scheme(&self, suite: &S) -> Option<u8> {
+        suite.as_ref().scheme()
     }
 }
 
@@ -856,6 +816,7 @@ mod tests {
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
     use commonware_cryptography::{
         Blake3, ChaCha20Poly1305, Signer, ed25519,
+        handshake::sake::signing::Signing,
         secp256r1::standard,
         transcript::{Transcript, Version as Framing},
     };
@@ -868,7 +829,7 @@ mod tests {
         telemetry::metrics::{count_running_tasks, metric_samples},
         tokio,
     };
-    use commonware_stream::{Entry as _, Peers, SakeCups, cups, sake, signed::Registry};
+    use commonware_stream::{Entry as _, Peers, SakeCups, SakeCupsSuite, cups, signed};
     use commonware_stream_wots_c::Chains;
     use commonware_utils::{
         NZDuration, NZU32, NZUsize, SystemTimeExt as _, TryCollect, Widen,
@@ -3359,7 +3320,7 @@ mod tests {
                 &signature
             ));
         }
-        let Signatures::Both { verify_keyed, .. } = identity.signatures() else {
+        let Signatures::Both { verify_keyed, .. } = Records::<_, SakeCupsSuite>::signatures(&identity) else {
             panic!("expected keyed and named signatures");
         };
         assert!(!verify_keyed(
@@ -3373,7 +3334,7 @@ mod tests {
         let name = standard::PrivateKey::from_seed(0).public_key();
         let identity = Identity::new(name.clone()).with::<Blake3>(signer, sake::X25519);
         assert!(matches!(
-            identity.signatures(),
+            Records::<_, SakeCupsSuite>::signatures(&identity),
             Signatures::NamedOnly { .. }
         ));
         let signature =
@@ -3393,28 +3354,21 @@ mod tests {
     }
 
     #[test]
-    fn registry_address_records_follow_the_selected_key_and_scheme() {
+    fn signed_entry_address_records_follow_the_selected_key() {
         // Keep the first key after installing a new default under the same scheme.
         let peers = MultiPeers::new(1, 4200);
         let key = ed25519::PrivateKey::from_seed(10);
         let next = ed25519::PrivateKey::from_seed(11);
-        let registry = |scheme| {
-            Registry::<_, ChaCha20Poly1305, Chains, _, Blake3>::new(
-                peers.handshake(0, false),
-                scheme,
-                key.clone(),
-            )
-        };
-        let local = registry(3).with(next.clone());
-        let own = local.signed().suite(&key.public_key());
-        let sign =
-            |suite: &signed::Suite| Records::sign(&local, suite, GOSSIP_NAMESPACE, GOSSIP_MESSAGE);
-        let signature = sign(&own).unwrap();
+        let local = peers.signed(0, [key.clone(), next.clone()]);
+        let entry = local.signed_named::<ed25519::PublicKey, Blake3>(3);
+        let own = entry.suite(&key.public_key());
+        let identity = local.identity();
+        let signature = Records::sign(identity, &own, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
 
         // The address signature must verify only under the selected key.
         let verify = |suite: &signed::Suite| {
             Records::verify(
-                &local,
+                identity,
                 &local.name(),
                 suite,
                 GOSSIP_NAMESPACE,
@@ -3423,12 +3377,7 @@ mod tests {
             )
         };
         assert!(verify(&own));
-        assert!(!verify(&local.signed().suite(&next.public_key())));
-
-        // A different registry assigns the same key to a different scheme byte.
-        let foreign = registry(4).signed().suite(&key.public_key());
-        assert!(sign(&foreign).is_none());
-        assert!(!verify(&foreign));
+        assert!(!verify(&entry.suite(&next.public_key())));
     }
 
     /// Applies the timing of [Config::test] to `config`.
@@ -3625,6 +3574,22 @@ mod tests {
             Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10))
         }
 
+        /// Returns the transport of peer `i` with its Ed25519 configuration and `keys` for
+        /// signed records.
+        fn signed<S: Signer, const K: usize>(
+            &self,
+            i: usize,
+            keys: [S; K],
+        ) -> SakeSigned<ed25519::PublicKey, ChaCha20Poly1305, Chains> {
+            let mut identity = Identity::new(self.ed25519[i].public_key())
+                .with::<Blake3>(self.ed25519[i].clone(), sake::X25519);
+            for key in keys {
+                identity = identity.with::<Blake3>(key, Signing::<Chains>::default());
+            }
+            let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+            SakeSigned::new(handshake)
+        }
+
         /// Starts peer `i` with both configurations, as [Self::start_with] does.
         fn start(
             &self,
@@ -3699,19 +3664,13 @@ mod tests {
             let peers = MultiPeers::new(3, 4200);
             let names = peers.names();
             let keys = [0, 1, 2].map(ml_dsa::PrivateKey::<MlDsa65>::from_seed);
-            let [first, second, newcomer] = [0, 1, 2].map(|i| {
-                Registry::<_, ChaCha20Poly1305, Chains, _, Blake3>::new(
-                    peers.handshake(i, false),
-                    3,
-                    keys[i].clone(),
-                )
-            });
+            let [first, second, newcomer] = [0, 1, 2].map(|i| peers.signed(i, [keys[i].clone()]));
             let cups = first.keyed::<ed25519::PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::KeyedVersion::V1,
                 cups::Version::V1,
             );
-            let signed = first.signed();
+            let signed = first.signed_named::<_, Blake3>(3);
 
             // Only the first two nodes know the keyed set.
             let mut nodes = Vec::new();
@@ -3754,6 +3713,78 @@ mod tests {
             );
             oracle.track(1, signed.peers(set));
             hear_from(&mut receiver, &names[..2], 0).await;
+        });
+    }
+
+    /// Gossip frames grow with the largest local signature. A key that only one peer holds must
+    /// not change which batches the other peer accepts.
+    #[test_traced]
+    fn wots_c_batches_survive_unequal_signing_keys() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
+            // Only the sender holds an ML-DSA key. No peer set uses it.
+            const LIMIT: u32 = 16 * 1024;
+            let peers = MultiPeers::new(2, 4200);
+            let names = peers.names();
+            let keys = [10, 11].map(ed25519::PrivateKey::from_seed);
+            let set = Map::from_iter_dedup(
+                names
+                    .iter()
+                    .cloned()
+                    .zip(keys.iter().map(Signer::public_key)),
+            );
+            let mut nodes = [0, 1].map(|i| {
+                let mut transport = peers.signed(i, [keys[i].clone()]);
+                if i == 0 {
+                    let identity = transport.identity().clone().with::<Blake3>(
+                        ml_dsa::PrivateKey::<MlDsa65>::from_seed(0),
+                        Signing::<Chains>::default(),
+                    );
+                    transport = SakeSigned::new(Sake::new(
+                        identity,
+                        Duration::from_secs(5),
+                        Duration::from_secs(10),
+                    ));
+                }
+                let entry = transport.signed_named::<_, Blake3>(3);
+                let bootstrappers = if i == 0 {
+                    Vec::new()
+                } else {
+                    let suite = entry.suite(&keys[0].public_key());
+                    vec![(names[0].clone(), peers.address(0).into(), suite)]
+                };
+                let mut config = Config::local(
+                    transport,
+                    b"test_namespace",
+                    peers.address(i),
+                    peers.address(i),
+                    bootstrappers,
+                    NZUsize!(2),
+                    LIMIT,
+                    NZUsize!(16),
+                );
+                tune(&mut config);
+                let (mut network, mut oracle) =
+                    Network::new(context.child("peer").with_attribute("index", i), config);
+                oracle.track(0, entry.peers(set.clone()));
+                let channel = network.register(0, Quota::per_second(NZU32!(1_000)));
+                network.start();
+                channel
+            });
+
+            // Queue one batch that fits the sender's gossip frame and not the peer's.
+            let [(sender, _), (_, receiver)] = &mut nodes;
+            let messages: Vec<_> = (0..8).map(|i| IoBuf::from(vec![i; 10_000])).collect();
+            while sender.check(Recipients::All).unwrap().recipients().is_empty() {
+                context.sleep(Duration::from_millis(50)).await;
+            }
+            for message in &messages {
+                assert_eq!(sender.send(Recipients::All, message.clone(), false).len(), 1);
+            }
+            for expected in messages {
+                let (from, message) = receiver.recv().await.unwrap();
+                assert_eq!(from, names[0]);
+                assert_eq!(message, expected);
+            }
         });
     }
 
@@ -3951,7 +3982,7 @@ mod tests {
                 info.signature.0.as_ref(),
             )
         };
-        let width = multi.identity().signatures().keyed_size().unwrap();
+        let width = Records::<_, SakeCupsSuite>::signatures(multi.identity()).keyed_size().unwrap();
         let read_by_multi =
             types::Info::<ed25519::PublicKey>::decode_cfg(stock_record.encode(), &width).unwrap();
         assert!(verifies(&multi, &read_by_multi));
