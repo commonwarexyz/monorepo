@@ -321,7 +321,7 @@ mod tests {
         collections::HashSet,
         io::Write as _,
         os::{fd::OwnedFd, unix::net::UnixStream},
-        sync::{OnceLock, atomic::AtomicUsize},
+        sync::{Barrier, OnceLock, atomic::AtomicUsize},
         thread::ThreadId,
     };
 
@@ -2589,6 +2589,87 @@ mod tests {
             }
             trigger.await.unwrap();
         });
+    }
+
+    /// Pairs of spawns repeated on every worker leave a bounded backlog.
+    ///
+    /// Each worker polls a producer that spawns a pair and yields every round,
+    /// so it always has a runnable of its own and takes pairs from the global
+    /// queue only at its interval. A take's share grows with the queue, so the
+    /// takes keep up. Takes of one runnable at a time would leave a backlog
+    /// that grows with the rounds.
+    #[test]
+    fn test_repeated_pairs_leave_a_bounded_backlog() {
+        /// Workers, each polling one producer.
+        const WORKERS: usize = 3;
+        /// Rounds after which the producers stop to count the backlog.
+        const CHECKS: [usize; 3] = [256, 512, 1024];
+
+        /// Spawn a pair per round and return the backlog at each check.
+        async fn producer(
+            context: Context,
+            barrier: Arc<Barrier>,
+            finished: Arc<AtomicUsize>,
+        ) -> Vec<usize> {
+            let mut children = Vec::new();
+            let mut pending = Vec::new();
+
+            // Hold this worker until every other one polls a producer.
+            barrier.wait();
+
+            for round in 1..=CHECKS[2] {
+                for _ in 0..2 {
+                    let finished = finished.clone();
+                    children.push(context.child("trivial").spawn(move |_| async move {
+                        finished.fetch_add(1, Ordering::SeqCst);
+                    }));
+                }
+                reschedule().await;
+
+                // No child runs while every worker waits at the barriers.
+                if CHECKS.contains(&round) {
+                    barrier.wait();
+                    pending.push(2 * WORKERS * round - finished.load(Ordering::SeqCst));
+                    barrier.wait();
+                }
+            }
+
+            for child in children {
+                child.await.unwrap();
+            }
+            pending
+        }
+
+        let config = config().with_worker_threads(NZUsize!(WORKERS));
+        let pending = Runner::new(config).start(|context| async move {
+            let barrier = Arc::new(Barrier::new(WORKERS));
+            let finished = Arc::new(AtomicUsize::new(0));
+            every_worker_waits(&context.shared.pool).await;
+
+            // Each peer's producer blocks its worker at the first barrier, so
+            // the next starts on another worker and the last on this one.
+            let peers: Vec<_> = (1..WORKERS)
+                .map(|_| {
+                    let peer = context.child("peer");
+                    spawn_elsewhere(&context, producer(peer, barrier.clone(), finished.clone())).0
+                })
+                .collect();
+            let here = context
+                .child("here")
+                .spawn(move |context| producer(context, barrier, finished));
+
+            let pending = here.await.unwrap();
+            for peer in peers {
+                assert_eq!(peer.await.unwrap(), pending);
+            }
+            pending
+        });
+
+        // The takes keep up, so four times the rounds leave about as much.
+        assert!(
+            pending[2] <= pending[0] + 256,
+            "the backlog grew with the rounds: {pending:?}"
+        );
     }
 
     /// A poll's lone spawn moves to a worker that looks for work while the poll
