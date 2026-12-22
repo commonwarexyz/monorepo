@@ -3,9 +3,12 @@
 use crate::{Config, WotsC, registry};
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{
-    Signer as _,
+    Sha3_256, Signer as _,
     ed25519::{PrivateKey, PublicKey},
+    transcript::Hasher,
 };
+use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography_wots_c::WotsCBlake3W256Balanced;
 use commonware_math::algebra::Random as _;
 use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
@@ -37,13 +40,10 @@ impl Sink for Tap {
     }
 }
 
-fn exchange<U>(
-    seed: u64,
-    node: impl Fn(u64, PrivateKey) -> (U, U::Suite) + Send + 'static,
-) -> Vec<u8>
+fn exchange<U>(seed: u64, node: impl Fn(u64, PrivateKey) -> (U, U::Suite)) -> Vec<u8>
 where
     U: Upgrader<Name = PublicKey>,
-    U::Suite: Send + 'static,
+    U::Suite: Send,
 {
     let runner = deterministic::Runner::new(
         deterministic::Config::default()
@@ -145,19 +145,38 @@ impl Conformance for WotsCWire {
     }
 }
 
+fn registered<H: Hasher>(seed: u64) -> Vec<u8> {
+    exchange(seed, |index, key| {
+        let public = key.public_key();
+        let signed = WotsC::<_, WotsCBlake3W256Balanced, H>::new(key, Config::default());
+        let registry = Registry::new(registry::cups(index), 7, signed);
+        let suite = registry.signed().suite(&public);
+        (registry, suite)
+    })
+}
+
 /// Pins the common prelude, signatures over the names and entry, and both record directions.
 struct RegisteredWotsCWire;
 
 impl Conformance for RegisteredWotsCWire {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, |index, key| {
-            let public = key.public_key();
-            let signed: WotsC<_> = WotsC::new(key, Config::default());
-            let registry = Registry::new(registry::cups(index), 7, signed);
-            let suite = registry.signed().suite(&public);
-            (registry, suite)
-        })
+        registered::<Blake3>(seed)
     }
+}
+
+/// Hold the identities, scheme and WOTS+C chain fixed across both exchanges.
+///
+/// ```text
+///   offset  0     1       33       34            66              98
+///           len | name  | scheme | dialer hash | listener hash | Syn ...
+/// ```
+#[test]
+fn transcript_hasher_selects_both_key_hashes() {
+    let blake3 = registered::<Blake3>(7);
+    let sha3 = registered::<Sha3_256>(7);
+    assert_eq!(&blake3[..34], &sha3[..34]);
+    assert_ne!(&blake3[34..66], &sha3[34..66]);
+    assert_ne!(&blake3[66..98], &sha3[66..98]);
 }
 
 conformance_tests! {

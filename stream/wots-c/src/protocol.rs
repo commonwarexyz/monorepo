@@ -4,7 +4,8 @@ use commonware_codec::{
     varint::{MAX_U32_VARINT_SIZE, UInt},
 };
 use commonware_cryptography::{
-    PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake, transcript::Transcript,
+    PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake,
+    transcript::{Hasher, Transcript},
 };
 use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::{
@@ -184,13 +185,13 @@ impl<V: Variant> Offer<V> {
             .chain(self.initial_pk.as_ref())
     }
 
-    fn syn_transcript<P: IdentityPublicKey>(
+    fn syn_transcript<H: Hasher, P: IdentityPublicKey>(
         &self,
         namespace: &[u8],
         binding: Option<&signed::Binding>,
         dialer: &P,
         listener: &P,
-    ) -> Transcript<Blake3> {
+    ) -> Transcript<H> {
         // Equal-width profiles can still have different target sums.
         let params = const { chain_parameters::<V>() };
         let mut transcript = handshake::start_transcript(namespace, PROTOCOL, params.as_slice());
@@ -295,7 +296,7 @@ fn timestamp_within_bound(now_ms: u64, peer_ms: u64, bound: Duration) -> bool {
     now_ms.abs_diff(peer_ms) <= bound.as_millis_u64()
 }
 
-fn derive_direction_namespaces(transcript: &Transcript<Blake3>) -> (Vec<u8>, Vec<u8>) {
+fn derive_direction_namespaces(transcript: &Transcript<impl Hasher>) -> (Vec<u8>, Vec<u8>) {
     let session = transcript.fork(SESSION_ID_DOMAIN).summarize();
     (
         union(DIR_D2L_PREFIX, session.as_ref()),
@@ -305,15 +306,18 @@ fn derive_direction_namespaces(transcript: &Transcript<Blake3>) -> (Vec<u8>, Vec
 
 /// An [`Upgrader`] that authenticates peers with identity signatures and protects ordered records
 /// with WOTS+C. Messages travel in cleartext.
+///
+/// `S` signs the handshake. `V` selects the WOTS+C chain. `H` hashes the handshake
+/// transcript and both identity keys in the registry's opening frame.
 #[derive(Clone)]
-pub struct WotsC<S, V = WotsCBlake3W256Balanced> {
+pub struct WotsC<S, V = WotsCBlake3W256Balanced, H = Blake3> {
     signer: S,
     config: Config,
     binding: Option<signed::Binding>,
-    _variant: PhantomData<fn() -> V>,
+    types: PhantomData<fn() -> (V, H)>,
 }
 
-impl<S, V> WotsC<S, V> {
+impl<S, V, H> WotsC<S, V, H> {
     /// Creates an upgrader with the given identity and configuration. Read [Sharing an identity
     /// key](crate#sharing-an-identity-key) before signing application messages with this
     /// identity.
@@ -322,13 +326,13 @@ impl<S, V> WotsC<S, V> {
             signer,
             config,
             binding: None,
-            _variant: PhantomData,
+            types: PhantomData,
         }
     }
 }
 
-impl<S: IdentitySigner, V: Variant> signed::Protocol for WotsC<S, V> {
-    type Hasher = Blake3;
+impl<S: IdentitySigner, V: Variant, H: Hasher> signed::Protocol for WotsC<S, V, H> {
+    type Hasher = H;
 
     fn bind(mut self, binding: signed::Binding) -> Self {
         self.binding = Some(binding);
@@ -336,10 +340,11 @@ impl<S: IdentitySigner, V: Variant> signed::Protocol for WotsC<S, V> {
     }
 }
 
-impl<S, V> Upgrader for WotsC<S, V>
+impl<S, V, H> Upgrader for WotsC<S, V, H>
 where
     S: IdentitySigner,
     V: Variant,
+    H: Hasher,
 {
     const MAX_SIZE: u32 = max_plaintext_size::<V>();
 
@@ -382,7 +387,7 @@ where
         let dialer_pk = self.signer.public_key();
         let (offer, mut d_chain) = Offer::<V>::fresh(&mut context, max_message_size);
         let mut transcript =
-            offer.syn_transcript(namespace, self.binding.as_ref(), &dialer_pk, &peer);
+            offer.syn_transcript::<H, _>(namespace, self.binding.as_ref(), &dialer_pk, &peer);
         let syn = Syn::<S::PublicKey, V> {
             pk: dialer_pk,
             offer,
@@ -498,7 +503,7 @@ where
         }
 
         // Verify the admitted dialer before generating a chain or sending a response.
-        let mut transcript = syn.offer.syn_transcript(
+        let mut transcript = syn.offer.syn_transcript::<H, _>(
             namespace,
             self.binding.as_ref(),
             &syn.pk,
@@ -857,7 +862,7 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::ed25519;
+    use commonware_cryptography::{Sha3_256, ed25519};
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
     use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
     use commonware_math::algebra::Random;
@@ -924,15 +929,15 @@ mod tests {
         }
     }
 
-    fn handshake_errors(
+    fn handshake_errors<D: Hasher, L: Hasher>(
         dialer: impl IdentitySigner<PublicKey = ed25519::PublicKey>,
         listener: impl IdentitySigner<PublicKey = ed25519::PublicKey>,
     ) -> (Option<Error>, Option<Error>) {
         deterministic::Runner::seeded(61).start(|ctx| async move {
             // Both peers use the empty connection namespace.
             let expected = dialer.public_key();
-            let dialer = WotsC::<_, WotsCBlake3W16>::new(dialer, Config::default());
-            let listener = WotsC::<_, WotsCBlake3W16>::new(listener, Config::default());
+            let dialer = WotsC::<_, WotsCBlake3W16, D>::new(dialer, Config::default());
+            let listener = WotsC::<_, WotsCBlake3W16, L>::new(listener, Config::default());
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
@@ -967,17 +972,28 @@ mod tests {
         let dialer = ed25519::PrivateKey::from_seed(1);
         let listener = ed25519::PrivateKey::from_seed(2);
         assert!(matches!(
-            handshake_errors(dialer.clone(), listener.clone()),
+            handshake_errors::<Blake3, Blake3>(dialer.clone(), listener.clone()),
             (None, None)
         ));
 
         // Restrict each role to the application API in turn.
-        let (_, listened) = handshake_errors(ApplicationSigner::from_seed(1), listener);
-        let (dialed, _) = handshake_errors(dialer, ApplicationSigner::from_seed(2));
+        let (_, listened) =
+            handshake_errors::<Blake3, Blake3>(ApplicationSigner::from_seed(1), listener);
+        let (dialed, _) =
+            handshake_errors::<Blake3, Blake3>(dialer, ApplicationSigner::from_seed(2));
 
         // Both peers require the empty signing namespace that the application API excludes.
         assert!(matches!(listened, Some(Error::InvalidHandshakeSignature)));
         assert!(matches!(dialed, Some(Error::InvalidHandshakeSignature)));
+    }
+
+    #[test]
+    fn different_transcript_hashers_reject_the_same_chain_profile() {
+        let dialer = ed25519::PrivateKey::from_seed(1);
+        let listener = ed25519::PrivateKey::from_seed(2);
+        let (dialed, listened) = handshake_errors::<Sha3_256, Blake3>(dialer, listener);
+        assert!(matches!(listened, Some(Error::InvalidHandshakeSignature)));
+        assert!(dialed.is_some());
     }
 
     #[test]

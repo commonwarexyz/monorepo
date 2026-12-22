@@ -21,24 +21,26 @@
 //!   WOTS+C named   name | entry | dialer hash | listener hash -> WOTS+C
 //! ```
 //!
-//! Each opening frame has a length prefix. WOTS+C computes both key hashes with
-//! the SAKE V2 key encoding and BLAKE3. After the chain parameters, each peer commits
-//! the entry byte, dialer name and listener name as separate transcript packets.
+//! Each opening frame has a length prefix. The registry hashes both identity keys
+//! with the SAKE V2 key encoding and the entry's transcript hasher. Give each
+//! configuration its own entry byte. After the chain parameters, each peer commits
+//! that byte, the dialer name and the listener name as separate transcript packets.
 //! Standalone [WotsC] starts directly with `Syn` and omits these packets.
 //!
 //! # Examples
 //!
-//! A node can register its WOTS+C identity alongside an existing SAKE configuration.
+//! A node can keep BLAKE3 for its WOTS+C chains and use SHA3-256 for the handshake.
 //!
 //! ```
-//! use commonware_cryptography::{Blake3, ChaCha20Poly1305, ed25519};
+//! use commonware_cryptography::{Blake3, ChaCha20Poly1305, Sha3_256, ed25519};
 //! use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128f};
+//! use commonware_cryptography_wots_c::WotsCBlake3W256Balanced;
 //! use commonware_stream::{SakeCups, cups, sake, signed::Registry};
 //! use commonware_stream_wots_c::{Config, WotsC};
 //!
 //! fn configure(cups: SakeCups<ed25519::PublicKey, ChaCha20Poly1305>,
 //!              signer: PrivateKey<SlhDsaSha2_128f>) {
-//!     let signed: WotsC<_> = WotsC::new(signer, Config::default());
+//!     let signed = WotsC::<_, WotsCBlake3W256Balanced, Sha3_256>::new(signer, Config::default());
 //!     let registry = Registry::new(cups, 3, signed);
 //!     let _classical = registry.keyed::<ed25519::PublicKey, _, Blake3>(
 //!         sake::X25519, sake::KeyedVersion::V0, cups::Version::V0,
@@ -66,9 +68,10 @@
 //!
 //! Both peers start a [V1 transcript](commonware_cryptography::handshake::start_transcript)
 //! with the connection namespace, the WOTS+C protocol label and the chain parameters (`N`,
-//! `W`, `L` and target sum). The transcript uses BLAKE3. Peers agree on the WOTS+C hash
-//! family in advance. Give each supported family a distinct connection namespace. A peer
-//! using a different frame size may wait until the caller's handshake deadline.
+//! `W`, `L` and target sum). In `WotsC<S, V, H>`, `H` selects the transcript hasher
+//! (BLAKE3 by default) independently of the chain variant `V`. Peers agree on both
+//! in advance. Give each supported WOTS+C hash family a distinct connection namespace.
+//! A peer using a different frame size may wait until the caller's handshake deadline.
 //!
 //! ```text
 //!                     packets appended                signed by
