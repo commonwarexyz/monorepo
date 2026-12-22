@@ -340,9 +340,6 @@ mod tests {
         handoff: Handoff<()>,
         /// Receives the voter's task handle so a test can abort it and restart the voter.
         actor_handle: Option<Arc<Mutex<Option<Handle<()>>>>>,
-        /// Observe the journal result before the production panic boundary.
-        journal_result:
-            Option<oneshot::Sender<Handle<Result<(), commonware_storage::journal::Error>>>>,
         /// Views whose verification requests reached the mock application.
         verify_requests: Option<Arc<Mutex<Vec<View>>>>,
         /// Verification response senders held by the test instead of answered.
@@ -372,7 +369,6 @@ mod tests {
                 drop_proposals: false,
                 handoff: Handoff::Wait,
                 actor_handle: None,
-                journal_result: None,
                 verify_requests: None,
                 held_verifications: None,
                 fail_verification: false,
@@ -526,16 +522,15 @@ mod tests {
             .await
             .unwrap();
 
-        let batcher = batcher::Mailbox::new(batcher_sender);
-        let resolver = resolver::Mailbox::new(resolver_sender);
-        if let Some(result) = options.journal_result {
-            let handle = voter.start_observed(batcher, resolver, vote_sender, certificate_sender);
-            assert!(result.send(handle).is_ok());
-        } else {
-            let handle = voter.start(batcher, resolver, vote_sender, certificate_sender);
-            if let Some(slot) = options.actor_handle {
-                *slot.lock() = Some(handle);
-            }
+        let handle = voter.start(
+            batcher::Mailbox::new(batcher_sender),
+            resolver::Mailbox::new(resolver_sender),
+            vote_sender,
+            certificate_sender,
+        );
+
+        if let Some(slot) = options.actor_handle {
+            *slot.lock() = Some(handle);
         }
 
         (
@@ -14193,7 +14188,9 @@ mod tests {
     #[case::failed(Err(Error::WriteFailed))]
     fn shutdown_during_vote_sync(#[case] result: Result<(), Error>) {
         let runner = deterministic::Runner::timed(Duration::from_secs(15));
-        runner.start(|mut context| async move {
+        runner.orchestrate(|world| async move {
+            let host = world.host([127, 0, 0, 1].into());
+            let mut context = host.context();
             // Hold the first view open until the voter can sign its timeout.
             let Fixture {
                 participants,
@@ -14204,7 +14201,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let pending = PendingSyncs::default();
-            let (send, handle) = oneshot::channel();
+            let actor_handle = Arc::new(Mutex::new(None));
             let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
                 &DelayedSyncContext {
                     inner: context.child("voter"),
@@ -14216,12 +14213,12 @@ mod tests {
                 RoundRobin::<Sha256>::default(),
                 VoterOptions {
                     stall_proposals: true,
-                    journal_result: Some(send),
+                    actor_handle: Some(actor_handle.clone()),
                     ..Default::default()
                 },
             )
             .await;
-            let handle = handle.await.unwrap();
+            let handle = actor_handle.lock().take().unwrap();
             let batcher::Message::Update { current, .. } = batcher.recv().await.unwrap() else {
                 panic!("expected initial view");
             };
@@ -14236,18 +14233,18 @@ mod tests {
             sync.blocked.await.unwrap();
             let _ = context.child("stop").stop(0, None).now_or_never();
             let durable = result.is_ok();
-            let expected = result.as_ref().err().map(std::mem::discriminant);
+            let failure = matches!(result, Err(Error::WriteFailed)).then(|| {
+                world.expect_panic(&host, "unable to sync journal: runtime error: write failed")
+            });
             sync.release.send(result).unwrap();
 
-            // Check the batcher after the voter can no longer publish.
-            let observed = match handle.await.unwrap() {
-                Ok(()) => None,
-                Err(commonware_storage::journal::Error::Runtime(error)) => {
-                    Some(std::mem::discriminant(&error))
-                }
-                Err(error) => panic!("unexpected journal error: {error}"),
-            };
-            assert_eq!(observed, expected);
+            // Only a write failure crashes the voter. In either case, inspect the
+            // batcher from the controller after the voter can no longer publish.
+            if let Some(failure) = failure {
+                assert_eq!(failure.await.unwrap(), "voter_actor");
+            } else {
+                handle.await.unwrap();
+            }
             let vote = batcher.recv().await;
             if durable {
                 assert!(matches!(

@@ -12920,7 +12920,9 @@ mod tests {
         #[values(true, false)] floor: bool,
     ) {
         let runner = deterministic::Runner::timed(Duration::from_secs(15));
-        runner.start(|mut context| async move {
+        runner.orchestrate(|world| async move {
+            let host = world.host([127, 0, 0, 1].into());
+            let mut context = host.context();
             // Keep each certificate in its own section so it has its own recovery marker.
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
@@ -12947,11 +12949,7 @@ mod tests {
                 Actor::init(context.child("actor"), certificates, blocks, config).await;
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
-            let actor = actor.start_observed(
-                application.clone(),
-                None::<RecordingBuffer>,
-                (resolver_rx, resolver),
-            );
+            let actor = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
 
             // Only section 1 has proven data when the covering sync starts.
             //
@@ -12989,7 +12987,14 @@ mod tests {
             assert_eq!(pending.starts(), 5);
             assert_eq!(pending.completions(), 2);
             let marker = pending.lock().pop().unwrap();
-            let fatal = matches!(error, commonware_runtime::Error::WriteFailed);
+            let failure = matches!(error, commonware_runtime::Error::WriteFailed).then(|| {
+                let message = if floor {
+                    "finalizations sync must succeed: write failed"
+                } else {
+                    "failed to sync finalizations at (0, 2): write failed"
+                };
+                world.expect_panic(&host, message)
+            });
             if matches!(error, commonware_runtime::Error::Closed) {
                 drop(marker.release);
             } else {
@@ -13004,21 +13009,13 @@ mod tests {
             assert!(mailbox.get_info(Identifier::Latest).await.is_none());
 
             // Only an actual storage failure should panic the actor.
-            let result = actor.await.unwrap();
+            if let Some(failure) = failure {
+                assert_eq!(failure.await.unwrap(), "actor");
+            } else {
+                actor.await.expect("an interrupted sync must stop cleanly");
+            }
             assert_eq!(pending.completions(), 4);
             assert!(!application.blocks().contains_key(&Height::new(2)));
-            if fatal {
-                harness::assert_sync_failure(
-                    result,
-                    if floor {
-                        "finalizations sync must succeed: write failed"
-                    } else {
-                        "failed to sync finalizations at (0, 2): write failed"
-                    },
-                );
-            } else {
-                result.expect("an interrupted sync must stop cleanly");
-            }
         });
     }
 
@@ -13029,12 +13026,7 @@ mod tests {
         context: &mut deterministic::Context,
         buffer: RecordingBuffer,
         finalized: PendingSyncs,
-    ) -> (
-        Vec<S>,
-        PendingSyncs,
-        Mailbox<S, Standard<B>>,
-        Handle<std::thread::Result<()>>,
-    ) {
+    ) -> (Vec<S>, PendingSyncs, Mailbox<S, Standard<B>>, Handle<()>) {
         // Cache and finalization writes can complete independently.
         let Fixture { schemes, .. } =
             bls12381_threshold_vrf::fixture::<V, _>(context, NAMESPACE, NUM_VALIDATORS);
@@ -13064,11 +13056,7 @@ mod tests {
         let (actor, mailbox, _) =
             drive_pending_syncs(&pending, Actor::init(cache, certificates, blocks, config)).await;
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
-        let actor = actor.start_observed(
-            Application::<B>::default(),
-            Some(buffer),
-            (resolver_rx, resolver),
-        );
+        let actor = actor.start(Application::<B>::default(), buffer, (resolver_rx, resolver));
         drive_pending_syncs(&pending, async {
             while mailbox.get_processed().await != Some(Processed::Block(Height::zero())) {
                 reschedule().await;
@@ -13081,9 +13069,12 @@ mod tests {
 
     /// Two reports share a certificate. Only the second also writes a block.
     #[rstest]
-    fn test_overlapping_notarization_shutdown(#[values(true, false)] failed: bool) {
+    #[case::interrupted(false)]
+    #[should_panic(expected = "failed to sync notarized at (0, 2): write failed")]
+    #[case::failed(true)]
+    fn test_overlapping_notarization_shutdown(#[case] failed: bool) {
         let runner = deterministic::Runner::timed(Duration::from_secs(15));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             // Keep an unrelated finalized archive write parked through shutdown.
             let buffer = RecordingBuffer::default();
             let finalized = PendingSyncs::default();
@@ -13132,23 +13123,18 @@ mod tests {
             }
 
             // Both reports must respect shutdown. Only a real error is fatal.
-            let result = actor.await.unwrap();
-            if failed {
-                harness::assert_sync_failure(
-                    result,
-                    "failed to sync notarized at (0, 2): write failed",
-                );
-            } else {
-                result.expect("interrupted certificate must stop cleanly");
-            }
+            actor
+                .await
+                .expect("interrupted certificate must stop cleanly");
         });
     }
 
     /// A stalled certificate must not delay a ready failure on a later report.
     #[test]
+    #[should_panic(expected = "failed to sync notarization at (0, 2): write failed")]
     fn test_notarization_failure_while_earlier_report_is_pending() {
         let runner = deterministic::Runner::timed(Duration::from_secs(15));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             // Only the first report has a local block.
             let buffer = RecordingBuffer::default();
             let (schemes, pending, mut mailbox, actor) =
@@ -13176,7 +13162,7 @@ mod tests {
 
             // The actor drives all reports concurrently.
             select! {
-                result = actor => harness::assert_sync_failure(result.unwrap(), "failed to sync notarization at (0, 2): write failed"),
+                _ = actor => panic!("actor stopped without reporting the failed write"),
                 _ = context.sleep(Duration::from_secs(1)) => {
                     panic!("the second failure must surface while the first write is pending")
                 },
@@ -13217,10 +13203,7 @@ mod tests {
             // Interrupt the floor proof while the block write is still pending.
             drop(next_pending_sync(&finalized).release);
             release_next_pending_syncs(&finalized, 1);
-            actor
-                .await
-                .unwrap()
-                .expect("interrupted floor must stop cleanly");
+            actor.await.expect("interrupted floor must stop cleanly");
             assert!(context.current() < earliest_block_sync);
         });
     }
@@ -13272,10 +13255,7 @@ mod tests {
                 assert!(mailbox.get_processed().await.is_none());
             }
 
-            actor
-                .await
-                .unwrap()
-                .expect("interrupted cache must stop cleanly");
+            actor.await.expect("interrupted cache must stop cleanly");
         });
     }
 

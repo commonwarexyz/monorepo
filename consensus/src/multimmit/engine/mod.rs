@@ -216,7 +216,8 @@ impl<D: Digest> Running<D> {
     ///
     /// # Errors
     ///
-    /// Returns the runtime's error when the engine's root task was aborted or panicked.
+    /// Returns the runtime's error if the root task closes without a result, including
+    /// on cancellation. A task panic follows the runtime's panic policy.
     pub async fn join(self) -> Result<(), RuntimeError> {
         self.handle.await
     }
