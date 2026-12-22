@@ -23,7 +23,7 @@
 //! This module imports nothing from `crate::iouring`, so the engine's requests use it without the
 //! engine and the storage adapter importing each other.
 
-use super::{Pool, pool::Reclaim};
+use super::{Pool, pool::Reclaim, retry_on_fd_exhaustion};
 use crate::{
     Error,
     storage::{
@@ -349,10 +349,10 @@ impl Shared {
         if let Some(send) = start {
             let shared = self.clone();
             let submitted = self.pool().submit(move || {
-                let direct = shared
-                    .pool()
-                    .retry_open(|| open_direct(&shared.files().direct, &shared).map_err(Into::into))
-                    .is_ok_and(|file| file.is_some());
+                let direct = retry_on_fd_exhaustion(shared.pool(), || {
+                    open_direct(&shared.files().direct, &shared).map_err(Into::into)
+                })
+                .is_ok_and(|file| file.is_some());
 
                 // A transient failure leaves the descriptor undecided. The
                 // next read can retry as soon as this attempt finishes.

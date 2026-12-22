@@ -325,44 +325,16 @@ impl Pool {
         Reclaim::new(file, &self.0, &mut self.0.state.lock())
     }
 
-    /// Run `open` on the current worker. On `EMFILE` or `ENFILE`, close a queued
-    /// file or wait for a close in progress before retrying. Allow at most one
-    /// retry per close outstanding at the first failure, or one if none remain.
+    /// Close one queued file on this worker. If the queue is empty, wait
+    /// for a running close to finish, if any. Return the number of queued
+    /// and running closes observed before doing either.
     ///
-    /// The operation must be safe to repeat after partial progress and must
-    /// report sync failures separately. A worker holding a [`Reclaim`]
-    /// could wait for its own close here.
-    pub(super) fn retry_open<T>(
-        &self,
-        mut open: impl FnMut() -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let mut remaining = usize::MAX;
-        loop {
-            match open() {
-                Err(Error::Io(error) | Error::BlobOpenFailed(_, _, error))
-                    if remaining != 0
-                        && matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
-                {
-                    remaining = self.recover_descriptor(remaining);
-                }
-                result => return result,
-            }
-        }
-    }
-
-    /// Give an outstanding close a chance to free a descriptor and return
-    /// the number of retries remaining after the next attempt.
+    /// A worker holding a [`Reclaim`] could wait for its own close here.
     #[cold]
-    fn recover_descriptor(&self, remaining: usize) -> usize {
+    pub(super) fn close_one(&self) -> usize {
         let mut state = self.0.state.lock();
         let running = state.closing + state.reclaiming;
-
-        // Each outstanding close allows one retry. New arrivals cannot
-        // extend the budget. Retry once even with no work left because a
-        // close may have finished between the failed syscall and this lock.
-        let remaining = remaining
-            .min(state.closes.len() + running)
-            .saturating_sub(1);
+        let outstanding = state.closes.len() + running;
 
         if let Some(files) = state.closes.pop_back() {
             // Even the only worker can reclaim a queued descriptor.
@@ -376,7 +348,7 @@ impl Pool {
             self.0.reclaimed.wait(&mut state);
         }
 
-        remaining
+        outstanding
     }
 
     /// Retire a registered open and queue its descriptors for closing. The
@@ -570,7 +542,10 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{hold::Hold, iouring::tests::create_test_directory};
+    use crate::storage::{
+        hold::Hold,
+        iouring::{retry_on_fd_exhaustion, tests::create_test_directory},
+    };
     use std::{
         fs,
         sync::{Weak, mpsc},
@@ -643,7 +618,7 @@ mod tests {
         let mut closed = (0..files).map(|_| queue()).collect::<Vec<_>>();
 
         let mut attempts = 0;
-        let result: Result<(), Error> = pool.retry_open(|| {
+        let result: Result<(), Error> = retry_on_fd_exhaustion(&pool, || {
             attempts += 1;
             assert!(attempts <= expected);
 
@@ -702,7 +677,7 @@ mod tests {
         // Model the first failed allocation. The close can finish on
         // either side of the opener acquiring the pool lock.
         let mut attempts = 0;
-        let result = pool.retry_open(|| {
+        let result = retry_on_fd_exhaustion(&pool, || {
             attempts += 1;
             if attempts == 1 {
                 release.send(()).unwrap();

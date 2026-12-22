@@ -174,6 +174,30 @@ struct Cleanup {
     reclaim: Option<Reclaim<Files>>,
 }
 
+/// Retry a descriptor allocation on the current worker after making room
+/// for it. The operation must be safe to repeat after partial progress and
+/// report sync failures separately.
+fn retry_on_fd_exhaustion<T>(
+    pool: &Pool,
+    mut operation: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut remaining = usize::MAX;
+    loop {
+        match operation() {
+            Err(Error::Io(error) | Error::BlobOpenFailed(_, _, error))
+                if remaining != 0
+                    && matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+            {
+                // Each outstanding close allows one retry. New arrivals cannot
+                // extend the budget. Retry once even if the last close finished
+                // between the failed syscall and checking the queue.
+                remaining = remaining.min(pool.close_one()).saturating_sub(1);
+            }
+            result => return result,
+        }
+    }
+}
+
 impl Storage {
     /// Create storage and acquire its directory hold.
     pub(crate) fn new(cfg: Config) -> Self {
@@ -261,9 +285,8 @@ impl Storage {
         let path = self.storage_directory.join(partition);
         if let Some(name) = name {
             // Open the directory for the sync below before the blob can take a descriptor.
-            let dir = self
-                .pool
-                .retry_open(|| open_partition_dir(&path, partition, name))?;
+            let dir =
+                retry_on_fd_exhaustion(&self.pool, || open_partition_dir(&path, partition, name))?;
 
             // Distinguish a missing blob from other filesystem failures.
             *unlinked =
@@ -280,7 +303,7 @@ impl Storage {
         // Opening the partition can exhaust descriptors before the first unlink.
         // If traversal later needs another descriptor, the turn still excludes
         // new entries, so a retry removes only the remaining contents.
-        self.pool.retry_open(|| {
+        retry_on_fd_exhaustion(&self.pool, || {
             fs::remove_dir_all(&path).map_err(|error| match error.kind() {
                 ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
                 _ => Error::Io(error.into()),
@@ -289,7 +312,7 @@ impl Storage {
 
         // Retire the removed names before the directory sync makes the removal durable.
         self.pending.forget(partition, None);
-        self.pool.retry_open(|| sync_dir(&self.storage_directory))
+        retry_on_fd_exhaustion(&self.pool, || sync_dir(&self.storage_directory))
     }
 }
 
@@ -328,7 +351,7 @@ impl crate::Storage for Storage {
                         .open(&path)
                 };
 
-                let mut file = storage.pool.retry_open(|| {
+                let mut file = retry_on_fd_exhaustion(&storage.pool, || {
                     match open() {
                         Err(error) => {
                             // A path error can originate in either the partition or
@@ -376,10 +399,10 @@ impl crate::Storage for Storage {
                         // never re-runs these). The storage directory is synced unconditionally:
                         // the partition directory existing in the namespace does not imply its
                         // entry is durable.
-                        storage.pool.retry_open(|| sync_dir(parent))?;
-                        storage
-                            .pool
-                            .retry_open(|| sync_dir(&storage.storage_directory))?;
+                        retry_on_fd_exhaustion(&storage.pool, || sync_dir(parent))?;
+                        retry_on_fd_exhaustion(&storage.pool, || {
+                            sync_dir(&storage.storage_directory)
+                        })?;
 
                         // Retain a creation failure until the blob is removed or recreated.
                         create_header(&mut file, &storage.blob_layouts, &versions, &generation)
@@ -451,7 +474,7 @@ impl crate::Storage for Storage {
             let path = storage.storage_directory.join(partition);
 
             // Distinguish missing partitions from other filesystem failures.
-            let entries = storage.pool.retry_open(|| {
+            let entries = retry_on_fd_exhaustion(&storage.pool, || {
                 fs::read_dir(&path).map_err(|error| match error.kind() {
                     ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
                     _ => error.into(),
