@@ -919,6 +919,47 @@ pub mod tests {
         }
     }
 
+    /// An offer from a run queue that holds no stolen runnables moves nothing
+    /// and leaves the global queue empty.
+    #[test]
+    fn test_offer_without_stolen_runnables_moves_nothing() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let mut zero = ready(&pool, 0);
+        let (pushed, runnable) = task(&set);
+        queue(&mut zero, runnable);
+        assert_eq!(zero.stolen(), 0);
+        pool.offer(&mut zero);
+        assert_eq!(zero.len(), 1);
+        assert!(!pool.has_global());
+
+        zero.discard();
+        pool.close();
+        pushed.clear();
+    }
+
+    /// An offer that finds nothing to move, as when a claim takes the stolen
+    /// runnables between the check and the pops, opens no offered range, so
+    /// later pushes are shared out as usual.
+    #[test]
+    fn test_empty_offer_opens_no_offered_range() {
+        let pool = pool(3);
+        let set = Tasks::new(1);
+        let mut zero = ready(&pool, 0);
+        assert!(pool.queues.global().push_offered(iter::empty()).is_ok());
+        assert!(!pool.has_global());
+        let later: Vec<Task> = (0..4).map(|_| push(&pool, &set)).collect();
+
+        // Four over three workers share two, as with no offer at all.
+        take_expecting(&pool, &mut zero, &later[0], 1);
+
+        zero.discard();
+        pool.close();
+        for task in later {
+            task.clear();
+        }
+    }
+
     /// An offer into a closed global queue discards the runnables it moves
     /// and wakes no worker.
     #[test]

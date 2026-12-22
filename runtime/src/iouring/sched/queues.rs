@@ -345,9 +345,7 @@ pub mod tests {
             }
             let mut queue = self.lock();
             let runnable = queue.runnables.pop_front();
-            if runnable.is_some() {
-                queue.consume(1);
-            }
+            queue.consume(usize::from(runnable.is_some()));
             self.len.store(queue.runnables.len(), Ordering::Release);
             runnable
         }

@@ -903,6 +903,15 @@ pub mod tests {
         std::iter::from_fn(|| owner.pop()).collect()
     }
 
+    /// Push a value into a full queue, collecting into seen the overflowed
+    /// batch and the value it hands back.
+    fn collect_overflow<T>(owner: &mut Owner<T>, value: T, seen: &mut Vec<T>) {
+        if let Push::Overflow(batch, value) = owner.push(value) {
+            seen.extend(batch);
+            seen.push(value);
+        }
+    }
+
     /// Check the physical head, including the count's bits above its position.
     fn assert_head<T>(queue: &Queue<T>, real: u64, gap: u32) {
         assert_eq!(
@@ -1139,6 +1148,41 @@ pub mod tests {
             assert_eq!(into.2, None);
             assert_eq!(drain(&mut into), vec![1000]);
             assert_eq!(drain(&mut owner), (half..CAPACITY).collect::<Vec<_>>());
+        }
+    }
+
+    /// An overflow forgets a stolen range that plain pops already consumed,
+    /// whether they stopped at its end or went past it, across both wraps.
+    #[test]
+    fn test_overflow_forgets_a_consumed_stolen_range() {
+        let quarter = CAPACITY / 4;
+        for end in WRAPS {
+            for extra in [0, 1] {
+                let source = Queue::at(end - 7, false);
+                let destination = Queue::at(end - 3, false);
+                let mut owner = source.owner();
+                let mut into = destination.owner();
+                owner.push_batch(0..2 * quarter);
+                assert_eq!(source.steal_into(&mut into), quarter);
+
+                // Plain pops take the stolen values, and any value pushed
+                // after them, without checking the range.
+                for value in 0..extra {
+                    push(&mut into, 1000 + value);
+                }
+                assert_eq!(drain(&mut into).len(), quarter + extra);
+                assert!(into.2.is_some());
+
+                // The overflow that follows drops the stale range.
+                into.push_batch(0..CAPACITY);
+                let mut seen = Vec::new();
+                collect_overflow(&mut into, CAPACITY, &mut seen);
+                assert_eq!(seen.len(), CAPACITY / 2 + 1);
+                assert_eq!(into.2, None);
+                assert_eq!(into.stolen(), 0);
+                drain(&mut into);
+                drain(&mut owner);
+            }
         }
     }
 
