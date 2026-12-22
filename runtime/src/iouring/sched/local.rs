@@ -568,16 +568,23 @@ impl Local {
         }
     }
 
+    /// Whether the driver has actionable staging, deadline registrations, or
+    /// cancellations waiting for a service pass (see
+    /// [`Driver::has_pending_submissions`]).
+    #[inline]
+    pub fn has_pending_submissions(&self) -> bool {
+        self.driver
+            .as_ref()
+            .is_some_and(Driver::has_pending_submissions)
+    }
+
     /// What a turn finds once its messages and callbacks have run.
     #[inline]
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             ready: self.is_ready() || self.timers.has_dropped(),
             needs_kernel: self.has_requests(),
-            pending_submissions: self
-                .driver
-                .as_ref()
-                .is_some_and(Driver::has_pending_submissions),
+            pending_submissions: self.has_pending_submissions(),
         }
     }
 

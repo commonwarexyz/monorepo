@@ -116,20 +116,22 @@
 //! Open workers never refuse I/O or limit how much network I/O is in flight,
 //! except that a blocking task's I/O fails at once after the blocking I/O
 //! worker has failed, with its operation's error. A network request is
-//! submitted to the kernel as soon as its worker's submission queue has room
-//! and waits there for its socket, so a receive waiting on its peer cannot hold
-//! back the send that answers it. A network request whose deadline passes, and
-//! a network request or read whose worker closes, or whose future is dropped on
-//! that worker, before staging, end without reaching the kernel. A drop on
-//! another thread, including any drop of a blocking task's I/O, takes effect
-//! once the worker receives it, so the request may reach the kernel first,
-//! unless the blocking I/O worker had not admitted it yet. Each worker with a
-//! ring keeps at most [`Config::with_storage_queue_depth`] storage requests in
-//! flight, and further ones wait on the worker in order.
-//! [`Config::with_ring_size`] only bounds how many requests one submission
-//! passes to the kernel. Completions that do not fit in the completion queue
-//! wait in the kernel. A completion the kernel drops fails its worker, and the
-//! process aborts, since cleanup cannot retire the requests still in flight.
+//! submitted to the kernel by its worker's next service pass that finds room in
+//! the submission queue. A busy pool worker makes a pass after at most 64 task
+//! polls, and sooner when they are long. The request then waits in the kernel
+//! for its socket, so a receive waiting on its peer cannot hold back the send
+//! that answers it. A network request whose deadline passes, and a network
+//! request or read whose worker closes, or whose future is dropped on that
+//! worker, before staging, end without reaching the kernel. A drop on another
+//! thread, including any drop of a blocking task's I/O, takes effect once the
+//! worker receives it, so the request may reach the kernel first, unless the
+//! blocking I/O worker had not admitted it yet. Each worker with a ring keeps
+//! at most [`Config::with_storage_queue_depth`] storage requests in flight, and
+//! further ones wait on the worker in order. [`Config::with_ring_size`] only
+//! bounds how many requests one submission passes to the kernel. Completions
+//! that do not fit in the completion queue wait in the kernel. A completion the
+//! kernel drops fails its worker, and the process aborts, since cleanup cannot
+//! retire the requests still in flight.
 //!
 //! The worker checks network deadlines at registration. For queued requests,
 //! it rounds each deadline up to a timer tick, so a request can still reach

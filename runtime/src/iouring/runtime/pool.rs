@@ -42,6 +42,11 @@ use std::{
 /// (see [`Worker::poll_pool`]).
 pub(super) const BATCH_TIME: Duration = Duration::from_micros(500);
 
+/// Time a batch of task polls goes on once it finds submissions pending, so a
+/// burst sends its first I/O early and later polls can still add to the same
+/// pass.
+pub(super) const SUBMIT_SLICE: Duration = Duration::from_micros(200);
+
 /// Time a pool worker spends on a batch instead of [`BATCH_TIME`] while its
 /// latest service pass left work behind (see [`Worker::backlog`]).
 ///
@@ -61,6 +66,12 @@ fn recheck(polled: usize, elapsed: Duration, left: Duration) -> usize {
     let polls = polled as u64;
     let fit = left.as_nanos() as u64 * polls / (elapsed.as_nanos() as u64).max(1);
     polled + (fit / 2).clamp(1, 2 * polls) as usize
+}
+
+/// When a batch that would end at `end` ends instead, once it finds submissions
+/// pending at `now`.
+fn submit_end(end: Instant, now: Instant) -> Instant {
+    end.min(now + SUBMIT_SLICE)
 }
 
 /// The threads of the pool workers after worker zero, which runs on the
@@ -131,7 +142,10 @@ impl Worker {
     /// [`Worker::backlog`]). It ends sooner if the worker's next sleep or
     /// request deadline comes due in between, since only a pass fires it. That
     /// deadline is the cached bound at the start, which can be early, costing
-    /// an extra pass, and misses registrations made during the batch.
+    /// an extra pass, and misses registrations made during the batch. Work
+    /// that waits for the driver's next pass (see
+    /// [`Local::has_pending_submissions`]) ends it [`SUBMIT_SLICE`] after the
+    /// batch first finds some, at its start or at a later read of the clock.
     ///
     /// The batch times itself. It reads the clock at its start, after its first
     /// poll, and then where [`recheck`] places the next read from the rate of
@@ -159,10 +173,17 @@ impl Worker {
             BATCH_TIME
         };
         let mut end = start + time;
-        if let Some(deadline) = self.local.borrow().next_deadline()
+        let (deadline, mut submits) = {
+            let local = self.local.borrow();
+            (local.next_deadline(), local.has_pending_submissions())
+        };
+        if let Some(deadline) = deadline
             && deadline > start
         {
             end = end.min(deadline);
+        }
+        if submits {
+            end = submit_end(end, start);
         }
 
         let mut polled = 0;
@@ -170,9 +191,15 @@ impl Worker {
         while polled < BATCH_SIZE {
             if polled == check {
                 let now = Instant::now();
+                let local = self.local.borrow();
+                if !submits && local.has_pending_submissions() {
+                    submits = true;
+                    end = submit_end(end, now);
+                }
+
                 if now < end {
                     check = recheck(polled, now - start, end - now);
-                } else if self.local.borrow().ready().room() > 0 {
+                } else if local.ready().room() > 0 {
                     break;
                 } else {
                     check += 1;
@@ -313,14 +340,14 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::{BACKLOG_SLICE, BATCH_TIME, recheck};
+    use super::{BACKLOG_SLICE, BATCH_TIME, SUBMIT_SLICE, recheck, submit_end};
     use crate::{
-        IoBufMut, Runner as _,
+        IoBufMut, IoBufs, Runner as _,
         iouring::{
             engine::{
                 driver::{MAX_FLUSHES, tests::in_flight},
                 park::tests::notifications,
-                request::{RecvRequest, Request, RequestOutput},
+                request::{RecvRequest, Request, RequestOutput, SendRequest},
             },
             operation::Operation,
             runtime::{tests::*, *},
@@ -345,7 +372,7 @@ mod tests {
     use std::{
         cell::Cell,
         collections::{HashMap, HashSet},
-        io::Write as _,
+        io::{Read as _, Write as _},
         os::{fd::OwnedFd, unix::net::UnixStream},
         sync::{Barrier, OnceLock, atomic::AtomicUsize},
         task::Wake,
@@ -1619,6 +1646,105 @@ mod tests {
                 "interval {interval}: waited {gaps:?}"
             );
         });
+    }
+
+    /// Sends end a batch once it has polled for [`SUBMIT_SLICE`] since it found
+    /// them, at its start if they were queued before it and otherwise after the
+    /// poll that queued them, and the next pass sends them.
+    ///
+    /// The batch is measured in polls that spin for a fixed time, so a slow or
+    /// preempted host can only shorten it, and the longest of many batches
+    /// reaches the slice.
+    #[rstest::rstest]
+    #[case::queued_before_the_batch(true)]
+    #[case::queued_by_the_first_poll(false)]
+    fn test_sends_end_a_batch_after_a_slice(#[case] before: bool) {
+        /// Time each poll spins, which does not divide the slice, so that an
+        /// earlier start of the slice ends the batch a poll earlier.
+        const POLL: Duration = Duration::from_micros(150);
+
+        /// Batches measured.
+        const BATCHES: usize = 20;
+
+        Runner::new(config()).start(|context| async move {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let fd = Arc::new(OwnedFd::from(socket));
+            let sends = Arc::new(Mutex::new(Vec::new()));
+            let queue = {
+                let sends = sends.clone();
+                move || {
+                    sends
+                        .lock()
+                        .push(Operation::register(Request::Send(SendRequest {
+                            fd: fd.clone(),
+                            write: IoBufs::from(vec![1]).into(),
+                            deadline: None,
+                        })));
+                }
+            };
+
+            // The first poll of each batch queues a send, at once or after the
+            // batch's service pass, where it waits for the next batch. The
+            // first batch found none queued before it, so it is not measured.
+            let pool = context.shared.pool.clone();
+            let poller = LongPoller::spawn_until(
+                &context,
+                POLL,
+                (Runs::default(), 0usize, 0usize),
+                move |(runs, batches, longest)| {
+                    let (_, run) = runs.count();
+                    if run == 1 {
+                        *batches += 1;
+                        if *batches > BATCHES + 1 {
+                            return true;
+                        }
+
+                        if before {
+                            on_next_park(&pool, 0, ParkPoint::AfterMessages, queue.clone());
+                        } else {
+                            queue();
+                        }
+                    }
+
+                    if *batches > 1 {
+                        *longest = run.max(*longest);
+                    }
+
+                    false
+                },
+            );
+            let (_, _, longest) = poller.finish().await;
+
+            // The batch ends with the first poll to outlast the slice.
+            let slice = SUBMIT_SLICE.as_micros().div_ceil(POLL.as_micros()) as usize;
+            assert_eq!(longest, if before { slice } else { 1 + slice });
+
+            // Every send reached the peer.
+            let sends = mem::take(&mut *sends.lock());
+            assert_eq!(sends.len(), BATCHES + 1);
+            for send in sends {
+                assert!(matches!(send.await, Ok(RequestOutput::Send(Ok(())))));
+            }
+
+            peer.read_exact(&mut [0; BATCHES + 1]).unwrap();
+        });
+    }
+
+    /// Pending submissions bring a batch's end forward to a slice that still
+    /// fits several polls, but never put it off.
+    #[test]
+    fn test_submit_end_leaves_a_slice() {
+        let now = Instant::now();
+
+        // After one poll of 25 us, at least two more fit before the clock is
+        // read again.
+        let end = submit_end(now + BATCH_TIME, now);
+        assert!(end < now + BATCH_TIME);
+        assert_eq!(recheck(1, Duration::from_micros(25), end - now), 3);
+
+        // A sooner end stays.
+        let end = now + BACKLOG_SLICE;
+        assert_eq!(submit_end(end, now), end);
     }
 
     /// A batch reads the clock again after half of the polls that still fit at
@@ -3617,6 +3743,98 @@ mod tests {
 
             for task in backlog.tasks {
                 task.await.unwrap();
+            }
+        });
+    }
+
+    /// A send is queued in the first poll of a batch with a full run queue and
+    /// a storm of due sleeps. Its slice runs out while every poll requeues, so
+    /// the batch goes on until the first poll that leaves room for a timer's
+    /// wake, and ends there, before its own time is up.
+    #[test]
+    fn test_submit_slice_waits_for_room_during_an_expiry_storm() {
+        /// Time each requeuing poll spins.
+        const POLL: Duration = Duration::from_micros(50);
+
+        /// The poll that leaves room, the second after the slice ran out.
+        const FIRST_ROOM: usize = (SUBMIT_SLICE.as_micros() / POLL.as_micros()) as usize + 2;
+
+        // The batch's own time runs out later.
+        const _: () = assert!(FIRST_ROOM < (BATCH_TIME.as_micros() / POLL.as_micros()) as usize);
+
+        Runner::new(config()).start(|context| async move {
+            let pool = context.shared.pool.clone();
+            // Fewer than a batch of initial polls, so the worker retains its
+            // initial batch size. All their timers become due in the burst.
+            let sleepers = Recorded::spawn(&context, BATCH_SIZE / 2);
+            every_worker_waits(&pool).await;
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let mut storm = Some((
+                socket,
+                mem::take(&mut *sleepers.wakers.lock()),
+                pool.clone(),
+            ));
+            let polls = Arc::new(AtomicUsize::new(0));
+
+            let tasks: Vec<_> = (1..=CAPACITY)
+                .map(|index| {
+                    let storm = storm.take();
+                    let polls = polls.clone();
+                    context.child("requeuer").spawn(move |_| async move {
+                        polls.fetch_add(1, Ordering::Relaxed);
+                        let send = storm.map(|(socket, wakers, pool)| {
+                            let send = Operation::register(Request::Send(SendRequest {
+                                fd: Arc::new(OwnedFd::from(socket)),
+                                write: IoBufs::from(vec![1]).into(),
+                                deadline: None,
+                            }));
+                            {
+                                let local = Local::current().unwrap();
+                                let mut local = local.borrow_mut();
+                                for waker in wakers {
+                                    local.timers_mut().insert_due(waker);
+                                }
+                            }
+                            on_next_park(&pool, 0, ParkPoint::AfterMessages, {
+                                let pool = pool.clone();
+                                move || {
+                                    assert!(
+                                        !pool.has_global(),
+                                        "the submit slice overflowed a full run queue"
+                                    );
+                                    assert_eq!(
+                                        polls.load(Ordering::Relaxed),
+                                        FIRST_ROOM,
+                                        "the submit slice must end at the first room"
+                                    );
+                                }
+                            });
+                            send
+                        });
+
+                        if index == FIRST_ROOM {
+                            return;
+                        }
+
+                        let start = Instant::now();
+                        while start.elapsed() < POLL {
+                            std::hint::spin_loop();
+                        }
+
+                        reschedule().await;
+                        if let Some(send) = send {
+                            assert!(matches!(send.await, Ok(RequestOutput::Send(Ok(())))));
+                        }
+                    })
+                })
+                .collect();
+            assert_eq!(Local::current().unwrap().borrow().ready().room(), 0);
+
+            for task in tasks {
+                task.await.unwrap();
+            }
+            for sleeper in sleepers.tasks {
+                sleeper.await.unwrap();
             }
         });
     }
