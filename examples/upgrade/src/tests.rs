@@ -603,6 +603,122 @@ fn link_requires_traffic_in_both_directions() {
     });
 }
 
+/// The last upgrade changes both the authenticated links and the signing committee.
+#[test]
+fn wots_c_stream_and_votes_survive_restart() {
+    runner(0).start(|context| async move {
+        // Start all five nodes on the classical committee.
+        let plan = Plan::new(NZU64!(10), [1, 2, 3, 4]).with_wots_c(5, 17);
+        let mut world = World::new(context, plan);
+        for i in NODES {
+            world.launch(i, Reach::Both).await;
+        }
+        world.reach(&NODES, world.first(3)).await;
+        assert_eq!(world.count(Era::WotsC), 0);
+
+        // Restart a validator partway through the first WOTS+C epoch.
+        world.agree(&NODES, world.first(5) + 3).await;
+        world.stop(RESTARTED).await;
+        world.launch(RESTARTED, Reach::Both).await;
+        world.agree(&NODES, world.last(6)).await;
+        world.wait_for_link(0, RESTARTED, Era::WotsC).await;
+        world.wait_for_link(0, OBSERVER, Era::WotsC).await;
+
+        // Verify actual stored quorums across the change of signing trees.
+        let other = Network::from_seeds(plan.with_wots_c(5, 18), VALIDATORS, 1, named)
+            .schemes(&Keys::from_seed(OBSERVER))
+            .provider(world.schedule.clone());
+        for epoch in [5, 6] {
+            let height = Height::new(world.last(epoch));
+            let finalization = world
+                .coding(OBSERVER)
+                .await
+                .get_finalization(height)
+                .await
+                .unwrap();
+            assert_eq!(finalization.epoch(), Epoch::new(epoch));
+            assert_eq!(
+                world.check_certificate(OBSERVER, &finalization),
+                Committee::WotsC
+            );
+            let Certificate::WotsC(proof) = &finalization.certificate else {
+                panic!("expected a WOTS+C certificate");
+            };
+            assert!(proof.fallback.is_none());
+            assert!(proof.wots.as_ref().unwrap().signatures.len() >= 3);
+            let different_run = other.verifier(finalization.epoch()).unwrap();
+            assert!(!finalization.verify(&mut test_rng(), different_run.as_ref(), &Sequential));
+        }
+    });
+}
+
+/// A valid SLH-DSA signature cannot satisfy admission for a different registered identity.
+#[test]
+fn wots_c_requires_the_admitted_identity_pair() {
+    runner(0).start(|context| async move {
+        let world = World::new(context, UPGRADE_PLAN.with_wots_c(10, 3));
+        let network = world.network(named);
+        let node = |i| {
+            Observed::new(
+                Keys::from_seed(i).handshake(),
+                &network,
+                world.connections.clone(),
+            )
+        };
+        let suite = |i: usize| world.identities[i].expected_suite(Era::WotsC);
+
+        // Reject a dial whose public key belongs to another peer before sending a byte.
+        let (sink, mut incoming) = mocks::Channel::init();
+        let (_outgoing, stream) = mocks::Channel::init();
+        let dial = node(0).dial(
+            world.context.child("wrong_peer"),
+            b"link",
+            64,
+            world.name(1),
+            suite(2),
+            Some(suite(0)),
+            stream,
+            sink,
+        );
+        assert!(dial.await.is_err());
+        assert!(
+            commonware_runtime::Stream::recv(&mut incoming, 1)
+                .await
+                .is_err()
+        );
+
+        // The listener requires the exact combination of remote and local credentials.
+        for (remote, local) in [(suite(2), suite(1)), (suite(0), suite(2))] {
+            let (a_sink, b_stream) = mocks::Channel::init();
+            let (b_sink, a_stream) = mocks::Channel::init();
+            let dial = node(0).dial(
+                world.context.child("dial"),
+                b"link",
+                64,
+                world.name(1),
+                suite(1),
+                Some(suite(0)),
+                a_stream,
+                a_sink,
+            );
+            let listen = node(1).listen(
+                world.context.child("listen"),
+                b"link",
+                64,
+                |name| {
+                    assert_eq!(name, world.name(0));
+                    async move { Admission::new(vec![(remote, Some(local))]) }
+                },
+                b_stream,
+                b_sink,
+            );
+            let (dialed, accepted) = futures::join!(dial, listen);
+            assert!(dialed.is_err() && accepted.is_err());
+        }
+        assert_eq!(world.count(Era::WotsC), 0);
+    });
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cut {
     BeforeAck,
