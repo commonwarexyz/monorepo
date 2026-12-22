@@ -269,6 +269,9 @@ pub(crate) fn compress_subtree_non_root(
     base_counter: u64,
     flags: u32,
 ) -> [u8; 32] {
+    #[cfg(test)]
+    crate::tests::record(crate::tests::Kernel::Subtree(base_counter, input.len()));
+
     hash_slice_single_dispatch(key, input, base_counter, flags, false)
 }
 
