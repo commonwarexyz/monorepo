@@ -201,7 +201,7 @@ use super::{
     idle::{Idle, MAX_WORKERS, Searcher},
     queue::{Overflow, Push},
     queues::{LocalQueue, Queues, Ready},
-    task::{Polling, Runnable, SpawnPlacement},
+    task::{Polling, Runnable, Spawn},
     timers::Timers,
 };
 use crate::iouring::engine::{
@@ -435,13 +435,13 @@ impl Pool {
 
     /// Place `runnable`, delivered for `origin`, in a pool worker's run queue
     /// `ready`, or hand it back for the global queue, as the module
-    /// documentation's placement section describes. A woken runnable is always
-    /// pushed as [`Self::enqueue`] does, and an admitted first runnable as
-    /// [`Self::enqueue_spawned`] does. What the result holds, the caller pushes
-    /// into the global queue once it holds no worker borrow. A spawn belongs
-    /// to the poll running on the current thread, if any. The caller owns
-    /// `ready` for a worker in this pool, and the runnable belongs to this
-    /// pool's task set.
+    /// documentation's placement section describes. A woken runnable, and any
+    /// runnable of a pool of one worker, is pushed as [`Self::enqueue`] does,
+    /// and an admitted first runnable as [`Self::enqueue_spawned`] does. What
+    /// the result holds, the caller pushes into the global queue once it holds
+    /// no worker borrow. A spawn belongs to the poll running on the current
+    /// thread, if any. The caller owns `ready` for a worker in this pool, and
+    /// the runnable belongs to this pool's task set.
     #[inline]
     pub fn place(&self, ready: &mut Ready, origin: Origin, runnable: Runnable) -> Placed {
         if matches!(origin, Origin::Wake) {
@@ -449,34 +449,25 @@ impl Pool {
             return Placed::Local;
         }
         if self.workers() == 1 {
-            self.enqueue_spawned(ready, runnable);
+            self.enqueue(ready, runnable);
             return Placed::Local;
         }
 
-        match Polling::take_spawn_placement() {
+        match Polling::on_spawn() {
+            Spawn::Outside | Spawn::First if ready.is_empty() => {
+                self.enqueue_spawned(ready, runnable);
+                Placed::Local
+            }
+
             // Only a take in a pool of three or more workers moves one of a
-            // pair alone in the global queue. The pop fails if a thief took the
-            // first spawn or a wake queued another runnable beside it, and then
-            // the second goes alone.
-            SpawnPlacement::Lone if self.workers() > 2 => match ready.pop_lone_marked() {
+            // pair alone in the global queue. The pop finds the poll's first
+            // spawn unless a thief took it or a wake queued another runnable
+            // beside it, and then the later spawn goes alone.
+            Spawn::Later if self.workers() > 2 => match ready.pop_lone_marked() {
                 Some(first) => Placed::GlobalPair(first, runnable),
                 None => Placed::Global(runnable),
             },
-            SpawnPlacement::Lone | SpawnPlacement::Burst => Placed::Global(runnable),
-            placement @ (SpawnPlacement::OutsidePoll | SpawnPlacement::First) => {
-                if !ready.is_empty() {
-                    return Placed::Global(runnable);
-                }
-
-                // Only a poll's first spawn, and only if the push left it
-                // alone in the run queue, can be taken back by its next spawn.
-                let pushed = ready.push_marked(runnable);
-                if matches!(placement, SpawnPlacement::First) && matches!(pushed, Push::Pushed(_)) {
-                    Polling::remember_spawn_candidate();
-                }
-                self.queued(pushed);
-                Placed::Local
-            }
+            _ => Placed::Global(runnable),
         }
     }
 
