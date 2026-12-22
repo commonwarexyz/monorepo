@@ -138,11 +138,7 @@ pub trait Backend: Hasher<Digest = Digest> {
     /// Hash a nonempty, contiguous subtree without the root flag. The byte offset
     /// must be chunk-aligned. At a nonzero offset, the input length cannot exceed
     /// the largest power of two that divides the offset.
-    fn hash_subtree(input: &[u8], offset: u64) -> ChainingValue {
-        let mut hasher = Self::start(offset);
-        hasher.update(input);
-        hasher.finish()
-    }
+    fn hash_subtree(input: &[u8], offset: u64) -> ChainingValue;
 
     /// Combine two child chaining values. Set the BLAKE3 root flag only for the final digest.
     fn merge(left: &ChainingValue, right: &ChainingValue, root: bool) -> ChainingValue;

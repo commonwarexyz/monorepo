@@ -78,6 +78,12 @@ impl Backend for Blake3 {
         self.hasher.finalize_non_root()
     }
 
+    fn hash_subtree(input: &[u8], offset: u64) -> [u8; 32] {
+        let mut hasher = Self::start(offset);
+        hasher.update(input);
+        hasher.finish()
+    }
+
     fn merge(left: &[u8; 32], right: &[u8; 32], root: bool) -> [u8; 32] {
         if root {
             *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
