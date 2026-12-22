@@ -3,7 +3,7 @@
 
 use super::{
     Error,
-    protocol::{Ack, LABEL_CONFIRMATION_D2L, ListenState, listen_end},
+    protocol::{Ack, LABEL_CONFIRMATION_D2L, ListenState, Version, listen_end},
 };
 use crate::{
     Kem, Secret,
@@ -42,7 +42,11 @@ pub trait Exchange: Sealed + Send + Sync + 'static {
     type Output<H: Hasher>: Send + 'static;
 
     /// Separates the exchange and its parameters in the transcript.
-    fn bind(transcript: &mut Transcript<impl Hasher>);
+    ///
+    /// # Panics
+    ///
+    /// Panics if the exchange does not run under `version`.
+    fn bind(transcript: &mut Transcript<impl Hasher>, version: Version);
 
     /// Generates fresh dialer material.
     fn offer(rng: impl CryptoRng) -> (Self::Dial, Self::Offer);
@@ -86,7 +90,7 @@ impl<K: Kem> Exchange for K {
     type Pending<H: Hasher> = ListenState<H>;
     type Output<H: Hasher> = Transcript<H>;
 
-    fn bind(_: &mut Transcript<impl Hasher>) {}
+    fn bind(_: &mut Transcript<impl Hasher>, _: Version) {}
 
     fn offer(rng: impl CryptoRng) -> (Self::Dial, Self::Offer) {
         K::generate(rng)

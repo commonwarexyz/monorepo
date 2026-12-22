@@ -69,8 +69,6 @@
 
 mod protocol;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
-#[commonware_macros::stability(ALPHA)]
-pub(crate) use protocol::Material;
 pub use protocol::{Error, Identity, Keyed, KeyedVersion, Named, Sake, Suite};
 
 #[cfg(all(test, feature = "arbitrary"))]
