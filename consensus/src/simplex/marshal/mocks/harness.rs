@@ -7476,24 +7476,31 @@ async fn seed_stopped_state<H: TestHarness>(
     seed_processed_height(seed, partition_prefix, Height::new(10), None).await;
 }
 
-/// A crash can follow the write that settles a floor and precede the archive writes that prove it.
-/// A restart with the same floor must deliver the blocks from the cache, with no peer and no
-/// repeated report.
+/// A crash can follow the write that settles a floor and lose archive writes that prove it. Either
+/// archive can finish its sync first. A restart with the same floor must deliver every block below
+/// the first missing one, with no peer and no repeated report.
 ///
 /// ```text
-///             processed | round floor | archived | cache
-///   crash        10     |   floor 4   |          | blocks 11 and 12, finalization 12
-///   delivers     12     |             |  11, 12  |
+///   processed | round floor | archived before | missing | cache
+///      10     |   floor 4   | block 17 and    |   16    | blocks 11 to 15,
+///             |             | finalization 17 |         | finalizations 12 and 15
+///
+///   lost          still archived           delivered
+///   blocks        finalizations 12, 15     11 to 15
+///   finalizations blocks 11 to 15          11 to 15
+///   both                                   11 to 15
 /// ```
-pub fn settled_floor_delivers_after_crash<H: TestHarness>() {
+pub fn settled_floor_delivers_after_crash<H: TestHarness>(lost: CachedOnly) {
     const PREFIX: &str = "settled-floor-crash";
     let runner = deterministic::Runner::timed(Duration::from_secs(30));
     let ((schemes, chain), checkpoint) = runner.start_and_recover(|mut context| async move {
         let Fixture { schemes, .. } =
             bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-        let chain = finalized_chain::<H, 12>(&schemes);
+        let chain = finalized_chain::<H, 17>(&schemes);
+        let (ten, seventeen) = (&chain[9], &chain[16]);
+        seed_stopped_state::<H>(&context, PREFIX, &[ten, seventeen], &[seventeen], &[], &[]).await;
         let config = Config {
-            start: Start::Anchor(chain[9].0.clone().into()),
+            start: Start::Floor(chain[3].1.clone()),
             ..actor_config::<H>(
                 PREFIX,
                 ConstantProvider::new(schemes[0].clone()),
@@ -7502,7 +7509,13 @@ pub fn settled_floor_delivers_after_crash<H: TestHarness>() {
         };
         let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
         let (certificates, blocks) = (Held::new(certificates), Held::new(blocks));
-        let syncs = [certificates.controls().sync, blocks.controls().sync];
+        let mut syncs = Vec::new();
+        if !matches!(lost, CachedOnly::Block) {
+            syncs.push(certificates.controls().sync);
+        }
+        if !matches!(lost, CachedOnly::Finalization) {
+            syncs.push(blocks.controls().sync);
+        }
         let application = Application::manual_ack();
         let mut marshal = start_actor::<H, _, _, _>(
             &context,
@@ -7513,8 +7526,7 @@ pub fn settled_floor_delivers_after_crash<H: TestHarness>() {
             None,
         )
         .await;
-        marshal.mailbox.set_floor(chain[3].1.clone());
-        for (block, finalization) in &chain[10..] {
+        for (block, finalization) in &chain[10..15] {
             assert!(
                 marshal
                     .mailbox
@@ -7523,16 +7535,20 @@ pub fn settled_floor_delivers_after_crash<H: TestHarness>() {
             );
         }
 
-        // The floor settles while the archive sync is held, and the crash loses the archive writes.
+        // Marshal handles both reports together. The floor settles while a sync is held, and the
+        // crash loses the writes of that archive.
         for sync in &syncs {
             sync.close();
         }
-        H::report_finalization(&mut marshal.mailbox, chain[11].1.clone()).await;
+        for (_, finalization) in [&chain[11], &chain[14]] {
+            H::report_finalization(&mut marshal.mailbox, finalization.clone()).await;
+        }
         let settled = select! {
             settled = marshal.mailbox.wait_for_floor() => settled.expect("marshal must reply"),
             _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
         };
         assert_eq!(settled.cutoff(), Cutoff::Round(chain[3].1.round()));
+        context.sleep(Duration::from_secs(1)).await;
         for sync in &syncs {
             assert_eq!(sync.held(), 1);
         }
@@ -7541,6 +7557,18 @@ pub fn settled_floor_delivers_after_crash<H: TestHarness>() {
     });
 
     deterministic::Runner::from(checkpoint).start(|context| async move {
+        // The crash kept exactly the archive whose sync was not held.
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        for height in [12, 15].map(Height::new) {
+            assert_eq!(
+                certificates.has(height).await.unwrap(),
+                matches!(lost, CachedOnly::Block)
+            );
+            assert_eq!(
+                has_block(&blocks, height).await,
+                matches!(lost, CachedOnly::Finalization)
+            );
+        }
         let config = Config {
             start: Start::Floor(chain[3].1.clone()),
             ..actor_config::<H>(
@@ -7549,9 +7577,6 @@ pub fn settled_floor_delivers_after_crash<H: TestHarness>() {
                 NZUsize!(1),
             )
         };
-        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
-        assert_eq!(blocks.last_index(), Some(Height::new(10)));
-        assert_eq!(certificates.last_index(), None);
         let application = Application::manual_ack();
         let marshal = start_actor::<H, _, _, _>(
             &context,
@@ -7563,11 +7588,16 @@ pub fn settled_floor_delivers_after_crash<H: TestHarness>() {
         )
         .await;
         assert_eq!(marshal.floor.cutoff(), Cutoff::Round(chain[3].1.round()));
-        select! {
-            height = application.acknowledged() => assert_eq!(height, Height::new(11)),
-            _ = context.sleep(Duration::from_secs(5)) => panic!("block 11 must be delivered"),
+        for height in 11..=15 {
+            select! {
+                delivered = application.acknowledged() => {
+                    assert_eq!(delivered, Height::new(height));
+                },
+                _ = context.sleep(Duration::from_secs(5)) => {
+                    panic!("block {height} must be delivered");
+                },
+            }
         }
-        assert_processed_block_is_covered(&context, &marshal, &application, &chain[11]).await;
     });
 }
 
@@ -8240,20 +8270,35 @@ pub fn stale_floor_settles_from_unretained_block<H: TestHarness>(parent: bool) {
     });
 }
 
+/// The message queued behind a lookup in [`stale_floor_settles_from_block_between_messages`].
+#[derive(Clone, Copy, Debug)]
+pub enum QueuedMessage {
+    /// The finalization of block 12.
+    Finalization,
+    /// A late finalization of block 9, which settles the floor by itself.
+    ProcessedFinalization,
+    /// A digest subscription to block 12.
+    DigestSubscription,
+}
+
 /// A buffer can deliver a block between two messages that marshal took from its mailbox together.
-/// The finalization among them still settles the floor, although nothing keeps the block.
+/// Marshal must use the block even though nothing keeps it.
 ///
 /// ```text
-///   processed | cached   | floor | taken together             | between them, not kept
-///      10     | block 11 |   4   | lookup and finalization 12 | block 12
+///   processed 10, floor 4, blocks 9 and 11 cached, block 12 arrives between the two messages
+///
+///   also cached     | taken together
+///                   | lookup, finalization 12
+///   finalization 12 | lookup, finalization 9
+///   finalization 12 | lookup, digest subscription
 /// ```
-pub fn stale_floor_settles_from_block_between_messages<H: TestHarness>() {
+pub fn stale_floor_settles_from_block_between_messages<H: TestHarness>(queued: QueuedMessage) {
     const PREFIX: &str = "stale-floor-between-messages";
     deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
         let Fixture { schemes, .. } =
             bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
         let chain = finalized_chain::<H, 12>(&schemes);
-        let [ten, eleven, twelve] = [9, 10, 11].map(|i| &chain[i]);
+        let [nine, ten, eleven, twelve] = [8, 9, 10, 11].map(|i| &chain[i]);
         let config = Config {
             start: Start::Anchor(ten.0.clone().into()),
             ..actor_config::<H>(
@@ -8277,27 +8322,44 @@ pub fn stale_floor_settles_from_block_between_messages<H: TestHarness>() {
         )
         .await;
         marshal.mailbox.set_floor(chain[3].1.clone());
-        assert!(
+        for (block, finalization) in [nine, eleven] {
+            assert!(
+                marshal
+                    .mailbox
+                    .verified(finalization.round(), block.clone())
+                    .await
+            );
+        }
+        let reported = !matches!(queued, QueuedMessage::Finalization);
+        if reported {
+            H::report_finalization(&mut marshal.mailbox, twelve.1.clone()).await;
+        }
+        let commitment = H::commitment(&twelve.0);
+        let mut subscriptions = vec![
             marshal
                 .mailbox
-                .verified(eleven.1.round(), eleven.0.clone())
-                .await
-        );
-        let commitment = H::commitment(&twelve.0);
-        let subscription = marshal
-            .mailbox
-            .subscribe_by_commitment(commitment, CommitmentFallback::Wait);
+                .subscribe_by_commitment(commitment, CommitmentFallback::Wait),
+        ];
         let mailbox = marshal.mailbox.clone();
         assert_eq!(
             mailbox.get_processed().await,
             Some(Processed::Block(Height::new(10)))
         );
 
-        // Hold the lookup, with the finalization queued right behind it.
+        // Hold the lookup, with the other message queued right behind it.
         lookup.close();
         let mut anchor = pin!(mailbox.get_anchor());
         assert!(futures::poll!(&mut anchor).is_pending());
-        H::report_finalization(&mut marshal.mailbox, twelve.1.clone()).await;
+        match queued {
+            QueuedMessage::Finalization => {
+                H::report_finalization(&mut marshal.mailbox, twelve.1.clone()).await;
+            }
+            QueuedMessage::ProcessedFinalization => {
+                H::report_finalization(&mut marshal.mailbox, nine.1.clone()).await;
+            }
+            QueuedMessage::DigestSubscription => subscriptions
+                .push(mailbox.subscribe_by_digest(H::digest(&twelve.0), DigestFallback::Wait)),
+        }
         wait_until(
             &context,
             Duration::from_secs(5),
@@ -8306,27 +8368,38 @@ pub fn stale_floor_settles_from_block_between_messages<H: TestHarness>() {
         )
         .await;
 
-        // Block 12 arrives before marshal handles its finalization.
+        // Block 12 arrives before marshal handles that message.
         buffer.deliver(twelve.0.clone());
         lookup.open();
         assert!(anchor.await.is_some());
-        subscription
-            .await
-            .expect("the subscriber must get the block");
+        for subscription in subscriptions {
+            select! {
+                block = subscription => assert!(block.is_ok()),
+                _ = context.sleep(Duration::from_secs(5)) => {
+                    panic!("every subscriber must get the block");
+                },
+            }
+        }
         let settled = select! {
             settled = mailbox.wait_for_floor() => settled.expect("marshal must reply"),
             _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
         };
         assert_eq!(settled.processed(), Some(Processed::Block(Height::new(10))));
-        assert_eq!(application.acknowledged().await, Height::new(11));
+        select! {
+            height = application.acknowledged() => assert_eq!(height, Height::new(11)),
+            _ = context.sleep(Duration::from_secs(5)) => panic!("block 11 must be delivered"),
+        }
         assert_processed_block_is_covered(&context, &marshal, &application, twelve).await;
+
+        // Marshal requests block 12 only if its finalization came first.
         let requested = handler::Key::Block(commitment);
-        assert!(
-            !marshal
+        assert_eq!(
+            marshal
                 .resolver
                 .fetches()
                 .iter()
-                .any(|fetch| fetch.key == requested)
+                .any(|fetch| fetch.key == requested),
+            reported
         );
     });
 }

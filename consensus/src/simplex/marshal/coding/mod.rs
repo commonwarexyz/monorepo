@@ -100,9 +100,9 @@ mod tests {
                     harness::{
                         self, BLOCKS_PER_EPOCH, BlockArrival, CachedOnly, CodingB, CodingCtx,
                         CodingHarness, D, Descending, EmptyProvider, FloorBlockSeen, FloorInput, K,
-                        LINK, NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, ResponseOrder, S,
-                        Stores, TEST_QUOTA, TestHarness, UNRELIABLE_LINK, Unheld, V,
-                        answer_parent_request, default_leader, genesis_commitment, held_marshal,
+                        LINK, NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, QueuedMessage,
+                        ResponseOrder, S, Stores, TEST_QUOTA, TestHarness, UNRELIABLE_LINK, Unheld,
+                        V, answer_parent_request, default_leader, genesis_commitment, held_marshal,
                         make_coding_block, opened_cache_epochs, proposed_without_marshal,
                         setup_network_links, setup_network_with_participants, take_proposed,
                     },
@@ -2110,14 +2110,25 @@ mod tests {
         harness::arriving_block_needs_its_own_commitment();
     }
 
+    #[rstest]
     #[test_traced("WARN")]
-    fn stale_floor_settles_from_block_between_messages() {
-        harness::stale_floor_settles_from_block_between_messages::<CodingHarness>();
+    fn stale_floor_settles_from_block_between_messages(
+        #[values(
+            QueuedMessage::Finalization,
+            QueuedMessage::ProcessedFinalization,
+            QueuedMessage::DigestSubscription
+        )]
+        queued: QueuedMessage,
+    ) {
+        harness::stale_floor_settles_from_block_between_messages::<CodingHarness>(queued);
     }
 
+    #[rstest]
     #[test_traced("WARN")]
-    fn settled_floor_delivers_after_crash() {
-        harness::settled_floor_delivers_after_crash::<CodingHarness>();
+    fn settled_floor_delivers_after_crash(
+        #[values(CachedOnly::Block, CachedOnly::Finalization, CachedOnly::Both)] lost: CachedOnly,
+    ) {
+        harness::settled_floor_delivers_after_crash::<CodingHarness>(lost);
     }
 
     #[test_traced("WARN")]

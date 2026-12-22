@@ -97,11 +97,11 @@ mod tests {
                         self, B, BLOCKS_PER_EPOCH, BlockArrival, CachedOnly, Ctx, D,
                         DeferredHarness, Descending, EmptyProvider, FloorBlockSeen, FloorInput,
                         InlineHarness, LINK, NAMESPACE, NUM_VALIDATORS, P, PAGE_CACHE_SIZE,
-                        PAGE_SIZE, Prunable, QUORUM, ResponseOrder, S, StandardHarness, TEST_QUOTA,
-                        TestHarness, UNRELIABLE_LINK, Unheld, V, ValidatorHandle,
-                        answer_parent_request, default_leader, held_marshal, make_raw_block,
-                        opened_cache_epochs, parse_processed_height, proposed_without_marshal,
-                        seed_processed_height, setup_network_links,
+                        PAGE_SIZE, Prunable, QUORUM, QueuedMessage, ResponseOrder, S,
+                        StandardHarness, TEST_QUOTA, TestHarness, UNRELIABLE_LINK, Unheld, V,
+                        ValidatorHandle, answer_parent_request, default_leader, held_marshal,
+                        make_raw_block, opened_cache_epochs, parse_processed_height,
+                        proposed_without_marshal, seed_processed_height, setup_network_links,
                         setup_network_with_participants, take_proposed, wait_until,
                     },
                     store::{Op, PacedStore, Recording},
@@ -1273,16 +1273,25 @@ mod tests {
     #[test_traced("WARN")]
     fn stale_floor_settles_from_block_between_messages<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
+        #[values(
+            QueuedMessage::Finalization,
+            QueuedMessage::ProcessedFinalization,
+            QueuedMessage::DigestSubscription
+        )]
+        queued: QueuedMessage,
     ) {
-        harness::stale_floor_settles_from_block_between_messages::<H>();
+        harness::stale_floor_settles_from_block_between_messages::<H>(queued);
     }
 
     #[rstest]
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn settled_floor_delivers_after_crash<H: TestHarness>(#[case] _harness: PhantomData<H>) {
-        harness::settled_floor_delivers_after_crash::<H>();
+    fn settled_floor_delivers_after_crash<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(CachedOnly::Block, CachedOnly::Finalization, CachedOnly::Both)] lost: CachedOnly,
+    ) {
+        harness::settled_floor_delivers_after_crash::<H>(lost);
     }
 
     #[rstest]

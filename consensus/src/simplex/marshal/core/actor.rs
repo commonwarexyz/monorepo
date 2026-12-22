@@ -577,7 +577,7 @@ where
 
             // A configured floor follows the same path as `SetFloor`: verify it,
             // then apply a local anchor or await it from the buffer or peers.
-            let mut promoted = false;
+            let mut recovered = false;
             if let Some(finalization) = self.floor.take_configured() {
                 self = self
                     .install_floor(
@@ -590,12 +590,18 @@ where
                     )
                     .await?;
 
-                // The floor may have settled just before a crash that lost the archive writes. The
-                // blocks that proved it stale are then only in the cache.
+                // The floor may have settled just before a crash that lost archive writes. The
+                // blocks that proved it stale can then be only in the cache.
                 if !self.floor.blocks_progress() {
+                    let anchored;
+                    (self, anchored) = self
+                        .anchor_archived_finalizations(&mut buffer, &mut application)
+                        .await?;
+                    let promoted;
                     (self, promoted) = self
                         .promote_cached_finalizations(&mut buffer, &mut application, &mut resolver)
                         .await?;
+                    recovered = anchored || promoted;
                 }
             }
 
@@ -607,7 +613,7 @@ where
                 (self, repaired) = self
                     .try_repair_gaps(&mut buffer, &mut resolver, &mut application)
                     .await?;
-                if promoted || repaired {
+                if recovered || repaired {
                     self = self.sync_finalized().await?;
                 }
             }
@@ -737,11 +743,6 @@ where
             } => {
                 let Some(message) = step else {
                     self = self.flush_notarizations(&mut syncs).await;
-
-                    // Only a floor that is still pending needs the blocks of the pass.
-                    if !self.floor.blocks_progress() {
-                        self.arrived.clear();
-                    }
 
                     // A batch of deliveries ends with a flush that also covers the pass.
                     if let Ok(message) = resolver_rx.deliveries.try_recv() {
@@ -3157,11 +3158,16 @@ where
     ///
     /// This is used when we only have a digest (during gap repair following
     /// parent links).
+    ///
+    /// A block in `arrived` counts as local even if no store or buffer has it.
     async fn find_block_by_digest<Buf: Buffer<V>>(
         &self,
         buffer: &Buf,
         digest: <V::Block as Digestible>::Digest,
     ) -> Option<V::Block> {
+        if let Some(block) = self.arrived.iter().find(|block| block.digest() == digest) {
+            return Some(block.clone());
+        }
         if let Some(block) = buffer.find_by_digest(digest).await {
             return Some(block);
         }
@@ -3211,6 +3217,65 @@ where
             return None;
         }
         self.find_block_by_commitment(buffer, commitment).await
+    }
+
+    /// Stores the local block of the archived finalization at `height`, which must be above the
+    /// processed height. Returns the block's commitment if the block is not local.
+    async fn anchor_finalization<Buf: Buffer<V>>(
+        mut self: Box<Self>,
+        height: Height,
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Result<(Box<Self>, Option<V::Commitment>), Interrupted> {
+        let finalization = self
+            .get_finalization_by_height(height)
+            .await
+            .expect("finalization missing");
+        let commitment = finalization.proposal.payload;
+        let Some(block) = self.find_repair_block(buffer, commitment).await else {
+            return Ok((self, Some(commitment)));
+        };
+        (self, _) = self
+            .store_finalization(height, &block, Some(finalization), application)
+            .await?;
+        Ok((self, None))
+    }
+
+    /// Anchors every archived finalization above the processed height whose block is missing from
+    /// the block archive but local. Returns `true` if this call wrote blocks and needs a subsequent
+    /// [`sync_finalized`](Self::sync_finalized).
+    ///
+    /// The two finalized archives sync separately, so a crash can keep a finalization and lose its
+    /// block. [`Self::try_repair_gaps`] anchors only the highest finalization, so it cannot reach a
+    /// block below a missing one:
+    ///
+    /// ```text
+    ///   processed | archived blocks | archived finalizations | cached blocks | missing
+    ///      10     |       14        |         12, 14         |    11, 12     |   13
+    /// ```
+    #[boxed]
+    async fn anchor_archived_finalizations<Buf: Buffer<V>>(
+        mut self: Box<Self>,
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Result<(Box<Self>, bool), Interrupted> {
+        let start = self.floor.processed_height().next();
+        let unanchored: Vec<_> = self
+            .finalizations_by_height
+            .ranges_from(start)
+            .flat_map(|(first, last)| first.max(start).get()..=last.get())
+            .map(Height::new)
+            .filter(|height| !self.has_finalized_block(*height))
+            .collect();
+        let mut wrote = false;
+        for height in unanchored {
+            let missing;
+            (self, missing) = self
+                .anchor_finalization(height, buffer, application)
+                .await?;
+            wrote |= missing.is_none();
+        }
+        Ok((self, wrote))
     }
 
     /// Attempt to repair any identified gaps in the finalized blocks archive. Gaps are walked back
@@ -3269,23 +3334,22 @@ where
             })
         };
         if let Some(height) = unanchored {
-            let finalization = self
-                .get_finalization_by_height(height)
-                .await
-                .expect("finalization missing");
-            let commitment = finalization.proposal.payload;
-            if let Some(block) = self.find_repair_block(buffer, commitment).await {
-                // If found, persist the block.
-                let stored;
-                (self, stored) = self
-                    .store_finalization(height, &block, Some(finalization), application)
-                    .await?;
-                wrote |= stored;
-            } else if !local_only {
-                // Request the missing block.
-                self.floor
-                    .fetch_if_permitted(resolver, Request::finalized_by_height(commitment, height))
-                    .ignore();
+            let missing;
+            (self, missing) = self
+                .anchor_finalization(height, buffer, application)
+                .await?;
+            match missing {
+                None => wrote = true,
+                Some(commitment) if !local_only => {
+                    // Request the missing block.
+                    self.floor
+                        .fetch_if_permitted(
+                            resolver,
+                            Request::finalized_by_height(commitment, height),
+                        )
+                        .ignore();
+                }
+                Some(_) => {}
             }
         }
 
