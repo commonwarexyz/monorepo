@@ -283,7 +283,7 @@ pub enum Activity<S: Scheme, D: Digest> {
 mod tests {
     use super::*;
     use crate::aggregation::scheme::{
-        Scheme, bls12381_multisig, bls12381_threshold, ed25519, secp256r1,
+        Scheme, bls12381_multisig, bls12381_threshold, ed25519, fn_dsa, ml_dsa, secp256r1,
     };
     use commonware_codec::{Decode as _, DecodeExt, Encode};
     use commonware_cryptography::{
@@ -291,6 +291,8 @@ mod tests {
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::mocks::Fixture,
     };
+    use commonware_cryptography_fn_dsa::FnDsa512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_parallel::Sequential;
     use commonware_utils::{TestRng, non_empty, ordered::Quorum as _, test_rng};
 
@@ -365,6 +367,8 @@ mod tests {
     fn test_codec() {
         codec(ed25519::fixture, Clone::clone);
         codec(secp256r1::fixture, Clone::clone);
+        codec(ml_dsa::fixture::<MlDsa65, _>, Clone::clone);
+        codec(fn_dsa::fixture::<FnDsa512, _>, Clone::clone);
         codec(bls12381_multisig::fixture::<MinPk, _>, Clone::clone);
         codec(bls12381_multisig::fixture::<MinSig, _>, Clone::clone);
         codec(bls12381_threshold::fixture::<MinPk, _>, |scheme| {

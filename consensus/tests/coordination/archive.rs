@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn a_crash_keeps_every_synced_batch_and_a_prefix_of_the_next() {
-        // Each seed draws its own fate for the writes that were not synced.
+        // Vary the seed to exercise different unsynced prefixes.
         for seed in 0..8 {
             let (proofs, state) =
                 Runner::seeded(seed).start_and_recover(|mut context| async move {
