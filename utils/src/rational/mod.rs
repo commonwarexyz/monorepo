@@ -43,32 +43,38 @@ fn log2(numer: BigUint, denom: BigUint, binary_digits: usize) -> (BigInt, bool) 
 
     // Extract binary fractional digits using the square-and-compare method.
     // At this point, normalized is in (1, 2), so log2(normalized) is in (0, 1).
-    // We use integer-only arithmetic to avoid BigRational division overhead:
-    // Instead of squaring the rational and comparing to 2, we square the numerator
-    // and denominator separately and check if numer^2 >= 2 * denom^2.
-    let mut fractional_bits = BigInt::zero();
+    // Squaring exactly would double the operand size at every digit, so we square fixed-width
+    // lower and upper bounds instead. Each digit costs about one bit of precision. If the bounds
+    // disagree on a digit, we start over with more guard bits. This terminates because no power of
+    // the ratio is exactly a power of 2.
     let one = BigInt::one();
+    let mut guard_bits = 64;
+    let fractional_bits = 'retry: loop {
+        let width = binary_digits + guard_bits;
+        guard_bits *= 2;
 
-    for _ in 0..binary_digits {
-        // Square both numerator and denominator to shift the next binary digit into position.
-        let numer_squared = &normalized_numer * &normalized_numer;
-        let denom_squared = &normalized_denom * &normalized_denom;
+        // Bounds are fixed-point numbers with `width` fractional bits.
+        let two = BigUint::one() << (width + 1);
+        let mut lower = (&normalized_numer << width) / &normalized_denom;
+        let mut upper = &lower + 1u8;
+        let mut fractional_bits = BigInt::zero();
+        for _ in 0..binary_digits {
+            // Square to shift the next binary digit into position, rounding the bounds outward.
+            lower = (&lower * &lower) >> width;
+            upper = ((&upper * &upper) >> width) + 1u8;
 
-        // Left-shift the fractional bits accumulator to make room for the new bit.
-        fractional_bits <<= 1;
-
-        // If squared value >= 2, the next binary digit is 1.
-        // We renormalize by dividing by 2, which is equivalent to multiplying the denominator by 2.
-        let two_denom_squared = &denom_squared << 1;
-        if numer_squared >= two_denom_squared {
-            fractional_bits |= &one;
-            normalized_numer = numer_squared;
-            normalized_denom = two_denom_squared;
-        } else {
-            normalized_numer = numer_squared;
-            normalized_denom = denom_squared;
+            // If squared value >= 2, the next binary digit is 1 and we renormalize by halving.
+            fractional_bits <<= 1;
+            if lower >= two {
+                fractional_bits |= &one;
+                lower >>= 1;
+                upper = (upper >> 1) + 1u8;
+            } else if upper >= two {
+                continue 'retry;
+            }
         }
-    }
+        break fractional_bits;
+    };
 
     // Combine integer and fractional parts.
     // We return a single rational number with denominator 2^binary_digits.
@@ -77,10 +83,8 @@ fn log2(numer: BigUint, denom: BigUint, binary_digits: usize) -> (BigInt, bool) 
     // This represents: integer_part + fractional_bits / (2^binary_digits)
     let numerator = (BigInt::from(integer_part) << binary_digits) + fractional_bits;
 
-    // has_remainder is true if there's any leftover mass in the normalized value
-    // after extracting all digits. This happens when normalized_numer > normalized_denom.
-    let has_remainder = normalized_numer > normalized_denom;
-    (numerator, has_remainder)
+    // The log2 of a rational that is not a power of 2 is irrational, so digits always remain.
+    (numerator, true)
 }
 
 /// Extension trait adding convenience constructors for [`BigRational`].
@@ -241,6 +245,28 @@ mod tests {
     use super::BigRationalExt;
     use num_bigint::BigInt;
     use num_rational::BigRational;
+
+    /// Checks `log2_floor` and `log2_ceil` against exact powers of `numer / denom`.
+    fn assert_log2(numer: u128, denom: u128, binary_digits: usize) {
+        let value = BigRational::from_frac_u128(numer, denom);
+        let ulp = BigRational::new(BigInt::from(1u8), BigInt::from(1u8) << binary_digits);
+        let floor = value.log2_floor(binary_digits);
+
+        // floor <= log2(value) < floor + ulp, with every term multiplied by 2^binary_digits and
+        // used as an exponent of 2.
+        let digits = (&floor / &ulp).to_integer();
+        let digits = i32::try_from(digits).unwrap();
+        let two = BigRational::from_u64(2);
+        let power = value.pow(1 << binary_digits);
+        let lower = two.pow(digits);
+        assert!(
+            lower <= power && power < two.pow(digits + 1),
+            "{numer}/{denom} at {binary_digits} digits"
+        );
+
+        let expected_ceil = if lower == power { floor } else { floor + ulp };
+        assert_eq!(value.log2_ceil(binary_digits), expected_ceil);
+    }
 
     #[test]
     fn converts_from_u64() {
@@ -673,5 +699,36 @@ mod tests {
             let ceil = value.log2_ceil(8);
             assert_eq!(floor, ceil, "floor should equal ceil for power of 2");
         }
+    }
+
+    #[test]
+    fn log2_matches_exact_powers() {
+        for numer in 1..=24 {
+            for denom in 1..=24 {
+                for binary_digits in 0..=6 {
+                    assert_log2(numer, denom, binary_digits);
+                }
+            }
+        }
+        for (numer, denom) in [(1, 10), (3, 100), (1, 7_000), (1, 10_000)] {
+            assert_log2(numer, denom, 16);
+        }
+    }
+
+    #[test]
+    fn log2_near_digit_boundary() {
+        // The ratios p/q converge to sqrt(2) from alternating sides, so log2(p/q) converges to
+        // 1/2 and the first digit needs ever more precision to settle.
+        let (mut p, mut q) = (1u128, 1u128);
+        while p < 1 << 120 {
+            for binary_digits in 0..=4 {
+                assert_log2(p, q, binary_digits);
+            }
+            (p, q) = (p + 2 * q, p + q);
+        }
+
+        // Just above a later digit's boundary, where `upper` must round up to stay an upper bound.
+        assert_log2(26_718_445_853, 25_585_671_404, 4);
+        assert_log2(2_223_481_953_149, 1_160_961_954_687, 5);
     }
 }
