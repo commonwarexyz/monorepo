@@ -387,10 +387,10 @@ mod tests {
 
     #[test]
     fn hash_many_splits_large_messages() {
-        // Four batches must split both long messages and leave the empty input whole.
+        // Four equal batches split both long messages. Empty inputs sit on the cuts.
         let strategy = Explorer::parallel(&inline(NZUsize!(4)));
-        let data = random(17 * CHUNK_LEN + 5, 9);
-        let messages = [data.as_slice(), &[], &data[1..]];
+        let data = random(16 * CHUNK_LEN + 5, 9);
+        let messages = [&data[..0], &data, &[], &[], &data[1..], &[]];
         let digests = tree::hash_many::<Blake3, _>(
             &messages,
             |batch| {

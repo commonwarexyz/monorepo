@@ -3,13 +3,13 @@
 use super::Digest;
 use crate::Hasher;
 #[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use blake3::{CHUNK_LEN, hazmat::ChainingValue};
 use commonware_parallel::Strategy;
 use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
 
-/// Hash independent messages in order. `hash` returns one digest per whole message.
-/// Only messages cut by a batch boundary need subtree merges.
+/// Hash independent messages in order. `hash` must return one digest per whole
+/// message in input order, using the same BLAKE3 mode as `H`.
 pub fn hash_many<H: Backend, M: AsRef<[u8]> + Sync>(
     messages: &[M],
     hash: impl Fn(&[M]) -> Vec<Digest> + Sync,
@@ -23,17 +23,18 @@ pub fn hash_many<H: Backend, M: AsRef<[u8]> + Sync>(
         return crate::hash_batches(messages, 1, strategy, hash);
     }
 
-    // Give each message one unit per complete chunk, at least one even when empty.
-    // As in hash_across, the last unit owns any trailing bytes.
+    // A partial chunk stays with the last complete chunk. Empty messages take
+    // no units, so appending one leaves the other messages' boundaries intact.
     //
-    //   message   A A A A | A B C C    B is empty
+    //   message   A A A A | A B B B
     //   unit      0 1 2 3 | 4 5 6 7
     //   batch     0..4    | 4..8
     let mut inputs = Vec::with_capacity(messages.len());
     let mut units = 0usize;
     for message in messages {
         let bytes = message.as_ref();
-        let Some(end) = units.checked_add((bytes.len() / CHUNK_LEN).max(1)) else {
+        let count = (bytes.len() / CHUNK_LEN).max(usize::from(!bytes.is_empty()));
+        let Some(end) = units.checked_add(count) else {
             // Overlapping inputs can exceed the address space in aggregate.
             return crate::hash_batches(messages, 1, strategy, hash);
         };
@@ -46,51 +47,69 @@ pub fn hash_many<H: Backend, M: AsRef<[u8]> + Sync>(
             return hash(messages);
         }
 
-        // Only the first and last messages can be partial. Keep whole messages
-        // together for kernels that hash several at once.
+        // A batch owns messages ending in its range, including empty messages
+        // at its right edge. The first batch also owns any leading empty inputs.
         let batches = batches.map_collect_vec(
             |ranges| ranges,
             |range| {
-                let mut i = inputs.partition_point(|(span, _)| span.end <= range.start);
-                let mut nodes = Vec::new();
-                while i < inputs.len() && inputs[i].0.start < range.end {
+                let mut first =
+                    inputs.partition_point(|(span, _)| range.start != 0 && span.end <= range.start);
+                let end = inputs.partition_point(|(span, _)| span.end <= range.end);
+
+                // Only the first and last messages can be partial. Both cuts
+                // can fall in the same message, which then ends in a later batch.
+                let fragment = |i: usize| {
                     let (span, bytes) = &inputs[i];
-                    if span.start >= range.start && span.end <= range.end {
-                        let end = inputs.partition_point(|(span, _)| span.end <= range.end);
-                        let digests = hash(&messages[i..end]);
-                        assert_eq!(digests.len(), end - i, "expected one digest per message");
-                        nodes.extend(
-                            inputs[i..end]
-                                .iter()
-                                .zip(digests)
-                                .map(|((_, m), d)| (m.len().div_ceil(CHUNK_LEN), d.0)),
-                        );
-                        i = end;
-                    } else {
-                        let start = range.start.saturating_sub(span.start);
-                        let end = range.end.min(span.end) - span.start;
-                        let input = Input {
-                            parts: &[*bytes],
-                            base: 0,
-                        };
-                        nodes.extend(input.hash::<H>(start..end, bytes.len()));
-                        i += 1;
-                    }
+                    let start = range.start.saturating_sub(span.start);
+                    let stop = range.end.min(span.end) - span.start;
+                    let input = Input {
+                        parts: &[*bytes],
+                        base: 0,
+                    };
+                    (
+                        i,
+                        stop == span.len(),
+                        input.hash::<H>(start..stop, bytes.len()),
+                    )
+                };
+                let mut parts = Vec::new();
+                if first < end && inputs[first].0.start < range.start {
+                    parts.push(fragment(first));
+                    first += 1;
                 }
-                nodes
+                if end < inputs.len() && inputs[end].0.start < range.end {
+                    parts.push(fragment(end));
+                }
+
+                // Whole messages stay together for the batch kernel.
+                let whole = first..end;
+                let digests = if whole.is_empty() {
+                    Vec::new()
+                } else {
+                    hash(&messages[whole.clone()])
+                };
+                (whole, digests, parts)
             },
         );
 
-        // Each complete digest already covers its message. Reassemble only split roots.
-        let mut nodes = batches.into_iter().flatten().peekable();
-        inputs
-            .iter()
-            .map(|(_, m)| Digest(reduce::<H>(&mut nodes, m.len().div_ceil(CHUNK_LEN), true)))
-            .collect()
+        // In batch order only one tree at a time can be incomplete.
+        let mut out = vec![Digest([0; blake3::OUT_LEN]); messages.len()];
+        let mut nodes = Vec::new();
+        for (whole, digests, parts) in batches {
+            out[whole].copy_from_slice(&digests);
+            for (i, last, part) in parts {
+                nodes.extend(part);
+                if last {
+                    let chunks = inputs[i].1.len().div_ceil(CHUNK_LEN);
+                    out[i] = Digest(reduce::<H>(&mut nodes.drain(..).peekable(), chunks, true));
+                }
+            }
+        }
+        out
     })
 }
 
-/// BLAKE3 subtree operations for [hash_across]. Each subtree starts at a whole chunk.
+/// BLAKE3 subtree operations. Each subtree starts at a whole chunk.
 pub trait Backend: Hasher<Digest = Digest> {
     /// Start at the absolute byte offset of the first chunk in the message.
     fn start(offset: u64) -> Self;
@@ -145,7 +164,7 @@ impl Input<'_> {
         mut self,
         mut range: Range<usize>,
         len: usize,
-    ) -> impl Iterator<Item = (usize, ChainingValue)> {
+    ) -> impl Iterator<Item = (usize, ChainingValue)> + use<H> {
         // The last batch also owns the bytes after the last complete chunk.
         if range.end == len / CHUNK_LEN {
             range.end = len.div_ceil(CHUNK_LEN);
