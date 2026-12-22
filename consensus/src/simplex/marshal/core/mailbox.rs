@@ -16,7 +16,7 @@ use commonware_actor::{
 };
 use commonware_cryptography::{
     Digestible,
-    certificate::{Roster, Scheme, Verifier},
+    certificate::{Attester, Roster, Verifier},
 };
 use commonware_p2p::Recipients;
 use commonware_runtime::{
@@ -1345,7 +1345,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     }
 }
 
-impl<S: Scheme, V: Variant, N: Array> Reporter for Mailbox<S, V, N> {
+impl<S: Attester, V: Variant, N: Array> Reporter for Mailbox<S, V, N> {
     type Activity = Activity<S, V::Commitment>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {

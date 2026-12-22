@@ -18,7 +18,7 @@ use crate::{
         types::{ClosingReport, DigestedLeader, Lqc, PaymentReport, ReportBase},
     },
 };
-use commonware_cryptography_wots_c::{Variant, WotsCBlake3W16, consensus::EpochConfig};
+use commonware_cryptography_wots_c::{Variant, WotsCBlake3W16};
 use commonware_p2p::simulated::Oracle;
 use commonware_resolver::p2p;
 use commonware_runtime::deterministic::Context;
@@ -90,7 +90,7 @@ fn invalid_closing_reports_do_not_trigger_manifest_repair() {
     runner().start(|ctx| async move {
         let protocol = protocol::<DefaultVariant>(8, true);
         let (signer, _) = issuer::<DefaultVariant>(ctx, &protocol).await;
-        let reserved = M::reserve(&signer, 2, true).await.unwrap().unwrap();
+        let reserved = M::reserve(&signer, 2, true).unwrap().await.unwrap();
         let leader = leader_for::<M>(&protocol, 5);
         let body = vote_body_for(
             protocol.codec_config(),
@@ -130,13 +130,13 @@ async fn proof<V: Variant>(
     // Consume the initial forest so neither half can verify against the roster alone.
     drop(
         Suite::<V>::reserve(&signer, E::SLOTS, true)
-            .await
             .unwrap()
+            .await
             .unwrap(),
     );
     let reserved = Suite::<V>::reserve(&signer, 1, true)
-        .await
         .unwrap()
+        .await
         .unwrap();
     let verifier = Suite::<V>::verifier(protocol.parameters(), public.clone()).unwrap();
     let reports = protocol

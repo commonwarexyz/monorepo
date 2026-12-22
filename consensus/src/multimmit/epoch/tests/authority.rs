@@ -20,7 +20,7 @@ use crate::{
 use commonware_codec::Decode;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_cryptography_crc::Crc32;
-use commonware_cryptography_wots_c::consensus::Epoch2p4Roots2;
+use commonware_cryptography_wots_c::TreeLayout;
 use commonware_p2p::utils::mocks::NoopBlocker;
 use commonware_runtime::{
     Blob as _, Storage as _, WriteOptions,
@@ -1626,7 +1626,7 @@ fn corruption_truncation_version_and_write_faults_fail_closed() {
 
 #[test]
 fn offline_seal_exports_a_refreshed_origin_for_a_cold_reader() {
-    type Suite = refreshed::Scheme<ed25519::PublicKey, Epoch2p4Roots2>;
+    type Suite = refreshed::Scheme<ed25519::PublicKey, TreeLayout<2, 3>>;
     deterministic::Runner::default().start(|mut ctx| async move {
         let owner = Participant::new(0);
         let base = keys::test_config(8, b"seal", 1, vec![owner], PathLimits::new(0, 0));
@@ -1680,7 +1680,7 @@ fn offline_seal_exports_a_refreshed_origin_for_a_cold_reader() {
         let _task = actor.start_local();
         // Lose every reserved key in the initial generation. The fenced
         // operation must use an offline replacement to sign the missing block.
-        drop(Suite::reserve(&signer, 16, true).await.unwrap().unwrap());
+        drop(Suite::reserve(&signer, 16, true).unwrap().await.unwrap());
         seal::bind::<_, Sha256, _>(
             ctx.child("bind"),
             "offline",

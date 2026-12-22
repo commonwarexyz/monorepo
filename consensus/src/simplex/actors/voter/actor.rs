@@ -26,7 +26,10 @@ use crate::{
 };
 use commonware_actor::mailbox;
 use commonware_codec::Read;
-use commonware_cryptography::Digest;
+use commonware_cryptography::{
+    Digest,
+    certificate::{Attester, Verifier},
+};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Recipients, Sender, utils::codec::WrappedSender};
 use commonware_runtime::{
@@ -51,7 +54,10 @@ use core::{
     future::{Future, pending},
     panic,
 };
-use futures::{FutureExt as _, TryFutureExt as _};
+use futures::{
+    FutureExt as _, TryFutureExt as _,
+    future::{BoxFuture, OptionFuture},
+};
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,8 +67,11 @@ use std::{
 };
 use tracing::{Instrument as _, Span, debug, info, info_span, trace, warn};
 
+/// Waits until the signer has a key. Resolves to `false` once its refills have stopped.
+type Refill = Box<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
+
 /// A successful verdict needs the original notarization for the application.
-struct Verdict<S: Scheme<D>, D: Digest> {
+struct Verdict<S: Verifier, D: Digest> {
     view: View,
     certified: Option<(Location, Notarization<S, D>)>,
 }
@@ -70,7 +79,7 @@ struct Verdict<S: Scheme<D>, D: Digest> {
 /// Messages built and recorded during an event loop iteration, staged for
 /// broadcast after the journal sync barrier (see [Actor::construct] and
 /// [Actor::notify]).
-struct Staged<S: Scheme<D>, D: Digest> {
+struct Staged<S: Attester, D: Digest> {
     nullify: Option<(bool, Nullify<S>)>,
     certification: Option<Verdict<S, D>>,
     notarize: Option<Notarize<S, D>>,
@@ -181,6 +190,8 @@ pub struct Actor<
     journal: Option<Journal<E, Artifact<S, D>>>,
     dirty_view: Option<View>,
     last_signed: Option<(u64, View)>,
+    // Set only for a signer that replenishes its keys. Other signers are always ready.
+    pub(crate) refill: Option<Refill>,
     waiting_to_sign: BTreeSet<View>,
 
     // Keep the entry proof for timeout retries and one recent notarization for
@@ -277,6 +288,7 @@ impl<
                 journal: None,
                 dirty_view: None,
                 last_signed: None,
+                refill: None,
                 waiting_to_sign: BTreeSet::new(),
                 entry: None,
                 recent: None,
@@ -325,8 +337,7 @@ impl<
             );
         }
 
-        // A quorum can advance without us. Stop pruning at the vote that spent our highest slot,
-        // even if its round has left memory.
+        // A quorum can advance without us. The signer can still need a vote from a pruned round.
         let mut min = self.state.min_active();
         if let Some((_, view)) = self.last_signed {
             min = min.min(view);
@@ -356,8 +367,8 @@ impl<
         self
     }
 
-    /// Tracks the view that spent the highest local slot. A late vote can spend a higher slot in an
-    /// earlier view, so journal order alone cannot identify it.
+    /// Keeps the view with the highest recovery sequence. A delayed vote can spend a higher
+    /// slot in an earlier view, so journal order can differ from signing order.
     ///
     /// ```text
     /// signing order     nullify(2)    finalize(1)
@@ -365,11 +376,13 @@ impl<
     /// per-view scan        second        first
     /// same-section scan    first         second
     /// ```
-    fn record_signed_slot(&mut self, artifact: &Artifact<S, D>) {
-        if let Some(slot) = self.state.recover_artifact(artifact)
-            && self.last_signed.is_none_or(|(highest, _)| slot > highest)
+    fn apply_local_signature(&mut self, artifact: &Artifact<S, D>) {
+        if let Some(sequence) = self.state.recover_artifact(artifact)
+            && self
+                .last_signed
+                .is_none_or(|(highest, _)| sequence > highest)
         {
-            self.last_signed = Some((slot, artifact.view()));
+            self.last_signed = Some((sequence, artifact.view()));
         }
     }
 
@@ -379,7 +392,7 @@ impl<
     /// iteration target the view being processed and are synced together by
     /// [Self::sync_journal].
     async fn append_journal(mut self, artifact: Artifact<S, D>) -> (Self, Location) {
-        self.record_signed_slot(&artifact);
+        self.apply_local_signature(&artifact);
         let view = artifact.view();
         let section = self.journal_section(view);
         let (offset, _) = rebind(&mut self.journal, |journal| {
@@ -739,10 +752,16 @@ impl<
         }
     }
 
+    /// Resolves once the signer has a key, or to `false` once its refills have stopped.
+    fn signing_ready(&self) -> impl Future<Output = bool> + Send + 'static {
+        let wait = OptionFuture::from(self.refill.as_ref().map(|wait| wait()));
+        async move { wait.await.unwrap_or(true) }
+    }
+
     /// Check capacity before a round records its vote. On refill, reconsider
     /// the view against current evidence, including any late certification.
     fn can_sign(&mut self, view: View) -> bool {
-        if self.state.signing_ready().now_or_never() == Some(true) {
+        if self.signing_ready().now_or_never() == Some(true) {
             return true;
         }
         if self.state.tracks(view) {
@@ -1267,8 +1286,8 @@ impl<
                     self.views_per_section
                 );
 
-                // The vote that spent our highest slot can be at or below the replay floor.
-                self.record_signed_slot(&artifact);
+                // The signer can still need a vote at or below the replay floor.
+                self.apply_local_signature(&artifact);
 
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.
@@ -1421,7 +1440,7 @@ impl<
                 let (deadline, reason) = self.state.next_timeout();
                 self.waiting_to_sign.retain(|v| self.state.tracks(*v));
                 let pending_view = self.waiting_to_sign.first().copied();
-                let readiness = self.state.signing_ready();
+                let readiness = self.signing_ready();
                 let wait_for_key = async move {
                     if !readiness.await {
                         return false;
@@ -1434,7 +1453,7 @@ impl<
                 // A retry reuses the journaled vote and needs no fresh slot.
                 let retry = self.state.voted_nullify(self.state.current_view());
                 let timer = self.context.sleep_until(deadline);
-                let readiness = self.state.signing_ready();
+                let readiness = self.signing_ready();
                 let timeout = async move {
                     timer.await;
                     retry || readiness.await

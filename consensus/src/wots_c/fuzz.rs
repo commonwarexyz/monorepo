@@ -14,7 +14,7 @@ use crate::{
 };
 use commonware_codec::{Copying, Decode, DecodeExt, Encode};
 use commonware_cryptography::{Signer as _, ed25519};
-use commonware_cryptography_wots_c::consensus::Epoch2p4Roots2;
+use commonware_cryptography_wots_c::TreeLayout;
 use commonware_p2p::{Recipients, Sender as _};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-type E = Epoch2p4Roots2;
+type E = TreeLayout<2, 3>;
 type Name = ed25519::PublicKey;
 
 /// Namespace used exclusively by the refresh fuzz fixtures.
@@ -258,7 +258,7 @@ fn exercise_leases(keys: &Fixture, protocol: Protocol, input: &[u8]) {
                         .unwrap();
                     for (id, key) in batch {
                         if op & 8 == 0 {
-                            slots.push((id, key.sign(&[op; 32]).slot));
+                            slots.push((id, key.sign(&[op; 32].into()).slot));
                         }
                     }
                 }

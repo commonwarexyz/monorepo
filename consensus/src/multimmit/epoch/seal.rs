@@ -618,9 +618,10 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
 
     // Once fenced, the epoch can use its control reserve to finish lost producer signatures.
     for header in missing {
-        let reservation = S::reserve(scheme, 1, true)
-            .await
-            .map_err(|_| OpenError::SignerRequired)?;
+        let reservation = match S::reserve(scheme, 1, true) {
+            Some(keys) => Some(keys.await.map_err(|_| OpenError::SignerRequired)?),
+            None => None,
+        };
         let block = reservation
             .as_ref()
             .unwrap_or(scheme)

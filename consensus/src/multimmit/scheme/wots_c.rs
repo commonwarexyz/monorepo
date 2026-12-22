@@ -32,8 +32,8 @@ use crate::{
 };
 use commonware_cryptography::{Digest, Hasher, PublicKey, Sha256, certificate::Attestation};
 use commonware_cryptography_wots_c::{
-    Variant,
-    consensus::{Epoch2p23Roots16384, EpochConfig, suite_id},
+    TreeLayout, Variant,
+    consensus::{EpochConfig, parameters},
 };
 use commonware_utils::N5f1;
 use std::{marker::PhantomData, sync::Arc};
@@ -97,7 +97,7 @@ impl wots_c::Role for Timeout {
 /// in 452 bytes, including the forest ID and authentication path. All peers in
 /// the epoch must agree on both parameters before generating registrations.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct Scheme<P, E = Epoch2p23Roots16384, V = wots_c::DefaultVariant>(PhantomData<(P, E, V)>);
+pub struct Scheme<P, E = TreeLayout<16384, 9>, V = wots_c::DefaultVariant>(PhantomData<(P, E, V)>);
 
 impl<P, E, V> Default for Scheme<P, E, V> {
     fn default() -> Self {
@@ -147,31 +147,35 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
         })
     }
 
-    async fn reserve(
+    fn reserve(
         scheme: &Generic<Self>,
         count: usize,
         control: bool,
-    ) -> Result<Option<Generic<Self>>, Error> {
-        scheme.me().ok_or(Error::VerifierOnly)?;
-        let keys = scheme
-            .ordinary()
-            .reserve(count, control)
-            .await
-            .map_err(|_| Error::Signature)?;
-        Generic::new(
-            scheme.parameters(),
-            scheme.ordinary().with_reservation(Arc::clone(&keys)),
-            scheme.da().with_reservation(Arc::clone(&keys)),
-            scheme.nullify().with_reservation(keys),
-            scheme.suite_keys_commitment(),
-        )
-        .map(Some)
+    ) -> Option<impl Future<Output = Result<Generic<Self>, Error>> + Send + use<P, E, V>> {
+        let scheme = scheme.clone();
+        Some(async move {
+            scheme.me().ok_or(Error::VerifierOnly)?;
+            let keys = scheme
+                .ordinary()
+                .reserve(count, control)
+                .await
+                .map_err(|_| Error::Signature)?;
+            scheme.with_roles(|ordinary, da, nullify| {
+                (
+                    ordinary.with_reservation(Arc::clone(&keys)),
+                    da.with_reservation(Arc::clone(&keys)),
+                    nullify.with_reservation(keys),
+                )
+            })
+        })
     }
 
     fn write_suite_id(hasher: &mut Sha256) {
-        hasher
-            .update(b"wots-c-slh-sha2-128s-v1")
-            .update(&suite_id::<V, E>());
+        // Hashing with the variant's own hasher separates families with equal parameters.
+        hasher.update(&V::Hasher::hash(&[
+            b"wots-c-slh-sha2-128s-v1",
+            &parameters::<V, E>(),
+        ]));
     }
 }
 

@@ -2,7 +2,6 @@
 //! seen the active manifest when the resolver starts.
 
 use super::*;
-use commonware_cryptography_wots_c::consensus::EpochConfig;
 use commonware_p2p::simulated::Oracle;
 use commonware_runtime::deterministic::Context;
 
@@ -79,7 +78,7 @@ pub(crate) async fn payment(mut ctx: Context) -> Payment {
         .unwrap()
         .payment(genesis.lqc())
         .header(Digest([7; 32]));
-    let reserved = M::reserve(&signer, 1, false).await.unwrap().unwrap();
+    let reserved = M::reserve(&signer, 1, false).unwrap().await.unwrap();
     let vote = reserved.sign_da_vote(header).unwrap();
     let certificate = signer
         .assemble_da_certificate(&mut ctx, &[vote], &Sequential)

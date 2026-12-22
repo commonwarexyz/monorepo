@@ -19,11 +19,9 @@
 //!
 //! ```
 //! use commonware_consensus::{multimmit, simplex, wots_c::Initial};
-//! use commonware_cryptography_wots_c::{
-//!     WotsCSha256W512, consensus::Epoch2p23Roots16384,
-//! };
+//! use commonware_cryptography_wots_c::{TreeLayout, WotsCSha256W512};
 //!
-//! type Geometry = Epoch2p23Roots16384;
+//! type Geometry = TreeLayout<16384, 9>;
 //! type Keys = Initial<Geometry, WotsCSha256W512>;
 //! type Multimmit<P> = multimmit::scheme::wots_c::Scheme<P, Geometry, WotsCSha256W512>;
 //! type Simplex<P> = simplex::scheme::wots_c::refresh::Scheme<P, Geometry, WotsCSha256W512>;

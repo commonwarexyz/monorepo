@@ -24,7 +24,7 @@ use commonware_codec::{Decode as _, Encode as _};
 use commonware_cryptography::{Sha256, Signer as _, ed25519, sha256::Digest};
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_cryptography_ml_dsa::{MlDsa44, MlDsa87};
-use commonware_cryptography_wots_c::consensus::Epoch2p4Roots2;
+use commonware_cryptography_wots_c::TreeLayout;
 use commonware_parallel::Sequential;
 use commonware_runtime::{IoBuf, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::{NZUsize, test_rng};
@@ -65,7 +65,7 @@ fn check<S: Scheme>(scheme: &Generic<S>, frame: Frame<Digest>, artifacts: &[Arti
     ) else {
         panic!("ingress rejected a canonical frame");
     };
-    let mut lanes = Lanes::new(1, 1, IngressLimits::TEST);
+    let mut lanes = Lanes::new(scheme.codec_config(), IngressLimits::TEST);
     lanes.push_group(lane, peer, group).unwrap();
     let selected = lanes.flush(2).unwrap().selected;
     assert_eq!(selected.len(), artifacts.len());
@@ -191,7 +191,7 @@ fn canonical_frames_and_ingress_ids() {
 
 #[test]
 fn canonical_frames_and_ingress_ids_with_refresh() {
-    type Suite = wots_c::Scheme<ed25519::PublicKey, Epoch2p4Roots2>;
+    type Suite = wots_c::Scheme<ed25519::PublicKey, TreeLayout<2, 3>>;
     deterministic::Runner::default().start(|mut ctx| async move {
         let namespace = b"_COMMONWARE_CONSENSUS_MULTIMMIT_FRAME_TEST";
         let protocol = test_config(
@@ -202,7 +202,7 @@ fn canonical_frames_and_ingress_ids_with_refresh() {
             PathLimits::new(2, 0),
         );
         let authority = Authority::from_seed(1);
-        let initial = Initial::<Epoch2p4Roots2>::generate(&mut ctx, &Sequential);
+        let initial = Initial::<TreeLayout<2, 3>>::generate(&mut ctx, &Sequential);
         let roster = vec![(
             ed25519::PrivateKey::from_seed(1).public_key(),
             initial.registration(&authority),
@@ -224,7 +224,7 @@ fn canonical_frames_and_ingress_ids_with_refresh() {
         let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
         let _writer = actor.start_local();
         let scheme = Suite::signer(protocol.parameters(), session).unwrap();
-        let signer = Suite::reserve(&scheme, 7, true).await.unwrap().unwrap();
+        let signer = Suite::reserve(&scheme, 7, true).unwrap().await.unwrap();
         every_frame(&signer);
     });
 }

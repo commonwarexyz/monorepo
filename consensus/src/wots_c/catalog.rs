@@ -1,7 +1,7 @@
 //! Epoch committee trust anchor and shared index of authenticated forests.
 //!
 //! A [`Catalog`] commits to the complete ordered roster, protocol domain,
-//! namespace, epoch and WOTS+C suite. Each catalog operates in one of two
+//! namespace, epoch and WOTS+C variant. Each catalog operates in one of two
 //! mutually exclusive modes: either bound to a single live [`super::Actor`]
 //! (where every installed manifest is durably synced in the public journal),
 //! or populated manually via [`Catalog::import`] for offline verification.
@@ -13,10 +13,10 @@ use super::{
 use crate::types::Epoch;
 use bytes::BufMut;
 use commonware_codec::{Buf, Encode, Error as CodecError, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography::{Hasher, PublicKey, Sha256, Verifier as _};
+use commonware_cryptography::{Hasher as _, PublicKey, Verifier as _, sha256::Digest};
 use commonware_cryptography_wots_c::{
     Variant,
-    consensus::{EpochConfig, suite_id},
+    consensus::{EpochConfig, parameters},
 };
 use commonware_utils::{Participant, ordered::Set, sync::Mutex};
 use std::{
@@ -42,9 +42,10 @@ pub enum Protocol {
 
 /// Member's registered SLH-DSA authority key and generation-zero WOTS+C roots.
 ///
-/// The canonical encoding prefixes the 17-byte WOTS+C suite identifier, so
-/// variants with identical key and signature sizes still produce distinct
-/// encodings and reject cross-suite decoding.
+/// The canonical encoding prefixes the WOTS+C [`parameters`], so decoding rejects
+/// a different chain profile or geometry even if its keys and signatures have the
+/// same sizes. The encoding does not name the hash family. The [`Catalog`]
+/// commitment binds the family by hashing the roster with it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Registration<E: EpochConfig, V: Variant = super::DefaultVariant> {
     /// Long-term SLH-DSA-SHA2-128s public authority for this epoch.
@@ -54,12 +55,12 @@ pub struct Registration<E: EpochConfig, V: Variant = super::DefaultVariant> {
 }
 
 impl<E: EpochConfig, V: Variant> FixedSize for Registration<E, V> {
-    const SIZE: usize = suite_id::<V, E>().len() + AuthorityKey::SIZE + Roots::<E, V>::SIZE;
+    const SIZE: usize = parameters::<V, E>().len() + AuthorityKey::SIZE + Roots::<E, V>::SIZE;
 }
 
 impl<E: EpochConfig, V: Variant> Write for Registration<E, V> {
     fn write(&self, buf: &mut impl BufMut) {
-        suite_id::<V, E>().write(buf);
+        parameters::<V, E>().write(buf);
         self.authority.write(buf);
         self.roots.write(buf);
     }
@@ -69,8 +70,11 @@ impl<E: EpochConfig, V: Variant> Read for Registration<E, V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        if <[u8; 17]>::read(buf)? != suite_id::<V, E>() {
-            return Err(CodecError::Invalid("Registration", "wrong WOTS+C suite"));
+        if <[u8; 16]>::read(buf)? != parameters::<V, E>() {
+            return Err(CodecError::Invalid(
+                "Registration",
+                "wrong WOTS+C parameters",
+            ));
         }
         Ok(Self {
             authority: AuthorityKey::read(buf)?,
@@ -123,7 +127,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         roster.sort_by(|a, b| a.0.cmp(&b.0));
         let mut authorities = BTreeSet::new();
         let mut roots = BTreeSet::new();
-        let mut hasher = Sha256::default();
+        let mut hasher = V::Hasher::default();
         hasher
             .update(CONTEXT)
             .update(&[protocol as u8])
@@ -138,7 +142,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             }
             hasher.update(identity.as_ref()).update(&entry.encode());
         }
-        let context = hasher.finalize().1;
+        let context = Digest(hasher.finalize().1.into());
         let (identities, keys): (Vec<_>, Vec<_>) = roster.into_iter().unzip();
         let members = Set::try_from(identities).map_err(|_| Error::Config)?;
         let initial: Vec<_> = keys
@@ -162,7 +166,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         }))
     }
 
-    /// Returns the 32-byte commitment binding the roster, suite, namespace, epoch and protocol.
+    /// Returns the 32-byte commitment binding the roster, variant, namespace, epoch and protocol.
     pub const fn commitment(&self) -> ForestId {
         self.context
     }

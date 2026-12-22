@@ -1,6 +1,6 @@
 use crate::{
     simplex::{
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::{
             Certificate, Finalization, Kind, Notarization, Notarize, Nullification, Proposal,
             Subject, Vote,
@@ -10,7 +10,7 @@ use crate::{
 };
 use commonware_cryptography::{
     Digest,
-    certificate::{Attestation, Scheme as CertificateScheme},
+    certificate::{Attestation, Attester},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::telemetry::traces::TracedExt as _;
@@ -53,7 +53,7 @@ pub struct Batch<C> {
 ///
 /// Each kind certifies independently: a view can legitimately certify both
 /// a notarization and a nullification.
-struct Certification<C, S: CertificateScheme> {
+struct Certification<C, S: Attester> {
     /// Votes required to construct a certificate.
     quorum: usize,
     /// Progress toward a certificate.
@@ -61,7 +61,7 @@ struct Certification<C, S: CertificateScheme> {
 }
 
 /// The state of a [Certification].
-enum State<C, S: CertificateScheme> {
+enum State<C, S: Attester> {
     /// No certificate yet. Votes accumulate toward a quorum.
     Incomplete {
         /// Votes awaiting signature verification.
@@ -73,7 +73,7 @@ enum State<C, S: CertificateScheme> {
     Complete,
 }
 
-impl<C, S: CertificateScheme> Certification<C, S> {
+impl<C, S: Attester> Certification<C, S> {
     /// Creates an empty [State::Incomplete] whose vote buffers allocate lazily.
     const fn new(quorum: usize) -> Self {
         Self {
@@ -143,7 +143,7 @@ impl<C, S: CertificateScheme> Certification<C, S> {
     where
         R: CryptoRng,
         D: Digest,
-        S: Scheme<D>,
+        S: CertificateVerifier<D>,
         C: Clone + Send + Sync + 'static,
         F: for<'a> Fn(&'a C) -> Subject<'a, D> + Send + 'static,
         G: FnOnce(C, S::Certificate) -> Certificate<S, D> + Send + 'static,
@@ -321,25 +321,17 @@ impl<D: Digest> ProposalState<D> {
     }
 }
 
-/// `Verifier` is a utility for tracking and verifying consensus messages.
+/// Collects votes for one round and assembles certificates by vote kind.
 ///
-/// For schemes where [`Scheme::is_batchable()`](commonware_cryptography::certificate::Scheme::is_batchable)
-/// returns `true` (such as [ed25519], [bls12381_multisig] and [bls12381_threshold]), this struct collects
-/// messages and defers verification until enough messages exist to potentially reach a quorum, enabling
-/// efficient batch verification. For schemes where `is_batchable()` returns `false` (such as [secp256r1]),
-/// signatures are verified eagerly as they arrive since there is no batching benefit.
+/// [Batchable schemes](Attester::is_batchable) wait until pending and verified votes
+/// together could form a quorum. Other schemes check each vote as it arrives.
 ///
-/// Candidate quorums use [optimistic assembly](CertificateScheme::optimistic_assemble). Verified
-/// votes are retained between attempts, and a verified quorum skips pending vote verification.
+/// [Optimistic assembly](Attester::optimistic_assemble) keeps verified votes between
+/// attempts. A verified quorum can skip all pending votes.
 ///
-/// Once polled, async construction moves the pending batch and accumulated verified votes into
-/// the worker. Do not cancel an in-flight construction unless the verifier will also be discarded.
-///
-/// [ed25519]: crate::simplex::scheme::ed25519
-/// [bls12381_multisig]: crate::simplex::scheme::bls12381_multisig
-/// [bls12381_threshold]: crate::simplex::scheme::bls12381_threshold
-/// [secp256r1]: crate::simplex::scheme::secp256r1
-pub struct Verifier<S: Scheme<D>, D: Digest> {
+/// The first poll moves both sets of votes into the worker. Cancel construction
+/// only if the verifier will also be discarded.
+pub struct Verifier<S: Attester, D: Digest> {
     /// Signing scheme used to verify votes and assemble certificates.
     scheme: Arc<S>,
 
@@ -364,14 +356,14 @@ pub struct Verifier<S: Scheme<D>, D: Digest> {
     finalize: Certification<Proposal<D>, S>,
 }
 
-impl<S: Scheme<D>, D: Digest> Verifier<S, D> {
+impl<S: Attester + CertificateVerifier<D>, D: Digest> Verifier<S, D> {
     /// Creates a new `Verifier`.
     ///
     /// # Arguments
     ///
     /// * `round` - The round being certified.
     /// * `scheme` - Scheme handle used to verify and aggregate votes.
-    /// * `quorum` - Number of votes (2f+1) required to reach a quorum.
+    /// * `quorum` - Number of distinct voters required to certify one subject.
     pub fn new(round: Rnd, scheme: impl Into<Arc<S>>, quorum: u32) -> Self {
         // Hold quorum as usize to simplify comparisons against queue lengths.
         let quorum = quorum as usize;
@@ -634,7 +626,7 @@ mod tests {
         simplex::{
             mocks::wrapped,
             scheme::{
-                bls12381_multisig,
+                Scheme, bls12381_multisig,
                 bls12381_threshold::{
                     standard as bls12381_threshold_std, vrf as bls12381_threshold_vrf,
                 },
@@ -646,13 +638,13 @@ mod tests {
     };
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
-        certificate::mocks::Fixture,
+        certificate::{Roster as _, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256,
     };
     use commonware_macros::test_async;
     use commonware_parallel::Sequential;
-    use commonware_utils::{Faults, N3f1, TestRng, test_rng};
+    use commonware_utils::{N3f1, TestRng, ordered::Quorum as _, test_rng};
 
     const NAMESPACE: &[u8] = b"test";
 
@@ -668,7 +660,7 @@ mod tests {
         result.certificate
     }
 
-    impl<C, S: CertificateScheme> Certification<C, S> {
+    impl<C, S: Attester> Certification<C, S> {
         /// Returns the pending buffer (empty once complete).
         fn pending(&self) -> &[(C, Attestation<S>)] {
             match &self.state {
@@ -701,7 +693,7 @@ mod tests {
     fn test_verifier_allocates_vote_buffers_lazily() {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let round = Round::new(Epoch::new(0), View::new(1));
         let mut verifier =
             Verifier::<ed25519::Scheme<PublicKey>, Sha256>::new(round, schemes[0].clone(), quorum);
@@ -726,7 +718,7 @@ mod tests {
     async fn test_non_batchable_certification_avoids_repeated_quorum_reservations() {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = secp256r1::fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let round = Round::new(Epoch::zero(), View::new(1));
         let mut verifier = Verifier::<_, Sha256>::new(round, schemes[0].clone(), quorum);
         verifier.add(Vote::Nullify(create_nullify(&schemes[0], round)), false);
@@ -747,7 +739,7 @@ mod tests {
     async fn test_batchable_certification_reserves_only_remaining_quorum() {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let round = Round::new(Epoch::zero(), View::new(1));
         let mut verifier = Verifier::<_, Sha256>::new(round, schemes[0].clone(), quorum);
         for scheme in schemes.iter().take(quorum as usize - 1) {
@@ -814,7 +806,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -885,7 +877,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -984,7 +976,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1084,7 +1076,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1122,7 +1114,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1178,7 +1170,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1236,7 +1228,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1297,7 +1289,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1414,7 +1406,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1472,7 +1464,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 3);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1530,7 +1522,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 3);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let test_verifier_finalize = || {
             let mut verifier = Verifier::<S, Sha256>::new(
                 Round::new(Epoch::new(0), View::new(1)),
@@ -1603,7 +1595,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(3)),
             schemes[0].clone(),
@@ -1670,7 +1662,7 @@ mod tests {
     async fn test_nonbatchable_finalize_accounting_tracks_proposal_override() {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = secp256r1::fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         let mut verifier = Verifier::<_, Sha256>::new(
             Round::new(Epoch::new(333), View::new(7)),
             schemes[0].clone(),
@@ -1738,7 +1730,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 3);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1770,7 +1762,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 3);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1806,7 +1798,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 3);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1843,7 +1835,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1907,7 +1899,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -1953,7 +1945,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -2004,7 +1996,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         assert!(
             schemes.len() > quorum as usize,
             "test requires more validators than the quorum"
@@ -2060,7 +2052,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         assert!(
             schemes.len() > quorum as usize,
             "test requires more validators than the quorum"
@@ -2108,7 +2100,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         assert!(
             schemes.len() > quorum as usize,
             "test requires more validators than the quorum"
@@ -2160,7 +2152,7 @@ mod tests {
     async fn test_certification_lifecycle() {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let round = Round::new(Epoch::zero(), View::new(1));
         let mut verifier = Verifier::<_, Sha256>::new(round, schemes[0].clone(), quorum);
         verifier.add(Vote::Nullify(create_nullify(&schemes[0], round)), true);
@@ -2218,7 +2210,7 @@ mod tests {
     {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<S, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
@@ -2256,7 +2248,7 @@ mod tests {
             .into_iter()
             .map(|scheme| wrapped::Scheme::new(scheme, wrapped::Behavior::RecoveryFailure))
             .collect();
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let quorum_size = usize::try_from(quorum).expect("quorum exceeds usize::MAX");
         let round = Round::new(Epoch::new(0), View::new(1));
         let mut verifier = Verifier::<_, Sha256>::new(round, schemes[0].clone(), quorum);
@@ -2279,7 +2271,7 @@ mod tests {
     async fn test_verified_quorums_complete_without_pending_verification() {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
-        let quorum = N3f1::quorum(schemes.len());
+        let quorum = schemes[0].participants().quorum::<N3f1>();
         let mut verifier = Verifier::<_, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),

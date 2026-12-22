@@ -21,7 +21,7 @@ use crate::{
     },
     types::View,
 };
-use commonware_cryptography::{Digest, Hasher, certificate::Scheme as _};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock,
@@ -29,7 +29,7 @@ use commonware_runtime::{
 };
 use commonware_utils::{Array, futures::Pool};
 use futures::{
-    FutureExt as _,
+    FutureExt as _, TryFutureExt as _,
     future::{BoxFuture, MaybeDone, maybe_done},
 };
 use rand::{SeedableRng as _, rngs::StdRng};
@@ -228,7 +228,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         &self.scheme
     }
 
-    /// Stateless jobs go straight to the pool. A stateful job waits for
+    /// Without a reservation the job goes straight to the pool. Otherwise it waits for
     /// enough keys to finish the entire effect, even across forest rotations.
     pub(super) fn sign(
         &mut self,
@@ -245,16 +245,15 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         };
         let count = job.requests.len();
         debug_assert!(count > 0, "a signing effect must contain a request");
-        if !self.scheme.ordinary().is_stateful() {
-            let permit = tasks.reserve_units(TaskClass::LocalSigning, count)?;
-            self.submit_signing(permit, Arc::clone(&self.scheme), job, root);
-            return Ok(());
-        }
-
         let control = job
             .requests
             .iter()
             .all(|request| request.consensus_view().is_some());
+        let Some(keys) = T::Scheme::reserve(&self.scheme, count, control) else {
+            let permit = tasks.reserve_units(TaskClass::LocalSigning, count)?;
+            self.submit_signing(permit, Arc::clone(&self.scheme), job, root);
+            return Ok(());
+        };
         let priority = if control {
             Priority::Control
         } else {
@@ -262,17 +261,10 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         };
         self.waiting
             .entry((priority, issued.id()))
-            .or_insert_with(|| {
-                let scheme = Arc::clone(&self.scheme);
-                let reserve = async move {
-                    let batch = T::Scheme::reserve(&scheme, count, control).await?;
-                    Ok(batch.map_or(scheme, Arc::new))
-                };
-                Waiting {
-                    job,
-                    root: root.clone(),
-                    keys: maybe_done(reserve.boxed()),
-                }
+            .or_insert_with(|| Waiting {
+                job,
+                root: root.clone(),
+                keys: maybe_done(keys.map_ok(Arc::new).boxed()),
             });
         Ok(())
     }

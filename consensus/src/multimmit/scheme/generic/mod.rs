@@ -50,7 +50,10 @@ use commonware_cryptography::{
     Digest, Hasher as _, Sha256,
     certificate::{self, Membership, Roster as _},
 };
-use commonware_utils::{Faults as _, Participant, ordered::Set};
+use commonware_utils::{
+    Participant,
+    ordered::{Quorum as _, Set},
+};
 use core::fmt;
 use std::sync::Arc;
 
@@ -250,6 +253,16 @@ impl<S: Scheme> Generic<S> {
         Ok(scheme)
     }
 
+    /// Replaces the role handles under the same parameters and committee keys.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn with_roles(
+        self,
+        replace: impl FnOnce(S::Ordinary, S::Da, S::Nullify) -> (S::Ordinary, S::Da, S::Nullify),
+    ) -> Result<Self, Error> {
+        let (ordinary, da, nullify) = replace(self.ordinary, self.da, self.nullify);
+        Self::new(&self.parameters, ordinary, da, nullify, self.suite_keys)
+    }
+
     /// Returns the canonical commitment to this suite identifier and its committee public keys.
     pub const fn suite_keys_commitment(&self) -> RoleDigest {
         self.suite_keys
@@ -257,17 +270,17 @@ impl<S: Scheme> Generic<S> {
 
     fn validate(parameters: &Parameters, ordinary: &S::Ordinary) -> Result<(), Error> {
         let codec = parameters.codec_config();
-        debug_assert_eq!(
-            Available::quorum(codec.participants()) as usize,
-            codec.da_quorum()
-        );
-        if parameters.payments() && !<S::Da as certificate::Scheme>::is_attributable() {
+        if parameters.payments() && !<S::Da as certificate::Attester>::is_attributable() {
             return Err(Error::Receipts);
         }
-        let participants = ordinary.participants().len();
-        if participants == 0 || participants != codec.participants() {
+        let participants = ordinary.participants();
+        if participants.len() != codec.participants() {
             return Err(Error::Participants);
         }
+        debug_assert_eq!(
+            participants.quorum::<Available>() as usize,
+            codec.da_quorum()
+        );
         Ok(())
     }
 
