@@ -3355,7 +3355,7 @@ pub(crate) mod tests {
         mocks::{Explorer, explore},
     };
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{bitmap::Readable as _, sync::Mutex, test_rng};
+    use commonware_utils::{TestRng, bitmap::Readable as _, sync::Mutex, test_rng};
     use rand::RngExt as _;
     use std::{
         cell::Cell,
@@ -10413,4 +10413,112 @@ pub(crate) mod tests {
 
     apply_after_dropped_prefix!(apply_after_dropped_prefix_unordered, AnyUnordered);
     apply_after_dropped_prefix!(apply_after_dropped_prefix_ordered, AnyOrdered);
+
+    /// Chains of random writes over colliding keys, each batch built on its held parent and applied
+    /// at random depths, reach the roots and values of a database that applies every batch at once
+    /// and builds each one directly.
+    macro_rules! random_chain_matches_direct_batches {
+        ($name:ident, $db:ty, $config:expr) => {
+            #[test]
+            fn $name() {
+                for seed in 0..60 {
+                    deterministic::Runner::seeded(seed).start(|context| async move {
+                        type TestDb = $db;
+                        let mut rng = TestRng::new(seed);
+                        let mut db = TestDb::init(context.child("chain"), $config("chain"), None)
+                            .await
+                            .unwrap();
+                        let mut direct =
+                            TestDb::init(context.child("direct"), $config("direct"), None)
+                                .await
+                                .unwrap();
+
+                        // Five keys share each translated key.
+                        let keys: Vec<_> = [0x10, 0x40, 0x70]
+                            .into_iter()
+                            .flat_map(|prefix| (0..5).map(move |n| colliding_digest(prefix, n)))
+                            .collect();
+                        let mut expected = BTreeMap::new();
+
+                        // The first `applied` handles are applied.
+                        let mut held = vec![db.to_batch()];
+                        let mut applied = 1;
+                        for _ in 0..25 {
+                            let mut writes = BTreeMap::new();
+                            for _ in 0..rng.random_range(0..7) {
+                                let key = keys[rng.random_range(0..keys.len())];
+                                let value =
+                                    rng.random_bool(0.55).then(|| Sha256::fill(rng.random()));
+                                writes.insert(key, value);
+                            }
+                            let mut batch = held.last().unwrap().new_batch();
+                            let mut reference = direct.new_batch();
+                            for (key, value) in writes {
+                                batch = batch.write(key, value);
+                                reference = reference.write(key, value);
+                                match value {
+                                    Some(value) => expected.insert(key, value),
+                                    None => expected.remove(&key),
+                                };
+                            }
+                            let batch = batch.merkleize(&db).await.unwrap();
+                            let reference = reference.merkleize(&direct).await.unwrap();
+                            assert_eq!(batch.root(), reference.root(), "seed {seed}");
+                            for key in &keys {
+                                assert_eq!(
+                                    batch.get(key, &db).await.unwrap(),
+                                    expected.get(key).copied(),
+                                    "seed {seed}"
+                                );
+                            }
+                            direct = direct.apply_batch(reference).await.unwrap();
+                            held.push(batch);
+
+                            // Apply a random pending batch with its unapplied ancestors.
+                            if rng.random_bool(0.6) {
+                                let next = rng.random_range(applied..held.len());
+                                db = db.apply_batch(Arc::clone(&held[next])).await.unwrap();
+                                assert_eq!(db.root(), held[next].root(), "seed {seed}");
+                                applied = next + 1;
+                                if rng.random_bool(0.3) {
+                                    let boundary = db.sync_boundary();
+                                    db = db.prune(boundary).await.unwrap();
+                                }
+                            }
+
+                            // Drop every handle but the one the next batch builds on.
+                            if rng.random_bool(0.3) {
+                                let dropped = held.len() - 1;
+                                held.drain(..dropped);
+                                applied = applied.saturating_sub(dropped);
+                            }
+                        }
+                        db.destroy().await.unwrap();
+                        direct.destroy().await.unwrap();
+                    });
+                }
+            }
+        };
+    }
+
+    random_chain_matches_direct_batches!(
+        random_chain_matches_direct_batches_any_unordered,
+        AnyUnordered,
+        fixed_db_config::<OneCap>
+    );
+    random_chain_matches_direct_batches!(
+        random_chain_matches_direct_batches_any_ordered,
+        AnyOrdered,
+        fixed_db_config::<OneCap>
+    );
+    random_chain_matches_direct_batches!(
+        random_chain_matches_direct_batches_current_unordered,
+        CurrentUnordered,
+        current::tests::fixed_config::<OneCap>
+    );
+    random_chain_matches_direct_batches!(
+        random_chain_matches_direct_batches_current_ordered,
+        CurrentOrdered,
+        current::tests::fixed_config::<OneCap>
+    );
 }
