@@ -114,10 +114,12 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
 #[cfg(all(test, unix))]
 mod tests {
     use crate::{
-        Clock, Execution, Runner, Spawner, Supervisor as _, deterministic, reschedule, tokio,
+        Clock, Execution, Runner, Spawner, Strategizer as _, Supervisor as _, deterministic,
+        reschedule, tokio,
     };
     use commonware_invariants::assert_aborts;
-    use commonware_utils::channel::oneshot;
+    use commonware_parallel::{Sequential, Strategy as _, mocks};
+    use commonware_utils::{NZUsize, channel::oneshot};
     use futures::FutureExt as _;
     use std::{
         future::{Ready, pending, poll_fn},
@@ -396,6 +398,39 @@ mod tests {
     fn deterministic_local_catch() {
         local_catch::<deterministic::Runner>();
         reentry::<deterministic::Runner>();
+    }
+
+    /// A strategy job has its own panic boundary, even inside a World poll.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn strategy_job_panics_abort() {
+        assert_aborts("sequential", "sequential job failed", || {
+            drop(Sequential.spawn(1, |_| panic!("sequential job failed")));
+        });
+        assert_aborts("inline", "inline job failed", || {
+            deterministic::Runner::default().test(|context| async move {
+                context
+                    .strategy(NZUsize!(1))
+                    .spawn(1, |_| panic!("inline job failed"))
+                    .await
+            });
+        });
+        assert_aborts("pool", "pooled job failed", || {
+            let strategy = mocks::Explorer::parallel(&mocks::pooled(NZUsize!(2), NZUsize!(2)));
+            futures::executor::block_on(strategy.spawn(1, |_| panic!("pooled job failed")));
+        });
+        assert_aborts("detached", "detached job failed", || {
+            let strategy = mocks::Explorer::parallel(&mocks::pooled(NZUsize!(2), NZUsize!(2)));
+            let (release, wait) = std::sync::mpsc::channel();
+
+            // Drop the receiver before the job fails. No waiter can propagate its panic.
+            drop(strategy.spawn(1, move |_| {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                panic!("detached job failed")
+            }));
+            release.send(()).unwrap();
+            thread::sleep(Duration::from_secs(5));
+        });
     }
 
     #[test]

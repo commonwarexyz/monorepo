@@ -155,14 +155,8 @@ where
     }
 }
 
-/// Represents a job stored in the heap. Used to implement
-/// `scope`. Unlike `StackJob`, when executed, `HeapJob` simply
-/// invokes a closure, which then triggers the appropriate logic to
-/// signal that the job executed.
-///
-/// (Probably `StackJob` should be refactored in a similar fashion.)
-///
-/// The job may outlive the run that spawned it, so it executes without a context.
+/// A detached job owns its captures and can outlive its submitter.
+/// Run it without the caller's context and abort on an escaping panic.
 pub(super) struct HeapJob<BODY>
 where
     BODY: FnOnce() + Send,
@@ -204,7 +198,7 @@ where
     unsafe fn execute(this: *const ()) {
         // SAFETY: `this` is the box leaked by `into_job_ref`, and a job reference executes once.
         let this = unsafe { Box::from_raw(this as *mut Self) };
-        Context::suspend(this.job);
+        Context::suspend(|| unwind::run_job(this.job));
     }
 }
 
@@ -254,7 +248,7 @@ where
     unsafe fn execute(this: *const ()) {
         // SAFETY: `this` holds the count taken by `as_job_ref`, and a job reference executes once.
         let this = unsafe { Arc::from_raw(this as *mut Self) };
-        Context::suspend(move || (this.job)());
+        Context::suspend(|| unwind::run_job(move || (this.job)()));
     }
 }
 
