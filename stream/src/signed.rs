@@ -85,8 +85,8 @@ impl sake::Material {
 #[derive(Clone, Debug)]
 pub struct Config {
     /// SAKE accepts timestamps in `[now - bound, now + bound)`.
-    /// Use at least one millisecond. Smaller bounds round down to zero and
-    /// leave the window empty, so every handshake fails.
+    /// The bound must be at least 1 ms. Smaller bounds round down to zero
+    /// and leave the window empty.
     pub synchrony_bound: Duration,
 }
 
@@ -125,10 +125,19 @@ impl<S: Signer, R, H> Clone for Signed<S, R, H> {
 
 impl<S: Signer, R: Records, H: Hasher> Signed<S, R, H> {
     /// Register one identity and the signing keys for its records.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Config::synchrony_bound`] is less than 1 ms.
     pub fn new(signer: S, config: Config) -> Self {
+        let bound = config.synchrony_bound;
+        assert!(
+            bound >= Duration::from_millis(1),
+            "synchrony bound must be at least 1 ms"
+        );
+
         let mut identity = sake::Identity::new(signer.public_key());
         identity.insert::<H, _>(signer, Signing::<R>::default());
-        let bound = config.synchrony_bound;
         let handshake = sake::Sake::new(identity, bound, bound);
         let entry = handshake.keyed_entry(sake::KeyedVersion::V1);
         Self { handshake, entry }

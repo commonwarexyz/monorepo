@@ -641,6 +641,30 @@ mod tests {
         })
     }
 
+    fn with_synchrony_bound(synchrony_bound: Duration) -> WotsC<ed25519::PrivateKey> {
+        WotsC::new(
+            ed25519::PrivateKey::from_seed(1),
+            Config { synchrony_bound },
+        )
+    }
+
+    #[test]
+    #[should_panic(expected = "synchrony bound must be at least 1 ms")]
+    fn rejects_zero_synchrony_bound() {
+        with_synchrony_bound(Duration::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "synchrony bound must be at least 1 ms")]
+    fn rejects_submillisecond_synchrony_bound() {
+        with_synchrony_bound(Duration::from_nanos(999_999));
+    }
+
+    #[test]
+    fn accepts_one_millisecond_synchrony_bound() {
+        with_synchrony_bound(Duration::from_millis(1));
+    }
+
     #[test]
     fn application_signatures_cannot_authenticate_either_role() {
         // The same identity keys complete the handshake with direct signing access.
