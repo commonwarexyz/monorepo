@@ -14,7 +14,7 @@
 //! Use a distinct signing namespace for each chain and checkpoint schedule.
 
 mod aggregator;
-pub use aggregator::{Aggregator, Error};
+pub use aggregator::{Aggregator, BatchResult, Error};
 mod history;
 pub use history::History;
 pub mod scheme;

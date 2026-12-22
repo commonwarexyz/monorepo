@@ -5,7 +5,7 @@ use super::{
     scheme::Scheme,
     types::{Ack, Activity, Certificate, Item},
 };
-use crate::types::{Epoch, Height};
+use crate::types::{Epoch, Height, Participant};
 use commonware_cryptography::Digest;
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
@@ -140,18 +140,23 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
     }
 
     /// Checks an authenticated vote for a height that still needs a certificate.
+    ///
+    /// Checks early votes and dissent immediately. Batchable schemes can defer
+    /// votes that match the local digest until a quorum. Returns the indices of
+    /// invalid votes found in the batch, including votes from earlier calls.
     pub fn ack(
         &mut self,
         rng: &mut impl CryptoRng,
         sender: &S::Name,
         ack: Ack<S, D>,
         strategy: &impl Strategy,
-    ) -> Result<(), Error> {
-        if let Some(Slot::Collecting(aggregator)) = self.window.get_mut(&ack.item.height) {
-            let activity = aggregator.ack(rng, sender, ack, strategy)?;
-            self.record(activity);
-        }
-        Ok(())
+    ) -> Result<Vec<Participant>, Error> {
+        let Some(Slot::Collecting(aggregator)) = self.window.get_mut(&ack.item.height) else {
+            return Ok(Vec::new());
+        };
+        let (activity, invalid) = aggregator.ack(rng, sender, ack, strategy)?;
+        self.record(activity);
+        Ok(invalid)
     }
 
     /// Checks a peer or archive certificate. Ignores other epochs and inactive heights.
@@ -344,9 +349,10 @@ mod tests {
         let mut early = new();
         for signer in 1..=2 {
             let vote = Ack::sign(&f.schemes[signer], other.clone()).unwrap();
-            early
+            let invalid = early
                 .ack(&mut rng, &f.participants[signer], vote, &Sequential)
                 .unwrap();
+            assert!(invalid.is_empty());
         }
         early
             .certificate(&mut rng, proof(&f, expected.clone()), &Sequential)
@@ -402,6 +408,33 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_certificates_at_an_active_height_stop_history() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let first = item(1, 1);
+        let second = item(1, 2);
+        let mut history = History::new(
+            EPOCH,
+            first.height..=first.height,
+            NonZeroUsize::MIN,
+            &f.schemes[0],
+        );
+        history
+            .certificate(&mut rng, proof(&f, first.clone()), &Sequential)
+            .unwrap();
+        assert!(history.pending().map(|c| &c.item).eq([&first]));
+
+        history
+            .certificate(&mut rng, proof(&f, second.clone()), &Sequential)
+            .unwrap();
+        assert_eq!(history.diverged(), Some(&first));
+        assert!(history.pending().next().is_none());
+        assert!(!history.durable(&first));
+        assert!(!history.durable(&second));
+        assert!(!history.complete());
+    }
+
+    #[test]
     fn distinct_votes_certify_or_diverge_per_height() {
         let mut rng = test_rng();
         let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
@@ -413,9 +446,10 @@ mod tests {
         );
         let mut vote = |history: &mut History<TestScheme, Digest>, index: usize, item| {
             let ack = Ack::sign(&f.schemes[index], item).unwrap();
-            history
+            let invalid = history
                 .ack(&mut rng, &f.participants[index], ack, &Sequential)
                 .unwrap();
+            assert!(invalid.is_empty());
         };
         for _ in 0..2 {
             vote(&mut history, 1, item(1, 1));
