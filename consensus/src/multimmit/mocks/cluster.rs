@@ -30,10 +30,8 @@ use commonware_p2p::simulated::{
     Sender as SimulatedSender,
 };
 #[cfg(test)]
-use commonware_p2p::{LimitedSender, Recipients};
+use commonware_p2p::{Recipients, SendError, Sender};
 use commonware_parallel::Sequential;
-#[cfg(test)]
-use commonware_runtime::Storage as _;
 #[cfg(test)]
 use commonware_runtime::telemetry::metrics::count_running_tasks;
 use commonware_runtime::{
@@ -42,8 +40,12 @@ use commonware_runtime::{
     deterministic,
     mocks::{DelayedSyncContext, PendingSyncs, release_pending_syncs},
 };
+#[cfg(test)]
+use commonware_runtime::{IoBufs, Storage as _};
 use commonware_utils::{NZU32, NZUsize, probability, sync::Mutex};
 use rand_core::CryptoRng;
+#[cfg(test)]
+use std::num::NonZeroU64;
 use std::{
     collections::HashMap,
     future::{self, Future},
@@ -51,8 +53,6 @@ use std::{
     sync::{Arc, LazyLock},
     time::Duration,
 };
-#[cfg(test)]
-use std::{num::NonZeroU64, time::SystemTime};
 
 /// Mixed into the cluster seed for extra identities.
 ///
@@ -426,23 +426,21 @@ struct BlockingSender<Sn> {
 }
 
 #[cfg(test)]
-impl<Sn> LimitedSender for BlockingSender<Sn>
+impl<Sn> Sender for BlockingSender<Sn>
 where
-    Sn: LimitedSender<Name = ed25519::PublicKey>,
+    Sn: Sender<Name = ed25519::PublicKey>,
 {
     type Name = ed25519::PublicKey;
-    type Checked<'a>
-        = Sn::Checked<'a>
-    where
-        Self: 'a;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::Name>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<Self::Name>, SendError> {
         let blocked = self.blocked.lock().clone();
         if blocked.is_empty() {
-            return self.inner.check(recipients);
+            return self.inner.try_send(recipients, message, priority);
         }
 
         let allowed = |peer: &ed25519::PublicKey| !blocked.contains(peer);
@@ -464,7 +462,7 @@ where
             Recipients::One(peer) if allowed(&peer) => Recipients::One(peer),
             Recipients::One(_) => Recipients::Some(Vec::new()),
         };
-        self.inner.check(recipients)
+        self.inner.try_send(recipients, message, priority)
     }
 }
 
@@ -1550,7 +1548,7 @@ mod tests {
     use super::{Cluster, ClusterOptions, LaunchSpec, Plane, engine_label};
     use crate::multimmit::mocks::{FnDsa, RecordingReporter};
     use commonware_macros::test_traced;
-    use commonware_p2p::{CheckedSender as _, LimitedSender as _, Recipients};
+    use commonware_p2p::{Recipients, Sender as _};
     use commonware_runtime::{Clock as _, Runner as _, deterministic};
     use std::time::Duration;
 
@@ -1563,10 +1561,8 @@ mod tests {
 
             // Peer 0 sends, the network blocks peer 1, and the message excludes peer 2.
             cluster.block(Plane::Data, 0, 1);
-            let checked = sender
-                .check(Recipients::AllBut(cluster.identity(2)))
-                .unwrap();
-            assert_eq!(checked.recipients(), &cluster.identities[3..]);
+            let sent = sender.send(Recipients::AllBut(cluster.identity(2)), b"message", false);
+            assert_eq!(sent, &cluster.identities[3..]);
         });
     }
 

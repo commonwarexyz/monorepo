@@ -1,13 +1,12 @@
 //! Mock sender implementations for testing.
 
-use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::ReadExt as _;
-use commonware_p2p::{CheckedSender, LimitedSender, Recipients};
+use commonware_p2p::{Recipients, SendError, Sender};
 use commonware_runtime::IoBufs;
 use commonware_utils::{Array, sync::Mutex};
-use std::{sync::Arc, time::SystemTime};
+use std::{collections::HashSet, sync::Arc};
 
-/// A sender that always returns [Feedback::Closed].
+/// A sender that always returns [SendError::Closed].
 #[derive(Clone, Debug)]
 pub struct Failing<N: Array> {
     _phantom: std::marker::PhantomData<N>,
@@ -22,39 +21,24 @@ impl<N: Array> Failing<N> {
     }
 }
 
-impl<N: Array> LimitedSender for Failing<N> {
-    type Name = N;
-    type Checked<'a> = CheckedFailing<N>;
-
-    fn check(&mut self, _recipients: Recipients<N>) -> Result<Self::Checked<'_>, SystemTime> {
-        Ok(CheckedFailing {
-            _phantom: std::marker::PhantomData,
-        })
-    }
-}
-
-/// The [CheckedSender] of a [Failing] sender.
-pub struct CheckedFailing<N: Array> {
-    _phantom: std::marker::PhantomData<N>,
-}
-
-impl<N: Array> CheckedSender for CheckedFailing<N> {
+impl<N: Array> Sender for Failing<N> {
     type Name = N;
 
-    fn recipients(&self) -> Vec<Self::Name> {
-        Vec::new()
-    }
-
-    fn send(self, _message: impl Into<IoBufs> + Send, _priority: bool) -> Unreliable<Feedback> {
-        Unreliable::new(Feedback::Closed)
+    fn try_send(
+        &mut self,
+        _recipients: Recipients<N>,
+        _message: impl Into<IoBufs> + Send,
+        _priority: bool,
+    ) -> Result<Vec<N>, SendError> {
+        Err(SendError::Closed)
     }
 }
 
 /// Recipients, first payload byte, and priority of each send made through a [Recording] sender.
 pub type Sent<N> = Arc<Mutex<Vec<(Recipients<N>, u8, bool)>>>;
 
-/// A sender that records the recipients, first payload byte, and priority of every send and
-/// reports each explicitly named recipient as sent to.
+/// A sender that records the recipients, first payload byte, and priority of every send and returns
+/// each explicitly named recipient once.
 #[derive(Clone, Debug)]
 pub struct Recording<N: Array> {
     sent: Sent<N>,
@@ -68,39 +52,25 @@ impl<N: Array> Recording<N> {
     }
 }
 
-impl<N: Array> LimitedSender for Recording<N> {
-    type Name = N;
-    type Checked<'a> = CheckedRecording<N>;
-
-    fn check(&mut self, recipients: Recipients<N>) -> Result<Self::Checked<'_>, SystemTime> {
-        Ok(CheckedRecording {
-            sent: self.sent.clone(),
-            recipients,
-        })
-    }
-}
-
-/// The [CheckedSender] of a [Recording] sender.
-pub struct CheckedRecording<N: Array> {
-    sent: Sent<N>,
-    recipients: Recipients<N>,
-}
-
-impl<N: Array> CheckedSender for CheckedRecording<N> {
+impl<N: Array> Sender for Recording<N> {
     type Name = N;
 
-    fn recipients(&self) -> Vec<Self::Name> {
-        match &self.recipients {
+    fn try_send(
+        &mut self,
+        recipients: Recipients<N>,
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<N>, SendError> {
+        let mut sent = match &recipients {
             Recipients::All | Recipients::AllBut(_) => Vec::new(),
             Recipients::Some(peers) => peers.clone(),
             Recipients::One(peer) => vec![peer.clone()],
-        }
-    }
-
-    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
+        };
+        let mut seen = HashSet::new();
+        sent.retain(|peer| seen.insert(peer.clone()));
         let mut payload: IoBufs = message.into();
         let first = u8::read(&mut payload).expect("a payload must not be empty");
-        self.sent.lock().push((self.recipients, first, priority));
-        Unreliable::new(Feedback::Ok)
+        self.sent.lock().push((recipients, first, priority));
+        Ok(sent)
     }
 }

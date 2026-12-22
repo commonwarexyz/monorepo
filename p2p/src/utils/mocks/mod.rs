@@ -1,16 +1,16 @@
 //! Mock implementations for testing.
 
-use crate::{BlockedSubscription, Blocker, CheckedSender, LimitedSender, Receiver, Recipients};
-use commonware_actor::{Feedback, Unreliable};
+use crate::{
+    BlockedSubscription, Blocker, Receiver, Recipients, SendError, Sender, utils::limited::unique,
+};
+use commonware_actor::Feedback;
 use commonware_runtime::{
     IoBuf, IoBufs, Metrics as RuntimeMetrics, Name, Supervisor,
     telemetry::metrics::{Metric, Registered},
 };
 use commonware_utils::{Array, NZUsize, channel::ring};
 use core::future;
-use std::{
-    convert::Infallible, marker::PhantomData, num::NonZeroUsize, sync::Arc, time::SystemTime,
-};
+use std::{convert::Infallible, marker::PhantomData, num::NonZeroUsize, sync::Arc};
 
 /// Metrics implementation that registers nothing.
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,53 +53,31 @@ pub struct InertSender<N> {
     peers: Arc<[N]>,
 }
 
-/// Checked sender returned by [`InertSender`].
-#[derive(Debug)]
-pub struct InertCheckedSender<N> {
-    recipients: Vec<N>,
-}
-
 /// Receiver that never yields a message.
 #[derive(Debug, Default)]
 pub struct InertReceiver<N> {
     _phantom: PhantomData<N>,
 }
 
-impl<N: Array> LimitedSender for InertSender<N> {
+impl<N: Array> Sender for InertSender<N> {
     type Name = N;
-    type Checked<'a>
-        = InertCheckedSender<N>
-    where
-        Self: 'a;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::Name>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        Ok(InertCheckedSender {
-            recipients: match recipients {
-                Recipients::All | Recipients::AllBut(_) => self
-                    .peers
-                    .iter()
-                    .filter(|peer| recipients.contains(peer))
-                    .cloned()
-                    .collect(),
-                Recipients::Some(recipients) => recipients,
-                Recipients::One(recipient) => vec![recipient],
-            },
+        _: impl Into<IoBufs> + Send,
+        _: bool,
+    ) -> Result<Vec<Self::Name>, SendError> {
+        Ok(match recipients {
+            Recipients::All | Recipients::AllBut(_) => self
+                .peers
+                .iter()
+                .filter(|peer| recipients.contains(peer))
+                .cloned()
+                .collect(),
+            Recipients::Some(recipients) => unique(recipients),
+            Recipients::One(recipient) => vec![recipient],
         })
-    }
-}
-
-impl<N: Array> CheckedSender for InertCheckedSender<N> {
-    type Name = N;
-
-    fn recipients(&self) -> Vec<Self::Name> {
-        self.recipients.clone()
-    }
-
-    fn send(self, _: impl Into<IoBufs> + Send, _: bool) -> Unreliable<Feedback> {
-        Unreliable::new(Feedback::Ok)
     }
 }
 
@@ -120,7 +98,7 @@ impl<N: Array> Receiver for InertReceiver<N> {
 pub fn inert_channel<N: Array>(peers: impl AsRef<[N]>) -> (InertSender<N>, InertReceiver<N>) {
     (
         InertSender {
-            peers: Arc::from(peers.as_ref()),
+            peers: unique(peers.as_ref().to_vec()).into(),
         },
         InertReceiver {
             _phantom: PhantomData,
@@ -158,42 +136,9 @@ impl<N: Array> Blocker for NoopBlocker<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Sender;
     use commonware_cryptography::{Signer, ed25519::PrivateKey};
     use commonware_math::algebra::Random;
     use commonware_utils::test_rng;
-
-    #[derive(Clone)]
-    struct RejectingSender<N: Array> {
-        peer: N,
-    }
-
-    impl<N: Array> LimitedSender for RejectingSender<N> {
-        type Name = N;
-        type Checked<'a>
-            = Self
-        where
-            Self: 'a;
-
-        fn check(
-            &mut self,
-            _recipients: Recipients<Self::Name>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
-            Ok(self.clone())
-        }
-    }
-
-    impl<N: Array> CheckedSender for RejectingSender<N> {
-        type Name = N;
-
-        fn recipients(&self) -> Vec<Self::Name> {
-            vec![self.peer.clone()]
-        }
-
-        fn send(self, _message: impl Into<IoBufs> + Send, _priority: bool) -> Unreliable<Feedback> {
-            Unreliable::Rejected
-        }
-    }
 
     #[test]
     fn inert_sender_expands_all_recipients() {
@@ -204,19 +149,12 @@ mod tests {
             PrivateKey::random(&mut rng).public_key(),
         ];
 
-        let (mut sender, _) = inert_channel(peers.as_slice());
+        // Repeated peers are returned once, in first-occurrence order
+        let (mut sender, _) = inert_channel([peers.clone(), peers.clone()].concat());
         let sent = sender.send(Recipients::All, b"hello".to_vec(), false);
         assert_eq!(sent, peers);
-    }
-
-    #[test]
-    fn sender_returns_no_recipients_when_checked_send_rejects() {
-        let mut rng = test_rng();
-        let peer = PrivateKey::random(&mut rng).public_key();
-        let mut sender = RejectingSender { peer: peer.clone() };
-
-        let sent = Sender::send(&mut sender, Recipients::One(peer), b"hello".to_vec(), false);
-
-        assert!(sent.is_empty());
+        let repeated = vec![peers[1].clone(), peers[0].clone(), peers[1].clone()];
+        let sent = sender.send(Recipients::Some(repeated), b"hello".to_vec(), false);
+        assert_eq!(sent, vec![peers[1].clone(), peers[0].clone()]);
     }
 }
