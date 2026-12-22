@@ -648,8 +648,10 @@ mod tests {
         deterministic::Runner::seeded(61).start(|ctx| async move {
             // Both peers use the empty connection namespace.
             let expected = dialer.public_key();
-            let (dialer, d_suite) = node_with::<WotsCBlake3W16, D, _>(dialer, Duration::from_secs(60));
-            let (listener, l_suite) = node_with::<WotsCBlake3W16, L, _>(listener, Duration::from_secs(60));
+            let (dialer, d_suite) =
+                node_with::<WotsCBlake3W16, D, _>(dialer, Duration::from_secs(60));
+            let (listener, l_suite) =
+                node_with::<WotsCBlake3W16, L, _>(listener, Duration::from_secs(60));
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
@@ -931,8 +933,10 @@ mod tests {
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
-                let (dialer, d_suite) = node_with::<WotsCBlake3W16, Blake3, _>(d_key.clone(), Duration::from_secs(5));
-                let (listener, l_suite) = node_with::<WotsCBlake3W16, Blake3, _>(l_key.clone(), Duration::from_secs(5));
+                let (dialer, d_suite) =
+                    node_with::<WotsCBlake3W16, Blake3, _>(d_key.clone(), Duration::from_secs(5));
+                let (listener, l_suite) =
+                    node_with::<WotsCBlake3W16, Blake3, _>(l_key.clone(), Duration::from_secs(5));
                 let d_ctx = ctx.child("d4");
                 let l_ctx = ctx.child("l4");
 
@@ -952,7 +956,14 @@ mod tests {
                         // Advance the shared deterministic clock after Syn is sent.
                         l_ctx.sleep(Duration::from_secs(10)).await;
                         listener
-                            .listen(l_ctx, NS, 1024, |_| async move { admit(true, l_suite) }, l_stream, l_sink)
+                            .listen(
+                                l_ctx,
+                                NS,
+                                1024,
+                                |_| async move { admit(true, l_suite) },
+                                l_stream,
+                                l_sink,
+                            )
                             .await
                     },
                 );
@@ -1107,7 +1118,8 @@ mod tests {
             // Open a fresh connection to test a size error on the receiving side.
             let (d_sink2, l_stream2) = mocks::Channel::init();
             let (l_sink2, d_stream2) = mocks::Channel::init();
-            let (dialer2, d_suite2) = node::<WotsCBlake3W16, _>(ed25519::PrivateKey::random(&mut ctx));
+            let (dialer2, d_suite2) =
+                node::<WotsCBlake3W16, _>(ed25519::PrivateKey::random(&mut ctx));
             let l_key2 = ed25519::PrivateKey::random(&mut ctx);
             let (listener2, l_suite2) = node::<WotsCBlake3W16, _>(l_key2.clone());
 
@@ -1149,7 +1161,8 @@ mod tests {
             let (mut raw_tx3, l_stream3) = mocks::Channel::init();
             let (l_sink3, d_stream3) = mocks::Channel::init();
             let (d_sink3, mut intercept_rx3) = mocks::Channel::init();
-            let (dialer3, d_suite3) = node::<WotsCBlake3W16, _>(ed25519::PrivateKey::random(&mut ctx));
+            let (dialer3, d_suite3) =
+                node::<WotsCBlake3W16, _>(ed25519::PrivateKey::random(&mut ctx));
             let l_key3 = ed25519::PrivateKey::random(&mut ctx);
             let (listener3, l_suite3) = node::<WotsCBlake3W16, _>(l_key3.clone());
 
@@ -1612,8 +1625,10 @@ mod tests {
             let (l_sink, d_stream) = mocks::Channel::init();
 
             // Delay admission for twice the clock tolerance.
-            let (dialer, d_suite) = node_with::<WotsCBlake3W16, Blake3, _>(d_key, Duration::from_secs(5));
-            let (listener, l_suite) = node_with::<WotsCBlake3W16, Blake3, _>(l_key.clone(), Duration::from_secs(5));
+            let (dialer, d_suite) =
+                node_with::<WotsCBlake3W16, Blake3, _>(d_key, Duration::from_secs(5));
+            let (listener, l_suite) =
+                node_with::<WotsCBlake3W16, Blake3, _>(l_key.clone(), Duration::from_secs(5));
             let bouncer_ctx = ctx.child("bouncer");
 
             // SAKE reads the signed offer after the bouncer admits the claim.

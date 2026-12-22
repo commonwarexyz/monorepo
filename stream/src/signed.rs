@@ -323,7 +323,9 @@ impl<A: Receiver<Error = cups::Error>, B: Receiver> Receiver for Half<A, B> {
     }
 }
 
-impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> Upgrader for SakeSigned<N, C, R> {
+impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records> Upgrader
+    for SakeSigned<N, C, R>
+{
     const MAX_SIZE: u32 = if SakeCups::<N, C>::MAX_SIZE < R::MAX_SIZE {
         SakeCups::<N, C>::MAX_SIZE
     } else {

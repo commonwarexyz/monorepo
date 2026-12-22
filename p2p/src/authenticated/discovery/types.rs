@@ -1170,7 +1170,9 @@ mod tests {
     /// Returns whether `info` verifies under the key its name is.
     fn verify_keyed(upgrader: &TestUpgrader, info: &Info<PublicKey>) -> bool {
         let message = (info.ingress.clone(), info.timestamp).encode();
-        let Signatures::Both { verify_keyed, .. } = Records::<_, SakeCupsSuite>::signatures(upgrader.identity()) else {
+        let Signatures::Both { verify_keyed, .. } =
+            Records::<_, SakeCupsSuite>::signatures(upgrader.identity())
+        else {
             panic!("expected keyed and named signatures");
         };
         verify_keyed(
@@ -1499,7 +1501,9 @@ mod tests {
             keyed: signatures.keyed_size(),
         };
         let named_only = config(Records::<_, SakeCupsSuite>::signatures(&identity));
-        let both = config(Records::<_, SakeCupsSuite>::signatures(&identity.with::<Blake3>(signer, X25519)));
+        let both = config(Records::<_, SakeCupsSuite>::signatures(
+            &identity.with::<Blake3>(signer, X25519),
+        ));
 
         // Decode the same frames with each identity's configured signature widths.
         for frame in [&greeting, &peers] {

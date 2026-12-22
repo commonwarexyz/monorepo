@@ -3320,7 +3320,9 @@ mod tests {
                 &signature
             ));
         }
-        let Signatures::Both { verify_keyed, .. } = Records::<_, SakeCupsSuite>::signatures(&identity) else {
+        let Signatures::Both { verify_keyed, .. } =
+            Records::<_, SakeCupsSuite>::signatures(&identity)
+        else {
             panic!("expected keyed and named signatures");
         };
         assert!(!verify_keyed(
@@ -3774,11 +3776,19 @@ mod tests {
             // Queue one batch that fits the sender's gossip frame and not the peer's.
             let [(sender, _), (_, receiver)] = &mut nodes;
             let messages: Vec<_> = (0..8).map(|i| IoBuf::from(vec![i; 10_000])).collect();
-            while sender.check(Recipients::All).unwrap().recipients().is_empty() {
+            while sender
+                .check(Recipients::All)
+                .unwrap()
+                .recipients()
+                .is_empty()
+            {
                 context.sleep(Duration::from_millis(50)).await;
             }
             for message in &messages {
-                assert_eq!(sender.send(Recipients::All, message.clone(), false).len(), 1);
+                assert_eq!(
+                    sender.send(Recipients::All, message.clone(), false).len(),
+                    1
+                );
             }
             for expected in messages {
                 let (from, message) = receiver.recv().await.unwrap();
@@ -3982,7 +3992,9 @@ mod tests {
                 info.signature.0.as_ref(),
             )
         };
-        let width = Records::<_, SakeCupsSuite>::signatures(multi.identity()).keyed_size().unwrap();
+        let width = Records::<_, SakeCupsSuite>::signatures(multi.identity())
+            .keyed_size()
+            .unwrap();
         let read_by_multi =
             types::Info::<ed25519::PublicKey>::decode_cfg(stock_record.encode(), &width).unwrap();
         assert!(verifies(&multi, &read_by_multi));
