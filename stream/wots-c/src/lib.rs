@@ -29,22 +29,36 @@
 //!     Blake3, ChaCha20Poly1305, Sha3_256, Signer as _, ed25519, handshake::sake::signing::Signing,
 //! };
 //! use commonware_cryptography_slh_dsa::{PrivateKey, PublicKey, SlhDsaSha2_128f};
-//! use commonware_stream::{cups, sake::{self, Identity, Sake}, signed::SakeSigned};
+//! use commonware_stream::{
+//!     Entry as _, cups, sake::{self, Identity, Sake}, signed::SakeSigned,
+//! };
 //! use commonware_stream_wots_c::Chains;
+//! use commonware_utils::ordered::{Map, Set};
 //! use std::time::Duration;
 //!
-//! fn configure(old: ed25519::PrivateKey, new: PrivateKey<SlhDsaSha2_128f>) {
+//! fn configure(
+//!     old: ed25519::PrivateKey,
+//!     new: PrivateKey<SlhDsaSha2_128f>,
+//!     validators: Map<ed25519::PublicKey, PublicKey<SlhDsaSha2_128f>>,
+//! ) {
+//!     // The old key keeps naming the node.
 //!     let identity = Identity::new(old.public_key())
 //!         .with::<Blake3>(old, sake::X25519)
 //!         .with::<Sha3_256>(new, Signing::<Chains>::default());
 //!     let sake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 //!     let upgrader = SakeSigned::<_, ChaCha20Poly1305, Chains>::new(sake);
 //!
-//!     // Track one peer set under each entry.
+//!     // Each entry covers a whole peer set.
 //!     let before = upgrader.keyed::<ed25519::PublicKey, _, Blake3>(
 //!         sake::X25519, sake::KeyedVersion::V0, cups::Version::V0,
 //!     );
 //!     let after = upgrader.signed::<PublicKey<SlhDsaSha2_128f>, Sha3_256>(1);
+//!
+//!     // Track these under successive indices to move the network. The first takes names. The
+//!     // second takes the SLH-DSA key of each name.
+//!     let names: Set<ed25519::PublicKey> = validators.keys().clone();
+//!     let first = before.peers(names);
+//!     let second = after.peers(validators);
 //! }
 //! ```
 //!
@@ -56,7 +70,7 @@
 //!
 //! ```text
 //!   Dialer                                                   Listener
-//!     |-- name and optional V2 claim --------------------------->|
+//!     |-- name and V2 claim ------------------------------------>|
 //!     |-- Syn(time_D, label_D, key_D, identity signature) ------>|
 //!     |<-- SynAck(time_L, label_L, key_L, identity signature) ---|
 //!     |-- Ack(WOTS+C proof over both offers) ------------------->|
