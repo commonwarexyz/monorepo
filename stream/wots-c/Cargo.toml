@@ -15,6 +15,7 @@ documentation = "https://docs.rs/commonware-stream-wots-c"
 workspace = true
 
 [dependencies]
+arbitrary = { workspace = true, optional = true }
 commonware-codec.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
 commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
@@ -42,6 +43,7 @@ arbitrary = [
 	"commonware-runtime/arbitrary",
 	"commonware-stream/arbitrary",
 	"commonware-utils/arbitrary",
+	"dep:arbitrary",
 ]
 
 [lib]

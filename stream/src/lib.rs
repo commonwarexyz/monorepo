@@ -19,7 +19,6 @@ commonware_macros::stability_scope!(BETA {
     use std::{error::Error, future::Future};
 
     pub mod cups;
-    mod prelude;
     pub mod sake;
     mod secret;
     pub use secret::Secret;

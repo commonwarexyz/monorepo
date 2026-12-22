@@ -1,11 +1,14 @@
 //! WOTS+C stream wire conformance test.
 
-use crate::{Config, WotsC, registry};
+use crate::{Chains, Config, WotsC, registry};
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{
-    Signer as _,
+    ChaCha20Poly1305, Sha3_256, Signer as _,
     ed25519::{PrivateKey, PublicKey},
+    transcript::Hasher,
 };
+use commonware_cryptography_blake3::Blake3;
+use commonware_cryptography_wots_c::WotsCBlake3W256Balanced;
 use commonware_math::algebra::Random as _;
 use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
@@ -21,7 +24,7 @@ use std::{sync::Arc, time::Duration};
 /// Connection namespace committed by both handshake peers.
 const NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_CONFORMANCE_TESTS";
 
-/// Receive limit advertised in both signed offers.
+/// Local message limit for the record exchange.
 const MAX_MESSAGE_SIZE: u32 = 4096;
 
 struct Tap {
@@ -37,13 +40,10 @@ impl Sink for Tap {
     }
 }
 
-fn exchange<U>(
-    seed: u64,
-    node: impl Fn(u64, PrivateKey) -> (U, U::Suite) + Send + 'static,
-) -> Vec<u8>
+fn exchange<U>(seed: u64, limit: u32, node: impl Fn(u64, PrivateKey) -> (U, U::Suite)) -> Vec<u8>
 where
     U: Upgrader<Name = PublicKey>,
-    U::Suite: Send + 'static,
+    U::Suite: Send,
 {
     let runner = deterministic::Runner::new(
         deterministic::Config::default()
@@ -83,7 +83,7 @@ where
                 .listen(
                     l_ctx,
                     NAMESPACE,
-                    MAX_MESSAGE_SIZE,
+                    limit,
                     move |pk| async move {
                         if pk == expected_dialer {
                             Admission::from(vec![dialer_suite])
@@ -109,7 +109,7 @@ where
             .dial(
                 context.child("dialer"),
                 NAMESPACE,
-                MAX_MESSAGE_SIZE,
+                limit,
                 listener_pk,
                 listener_suite,
                 None,
@@ -141,8 +141,23 @@ struct WotsCWire;
 
 impl Conformance for WotsCWire {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange::<WotsC<_>>(seed, |_, key| (WotsC::new(key, Config::default()), ()))
+        exchange::<WotsC<_>>(seed, MAX_MESSAGE_SIZE, |_, key| {
+            (WotsC::new(key, Config::default()), ())
+        })
     }
+}
+
+fn registered<H: Hasher>(seed: u64, limit: u32) -> Vec<u8> {
+    exchange(seed, limit, |index, key| {
+        let public = key.public_key();
+        let registry = Registry::<_, ChaCha20Poly1305, Chains<WotsCBlake3W256Balanced>, _, H>::new(
+            registry::handshake(index),
+            7,
+            key,
+        );
+        let suite = registry.signed().suite(&public);
+        (registry, suite)
+    })
 }
 
 /// Pins the common prelude, signatures over the names and entry, and both record directions.
@@ -150,17 +165,47 @@ struct RegisteredWotsCWire;
 
 impl Conformance for RegisteredWotsCWire {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, |index, key| {
-            let public = key.public_key();
-            let signed: WotsC<_> = WotsC::new(key, Config::default());
-            let registry = Registry::new(registry::cups(index), 7, signed);
-            let suite = registry.signed().suite(&public);
-            (registry, suite)
-        })
+        registered::<Blake3>(seed, MAX_MESSAGE_SIZE)
     }
+}
+
+/// The same messages fit in both runs. Changing only the local limit must leave
+/// the handshake and the signed records byte-for-byte identical.
+#[test]
+fn message_limits_stay_local() {
+    assert_eq!(
+        registered::<Blake3>(5, 64),
+        registered::<Blake3>(5, MAX_MESSAGE_SIZE)
+    );
+}
+
+/// Hold the identities, scheme and WOTS+C chain fixed across both exchanges.
+///
+/// ```text
+///   offset  0     1       33       34            66              98
+///           len | name  | scheme | dialer hash | listener hash | Syn ...
+/// ```
+#[test]
+fn transcript_hasher_selects_both_key_hashes() {
+    let blake3 = registered::<Blake3>(7, MAX_MESSAGE_SIZE);
+    let sha3 = registered::<Sha3_256>(7, MAX_MESSAGE_SIZE);
+    assert_eq!(&blake3[..34], &sha3[..34]);
+    assert_ne!(&blake3[34..66], &sha3[34..66]);
+    assert_ne!(&blake3[66..98], &sha3[66..98]);
 }
 
 conformance_tests! {
     WotsCWire => 8,
     RegisteredWotsCWire => 8,
+}
+
+#[cfg(feature = "arbitrary")]
+mod codec {
+    use crate::ChainKey;
+    use commonware_codec::conformance::CodecConformance;
+    use commonware_cryptography_wots_c::WotsCBlake3W256Balanced;
+
+    commonware_conformance::conformance_tests! {
+        CodecConformance<ChainKey<WotsCBlake3W256Balanced>>,
+    }
 }

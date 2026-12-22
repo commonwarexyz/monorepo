@@ -1,102 +1,82 @@
 //! Authenticate an ordered stream with WOTS+C signatures.
 //!
-//! [WotsC] uses identity signatures to authenticate both peers in the handshake. Each
-//! direction uses a fresh chain of [WOTS+C signatures] to authenticate records in order and reject
-//! replays. The peers exchange no shared secret. Payloads travel in cleartext.
-//!
-//! [WOTS+C signatures]: commonware_cryptography_wots_c::ChainedSignature
+//! [SAKE](commonware_stream::sake) authenticates both peers and their fresh
+//! [WOTS+C chain keys](ChainKey). Each direction uses its own chain to sign
+//! records in order. Payloads travel in cleartext.
 //!
 //! The default `WotsCBlake3W256Balanced` adds 288 signature bytes per record.
 //! `WotsCBlake3W16` uses smaller key tables.
 //!
 //! # Online upgrades
 //!
-//! [Registry](commonware_stream::signed::Registry) can serve SAKE/CUPS and WOTS+C on
-//! one listener. The node keeps its SAKE name. The registered peer set assigns each
-//! name a signing key for the WOTS+C entry.
+//! A [Registry](commonware_stream::signed::Registry) keeps one SAKE identity
+//! and one listener while peer sets change their keys and record protocol.
+//! Use a distinct scheme byte for each named entry. SAKE hashes both identity
+//! keys and the handshake transcript with the entry's selected hasher.
 //!
 //! ```text
-//!   SAKE keyed     name                                       -> SAKE -> CUPS
-//!   SAKE named     name | entry | dialer hash | listener hash -> SAKE -> CUPS
-//!   WOTS+C named   name | entry | dialer hash | listener hash -> WOTS+C
+//!   first frame                                  handshake      records
+//!   name                                         SAKE V0/V1     CUPS
+//!   name | scheme | dialer hash | listener hash  SAKE V2        CUPS
+//!   name | scheme | dialer hash | listener hash  SAKE V2        WOTS+C
 //! ```
 //!
-//! Each opening frame has a length prefix. WOTS+C computes both key hashes with
-//! the SAKE V2 key encoding and BLAKE3. After the chain parameters, each peer commits
-//! the entry byte, dialer name and listener name as separate transcript packets.
-//! Standalone [WotsC] starts directly with `Syn` and omits these packets.
+//! The standalone [WotsC] stream uses SAKE V1 with each identity key as its name.
+//! In `WotsC<S, V, H>`, `H` selects the transcript hasher independently of the
+//! WOTS+C variant `V`. Both peers must agree on the variant and hasher.
 //!
 //! # Examples
 //!
-//! A node can register its WOTS+C identity alongside an existing SAKE configuration.
+//! A node can keep BLAKE3 for its WOTS+C chains and use SHA3-256 for SAKE.
 //!
 //! ```
-//! use commonware_cryptography::{Blake3, ChaCha20Poly1305, ed25519};
-//! use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128f};
-//! use commonware_stream::{SakeCups, cups, sake, signed::Registry};
-//! use commonware_stream_wots_c::{Config, WotsC};
+//! use commonware_cryptography::{Blake3, ChaCha20Poly1305, Sha3_256, ed25519};
+//! use commonware_cryptography_slh_dsa::{PrivateKey, PublicKey, SlhDsaSha2_128f};
+//! use commonware_stream::{cups, sake, signed::Registry};
+//! use commonware_stream_wots_c::Chains;
 //!
-//! fn configure(cups: SakeCups<ed25519::PublicKey, ChaCha20Poly1305>,
-//!              signer: PrivateKey<SlhDsaSha2_128f>) {
-//!     let signed: WotsC<_> = WotsC::new(signer, Config::default());
-//!     let registry = Registry::new(cups, 3, signed);
+//! type Network = Registry<ed25519::PublicKey, ChaCha20Poly1305, Chains,
+//!                         PublicKey<SlhDsaSha2_128f>, Sha3_256>;
+//!
+//! fn configure(sake: sake::Sake<ed25519::PublicKey>, signer: PrivateKey<SlhDsaSha2_128f>) {
+//!     let registry = Network::new(sake, 3, signer);
 //!     let _classical = registry.keyed::<ed25519::PublicKey, _, Blake3>(
 //!         sake::X25519, sake::KeyedVersion::V0, cups::Version::V0,
 //!     );
-//!     let _hash_based = registry.signed();
+//!     let _signed = registry.signed();
 //! }
 //! ```
 //!
 //! # Handshake
 //!
-//! ```text
-//!   Dialer (D)                                                    Listener (L)
-//!     |                                                                 |
-//!     |--- Syn { D, t_D, max_D, label_D, K_0_D, sig_D } --------------->|
-//!     |                                                                 | bouncer(D) first
-//!     |                                                                 | verify |t_D - rx| <= skew
-//!     |                                                                 | verify sig_D
-//!     |<-- SynAck { t_L, max_L, label_L, K_0_L, sig_L } ----------------|
-//!     | verify |t_L - now| <= skew, sig_L under expected L              |
-//!     |                                                                 |
-//!     |--- Ack (WOTS+C under K_0_D -> K_1_D over transcript) ---------->|
-//!     |                                                                 | verify Ack, advance D -> K_1_D
-//!     |<================= Ordered Authenticated Stream ================>|
-//! ```
-//!
-//! Both peers start a [V1 transcript](commonware_cryptography::handshake::start_transcript)
-//! with the connection namespace, the WOTS+C protocol label and the chain parameters (`N`,
-//! `W`, `L` and target sum). The transcript uses BLAKE3. Peers agree on the WOTS+C hash
-//! family in advance. Give each supported family a distinct connection namespace. A peer
-//! using a different frame size may wait until the caller's handshake deadline.
+//! SAKE's [signing exchange](commonware_cryptography::handshake::sake::signing) commits
+//! the WOTS+C domain and parameters (`N`, `W`, `L` and target sum). Give each hash
+//! family its own connection namespace or V2 entry. Each frame carries a length prefix.
 //!
 //! ```text
-//!                     packets appended                signed by
-//! Syn     t_D | L | D | (max_D, label_D, K_0_D)      D on the Syn fork
-//! SynAck  t_L | (max_L, label_L, K_0_L)              L on the SynAck fork
-//! Ack     no further packets                         K_0_D on the full summary
+//!   Dialer                                                   Listener
+//!     |-- name and optional V2 claim --------------------------->|
+//!     |-- Syn(time_D, label_D, key_D, identity signature) ------>|
+//!     |<-- SynAck(time_L, label_L, key_L, identity signature) ---|
+//!     |-- Ack(WOTS+C proof over both offers) ------------------->|
+//!     |                                                         |
+//!     |-- first record at counter 1 ---------------------------->|
+//!     |<-- first record at counter 0 ----------------------------|
 //! ```
 //!
-//! Each parenthesized offer is one fixed-width packet in wire order. Signatures stay outside the
-//! transcript. A separate session fork supplies the identifier for both record directions. `Ack`
-//! spends dialer counter 0, so data starts at counter 1 from the dialer and 0 from the listener.
+//! The dialer spends counter 0 on `Ack`. Each direction binds its records to the
+//! session identifier returned by SAKE. A replayed `Syn` within the accepted time
+//! window can elicit a new reply, but the fresh listener key invalidates the old proof.
 //!
-//! A valid `Syn` can be replayed within [Config::synchrony_bound] (60 seconds by default).
-//! For each admitted copy the listener verifies the signature, generates two WOTS+C keys
-//! and signs a fresh `SynAck`. It holds both key tables while waiting for `Ack`. Replaying
-//! an old `Ack` cannot complete the session because it binds a different listener offer.
+//! Limit incoming connections and enforce a deadline covering admission and the
+//! whole handshake. Each accepted offer costs the listener two prepared WOTS+C keys
+//! and an identity signature. The authenticated P2P networks use listener quotas
+//! and [Timeout](commonware_stream::utils::Timeout).
 //!
-//! Limit incoming connections and enforce a deadline on the whole handshake, including
-//! the bouncer. The authenticated P2P networks use listener quotas and
-//! [Timeout](commonware_stream::utils::Timeout). Direct users must set their own limits.
-//!
-//! ## Sharing an identity key
-//!
-//! SAKE and WOTS+C can share a connection namespace, including `b""`. Distinct protocol labels
-//! separate their transcripts. Both sign transcript summaries under the empty signing namespace.
-//! Reserve it for transcripts wherever the identity key is used.
-//! [Identity::sign](commonware_stream::sake::Identity::sign) takes a
-//! [NonEmptyBytes](struct@commonware_utils::NonEmptyBytes) namespace for application signatures.
+//! SAKE signs transcript summaries in the empty namespace. Reserve it for transcripts
+//! when sharing identity keys with an application.
+//! [Identity::sign](commonware_stream::sake::Identity::sign) requires a nonempty
+//! application namespace.
 //!
 //! # Records
 //!
@@ -118,8 +98,8 @@
 //!
 //! [`commonware_stream::Sender::send_many`] packs consecutive messages without splitting them or
 //! waiting for more. A packed body may occupy as many bytes as one length-prefixed message at the
-//! smaller of the two limits. Each message is checked against the local limit before signing. A
-//! message that exceeds only the peer's limit travels alone and the peer rejects it.
+//! sender's local limit. Each receiver enforces its own limit on the whole record. A receiver
+//! with a smaller limit can reject a batch even when its individual messages fit.
 //!
 //! ## Sharing payloads across connections
 //!
@@ -159,5 +139,6 @@ commonware_macros::stability_scope!(ALPHA {
     #[cfg(test)]
     mod registry;
 
-    pub use protocol::{Config, Error, Receiver, Sender, WotsC};
+    pub use commonware_stream::signed::Config;
+    pub use protocol::{ChainKey, Chains, Error, Receiver, Sender, WotsC};
 });

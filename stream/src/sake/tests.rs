@@ -16,7 +16,7 @@ use commonware_cryptography::{
     ChaCha20Poly1305, Keccak256, Sha3_256, ed25519,
     handshake::sake::Error as HandshakeError,
     secp256r1::{recoverable, standard as secp256r1},
-    transcript::{Transcript, Version as Framing},
+    transcript::Version as Framing,
 };
 use commonware_cryptography_blake3::Blake3 as NativeBlake3;
 use commonware_cryptography_keccak::{Keccak256 as NativeKeccak256, Sha3_256 as NativeSha3_256};
@@ -1947,9 +1947,7 @@ mod ml_kem_tests {
             let (mut listener_sink, _dialer_stream) = mocks::Channel::init();
 
             // Send the name and the prefix of the Syn, and keep the channel open.
-            send_handshake_frame(&mut dialer_sink, key(0))
-                .await
-                .unwrap();
+            send_claim(&mut dialer_sink, &key(0), None).await.unwrap();
             let size = Syn::<ed25519::Signature, MlKem768>::SIZE;
             dialer_sink
                 .send(IoBuf::from(UInt(frame_size(size)).encode()))
