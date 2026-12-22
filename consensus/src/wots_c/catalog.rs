@@ -102,7 +102,6 @@ pub struct Catalog<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVari
     pub(crate) members: Set<P>,
     pub(super) keys: Vec<Registration<E, V>>,
     pub(super) initial: Vec<ForestId>,
-    initial_ids: BTreeSet<ForestId>,
     pub(super) protocol: Protocol,
     pub(crate) epoch: Epoch,
     pub(crate) namespace: Vec<u8>,
@@ -154,7 +153,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             context,
             members,
             keys,
-            initial_ids: initial.iter().copied().collect(),
             initial,
             protocol,
             epoch,
@@ -227,7 +225,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
             return Ok(Some(proof));
         }
         // Only cold misses need to search the other generation-zero IDs.
-        if self.initial_ids.contains(&id) {
+        if self.initial.contains(&id) {
             return Err(Error::Invalid);
         }
         Err(Error::Missing(id))

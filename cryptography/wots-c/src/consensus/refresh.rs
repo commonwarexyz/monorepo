@@ -251,19 +251,6 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         self.next
     }
 
-    /// Advances the cursor monotonically to at least `end`.
-    ///
-    /// Returns `false` without modifying the cursor if `end > E::SLOTS`.
-    /// Values at or below [`Self::next`] succeed as a no-op so the cursor can
-    /// never rewind.
-    pub fn skip_to(&mut self, end: usize) -> bool {
-        if end > E::SLOTS {
-            return false;
-        }
-        self.next = self.next.max(end);
-        true
-    }
-
     /// Checks out one [`Permit`] below the caller's durable exclusive limit `end`.
     ///
     /// Returns `None` if `self.next() >= end.min(E::SLOTS)`, if the target
@@ -340,7 +327,6 @@ mod tests {
         for i in 0..E::SLOTS {
             assert!(forest.take(i).is_none());
             let permit = forest.take(i + 1).unwrap();
-            assert!(forest.skip_to(0));
             assert_eq!(forest.next(), i + 1);
             if i % 3 == 1 {
                 continue;
@@ -412,14 +398,18 @@ mod tests {
     fn corrupted_or_truncated_page_fences_all_remaining_leaves() {
         let mut forest = Forest::<W, E>::build([1; 32], [3; 16], &Sequential);
         forest.pages[1][0] ^= 1;
-        assert!(forest.skip_to(8));
+        for _ in 0..8 {
+            forest.take(8).unwrap();
+        }
         assert!(forest.take(16).is_none());
         assert_eq!(forest.next(), 16);
         assert!(forest.take(16).is_none());
 
         let mut truncated = Forest::<W, E>::build([2; 32], [4; 16], &Sequential);
         truncated.pages[1].truncate(4);
-        assert!(truncated.skip_to(8));
+        for _ in 0..8 {
+            truncated.take(8).unwrap();
+        }
         assert!(truncated.take(16).is_none());
         assert_eq!(truncated.next(), 16);
     }
