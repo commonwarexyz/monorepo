@@ -142,8 +142,9 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
     /// Checks an authenticated vote for a height that still needs a certificate.
     ///
     /// Checks early votes and dissent immediately. Batchable schemes can defer
-    /// votes that match the local digest until a quorum. Returns the indices of
-    /// invalid votes found in the batch, including votes from earlier calls.
+    /// votes that match the local digest until a quorum can form. An error refers
+    /// to the current vote. A successful call returns the indices of signers
+    /// whose votes failed batch verification. These votes can come from earlier calls.
     pub fn ack(
         &mut self,
         rng: &mut impl CryptoRng,
@@ -301,6 +302,10 @@ mod tests {
         assert!(history.missing().eq([Height::new(1)]));
         assert!(history.pending().map(|c| &c.item).eq([&second.item]));
         assert!(!history.durable(&item(2, 9)));
+        assert!(!history.durable(&Item {
+            epoch: EPOCH.next(),
+            ..item(2, 2)
+        }));
         assert!(history.durable(&second.item));
         assert!(history.missing().eq([Height::new(1)]));
         assert!(!history.local(Height::new(3), third.item.digest, &Sequential));
