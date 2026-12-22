@@ -15,8 +15,8 @@ fn ordinary<S: Suite>(
 
 fn signatures_never_verify_across_roles_or_kinds<S: Suite>()
 where
-    S::Da: certificate::Scheme<Signature = OrdinarySignature<S>>,
-    S::Nullify: certificate::Scheme<Signature = OrdinarySignature<S>>
+    S::Da: certificate::Signer<Signature = OrdinarySignature<S>>,
+    S::Nullify: certificate::Signer<Signature = OrdinarySignature<S>>
         + Verifier<Certificate = DaCertificateOf<S>>,
 {
     let fixture = Fixture::<S>::new();

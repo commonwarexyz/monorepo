@@ -2,7 +2,7 @@ use crate::hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtree
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
-    Hasher, StridedLayout,
+    Hasher, SecretHasher, StridedLayout,
     blake3::{self, Digest, XofReader},
     hash::hash_many_bytes,
     strided, transcript,
@@ -47,6 +47,12 @@ pub struct Blake3 {
     hasher: crate::Hasher,
 }
 
+impl SecretHasher for Blake3 {
+    fn snapshot(&self) -> Self::Digest {
+        Digest(*self.hasher.finalize().as_bytes())
+    }
+}
+
 impl transcript::Hasher for Blake3 {
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         // BLAKE3 keys each branch with its parent and absorbs the operation tag first.
@@ -55,10 +61,6 @@ impl transcript::Hasher for Blake3 {
         };
         state.update(&[tag]);
         state
-    }
-
-    fn snapshot(&self) -> [u8; 32] {
-        self.hasher.finalize().into()
     }
 
     fn noise(
@@ -221,6 +223,7 @@ mod tests {
     #[test]
     fn matches_reference() {
         test::same_digest::<Blake3, commonware_cryptography::Blake3>();
+        test::secret_hasher::<Blake3>();
         test::hash_strided::<Blake3>();
     }
 

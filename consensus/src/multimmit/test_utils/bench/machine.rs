@@ -32,7 +32,7 @@ use crate::{
     types::{Height, Participant, View},
 };
 use commonware_cryptography::{Sha256, sha256::Digest};
-use commonware_utils::{Faults as _, N5f1};
+use commonware_utils::{Faults as _, N5f1, NZU32};
 use core::fmt;
 use std::{
     collections::VecDeque,
@@ -412,7 +412,7 @@ impl fmt::Display for MachineScenario {
             Self::ObserveDuplicates => write!(
                 f,
                 "observe_duplicates/n={PARTICIPANTS} artifacts={}",
-                N5f1::quorum(PARTICIPANTS)
+                N5f1::quorum(NZU32!(PARTICIPANTS.try_into().unwrap()))
             ),
             Self::VqcCompletion {
                 payloads,

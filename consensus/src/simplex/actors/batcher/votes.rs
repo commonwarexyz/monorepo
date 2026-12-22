@@ -4,7 +4,7 @@ use crate::{
     simplex::types::{AttributableMap, Finalize, Notarize, Nullify, Proposal, Vote},
     types::{Attributable, Participant},
 };
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Attester};
 
 /// Full vote storage for a phase, or a marker that full votes are not retained
 /// (its certificate was recorded or the view was skipped).
@@ -61,7 +61,7 @@ struct PhaseBits {
 /// contribute at most one vote per phase. Compact signer facts replace full votes
 /// once a phase certifies, or from the start for a skipped view, while preserving
 /// forwarding, duplicate suppression, and compact conflict detection.
-pub(super) struct VoteTracker<S: Scheme, D: Digest> {
+pub(super) struct VoteTracker<S: Attester, D: Digest> {
     participants: usize,
     retain_votes_after_certification: bool,
     /// Per-signer facts for compacted phases (see [PhaseBits]). Whether the signer
@@ -92,7 +92,7 @@ pub(super) enum ObservedVote<'a, T> {
     Compacted,
 }
 
-impl<S: Scheme, D: Digest> VoteTracker<S, D> {
+impl<S: Attester, D: Digest> VoteTracker<S, D> {
     const NOTARIZE: PhaseBits = PhaseBits {
         seen: 1 << 0,
         has_proposal: 1 << 1,
