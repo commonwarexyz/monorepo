@@ -67,7 +67,7 @@ fn reports_invalid_matching_vote_when_quorum_triggers_verification() {
         &committee.schemes[1],
         Item {
             digest: Sha256::hash(&[b"different progress"]),
-            ..item.clone()
+            ..item
         },
     )
     .unwrap();
