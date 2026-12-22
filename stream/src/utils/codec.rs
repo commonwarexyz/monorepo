@@ -21,6 +21,23 @@ pub enum Error {
     SendTooLarge(usize),
 }
 
+/// Largest frame [recv_frame] can receive on this platform. Every `max_message_size` passed to it
+/// must stay at or below this value.
+///
+/// One buffer holds the length prefix and the frame, and no buffer exceeds `isize::MAX` bytes.
+/// This binds only where `isize::MAX` is below `u32::MAX`, as on 32-bit targets.
+pub const MAX_FRAME_SIZE: u32 = max_frame_size(isize::MAX as usize);
+
+/// Returns the largest frame that fits with its length prefix in a buffer of `max_buffer` bytes.
+const fn max_frame_size(max_buffer: usize) -> u32 {
+    let max = max_buffer - MAX_U32_VARINT_SIZE;
+    if max < u32::MAX as usize {
+        max as u32
+    } else {
+        u32::MAX
+    }
+}
+
 /// Returns `len` as a u32 if it does not exceed `max_message_size`.
 pub(crate) fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u32, Error> {
     u32::try_from(len)
@@ -116,6 +133,18 @@ mod tests {
     use std::time::Duration;
 
     const MAX_MESSAGE_SIZE: u32 = 1024;
+
+    /// The largest frame leaves room for its prefix in a 32-bit buffer, and reaches the largest
+    /// prefix value where buffers are larger.
+    #[test]
+    fn test_max_frame_size() {
+        let max_buffer = i32::MAX as u32;
+        assert_eq!(
+            max_frame_size(max_buffer as usize),
+            max_buffer - MAX_U32_VARINT_SIZE as u32
+        );
+        assert_eq!(MAX_FRAME_SIZE, u32::MAX);
+    }
 
     /// Records receive request sizes while preserving the mock stream's buffering behavior.
     struct RecordingStream {

@@ -16,7 +16,7 @@ use commonware_runtime::{
 };
 use commonware_stream::{
     Admission, Receiver as StreamReceiver, Sender as StreamSender, Upgrader,
-    utils::codec::{Error as FrameError, recv_frame},
+    utils::codec::{Error as FrameError, MAX_FRAME_SIZE, recv_frame},
 };
 use commonware_utils::{
     time::{DurationExt as _, SystemTimeExt as _},
@@ -57,8 +57,8 @@ fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u32, Error> {
 
 const fn max_plaintext_size<V: Variant>() -> u32 {
     let overhead = ChainedSignature::<V>::SIZE + MAX_U32_VARINT_SIZE;
-    assert!(overhead < u32::MAX as usize);
-    u32::MAX - overhead as u32
+    assert!(overhead < MAX_FRAME_SIZE as usize);
+    MAX_FRAME_SIZE - overhead as u32
 }
 
 /// Encoded size of one `varint(len) || msg` entry inside a record body.

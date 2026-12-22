@@ -1,6 +1,6 @@
 use crate::{
     Admission, Handshake, Secret, Upgrader,
-    utils::codec::{Error as FrameError, recv_frame, validate_frame_len},
+    utils::codec::{Error as FrameError, MAX_FRAME_SIZE, recv_frame, validate_frame_len},
 };
 use commonware_codec::{
     Copying, DecodeExt, Encode, EncodeSize, FixedSize, Mode, Write, mode, modes, varint::UInt,
@@ -29,9 +29,9 @@ const fn tag_size<C: Cipher>() -> u32 {
     size as u32
 }
 
-/// Largest record payload that fits alongside its tag in a version 0 length prefix.
+/// Largest record payload that fits alongside its tag in a version 0 frame.
 const fn max_size<C: Cipher>() -> u32 {
-    u32::MAX - tag_size::<C>()
+    MAX_FRAME_SIZE - tag_size::<C>()
 }
 
 /// Returns the size of a version 1 header sealed by `C`.
@@ -331,7 +331,8 @@ impl<H, C: Cipher> Cups<H, C> {
 
     /// Largest supported plaintext message, in bytes.
     ///
-    /// Version 0 prefixes count the tag, so the payload and tag must fit in a `u32`.
+    /// Version 0 prefixes count the tag, so the payload and tag must fit in one frame
+    /// ([MAX_FRAME_SIZE]).
     pub const MAX_SIZE: u32 = max_size::<C>();
 
     /// Returns the [Entry] that runs the handshake entry `handshake` with record `version`.
