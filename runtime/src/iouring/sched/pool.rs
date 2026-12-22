@@ -35,18 +35,18 @@
 //! queue.
 //!
 //! A poll that spawns twice usually spawns more or goes on running, so its
-//! children would wait behind it. The second spawn of a poll in a pool of three
-//! or more workers therefore takes the first back if it is still alone in the
+//! children would wait behind it. While the global queue is empty, the second
+//! spawn of a poll therefore takes the first back if it is still alone in the
 //! run queue and no thief has claimed it, and queues both in the global queue
 //! under one lock ([`Pool::inject_pair`]). The push wakes up to two parked
-//! workers. A take moves one runnable more than an even split between the
-//! workers, so while nothing else is queued there, each taker moves one of the
-//! two and neither waits in a taker's run queue behind the other. With two
-//! workers a take would move both, so the second spawn goes to the global queue
-//! alone, as it does when a steal took the first or a wake has since queued
-//! another runnable beside it. Every later spawn of the poll goes there as
-//! well. The poll's record on the worker's thread tracks its spawns, so the
-//! placement adds no state to the run queue.
+//! workers, and takes return the two one at a time, so neither waits in a
+//! taker's run queue behind the other. A pair goes only into the empty queue,
+//! so the runnables pushed after it keep their ordinary share. While the global
+//! queue holds work, or once a steal took the first spawn or a wake has queued
+//! another runnable beside it, the second spawn goes to the global queue alone.
+//! Every later spawn of the poll goes there as well. The poll's record on the
+//! worker's thread tracks its spawns, so the placement adds no state to the run
+//! queue.
 //!
 //! [`Shift`] checks the global queue first every [global queue interval] picks.
 //! Other picks try the local queue first. An empty local queue prompts a global
@@ -94,16 +94,18 @@
 //! A take moves a share into the taking worker's run queue under one lock. The
 //! share is one runnable more than an even split between the workers, within
 //! the cap above, and that cap also bounds a take's work under the lock to half
-//! a run queue and one runnable more. The mirror is stored only under the lock,
-//! so its stores follow the queue's own order. A take stores it after its
-//! pushes into the run queue, so a worker that reads the length a take left
-//! also sees the runnables it moved.
+//! a run queue and one runnable more. A take moves only one runnable of a pair
+//! of spawns pushed into the empty queue (see [Placement](#placement)). The
+//! mirror is stored only under the lock, so its stores follow the queue's own
+//! order. A take stores it after its pushes into the run queue, so a worker
+//! that reads the length a take left also sees the runnables it moved.
 //!
 //! ```text
 //! push   lock, refuse if closed, append, store the length, unlock, fence,
 //!        wake
 //! take   load the length (zero: done), lock, move a share into the run queue,
-//!        store the length, unlock
+//!        or one runnable of a pair pushed into the empty queue, store the
+//!        length, unlock
 //! close  lock, refuse later pushes, store zero, take the rest, unlock,
 //!        discard what was taken
 //! ```
@@ -381,9 +383,12 @@ impl Pool {
 
     /// Queue two new tasks' first runnables, oldest first, for any worker under
     /// one lock and wake up to two parked workers, or discard them once the
-    /// queue has closed.
+    /// queue has closed. Takes return them one at a time if the queue was
+    /// empty (see [`Global::push_pair`]).
+    ///
+    /// [`Global::push_pair`]: super::queues::Global::push_pair
     pub fn inject_pair(&self, first: Runnable, second: Runnable) {
-        match self.queues.global().push([first, second].into_iter()) {
+        match self.queues.global().push_pair(first, second) {
             Ok(()) => self.idle.notify_global_n(2),
             // Discarded after the lock is released.
             Err(refused) => {
@@ -459,11 +464,11 @@ impl Pool {
                 Placed::Local
             }
 
-            // Only a take in a pool of three or more workers moves one of a
-            // pair alone in the global queue. The pop finds the poll's first
+            // A pair goes only to the empty global queue, where takes return
+            // its two runnables one at a time. The pop finds the poll's first
             // spawn unless a thief took it or a wake queued another runnable
             // beside it, and then the later spawn goes alone.
-            Spawn::Later if self.workers() > 2 => match ready.pop_lone_marked() {
+            Spawn::Later if !self.has_global() => match ready.pop_lone_marked() {
                 Some(first) => Placed::GlobalPair(first, runnable),
                 None => Placed::Global(runnable),
             },
@@ -942,6 +947,24 @@ pub mod tests {
         placer.finish(&[]);
     }
 
+    /// While the global queue holds work, a poll's second spawn leaves its
+    /// first in the run queue and goes there alone, so it adds no pair behind
+    /// that work.
+    #[test]
+    fn test_second_spawn_exports_no_pair_behind_global_work() {
+        let mut placer = Placer::new(3);
+        let queued = push(&placer.pool, &placer.set);
+
+        with_root_poll(|| {
+            assert_eq!(placer.place(Origin::Spawn), Put::Local);
+            assert_eq!(placer.place(Origin::Spawn), Put::Global(1));
+        });
+
+        placer.pool.pop().unwrap().discard();
+        queued.clear();
+        placer.finish(&[0]);
+    }
+
     /// A poll's second spawn takes back no lone wake queued after a thief took
     /// its first.
     #[test]
@@ -1050,6 +1073,54 @@ pub mod tests {
         });
 
         placer.finish(&[0, 1, 2]);
+    }
+
+    /// Takes return a pair pushed into the empty global queue one at a time,
+    /// and the runnables pushed after it keep their ordinary share. A pair
+    /// pushed behind other runnables is shared as they are.
+    #[test]
+    fn test_take_returns_a_pair_in_the_empty_queue_one_at_a_time() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let mut ready = ready(&pool, 0);
+        let take = |ready: &mut Ready, task: &Task| {
+            let runnable = pool.take(ready).unwrap();
+            assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+            runnable.discard();
+        };
+
+        // A pair into the empty queue, then two ordinary pushes. An even share
+        // of four runnables between two workers would be three.
+        let (first, a) = task(&set);
+        let (second, b) = task(&set);
+        pool.inject_pair(a, b);
+        let later = [push(&pool, &set), push(&pool, &set)];
+        for task in [&first, &second] {
+            take(&mut ready, task);
+            assert!(ready.is_empty());
+        }
+        take(&mut ready, &later[0]);
+        let queued = ready.pop().unwrap();
+        assert_eq!(task_of(&queued).as_ptr(), later[1].as_ptr());
+        queued.discard();
+
+        // Behind another runnable, a pair is shared with it.
+        let older = push(&pool, &set);
+        let (third, c) = task(&set);
+        let (fourth, d) = task(&set);
+        pool.inject_pair(c, d);
+        take(&mut ready, &older);
+        let queued = ready.pop().unwrap();
+        assert_eq!(task_of(&queued).as_ptr(), third.as_ptr());
+        queued.discard();
+        take(&mut ready, &fourth);
+
+        for task in [first, second, older, third, fourth]
+            .into_iter()
+            .chain(later)
+        {
+            task.clear();
+        }
     }
 
     /// A take preserves FIFO order and bounds its share, including the returned runnable.
