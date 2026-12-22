@@ -656,6 +656,10 @@ impl<'a> Searcher<'a> {
         );
         assert!(ready.is_empty(), "run queue must be empty to park");
 
+        // A worker that stole returns its count before it pops what it took, so
+        // a count still held here comes from a search that moved nothing.
+        assert!(!self.stole, "a search that stole must end before a park");
+
         let idle = self.idle;
         let queues = self.queues;
 
@@ -665,10 +669,7 @@ impl<'a> Searcher<'a> {
 
         // The look below covers whatever this worker would hand on, so the
         // count is returned without a wake, except on the global branch. The
-        // return is relaxed because it has nothing to publish. A search that
-        // stole is left through `leave_search` before its runnables are polled,
-        // and this run queue is empty, so the count returned here was held
-        // through a search that moved nothing.
+        // return is relaxed because it has nothing to publish.
         let last =
             mem::take(&mut self.searching) && idle.searching.fetch_sub(1, Ordering::Relaxed) == 1;
 
