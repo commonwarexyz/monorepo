@@ -97,10 +97,7 @@ impl Version {
         listener: &[u8],
     ) {
         if let Self::V2(scheme) = self {
-            transcript
-                .commit(&[scheme][..])
-                .commit(dialer)
-                .commit(listener);
+            signed::commit_names(transcript, scheme, dialer, listener);
         }
     }
 

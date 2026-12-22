@@ -16,6 +16,20 @@ pub fn start_transcript<H: Hasher>(
     transcript
 }
 
+/// Binds a registry entry and both peer names to a signed handshake.
+/// Commit these fields before the two identity keys in [commit_syn].
+pub fn commit_names(
+    transcript: &mut Transcript<impl Hasher>,
+    scheme: u8,
+    dialer: &[u8],
+    listener: &[u8],
+) {
+    transcript
+        .commit(&[scheme][..])
+        .commit(dialer)
+        .commit(listener);
+}
+
 /// Binds both identity keys to their roles before the dialer signs its offer.
 ///
 /// ```text

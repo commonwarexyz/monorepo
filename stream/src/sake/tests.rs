@@ -16,7 +16,7 @@ use commonware_cryptography::{
     ChaCha20Poly1305, Keccak256, Sha3_256, ed25519,
     handshake::sake::Error as HandshakeError,
     secp256r1::{recoverable, standard as secp256r1},
-    transcript::Version as Framing,
+    transcript::{Transcript, Version as Framing},
 };
 use commonware_cryptography_blake3::Blake3 as NativeBlake3;
 use commonware_cryptography_keccak::{Keccak256 as NativeKeccak256, Sha3_256 as NativeSha3_256};

@@ -1,10 +1,10 @@
 use crate::{
     Admission, Secret,
+    prelude::{Claim, key_hash, recv_claim, send_claim},
     utils::codec::{Error as FrameError, recv_frame, send_frame},
 };
 use commonware_codec::{
-    Buf, CodecFixedShared, Copying, DecodeExt, Encode, EncodeShared, Error as CodecError,
-    FixedSize, Read, ReadExt as _, Write,
+    CodecFixedShared, Copying, DecodeExt, Encode, EncodeShared, Error as CodecError, FixedSize,
 };
 use commonware_cryptography::{
     Blake3, Kem, PublicKey, Signer, Verifier,
@@ -12,10 +12,10 @@ use commonware_cryptography::{
         Ack, Context, Error as HandshakeError, Names, Syn, SynAck, Version, dial_end, dial_start,
         listen_end, listen_start,
     },
-    transcript::{self, Hasher, Summary, Transcript},
+    transcript::{Hasher, Summary},
 };
 use commonware_formatting::hex;
-use commonware_runtime::{Buf as _, BufMut, Clock, IoBuf, IoBufMut, IoBufs, Sink, Stream};
+use commonware_runtime::{Clock, IoBuf, IoBufs, Sink, Stream};
 use commonware_utils::{DurationExt, NonEmptyBytes, SystemTimeExt};
 use rand_core::CryptoRng;
 use std::{
@@ -219,18 +219,6 @@ pub struct Suite {
 
     /// How the peer is named.
     kind: Kind<Key>,
-}
-
-/// Namespace of the transcript that hashes a public key for a V2 claim.
-const KEY_NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_SAKE_KEY";
-
-/// Returns the hash that names the public key with encoding `encoded` in a V2 claim: the summary
-/// of a transcript that commits the encoding. The transcript uses the injective framing, as the
-/// keys of different configurations differ in length.
-fn key_hash<H: Hasher>(encoded: &[u8]) -> Summary {
-    let mut transcript = Transcript::<H>::new(KEY_NAMESPACE, transcript::Version::V1);
-    transcript.commit(encoded);
-    transcript.summarize()
 }
 
 /// A public key of the configuration a suite selects, with its type erased.
@@ -1145,112 +1133,6 @@ where
     Ok(M::decode(frame)?)
 }
 
-/// The part of a V2 claim that follows the name: the scheme byte and the hashes that name the two
-/// keys of the handshake.
-struct Claim {
-    /// Scheme byte of the suite the dialer runs.
-    scheme: u8,
-
-    /// Hash of the key the dialer signs with.
-    dialer: Summary,
-
-    /// Hash of the key the dialer dials.
-    listener: Summary,
-}
-
-impl FixedSize for Claim {
-    const SIZE: usize = u8::SIZE + 2 * Summary::SIZE;
-}
-
-impl Write for Claim {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.scheme.write(buf);
-        self.dialer.write(buf);
-        self.listener.write(buf);
-    }
-}
-
-impl Read for Claim {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        Ok(Self {
-            scheme: u8::read(buf)?,
-            dialer: Summary::read(buf)?,
-            listener: Summary::read(buf)?,
-        })
-    }
-}
-
-/// Sends the cleartext prelude of a dial: the local name, followed under V2 by `claim`.
-fn send_claim<N, T>(
-    sink: &mut T,
-    name: &N,
-    claim: Option<Claim>,
-) -> impl Future<Output = Result<(), FrameError>> + Send
-where
-    N: Write + FixedSize,
-    T: Sink,
-{
-    let size = N::SIZE
-        .checked_add(claim.as_ref().map_or(0, |_| Claim::SIZE))
-        .expect("handshake frame should fit in usize");
-    let max_size = u32::try_from(size).expect("handshake frame should fit in u32");
-    let mut frame = IoBufMut::with_capacity(size);
-    name.write(&mut frame);
-    if let Some(claim) = claim {
-        claim.write(&mut frame);
-    }
-    send_frame(sink, frame.freeze(), max_size)
-}
-
-/// Returns the largest prelude a listener reads from a peer named by `N`: a name and a V2
-/// claim, saturated at the u32 bound.
-///
-/// # Panics
-///
-/// Panics if a name does not fit in a u32 frame.
-const fn claim_bound<N: FixedSize>() -> u32 {
-    assert!(
-        N::SIZE <= u32::MAX as usize,
-        "handshake frame should fit in u32"
-    );
-    (N::SIZE as u32).saturating_add(Claim::SIZE as u32)
-}
-
-/// Receives the prelude [send_claim] sends, as the claimed name and the V2 claim if one follows
-/// it. The frame length says which:
-///
-/// ```text
-///   length         frame
-///   N::SIZE        name
-///   N::SIZE + 65   name | scheme | hash(dialer key) | hash(listener key)
-/// ```
-///
-/// A frame of any other length up to the bound fails to decode. A longer frame exceeds the frame
-/// bound, so nothing past its length prefix is read.
-async fn recv_claim<N, T>(stream: &mut T) -> Result<(N, Option<Claim>), Error>
-where
-    N: Read<Cfg = ()> + FixedSize,
-    T: Stream,
-{
-    let mut frame = recv_frame(stream, claim_bound::<N>()).await?;
-    let follows = frame.remaining().checked_sub(N::SIZE);
-    if !matches!(follows, Some(0 | Claim::SIZE)) {
-        return Err(Error::UnableToDecode(CodecError::Invalid(
-            "Claim",
-            "length must be a name alone or a name, a scheme byte, and two key hashes",
-        )));
-    }
-    let name = N::read(&mut frame)?;
-    let claim = if frame.has_remaining() {
-        Some(Claim::read(&mut frame)?)
-    } else {
-        None
-    };
-    Ok((name, claim))
-}
-
 /// Returns the frame bound of a handshake message of `size` bytes.
 fn frame_size(size: usize) -> u32 {
     u32::try_from(size).expect("handshake frame size must fit in u32")
@@ -1335,7 +1217,7 @@ impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
 
     async fn listen<E, I, O, B, F, T>(
         self,
-        mut context: E,
+        context: E,
         namespace: &[u8],
         bouncer: B,
         stream: &mut I,
@@ -1352,7 +1234,28 @@ impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
         // Consult the bouncer on the unauthenticated claim before any handshake work. Only a
         // successful `listen_end` authenticates it.
         let (peer, claim) = recv_claim::<N, _>(stream).await?;
-        let Admission { pairs } = bouncer(peer.clone()).await;
+        let admission = bouncer(peer.clone()).await;
+        self.accept(context, namespace, (peer, claim), admission, stream, sink)
+            .await
+    }
+}
+
+impl<N: CodecFixedShared + Clone + 'static> Sake<N> {
+    /// Complete SAKE after the listener has read the prelude and checked admission.
+    pub(crate) async fn accept<E, I, O, T: Send>(
+        self,
+        mut context: E,
+        namespace: &[u8],
+        (peer, claim): (N, Option<Claim>),
+        Admission { pairs }: Admission<(Suite, T), Suite>,
+        stream: &mut I,
+        sink: &mut O,
+    ) -> Result<(N, Suite, T, Suite, Secret), Error>
+    where
+        E: Clock + CryptoRng,
+        I: Stream,
+        O: Sink,
+    {
         if pairs.is_empty() {
             return Err(Error::PeerRejected(peer.encode().to_vec()));
         }
@@ -1367,39 +1270,15 @@ impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
 
         let (dialer, listener) = (peer.encode(), self.identity.name().encode());
         let (suite, value, own, (end, syn_ack)) = if let Some(claim) = claim {
-            // SAKE V2 names the scheme byte and both keys in the prelude. Find the first admitted
-            // pair with the claimed byte whose peer suite carries the key with the claimed hash,
-            // and whose own suite names the key the dialer dialed or leaves it open.
-            let (mut scheme_accepted, mut key_accepted) = (false, false);
-            let found = pairs.into_iter().find_map(|((suite, value), own)| {
+            // Select one credential pair before reading the signed offer.
+            let ((suite, value), own) = claim.select(pairs, |((suite, _), own)| {
                 let (key, scheme) = suite.carried()?;
-                if scheme != claim.scheme {
-                    return None;
-                }
-                scheme_accepted = true;
-                if key.hash != claim.dialer {
-                    return None;
-                }
-                key_accepted = true;
-                let dialed = |own: &Suite| {
-                    own.carried()
-                        .is_some_and(|(key, _)| key.hash == claim.listener)
-                };
-                if !own.as_ref().is_none_or(dialed) {
-                    return None;
-                }
-                let key = key.typed.clone();
-                Some((suite, value, own, key))
-            });
-            let Some((suite, value, own, key)) = found else {
-                return Err(if key_accepted {
-                    Error::UnacceptedPair
-                } else if scheme_accepted {
-                    Error::UnacceptedKey
-                } else {
-                    Error::UnacceptedScheme(Some(claim.scheme))
-                });
-            };
+                let listener = own
+                    .as_ref()
+                    .and_then(|own| own.carried())
+                    .map(|(key, _)| key.hash);
+                Some((scheme, key.hash, listener))
+            })?;
 
             // Only the configuration of that pair must be held. Find its signer that holds the
             // key the dialer dialed. A pair that leaves the own key open takes a suite that
@@ -1414,6 +1293,7 @@ impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
             else {
                 return Err(Error::UnheldKey);
             };
+            let key = suite.peer_key(mode.as_ref(), &dialer)?;
             let own = own.unwrap_or_else(|| Suite {
                 id: suite.id,
                 kind: Kind::Named {
@@ -1532,13 +1412,14 @@ mod test {
     use crate::{
         Handshake as _, SakeCupsSuite, Upgrader as _,
         cups::{self, Cups},
+        prelude::claim_bound,
         sake::{
             self,
             test_utils::{handshake, relayed, upgrade},
         },
         utils::{Timeout, TimeoutError},
     };
-    use commonware_codec::{Buf, Read, Write, varint::UInt};
+    use commonware_codec::{Buf, Read, ReadExt as _, Write, varint::UInt};
     use commonware_cryptography::{
         ChaCha20Poly1305, Hasher as _, Sha256, Signer,
         ed25519::{PrivateKey, PublicKey},

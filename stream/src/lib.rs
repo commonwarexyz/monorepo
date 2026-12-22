@@ -17,9 +17,12 @@ commonware_macros::stability_scope!(BETA {
     use std::{error::Error, future::Future};
 
     pub mod cups;
+    mod prelude;
     pub mod sake;
     mod secret;
     pub use secret::Secret;
+    #[commonware_macros::stability(ALPHA)]
+    pub mod signed;
     pub mod utils;
 
     /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake between peers

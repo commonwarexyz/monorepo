@@ -15,7 +15,7 @@ use commonware_runtime::{
     Buf, BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
 };
 use commonware_stream::{
-    Admission, Receiver as StreamReceiver, Sender as StreamSender, Upgrader,
+    Admission, Receiver as StreamReceiver, Sender as StreamSender, Upgrader, signed,
     utils::codec::{Error as FrameError, recv_frame},
 };
 use commonware_utils::{
@@ -187,12 +187,16 @@ impl<V: Variant> Offer<V> {
     fn syn_transcript<P: IdentityPublicKey>(
         &self,
         namespace: &[u8],
+        binding: Option<&signed::Binding>,
         dialer: &P,
         listener: &P,
     ) -> Transcript<Blake3> {
         // Equal-width profiles can still have different target sums.
         let params = const { chain_parameters::<V>() };
         let mut transcript = handshake::start_transcript(namespace, PROTOCOL, params.as_slice());
+        if let Some(binding) = binding {
+            binding.commit(&mut transcript);
+        }
         handshake::commit_syn(
             &mut transcript,
             self.timestamp_ms,
@@ -305,6 +309,7 @@ fn derive_direction_namespaces(transcript: &Transcript<Blake3>) -> (Vec<u8>, Vec
 pub struct WotsC<S, V = WotsCBlake3W256Balanced> {
     signer: S,
     config: Config,
+    binding: Option<signed::Binding>,
     _variant: PhantomData<fn() -> V>,
 }
 
@@ -316,8 +321,18 @@ impl<S, V> WotsC<S, V> {
         Self {
             signer,
             config,
+            binding: None,
             _variant: PhantomData,
         }
+    }
+}
+
+impl<S: IdentitySigner, V: Variant> signed::Protocol for WotsC<S, V> {
+    type Hasher = Blake3;
+
+    fn bind(mut self, binding: signed::Binding) -> Self {
+        self.binding = Some(binding);
+        self
     }
 }
 
@@ -366,7 +381,8 @@ where
         // Bind both identities and the dialer's fresh chain before signing Syn.
         let dialer_pk = self.signer.public_key();
         let (offer, mut d_chain) = Offer::<V>::fresh(&mut context, max_message_size);
-        let mut transcript = offer.syn_transcript(namespace, &dialer_pk, &peer);
+        let mut transcript =
+            offer.syn_transcript(namespace, self.binding.as_ref(), &dialer_pk, &peer);
         let syn = Syn::<S::PublicKey, V> {
             pk: dialer_pk,
             offer,
@@ -482,9 +498,12 @@ where
         }
 
         // Verify the admitted dialer before generating a chain or sending a response.
-        let mut transcript =
-            syn.offer
-                .syn_transcript(namespace, &syn.pk, &self.signer.public_key());
+        let mut transcript = syn.offer.syn_transcript(
+            namespace,
+            self.binding.as_ref(),
+            &syn.pk,
+            &self.signer.public_key(),
+        );
         if !transcript.fork(SYN_LABEL).verify(&syn.pk, &syn.signature) {
             return Err(Error::InvalidHandshakeSignature);
         }
