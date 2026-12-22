@@ -581,6 +581,15 @@ mod tests {
             receive.await.unwrap();
             release
         }
+
+        /// Wait for shutdown to stop accepting jobs before checking the drain.
+        pub(crate) fn wait_for_shutdown(&self) {
+            let deadline = Instant::now() + TIMEOUT;
+            while !self.0.state.lock().closed {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+        }
     }
 
     /// Give each close a distinct directory hold so tests can observe its release.
@@ -897,11 +906,7 @@ mod tests {
         // Observe the shutdown gate before attempting more submissions.
         let stopping = pool.clone();
         let join = thread::spawn(move || stopping.shutdown());
-        let deadline = Instant::now() + TIMEOUT;
-        while !pool.0.state.lock().closed {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
+        pool.wait_for_shutdown();
 
         assert!(matches!(pool.submit(|| {}), Err(Error::Closed)));
         assert!(matches!(pool.submit_ordered(|_| {}), Err(Error::Closed)));

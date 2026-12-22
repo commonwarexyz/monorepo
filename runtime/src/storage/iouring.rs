@@ -137,11 +137,10 @@ pub struct Config {
 /// a removal runs even if its caller drops the future before the job starts.
 /// [crate::Storage::start_remove_many] removes its whole batch before it returns.
 ///
-/// A removal that keeps a file open across unlink reports the durable result
-/// and releases its turn before closing that file. The same worker performs
-/// the close, outside the limit on queued closes. Reclamation can therefore
-/// keep workers busy after callers return. The directory hold and shutdown
-/// drain cover that work.
+/// A removal that keeps a file open across unlink releases its turn and reports the durable result
+/// before closing that file. The same worker performs the close, outside the limit on queued
+/// closes. Reclamation can therefore keep workers busy after callers return. The directory hold and
+/// shutdown drain cover that work.
 ///
 /// After delivering an open and releasing the directory turn, a worker can help drain a
 /// backlog by closing one file. On descriptor exhaustion it can also run a queued close or
@@ -246,28 +245,27 @@ impl Storage {
             let mut cleanup = Cleanup::default();
             let result = catch_unwind(AssertUnwindSafe(|| work(&storage, &mut cleanup)));
 
-            // Account for the retained file before publishing completion.
-            let removal = cleanup.unlinked.map(|file| storage.pool.track_close(file));
+            if let Some(file) = cleanup.unlinked {
+                // Register the close before the next job can run out of
+                // descriptors. Release the turn before waking the caller.
+                let close = storage.pool.track_close(file);
+                turn.release();
+                let _ = send.send(result);
+
+                #[cfg(test)]
+                storage.pending.before_close();
+
+                // The storage clone retains the directory hold through close.
+                drop(close);
+                return;
+            }
 
             // Send before releasing the turn. If the caller cancelled, the
             // failed send drops the blob here so a retry can open the name.
             let _ = send.send(result);
 
-            // Reclamation can occupy this worker for a long time. Let a
-            // queued successor run elsewhere while the close is in progress.
-            if cleanup.reclaim.is_some() || removal.is_some() {
+            if let Some(close) = cleanup.reclaim {
                 turn.release();
-            } else {
-                drop(turn);
-            }
-
-            drop(cleanup.reclaim);
-
-            // The storage clone retains the directory hold through close.
-            if let Some(close) = removal {
-                #[cfg(test)]
-                storage.pending.before_close();
-
                 drop(close);
             }
         })?;
@@ -1313,9 +1311,14 @@ mod tests {
             let mut scan = Box::pin(storage.scan("p"));
             assert!(futures::poll!(&mut scan).is_pending());
             drop(remove);
+
+            // Let the removal finish, but keep its descriptor open.
             let (entered, release) = storage.pending.pause_close();
             drop(resume);
-            entered.await.unwrap();
+            commonware_macros::select! {
+                result = entered => result.unwrap(),
+                _ = context.sleep(Duration::from_secs(10)) => panic!("removal never reached close"),
+            }
 
             // The removal is durable, and the scan completes while the close is paused.
             assert!(!removed.exists());
@@ -1333,7 +1336,13 @@ mod tests {
             contender.try_lock(),
             Err(fs::TryLockError::WouldBlock)
         ));
-        let shutdown = thread::spawn(move || pool.shutdown());
+
+        // Shutdown must stop accepting work but wait for the paused close.
+        let stopping = pool.clone();
+        let shutdown = thread::spawn(move || stopping.shutdown());
+        pool.wait_for_shutdown();
+        assert!(!shutdown.is_finished());
+
         release.send(()).unwrap();
         shutdown.join().unwrap();
         assert_eq!(removed_descriptors(&path), 0);
@@ -2436,9 +2445,8 @@ mod tests {
         });
     }
 
-    /// A blob removal reports durability and releases the directory turn before it closes the
-    /// blob it unlinked, so neither its caller nor another thread's open and scan wait for that
-    /// close.
+    /// The caller can observe the removal and another thread can recreate the name while
+    /// the worker still holds the unlinked file open.
     #[test]
     fn test_remove_releases_namespace_before_blob_closes() {
         let (storage, storage_directory) = create_test_storage();
@@ -4733,8 +4741,7 @@ mod tests {
             .write(true)
             .open(directory.join(".hold"))
             .unwrap();
-        let removed = path.clone();
-        iouring::Runner::default().start(|context| async move {
+        let blob = iouring::Runner::default().start(|context| async move {
             // Remove the name, so only descriptors on the open's inode can still read it.
             let (blob, data) = lifecycle_blob(&storage, b"blob").await;
             storage.remove("partition", Some(b"blob")).await.unwrap();
@@ -4756,8 +4763,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Every worker read the inode's bytes through one shared direct descriptor, so the
-            // removed inode has two descriptors: the open's file and its direct descriptor.
+            // Every worker must still read the removed inode's bytes.
             assert_eq!(here, expected(&data, &LIFECYCLE_RANGES));
             for reader in readers {
                 assert_eq!(
@@ -4766,13 +4772,17 @@ mod tests {
                 );
             }
             assert!(blob.shared.direct_file().is_some());
-            assert_eq!(removed_descriptors(&removed), 2);
+            blob
         });
 
-        // The standalone storage instance owns its own close queue.
+        // Drain the removal's close while the blob still owns its buffered
+        // descriptor and the one direct descriptor shared by all readers.
         pool.shutdown();
+        assert_eq!(removed_descriptors(&path), 2);
 
-        // Closing the open closed both descriptors and released the directory hold.
+        // Drain the blob's own close and check that it released the hold.
+        drop(blob);
+        pool.shutdown();
         assert_eq!(removed_descriptors(&path), 0);
         contender
             .try_lock()
