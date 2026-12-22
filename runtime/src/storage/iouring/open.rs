@@ -279,8 +279,7 @@ impl Shared {
     pub(super) fn settle_predecessor(&self, identity: &Weak<Generation>) -> Result<(), Error> {
         if self.pending.debt(&self.key, identity)? {
             let result = self.complete();
-            self.pending
-                .clear(&self.key, identity, &self.promise, &result);
+            self.pending.clear(&self.key, identity, &result);
             result?;
         }
         Ok(())

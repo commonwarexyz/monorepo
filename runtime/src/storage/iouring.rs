@@ -1359,8 +1359,8 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// A cancelled reopen credits a successful flush or passes on its
-    /// failure, even if the successor has already claimed the name.
+    /// The successor must observe a failed flush. If the cancelled reopen
+    /// succeeds after losing the name, the successor repeats the barrier.
     #[rstest::rstest]
     fn test_cancelled_reopen_settles_flush(#[values(false, true)] fail: bool) {
         let (storage, directory) = create_test_storage();
@@ -1374,11 +1374,14 @@ mod tests {
             let (entered, entering) = oneshot::channel();
             let (release, gate) = std::sync::mpsc::channel();
             *storage.pending.test.before_complete.lock() = Some((entered, gate));
+
+            // Drop the observer while the worker owns the captured file.
             let mut reopen = Box::pin(storage.open("p", b"x"));
             commonware_macros::select! {
                 entered = entering => entered.unwrap(),
                 _ = &mut reopen => panic!("reopen missed the flush"),
             }
+
             drop(reopen);
 
             // The scan fences admission of the successor. Neither its wait
@@ -1391,8 +1394,11 @@ mod tests {
             if fail {
                 *storage.pending.test.fail_flush.lock() = Some(Error::WriteFailed);
             }
+
             release.send(()).unwrap();
 
+            // A failed flush poisons the name. Success after cancellation
+            // leaves the successor responsible for its own barrier.
             if fail {
                 assert!(matches!(next.await, Err(Error::WriteFailed)));
                 assert!(matches!(
@@ -1403,7 +1409,7 @@ mod tests {
             } else {
                 let (blob, len) = next.await.unwrap();
                 assert_eq!(len, 5);
-                assert_eq!(storage.pending.completions(), 1);
+                assert_eq!(storage.pending.completions(), 2);
 
                 // The inherited flush covers none of the successor's writes.
                 blob.write_at(5, b"new", WriteOptions::default())
@@ -1412,9 +1418,10 @@ mod tests {
                 drop(blob);
                 let (_, len) = storage.open("p", b"x").await.unwrap();
                 assert_eq!(len, 8);
-                assert_eq!(storage.pending.completions(), 2);
+                assert_eq!(storage.pending.completions(), 3);
             }
         });
+
         storage.shutdown();
         fs::remove_dir_all(directory).unwrap();
     }

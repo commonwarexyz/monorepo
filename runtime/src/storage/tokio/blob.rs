@@ -321,9 +321,7 @@ impl Blob {
             }
             if shared.pending.debt(&shared.key, &identity)? {
                 let result = shared.complete();
-                shared
-                    .pending
-                    .clear(&shared.key, &identity, &shared.promise, &result);
+                shared.pending.clear(&shared.key, &identity, &result);
                 result?;
             }
             Ok(shared.metadata()?.len() - offset)

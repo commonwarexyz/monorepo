@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver as MpscReceiver, Sender as MpscSender};
 use std::{
     collections::HashMap,
     ptr,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Weak},
 };
 
 /// The live open of each blob name and the durability debt its dropped handles left behind.
@@ -84,13 +84,6 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    /// Only the settlement that this entry is waiting for can affect it.
-    fn settling(&self, sender: &Sender) -> bool {
-        self.settle
-            .as_ref()
-            .is_some_and(|receiver| receiver.same_channel(&sender.subscribe()))
-    }
-
     /// Whether the entry carries nothing a later open must observe.
     const fn is_clear(&self) -> bool {
         self.settle.is_none() && !self.dirty && self.failed.is_none()
@@ -210,7 +203,10 @@ impl Pending {
         {
             let mut entries = self.entries.lock();
             if let Some(entry) = entries.get_mut(key)
-                && entry.settling(&sender)
+                && entry
+                    .settle
+                    .as_ref()
+                    .is_some_and(|receiver| receiver.same_channel(&sender.subscribe()))
             {
                 entry.settle = None;
                 entry.dirty |= dirty;
@@ -244,7 +240,8 @@ impl Pending {
     /// or the failure retained for its name. Read after the predecessor settled. Nothing is
     /// owed once the name was removed or recreated under this open.
     ///
-    /// The weak identity lets a cancelled open release the name while a flush is in flight.
+    /// The identity is weak so a cancelled open's completion neither keeps the name open nor
+    /// publishes into a successor's entry.
     pub(crate) fn debt(
         &self,
         key: &(String, Vec<u8>),
@@ -270,19 +267,13 @@ impl Pending {
         &self,
         key: &(String, Vec<u8>),
         identity: &Weak<Generation>,
-        promise: &OnceLock<Sender>,
         result: &Result<(), Error>,
     ) {
         let mut entries = self.entries.lock();
         let Some(entry) = entries.get_mut(key) else {
             return;
         };
-        // A cancelled reopen may have a successor already waiting on its
-        // settlement. Check that channel under the same lock as the identity.
-        // A removed and recreated name can match neither.
-        if !Weak::ptr_eq(&entry.identity, identity)
-            && !promise.get().is_some_and(|sender| entry.settling(sender))
-        {
+        if !Weak::ptr_eq(&entry.identity, identity) {
             return;
         }
         match result {
@@ -499,7 +490,7 @@ mod tests {
         let (third, _, owed) = pending.admit("a", b"1", true).unwrap();
         assert!(owed);
         assert!(pending.debt(&key(), &Arc::downgrade(&third)).unwrap());
-        pending.clear(&key(), &Arc::downgrade(&third), &OnceLock::new(), &Ok(()));
+        pending.clear(&key(), &Arc::downgrade(&third), &Ok(()));
         assert!(!pending.debt(&key(), &Arc::downgrade(&third)).unwrap());
         assert!(!pending.owes("a", b"1"));
         drop(third);
@@ -525,19 +516,13 @@ mod tests {
         pending.clear(
             &key(),
             &Arc::downgrade(&generation),
-            &OnceLock::new(),
             &Err(Error::ReadFailed),
         );
         assert!(matches!(
             pending.debt(&key(), &Arc::downgrade(&generation)),
             Err(Error::ReadFailed)
         ));
-        pending.clear(
-            &key(),
-            &Arc::downgrade(&generation),
-            &OnceLock::new(),
-            &Ok(()),
-        );
+        pending.clear(&key(), &Arc::downgrade(&generation), &Ok(()));
         assert!(matches!(
             pending.debt(&key(), &Arc::downgrade(&generation)),
             Err(Error::ReadFailed)
@@ -572,15 +557,9 @@ mod tests {
         assert!(!owed);
 
         // The removed open's settlement and outcome must not touch the replacement's entry.
-        let promise = OnceLock::from(stale);
-        pending.clear(&key(), &Arc::downgrade(&old), &promise, &Err(Error::Closed));
-        pending.settle(
-            &key(),
-            promise.into_inner().unwrap(),
-            true,
-            Some(Error::Closed),
-        );
+        pending.settle(&key(), stale, true, Some(Error::Closed));
         assert!(old.release().is_none());
+        pending.clear(&key(), &Arc::downgrade(&old), &Err(Error::Closed));
         assert!(!pending.owes("a", b"1"));
         assert!(!pending.debt(&key(), &Arc::downgrade(&current)).unwrap());
         drop(old);
@@ -588,31 +567,6 @@ mod tests {
         drop(current);
         pending.settle(&key(), sender, false, None);
         assert!(pending.entries.lock().is_empty());
-    }
-
-    /// A matching name with a different settlement still needs its own flush.
-    #[test]
-    fn test_stale_flush_cannot_clear_a_replacements_debt() {
-        let pending = Arc::new(Pending::default());
-        let (old, _, _) = pending.admit("a", b"1", false).unwrap();
-        let identity = Arc::downgrade(&old);
-        let stale = OnceLock::from(old.release().unwrap());
-        drop(old);
-
-        // Recreate the name, write to the new file and cancel its reopen
-        // while it too has an outstanding settlement.
-        let (new, _, _) = pending.admit("a", b"1", false).unwrap();
-        let written = new.release().unwrap();
-        drop(new);
-        pending.settle(&key(), written, true, None);
-        let (reopen, _, owed) = pending.admit("a", b"1", true).unwrap();
-        assert!(owed);
-        let settling = reopen.release().unwrap();
-        drop(reopen);
-
-        pending.clear(&key(), &identity, &stale, &Ok(()));
-        pending.settle(&key(), settling, false, None);
-        assert!(pending.owes("a", b"1"));
     }
 
     #[test]
