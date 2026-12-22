@@ -516,7 +516,7 @@ their highest durable one. Request and retry state is volatile.
 - `multimmit::machine::tests::carry::exhausted_carry_probes_a_recent_vqc_exit_and_resumes_on_its_lqc`
 - `multimmit::actors::resolver::tests::floor_probe_bypasses_local_exits_and_fetches_a_covering_lqc`
 - `multimmit::actors::resolver::tests::control_overflow_coalesces_only_between_job_barriers`
-- `multimmit::actors::resolver::tests::wrong_view_response_is_rejected_without_blocking_its_peer`
+- `multimmit::actors::resolver::tests::invalid_response_is_rejected_without_blocking_its_peer`
 - `multimmit::actors::resolver::tests::a_fetched_certificate_must_lie_above_the_requested_height`
 - `multimmit::actors::resolver::tests::a_retained_certificate_is_served_only_above_the_requested_height`
 - `multimmit::machine::tests::certificate_resolution::a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view`
