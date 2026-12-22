@@ -138,9 +138,10 @@ pub struct Config {
 /// a partition and can run concurrently across partitions. A submitted removal runs
 /// even if its caller drops the future before the job starts.
 ///
-/// A batch reserves every partition it names before returning its [Removal].
-/// No worker waits for a turn. Shutdown can abandon a pending dependency
-/// with [Error::Closed], but drains batches waiting only for their turns.
+/// When called on [`crate::iouring::Context`], [`crate::Storage::start_remove_many`]
+/// reserves every partition in the batch before returning its [Removal]. No worker
+/// waits for a turn. Shutdown can abandon a pending dependency with [Error::Closed],
+/// but drains batches waiting only for their turns.
 ///
 /// A removal that keeps a file open across unlink releases its turn and reports the durable result
 /// before closing that file. The same worker performs the close, outside the limit on queued
