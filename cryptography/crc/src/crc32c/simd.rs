@@ -233,23 +233,72 @@ type X86 = Layout<64, 4, 4>;
 type Arm = Layout<16, 2, 8>;
 
 impl X86 {
-    // Hardware prefetch matters when a long input is not cached. It follows KiB groups,
-    // which read almost in address order, better than the streams in `update`, which are
-    // several KiB apart. Below the cutoff, starting several distant misses at once can
+    // Read a long input almost in address order and prefetch ahead of it, because it may not
+    // be cached. The streams in `update` are several KiB apart, which hardware prefetch
+    // follows less well. Below the cutoff, starting several distant misses at once can
     // matter more.
     //
-    // Stay out of line so short calls do not pay for this copy of the page loop. `execute`
-    // enables the target features again inside the outlined function.
+    // Each CRC stream ends where a vector starts, so its CRC enters that vector unshifted.
+    // As in `update`, a third of the bytes go through CRC instructions.
+    //
+    //     one step, 64 bytes per box
+    //     [ A ][ V0 ][ V1 ][ B ][ V2 ][ V3 ]
+    //        `-> V0           `-> V2
+    //
+    // Stay out of line so short calls do not pay for this loop. `execute` enables the target
+    // features again inside the outlined function.
     #[inline(never)]
     fn long<S: X86V4C>(simd: S, crc: u32, data: &[u8]) -> u32 {
+        // Two CRC streams and four vectors of 64 bytes each.
+        const STEP: usize = 6 * 64;
+
+        // Prefetch 3 KiB ahead.
+        const AHEAD: usize = 8;
+
         simd.execute(
             #[inline(always)]
             |simd: S| {
-                // Align the vector loads, then leave the last partial KiB to `update`.
+                // Align the vector loads, then leave the last partial step to `update`.
                 let pad = data.as_ptr().addr().wrapping_neg() & 63;
                 let (head, rest) = data.split_at(pad);
-                let (groups, tail) = rest.as_chunks::<1024>();
-                let crc = Self::pages(simd, words(simd, crc, head), groups, &[]);
+                let (steps, tail) = rest.as_chunks::<STEP>();
+                let mut crc = words(simd, crc, head);
+
+                let zero = simd.u64_splat(0);
+                let mut lanes = [zero; 4];
+                let k = splat(simd, const { factors(STEP) });
+                for (index, step) in steps.iter().enumerate() {
+                    if let Some(next) = steps.get(index + AHEAD) {
+                        for line in next.as_chunks::<64>().0 {
+                            simd.prefetch_read(line);
+                        }
+                    }
+
+                    // The incoming CRC belongs to stream A of the first step only.
+                    let halves = step.as_chunks::<64>().0.as_chunks::<3>().0;
+                    let mut sums = [crc, 0];
+                    crc = 0;
+                    for i in 0..4 {
+                        for j in 0..2 {
+                            sums[j] = words(simd, sums[j], &halves[j][0].as_chunks::<16>().0[i]);
+                        }
+                    }
+
+                    for j in 0..2 {
+                        let [_, first, second] = &halves[j];
+                        let sum = simd.u64_insert::<0>(zero, u64::from(sums[j]));
+                        let first = simd.u64_xor(simd.u8_as_u64(simd.u8_load(first)), sum);
+                        let second = simd.u8_as_u64(simd.u8_load(second));
+                        lanes[2 * j] = fold(simd, lanes[2 * j], k, first);
+                        lanes[2 * j + 1] = fold(simd, lanes[2 * j + 1], k, second);
+                    }
+                }
+
+                // V2 and V3 are half a step after V0 and V1. `finish` combines the last two.
+                let k = splat(simd, const { factors(STEP / 2) });
+                let v2 = fold(simd, lanes[0], k, lanes[2]);
+                let v3 = fold(simd, lanes[1], k, lanes[3]);
+                let crc = Self::finish(simd, [zero, zero, v2, v3], &[], 0);
                 Self::update(simd, crc, tail)
             },
         )
@@ -730,7 +779,7 @@ mod tests {
             }
 
             // Check when groups start and how a full Arm group seeds the remaining bytes. A full
-            // x86 group takes the page loop.
+            // x86 group takes the long loop.
             for len in [
                 row,
                 2 * stripe - 1,
@@ -754,13 +803,15 @@ mod tests {
             check(0x1234_abcd, &aligned[1..1 + len]);
         }
 
-        // Past 64 KiB, the page loop starts after the unaligned prefix. The lengths cover both
-        // sides of that cutoff, then tails that are empty, partial, or longer than a row.
+        // Past 64 KiB, the long loop starts after the unaligned prefix. The lengths cover both
+        // sides of that cutoff, then a tail of each shape after 171 whole steps.
         for offset in [0, 1, 63] {
-            for len in [
-                65535, 65536, 65537, 66559, 66560, 66561, 66623, 66624, 66815, 66816, 66880, 67584,
-            ] {
+            for len in [65535, 65536, 65537] {
                 check(0x1234_abcd, &aligned[offset..offset + len]);
+            }
+            let whole = (64 - offset) % 64 + 171 * 384;
+            for tail in [0, 1, 63, 64, 255, 256, 383] {
+                check(0x1234_abcd, &aligned[offset..offset + whole + tail]);
             }
         }
 
