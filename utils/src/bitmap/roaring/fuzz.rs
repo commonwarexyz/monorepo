@@ -19,6 +19,7 @@ use super::{super::BitMap, Bitmap, Prunable};
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
 use commonware_codec::{Decode, Encode, EncodeSize, Read, Write};
+use core::ops::Range;
 
 const MAX_VALUES: usize = 10_000;
 const MAX_CONTAINERS: usize = 100;
@@ -27,6 +28,18 @@ const MAX_CONTAINERS: usize = 100;
 /// covers 65536 values (2^16), so we cap at `MAX_CONTAINERS * 65536` to prevent
 /// pathological inputs (e.g. `u64::MAX`) from blowing up memory at fuzz time.
 const MAX_VALUE: u64 = (MAX_CONTAINERS as u64) << 16;
+
+/// Values covered by [`Plan::RangeOperations`]. The window is small so that ranges often overlap
+/// or touch, and it straddles a container boundary to cover the first and last value of one.
+const RANGE_WINDOW: Range<u64> = (1 << 16) - 2048..(1 << 16) + 2048;
+
+/// A set operation's name, its implementation, and whether it keeps a value given membership in
+/// each input.
+type Operation = (
+    &'static str,
+    fn(&Bitmap, &Bitmap, u64) -> Bitmap,
+    fn(bool, bool) -> bool,
+);
 
 /// A `u64` value constrained to stay within `MAX_CONTAINERS` containers.
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +155,14 @@ pub enum Plan {
     PrunableOps {
         ops: Vec<PrunableOp>,
     },
+    /// Run every set operation on bitmaps built from ranges, which are usually stored as runs.
+    /// Each operation runs without a limit, then with one reduced to fit the result. The number of
+    /// ranges is fixed because an arbitrary `Vec` usually holds only one or two items.
+    RangeOperations {
+        ranges_a: Box<[(u16, u8); 32]>,
+        ranges_b: Box<[(u16, u8); 32]>,
+        limit: u64,
+    },
 }
 
 fn build_bitmap(values: &[BoundedU64]) -> Bitmap {
@@ -150,6 +171,20 @@ fn build_bitmap(values: &[BoundedU64]) -> Bitmap {
         bitmap.insert(v.0);
     }
     bitmap
+}
+
+fn build_ranges(ranges: &[(u16, u8)]) -> (Bitmap, BitMap) {
+    let mut bitmap = Bitmap::new();
+    let mut reference = BitMap::zeroes(RANGE_WINDOW.end);
+    for &(start, len) in ranges {
+        let start = RANGE_WINDOW.start + u64::from(start) % (RANGE_WINDOW.end - RANGE_WINDOW.start);
+        let end = (start + u64::from(len)).min(RANGE_WINDOW.end);
+        bitmap.insert_range(start..end);
+        for value in start..end {
+            reference.set(value, true);
+        }
+    }
+    (bitmap, reference)
 }
 
 fn reference_len(groups: &[&[BoundedU64]]) -> u64 {
@@ -542,6 +577,40 @@ impl Plan {
                 let encoded = p.encode();
                 let decoded = Prunable::decode_cfg(encoded, &(..=MAX_CONTAINERS).into()).unwrap();
                 assert_eq!(p, decoded);
+            }
+
+            Self::RangeOperations {
+                ranges_a,
+                ranges_b,
+                limit,
+            } => {
+                let (a, in_a) = build_ranges(ranges_a.as_slice());
+                let (b, in_b) = build_ranges(ranges_b.as_slice());
+                let operations: [Operation; 4] = [
+                    ("union", Bitmap::union, |a, b| a || b),
+                    ("intersection", Bitmap::intersection, |a, b| a && b),
+                    ("difference", Bitmap::difference, |a, b| a && !b),
+                    (
+                        "one-sided union",
+                        |a, _, limit| a.union(&Bitmap::new(), limit),
+                        |a, _| a,
+                    ),
+                ];
+                for (name, operation, keep) in operations {
+                    let mut expected: Vec<_> = RANGE_WINDOW
+                        .filter(|&value| keep(in_a.get(value), in_b.get(value)))
+                        .collect();
+                    let limit = limit % (expected.len() as u64 + 2);
+                    for limit in [u64::MAX, limit] {
+                        let result = operation(&a, &b, limit);
+                        expected.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                        assert!(result.iter().eq(expected.iter().copied()), "{name} mismatch");
+                        let decoded =
+                            Bitmap::decode_cfg(result.encode(), &(..=MAX_CONTAINERS).into())
+                                .unwrap();
+                        assert_eq!(result, decoded, "{name} codec mismatch");
+                    }
+                }
             }
         }
         Ok(())

@@ -164,9 +164,11 @@ impl Run {
         value <= end
     }
 
-    /// Appends a disjoint run. The caller must have a positive remaining limit.
+    /// Appends a run that starts past the last one and is not adjacent to it. The caller must
+    /// have a positive remaining limit.
     fn append(&mut self, lo: u16, hi: u16, remaining: &mut u64) {
         debug_assert!(*remaining > 0);
+        debug_assert!(self.max().is_none_or(|end| end.saturating_add(1) < lo));
         let take = (u64::from(hi - lo) + 1).min(*remaining);
         self.runs.push((lo, lo + (take - 1) as u16));
         *remaining -= take;

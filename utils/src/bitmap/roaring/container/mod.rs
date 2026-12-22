@@ -219,6 +219,10 @@ impl Container {
         if len <= limit {
             return (self.clone(), len);
         }
+        if let Self::Run(runs) = self {
+            // A union with nothing copies whole runs up to the limit.
+            return Self::from_runs(runs.union(&Run::new(), limit));
+        }
 
         let mut result = Self::new();
         let mut remaining = limit;
@@ -232,6 +236,7 @@ impl Container {
         (result, limit - remaining)
     }
 
+    /// Keeps even sparse results as runs so that later operations with runs can still merge them.
     fn from_runs((runs, count): (Run, u64)) -> (Self, u64) {
         let mut result = Self::Run(runs);
         result.normalize_in_memory();
@@ -1155,6 +1160,7 @@ mod tests {
                         (left.union(&right, limit), a | b),
                         (left.intersection(&right, limit), a & b),
                         (left.difference(&right, limit), a & !b),
+                        (left.limit(limit), a),
                     ] {
                         let expected = Container::Array(Array::from(
                             values(mask).take(limit as usize).collect(),
@@ -1166,6 +1172,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_limit_keeps_runs() {
+        let runs = Run::from_runs_checked(vec![(0, 9), (20, 29)]).unwrap();
+        let (result, count) = Container::Run(runs).limit(15);
+        assert_eq!(count, 15);
+        assert!(matches!(result, Container::Run(r) if r.runs().eq([(0, 9), (20, 24)])));
     }
 
     #[test]
