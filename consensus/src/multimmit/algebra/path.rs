@@ -187,8 +187,8 @@ type DerivedEdge<D> = (BlockRef<D>, D, BlockRef<D>);
 
 /// Per-chain cache of derived extension headers within one view.
 ///
-/// Distinct voters routinely carry identical extension blocks on a chain; caching each edge avoids
-/// recomputing the same header SHA-256 across every voter in a quorum.
+/// Voters usually extend a chain by the same blocks, so each edge is hashed once per view instead
+/// of once per voter.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EdgeCache<D: Digest> {
     chains: Vec<Vec<DerivedEdge<D>>>,
@@ -232,7 +232,7 @@ impl<D: Digest> EdgeCache<D> {
         )
         .map_err(|_| Error::HeightOverflow)?;
         let child = header.block_ref::<H>();
-        // Keep cache bounded per chain against adversarial unique-payload floods.
+        // Distinct edges past the bound are hashed again. A full chain holds 32 KiB with SHA-256.
         if entries.len() < 256 {
             entries.push((parent, payload, child));
         }
