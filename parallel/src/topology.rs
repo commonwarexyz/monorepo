@@ -3,9 +3,10 @@
 //! Threads in different last-level cache (LLC) domains pay far more to exchange cache lines than
 //! threads in one domain, and the scheduler does not know which threads share data.
 //!
-//! A strategy therefore splits its pool's workers into groups sized from the domain with the most
-//! allowed CPUs (the CPUs the building thread may use). A call runs its work on one group as Local
-//! work, or on the whole pool as Wide work.
+//! An independent strategy sizes its worker groups from the widest cache domain in its
+//! creator's mask, counting physical cores. A pool built with [`RayonPools`] uses logical CPUs
+//! for both its group geometry and the shared allocator. A call runs its work on one group as
+//! Local work, or on the whole pool as Wide work.
 //!
 //! # Homes
 //!
@@ -34,8 +35,8 @@
 //! ```
 //!
 //! Without fixed homes (below), groups start unhomed. The first Local call from a domain can
-//! home an idle group there if the pool can use a CPU in that domain for each of the group's
-//! workers. Those workers apply the request asynchronously.
+//! home an idle group there if the domain has room for every worker in the group. Those workers
+//! apply the request asynchronously.
 //!
 //! ```text
 //!        group 0          group 1          event
@@ -47,9 +48,10 @@
 //!  t5    home A, idle     home B, busy     C starts a local call on group 1
 //! ```
 //!
-//! When the pool has one worker per allowed CPU and those CPUs split evenly across two or more
-//! domains of at least two CPUs each, every group instead takes a fixed home at startup. Its
-//! workers request their masks after their start handlers return, and no workers float.
+//! When the pool has one worker per available CPU and those CPUs split evenly across two or
+//! more domains of at least two CPUs each, every group takes a fixed home at startup. Independent
+//! pools can also get fixed homes with one worker per core across equal-sized domains. Workers
+//! request their masks after their start handlers return.
 //!
 //! ```text
 //! host: two eight-CPU LLCs      strategy(16): one pool, groups of 8 + 8
@@ -133,7 +135,8 @@
 //! # Platform limits
 //!
 //! Domains come from the kernel's sysfs cache topology, where each CPU's last-level cache is its
-//! highest-level Data or Unified cache leaf. On non-Linux platforms, under miri, and on machines
+//! highest-level Data or Unified cache leaf. Every CPU in a domain must report the same cache
+//! sharing list. On non-Linux platforms, under Miri, and on machines
 //! whose possible-CPU count exceeds `cpu_set_t`'s capacity (where the affinity mask cannot be
 //! read), a strategy is one unhomed group and never writes a mask.
 //!
@@ -160,14 +163,41 @@ use std::{
     thread::ThreadId,
 };
 
-/// The fewest CPUs the building thread must be allowed in one domain before groups use one fewer
-/// worker to leave room for other threads. Smaller domains keep the worker because it is a larger
-/// share of their capacity.
-#[cfg(all(target_os = "linux", not(miri)))]
+/// The smallest domain capacity at which groups leave a worker of slack for other threads.
+#[cfg(target_os = "linux")]
 const SLACK_FROM: usize = 6;
 
+/// The units a pool uses when sizing and homing its groups.
+#[derive(Clone, Copy)]
+enum Capacity {
+    /// Logical CPUs, the units allocated by the shared registry.
+    Cpus,
+    /// Physical cores, the default for independent pools.
+    Cores,
+}
+
+/// The cache snapshot and creator mask used to build a strategy.
+#[cfg(target_os = "linux")]
+type Affinity = (&'static Topology, CpuSet);
+
+/// Platforms without cache placement have no affinity snapshot.
+#[cfg(not(target_os = "linux"))]
+type Affinity = ();
+
+/// Reads the creator's affinity when the host has a usable topology.
+fn creator_affinity() -> Option<Affinity> {
+    #[cfg(target_os = "linux")]
+    {
+        Some((topology()?, thread_affinity()?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 cfg_if::cfg_if! {
-    if #[cfg(all(target_os = "linux", not(miri)))] {
+    if #[cfg(target_os = "linux")] {
         use std::{
             cmp::Reverse,
             collections::{BTreeMap, VecDeque},
@@ -186,7 +216,8 @@ cfg_if::cfg_if! {
 
         impl PartialEq for CpuSet {
             fn eq(&self, other: &Self) -> bool {
-                self.cpus().eq(other.cpus())
+                // SAFETY: both sets are valid cpu_set_t values.
+                unsafe { libc::CPU_EQUAL(&self.0, &other.0) }
             }
         }
 
@@ -225,6 +256,33 @@ cfg_if::cfg_if! {
             /// The CPUs in the set, in ascending order.
             fn cpus(&self) -> impl Iterator<Item = usize> + '_ {
                 (0..CPU_SETSIZE).filter(|&cpu| self.contains(cpu))
+            }
+
+            /// Parses a Linux CPU list of comma-separated IDs and inclusive ranges.
+            fn parse(list: &str) -> Option<Self> {
+                let mut set = Self::empty();
+                for item in list.trim().split(',') {
+                    if item.bytes().any(|byte| byte != b'-' && !byte.is_ascii_digit()) {
+                        return None;
+                    }
+                    let (first, last) = item.split_once('-').unwrap_or((item, item));
+                    let (first, last): (usize, usize) = (first.parse().ok()?, last.parse().ok()?);
+                    if first > last || last >= CPU_SETSIZE {
+                        return None;
+                    }
+                    for cpu in first..=last {
+                        set.set(cpu);
+                    }
+                }
+                Some(set)
+            }
+
+            /// A list everyone on it reports, returned only at its lowest CPU.
+            fn agreed(reports: &[Option<Self>], cpu: usize) -> Option<Self> {
+                let list = reports.get(cpu).copied().flatten()?;
+                (list.cpus().next() == Some(cpu)
+                    && list.cpus().all(|peer| reports.get(peer) == Some(&Some(list))))
+                .then_some(list)
             }
 
             /// Claim the first `count` CPUs that no other worker has taken.
@@ -528,15 +586,12 @@ cfg_if::cfg_if! {
                 }
             }
 
-            /// Keep discovery order when the core layout is incomplete or has no siblings.
-            fn group_cores(&mut self, siblings: impl Fn(usize) -> Option<String>) {
+            /// Groups threads by their confirmed core, keeping their discovery order.
+            fn group_cores(&mut self, core_of: impl Fn(usize) -> usize) {
                 let mut indices = BTreeMap::new();
                 let mut cores = Vec::<Vec<usize>>::new();
                 for &cpu in &self.cpus {
-                    let Some(list) = siblings(cpu).filter(|list| !list.is_empty()) else {
-                        return;
-                    };
-                    let index = *indices.entry(list).or_insert_with(|| {
+                    let index = *indices.entry(core_of(cpu)).or_insert_with(|| {
                         cores.push(Vec::new());
                         cores.len() - 1
                     });
@@ -545,6 +600,17 @@ cfg_if::cfg_if! {
                 if cores.len() < self.cpus.len() {
                     self.cores = cores;
                 }
+            }
+
+            /// A core is available when the mask includes any of its threads.
+            fn cores_in(&self, mask: &CpuSet) -> usize {
+                if self.cores.is_empty() {
+                    return self.cpus_in(mask).count();
+                }
+                self.cores
+                    .iter()
+                    .filter(|core| core.iter().any(|&cpu| mask.contains(cpu)))
+                    .count()
             }
 
             /// Try one eligible thread per core before reusing a core. Prefer idle
@@ -609,6 +675,24 @@ cfg_if::cfg_if! {
             }
         }
 
+        impl Capacity {
+            /// Capacity allowed by the mask in one domain.
+            fn in_domain(self, domain: &Domain, allowed: &CpuSet) -> usize {
+                match self {
+                    Self::Cpus => domain.cpus_in(allowed).count(),
+                    Self::Cores => domain.cores_in(allowed),
+                }
+            }
+
+            /// Whether the mask has capacity for at least `minimum` workers.
+            fn fits(self, topology: &Topology, mask: &CpuSet, minimum: usize) -> bool {
+                match self {
+                    Self::Cpus => mask.cpus().take(minimum).count() == minimum,
+                    Self::Cores => topology.has_cores(mask, minimum),
+                }
+            }
+        }
+
         /// The calling thread's current affinity mask, or `None` when the kernel refuses the query.
         /// The kernel refuses it whenever the possible-CPU count exceeds `cpu_set_t`'s capacity.
         fn thread_affinity() -> Option<CpuSet> {
@@ -637,11 +721,17 @@ cfg_if::cfg_if! {
             usize::try_from(cpu).ok()
         }
 
-        /// The process-wide topology, detected on first use, or `None` when sysfs is unreadable
-        /// or `Topology::from_lists` rejects the lists.
+        /// The process-wide topology, detected on first use. Under Miri there is no discovery.
         pub(crate) fn topology() -> Option<&'static Topology> {
             static TOPOLOGY: OnceLock<Option<Topology>> = OnceLock::new();
-            TOPOLOGY.get_or_init(Topology::from_sysfs).as_ref()
+            TOPOLOGY
+                .get_or_init(|| {
+                    if cfg!(miri) {
+                        return None;
+                    }
+                    Topology::from_sysfs(std::path::Path::new("/sys/devices/system/cpu"))
+                })
+                .as_ref()
         }
 
         /// The host's last-level cache domains.
@@ -653,28 +743,44 @@ cfg_if::cfg_if! {
 
             /// Each domain's CPUs, indexed by domain.
             domains: Box<[Domain]>,
+
+            /// The first hardware thread of each CPU's core, indexed by CPU.
+            /// CPUs outside the snapshot each count as one core.
+            cpu_to_core: Box<[usize]>,
         }
 
-        /// A permanent assignment of one group to each domain with allowed CPUs, used when the
-        /// allowed CPUs split evenly into those domains and the pool has exactly that many workers.
+        /// A permanent assignment of one group to each equally sized domain with allowed CPUs.
         struct Partition {
-            /// The workers per group, equal to each domain's allowed CPU count.
+            /// The workers per group, equal to each domain's allowed capacity.
             width: usize,
 
             /// Each group's home domain and the allowed CPUs of that domain, in group order.
             homes: Box<[(u16, CpuSet)]>,
         }
 
+        /// The capacity, width and optional fixed homes chosen at pool creation.
+        struct Layout {
+            /// Units used for sizing the groups and checking their homes.
+            capacity: Capacity,
+            /// Width of a full group, or `None` for a single unhomed group.
+            width: Option<usize>,
+            /// Exact partition with a fixed home for every group.
+            partition: Option<Partition>,
+        }
+
         impl Topology {
-            /// Partitions `parallelism` workers across the domains containing `allowed` CPUs, or
-            /// returns `None` unless there are at least two such domains, all with the same allowed
-            /// CPU count of at least two, every allowed CPU belongs to a domain, and there is one
-            /// worker per allowed CPU.
-            fn partition(&self, allowed: &CpuSet, parallelism: usize) -> Option<Partition> {
+            /// Partitions workers evenly across at least two domains of equal capacity. Every
+            /// allowed CPU must belong to a domain and each domain must fit at least two workers.
+            fn partition(
+                &self,
+                allowed: &CpuSet,
+                parallelism: usize,
+                capacity: Capacity,
+            ) -> Option<Partition> {
                 let mut width = 0;
                 let mut homes = Vec::new();
                 for (index, domain) in self.domains.iter().enumerate() {
-                    let (mask, count) = domain.within(allowed);
+                    let count = capacity.in_domain(domain, allowed);
                     if count == 0 {
                         continue;
                     }
@@ -683,12 +789,12 @@ cfg_if::cfg_if! {
                     } else if count != width {
                         return None;
                     }
-                    homes.push((u16::try_from(index).ok()?, mask));
+                    homes.push((u16::try_from(index).ok()?, domain.within(allowed).0));
                 }
                 let exact = homes.len() > 1
                     && width > 1
                     && homes.len() * width == parallelism
-                    && allowed.cpus().count() == parallelism;
+                    && allowed.cpus().all(|cpu| self.domain_of(cpu).is_some());
                 exact.then(|| Partition {
                     width,
                     homes: homes.into_boxed_slice(),
@@ -696,11 +802,12 @@ cfg_if::cfg_if! {
             }
 
             /// Returns each group's home mask, if any. Floating workers get a separate mask
-            /// only if a group has a home and enough CPUs remain outside all homes.
+            /// only if a group has a home and there is enough capacity outside all homes.
             fn reservations(
                 &self,
                 allowed: &CpuSet,
                 groups: impl IntoIterator<Item = (usize, Option<u16>)>,
+                capacity: Capacity,
             ) -> (Vec<Option<CpuSet>>, Option<CpuSet>) {
                 // Reserve each home and count the workers that still float.
                 let mut reserved = CpuSet::empty();
@@ -725,8 +832,8 @@ cfg_if::cfg_if! {
                 if homes.iter().all(Option::is_none) {
                     return (homes, None);
                 }
-                let (remainder, count) = allowed.difference(&reserved);
-                (homes, (count >= floating).then_some(remainder))
+                let (remainder, _) = allowed.difference(&reserved);
+                (homes, capacity.fits(self, &remainder, floating).then_some(remainder))
             }
 
             /// The domain of `cpu`, or `None` when the snapshot does not cover it.
@@ -741,11 +848,26 @@ cfg_if::cfg_if! {
                 self.domain_of(current_cpu()?)
             }
 
-            /// The `shared_cpu_list` of the highest-level Data or Unified cache under `cpu_dir`.
-            /// The `cache/index*` leaf index varies by architecture and cache layout, so every leaf
-            /// is inspected.
-            fn llc_list(cpu_dir: &std::path::Path) -> Option<String> {
-                let mut best: Option<(u32, String)> = None;
+            /// Whether `mask` includes at least `minimum` distinct physical cores.
+            fn has_cores(&self, mask: &CpuSet, minimum: usize) -> bool {
+                let mut seen = CpuSet::empty();
+                mask.cpus()
+                    .map(|cpu| self.cpu_to_core.get(cpu).copied().unwrap_or(cpu))
+                    .filter(|&core| {
+                        if seen.contains(core) {
+                            return false;
+                        }
+                        seen.set(core);
+                        true
+                    })
+                    .take(minimum)
+                    .count()
+                    == minimum
+            }
+
+            /// Selects an LLC by cache level before reading its sharing list.
+            fn llc_list(cpu_dir: &std::path::Path) -> Option<CpuSet> {
+                let mut best = None;
                 for entry in std::fs::read_dir(cpu_dir.join("cache")).ok()?.flatten() {
                     if !entry.file_name().to_string_lossy().starts_with("index") {
                         continue;
@@ -754,8 +876,7 @@ cfg_if::cfg_if! {
                     let Ok(kind) = std::fs::read_to_string(leaf.join("type")) else {
                         continue;
                     };
-                    let kind = kind.trim();
-                    if kind != "Data" && kind != "Unified" {
+                    if !matches!(kind.trim(), "Data" | "Unified") {
                         continue;
                     }
                     let Some(level) = std::fs::read_to_string(leaf.join("level"))
@@ -764,83 +885,145 @@ cfg_if::cfg_if! {
                     else {
                         continue;
                     };
-                    let Ok(list) = std::fs::read_to_string(leaf.join("shared_cpu_list")) else {
-                        continue;
-                    };
-                    let list = list.trim();
-                    if !list.is_empty() && best.as_ref().is_none_or(|(l, _)| level > *l) {
-                        best = Some((level, list.to_string()));
+                    // Break ties consistently across different sysfs enumeration orders.
+                    if best.as_ref().is_none_or(|(best_level, best_leaf)| {
+                        level > *best_level || (level == *best_level && leaf < *best_leaf)
+                    }) {
+                        best = Some((level, leaf));
                     }
                 }
-                best.map(|(_, list)| list)
+                let (_, leaf) = best?;
+                CpuSet::parse(&std::fs::read_to_string(leaf.join("shared_cpu_list")).ok()?)
             }
 
-            /// Builds the tables from each CPU's discovered LLC sharing list. Returns `None` if
-            /// nothing was readable or `from_lists` rejects the lists.
-            fn from_sysfs() -> Option<Self> {
-                let mut lists: Vec<(usize, String)> = Vec::new();
-                let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
-                for entry in entries.flatten() {
+            /// Reads the cache and SMT sharing lists from the sysfs CPU directory.
+            fn from_sysfs(root: &std::path::Path) -> Option<Self> {
+                let mut cpus = Vec::new();
+                let mut caches = Vec::new();
+                let mut siblings = Vec::new();
+                for entry in std::fs::read_dir(root).ok()?.flatten() {
                     let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    let Some(id) = name
-                        .strip_prefix("cpu")
-                        .and_then(|s| s.parse::<usize>().ok())
-                    else {
+                    let Some(cpu) = name.to_str().and_then(|name| name.strip_prefix("cpu")) else {
                         continue;
                     };
-                    if let Some(list) = Self::llc_list(&entry.path()) {
-                        lists.push((id, list));
+                    if cpu.is_empty() || !cpu.bytes().all(|digit| digit.is_ascii_digit()) {
+                        continue;
+                    }
+                    let cpu = cpu
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&cpu| cpu < CPU_SETSIZE)?;
+                    cpus.push(cpu);
+                    if cpu >= caches.len() {
+                        caches.resize(cpu + 1, None);
+                        siblings.resize(cpu + 1, None);
+                    }
+                    let path = entry.path();
+                    caches[cpu] = Self::llc_list(&path);
+                    // core_cpus_list and thread_siblings_list expose the same kernel mask.
+                    siblings[cpu] = std::fs::read_to_string(path.join("topology/core_cpus_list"))
+                        .or_else(|err| {
+                            if err.kind() == std::io::ErrorKind::NotFound {
+                                std::fs::read_to_string(path.join("topology/thread_siblings_list"))
+                            } else {
+                                Err(err)
+                            }
+                        })
+                        .ok()
+                        .and_then(|list| CpuSet::parse(&list));
+                }
+                Self::from_reports(&cpus, &caches, &siblings)
+            }
+
+            /// Accepts only lists confirmed by every named CPU. A missing or disputed SMT
+            /// list counts as an independent core. Each accepted core must be inside one cache.
+            fn from_reports(
+                cpus: &[usize],
+                caches: &[Option<CpuSet>],
+                siblings: &[Option<CpuSet>],
+            ) -> Option<Self> {
+                let mut cache_of = vec![None; caches.len()];
+                for cpu in 0..caches.len() {
+                    if let Some(cache) = CpuSet::agreed(caches, cpu) {
+                        for member in cache.cpus() {
+                            cache_of[member] = Some(cpu);
+                        }
                     }
                 }
 
-                // Linux reports the same CPU list for every thread of a physical core.
-                let mut topology = Self::from_lists(&lists)?;
-                for domain in &mut topology.domains {
-                    domain.group_cores(|cpu| {
-                        let path =
-                            format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list");
-                        std::fs::read_to_string(path).ok().map(|list| list.trim().to_owned())
-                    });
-                }
-                Some(topology)
-            }
-
-            /// Builds the tables from `(cpu, shared_cpu_list)` pairs, with one domain per distinct
-            /// list string. Returns `None` for empty input or unrepresentable CPU or domain IDs.
-            fn from_lists(lists: &[(usize, String)]) -> Option<Self> {
-                if lists.is_empty() {
-                    return None;
+                let mut core_of: Vec<_> = (0..caches.len()).collect();
+                for (cpu, cache) in cache_of.iter().copied().enumerate() {
+                    if let Some(cache) = cache
+                        && let Some(core) = CpuSet::agreed(siblings, cpu)
+                        && core.cpus().all(|peer| cache_of.get(peer) == Some(&Some(cache)))
+                    {
+                        for peer in core.cpus() {
+                            core_of[peer] = cpu;
+                        }
+                    }
                 }
 
-                // cpu_set_t cannot represent CPUs at or past CPU_SETSIZE, so a topology that
-                // contains one cannot be pinned faithfully.
-                if lists
-                    .iter()
-                    .any(|(cpu, _)| *cpu >= CPU_SETSIZE)
-                {
-                    return None;
-                }
-                let max_cpu = lists.iter().map(|(cpu, _)| *cpu).max()?;
-                let mut table: Vec<Option<u16>> = vec![None; max_cpu + 1];
-                let mut domains: Vec<&str> = Vec::new();
-
-                let mut cpus: Vec<Vec<usize>> = Vec::new();
-                for (cpu, list) in lists {
-                    let list = list.as_str();
-                    let domain = domains.iter().position(|&d| d == list).unwrap_or_else(|| {
-                        domains.push(list);
-                        cpus.push(Vec::new());
+                // Keep the allocator's existing discovery order within and across caches.
+                let mut indices = BTreeMap::new();
+                let mut domains = Vec::<Vec<usize>>::new();
+                for &cpu in cpus {
+                    let Some(cache) = cache_of[cpu] else {
+                        continue;
+                    };
+                    let index = *indices.entry(cache).or_insert_with(|| {
+                        domains.push(Vec::new());
                         domains.len() - 1
                     });
-                    table[*cpu] = Some(u16::try_from(domain).ok()?);
-                    cpus[domain].push(*cpu);
+                    domains[index].push(cpu);
                 }
 
+                let domains = domains.into_iter().map(|cpus| {
+                    let mut domain = Domain::new(cpus);
+                    domain.group_cores(|cpu| core_of[cpu]);
+                    domain
+                });
+                Self::from_domains(domains.collect())
+            }
+
+            /// Indexes the accepted cache domains and physical cores.
+            fn from_domains(domains: Vec<Domain>) -> Option<Self> {
+                let max_cpu = domains.iter().flat_map(|domain| &domain.cpus).copied().max()?;
+                if max_cpu >= CPU_SETSIZE {
+                    return None;
+                }
+                let mut cpu_to_domain = vec![None; max_cpu + 1];
+                let mut cpu_to_core: Vec<_> = (0..=max_cpu).collect();
+                for (index, domain) in domains.iter().enumerate() {
+                    for &cpu in &domain.cpus {
+                        cpu_to_domain[cpu] = Some(u16::try_from(index).ok()?);
+                    }
+                    for core in &domain.cores {
+                        for &cpu in core {
+                            cpu_to_core[cpu] = core[0];
+                        }
+                    }
+                }
                 Some(Self {
-                    cpu_to_domain: table.into_boxed_slice(),
-                    domains: cpus.into_iter().map(Domain::new).collect(),
+                    cpu_to_domain: cpu_to_domain.into_boxed_slice(),
+                    domains: domains.into_boxed_slice(),
+                    cpu_to_core: cpu_to_core.into_boxed_slice(),
                 })
+            }
+
+            /// Builds fixture domains from labels, preserving the supplied discovery order.
+            #[cfg(test)]
+            fn from_lists(lists: &[(usize, String)]) -> Option<Self> {
+                let mut labels = Vec::new();
+                let mut domains: Vec<Vec<usize>> = Vec::new();
+                for (cpu, label) in lists {
+                    let domain = labels.iter().position(|&other| other == label).unwrap_or_else(|| {
+                        labels.push(label);
+                        domains.push(Vec::new());
+                        domains.len() - 1
+                    });
+                    domains[domain].push(*cpu);
+                }
+                Self::from_domains(domains.into_iter().map(Domain::new).collect())
             }
         }
 
@@ -863,17 +1046,23 @@ cfg_if::cfg_if! {
         }
 
         /// Applies the latest request, or the initial home if no request has arrived.
-        fn start_mask(home: Option<CpuSet>) {
+        fn start_mask(topology: &Topology, capacity: Capacity, home: Option<CpuSet>) {
             let previous = MASK.replace(WorkerMask::Ready(thread_affinity()));
             if let WorkerMask::Pending { preferred, minimum, share } = previous {
-                apply_mask(preferred, minimum, share);
+                apply_mask(topology, capacity, preferred, minimum, share);
             } else if let Some(home) = home {
-                apply_mask(Some(home), 2, None);
+                apply_mask(topology, capacity, Some(home), 2, None);
             }
         }
 
         /// Try the preferred CPUs, then the pool's share, then the worker's startup mask.
-        fn apply_mask(preferred: Option<CpuSet>, minimum: usize, share: Option<CpuSet>) {
+        fn apply_mask(
+            topology: &Topology,
+            capacity: Capacity,
+            preferred: Option<CpuSet>,
+            minimum: usize,
+            share: Option<CpuSet>,
+        ) {
             // A broadcast can arrive before the start handler sets the worker's mask.
             let inherited = match MASK.get() {
                 WorkerMask::Starting | WorkerMask::Pending { .. } => {
@@ -885,13 +1074,15 @@ cfg_if::cfg_if! {
             };
 
             // Linux can silently drop CPUs that went offline or left the worker's cpuset
-            // after startup. Check the same minimum before and after each write.
+            // after startup. Check the pool's capacity minimum before and after each write.
             for candidate in preferred.into_iter().chain(share) {
-                let (mask, count) = candidate.intersection(&inherited);
-                if count < minimum || !set_thread_affinity(&mask) {
+                let (mask, _) = candidate.intersection(&inherited);
+                if !capacity.fits(topology, &mask, minimum) || !set_thread_affinity(&mask) {
                     continue;
                 }
-                if thread_affinity().is_some_and(|actual| actual.intersection(&mask).1 >= minimum) {
+                if thread_affinity().is_some_and(|actual| {
+                    capacity.fits(topology, &actual.intersection(&mask).0, minimum)
+                }) {
                     return;
                 }
             }
@@ -912,7 +1103,7 @@ cfg_if::cfg_if! {
         /// Read each worker's CPU mask after earlier placement requests run.
         /// Waits for all workers to service a broadcast. Returns `None` if the cache
         /// topology or a worker's mask is unavailable.
-        #[cfg(any(feature = "test-utils", test))]
+        #[cfg(any(test, all(not(miri), feature = "test-utils")))]
         pub fn worker_cpu_masks(strategy: &Rayon) -> Option<Vec<Vec<usize>>> {
             topology()?;
             strategy
@@ -933,7 +1124,7 @@ cfg_if::cfg_if! {
 }
 
 /// A guard that leaves the caller's affinity unchanged.
-#[cfg(not(all(target_os = "linux", not(miri))))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) struct Restore;
 
 #[cfg(test)]
@@ -1076,41 +1267,53 @@ impl Group {
 /// fall short, it requests its startup mask and may overlap another pool.
 #[derive(Default)]
 pub struct RayonPools {
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(target_os = "linux")]
     registry: Arc<Registry>,
 }
 
 impl RayonPools {
-    /// Builds a strategy like [`Rayon::new`]. Pools that borrow the calling thread
-    /// keep their own placement.
+    /// Builds a strategy that can share CPUs with the other pools in this registry.
+    /// Group widths and homes use logical CPUs. Pools that borrow the calling thread keep
+    /// their own placement.
     pub fn build(&self, builder: ThreadPoolBuilder) -> Result<Rayon, ThreadPoolBuildError> {
-        let strategy = Rayon::new(builder)?;
-        #[cfg(all(target_os = "linux", not(miri)))]
+        self.build_in(creator_affinity(), builder)
+    }
+
+    /// Builds a registered strategy with the given creator affinity.
+    fn build_in(
+        &self,
+        affinity: Option<Affinity>,
+        builder: ThreadPoolBuilder,
+    ) -> Result<Rayon, ThreadPoolBuildError> {
+        let groups = Groups::build_in(affinity, builder, Capacity::Cpus)?;
+        let strategy = Rayon::with_groups(Arc::new(groups));
+        #[cfg(target_os = "linux")]
         if strategy.groups.pool.current_thread_index().is_none() {
             self.register(&strategy.groups);
         }
         Ok(strategy)
     }
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(target_os = "linux")]
     fn register(&self, groups: &Arc<Groups>) {
         if groups.affinity.is_none() {
             return;
         }
 
+        debug_assert!(matches!(groups.capacity, Capacity::Cpus));
         groups.homing.lock().registry = Some(Arc::clone(&self.registry));
         self.registry.update(Some(Arc::downgrade(groups)));
     }
 }
 
 /// Each pool keeps the registry alive until its last strategy or job releases it.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Registry {
     pools: Mutex<Vec<Weak<Groups>>>,
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(target_os = "linux")]
 impl Registry {
     fn update(&self, joining: Option<Weak<Groups>>) {
         // Drop these references after unlocking. Releasing the last one can reenter update.
@@ -1164,7 +1367,8 @@ impl Registry {
                 for index in indices {
                     let group = &pool.groups[index];
                     let home = group.home().expect("a temporary home must still be set");
-                    if plan.topology.domains[usize::from(home)].within(share).1 < group.width {
+                    let domain = &plan.topology.domains[usize::from(home)];
+                    if Capacity::Cpus.in_domain(domain, share) < group.width {
                         let _state = group.state.lock();
                         group.set_home(None);
                     }
@@ -1182,11 +1386,11 @@ impl Registry {
 
 #[derive(Default)]
 struct Homing {
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(target_os = "linux")]
     registry: Option<Arc<Registry>>,
 
     /// The CPUs assigned to this pool when several pools share a host.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(target_os = "linux")]
     share: Option<CpuSet>,
 
     /// Groups that took a home while this pool waited for a share.
@@ -1199,7 +1403,7 @@ struct Homing {
     temporary: Option<Vec<usize>>,
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(target_os = "linux")]
 impl Drop for Homing {
     fn drop(&mut self) {
         if let Some(registry) = &self.registry {
@@ -1225,11 +1429,15 @@ pub(crate) struct Groups {
 
     /// The topology and the building thread's CPU mask, when both are known.
     /// Even a pool with one CPU per cache can take a separate share.
-    #[cfg(all(target_os = "linux", not(miri)))]
-    affinity: Option<(&'static Topology, CpuSet)>,
+    #[cfg(target_os = "linux")]
+    affinity: Option<Affinity>,
+
+    /// Capacity used for group sizing, homing and mask requests.
+    #[cfg(target_os = "linux")]
+    capacity: Capacity,
 
     /// Whether the host and creator mask allow groups to take cache homes.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(target_os = "linux")]
     can_home: bool,
 }
 
@@ -1360,43 +1568,55 @@ impl Groups {
             groups,
             ticks: AtomicU64::new(1),
             homing: Mutex::default(),
-            #[cfg(all(target_os = "linux", not(miri)))]
+            #[cfg(target_os = "linux")]
             affinity: None,
-            #[cfg(all(target_os = "linux", not(miri)))]
+            #[cfg(target_os = "linux")]
+            capacity: Capacity::Cores,
+            #[cfg(target_os = "linux")]
             can_home: false,
         }
     }
 
-    /// Builds the pool `builder` describes and splits its workers into groups sized from the widest
-    /// domain. A pool filling equal-sized allowed domains gets homes at startup, and otherwise each
-    /// full-width group can take one home on demand.
-    ///
-    /// A host with fewer than two domains, a thread allowed fewer than two CPUs in every domain,
-    /// and platforms without affinity control get one unhomed group of all the workers.
-    pub(crate) fn build(
-        builder: crate::rayon::ThreadPoolBuilder,
-    ) -> Result<Self, crate::rayon::ThreadPoolBuildError> {
-        #[cfg(all(target_os = "linux", not(miri)))]
-        let topology = topology();
-        #[cfg(not(all(target_os = "linux", not(miri))))]
-        let topology = None;
-        Self::build_in(topology, builder)
+    /// Builds an independent strategy whose groups are sized by physical cores.
+    pub(crate) fn build(builder: ThreadPoolBuilder) -> Result<Self, ThreadPoolBuildError> {
+        Self::build_in(creator_affinity(), builder, Capacity::Cores)
     }
 
-    /// Groups take homes only on hosts with multiple caches and at least two
-    /// allowed CPUs in one of them. Pools can still split the CPUs of a single cache.
-    ///
-    /// The width follows the most CPUs `allowed` in any one domain, minus one worker at or above
-    /// [`SLACK_FROM`] CPUs.
-    #[cfg(all(target_os = "linux", not(miri)))]
-    fn group_width(topology: &Topology, allowed: &CpuSet) -> Option<usize> {
+    /// Chooses fixed homes for an exact partition, or sizes groups from the widest domain.
+    /// An independent pool filling every allowed logical CPU also gets the exact CPU partition.
+    #[cfg(target_os = "linux")]
+    fn layout(
+        topology: &Topology,
+        allowed: &CpuSet,
+        workers: usize,
+        mut capacity: Capacity,
+    ) -> Layout {
+        let partition = topology.partition(allowed, workers, capacity).or_else(|| {
+            if matches!(capacity, Capacity::Cpus) {
+                return None;
+            }
+            let exact = topology.partition(allowed, workers, Capacity::Cpus)?;
+            capacity = Capacity::Cpus;
+            Some(exact)
+        });
+        let width = partition
+            .as_ref()
+            .map(|partition| partition.width)
+            .or_else(|| Self::group_width(topology, allowed, capacity));
+        Layout { capacity, width, partition }
+    }
+
+    /// Uses the widest allowed domain, leaving one worker of slack in a wide domain.
+    /// Homes require at least two units of capacity and a host with multiple caches.
+    #[cfg(target_os = "linux")]
+    fn group_width(topology: &Topology, allowed: &CpuSet, capacity: Capacity) -> Option<usize> {
         if topology.domains.len() < 2 {
             return None;
         }
         let widest = topology
             .domains
             .iter()
-            .map(|domain| domain.within(allowed).1)
+            .map(|domain| capacity.in_domain(domain, allowed))
             .max()?;
         let width = if widest >= SLACK_FROM {
             widest - 1
@@ -1406,39 +1626,27 @@ impl Groups {
         (width > 1).then_some(width)
     }
 
-    /// [`Self::build`] for an explicit topology, or none.
+    /// Builds a pool with the supplied creator affinity, when available.
     fn build_in(
-        #[cfg(all(target_os = "linux", not(miri)))] topology: Option<&'static Topology>,
-        #[cfg(not(all(target_os = "linux", not(miri))))] topology: Option<()>,
-        mut builder: crate::rayon::ThreadPoolBuilder,
-    ) -> Result<Self, crate::rayon::ThreadPoolBuildError> {
+        affinity: Option<Affinity>,
+        mut builder: ThreadPoolBuilder,
+        capacity: Capacity,
+    ) -> Result<Self, ThreadPoolBuildError> {
         // The registry caps the worker count the same way, so the groups cover every worker.
         let parallelism = builder
             .get_num_threads()
             .clamp(1, crate::rayon::THREADS_MAX);
 
-        // An exact partition fixes the group width and homes, and otherwise the widest allowed
-        // domain sizes the groups. Homing stays disabled when neither applies.
-        #[cfg(all(target_os = "linux", not(miri)))]
-        let affinity = topology.and_then(|topology| Some((topology, thread_affinity()?)));
-        #[cfg(all(target_os = "linux", not(miri)))]
-        let partition = affinity
-            .as_ref()
-            .and_then(|(topology, allowed)| topology.partition(allowed, parallelism));
-        #[cfg(all(target_os = "linux", not(miri)))]
-        let width = partition
-            .as_ref()
-            .map(|partition| partition.width)
-            .or_else(|| {
-                affinity
-                    .as_ref()
-                    .and_then(|(topology, allowed)| Self::group_width(topology, allowed))
-            });
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(target_os = "linux")]
+        let Layout { capacity, width, partition } = affinity.map_or(
+            Layout { capacity, width: None, partition: None },
+            |(topology, allowed)| Self::layout(topology, &allowed, parallelism, capacity),
+        );
+        #[cfg(target_os = "linux")]
         let (can_home, width) = (width.is_some(), width.unwrap_or(parallelism));
-        #[cfg(not(all(target_os = "linux", not(miri))))]
+        #[cfg(not(target_os = "linux"))]
         let width = {
-            let _ = topology;
+            let _ = (affinity, capacity);
             parallelism
         };
         let width = width.clamp(1, parallelism);
@@ -1447,8 +1655,8 @@ impl Groups {
             builder =
                 builder.thread_name(|worker| format!("group{}-{}", worker.group, worker.offset));
         }
-        #[cfg(all(target_os = "linux", not(miri)))]
-        {
+        #[cfg(target_os = "linux")]
+        if let Some((topology, _)) = affinity {
             // The builder's start handler sets any additional worker restrictions first.
             let masks: Option<Box<[CpuSet]>> = partition
                 .as_ref()
@@ -1458,13 +1666,13 @@ impl Groups {
                 if let Some(start_handler) = &start_handler {
                     start_handler(worker);
                 }
-                start_mask(masks.as_ref().map(|masks| masks[worker.group]));
+                start_mask(topology, capacity, masks.as_ref().map(|masks| masks[worker.group]));
             });
         }
         let groups = Self::new(Arc::new(builder.build()?));
 
         // Fixed homes are recorded before any call can look for a home.
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(target_os = "linux")]
         let groups = {
             if let Some(partition) = &partition {
                 for (group, &(home, _)) in groups.groups.iter().zip(partition.homes.iter()) {
@@ -1473,6 +1681,7 @@ impl Groups {
             }
             Self {
                 affinity,
+                capacity,
                 can_home,
                 ..groups
             }
@@ -1507,7 +1716,7 @@ impl Groups {
         if let Some(domain) = FAKE_DOMAIN.with(|cell| cell.get()) {
             return Some(domain);
         }
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(target_os = "linux")]
         {
             self.affinity
                 .as_ref()
@@ -1515,7 +1724,7 @@ impl Groups {
                 .0
                 .current_domain()
         }
-        #[cfg(not(all(target_os = "linux", not(miri))))]
+        #[cfg(not(target_os = "linux"))]
         {
             None
         }
@@ -1523,7 +1732,7 @@ impl Groups {
 
     /// Claims a group for a Local call from the calling thread. The call takes the group homed in
     /// the thread's domain, or homes the first idle, unhomed group that can take Local work. A new
-    /// home requires enough allowed CPUs for every worker in the group. Returns `None` when the
+    /// home requires enough capacity for every worker in the group. Returns `None` when the
     /// thread's domain is unknown or no group can serve it.
     pub(crate) fn local(self: &Arc<Self>) -> Option<Lease> {
         let domain = self.current_domain()?;
@@ -1560,9 +1769,10 @@ impl Groups {
         }
 
         // A domain too small before a split cannot gain CPUs during one.
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(target_os = "linux")]
         if let Some((topology, allowed)) = &self.affinity
-            && topology.domains[usize::from(domain)].within(allowed).1 < self.groups[0].width
+            && self.capacity.in_domain(&topology.domains[usize::from(domain)], allowed)
+                < self.groups[0].width
         {
             return None;
         }
@@ -1583,10 +1793,11 @@ impl Groups {
         }
 
         // Another pool may have claimed part or all of the caller's domain.
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(target_os = "linux")]
         if let Some((topology, _)) = &self.affinity
             && let Some(share) = &homing.share
-            && topology.domains[usize::from(domain)].within(share).1 < self.groups[0].width
+            && self.capacity.in_domain(&topology.domains[usize::from(domain)], share)
+                < self.groups[0].width
         {
             return None;
         }
@@ -1618,7 +1829,7 @@ impl Groups {
         None
     }
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(target_os = "linux")]
     fn placements(&self) -> impl Iterator<Item = (usize, Option<u16>)> + '_ {
         self.groups.iter().map(|group| (group.width, group.home()))
     }
@@ -1630,10 +1841,14 @@ impl Groups {
         reason = "const only where no topology exists"
     )]
     fn request_masks(&self, homing: &Homing, group: Option<usize>) {
-        #[cfg(all(target_os = "linux", not(miri)))]
-        if let Some((topology, allowed)) = &self.affinity {
-            let (homes, floating) =
-                topology.reservations(homing.share.as_ref().unwrap_or(allowed), self.placements());
+        #[cfg(target_os = "linux")]
+        if let Some((topology, allowed)) = self.affinity {
+            let capacity = self.capacity;
+            let (homes, floating) = topology.reservations(
+                homing.share.as_ref().unwrap_or(&allowed),
+                self.placements(),
+                capacity,
+            );
 
             // A new home changes only its group's mask and the CPUs left for floating workers.
             let share = homing.share;
@@ -1643,7 +1858,7 @@ impl Groups {
                 let home = homes[index];
                 if group.is_none_or(|new| index == new) || home.is_none() {
                     let (preferred, minimum) = home.map_or((floating, 1), |home| (Some(home), 2));
-                    apply_mask(preferred, minimum, share);
+                    apply_mask(topology, capacity, preferred, minimum, share);
                 }
             });
         }
@@ -1713,7 +1928,7 @@ impl Groups {
     /// Threads created by the caller while the guard is held inherit its current mask and may
     /// remain restricted after the guard drops. The restored mask is written explicitly, so the
     /// caller keeps the limits described under Platform limits in the [module docs](self).
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn nudge(&self, group: usize) -> Option<Restore> {
         if crate::rayon::current_thread_index().is_some() {
             return None;
@@ -1732,7 +1947,7 @@ impl Groups {
     }
 
     /// Never moves the caller where no topology exists.
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    #[cfg(not(target_os = "linux"))]
     pub(crate) const fn nudge(&self, group: usize) -> Option<Restore> {
         let _ = group;
         None
@@ -1833,9 +2048,9 @@ mod tests {
         assert_eq!(widths.iter().sum::<usize>(), 5);
 
         // A host without domains to home groups in gets one group of every thread.
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(target_os = "linux")]
         let homing = groups.can_home;
-        #[cfg(not(all(target_os = "linux", not(miri))))]
+        #[cfg(not(target_os = "linux"))]
         let homing = false;
         if !homing {
             assert_eq!(widths, vec![5]);
@@ -2383,7 +2598,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(target_os = "linux")]
     mod linux {
         use super::*;
         use crate::Strategy as _;
@@ -2398,13 +2613,157 @@ mod tests {
             mask
         }
 
+        struct Sysfs(std::path::PathBuf);
+
+        impl Sysfs {
+            fn new() -> Self {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let root = std::env::temp_dir().join(format!(
+                    "commonware-parallel-sysfs-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed),
+                ));
+                std::fs::create_dir(&root).unwrap();
+                Self(root)
+            }
+
+            fn write(&self, path: &str, contents: &str) {
+                let path = self.0.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, contents).unwrap();
+            }
+
+            fn leaf(&self, cpu: usize, index: usize, kind: &str, level: usize, list: Option<&str>) {
+                let path = format!("cpu{cpu}/cache/index{index}");
+                self.write(&format!("{path}/type"), kind);
+                self.write(&format!("{path}/level"), &level.to_string());
+                if let Some(list) = list {
+                    self.write(&format!("{path}/shared_cpu_list"), list);
+                }
+            }
+
+            fn cpu(&self, cpu: usize, llc: &str, siblings: &str) {
+                self.leaf(cpu, 0, "Unified", 3, Some(llc));
+                self.write(&format!("cpu{cpu}/topology/core_cpus_list"), siblings);
+            }
+
+            fn read(&self) -> Topology {
+                Topology::from_sysfs(&self.0).unwrap()
+            }
+        }
+
+        impl Drop for Sysfs {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn sysfs_smt_host_partitions_by_core() {
+            let sysfs = Sysfs::new();
+            for cpu in 0..32 {
+                let core = cpu % 16;
+                let llc = if core < 8 { "0-7,16-23" } else { "8-15,24-31" };
+                sysfs.cpu(cpu, llc, &format!("{core},{}", core + 16));
+            }
+            std::fs::rename(
+                sysfs.0.join("cpu0/topology/core_cpus_list"),
+                sysfs.0.join("cpu0/topology/thread_siblings_list"),
+            )
+            .unwrap();
+            let topology = Box::leak(Box::new(sysfs.read()));
+            let allowed = cpu_set(0..32);
+            let partition = topology.partition(&allowed, 16, Capacity::Cores).unwrap();
+            assert_eq!(partition.width, 8);
+            for (cpu, expected) in [
+                (0, cpu_set((0..8).chain(16..24))),
+                (8, cpu_set((8..16).chain(24..32))),
+            ] {
+                let index = topology.domain_of(cpu).unwrap();
+                assert!(partition.homes[usize::from(index)].1 == expected, "CPU {cpu}");
+            }
+            assert_eq!(Groups::group_width(topology, &allowed, Capacity::Cores), Some(7));
+            assert_eq!(topology.partition(&cpu_set(0..16), 16, Capacity::Cores).unwrap().width, 8);
+            assert!(topology.partition(&cpu_set(0..33), 16, Capacity::Cores).is_none());
+            let groups = Groups::build_in(
+                Some((topology, allowed)),
+                ThreadPoolBuilder::new(NZUsize!(16)),
+                Capacity::Cores,
+            )
+            .unwrap();
+            assert_eq!(groups.pool().group_widths(), [8, 8]);
+            assert_eq!(
+                groups.groups.iter().map(Group::home).collect::<Vec<_>>(),
+                [Some(0), Some(1)],
+            );
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn sysfs_reader_rejects_incomplete_or_unconfirmed_caches() {
+            let sysfs = Sysfs::new();
+            // CPU 0 has a higher-level cache leaf without its sharing list.
+            sysfs.leaf(0, 8, "Data", 2, Some("0"));
+            sysfs.leaf(0, 1, "Unified", 3, None);
+            // CPU 1 claims CPU 2, which reports no cache.
+            sysfs.leaf(1, 0, "Unified", 3, Some("1-2"));
+            sysfs.write("cpu2/topology/core_cpus_list", "2");
+            // Differently formatted reports describe the same cache. The leaf index
+            // need not match, and a higher-level instruction cache has no effect.
+            sysfs.cpu(3, "3-4", "3");
+            sysfs.leaf(3, 8, "Instruction", 4, Some("3"));
+            // An equal level chooses the same leaf regardless of enumeration order.
+            sysfs.leaf(4, 9, "Unified", 3, Some("4"));
+            sysfs.leaf(4, 7, "Unified", 2, Some("4"));
+            sysfs.leaf(4, 2, "Unified", 3, Some("4,3"));
+            for (cpu, list) in [(5, ""), (6, "6-"), (7, "8")] {
+                sysfs.leaf(cpu, 0, "Unified", 3, Some(list));
+                sysfs.leaf(cpu, 1, "Data", 2, Some(&cpu.to_string()));
+            }
+            let topology = sysfs.read();
+            assert_eq!(topology.domains.len(), 1);
+            assert_eq!(topology.domains[0].within(&cpu_set([3, 4])).1, 2, "cache members");
+            for cpu in [0, 1, 2, 5, 6, 7] {
+                assert!(topology.domain_of(cpu).is_none(), "CPU {cpu}");
+            }
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn sysfs_single_cache_host_and_single_allowed_cache() {
+            let sysfs = Sysfs::new();
+            for cpu in 0..8 {
+                sysfs.cpu(cpu, "0-7", &cpu.to_string());
+            }
+            let allowed = cpu_set(0..8);
+            let build = |topology| {
+                Groups::build_in(
+                    Some((Box::leak(Box::new(topology)), allowed)),
+                    ThreadPoolBuilder::new(NZUsize!(8)),
+                    Capacity::Cores,
+                )
+                .unwrap()
+            };
+            let single_cache = build(sysfs.read());
+            assert_eq!(single_cache.pool().group_widths(), [8]);
+            assert!(single_cache.groups[0].home().is_none(), "single-cache home");
+
+            for cpu in 8..16 {
+                sysfs.cpu(cpu, "8-15", &cpu.to_string());
+            }
+            let one_allowed_cache = build(sysfs.read());
+            assert_eq!(one_allowed_cache.pool().group_widths(), [7, 1]);
+            assert!(one_allowed_cache.groups[0].home().is_none(), "initial home");
+        }
+
         /// Build a placement problem without creating threads or reading the host's CPU mask.
         fn allocation<'a>(
             topology: &'a Topology,
             allowed: &'a CpuSet,
             workers: usize,
         ) -> Allocation<'a> {
-            let width = Groups::group_width(topology, allowed).unwrap_or(workers);
+            let width = Groups::group_width(topology, allowed, Capacity::Cpus).unwrap_or(workers);
             Allocation {
                 topology,
                 allowed,
@@ -2424,26 +2783,184 @@ mod tests {
             );
         }
 
-        /// Four cores per cache, with both threads of each core discovered together.
-        fn smt_topology(caches: usize) -> Topology {
-            let lists: Vec<_> = (0..caches)
-                .flat_map(|cache| {
-                    [0, 4, 1, 5, 2, 6, 3, 7].map(|cpu| (cache * 8 + cpu, cache.to_string()))
+        /// Two threads per core, with both threads of each core discovered together.
+        fn smt_topology(caches: usize, cores_per_cache: usize) -> Topology {
+            let domains = (0..caches)
+                .map(|cache| {
+                    let offset = cache * cores_per_cache * 2;
+                    let cores: Vec<_> = (offset..offset + cores_per_cache)
+                        .map(|cpu| vec![cpu, cpu + cores_per_cache])
+                        .collect();
+                    let mut domain = Domain::new(cores.iter().flatten().copied().collect());
+                    domain.cores = cores;
+                    domain
                 })
                 .collect();
-            let mut topology = Topology::from_lists(&lists).unwrap();
-            for (cache, domain) in topology.domains.iter_mut().enumerate() {
-                domain.group_cores(|cpu| {
-                    let core = cache * 8 + cpu % 4;
-                    Some(format!("{core},{}", core + 4))
-                });
+            Topology::from_domains(domains).unwrap()
+        }
+
+        #[test]
+        fn cpu_lists_parse_ids_and_inclusive_ranges() {
+            let parsed = CpuSet::parse("4,0-2,1,9\n").unwrap();
+            assert_eq!(parsed.cpus().collect::<Vec<_>>(), [0, 1, 2, 4, 9]);
+            for list in ["", "1,", "2-1", "1-2-3", "-1", "+1", "1,,2", "1-999999"] {
+                assert!(CpuSet::parse(list).is_none(), "{list}");
             }
-            topology
+        }
+
+        #[test]
+        fn cache_and_core_reports_require_agreement() {
+            let caches = ["0-3", "3,0-2", "0-3", "0-3", "4-5", "4-5", "0-6", "7-8", "8", "9"];
+            let siblings = ["0-1", "1,0", "2-4", "2-4", "2-4", "4-5", "6", "7", "8", "9"];
+            let topology = Topology::from_reports(
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                &caches.map(CpuSet::parse),
+                &siblings.map(CpuSet::parse),
+            )
+            .unwrap();
+            assert_eq!(
+                topology.domains.iter().map(|domain| domain.cpus.as_ref()).collect::<Vec<_>>(),
+                [&[0, 1, 2, 3][..], &[4, 5][..], &[8][..], &[9][..]],
+            );
+            assert_eq!(topology.domains[0].cores_in(&cpu_set(0..4)), 3);
+            assert_eq!(topology.domains[1].cores_in(&cpu_set(4..6)), 2);
+            assert!(!topology.has_cores(&cpu_set([0, 1]), 2));
+            assert!(topology.has_cores(&cpu_set([1, 2]), 2));
+            assert!(topology.has_cores(&cpu_set([6, 7]), 2));
+        }
+
+        #[test]
+        fn reservations_count_floating_cores() {
+            let topology = smt_topology(2, 4);
+            let allowed = cpu_set(0..16);
+            for (workers, expect_remainder) in [(4, true), (5, false)] {
+                let (homes, floating) = topology.reservations(
+                    &allowed,
+                    [(4, Some(0)), (workers, None)],
+                    Capacity::Cores,
+                );
+                assert!(homes[0] == Some(cpu_set(0..8)));
+                assert!(homes[1].is_none());
+                assert!(floating == expect_remainder.then(|| cpu_set(8..16)));
+            }
+        }
+
+        #[test]
+        fn disputed_siblings_preserve_discovery_order_and_independent_cores() {
+            let caches = ["0-3", "0-3", "0-3", "0-3", "4", "5"];
+            let siblings = ["0-1", "1", "2-3", "3,2", "4", "5"];
+            let topology = Topology::from_reports(
+                &[5, 3, 0, 1, 2, 4],
+                &caches.map(CpuSet::parse),
+                &siblings.map(CpuSet::parse),
+            )
+            .unwrap();
+            assert_eq!(topology.domains[1].cpus.as_ref(), [3, 0, 1, 2]);
+            assert_eq!(topology.domains[1].cores, [vec![3, 2], vec![0], vec![1]]);
+            assert!(topology.has_cores(&cpu_set([0, 1]), 2), "disputed siblings");
+            assert!(!topology.has_cores(&cpu_set([2, 3]), 2), "agreed siblings");
+        }
+
+        #[test]
+        fn independent_pools_also_partition_every_hardware_thread() {
+            let topology = smt_topology(4, 8);
+            let allowed = cpu_set(0..64);
+            let layout = Groups::layout(&topology, &allowed, 64, Capacity::Cores);
+            let partition = layout.partition.unwrap();
+            assert!(matches!(layout.capacity, Capacity::Cpus), "logical exact partition");
+            assert_eq!(partition.width, 16);
+            for (index, &(home, cpus)) in partition.homes.iter().enumerate() {
+                assert_eq!(usize::from(home), index);
+                assert_eq!(
+                    cpus.cpus().collect::<Vec<_>>(),
+                    (index * 16..(index + 1) * 16).collect::<Vec<_>>(),
+                );
+            }
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore = "allocator matrix is covered by nextest")]
+        fn coordinated_shares_match_main_on_smt_and_non_smt() {
+            let widths = [[16, 16], [38, 20], [40, 24], [20, 10], [8, 8], [24, 8]];
+            // Exact logical CPU masks recorded from the allocator on main.
+            let cases = [
+                ((2, 1), [
+                    (0, 0),
+                    (0, 0),
+                    (0, 0),
+                    (0, 0),
+                    (0x0000_0000_0000_00ff, 0x0000_0000_0000_ff00),
+                    (0, 0),
+                ]),
+                ((2, 2), [
+                    (0x0000_0000_0000_ffff, 0x0000_0000_ffff_0000),
+                    (0, 0),
+                    (0, 0),
+                    (0x0000_0000_0aa0_ffff, 0x0000_0000_f55f_0000),
+                    (0x0000_0000_0000_ffff, 0x0000_0000_ffff_0000),
+                    (0x0000_0000_aaaa_ffff, 0x0000_0000_5555_0000),
+                ]),
+                ((4, 1), [
+                    (0x0000_0000_0000_ffff, 0x0000_0000_ffff_0000),
+                    (0, 0),
+                    (0, 0),
+                    (0x0000_0000_cf00_ffff, 0x0000_0000_30ff_0000),
+                    (0x0000_0000_0000_00ff, 0x0000_0000_0000_ff00),
+                    (0x0000_0000_00ff_ffff, 0x0000_0000_ff00_0000),
+                ]),
+                ((4, 2), [
+                    (0x0000_0000_0000_ffff, 0x0000_0000_ffff_0000),
+                    (0x0ff5_0000_ffff_ffff, 0xf00a_ffff_0000_0000),
+                    (0x5555_0000_ffff_ffff, 0xaaaa_ffff_0000_0000),
+                    (0x0000_ffff_0000_ffff, 0x0000_0000_ffff_0000),
+                    (0x0000_0000_0000_ffff, 0x0000_0000_ffff_0000),
+                    (0x0000_ffff_0000_ffff, 0x0000_0000_ffff_0000),
+                ]),
+            ];
+            for ((caches, threads), expected) in cases {
+                let cache_width = 8 * threads;
+                let topology = Topology::from_domains(
+                    (0..caches)
+                        .map(|cache| {
+                            let start = cache * cache_width;
+                            let mut domain = Domain::new((start..start + cache_width).collect());
+                            domain.group_cores(|cpu| cpu / threads);
+                            domain
+                        })
+                        .collect(),
+                ).unwrap();
+                let allowed = cpu_set(0..caches * cache_width);
+                for (widths, (a, b)) in widths.into_iter().zip(expected) {
+                    let mut plans = widths.map(|workers| {
+                        let layout = Groups::layout(&topology, &allowed, workers, Capacity::Cpus);
+                        let mut plan = allocation(&topology, &allowed, workers);
+                        if let Some(partition) = layout.partition {
+                            plan.groups = partition.homes.iter()
+                                .map(|&(home, _)| (partition.width, Some(home)))
+                                .collect();
+                        } else {
+                            assert_eq!(
+                                layout.width.unwrap_or(workers).min(workers),
+                                plan.groups[0].0,
+                            );
+                        }
+                        plan
+                    });
+                    Allocation::split(&mut plans);
+                    let actual = plans.map(|plan| plan.share.map_or(0, |mask| {
+                        mask.cpus().fold(0u64, |bits, cpu| bits | (1 << cpu))
+                    }));
+                    assert_eq!(
+                        actual, [a, b],
+                        "{caches} caches, {threads} threads per core, {widths:?}",
+                    );
+                }
+            }
         }
 
         #[test]
         fn split_spreads_workers_across_cores() {
-            let topology = smt_topology(1);
+            let topology = smt_topology(1, 4);
             let full = cpu_set(0..8);
             let restricted = cpu_set([0, 1, 2, 3, 7]);
 
@@ -2481,7 +2998,7 @@ mod tests {
 
         #[test]
         fn split_spreads_workers_with_different_creator_masks() {
-            let topology = smt_topology(1);
+            let topology = smt_topology(1, 4);
             let a = cpu_set([0, 1, 2, 6]);
             let b = cpu_set([0, 2, 3, 7]);
             let mut plans = [allocation(&topology, &a, 2), allocation(&topology, &b, 2)];
@@ -2498,7 +3015,7 @@ mod tests {
 
         #[test]
         fn split_prefers_a_spare_both_creators_can_use() {
-            let topology = smt_topology(1);
+            let topology = smt_topology(1, 4);
             let a = cpu_set([0, 1, 2, 3, 7]);
             let b = cpu_set([0, 1, 2, 3, 4, 7]);
             let mut plans = [allocation(&topology, &a, 3), allocation(&topology, &b, 3)];
@@ -2516,7 +3033,7 @@ mod tests {
 
         #[test]
         fn split_uses_the_allowed_thread_of_each_core() {
-            let topology = smt_topology(1);
+            let topology = smt_topology(1, 4);
             let allowed = cpu_set([0, 4, 5, 6, 7]);
             let mut plans = [3, 2].map(|n| allocation(&topology, &allowed, n));
 
@@ -2528,7 +3045,7 @@ mod tests {
 
         #[test]
         fn split_keeps_spare_threads_with_their_cores() {
-            let topology = smt_topology(1);
+            let topology = smt_topology(1, 4);
             let allowed = cpu_set(0..8);
             let mut plans = [2, 2].map(|n| allocation(&topology, &allowed, n));
             Allocation::split(&mut plans);
@@ -2538,20 +3055,16 @@ mod tests {
 
         #[test]
         fn split_spreads_homes_and_remainders_across_cores() {
-            let topology = smt_topology(2);
-            let allowed = cpu_set(0..16);
-            let mut plans = [11, 2].map(|n| allocation(&topology, &allowed, n));
+            let topology = smt_topology(2, 8);
+            let allowed = cpu_set(0..32);
+            let mut plans = [23, 2].map(|n| allocation(&topology, &allowed, n));
             plans[1].groups[0].1 = Some(1);
 
-            // B needs two cores in its home. A fills cache 0 and needs three more
-            // CPUs in cache 1, so the pools only need to share one core.
-            //
-            //               cache 0     cache 1
-            //   thread 0     AAAA        BBAA
-            //   thread 1     AAAA        ABAA
+            // A fills cache 0 and needs seven CPUs in cache 1, where B has a
+            // two-core home. Only one of B's cores has to be shared.
             Allocation::split(&mut plans);
-            assert_share(&plans[0], (0..8).chain([10, 11, 12, 14, 15]));
-            assert_share(&plans[1], [8, 9, 13]);
+            assert_share(&plans[0], (0..16).chain(18..25).chain(26..32));
+            assert_share(&plans[1], [16, 17, 25]);
         }
 
         #[test]
@@ -2666,6 +3179,7 @@ mod tests {
 
         /// Compare every three-worker mask combination with all six assignments.
         #[test]
+        #[cfg_attr(miri, ignore = "exhaustive combinatorial check")]
         fn cpu_matching_finds_every_feasible_split() {
             let permutations = [
                 [0, 1, 2],
@@ -2711,7 +3225,7 @@ mod tests {
             let lists: Vec<_> = (0..16).map(|cpu| (cpu, (cpu / 8).to_string())).collect();
             let topology = Topology::from_lists(&lists).unwrap();
             let (homes, floating) =
-                topology.reservations(&cpu_set(0..16), [(7, Some(0)), (1, None)]);
+                topology.reservations(&cpu_set(0..16), [(7, Some(0)), (1, None)], Capacity::Cores);
             assert_eq!(
                 homes[0].unwrap().cpus().collect::<Vec<_>>(),
                 (0..8).collect::<Vec<_>>()
@@ -2732,7 +3246,7 @@ mod tests {
             let groups = (0..8)
                 .map(|home| (7, Some(home)))
                 .chain([(7, None), (1, None)]);
-            let (homes, floating) = topology.reservations(&cpu_set(0..64), groups);
+            let (homes, floating) = topology.reservations(&cpu_set(0..64), groups, Capacity::Cores);
             assert!(floating.is_none());
             for (home, mask) in homes[..8].iter().enumerate() {
                 let mask = mask.unwrap();
@@ -2753,7 +3267,11 @@ mod tests {
             // A home narrower than its group keeps its domain's allowed CPUs, and floating workers
             // get the rest.
             let allowed = cpu_set([0, 2, 3, 5, 7, 9, 11]);
-            let (homes, floating) = topology.reservations(&allowed, [(5, Some(0)), (2, None)]);
+            let (homes, floating) = topology.reservations(
+                &allowed,
+                [(5, Some(0)), (2, None)],
+                Capacity::Cores,
+            );
             assert_eq!(homes[0].unwrap().cpus().collect::<Vec<_>>(), vec![0, 2, 3]);
             assert_eq!(
                 floating.unwrap().cpus().collect::<Vec<_>>(),
@@ -2762,7 +3280,7 @@ mod tests {
 
             // Floating workers get no mask when the home reserves every allowed CPU.
             let (homes, floating) =
-                topology.reservations(&cpu_set(0..4), [(3, Some(0)), (3, None)]);
+                topology.reservations(&cpu_set(0..4), [(3, Some(0)), (3, None)], Capacity::Cores);
             assert_eq!(homes[0].unwrap().cpus().count(), 4);
             assert!(floating.is_none());
         }
@@ -2774,17 +3292,25 @@ mod tests {
             let lists: Vec<_> = (0..8).map(|cpu| (cpu, (cpu / 4).to_string())).collect();
             let topology = Topology::from_lists(&lists).unwrap();
             let allowed = cpu_set(0..8);
-            let (_, floating) = topology.reservations(&allowed, [(3, Some(0)), (4, None)]);
+            let (_, floating) = topology.reservations(
+                &allowed,
+                [(3, Some(0)), (4, None)],
+                Capacity::Cores,
+            );
             assert_eq!(
                 floating.unwrap().cpus().collect::<Vec<_>>(),
                 (4..8).collect::<Vec<_>>()
             );
-            let (_, floating) = topology.reservations(&allowed, [(3, Some(0)), (5, None)]);
+            let (_, floating) = topology.reservations(
+                &allowed,
+                [(3, Some(0)), (5, None)],
+                Capacity::Cores,
+            );
             assert!(floating.is_none());
         }
 
-        /// The group width follows the domain with the most allowed CPUs, minus one worker from
-        /// six allowed CPUs up, and is unavailable when no domain allows two CPUs.
+        /// The group width follows the domain with the most allowed cores, minus one worker from
+        /// six allowed cores up, and is unavailable when no domain allows two cores.
         #[test]
         fn group_width_leaves_slack_in_wide_domains() {
             // Domains of 8, 6, 5, and 1 CPUs.
@@ -2806,7 +3332,7 @@ mod tests {
                 cpu_set(14..20),
                 cpu_set([0, 8, 14, 19]),
             ]
-            .map(|allowed| Groups::group_width(&topology, &allowed));
+            .map(|allowed| Groups::group_width(&topology, &allowed, Capacity::Cores));
             assert_eq!(widths, [Some(7), Some(5), Some(5), None]);
         }
 
@@ -2841,7 +3367,7 @@ mod tests {
             // Two allowed CPUs in each of domains 0 to 2 and none in domain 3.
             let mut allowed = [14, 0, 9, 3, 5, 12];
             let partition = topology
-                .partition(&cpu_set(allowed), allowed.len())
+                .partition(&cpu_set(allowed), allowed.len(), Capacity::Cores)
                 .unwrap();
             assert_eq!(partition.width, 2);
             let homes: Vec<u16> = partition.homes.iter().map(|&(home, _)| home).collect();
@@ -2893,10 +3419,23 @@ mod tests {
             for (allowed, parallelism, case) in cases {
                 let allowed = cpu_set(allowed.iter().copied());
                 assert!(
-                    topology.partition(&allowed, parallelism).is_none(),
+                    topology.partition(&allowed, parallelism, Capacity::Cores).is_none(),
                     "the partition must reject {case}"
                 );
             }
+        }
+
+        /// Builds a pool with a fixture topology and the calling thread's real affinity.
+        fn build_on_host(
+            topology: Option<&'static Topology>,
+            builder: ThreadPoolBuilder,
+            capacity: Capacity,
+        ) -> Result<Groups, ThreadPoolBuildError> {
+            Groups::build_in(
+                topology.and_then(|topology| Some((topology, thread_affinity()?))),
+                builder,
+                capacity,
+            )
         }
 
         /// A leaked two-domain topology that splits up to eight of the calling thread's allowed
@@ -2924,6 +3463,7 @@ mod tests {
         /// Threads are split into groups no wider than a domain, in order, with the remainder
         /// in the last group.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn build_splits_threads_by_domain_width() {
             let Some((topology, a, _)) = split_topology() else {
                 return;
@@ -2934,9 +3474,9 @@ mod tests {
             } else {
                 a.len()
             };
-            let groups = Groups::build_in(
+            let groups = build_on_host(
                 Some(topology),
-                ThreadPoolBuilder::new(NZUsize!(2 * width + 1)),
+                ThreadPoolBuilder::new(NZUsize!(2 * width + 1)), Capacity::Cores,
             )
             .unwrap();
             let widths: Vec<usize> = groups.groups().iter().map(Group::width).collect();
@@ -2972,12 +3512,11 @@ mod tests {
             topology: &'static Topology,
             workers: usize,
         ) -> Arc<Groups> {
-            let groups = Arc::new(
-                Groups::build_in(Some(topology), ThreadPoolBuilder::new(NZUsize!(workers)))
-                    .unwrap(),
-            );
-            pools.register(&groups);
-            groups
+            let affinity = Some((topology, thread_affinity().unwrap()));
+            pools
+                .build_in(affinity, ThreadPoolBuilder::new(NZUsize!(workers)))
+                .unwrap()
+                .groups
         }
 
         fn assert_masks(pool: &Groups, expected: &[usize]) {
@@ -2986,8 +3525,80 @@ mod tests {
             }
         }
 
+        /// Models two LLCs of one core with two threads each.
+        fn two_smt_cores(cpus: &[usize]) -> &'static Topology {
+            let domains = cpus.as_chunks::<2>().0.iter().map(|cpus| {
+                let mut domain = Domain::new(cpus.to_vec());
+                domain.cores.push(cpus.to_vec());
+                domain
+            });
+            Box::leak(Box::new(Topology::from_domains(domains.collect()).unwrap()))
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn coordinated_workers_accept_a_one_core_share() {
+            with_pools(|pools, cpus| {
+                let cpus = &cpus[..4];
+                restrict_to(cpus);
+                let topology = two_smt_cores(cpus);
+                let first = build_pool(&pools, topology, 2);
+                drop(first.local_in(0).expect("a cache with two logical CPUs fits"));
+                restrict_to(&cpus[2..]);
+                let second = build_pool(&pools, topology, 2);
+                assert!(
+                    first.homing.lock().share == Some(cpu_set(cpus[..2].iter().copied())),
+                    "assigned share",
+                );
+                assert_masks(&first, &cpus[..2]);
+                assert_masks(&second, &cpus[2..]);
+            });
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn coordinated_recovery_keeps_a_home_that_fits_its_cpu_share() {
+            with_pools(|pools, cpus| {
+                let cpus = &cpus[..4];
+                restrict_to(cpus);
+                let topology = two_smt_cores(cpus);
+                let blocker = build_pool(&pools, topology, 3);
+                let first = build_pool(&pools, topology, 2);
+                drop(first.local_in(0).expect("overloaded pool can take a temporary home"));
+                assert_eq!(first.homing.lock().temporary.as_deref(), Some(&[0][..]));
+
+                restrict_to(&cpus[2..]);
+                let second = build_pool(&pools, topology, 2);
+                drop(blocker);
+                assert!(first.homing.lock().temporary.is_none(), "split recovered");
+                assert_eq!(first.groups[0].home(), Some(0), "home fits its share");
+                assert_masks(&first, &cpus[..2]);
+                assert_masks(&second, &cpus[2..]);
+            });
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn independent_exact_cpu_homes_accept_both_threads_of_one_core() {
+            with_pools(|_, cpus| {
+                let cpus = &cpus[..4];
+                restrict_to(cpus);
+                let topology = two_smt_cores(cpus);
+                let groups = build_on_host(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(4)),
+                    Capacity::Cores,
+                )
+                .unwrap();
+                assert_eq!(groups.pool().group_widths(), [2, 2]);
+                let masks = groups.pool().broadcast(|_| allowed_cpus());
+                assert_eq!(masks, [&cpus[..2], &cpus[..2], &cpus[2..], &cpus[2..]]);
+            });
+        }
+
         /// A borrowed worker must not displace either of two pools that fill the host.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_exclude_the_borrowed_thread() {
             with_pools(|pools, cpus| {
                 if topology().is_none() {
@@ -3022,6 +3633,7 @@ mod tests {
 
         /// The first pool can acquire a home before the second pool exists.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_preserve_an_existing_home() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3044,6 +3656,7 @@ mod tests {
 
         /// A home fixes the cache, but a new pool may need specific CPUs in it.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_share_a_home_with_a_restricted_builder() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(4.min(cpus.len() - 1));
@@ -3078,6 +3691,7 @@ mod tests {
 
         /// A single cache needs no homes, but its CPUs can still be split between pools.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_share_a_single_cache() {
             with_pools(|pools, cpus| {
                 let topology = cache_layout(cpus, &[]);
@@ -3100,6 +3714,7 @@ mod tests {
 
         /// An unhomed pool regains the CPUs its start handler chose when a split ends.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_restore_start_handler_masks() {
             with_pools(|pools, cpus| {
                 if topology().is_none() {
@@ -3126,6 +3741,7 @@ mod tests {
 
         /// Startup restrictions can leave a worker unable to use its preferred CPUs.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn restricted_workers_stay_in_their_pool() {
             with_pools(|pools, cpus| {
                 let cpus = &cpus[..4];
@@ -3147,7 +3763,8 @@ mod tests {
                         _ => {}
                     }
                 });
-                let first = Arc::new(Groups::build_in(Some(topology), builder).unwrap());
+                let first =
+                    Arc::new(build_on_host(Some(topology), builder, Capacity::Cpus).unwrap());
                 pools.register(&first);
 
                 // Give B the only CPU in the second cache that worker 2 can use.
@@ -3172,6 +3789,7 @@ mod tests {
 
         /// A pool with only one CPU per cache still needs a share.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_respect_scattered_cpus() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3192,6 +3810,7 @@ mod tests {
 
         /// A job keeps its pool registered even when it needs no placement lease.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_retain_an_offloaded_job_without_a_home() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3227,6 +3846,7 @@ mod tests {
 
         /// A start handler can service its own pool's broadcasts during a foreign install.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_replay_the_split_after_the_start_handler() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3248,7 +3868,8 @@ mod tests {
                             ready.send(released).unwrap();
                         }
                     });
-                let first = Arc::new(Groups::build_in(Some(topology), builder).unwrap());
+                let first =
+                    Arc::new(build_on_host(Some(topology), builder, Capacity::Cpus).unwrap());
                 pools.register(&first);
                 wait.recv_timeout(Duration::from_secs(10)).unwrap();
 
@@ -3266,6 +3887,7 @@ mod tests {
 
         /// CPUs without a cache ID remain usable by workers with no home.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_use_cpus_missing_from_the_cache_snapshot() {
             with_pools(|pools, cpus| {
                 // Only the first three CPUs appear in the snapshot.
@@ -3279,6 +3901,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_retry_after_overflow() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3322,6 +3945,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_keep_their_split_during_overflow() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3346,6 +3970,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_recover_when_an_original_pool_leaves() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3375,6 +4000,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_recover_from_startup_overflow() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3408,6 +4034,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_without_a_split_can_still_take_homes() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3426,6 +4053,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_reclaim_spares_during_overflow() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3452,6 +4080,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_skip_unchanged_shares() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3477,6 +4106,7 @@ mod tests {
 
         /// Workers can use the rest of their cache until a later pool needs those CPUs.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pools_share_spare_cpus_with_callers() {
             with_pools(|pools, cpus| {
                 let (a, b) = cpus.split_at(cpus.len() / 2);
@@ -3514,6 +4144,7 @@ mod tests {
 
         /// A home can cover an extra CPU needed by its pool's floating worker.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn floating_workers_stay_in_their_pool() {
             with_pools(|pools, cpus| {
                 // Six CPUs in the first cache give a group of five and one floating worker.
@@ -3531,12 +4162,13 @@ mod tests {
                     // Model a wider creator on smaller hosts. The workers still inherit
                     // only real CPUs, so every affinity request is checked by Linux.
                     let allowed = cpu_set(cache.iter().chain(b).copied());
-                    let width = Groups::group_width(topology, &allowed).unwrap();
+                    let width = Groups::group_width(topology, &allowed, Capacity::Cpus).unwrap();
                     let mut first = synthetic(&[width, 6 - width]);
                     let groups = Arc::get_mut(&mut first).unwrap();
                     groups.affinity = Some((topology, allowed));
+                    groups.capacity = Capacity::Cpus;
                     groups.can_home = true;
-                    groups.pool().broadcast(|_| start_mask(None));
+                    groups.pool().broadcast(|_| start_mask(topology, Capacity::Cpus, None));
                     pools.register(&first);
                     first
                 };
@@ -3556,6 +4188,7 @@ mod tests {
         /// Group widths account for the building thread's allowed CPUs. If no domain has two
         /// allowed CPUs, the pool has one unhomed group.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn build_sizes_groups_by_allowed_cpus() {
             let cpus = allowed_cpus();
             if cpus.len() < 4 {
@@ -3575,10 +4208,18 @@ mod tests {
             let inherited = thread_affinity().expect("affinity mask must be readable");
             restrict_to(&cpus[..2]);
             let narrowed =
-                Groups::build_in(Some(topology), ThreadPoolBuilder::new(NZUsize!(5))).unwrap();
+                build_on_host(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(5)),
+                    Capacity::Cores,
+                ).unwrap();
             restrict_to(&[cpus[0], cpus[3]]);
             let scattered =
-                Groups::build_in(Some(topology), ThreadPoolBuilder::new(NZUsize!(5))).unwrap();
+                build_on_host(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(5)),
+                    Capacity::Cores,
+                ).unwrap();
             assert!(set_thread_affinity(&inherited), "the mask must be restored");
 
             // The first build sizes groups of two, and the second gets one unhomed group.
@@ -3592,6 +4233,7 @@ mod tests {
 
         /// Fixed homes require an exact partition of the workers the registry can create.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn fixed_homes_use_effective_worker_count() {
             // Exercise exact partitions and requests that can be capped by the registry.
             let allowed = allowed_cpus();
@@ -3618,7 +4260,11 @@ mod tests {
                 let inherited = thread_affinity().expect("affinity mask must be readable");
                 restrict_to(cpus);
                 let built =
-                    Groups::build_in(Some(topology), ThreadPoolBuilder::new(NZUsize!(requested)));
+                    build_on_host(
+                        Some(topology),
+                        ThreadPoolBuilder::new(NZUsize!(requested)),
+                        Capacity::Cores,
+                    );
                 assert!(set_thread_affinity(&inherited), "the mask must be restored");
                 let groups = Arc::new(built.unwrap());
 
@@ -3650,6 +4296,7 @@ mod tests {
         /// worker per CPU, each group is homed permanently in its own domain, and its workers run
         /// within that domain's CPUs.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn partition_homes_groups_at_build() {
             let Some((topology, a, b)) = split_topology() else {
                 return;
@@ -3658,9 +4305,9 @@ mod tests {
             // Build with exactly the split CPUs allowed and one worker per CPU.
             let inherited = thread_affinity().expect("affinity mask must be readable");
             restrict_to(&[a.as_slice(), b.as_slice()].concat());
-            let groups = Groups::build_in(
+            let groups = build_on_host(
                 Some(topology),
-                ThreadPoolBuilder::new(NZUsize!(a.len() + b.len())),
+                ThreadPoolBuilder::new(NZUsize!(a.len() + b.len())), Capacity::Cores,
             )
             .unwrap();
             assert!(set_thread_affinity(&inherited), "the mask must be restored");
@@ -3681,6 +4328,7 @@ mod tests {
         /// Once a group takes its first home, its workers request that domain's CPUs and the
         /// floating worker requests the rest. A later caller from another domain changes neither.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn floating_workers_exclude_established_homes() {
             let Some((topology, a, b)) = split_topology() else {
                 return;
@@ -3688,7 +4336,11 @@ mod tests {
             let inherited = allowed_cpus();
             let width = a.len();
             let groups = Arc::new(
-                Groups::build_in(Some(topology), ThreadPoolBuilder::new(NZUsize!(width + 1)))
+                build_on_host(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(width + 1)),
+                    Capacity::Cores,
+                )
                     .unwrap(),
             );
             assert_eq!(groups.pool().group_widths(), vec![width, 1]);
@@ -3720,6 +4372,7 @@ mod tests {
         /// Regression test for https://github.com/commonwarexyz/monorepo/pull/6549.
         /// Linux can accept a home but leave every worker on the same CPU.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn pr_6549_regression() {
             // Model two CPUs that went offline after startup. IDs beyond the host's
             // possible CPUs let Linux trim the real requests without changing the host.
@@ -3736,6 +4389,11 @@ mod tests {
                 let pool = ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap();
                 let inherited = cpu_set(cpus.iter().copied().chain([x, y]));
                 let home = cpu_set([cpus[0], x]);
+                let mut domain = Domain::new(cpus.to_vec());
+                domain.cores.push(cpus[..2].to_vec());
+                domain.cores.extend(cpus[2..].iter().map(|&cpu| vec![cpu]));
+                let smt = Topology::from_domains(vec![domain]).unwrap();
+                let topology = cache_layout(cpus, &[]);
                 pool.broadcast(|_| {
                     // The write succeeds even though the group loses its second CPU.
                     MASK.set(WorkerMask::Ready(Some(inherited)));
@@ -3744,17 +4402,28 @@ mod tests {
 
                     // A second usable CPU in the share keeps both workers in the pool.
                     let share = cpu_set([cpus[0], cpus[1], x, y]);
-                    apply_mask(Some(home), 2, Some(share));
+                    apply_mask(topology, Capacity::Cpus, Some(home), 2, Some(share));
                     assert_eq!(allowed_cpus(), cpus[..2]);
 
                     // If Linux trims the share too, restore the worker's startup mask.
                     let narrow = cpu_set([cpus[0], x, y]);
-                    apply_mask(Some(home), 2, Some(narrow));
+                    apply_mask(topology, Capacity::Cpus, Some(home), 2, Some(narrow));
                     assert_eq!(allowed_cpus(), cpus);
 
                     // Linux rejects a home with no online CPUs. The share still works.
-                    apply_mask(Some(cpu_set([x, y])), 2, Some(share));
+                    apply_mask(topology, Capacity::Cpus, Some(cpu_set([x, y])), 2, Some(share));
                     assert_eq!(allowed_cpus(), cpus[..2]);
+
+                    // Two eligible siblings need another core even when both survive the write.
+                    let share = cpu_set(cpus[..3].iter().copied());
+                    let siblings = cpu_set(cpus[..2].iter().copied());
+                    apply_mask(&smt, Capacity::Cores, Some(siblings), 2, Some(share));
+                    assert_eq!(allowed_cpus(), cpus[..3]);
+                    let partial = cpu_set([cpus[0], cpus[1], x]);
+                    assert!(set_thread_affinity(&partial));
+                    assert_eq!(allowed_cpus(), cpus[..2]);
+                    apply_mask(&smt, Capacity::Cores, Some(partial), 2, Some(share));
+                    assert_eq!(allowed_cpus(), cpus[..3]);
                 });
             });
         }
@@ -3762,20 +4431,25 @@ mod tests {
         /// A worker applies a usable mask request within its inherited mask and falls back to the
         /// inherited mask when a request leaves it no CPU.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn unusable_mask_restores_inherited_mask() {
             let Some((topology, _, b)) = split_topology() else {
                 return;
             };
             let groups =
-                Groups::build_in(Some(topology), ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+                build_on_host(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(2)),
+                    Capacity::Cores,
+                ).unwrap();
             let requested = cpu_set(b.iter().copied());
 
             // On a worker, request a narrowing mask and then an empty one.
             let (inherited, narrowed, restored) = groups.pool().install(|| {
                 let inherited = allowed_cpus();
-                apply_mask(Some(requested), 2, None);
+                apply_mask(topology, Capacity::Cpus, Some(requested), 2, None);
                 let narrowed = allowed_cpus();
-                apply_mask(Some(CpuSet::empty()), 1, None);
+                apply_mask(topology, Capacity::Cpus, Some(CpuSet::empty()), 1, None);
                 (inherited, narrowed, allowed_cpus())
             });
             assert_eq!(narrowed, b);
@@ -3785,6 +4459,7 @@ mod tests {
         /// A strategy with one group confines its workers to the group's first home. A later
         /// caller from another domain neither rehomes the group nor moves its workers.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn single_group_keeps_first_home_mask() {
             let Some((topology, a, b)) = split_topology() else {
                 return;
@@ -3792,7 +4467,11 @@ mod tests {
 
             // A call from domain b homes the single group there.
             let groups = Arc::new(
-                Groups::build_in(Some(topology), ThreadPoolBuilder::new(NZUsize!(a.len())))
+                build_on_host(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(a.len())),
+                    Capacity::Cores,
+                )
                     .unwrap(),
             );
             let domain_b = topology.domain_of(b[0]).unwrap();
@@ -3830,6 +4509,7 @@ mod tests {
         /// A domain with fewer allowed CPUs than a full group has workers takes no home and moves
         /// no worker, while a domain with enough allowed CPUs takes one.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn narrow_domain_takes_no_home() {
             let cpus = allowed_cpus();
             for narrow_width in [1, 2] {
@@ -3850,9 +4530,9 @@ mod tests {
                 // Pools of one full group, and of one full group plus a narrower remainder.
                 for parallelism in [wide.len(), wide.len() + 1] {
                     let groups = Arc::new(
-                        Groups::build_in(
+                        build_on_host(
                             Some(topology),
-                            ThreadPoolBuilder::new(NZUsize!(parallelism)),
+                            ThreadPoolBuilder::new(NZUsize!(parallelism)), Capacity::Cores,
                         )
                         .unwrap(),
                     );
@@ -3881,6 +4561,30 @@ mod tests {
             }
         }
 
+        #[test]
+        fn lazy_homing_requires_a_core_per_worker_within_the_share() {
+            let mut narrow = Domain::new(vec![0, 1]);
+            narrow.cores = vec![vec![0, 1]];
+            let mut wide = Domain::new(vec![2, 3, 4]);
+            wide.cores = vec![vec![2, 3], vec![4]];
+            let topology = Box::leak(Box::new(Topology::from_domains(vec![narrow, wide]).unwrap()));
+            let mut groups = synthetic(&[2]);
+            // Supply the creator mask directly. The synthetic workers have no affinity
+            // start handler, so mask requests cannot write a host affinity mask.
+            let unshared = Arc::get_mut(&mut groups).unwrap();
+            unshared.affinity = Some((topology, cpu_set(0..5)));
+            unshared.can_home = true;
+            assert!(groups.local_in(0).is_none(), "one creator core");
+
+            groups.homing.lock().share = Some(cpu_set([2, 3]));
+            assert!(groups.local_in(1).is_none(), "one core in the share");
+            assert!(groups.groups[0].home().is_none(), "ineligible home");
+
+            groups.homing.lock().share = Some(cpu_set([2, 3, 4]));
+            assert!(groups.local_in(1).is_some(), "two cores in the share");
+            assert_eq!(groups.groups[0].home(), Some(1));
+        }
+
         /// Groups homed in domain `b`, their homing lease, and the CPUs of domains `a` and `b`.
         type Homed = (Arc<Groups>, Lease, Vec<usize>, Vec<usize>);
 
@@ -3888,7 +4592,11 @@ mod tests {
         fn homed() -> Option<Homed> {
             let (topology, a, b) = split_topology()?;
             let groups = Arc::new(
-                Groups::build_in(Some(topology), ThreadPoolBuilder::new(NZUsize!(a.len())))
+                build_on_host(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(a.len())),
+                    Capacity::Cores,
+                )
                     .unwrap(),
             );
             Groups::fake_domain(topology.domain_of(b[0]));
@@ -3900,6 +4608,7 @@ mod tests {
         /// A thread that is not a worker of any `ThreadPool` is restricted to the group's home
         /// domain. Dropping the guard restores its original mask.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn nudge_moves_caller_home_temporarily() {
             let Some((groups, lease, a, b)) = homed() else {
                 return;
@@ -3917,6 +4626,7 @@ mod tests {
         /// A caller already in the home domain, a caller whose mask excludes the home, and a call
         /// on a group without a home all leave the caller's mask unchanged.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn nudge_leaves_caller_in_place() {
             let Some((groups, lease, a, b)) = homed() else {
                 return;
@@ -3941,7 +4651,11 @@ mod tests {
 
             // A group without a home leaves the caller in place.
             let unhomed =
-                Groups::build_in(Some(topology), ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+                build_on_host(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(2)),
+                    Capacity::Cores,
+                ).unwrap();
             Groups::fake_domain(topology.domain_of(a[0]));
             assert!(unhomed.nudge(0).is_none());
             Groups::fake_domain(None);
@@ -3950,11 +4664,13 @@ mod tests {
 
         /// Workers of another `ThreadPool` keep their masks because that pool owns their placement.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn nudge_leaves_foreign_workers_in_place() {
             let Some((groups, lease, a, _)) = homed() else {
                 return;
             };
-            let other = Groups::build_in(None, ThreadPoolBuilder::new(NZUsize!(1))).unwrap();
+            let other =
+                build_on_host(None, ThreadPoolBuilder::new(NZUsize!(1)), Capacity::Cores).unwrap();
             let group = lease.group();
             let caller = Arc::clone(&groups);
             let (moved, before, after) = other.pool().install(move || {
@@ -3990,6 +4706,7 @@ mod tests {
         /// restores the caller's mask. A sort from outside the pool is placed on one group, and
         /// the first call at a call site runs in parallel.
         #[test]
+        #[cfg_attr(miri, ignore)]
         fn local_panic_restores_caller_mask() {
             let Some((groups, lease, a, b)) = homed() else {
                 return;
