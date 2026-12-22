@@ -21,8 +21,8 @@
 //! The Bitmap-Run thresholds form a hysteresis band around the ~2048-run break-even
 //! point so small fluctuations do not cause variant thrashing while mutating.
 //!
-//! Combining two containers builds a new one instead. Up to 4096 values become an Array, and a
-//! larger result only becomes a Run if that takes less memory than a Bitmap.
+//! Set operations store up to 4096 values in an Array. When merging runs, keep a Bitmap if
+//! the prefix that outgrows the Array is already fragmented or the runs would take as much space.
 //!
 //! Serialization uses a canonical wire form chosen by encoded size with a deterministic
 //! tie-breaker `Array > Run > Bitmap`. Canonical selection uses metadata and closed-form
@@ -244,20 +244,26 @@ impl Container {
     /// Returns the container and the number of values in it.
     fn from_runs(mut runs: impl Iterator<Item = (u16, u16)>, limit: u64) -> (Self, u64) {
         let mut joined: Vec<(u16, u16)> = Vec::new();
-        let mut remaining = limit;
-        while remaining > 0
+        let mut count = 0;
+        let mut prefer_bitmap = false;
+        while count < limit
             && let Some((start, end)) = runs.next()
         {
-            let len = (u64::from(end - start) + 1).min(remaining);
+            let len = (u64::from(end - start) + 1).min(limit - count);
             let end = start + (len - 1) as u16;
-            remaining -= len;
             match joined.last_mut() {
                 Some((_, last)) if *last + 1 == start => *last = end,
-                _ => joined.push((start, end)),
+                _ => {
+                    joined.push((start, end));
+                    // Sorted inserts keep a Bitmap if the first 4097 values span this many runs.
+                    if joined.len() == BITMAP_TO_RUN_THRESHOLD {
+                        prefer_bitmap = count <= array::MAX_CARDINALITY as u64;
+                    }
+                }
             }
+            count += len;
         }
 
-        let count = limit - remaining;
         let joined = Run { runs: joined };
         let result = if count <= array::MAX_CARDINALITY as u64 {
             let mut values = Vec::with_capacity(count as usize);
@@ -265,22 +271,16 @@ impl Container {
                 values.extend(start..=end);
             }
             Self::Array(Array::from(values))
-        } else if joined.run_count() * RUN_ENCODED_BYTES < BITMAP_ENCODED_BYTES {
-            Self::Run(joined)
-        } else {
+        } else if prefer_bitmap || joined.run_count() * RUN_ENCODED_BYTES >= BITMAP_ENCODED_BYTES {
             Self::Bitmap(Box::new(Bitmap::from(&joined)))
+        } else {
+            Self::Run(joined)
         };
         (result, count)
     }
 
-    /// Returns whether to combine the containers with [`Self::combine_words`].
-    const fn combines_words(&self, other: &Self, limit: u64) -> bool {
-        match (self, other) {
-            (Self::Bitmap(_), Self::Bitmap(_)) => true,
-            // Truncating a Bitmap copies one value at a time, so only convert if that can't happen.
-            (Self::Bitmap(_), _) | (_, Self::Bitmap(_)) => limit >= bitmap::BITS as u64,
-            _ => false,
-        }
+    const fn has_bitmap(&self, other: &Self) -> bool {
+        matches!(self, Self::Bitmap(_)) || matches!(other, Self::Bitmap(_))
     }
 
     /// Combines the containers one word at a time, returning at most `limit` values.
@@ -292,12 +292,14 @@ impl Container {
         limit: u64,
         op: impl Fn(&Bitmap, &Bitmap) -> Bitmap,
     ) -> (Self, u64) {
-        let result = op(&self.to_bitmap(), &other.to_bitmap());
-        let len = result.len() as u64;
-        let mut result = Self::Bitmap(Box::new(result));
-        if len > limit {
-            return result.limit(limit);
+        let mut result = op(&self.to_bitmap(), &other.to_bitmap());
+        let len = limit.min(result.len() as u64);
+        if len <= array::MAX_CARDINALITY as u64 {
+            let values = result.iter().take(len as usize).collect();
+            return (Self::Array(Array::from(values)), len);
         }
+        result.truncate(len as u32);
+        let mut result = Self::Bitmap(Box::new(result));
         result.normalize_in_memory();
         (result, len)
     }
@@ -322,27 +324,31 @@ impl Container {
         words: impl Fn(&Bitmap, &Bitmap) -> Bitmap,
         keep: impl Fn(bool, bool) -> bool,
     ) -> (Self, u64) {
-        // Checking a small container's values costs less than a pass over every word.
-        if self.combines_words(other, limit) && self.len() as usize > bitmap::WORDS {
+        if matches!((self, other), (Self::Bitmap(_), Self::Bitmap(_))) {
             return self.combine_words(other, limit, words);
         }
 
-        // Merging takes about one step per run. If `limit` is smaller, checking that many values
-        // may find enough of them sooner.
-        let runs = |container: &Self| match container {
+        // For a small limit, try individual values first. Bound the work by the cost of
+        // merging runs or combining words, even when few values match.
+        let cost = |container: &Self| match container {
+            Self::Array(a) => a.len() as u64,
+            Self::Bitmap(_) => bitmap::WORDS as u64,
             Self::Run(r) => r.run_count() as u64,
-            _ => container.len() as u64,
         };
-        let steps = runs(self) + runs(other);
+        let steps = cost(self).max(cost(other));
         if limit < steps || self.len() as u64 <= steps {
+            // One extra probe can find the first difference just past a shared prefix.
             let values = self
                 .iter()
-                .take(steps as usize)
+                .take(steps as usize + 1)
                 .filter(|&value| keep(true, other.contains(value)));
             let (result, count) = Self::from_runs(values.map(|value| (value, value)), limit);
             if count == limit || self.len() as u64 <= steps {
                 return (result, count);
             }
+        }
+        if self.has_bitmap(other) {
+            return self.combine_words(other, limit, words);
         }
         Self::from_runs(run::merge(self.runs(), other.runs(), keep), limit)
     }
@@ -359,7 +365,10 @@ impl Container {
             return (container, count as u64);
         }
 
-        if self.combines_words(other, limit) {
+        // A small union can stop before converting the other container pays off.
+        if matches!((self, other), (Self::Bitmap(_), Self::Bitmap(_)))
+            || (self.has_bitmap(other) && limit >= bitmap::WORDS as u64)
+        {
             return self.combine_words(other, limit, Bitmap::or_new);
         }
 
@@ -1207,6 +1216,14 @@ mod tests {
         assert_eq!(count, 8192);
         assert!(matches!(result, Container::Bitmap(_)));
         assert!(result.iter().eq((0..16384).filter(|v| v % 8 < 4)));
+
+        // A sparse prefix followed by a long run should keep word-wise operations cheap.
+        let prefix = Container::Array(Array::from((0..2000).map(|i| 16 * i).collect()));
+        let mut tail = Container::new();
+        tail.insert_range(45000..50000);
+        let (result, count) = prefix.union(&tail, u64::MAX);
+        assert_eq!(count, 7000);
+        assert!(matches!(result, Container::Bitmap(_)));
     }
 
     #[test]
