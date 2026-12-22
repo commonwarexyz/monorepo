@@ -2158,6 +2158,71 @@ mod loom_tests {
         });
     }
 
+    /// Takes from the global queue race the last return of a count whose search
+    /// stole. The first take queues its share behind a lone runnable without a
+    /// kick, which leaves a backlog, and the second empties the global queue.
+    /// The return's look must find the global queue nonempty or that backlog,
+    /// and wake the parked worker, which steals from it. Reading the run queues
+    /// before the global queue's length can miss both and leaves that worker
+    /// parked.
+    #[test]
+    fn test_takes_race_the_last_return_after_a_steal() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let pool = Arc::new(pool(3));
+            let set = Tasks::new(1);
+            let mut owner = pool.queue(0).owner();
+            let mut one = pool.queue(1).owner();
+            let mut two = pool.queue(2).owner();
+            let new_task = || Task::new(std::future::pending::<()>(), &set, Arc::downgrade(&pool));
+
+            // Worker two parks, and a lone spawn kicks nobody, so worker one
+            // steals it with a count of its own.
+            let mut parked = Searcher::new(&pool, 2);
+            assert_eq!(parked.prepare_park(&two), Park::Wait);
+            let (stolen, runnable) = new_task();
+            pool.enqueue_spawned(&mut owner, runnable);
+            let mut thief = Searcher::new(&pool, 1);
+            assert!(thief.search(&mut one));
+
+            // Worker zero holds a lone unmarked runnable, and three more are in
+            // the global queue, as if their push had woken another worker.
+            let (lone, runnable) = new_task();
+            pool.enqueue(&mut owner, runnable);
+            let (tasks, runnables): (Vec<_>, Vec<_>) = (0..3).map(|_| new_task()).unzip();
+            assert!(thief.queues.global().push(runnables.into_iter()).is_ok());
+
+            // The first take returns one runnable and queues one, and the
+            // second returns the last.
+            let taker = thread::spawn({
+                let pool = pool.clone();
+                move || {
+                    for _ in 0..2 {
+                        pool.take(&mut owner).unwrap().discard();
+                    }
+                    owner
+                }
+            });
+            thief.leave_search();
+            let mut owner = taker.join().unwrap();
+
+            assert!(!pool.has_global());
+            assert_eq!(pool.idle().set.load(Ordering::Relaxed), 0);
+            parked.finish_park();
+            assert!(parked.search(&mut two));
+            parked.leave_search();
+            assert_eq!(pool.idle().searching.load(Ordering::Relaxed), 0);
+
+            for ready in [&mut owner, &mut one, &mut two] {
+                ready.discard();
+            }
+            for task in tasks.into_iter().chain([stolen, lone]) {
+                task.clear();
+            }
+        });
+    }
+
     /// A worker's last look before parking finds a lone runnable that a spawn
     /// queued, which a claim can take, while its owner pops it.
     ///
