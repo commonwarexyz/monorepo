@@ -24,6 +24,7 @@ use crate::marshal::end_to_end::{
         AlwaysAcceptBlockBuilderApp, BlockContextRegistry, DeliveryReporter, NodeRole,
         ProgressHandle,
     },
+    finalized_log::FinalizedLog,
     invariants,
     twins::{
         B, Ctx, PublicKeyOf, SchemeOf,
@@ -146,6 +147,7 @@ where
 {
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let config = deterministic::Config::new().with_rng(rng);
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
     let executor = deterministic::Runner::new(config);
 
     executor.start(|mut context| async move {
@@ -164,6 +166,8 @@ where
         let stack_label: Arc<str> = "scenario".into();
 
         let byzantine = input.config.faults > 0;
+        // Every honest marshal records its finalized-store writes here.
+        let log = FinalizedLog::default();
 
         let mut nodes: Vec<Option<MarshalNode<P, M>>> = Vec::with_capacity(NUM_VALIDATORS as usize);
         let mut engine_channels: Vec<Option<NetworkChannels<PublicKeyOf<P>>>> =
@@ -198,6 +202,7 @@ where
                 resolver_override,
                 DEFAULT_MAX_PENDING_ACKS,
                 None,
+                &log,
             )
             .await;
             let progress = ProgressHandle::new();
@@ -317,7 +322,11 @@ where
                     .expect("failed to replay seeded voter journal");
                 for notarization in &handoff.engine_journal {
                     let view = notarization.round().view();
-                    let section = view.get() / VIEWS_PER_SECTION;
+                    // The engines read this journal with the run's section size.
+                    let section = view.get()
+                        / commonware_consensus_fuzz_core::sizes::views_per_section(
+                            VIEWS_PER_SECTION,
+                        );
                     let artifact = Artifact::Notarization(notarization.clone());
                     (journal, _, _) = journal
                         .append(section, &artifact)
@@ -360,6 +369,8 @@ where
             apply_degraded_network::<P>(&oracle, &participants).await;
         }
 
+        // Every engine below is an honest node's: the adversary runs none.
+        let finalized = invariants::HonestFinalizations::default();
         for (idx, validator) in participants.iter().enumerate() {
             let channels = engine_channels[idx].take().expect("engine channels");
             if byzantine && idx == Node::A.idx() {
@@ -410,7 +421,7 @@ where
                     ByzantineLeaderAtView { attack_view },
                     node.builder.clone(),
                     node.builder.clone(),
-                    node.builder.clone(),
+                    invariants::FinalizationTap::new(node.builder.clone(), finalized.clone()),
                     floor.clone(),
                     partition,
                     input.forwarding,
@@ -427,7 +438,7 @@ where
                     RoundRobin::<Sha256>::default(),
                     node.builder.clone(),
                     node.builder.clone(),
-                    node.builder.clone(),
+                    invariants::FinalizationTap::new(node.builder.clone(), finalized.clone()),
                     floor.clone(),
                     partition,
                     input.forwarding,
@@ -629,6 +640,7 @@ where
             &|_| false,
             Some(&stack_label),
         );
+        invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
 
         // The checks are not vacuous: report how many nodes were checked and
         // how many blocks were delivered at the measurement point, and require

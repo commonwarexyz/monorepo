@@ -17,6 +17,7 @@ use super::{
             setup_validator_coding, start_engine_coding_with_networks,
             start_engine_coding_with_partition,
         },
+        finalized_log::FinalizedLog,
         input::{MarshalMode, MarshalTwinsInput},
         invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
         ring::{CodingTwinsWorkload, NoWorkload},
@@ -103,6 +104,10 @@ struct CodingTwinsState<P: Simplex> {
     taps: Vec<Option<Arc<ReplicaTap<P>>>>,
     /// The twin pair's tasks, by role, kept only under a continuation.
     actors: Vec<(Role, Handle<()>)>,
+    /// The finalizations the honest engines reported.
+    finalized: invariants::HonestFinalizations,
+    /// What every marshal wrote to its finalized stores.
+    log: FinalizedLog,
 }
 
 impl<P: Simplex, W> CodingTwinsBackend<P, W> {
@@ -172,6 +177,7 @@ where
         block_contexts.record(genesis_digest, genesis.inner().context());
         let mut validators = Vec::with_capacity(participants.len());
         let mut registrations = HashMap::with_capacity(participants.len());
+        let log = FinalizedLog::default();
         for (idx, validator) in participants.iter().enumerate() {
             let workload = &self.workload;
             let setup = setup_validator_coding::<P, _>(
@@ -191,6 +197,7 @@ where
                 self.shards_mailbox_size,
                 None,
                 |reporter| workload.reporter(idx, reporter),
+                &log,
             )
             .await;
             let networks = register_engine_networks::<P>(context, &oracle, validator.clone()).await;
@@ -216,6 +223,8 @@ where
                 genesis_commitment,
                 taps: Vec::new(),
                 actors: Vec::new(),
+                finalized: invariants::HonestFinalizations::default(),
+                log,
             },
         }
     }
@@ -497,7 +506,10 @@ where
             tap_elector(tap, topology.elector.clone()),
             observed,
             marshaled.clone(),
-            tap_finalized(tap, marshaled),
+            invariants::FinalizationTap::new(
+                tap_finalized(tap, marshaled),
+                state.finalized.clone(),
+            ),
             state.genesis_commitment,
             self.input.forwarding,
             (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
@@ -563,6 +575,12 @@ where
                 HonestApp::<P>::rejects(self.selection.application, self.app_config, context)
             },
             Some(&self.stack_label),
+        );
+        invariants::check_finalized_delivery(
+            &state.honest,
+            &state.finalized,
+            &state.log,
+            &self.stack_label,
         );
     }
 
@@ -697,6 +715,10 @@ where
     .into();
     let rng = FuzzRng::new(entropy.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
+    // Every run without a continuation takes a size plan.
+    let _sizes = hook
+        .is_none()
+        .then(|| commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes));
     let executor = deterministic::Runner::new(cfg);
 
     executor.start(|mut context| async move {

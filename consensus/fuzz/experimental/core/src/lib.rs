@@ -19,6 +19,7 @@ pub mod rollback;
 pub mod simplex;
 pub mod simplex_audit;
 pub mod single_node_tear;
+pub mod sizes;
 pub mod slow;
 pub mod state_bounds;
 #[cfg(any(feature = "mocks", test))]
@@ -79,6 +80,7 @@ use commonware_utils::{
     Array, FuzzRng, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, channel::mpsc,
     probability,
 };
+use rand::RngExt as _;
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
     SimplexBls12381ThresholdVrf, SimplexCertificateMock, SimplexCertificateMockAttributable,
@@ -803,6 +805,21 @@ pub fn sample_optimistic_views(
     Ok(fold_optimistic_views(u.int_in_range(0..=2 * max - 1)?, max))
 }
 
+/// The lookahead and handoff of a harness that draws its run shape from a
+/// stream instead of the input decoder, with the decoder's distribution:
+/// lookahead zero for half the draws, otherwise uniform over
+/// `[1, term_length + 2]` ([`sample_optimistic_views`]), and each of
+/// [`HANDOFF_DECISIONS`] for a third.
+pub fn draw_lookahead_and_handoff(
+    stream: &mut FuzzRng,
+    term_length: TermLength,
+) -> (ViewDelta, Handoff<()>) {
+    let max = max_optimistic_views(term_length);
+    let lookahead = fold_optimistic_views(stream.random_range(0..2 * max), max);
+    let handoff = HANDOFF_DECISIONS[stream.random_range(0..HANDOFF_DECISIONS.len())];
+    (ViewDelta::new(lookahead), handoff)
+}
+
 /// Maps a draw over `[0, 2 * max)` to zero for its lower half and to
 /// `[1, max]` for its upper half.
 fn fold_optimistic_views(raw: u64, max: u64) -> u64 {
@@ -954,7 +971,8 @@ pub(crate) async fn start_network<P: simplex::Simplex>(
 /// Start a Disrupter with an explicit consensus `epoch`.
 /// The marshal liveness target passes `Epoch::zero()` so the disrupter shares
 /// the epoch its honest engines run in (making it an in-epoch adversary rather
-/// than wrong-epoch noise).
+/// than wrong-epoch noise), and the publisher of the blocks it leads with
+/// ([`disrupter::Publisher`]), if any.
 // Only the mocks-gated marshal end-to-end runner calls this thin wrapper; the
 // other disrupter paths use the `_and_relay`/`_relay_and_tag` variants directly.
 #[cfg(feature = "mocks")]
@@ -977,8 +995,9 @@ pub fn start_disrupter_with_epoch<P: simplex::Simplex>(
         impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
         impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
+    publisher: Option<Arc<dyn disrupter::Publisher<PublicKeyOf<P>>>>,
 ) {
-    start_disrupter_with_epoch_and_relay::<P>(
+    start_disrupter_with_publisher::<P>(
         context,
         scheme,
         strategy,
@@ -988,6 +1007,9 @@ pub fn start_disrupter_with_epoch<P: simplex::Simplex>(
         certificate_network,
         resolver_network,
         None,
+        None,
+        0,
+        publisher,
     );
 }
 
@@ -1054,6 +1076,49 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
     block_relay_tag: Option<u64>,
     view_offset: u64,
 ) -> Handle<()> {
+    start_disrupter_with_publisher::<P>(
+        context,
+        scheme,
+        strategy,
+        required_containers,
+        epoch,
+        vote_network,
+        certificate_network,
+        resolver_network,
+        block_relay,
+        block_relay_tag,
+        view_offset,
+        None,
+    )
+}
+
+/// [`start_disrupter_with_epoch_relay_and_tag`] with the publisher of the
+/// blocks it leads with when it has no block relay
+/// ([`disrupter::Publisher`]).
+#[allow(clippy::too_many_arguments)]
+fn start_disrupter_with_publisher<P: simplex::Simplex>(
+    context: deterministic::Context,
+    scheme: P::Scheme,
+    strategy: &StrategyChoice,
+    required_containers: u64,
+    epoch: Epoch,
+    vote_network: (
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ),
+    certificate_network: (
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ),
+    resolver_network: (
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ),
+    block_relay: Option<Arc<block_relay::Relay<PublicKeyOf<P>>>>,
+    block_relay_tag: Option<u64>,
+    view_offset: u64,
+    publisher: Option<Arc<dyn disrupter::Publisher<PublicKeyOf<P>>>>,
+) -> Handle<()> {
     match *strategy {
         StrategyChoice::SmallScope {
             fault_rounds,
@@ -1071,11 +1136,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
         StrategyChoice::AnyScope => {
             let disrupter = Disrupter::new_with_epoch_relay_and_tag(
@@ -1087,11 +1151,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
         StrategyChoice::FutureScope {
             fault_rounds,
@@ -1109,11 +1172,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
         StrategyChoice::HeaderScope {
             fault_rounds,
@@ -1133,11 +1195,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
         StrategyChoice::SplitHeader {
             fault_rounds,
@@ -1155,11 +1216,10 @@ pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
                 block_relay,
                 block_relay_tag,
             );
-            disrupter.shift_faulty_views(view_offset).start(
-                vote_network,
-                certificate_network,
-                resolver_network,
-            )
+            disrupter
+                .with_publisher(publisher)
+                .shift_faulty_views(view_offset)
+                .start(vote_network, certificate_network, resolver_network)
         }
     }
 }
@@ -1228,6 +1288,10 @@ pub struct ManagedValidator<
     /// Engine handle, retained so a crash can abort it (aborting cascades to every
     /// engine sub-task). `None` once taken by a crash/restart.
     engine_handle: Option<Handle<()>>,
+    /// Whether an engine of this validator, in any incarnation, returned on its
+    /// own (see [`returned`]); kept across crashes and restarts, so the abort of
+    /// a returned engine does not hide its return.
+    engine_returned: bool,
     /// Whether the engine is currently running or has been crash-stopped.
     lifecycle: ValidatorLifecycle,
     /// The voter journal read at this validator's last durable restart on `partition`.
@@ -1269,9 +1333,21 @@ where
         self.lifecycle
     }
 
-    /// Take the engine handle for a crash/restart abort, leaving `None`.
+    /// Take the engine handle for a crash/restart abort, leaving `None`. An
+    /// engine that already returned on its own is recorded first (see
+    /// [`Self::engine_returned`]) and leaves no handle to take.
     pub fn take_engine_handle(&mut self) -> Option<Handle<()>> {
+        self.engine_returned();
         self.engine_handle.take()
+    }
+
+    /// Whether an engine of this validator returned on its own (see
+    /// [`returned`]): the running one, or an earlier incarnation's, recorded
+    /// when a crash or restart took its handle. An aborted engine, as a crash
+    /// leaves it, did not.
+    pub fn engine_returned(&mut self) -> bool {
+        self.engine_returned |= returned(&mut self.engine_handle);
+        self.engine_returned
     }
 
     /// Take the application handle for a crash/restart abort, leaving `None`.
@@ -1331,7 +1407,10 @@ where
 
     /// A crash-stopped validator with no tasks, rebuilt after a runtime crash from what its
     /// last incarnation left: its identity, partition, incarnation counter, reporter and
-    /// journal frontier. A durable restart then brings it back on its partition.
+    /// journal frontier, and whether an engine of it returned on its own (see
+    /// [`Self::engine_returned`]). A durable restart then brings it back on its
+    /// partition.
+    #[allow(clippy::too_many_arguments)]
     pub fn restored(
         idx: usize,
         validator: PublicKeyOf<P>,
@@ -1340,6 +1419,7 @@ where
         generation: u32,
         reporter: R,
         frontier: durability::JournalFrontier,
+        engine_returned: bool,
     ) -> Self {
         Self {
             idx,
@@ -1350,6 +1430,7 @@ where
             reporter,
             app_handle: None,
             engine_handle: None,
+            engine_returned,
             lifecycle: ValidatorLifecycle::Crashed,
             frontier,
         }
@@ -1447,6 +1528,8 @@ pub struct EngineSettings {
     pub track_historical_votes: bool,
 }
 
+/// The settings every harness shares; the storage sizes come from the run's
+/// size plan ([`sizes`]), which keeps them at these values when unarmed.
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
@@ -1458,9 +1541,9 @@ impl Default for EngineSettings {
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
-            views_per_section: VIEWS_PER_SECTION,
-            replay_buffer: NZUsize!(1024 * 1024),
-            write_buffer: NZUsize!(1024 * 1024),
+            views_per_section: sizes::views_per_section(VIEWS_PER_SECTION),
+            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
             track_historical_votes: false,
         }
     }
@@ -1701,7 +1784,7 @@ where
         views_per_section: settings.views_per_section,
         replay_buffer: settings.replay_buffer,
         write_buffer: settings.write_buffer,
-        page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+        page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
         strategy: Sequential,
         forward: forwarding,
         track_historical_votes: settings.track_historical_votes,
@@ -1892,6 +1975,24 @@ where
     }
 }
 
+/// Whether the task behind `handle` returned on its own: its handle resolved to
+/// `Ok`. An aborted task, as a crash leaves it, resolves to an error and did
+/// not. Polls once and never waits; a resolved handle is taken out of `handle`,
+/// so a later call reads `false`.
+pub fn returned(handle: &mut Option<Handle<()>>) -> bool {
+    let Some(task) = handle.as_mut() else {
+        return false;
+    };
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match task.poll_sync(&mut cx) {
+        std::task::Poll::Ready(result) => {
+            *handle = None;
+            result.is_ok()
+        }
+        std::task::Poll::Pending => false,
+    }
+}
+
 /// A reporter family the managed-validator builder can instantiate: how a
 /// fresh instance is constructed and which automaton the engine drives. The
 /// mock family runs the application directly; the recording family wraps it
@@ -1917,6 +2018,10 @@ where
 
     /// Starts incarnation `generation` of a restarted replica that keeps this reporter.
     fn new_incarnation(&self, _generation: u32) {}
+
+    /// Keeps the handle of the engine this reporter serves, when its spawner
+    /// keeps none of its own; the default drops it.
+    fn keep_engine(&self, _engine: Handle<()>) {}
 }
 
 impl<P, EC> HarnessReporter<P, EC, application::Mailbox<Sha256Digest, PublicKeyOf<P>>>
@@ -2039,6 +2144,10 @@ where
     fn new_incarnation(&self, generation: u32) {
         self.set_generation(generation);
     }
+
+    fn keep_engine(&self, engine: Handle<()>) {
+        RecordingReporter::keep_engine(self, engine);
+    }
 }
 
 impl<P, EC> HarnessReporter<P, EC, application::Mailbox<Sha256Digest, PublicKeyOf<P>>>
@@ -2063,6 +2172,14 @@ where
         application: application::Mailbox<Sha256Digest, PublicKeyOf<P>>,
     ) -> Self::Automaton {
         application
+    }
+
+    fn new_incarnation(&self, generation: u32) {
+        self.recording().set_generation(generation);
+    }
+
+    fn keep_engine(&self, engine: Handle<()>) {
+        self.recording().keep_engine(engine);
     }
 }
 
@@ -2092,6 +2209,10 @@ where
 
     fn new_incarnation(&self, generation: u32) {
         self.recording().set_generation(generation);
+    }
+
+    fn keep_engine(&self, engine: Handle<()>) {
+        self.recording().keep_engine(engine);
     }
 }
 
@@ -2207,6 +2328,7 @@ where
         reporter,
         app_handle: Some(app_handle),
         engine_handle: Some(engine_handle),
+        engine_returned: false,
         lifecycle: ValidatorLifecycle::Running,
         frontier: durability::JournalFrontier::new(EngineSettings::default().view_retention),
     }
@@ -2323,6 +2445,7 @@ where
         reporter,
         app_handle: Some(app_handle),
         engine_handle: Some(engine_handle),
+        engine_returned: false,
         lifecycle: ValidatorLifecycle::Running,
         frontier: durability::JournalFrontier::new(view_retention),
     }
@@ -2539,7 +2662,7 @@ where
     let _app_handle = actor.start();
     let automaton = reporter.automaton(&context, application.clone());
 
-    let _engine_handle = start_validator_engine_with_settings::<P, EC, _, _, _, _, _, _, _, _, _, _>(
+    let engine = start_validator_engine_with_settings::<P, EC, _, _, _, _, _, _, _, _, _, _>(
         &context,
         oracle.control(validator),
         scheme,
@@ -2557,6 +2680,7 @@ where
         resolver,
         settings,
     );
+    reporter.keep_engine(engine);
 
     reporter
 }
@@ -3499,6 +3623,28 @@ mod tests {
     use std::future::pending;
 
     const POLARITIES: [Polarity; 2] = [Polarity::Mild, Polarity::Harsh];
+
+    /// Only a task that returned on its own counts as returned: not a running
+    /// task, not an aborted one, and not one whose result was already read.
+    #[test]
+    fn only_a_task_that_returned_on_its_own_counts() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut done = Some(context.child("done").spawn(|_| async {}));
+            let mut running = Some(context.child("running").spawn(|_| pending::<()>()));
+            let mut aborted = Some(context.child("aborted").spawn(|_| pending::<()>()));
+            aborted.as_ref().unwrap().abort();
+            // A spawned task first runs in a later executor cycle, after or
+            // before the task that spawned it: wait several cycles.
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(returned(&mut done));
+            assert!(done.is_none());
+            assert!(!returned(&mut done));
+            assert!(!returned(&mut running));
+            assert!(running.is_some());
+            assert!(!returned(&mut aborted));
+            assert!(!returned(&mut None));
+        });
+    }
 
     /// The input `bytes` decode to under `polarity`.
     fn decode(bytes: &[u8], polarity: Polarity) -> FuzzInput {

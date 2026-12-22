@@ -27,6 +27,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     CertifyChoice, EPOCH, FAULT_INJECTION_RATIO, FAULT_PHASE, N4F0C4, PublicKeyOf, block_relay,
+    progress,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter,
@@ -52,6 +53,15 @@ type ByzzReporter<P> = ActivityRecorder<
 
 /// ByzzFuzz's post-GST recovery budget on the ordinary simulated links.
 const BYZZFUZZ_LIVENESS_WINDOW: Duration = Duration::from_secs(360);
+
+/// When the runtime of a run times out: [`progress::DEADLINE_MARGIN`] after the
+/// longest a passing run takes, the fault phase ([`FAULT_PHASE`]) and then the
+/// post-GST window ([`BYZZFUZZ_LIVENESS_WINDOW`]). Nothing else in a run waits
+/// on the clock, so a run still going then is stuck, and a missed window fails
+/// first with its own message.
+fn runtime_deadline() -> Duration {
+    FAULT_PHASE + BYZZFUZZ_LIVENESS_WINDOW + progress::DEADLINE_MARGIN
+}
 
 /// Sample a per-iteration [`CertifyChoice`] for ByzzFuzz. `SingleCancel` and
 /// `SinglePending` always target [`BYZANTINE_IDX`]: ByzzFuzz keeps Byzantine
@@ -533,7 +543,9 @@ pub fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
     log::clear();
 
     let rng = FuzzRng::new(input.runtime_tape().to_vec());
-    let cfg = deterministic::Config::new().with_rng(rng);
+    let cfg = deterministic::Config::new()
+        .with_rng(rng)
+        .with_timeout(Some(runtime_deadline()));
     let executor = deterministic::Runner::new(cfg);
 
     executor.start(|mut context| async move {

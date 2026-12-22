@@ -9,6 +9,7 @@
 
 use super::{
     app::{BlockContextRegistry, BuildableBlock, DeliveryReporter, is_term_end},
+    finalized_log::FinalizedLog,
     twins::{PublicKeyOf, SchemeOf, stack::spawn_acknowledger},
 };
 use arbitrary::Arbitrary;
@@ -50,6 +51,7 @@ use commonware_consensus_fuzz_core::{
     VIEWS_PER_SECTION, clog,
     continuation::{MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     simplex::Simplex,
+    sizes,
     yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_cryptography::{
@@ -380,7 +382,8 @@ where
 /// `tap`, the backfill and shard receivers sit behind its marshal gate and the
 /// resolver's and shard engine's blockers are recorded by it; without one the
 /// wrappers only forward. The marshal actor reports to what `reporter` makes
-/// of the validator's delivery reporter.
+/// of the validator's delivery reporter, and its finalized stores record their
+/// writes into `log`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_coding<P: Simplex, R>(
     context: deterministic::Context,
@@ -395,6 +398,7 @@ pub(crate) async fn setup_validator_coding<P: Simplex, R>(
     shards_mailbox_size: NonZeroUsize,
     tap: Option<&Arc<ReplicaTap<P>>>,
     reporter: impl FnOnce(DeliveryReporter<CodingB<P>>) -> R,
+    log: &FinalizedLog,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -416,6 +420,7 @@ where
         None,
         Duration::ZERO,
         reporter,
+        log,
     )
     .await
 }
@@ -441,6 +446,7 @@ pub(crate) async fn setup_validator_coding_recorded<P: Simplex>(
     participants: Option<Vec<PublicKeyOf<P>>>,
     application: Option<Application<CodingB<P>>>,
     ack_delay: Duration,
+    log: &FinalizedLog,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -461,6 +467,7 @@ where
         application,
         ack_delay,
         |reporter| reporter,
+        log,
     )
     .await
 }
@@ -484,6 +491,7 @@ pub(crate) async fn setup_validator_coding_reporting<P: Simplex, R>(
     application: Option<Application<CodingB<P>>>,
     ack_delay: Duration,
     reporter: impl FnOnce(DeliveryReporter<CodingB<P>>) -> R,
+    log: &FinalizedLog,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -501,17 +509,17 @@ where
         provider: provider.clone(),
         epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
         start: Start::Genesis(genesis.into()),
-        mailbox_size: NZUsize!(100),
+        mailbox_size: sizes::mailbox(NZUsize!(100)),
         view_retention: ViewDelta::new(10),
-        max_repair: NZUsize!(10),
+        max_repair: sizes::max_repair(NZUsize!(10)),
         max_pending_acks,
         block_codec_config: (),
         partition_prefix: format!("validator-{validator}"),
-        prunable_items_per_section: NZU64!(10),
+        prunable_items_per_section: sizes::items_per_section(NZU64!(10)),
         replay_buffer: NZUsize!(1024),
         key_write_buffer: NZUsize!(1024),
         value_write_buffer: NZUsize!(1024),
-        page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+        page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
         strategy: Sequential,
     };
 
@@ -548,7 +556,7 @@ where
 
     // Coding disseminates shards on the block channel instead of whole blocks.
     let shard_config: shards::Config<_, _, _, _, _, _> = shards::Config {
-        verifier_provider: provider,
+        verifier_provider: provider.clone(),
         blocker: tap_blocker(tap, oracle.control(validator.clone())),
         block_codec_config: (),
         strategy: Sequential,
@@ -597,7 +605,7 @@ where
                 "{}-finalizations-by-height-ordinal",
                 config.partition_prefix
             ),
-            items_per_section: NZU64!(10),
+            items_per_section: sizes::items_per_section(NZU64!(10)),
             codec_config: SchemeOf::<P>::certificate_codec_config_unbounded(),
             replay_buffer: config.replay_buffer,
             freezer_key_write_buffer: config.key_write_buffer,
@@ -630,7 +638,7 @@ where
             freezer_value_target_size: 1024,
             freezer_value_compression: None,
             ordinal_partition: format!("{}-finalized-blocks-ordinal", config.partition_prefix),
-            items_per_section: NZU64!(10),
+            items_per_section: sizes::items_per_section(NZU64!(10)),
             codec_config: config.block_codec_config,
             replay_buffer: config.replay_buffer,
             freezer_key_write_buffer: config.key_write_buffer,
@@ -643,8 +651,8 @@ where
 
     let (actor, mailbox, floor) = Actor::init(
         YieldingSyncContext::new(context.child("actor"), yielding_sync::turns()),
-        finalizations_by_height,
-        finalized_blocks,
+        log.certificates(finalizations_by_height, provider),
+        log.blocks(finalized_blocks),
         config,
     )
     .await;
@@ -1093,7 +1101,7 @@ where
             relay,
             reporter,
             partition,
-            mailbox_size: NZUsize!(1024),
+            mailbox_size: sizes::mailbox(NZUsize!(1024)),
             epoch: Epoch::zero(),
             floor: Floor::Genesis(genesis_commitment),
             leader_timeout: NZDuration!(Duration::from_secs(1)),
@@ -1106,10 +1114,10 @@ where
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
-            views_per_section: VIEWS_PER_SECTION,
-            replay_buffer: NZUsize!(1024 * 1024),
-            write_buffer: NZUsize!(1024 * 1024),
-            page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+            views_per_section: sizes::views_per_section(VIEWS_PER_SECTION),
+            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
+            page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
             strategy: Sequential,
             forward: forwarding,
             track_historical_votes: false,

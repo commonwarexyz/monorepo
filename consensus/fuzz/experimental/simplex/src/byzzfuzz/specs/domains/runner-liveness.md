@@ -70,6 +70,7 @@ safety invariants
 | --------- | ------ | ------- |
 | Fault-phase length | shared crate constant (`lib.rs`) | Upper bound on phase 1 duration. |
 | Post-GST window length | `BYZZFUZZ_LIVENESS_WINDOW` (`byzzfuzz/runner.rs`) | Upper bound on phase 2 duration. |
+| Runtime deadline | `runtime_deadline` (`byzzfuzz/runner.rs`) | Both phase bounds plus `progress::DEADLINE_MARGIN`, so a phase 2 miss fails by name before the runtime times out. |
 | Harness shape | `run` | Fixed 4-node connected topology with degraded network disabled. |
 | Byzantine identity | `mod.rs` | Single fixed index used end-to-end. |
 | Validator timeouts | `setup_engines` | Leader and certification timeouts passed to the Simplex engine. |

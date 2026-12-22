@@ -464,6 +464,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         served: served.clone(),
     });
     let cfg = runtime_config(&tape, &input, gst).with_rng(rng);
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(&tape);
     deterministic::Runner::new(cfg).start(move |mut context| async move {
         let started = context.current();
         let config = input.configuration;
@@ -844,6 +845,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         evidence.blocks_in_ghost_world = blocked2.len() as u64;
 
         // The Standard-mode oracle on the honest engines of cluster 1.
+        invariants::check_engines_running(&invariants::returned_engines(&recordings));
         invariants::check_no_invalid_certificates(&recordings);
         invariants::check_recorded_vote_invariants_with_byzantine(
             &HashSet::from([ghost]),
@@ -854,6 +856,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             input.handoff,
             &recordings,
         );
+        invariants::check_history(term_length, &recordings);
         let states = invariants::extract(honest, n);
         invariants::check::<P>(config, term_length, input.optimistic_views, states);
 
@@ -931,6 +934,7 @@ pub fn run_observed<P: simplex::Simplex>(input: GhostInput) -> GhostEvidence {
 /// `CONSENSUS_FUZZ_LOG` is set), then, when `CONSENSUS_FUZZ_LOG` is set, one
 /// line `ghost evidence: <evidence>` on standard error.
 pub fn fuzz<P: simplex::Simplex>(input: GhostInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let evidence = with_fault_summary(|| run_observed::<P>(input));
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!("ghost evidence: {evidence:?}");

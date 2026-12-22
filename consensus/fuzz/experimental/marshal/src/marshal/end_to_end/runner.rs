@@ -81,7 +81,9 @@ use super::{
         coding_genesis, coding_marshaled, sample_shards_mailbox_size,
         setup_validator_coding_recorded, start_engine_coding_with_networks,
     },
-    crash, gray,
+    crash,
+    finalized_log::FinalizedLog,
+    gray,
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
     invariants::{
         self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness, RecoveryBracket,
@@ -127,6 +129,7 @@ use commonware_consensus_fuzz_core::{
         Channel, Hook, ReplicaTap, gate, tap_automaton, tap_blocker, tap_elector, tap_finalized,
         tap_reporter,
     },
+    disrupter,
     durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
     fault_budget::{self, Fault},
     gray_failure::GrayController,
@@ -136,7 +139,7 @@ use commonware_consensus_fuzz_core::{
     progress::{self, HealMode, Phase, TargetPolicy},
     reach,
     simplex::Simplex,
-    slow, start_disrupter_with_epoch, state_bounds,
+    sizes, slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
     utils::{BaselineTopology, Partition, SetPartition, apply_partition, set_link},
     yielding_sync,
@@ -626,13 +629,19 @@ struct Observed<S: CertificateScheme, C: Digest> {
 
 impl<S: CertificateScheme, C: Digest> Observed<S, C> {
     /// Reads the victim's `mailbox` for every height its `application` was delivered.
+    ///
+    /// Invariant: finalization_matches_delivery. A finalization marshal returns
+    /// for a delivered height finalizes the block delivered there.
     async fn read<V, A>(
         context: &deterministic::Context,
         mailbox: &Mailbox<S, V>,
         application: &Application<A>,
+        idx: usize,
+        stack: &str,
     ) -> Self
     where
         V: Variant<Commitment = C>,
+        V::Block: Digestible<Digest = A::Digest>,
         A: Block,
     {
         let processed = mailbox
@@ -640,13 +649,19 @@ impl<S: CertificateScheme, C: Digest> Observed<S, C> {
             .await
             .map(|processed| processed.height());
         let mut finalizations = Vec::new();
-        let delivered: BTreeSet<Height> = application
-            .delivered()
-            .into_iter()
-            .map(|(height, _)| height)
-            .collect();
-        for height in delivered {
+        let delivered = application.delivered();
+        let heights: BTreeSet<Height> = delivered.iter().map(|(height, _)| *height).collect();
+        for height in heights {
             if let Some(finalization) = mailbox.get_finalization(height).await {
+                let finalized = V::commitment_to_inner(finalization.proposal.payload);
+                for (_, digest) in delivered.iter().filter(|(at, _)| *at == height) {
+                    assert!(
+                        finalized == *digest,
+                        "Invariant violation: node{idx} returned a finalization of {finalized:?} \
+                         at height {}, where it delivered {digest:?}; stack={stack}",
+                        height.get(),
+                    );
+                }
                 finalizations.push((height, finalization));
             }
         }
@@ -962,10 +977,17 @@ where
     M: TwinsMarshal<P, W::App>,
     W: StandardWorkload<P> + Send + 'static,
 {
+    // With the fuzz log on, the run prints the counts it reached.
+    let _reach = reach::RunLog::start();
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(rollback::runtime_timeout());
+    // Every run without a continuation takes a size plan.
+    let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
+    let _disrupter = hook
+        .is_none()
+        .then(|| disrupter::arm(&input.raw_bytes, input.term_length));
     let executor = deterministic::Runner::new(cfg);
 
     let term_length = input.term_length;
@@ -1037,7 +1059,9 @@ where
             None
         };
         let knobs = gray::knobs();
-        let max_pending_acks = knobs.map_or(MAX_PENDING_ACKS, |knobs| knobs.max_pending_acks);
+        let max_pending_acks = knobs.map_or(sizes::max_pending_acks(MAX_PENDING_ACKS), |knobs| {
+            knobs.max_pending_acks
+        });
         let ack_delay = knobs.map_or(Duration::ZERO, |knobs| knobs.ack_delay);
 
         let required = input.required_containers;
@@ -1146,6 +1170,8 @@ where
         // `application` and its `header_mismatch`, so both span its incarnations; a
         // nonzero `ack_delay` makes its application slow to acknowledge.
         // Returns the sink and the height the node's marshal dispatches first.
+        let finalized = invariants::HonestFinalizations::default();
+        let log = FinalizedLog::default();
         let start_honest = async |oracle: &mut commonware_p2p::simulated::Oracle<
             PublicKeyOf<P>,
             deterministic::Context,
@@ -1204,6 +1230,7 @@ where
                 tap,
                 application,
                 ack_delay,
+                &log,
             )
             .await;
             if let Some(tap) = tap {
@@ -1253,7 +1280,10 @@ where
                 Some(poison) => Recorded::Ledger(LedgerReporter::new(reporter, Some(poison))),
                 None => Recorded::Plain(reporter),
             };
-            let reporter = DurabilityTap::new(reporter, durability);
+            let reporter = invariants::FinalizationTap::new(
+                DurabilityTap::new(reporter, durability),
+                finalized.clone(),
+            );
             let (vote_sender, vote_receiver) = vote;
             let (certificate_sender, certificate_receiver) = certificate;
             drop(start_engine_with::<P, _, _, _, _>(
@@ -1329,6 +1359,25 @@ where
                     )
                     .await;
                 } else {
+                    // A leading plan publishes the Disrupter's blocks on a
+                    // block-gossip engine of its own, unless the workload
+                    // judges block contents the Disrupter's blocks do not
+                    // carry.
+                    let publisher: Option<Arc<dyn disrupter::Publisher<PublicKeyOf<P>>>> =
+                        if disrupter::plan().lead && !workload.judges_contents() {
+                            Some(Arc::new(
+                                block_disrupter::LeadPublisher::<P>::start(
+                                    validator_ctx.child("lead_publisher"),
+                                    &oracle,
+                                    validator,
+                                    genesis_commitment,
+                                    block_contexts.clone(),
+                                )
+                                .await,
+                            ))
+                        } else {
+                            None
+                        };
                     start_disrupter_with_epoch::<P>(
                         validator_ctx.child("disrupter"),
                         scheme,
@@ -1338,6 +1387,7 @@ where
                         vote,
                         certificate,
                         resolver,
+                        publisher,
                     );
                 }
                 continue;
@@ -1425,7 +1475,7 @@ where
         {
             let idx = schedule.victim();
             schedule.lead_in(&context, &application).await;
-            let before = Observed::read(&context, &mailbox, &application).await;
+            let before = Observed::read(&context, &mailbox, &application, idx, &stack_label).await;
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
@@ -1584,6 +1634,7 @@ where
             },
             None,
         );
+        invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
         let state = context.auditor().state();
         check_ingress(
             &context,
@@ -2256,6 +2307,8 @@ where
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(rollback::runtime_timeout());
+    // Every run without a continuation takes a size plan.
+    let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
     let executor = deterministic::Runner::new(cfg);
     // In a crash or rollback run the syncs of every node suspend, as in the
     // standard stack.
@@ -2294,7 +2347,9 @@ where
             None
         };
         let knobs = gray::knobs();
-        let max_pending_acks = knobs.map_or(MAX_PENDING_ACKS, |knobs| knobs.max_pending_acks);
+        let max_pending_acks = knobs.map_or(sizes::max_pending_acks(MAX_PENDING_ACKS), |knobs| {
+            knobs.max_pending_acks
+        });
         let ack_delay = knobs.map_or(Duration::ZERO, |knobs| knobs.ack_delay);
 
         let required = input.required_containers;
@@ -2387,6 +2442,8 @@ where
         // span its incarnations; a nonzero `ack_delay` makes its application slow to
         // acknowledge. Returns the sink, the shard engine's mailbox and the height
         // the node's marshal dispatches first.
+        let finalized = invariants::HonestFinalizations::default();
+        let log = FinalizedLog::default();
         let start_honest =
             async |oracle: &mut commonware_p2p::simulated::Oracle<
                 PublicKeyOf<P>,
@@ -2421,6 +2478,7 @@ where
                     claims_rng.as_ref().map(|_| participants.clone()),
                     application,
                     ack_delay,
+                    &log,
                 )
                 .await;
                 if let Some(rng) = &claims_rng {
@@ -2481,7 +2539,10 @@ where
                     tap_elector(tap, P::elector(input.term_length, input.optimistic_views)),
                     observed,
                     marshaled.clone(),
-                    DurabilityTap::new(tap_finalized(tap, marshaled), durability),
+                    invariants::FinalizationTap::new(
+                        DurabilityTap::new(tap_finalized(tap, marshaled), durability),
+                        finalized.clone(),
+                    ),
                     genesis_commitment,
                     input.forwarding,
                     (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
@@ -2710,7 +2771,7 @@ where
         {
             let idx = schedule.victim();
             schedule.lead_in(&context, &application).await;
-            let before = Observed::read(&context, &mailbox, &application).await;
+            let before = Observed::read(&context, &mailbox, &application, idx, &stack_label).await;
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
@@ -2848,6 +2909,7 @@ where
             &|_| false,
             None,
         );
+        invariants::check_finalized_delivery(&honest_apps, &finalized, &log, &stack_label);
         let mut blocked = Vec::new();
         if claims_rng.is_some() {
             let pairs = oracle.blocked().await.expect("network is running");
@@ -2940,6 +3002,25 @@ mod tests {
         let _ = run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
     }
 
+    /// A `Stage` run that must reach the last height of its epoch holds every
+    /// check, its progress among them, on both stacks under the smallest sizes:
+    /// an archive section per block, one repair at a time, mailboxes of one, an
+    /// acknowledgement window of one and a journal section per view (no-panic
+    /// smoke).
+    #[test]
+    fn stage_runs_under_the_smallest_sizes_smoke() {
+        let _sizes = commonware_consensus_fuzz_core::sizes::force(
+            commonware_consensus_fuzz_core::sizes::Sizes::SMALLEST,
+        );
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(
+            stage_input(MAX_REQUIRED),
+            None,
+            None,
+            None,
+        );
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(MAX_REQUIRED));
+    }
+
     /// The coding stack checks the same `Stage` run.
     #[test]
     #[should_panic(expected = "marshal: no post-GST progress")]
@@ -2956,6 +3037,119 @@ mod tests {
             ..stage_input(MAX_REQUIRED + 1)
         };
         let _ = run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+    }
+
+    /// A live control of the delivery tie: every honest engine's
+    /// finalizations of the first finalized round are recorded as another
+    /// block, so the delivered chain no longer matches them.
+    #[test]
+    #[should_panic(expected = "Invariant violation: delivered_blocks_are_finalized:")]
+    fn a_misrecorded_finalization_fails_the_delivery_tie() {
+        let _planted = invariants::plant::other_finalization();
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(stage_input(3), None, None, None);
+    }
+
+    /// The coding stack's control of the delivery tie, as
+    /// [a_misrecorded_finalization_fails_the_delivery_tie].
+    #[test]
+    #[should_panic(expected = "Invariant violation: delivered_blocks_are_finalized:")]
+    fn coding_misrecorded_finalization_fails_the_delivery_tie() {
+        let _planted = invariants::plant::other_finalization();
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(3));
+    }
+
+    /// Planted control of the walks below the finalizations: every block a
+    /// walk reaches below the one it started from is recorded as another, so
+    /// the delivered chain no longer matches the walks.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: below the finalization"
+    )]
+    fn a_misrecorded_ancestor_fails_the_delivery_tie() {
+        let _planted = invariants::plant::other_ancestor();
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(stage_input(3), None, None, None);
+    }
+
+    /// The coding stack's control of the walk, as
+    /// [a_misrecorded_ancestor_fails_the_delivery_tie].
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: below the finalization"
+    )]
+    fn coding_misrecorded_ancestor_fails_the_delivery_tie() {
+        let _planted = invariants::plant::other_ancestor();
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(3));
+    }
+
+    /// Planted control of a delivery above every finalization: the tie sees
+    /// none, so every delivery above genesis is above all of them.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: above every finalized chain"
+    )]
+    fn a_delivery_above_every_finalization_fails_the_delivery_tie() {
+        let _planted = invariants::plant::no_finalizations();
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(stage_input(3), None, None, None);
+    }
+
+    /// The coding stack's control of a delivery above every finalization, as
+    /// [a_delivery_above_every_finalization_fails_the_delivery_tie].
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: above every finalized chain"
+    )]
+    fn coding_delivery_above_every_finalization_fails_the_delivery_tie() {
+        let _planted = invariants::plant::no_finalizations();
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(3));
+    }
+
+    /// Planted control of a height every walk skips: the walks leave out the
+    /// link of every block at height 1, so the deliveries there are below the
+    /// finalized chains but on none of them.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: no finalized chain reaches height"
+    )]
+    fn an_unwalked_height_fails_the_delivery_tie() {
+        let _planted = invariants::plant::unlinked_first_height();
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(stage_input(3), None, None, None);
+    }
+
+    /// The coding stack's control of a height every walk skips, as
+    /// [an_unwalked_height_fails_the_delivery_tie].
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: no finalized chain reaches height"
+    )]
+    fn coding_unwalked_height_fails_the_delivery_tie() {
+        let _planted = invariants::plant::unlinked_first_height();
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(3));
+    }
+
+    /// A Disrupter that leads every view it can, with two conflicting blocks
+    /// to every honest node, and joins quorums, over single-view terms and
+    /// over three-view terms with lookahead, on the deferred and inline
+    /// wrappers (no-panic smoke).
+    #[test]
+    fn a_leading_disrupter_smoke() {
+        let _plan = disrupter::force(disrupter::Plan {
+            always_active: true,
+            noise: false,
+            lead: true,
+            receivers: disrupter::Receivers::Both,
+            join: true,
+        });
+        for input in [smoke_input(vec![0], 6), stage_input(MAX_REQUIRED)] {
+            let _ =
+                run_standard_disrupter::<SimplexCertificateMock>(input.clone(), None, None, None);
+            let _ = run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+                MarshalChoice::Inline,
+                input,
+                None,
+                None,
+                None,
+            );
+        }
     }
 
     /// A `Stage` run over multi-view terms with lookahead passes on both stacks.
@@ -3372,6 +3566,8 @@ mod tests {
     /// the rule inside one incarnation allows at most an exact repeat of the tip.
     #[test]
     fn crash_replays_unacknowledged_deliveries() {
+        // The replay needs the default acknowledgement window.
+        let _sizes = sizes::force(sizes::Sizes::default());
         for inline in [false, true] {
             let crash = Crash {
                 ack_delay: Duration::from_secs(1),
@@ -3459,6 +3655,8 @@ mod tests {
     /// and the stack.
     #[test]
     fn a_post_gst_miss_names_each_node_and_the_stack() {
+        // The message names the default acknowledgement window.
+        let _sizes = sizes::force(sizes::Sizes::default());
         let input = smoke_input(vec![0], 3);
         let crash = crash(
             Duration::from_secs(2),
@@ -3603,6 +3801,8 @@ mod tests {
     /// delivered before.
     #[test]
     fn coding_crash_replays_unacknowledged_deliveries() {
+        // The replay needs the default acknowledgement window.
+        let _sizes = sizes::force(sizes::Sizes::default());
         let crash = Crash {
             ack_delay: Duration::from_secs(1),
             ..crash(

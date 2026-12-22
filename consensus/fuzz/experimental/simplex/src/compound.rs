@@ -82,7 +82,20 @@ impl fmt::Display for Report {
 /// The entry of `exp_simplex_cert_mock_compound`: the Standard run of
 /// `envelope`'s input with its stacked faults (see the module documentation).
 pub fn fuzz<P: Simplex>(envelope: FaultEnvelope<FuzzInput>) -> Report {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     run(envelope, standard::<P, Standard, CodeCoverage>)
+}
+
+/// [`fuzz`] over the certificate mock, with the scheme drawn per input from
+/// the runtime tape of the wrapped input, as [`crate::fuzz_cert_mock`] draws
+/// it: the attributable mock for one input in four, the plain one otherwise.
+#[cfg(any(feature = "mocks", test))]
+pub fn fuzz_cert_mock(envelope: FaultEnvelope<FuzzInput>) -> Report {
+    if crate::draws_attributable(envelope.inner.runtime_tape()) {
+        fuzz::<crate::SimplexCertificateMockAttributable>(envelope)
+    } else {
+        fuzz::<crate::SimplexCertificateMock>(envelope)
+    }
 }
 
 /// [`fuzz`] with the run `f` of the prepared input.
@@ -196,6 +209,17 @@ mod tests {
         let mut data = vec![0u8; len];
         TestRng::new(seed).fill_bytes(&mut data);
         data
+    }
+
+    /// Both certificate mocks reach the compound target: over envelopes decoded
+    /// as the target decodes them, [`fuzz_cert_mock`]'s draw picks the
+    /// attributable mock for some and the plain one for the others.
+    #[test]
+    fn both_certificate_mocks_reach_the_compound_target() {
+        let drawn: std::collections::BTreeSet<bool> = (0..64)
+            .map(|seed| crate::draws_attributable(decode(&bytes(seed, 96)).inner.runtime_tape()))
+            .collect();
+        assert_eq!(drawn, std::collections::BTreeSet::from([false, true]));
     }
 
     /// Three inputs that stack all three axes and check progress: two with an

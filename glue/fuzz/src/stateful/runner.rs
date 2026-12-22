@@ -19,8 +19,7 @@ use super::{
     liveness::LivenessOutcome,
     marshal::Marshal,
     stack::{
-        ElectorConfig, EngineConfig, MAX_PENDING_ACKS, PipelineConfig, SYNC_CONFIG,
-        register_channels, spawn_engine,
+        ElectorConfig, EngineConfig, PipelineConfig, SYNC_CONFIG, register_channels, spawn_engine,
     },
 };
 use commonware_consensus::{
@@ -373,6 +372,8 @@ pub(super) struct NodeConfig<EC> {
     pub(super) prune: Option<PruneConfig>,
     /// Early handoff decision returned by `Application::prepare`.
     pub(super) handoff: Handoff<()>,
+    /// Whether the workload writes the branch key.
+    pub(super) branch_key: bool,
     /// Sync engine tuning.
     pub(super) sync: SyncEngineConfig,
     /// Request peer state sync at every start. The startup plan honours the
@@ -385,14 +386,16 @@ pub(super) struct NodeConfig<EC> {
 }
 
 impl<EC> NodeConfig<EC> {
-    /// A node that never state syncs, with pruning `prune` and early handoff
-    /// decision `handoff`.
-    pub(super) const fn new(elector: EC, prune: Option<PruneConfig>, handoff: Handoff<()>) -> Self {
+    /// A node that never state syncs, with pruning `prune`, the early
+    /// handoff decision and branch key of `pipeline`, and the sync tuning of
+    /// the run's size plan.
+    pub(super) fn new(elector: EC, prune: Option<PruneConfig>, pipeline: PipelineConfig) -> Self {
         Self {
             elector,
             prune,
-            handoff,
-            sync: SYNC_CONFIG,
+            handoff: pipeline.handoff,
+            branch_key: pipeline.branch_key,
+            sync: super::sizes::sync_config(SYNC_CONFIG),
             state_sync: false,
             #[cfg(feature = "stateful-cert-mock-rollback-db")]
             rollback: None,
@@ -522,6 +525,7 @@ where
             cluster.genesis.clone(),
             observations.clone(),
             config.handoff,
+            config.branch_key,
         ),
         observations: observations.clone(),
         prune: config.prune,
@@ -553,7 +557,7 @@ pub(super) fn retention_window<B: Backend, M: Marshal>(
 ) -> RetentionWindow {
     RetentionWindow {
         heights: prune.map_or(u64::MAX, |config| {
-            (MAX_PENDING_ACKS.get() + config.retained_qmdb_blocks) as u64
+            (super::sizes::max_pending_acks().get() + config.retained_qmdb_blocks) as u64
         }),
         initial_floor: B::prune_floor(&genesis.commitment),
     }
@@ -660,7 +664,7 @@ pub(super) fn check_invariants<B: Backend, M: Marshal, EC>(
     let (retention_checks, prunes) =
         invariants::check_retention(&correct, retention_window::<B, M>(prune, genesis));
     let (sync_starts, synced_nodes) = invariants::check_state_sync(&correct);
-    invariants::check_durability_bracket(&correct, MAX_PENDING_ACKS.get());
+    invariants::check_durability_bracket(&correct, super::sizes::max_pending_acks().get());
     let (chain_heights, unlinked_anchors) =
         invariants::check_chain_of_blocks(&correct, genesis.digest());
     let state_comparisons = invariants::check_state_agreement(&correct);
@@ -900,6 +904,7 @@ mod tests {
             pipeline: PipelineConfig {
                 handoff: Handoff::Wait,
                 optimistic_views: commonware_consensus::types::ViewDelta::zero(),
+                branch_key: true,
             },
             outcome: Outcome::Suffix,
             liveness: LivenessOutcome::Skipped(super::super::liveness::LivenessSkip::PruneEnabled),
@@ -929,6 +934,7 @@ mod tests {
         let pipeline = PipelineConfig {
             handoff: Handoff::Wait,
             optimistic_views: commonware_consensus::types::ViewDelta::zero(),
+            branch_key: true,
         };
         assert!(report(Some(1)).measured());
         assert!(report(None).measured());

@@ -632,6 +632,7 @@ fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
         .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
     // `L`'s engine may crash, so its syncs wait and the crash can land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    let _sizes = super::sizes::arm(&input.raw_bytes);
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config)
             .start(|context| run::<B>(context, input, plan, pipeline, mode, window, trace))
@@ -668,7 +669,7 @@ async fn run<B: Backend>(
         .collect();
     let mut nodes = Vec::with_capacity(observations.len());
     for (index, node) in observations.iter().enumerate() {
-        let mut config = NodeConfig::new(elector.clone(), prune, pipeline.handoff);
+        let mut config = NodeConfig::new(elector.clone(), prune, pipeline);
         config.rollback = partition.filter(index, roles, &plan);
         nodes.push(
             CorrectEngine::<B, Standard, _>::start(&context, &cluster, index, config, node.clone())

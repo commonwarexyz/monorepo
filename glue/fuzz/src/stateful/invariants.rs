@@ -90,6 +90,12 @@ impl EngineObservations {
         Self::default()
     }
 
+    /// An identity of this engine's records, shared by its clones.
+    #[cfg(test)]
+    pub(super) fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     fn record_delivery<M: Marshal>(&self, block: &Block<M>) {
         let mut records = self.0.lock();
         records.delivered.push((block.height(), block.digest()));

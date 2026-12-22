@@ -167,9 +167,9 @@ produces, and on whether a block verifies.
   `TargetPolicy::AdvanceGlobalMax`, and a separate timer-derived recovery window):
   - `restarts`, `restarts_db`, and `state_sync` assert I16 over all four nodes whenever
     `prune == None` and no clogs or slow links are armed; pruned runs (`prune == Some(_)`) remain
-    safety-only because `PruneControls` retains only `MAX_PENDING_ACKS + 1 + retained_marshal_blocks`
-    (3 to 9 blocks), which can legally strand a restarted or late-joining node behind the prune
-    boundary.
+    safety-only because `PruneControls` retains only `W + 1 + retained_marshal_blocks`, where `W`
+    is the run's acknowledgement window (2, or 1 or 4 under a size plan; `sizes.rs`), so 2 to 11
+    blocks, which can legally strand a restarted or late-joining node behind the prune boundary.
   - `rollback_db` asserts I16 on every run: over all four nodes when `prune == None` or `L` does
     not crash, and over the surviving 3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)` and
     `L` crashes (since `L` can legally fall behind the marshal prune boundary while down, whereas
@@ -260,9 +260,12 @@ produces, and on whether a block verifies.
   compact, keyless standard, and keyless compact. Each run MUST instantiate one real database of
   the selected class behind `Single` and drive it through Stateful's genesis, batch creation and
   forking, application mutation, merkleization, apply, finalize, and crash/restart recovery paths
-  under the existing safety invariants. The Twins target MUST use the representative `any` adapter;
-  adapter diversity is not crossed with the Twins adversary because restart recovery already
-  exercises the adapter lifecycle and the separate search spaces avoid redundant cost. Merely
+  under the existing safety invariants. The standard and coding Twins targets MUST use the
+  representative `any` adapter. Two Twins database-adapter targets run the Twins cluster of
+  section 7.1, one over the standard and one over the coding marshal, with the adapter class their
+  structured input selects from the same list, so a compromised identity's sibling blocks meet
+  every adapter's state model under both marshal variants; restart recovery stays in the restart
+  database-adapter target. Merely
   constructing an adapter or testing the underlying storage directly does not satisfy this
   requirement.
 - **R19 — Adapter-correct workload.** The fuzz application MUST respect the selected database
@@ -270,7 +273,15 @@ produces, and on whether a block verifies.
   compact adapters are not assumed to support historical reads. The keyed adapters, `any` and
   `current`, receive updates and deletes: each block bumps a counter, records its height, moves a
   balance between two of a fixed set of accounts, and inserts, deletes, or re-inserts one key of a
-  small pool, each a function of the height. Every proposed or verified block
+  small pool, each a function of the height. Under the run's branch key (R29), every block also
+  records a tag of its parent and its view: the keyed adapters write it under one branch key, and
+  the append-only adapters write it in the eight bytes after the value. Two siblings at one height
+  differ in their parent or their view, so they leave different states, and a batch built on a
+  losing sibling leaves a state off the block's commitment, which Stateful's own commitment checks,
+  I2, and I14 can each see.
+  Without the branch key, siblings on one parent leave the same state, the case Stateful's own
+  ancestry check alone guards; the immutable adapters' fresh key names the parent and the view
+  either way. Every proposed or verified block
   MUST commit to the selected adapter's exact sync target. For `current`, the application MUST
   additionally commit to and verify the canonical state root separately because its sync target
   covers the operations root and range rather than the canonical root. Application behavior MUST
@@ -320,7 +331,8 @@ produces, and on whether a block verifies.
   discover its floor through the real `Probe` from the serving nodes, sync its database set
   through the real p2p sync source from their resolvers, and hand off to marshal-driven processing
   through the real Stateful actor. Every node serves floors and sync operations. The input MUST
-  control the sync batch size, an optional crash of the joiner at a chosen stage of its sync and
+  control the sync batch size (the run's size plan, `sizes.rs`, may take a fetch batch of 1 or 2
+  and an apply batch of 1 instead), an optional crash of the joiner at a chosen stage of its sync and
   handoff, the general restart schedule over every node, and pruning per R24. A restarted joiner
   MUST request state sync again and leave the startup plan to decide: an interrupted sync resumes
   from its persisted floor or a newer discovered one, and a completed sync is never repeated.
@@ -395,8 +407,10 @@ produces, and on whether a block verifies.
     (`optimistic_views`): zero when `term_length == 1`, and sampled over `0..=term_length + 2`
     when `term_length > 1`. The maximum sampled lookahead MUST stay within the coding shard
     engine's commitment-record bound (`records >= 2 * (max(1, optimistic_views) + 2)`).
+  - After the handoff decision and the lookahead, the same stream draws the branch key (R19),
+    armed in three runs of four; drawn last, it leaves the earlier draws unchanged.
   - Every correct node and the Twins primary half MUST receive the same handoff decision and
-    elector lookahead (P1).
+    elector lookahead (P1), and every engine the same branch key.
   - `CorrectApp::prepare` MUST return `Handoff::Wait` immediately when the run's decision is
     `Wait`, and otherwise reuse `CorrectApp::propose` and wrap any built proposal in that decision
     (returning `Handoff::Wait` if `propose` declines).
@@ -486,6 +500,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_twins.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_twins_coding.rs`
+- `glue/fuzz/fuzz_targets/stateful_cert_mock_twins_db.rs`
+- `glue/fuzz/fuzz_targets/stateful_cert_mock_twins_coding_db.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db_clog.rs`
@@ -584,7 +600,8 @@ proposals within the target term are confined to `P` alike.
 ### 7.1 Twins
 
 1. **Setup.** Four identities and five engines are constructed per R4 and R11 using the
-   representative `any` adapter. The compromised identity's channels are split per A1. The
+   representative `any` adapter, or, in the two database-adapter Twins targets, the adapter class
+   the input selects. The compromised identity's channels are split per A1. The
    standard and coding targets differ only in the marshal variant every engine runs; under the
    coding marshal the dissemination channel carries shards, which name no view and so reach both
    halves.
@@ -919,7 +936,7 @@ state-sync targets.
   flight, not durable; genesis (height 0) is acknowledged through redelivery without being applied.
   `marshal_durable` is the higher of the previous start's recovered marshal processed height and,
   when the previous incarnation did not sync and was delivered strictly more than
-  `W = MAX_PENDING_ACKS` distinct heights, its `(len - W)`-th delivered height; `min_durable` is
+  `W` (the run's acknowledgement window, `sizes::max_pending_acks`) distinct heights, its `(len - W)`-th delivered height; `min_durable` is
   the higher of `marshal_durable` and the previous start's sync height. The sync height is the
   stateful actor's own record, which it may persist before marshal syncs the matching
   acknowledgement (genesis when nothing was processed, or a completed peer sync), so it bounds
@@ -946,10 +963,15 @@ state-sync targets.
   together with four opening balances, every pool key with the value of its last insert at or
   below `h` or absent if a delete followed it, the height key of every `k` in `1..=h` with `k`,
   and no height key of `h + 1..=m`, where `m` is the highest height the node applied before.
+  Under the branch key it MUST also hold the branch key with the tag of the block it applied at
+  `h`.
   The append-only workloads write, at height `k`, one value, `k` plus the bump, under a fresh
   key or as an append, and commit: a node of immutable or keyless standard that applied `h` MUST
   hold that value in the write at location `2k - 1` for every `k` in `1..=h` its log retains,
-  and exactly `2h + 1` operations. These closed forms are functions of `h` alone. A fold over a
+  and exactly `2h + 1` operations. Under the branch key the write of `h` MUST carry the tag of
+  the block applied at `h`; an older write carries the tag of a block the read-back does not
+  name, so only its value is judged. Apart from the tag of the block at `h`, these closed forms
+  are functions of `h` alone. A fold over a
   node's `finalized` calls is not the model: those calls skip the heights a peer sync brings in
   and repeat heights after a crash. The observable is the value the database's own reads return
   for each key or write, read by the correct application in `finalized` while the database holds
@@ -1241,6 +1263,17 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    observation boundary, after the database answered, the value one engine reads at one height
    is perturbed, or the root its proofs are checked against has one byte flipped: I14 fails, I1
    and I2 pass, and `invariants.rs` is unchanged.
+
+   The branch key has an ancestry control: on an unpruned restart run under the branch key, the
+   first engine to execute height 2 builds and processes every block at that height as a sibling
+   on the same parent in the next view would, and takes the result as the block's, as an engine
+   that reused a build of a losing sibling does. Its state departs from the block's commitment,
+   and Stateful's own check of the finalized block's reconstruction stops the run. The same plant
+   without the branch key leaves the block's own state, and the run passes: a build on a losing
+   sibling is then visible to no check but Stateful's ancestry check. That ancestry check is
+   production code, which the harness does not change, so it stays in place: the plant does not
+   bypass it but hands the engine the state a reused sibling build leaves, which is all its
+   absence would let through.
 
    Every other runtime invariant has a live control as well: a test-only fault, planted for one
    test and removed when the test ends, also on unwind, in what one engine reports or records on

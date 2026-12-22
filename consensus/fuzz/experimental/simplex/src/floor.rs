@@ -286,6 +286,7 @@ type Recorder<P> = commonware_consensus_fuzz_core::simplex_audit::RecordingRepor
 /// Fuzz the audited Standard harness with honest engines that start from a
 /// finalized floor (see [`FloorMode`]).
 pub fn fuzz_floor_audit<P: simplex::Simplex>(input: FloorFuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     print_floor_input::<P>(&input);
     let raw_bytes = input.base.raw_bytes.clone();
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
@@ -349,6 +350,7 @@ fn runtime_config(input: &FloorFuzzInput) -> deterministic::Config {
 /// One floor run, checked by the audited Standard oracles with the floor
 /// extensions.
 fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(input.base.runtime_tape());
     let executor = deterministic::Runner::new(runtime_config(&input));
     executor.start(move |mut context| async move {
         let FloorFuzzInput {
@@ -713,6 +715,7 @@ fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
             FloorMode::LateJoiner { .. } => vec![honest.last().expect("the joiner runs").clone()],
         };
         let summary = commonware_consensus_fuzz_core::simplex_audit::summaries(&honest);
+        crate::check_managed_engines(managed.iter_mut());
         invariants::check_no_invalid_certificates(&honest);
         if byzantine.is_empty() {
             invariants::check_no_invalid_reports(&summary);

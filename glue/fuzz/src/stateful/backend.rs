@@ -227,6 +227,9 @@ pub(super) struct Transition {
     /// The state transition to apply. The correct application and the
     /// faulty one differ only here.
     pub(super) bump: u64,
+    /// Whether the workload records the block's [`branch_tag`]: under the
+    /// branch key in a keyed workload, beside the value in the others.
+    pub(super) branch_key: bool,
 }
 
 impl Transition {
@@ -249,7 +252,8 @@ impl Transition {
         ])
     }
 
-    /// The value one block records under an append-only workload.
+    /// The value one block records under an append-only workload, with the
+    /// block's [`branch_tag`] beside it under the branch key.
     fn value(&self) -> Digest {
         #[allow(unused_mut)]
         let mut value = self.height.get().wrapping_add(self.bump);
@@ -257,8 +261,38 @@ impl Transition {
         if let Some(plant::Workload::ValueAbove(_)) = plant::workload(self.height.get()) {
             value += 1;
         }
-        u64_to_digest(value)
+        if self.branch_key {
+            tagged(value, branch_tag(&self.parent, self.view))
+        } else {
+            u64_to_digest(value)
+        }
     }
+}
+
+/// The tag of the block with parent `parent` at view `view`. Two siblings at
+/// one height differ in their parent or their view, so they record different
+/// tags, and their states differ.
+pub(super) fn branch_tag(parent: &Digest, view: View) -> u64 {
+    digest_to_u64(&Sha256::hash(&[
+        b"branch",
+        parent.as_ref(),
+        &view.get().to_be_bytes(),
+    ]))
+}
+
+/// `value` with `tag` in the eight bytes after it.
+fn tagged(value: u64, tag: u64) -> Digest {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&value.to_be_bytes());
+    bytes[8..16].copy_from_slice(&tag.to_be_bytes());
+    Digest::from(bytes)
+}
+
+/// `digest` without the tag [`tagged`] puts in it.
+fn untagged(digest: Digest) -> Digest {
+    let mut bytes: [u8; 32] = digest.as_ref().try_into().expect("digest is 32 bytes");
+    bytes[8..16].fill(0);
+    Digest::from(bytes)
 }
 
 /// One database-adapter class.
@@ -438,6 +472,10 @@ macro_rules! keyed_state {
             if let Some((slot, value)) = pool {
                 batches = batches.write(pool_key(slot), value.map(u64_to_digest));
             }
+            if transition.branch_key {
+                let tag = branch_tag(&transition.parent, transition.view);
+                batches = batches.write(branch_key(), Some(u64_to_digest(tag)));
+            }
             batches.merkleize().await.map_err(Into::into)
         }
 
@@ -460,6 +498,11 @@ macro_rules! keyed_state {
 /// The key the keyed workload keeps its counter under.
 pub(super) fn counter_key() -> Digest {
     Sha256::hash(&[b"counter"])
+}
+
+/// The key the keyed workload keeps the last block's [`branch_tag`] under.
+pub(super) fn branch_key() -> Digest {
+    Sha256::hash(&[b"branch"])
 }
 
 /// The key the keyed workload records height `height` under.
@@ -537,6 +580,8 @@ pub(super) enum FoldKey {
     Pool(u64),
     /// The height key of a height.
     Height(u64),
+    /// The branch key.
+    Branch,
     /// The write of a height in an append-only workload.
     Write(u64),
 }
@@ -548,18 +593,30 @@ impl fmt::Display for FoldKey {
             Self::Account(account) => write!(f, "the key of account {account}"),
             Self::Pool(slot) => write!(f, "the key of pool slot {slot}"),
             Self::Height(height) => write!(f, "the height key of {height}"),
+            Self::Branch => f.write_str("the branch key"),
             Self::Write(height) => write!(f, "the write of height {height}"),
         }
     }
 }
 
 /// A value as a mismatch shows it: the integer the workload wrote when the
-/// digest encodes one, its hex otherwise, or "nothing".
+/// digest encodes one, with its branch tag when it carries one, its hex
+/// otherwise, or "nothing".
 fn shown(value: Option<Digest>) -> String {
     match value {
         None => "nothing".to_string(),
         Some(digest) if digest == u64_to_digest(digest_to_u64(&digest)) => {
             digest_to_u64(&digest).to_string()
+        }
+        Some(digest) if untagged(digest) == u64_to_digest(digest_to_u64(&digest)) => {
+            let tag: [u8; 8] = digest.as_ref()[8..16]
+                .try_into()
+                .expect("digest is 32 bytes");
+            format!(
+                "{} tagged {:016x}",
+                digest_to_u64(&digest),
+                u64::from_be_bytes(tag)
+            )
         }
         Some(digest) => digest.to_string(),
     }
@@ -647,6 +704,8 @@ pub(super) struct FoldPlan {
     highest: u64,
     /// Whether this read-back covers every height and proves what it reads.
     sweep: bool,
+    /// Under the branch key, the [`branch_tag`] of the block at `height`.
+    branch: Option<u64>,
 }
 
 impl FoldPlan {
@@ -660,7 +719,19 @@ impl FoldPlan {
             lowest: if sweep { 1 } else { height.max(1) },
             highest: absent_through.max(height),
             sweep,
+            branch: None,
         }
+    }
+
+    /// This read-back under the branch key, with `branch` the
+    /// [`branch_tag`] of the block at its height; `None` without the key.
+    /// The keyed workload's branch key must hold it, and an append-only
+    /// workload's write of the height must carry it. An older write carries
+    /// the tag of a block the plan does not name, so only its value is
+    /// judged.
+    pub(super) const fn with_branch(mut self, branch: Option<u64>) -> Self {
+        self.branch = branch;
+        self
     }
 
     /// Every key the keyed workload's read-back reads, in order, with the
@@ -673,6 +744,11 @@ impl FoldPlan {
                     .map(move |account| (FoldKey::Account(account), balance(account, height))),
             )
             .chain((0..POOL).map(move |slot| (FoldKey::Pool(slot), pooled(slot, height))))
+            .chain(
+                self.branch
+                    .filter(|_| height > 0)
+                    .map(|tag| (FoldKey::Branch, Some(tag))),
+            )
             .chain(
                 (self.lowest..=self.highest)
                     .map(move |key| (FoldKey::Height(key), (key <= height).then_some(key))),
@@ -699,6 +775,7 @@ impl FoldPlan {
         for slot in 0..POOL {
             hold(FoldKey::Pool(slot), pooled(slot, height));
         }
+        hold(FoldKey::Branch, self.branch);
         for key in 1..=height {
             hold(FoldKey::Height(key), Some(key));
         }
@@ -813,7 +890,7 @@ impl FoldPlan {
         let departure = |found: Vec<Option<Digest>>| {
             (first..=self.height)
                 .zip(found)
-                .find(|(height, found)| *found != Some(u64_to_digest(height + 1)))
+                .find(|(height, found)| !self.write_holds(*height, *found))
                 .map(|(height, found)| FoldMismatch::Value {
                     key: FoldKey::Write(height),
                     expected: Some(height + 1),
@@ -838,6 +915,19 @@ impl FoldPlan {
         fold
     }
 
+    /// Whether `found` is the append-only write of `height`: its value
+    /// `height + 1`, tagged under the branch key as [`Self::with_branch`]
+    /// says.
+    fn write_holds(&self, height: u64, found: Option<Digest>) -> bool {
+        let value = u64_to_digest(height + 1);
+        match (self.branch, found) {
+            (_, None) => false,
+            (None, Some(found)) => found == value,
+            (Some(tag), Some(found)) if height == self.height => found == tagged(height + 1, tag),
+            (Some(_), Some(found)) => untagged(found) == value,
+        }
+    }
+
     /// The height of the first write an append-only read-back reads: its
     /// lowest height, or the lowest whose write lies at or above `floor`, the
     /// database's inactivity floor (what `get_many` serves from); `None` if it
@@ -856,6 +946,7 @@ impl FoldKey {
             Self::Account(account) => account_key(account),
             Self::Pool(slot) => pool_key(slot),
             Self::Height(height) => height_key(height),
+            Self::Branch => branch_key(),
             Self::Write(_) => unreachable!("a write has no key"),
         }
     }
@@ -1008,6 +1099,44 @@ pub(super) mod plant {
         static OBSERVED: Cell<Option<Observed>> = const { Cell::new(None) };
         static REPORTED: Cell<Option<Reported>> = const { Cell::new(None) };
         static READS_THROUGH: Cell<usize> = const { Cell::new(0) };
+        static SIBLING: Cell<Option<Sibling>> = const { Cell::new(None) };
+    }
+
+    /// The ancestry control of the branch key: at one height, one engine
+    /// builds and processes every block as a sibling on the same parent in
+    /// the next view would, and takes the result as the block's, as an engine
+    /// that reused a build of a losing sibling does. The first engine to
+    /// execute the height on this thread becomes that engine.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) struct Sibling {
+        height: u64,
+        engine: Option<usize>,
+    }
+
+    /// Plant a [`Sibling`] at `height` on this thread until the returned
+    /// guard drops, as [`arm`] does.
+    pub(in super::super) fn sibling(height: u64) -> Armed<Sibling> {
+        Armed {
+            slot: &SIBLING,
+            previous: SIBLING.replace(Some(Sibling {
+                height,
+                engine: None,
+            })),
+        }
+    }
+
+    /// The view `engine` executes a block at `height` of view `view` as:
+    /// the next one if it is the planted [`Sibling`], `view` otherwise.
+    pub(in super::super) fn sibling_view(height: Height, engine: usize, view: View) -> View {
+        let Some(mut planted) = SIBLING.get() else {
+            return view;
+        };
+        if planted.height != height.get() {
+            return view;
+        }
+        let chosen = *planted.engine.get_or_insert(engine);
+        SIBLING.set(Some(planted));
+        if chosen == engine { view.next() } else { view }
     }
 
     /// Plant `workload` in every execution on this thread until the returned
@@ -1913,6 +2042,7 @@ mod tests {
                 parent: Digest::EMPTY,
                 height: Height::new(1),
                 bump: 1,
+                branch_key: false,
             },
             batches,
         )
@@ -1934,10 +2064,21 @@ mod tests {
         heights: u64,
         plan: impl Fn(u64) -> FoldPlan,
     ) -> Vec<Option<StateFold>> {
+        read_backs_with::<B>(context, prefix, heights, false, plan).await
+    }
+
+    /// [`read_backs`] with the branch key `branch_key`.
+    async fn read_backs_with<B: Backend>(
+        context: &deterministic::Context,
+        prefix: &str,
+        heights: u64,
+        branch_key: bool,
+        plan: impl Fn(u64) -> FoldPlan,
+    ) -> Vec<Option<StateFold>> {
         let mut databases = fresh::<B>(context, prefix).await;
         let mut folds = Vec::new();
         for height in 1..=heights {
-            databases = apply_height::<B>(databases, height).await;
+            databases = apply_height_with::<B>(databases, height, branch_key).await;
             let reader = databases.reader();
             let db = reader.read().await.expect("database writer is live");
             folds.push(B::read_back(&db, &plan(height)).await);
@@ -1959,6 +2100,15 @@ mod tests {
     /// Execute `height` under the correct bump and apply it, through the
     /// batch, merkleize, and apply path the stateful actor drives.
     async fn apply_height<B: Backend>(databases: Databases<B>, height: u64) -> Databases<B> {
+        apply_height_with::<B>(databases, height, false).await
+    }
+
+    /// [`apply_height`] with the branch key `branch_key`.
+    async fn apply_height_with<B: Backend>(
+        databases: Databases<B>,
+        height: u64,
+        branch_key: bool,
+    ) -> Databases<B> {
         let batches = Databases::<B>::new_batches(&databases.reader())
             .await
             .expect("database writer is live");
@@ -1968,6 +2118,7 @@ mod tests {
                 parent: u64_to_digest(height - 1),
                 height: Height::new(height),
                 bump: 1,
+                branch_key,
             },
             batches,
         )
@@ -2031,6 +2182,98 @@ mod tests {
             check::<KeylessStandard>(&context, 0).await;
             check::<ImmutableCompact>(&context, 0).await;
             check::<KeylessCompact>(&context, 0).await;
+        });
+    }
+
+    /// Under the branch key, the read-back of I14 holds on every adapter after
+    /// every height, on a sweep and on a read of one height, when the plan
+    /// names the tag of the block at its height, and departs at the first
+    /// height when it names another.
+    #[test]
+    fn every_adapter_reads_back_its_branch_key() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn check<B: Backend>(context: &deterministic::Context) {
+                let tag = |height: u64| branch_tag(&u64_to_digest(height - 1), View::new(height));
+                for sweep in [true, false] {
+                    let prefix = format!("branch-{sweep}");
+                    let folds = read_backs_with::<B>(context, &prefix, 9, true, |height| {
+                        FoldPlan::new(height, height + 2, sweep).with_branch(Some(tag(height)))
+                    })
+                    .await;
+                    for (height, fold) in (1..).zip(folds) {
+                        let Some(fold) = fold else {
+                            assert!(!B::READS_BACK, "{}", B::NAME);
+                            continue;
+                        };
+                        assert_eq!(fold.mismatch, None, "{} at {height}", B::NAME);
+                    }
+                }
+                let folds = read_backs_with::<B>(context, "branch-other", 1, true, |height| {
+                    FoldPlan::new(height, height, true).with_branch(Some(tag(height) ^ 1))
+                })
+                .await;
+                if let Some(fold) = folds.into_iter().next().flatten() {
+                    assert!(fold.mismatch.is_some(), "{}", B::NAME);
+                }
+            }
+            check::<Any>(&context).await;
+            check::<Current>(&context).await;
+            check::<ImmutableStandard>(&context).await;
+            check::<KeylessStandard>(&context).await;
+            check::<ImmutableCompact>(&context).await;
+            check::<KeylessCompact>(&context).await;
+        });
+    }
+
+    /// Two siblings on one parent, in two views, leave different roots on
+    /// every adapter under the branch key; without it, only the immutable
+    /// adapters, whose fresh key names the view, tell them apart.
+    #[test]
+    fn the_branch_key_separates_siblings() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn root<B: Backend>(
+                context: &deterministic::Context,
+                view: u64,
+                branch_key: bool,
+            ) -> Digest {
+                let databases = fresh::<B>(context, &format!("sibling-{view}-{branch_key}")).await;
+                let batches = Databases::<B>::new_batches(&databases.reader())
+                    .await
+                    .expect("database writer is live");
+                let merkleized = B::execute(
+                    Transition {
+                        view: View::new(view),
+                        parent: Digest::EMPTY,
+                        height: Height::new(1),
+                        bump: 1,
+                        branch_key,
+                    },
+                    batches,
+                )
+                .await
+                .expect("serial execution must succeed");
+                B::commitment(&merkleized).root
+            }
+            async fn check<B: Backend>(context: &deterministic::Context, apart_without: bool) {
+                assert_ne!(
+                    root::<B>(context, 1, true).await,
+                    root::<B>(context, 2, true).await,
+                    "{}",
+                    B::NAME
+                );
+                assert_eq!(
+                    root::<B>(context, 1, false).await != root::<B>(context, 2, false).await,
+                    apart_without,
+                    "{}",
+                    B::NAME
+                );
+            }
+            check::<Any>(&context, false).await;
+            check::<Current>(&context, false).await;
+            check::<ImmutableStandard>(&context, true).await;
+            check::<ImmutableCompact>(&context, true).await;
+            check::<KeylessStandard>(&context, false).await;
+            check::<KeylessCompact>(&context, false).await;
         });
     }
 
@@ -2462,6 +2705,7 @@ mod tests {
                         parent: Digest::EMPTY,
                         height: Height::new(1),
                         bump: 1,
+                        branch_key: false,
                     },
                     batches,
                 )
@@ -2488,6 +2732,7 @@ mod tests {
                     parent: Digest::EMPTY,
                     height: Height::new(1),
                     bump: 1,
+                    branch_key: false,
                 };
                 let batches = Databases::<B>::new_batches(&databases.reader())
                     .await
@@ -2505,6 +2750,7 @@ mod tests {
                         parent: B::commitment(&first).root,
                         height: Height::new(2),
                         bump: 1,
+                        branch_key: false,
                     },
                     child,
                 )

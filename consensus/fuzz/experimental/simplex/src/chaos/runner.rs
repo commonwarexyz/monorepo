@@ -61,7 +61,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     CertifyChoice, FUZZ_LOG_ENV, ManagedValidator, N4F0C4, PublicKeyOf, bounds,
-    build_validator_with_reporter, clog, journaled_votes,
+    build_validator_with_reporter, clog, journaled_votes, progress,
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
     single_node_tear::{self, ShadowStorage, TEAR_TAG, TearPlan},
@@ -101,6 +101,24 @@ pub(crate) const CHAOS_FINISH_SETTLE: Duration = CHAOS_STEP_TIMEOUT;
 pub(super) const CHAOS_LEADER_TIMEOUT: Duration = Duration::from_secs(1);
 /// Certification timeout of every chaos validator.
 pub(super) const CHAOS_CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// When the runtime of an episode of at most `steps` drawn steps times out:
+/// [`progress::DEADLINE_MARGIN`] after the longest a passing episode takes.
+/// Every drawn step and every heal the finishing phase drains takes at most the
+/// jitter, the wait for an unsynced write before a tear, the restart downtime
+/// and the step window; a drawn fault leaves at most one heal pending, so an
+/// episode enacts at most `2 * steps` actions. The liveness window and the
+/// final settle follow. A run still going then is stuck, and a missed window
+/// fails first with its own message.
+fn runtime_deadline(steps: usize) -> Duration {
+    let step = Duration::from_millis(CHAOS_JITTER_MS)
+        + single_node_tear::UNSYNCED_WAIT
+        + CHAOS_RESTART_DOWNTIME
+        + CHAOS_STEP_TIMEOUT;
+    let actions = u32::try_from(steps.saturating_mul(2)).unwrap_or(u32::MAX);
+    step.saturating_mul(actions)
+        .saturating_add(CHAOS_LIVENESS_WINDOW + CHAOS_FINISH_SETTLE + progress::DEADLINE_MARGIN)
+}
 
 pub(super) fn all_nodes_reached(latest: &[u64], nodes: &HashSet<usize>, target: u64) -> bool {
     nodes.iter().all(|node| latest[*node] >= target)
@@ -309,6 +327,10 @@ pub(crate) mod seams {
         /// At the terminal liveness gate of a chaos run, the same record, and
         /// a finalization target no node reaches, so the gate times out.
         StalledViolation,
+        /// Right before the first crash or reload of a chaos run, the vote
+        /// channel of its validator is closed, so its engine returns on its own
+        /// before the abort takes it.
+        ReturnBeforeAbort,
         /// The shadow of the tear scope counts no write as synced, and every
         /// tear plan is clean, so a tear cuts every write since the node's
         /// last open. Never spent.
@@ -622,6 +644,12 @@ async fn enact<P: Simplex, C: Crashes<P>>(
     input: &commonware_consensus_fuzz_core::FuzzInput,
     crashes: &mut C,
 ) {
+    #[cfg(test)]
+    if let Action::Kill(i) | Action::Reload(i) = action
+        && seams::take(|plant| plant == seams::Plant::ReturnBeforeAbort).is_some()
+    {
+        crate::tests::close_vote_channel_of(context, oracle, managed[i].validator()).await;
+    }
     match action {
         Action::Kill(i) => crashes.kill(&mut managed[i], context).await,
         Action::Start(i) => {
@@ -870,7 +898,10 @@ fn run_with<P: Simplex>(
     log::clear();
 
     let rng = FuzzRng::new(input.runtime_tape().to_vec());
-    let cfg = deterministic::Config::new().with_rng(rng);
+    let cfg = deterministic::Config::new()
+        .with_rng(rng)
+        .with_timeout(Some(runtime_deadline(steps)));
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape());
     let executor = deterministic::Runner::new(cfg);
     let mut tears = Tears::new(&input);
 
@@ -1107,6 +1138,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
                 input.handoff,
                 &stops,
             );
+            crate::check_managed_engines(managed.iter_mut());
             clock.drain();
             let mut diag = String::new();
             for (node, reporter) in reporters.iter().enumerate() {
@@ -1158,6 +1190,7 @@ pub(super) async fn episode<P: Simplex, C: Crashes<P>>(
         input.handoff,
         &stops,
     );
+    crate::check_managed_engines(managed.iter_mut());
     let state = context.auditor().state();
     #[cfg(test)]
     if let Some(seams::Plant::Block { by, of }) =
@@ -1281,6 +1314,18 @@ pub(super) mod tests {
             message.starts_with(
                 "assertion `left == right` failed: Invariant violation: non-leader requested proposal in round "
             ),
+            "{message}"
+        );
+    }
+
+    /// A live control of the engine check across an intentional abort: the
+    /// engine of a validator returns on its own just before the run crashes
+    /// or reloads it, and the restart that follows hides nothing.
+    #[test]
+    fn an_engine_return_before_a_restart_fails_a_chaos_episode() {
+        let message = planted_failure(7, seams::Plant::ReturnBeforeAbort);
+        assert!(
+            message.starts_with(crate::invariants::ENGINE_RETURNED),
             "{message}"
         );
     }

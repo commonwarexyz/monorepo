@@ -2,12 +2,10 @@
 
 #[cfg(feature = "mocks")]
 mod fuzz {
-    use commonware_consensus_fuzz_simplex::{
-        CodeCoverage, FuzzInput, SimplexCertificateMock, Standard, fuzz,
-    };
+    use commonware_consensus_fuzz_simplex::{CodeCoverage, FuzzInput, Standard, fuzz_cert_mock};
     use libfuzzer_sys::fuzz_target;
 
     fuzz_target!(|input: FuzzInput| {
-        fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(input);
+        fuzz_cert_mock::<Standard, CodeCoverage>(input);
     });
 }

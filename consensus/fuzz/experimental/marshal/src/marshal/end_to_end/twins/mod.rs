@@ -27,6 +27,7 @@ use super::{
         AlwaysAcceptBlockBuilderApp, ApplicationChoice, BlockContextRegistry, DeliveryReporter,
         FaultTable, FaultyConfig, NodeRole, SelectedBlockBuilderApp,
     },
+    finalized_log::FinalizedLog,
     input::{FloorStart, MarshalMode, MarshalTwinsInput},
     invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
     ring::{NoWorkload, StandardTwinsWorkload},
@@ -82,7 +83,7 @@ use stack::{
     wait_for_liveness,
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt,
     num::NonZeroUsize,
     sync::{
@@ -236,6 +237,14 @@ struct MarshalTwinsState<P: Simplex> {
     taps: Vec<Option<Arc<ReplicaTap<P>>>>,
     /// The primary engine's task, kept only under a continuation.
     actors: Vec<(Role, Handle<()>)>,
+    /// The finalizations the honest engines reported.
+    finalized: invariants::HonestFinalizations,
+    /// What every marshal wrote to its finalized stores.
+    log: FinalizedLog,
+    /// Every finalization read while the floor node waited for its anchor, as
+    /// the reading node, the height and the finalized block, judged against
+    /// the deliveries at the end of the run.
+    floor_reads: BTreeSet<(usize, Height, Sha256Digest)>,
 }
 
 impl<P, A, M, W> MarshalTwinsBackend<P, A, M, W>
@@ -404,7 +413,7 @@ where
             tap_elector(tap, elector),
             automaton,
             builder.clone(),
-            tap_reporter(tap, builder),
+            invariants::FinalizationTap::new(tap_reporter(tap, builder), state.finalized.clone()),
             floor,
             format!("marshal-twins-honest-{idx}"),
             self.input.forwarding,
@@ -435,17 +444,21 @@ where
         let references = state
             .honest
             .iter()
-            .map(|(idx, _)| state.validators[*idx].mailbox.clone())
+            .map(|(idx, _)| (*idx, state.validators[*idx].mailbox.clone()))
             .collect::<Vec<_>>();
         // A workload's node also waits, within the same deadline, for the floor
         // copy of the finalized block.
         let waits_for_copy = self.workload.waits_for_floor_copy();
         let workload = &self.workload;
+        // Invariant: finalization_matches_delivery, judged at the end of the
+        // run, when every delivery at the anchor height has happened.
+        let reads = &mut state.floor_reads;
         let anchor = select! {
             anchor = async {
                 loop {
-                    for mailbox in &references {
+                    for (idx, mailbox) in &references {
                         if let Some(finalization) = mailbox.get_finalization(pending.height).await {
+                            reads.insert((*idx, pending.height, finalization.proposal.payload));
                             if !waits_for_copy {
                                 return (finalization, None);
                             }
@@ -477,6 +490,7 @@ where
                     None,
                     self.max_pending_acks,
                     None,
+                    &state.log,
                 )
                 .await;
                 state.validators.insert(pending.idx, validator);
@@ -533,6 +547,7 @@ where
         block_contexts.record(genesis, genesis_block.context.clone());
         let mut validators = Vec::with_capacity(participants.len());
         let mut registrations = HashMap::with_capacity(participants.len());
+        let log = FinalizedLog::default();
         for (idx, validator) in participants.iter().enumerate() {
             let setup = setup_validator::<P>(
                 context
@@ -546,6 +561,7 @@ where
                 None,
                 self.max_pending_acks,
                 None,
+                &log,
             )
             .await;
             let networks = register_engine_networks::<P>(context, &oracle, validator.clone()).await;
@@ -568,6 +584,9 @@ where
             genesis,
             taps: Vec::new(),
             actors: Vec::new(),
+            finalized: invariants::HonestFinalizations::default(),
+            log,
+            floor_reads: BTreeSet::new(),
         };
         TwinsSetup {
             oracle,
@@ -950,6 +969,17 @@ where
             );
         }
         invariants::agreement(&state.honest, &self.stack_label);
+        invariants::check_finalization_reads(
+            &state.honest,
+            &state.floor_reads.iter().copied().collect::<Vec<_>>(),
+            &self.stack_label,
+        );
+        invariants::check_finalized_delivery(
+            &state.honest,
+            &state.finalized,
+            &state.log,
+            &self.stack_label,
+        );
     }
 
     fn install_taps(
@@ -1189,6 +1219,10 @@ where
     let probe_input: Arc<str> = format!("{:?}", MarshalTwinsInputDebug(&input)).into();
     let rng = FuzzRng::new(entropy.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
+    // Every run without a continuation takes a size plan.
+    let _sizes = hook
+        .is_none()
+        .then(|| commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes));
     let executor = deterministic::Runner::new(cfg);
 
     executor.start(|mut context| async move {
@@ -1339,6 +1373,46 @@ mod tests {
     #[test]
     fn stage_twins_run_passes() {
         let _ = run_standard_twins(stage_twins_input(1), None);
+    }
+
+    /// The Twins control of the delivery tie: every honest engine's
+    /// finalizations of the first finalized round are recorded as another
+    /// block.
+    #[test]
+    #[should_panic(expected = "Invariant violation: delivered_blocks_are_finalized:")]
+    fn twins_misrecorded_finalization_fails_the_delivery_tie() {
+        let _planted = super::super::invariants::plant::other_finalization();
+        let _ = run_standard_twins(stage_twins_input(1), None);
+    }
+
+    /// The Twins control of the walk below each finalization.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: delivered_blocks_are_finalized: below the finalization"
+    )]
+    fn twins_misrecorded_ancestor_fails_the_delivery_tie() {
+        let _planted = super::super::invariants::plant::other_ancestor();
+        let _ = run_standard_twins(stage_twins_input(1), None);
+    }
+
+    /// Planted control of the floor read: the finalization the floor node
+    /// starts from is recorded as another block, so the deliveries at its
+    /// height no longer match it at the end of the run.
+    #[test]
+    #[should_panic(expected = "Invariant violation: finalization_matches_delivery:")]
+    fn twins_misrecorded_floor_read_fails() {
+        let _planted = super::super::invariants::plant::other_read();
+        let input = MarshalTwinsInput {
+            raw_bytes: vec![0, 0b11_0000],
+            strategy: StrategyChoice::SmallScope {
+                fault_rounds: 1,
+                fault_rounds_bound: 1,
+            },
+            trailing_blocks: 2,
+            floor: Some(super::super::FloorStart { slot: 1, height: 3 }),
+            ..pinned()
+        };
+        let _ = run_standard_twins(input, None);
     }
 
     /// A checked Twins wait counts a node at the epoch ceiling as done and

@@ -21,12 +21,12 @@ The fuzz harness dispatches into ByzzFuzz through `Mode::Byzzfuzz` and `byzzfuzz
 ByzzFuzz fuzz targets call:
 
 ```rust
-fuzz::<SimplexCertificateMock, Byzzfuzz, CodeCoverage>(input);
+fuzz_cert_mock::<Byzzfuzz, CodeCoverage>(input);
 ```
 
-`fuzz` installs the ByzzFuzz panic hook when `M::MODE == Mode::Byzzfuzz`, then dispatches to `byzzfuzz::run::<P>(input)` inside `panic::catch_unwind`.
+`fuzz_cert_mock` runs `fuzz` on `SimplexCertificateMockAttributable` for one input in four and on `SimplexCertificateMock` otherwise; the draw reads the runtime tape through its own tag, so the input decodes as before. `fuzz` installs the ByzzFuzz panic hook when `M::MODE == Mode::Byzzfuzz`, then dispatches to `byzzfuzz::run::<P>(input)` inside `panic::catch_unwind`.
 
-Inside `run`, ByzzFuzz coerces `FuzzInput` to a fixed four-node connected shape, creates a deterministic runner seeded by `input.runtime_tape()`, and calls shared setup helpers.
+Inside `run`, ByzzFuzz coerces `FuzzInput` to a fixed four-node connected shape, creates a deterministic runner seeded by `input.runtime_tape()` with a runtime deadline (`runtime_deadline`: the fault phase, the post-GST window and `progress::DEADLINE_MARGIN`), and calls shared setup helpers.
 
 ## Data Flow Across Boundary
 

@@ -33,22 +33,91 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_math::algebra::Random as _;
 use commonware_runtime::deterministic;
-use commonware_utils::{NZDuration, TestRng, ordered::BiMap, sync::Mutex};
+use commonware_utils::{FuzzRng, NonZeroDuration, TestRng, ordered::BiMap, sync::Mutex};
+use rand::RngExt as _;
 use rand_core::Rng as _;
 use std::{collections::BTreeMap, time::Duration};
 
+/// The stall timeout of the round-robin electors' stable terms in a run that
+/// arms none ([`arm_stall_timeout`]).
+pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// The milliseconds a drawn stall timeout takes, uniformly: above the 2 s
+/// certification timeout of the Standard runner's engines (an engine refuses a
+/// stall timeout at or below its certification timeout) and up to
+/// [`DEFAULT_STALL_TIMEOUT`].
+pub const STALL_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 2_001..=12_000;
+
+/// Mixed into every byte of a run's tape for its stall timeout draw
+/// ([`arm_stall_timeout`]).
+pub const STALL_TAG: u8 = 0x8c;
+
+thread_local! {
+    // Thread-local as the other run-scoped plans: the deterministic runtime
+    // runs every task of a run, and so builds every elector, on the thread
+    // that started it.
+    static STALL_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restores the default stall timeout when dropped.
+pub struct StallGuard(());
+
+impl Drop for StallGuard {
+    fn drop(&mut self) {
+        STALL_TIMEOUT.set(None);
+    }
+}
+
+/// Arms the stall timeout of one run over the runtime tape `tape`: while the
+/// returned guard lives, every round-robin elector built on this thread gives
+/// its stable terms a stall timeout drawn from [`STALL_TIMEOUT_MS`] through a
+/// stream of the tape (each byte XOR [`STALL_TAG`]). An empty tape keeps
+/// [`DEFAULT_STALL_TIMEOUT`].
+pub fn arm_stall_timeout(tape: &[u8]) -> StallGuard {
+    if !tape.is_empty() {
+        let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ STALL_TAG).collect());
+        let millis = stream.random_range(STALL_TIMEOUT_MS);
+        STALL_TIMEOUT.set(Some(Duration::from_millis(millis)));
+        if std::env::var_os(crate::FUZZ_LOG_ENV).is_some() {
+            eprintln!("stall timeout: {millis} ms");
+        }
+    }
+    StallGuard(())
+}
+
+/// The stall timeout the round-robin electors built on this thread give their
+/// stable terms: the armed one ([`arm_stall_timeout`]), else
+/// [`DEFAULT_STALL_TIMEOUT`].
+pub fn stall_timeout() -> Duration {
+    STALL_TIMEOUT.get().unwrap_or(DEFAULT_STALL_TIMEOUT)
+}
+
 /// Returns a round-robin elector config for the fuzzed term length and
-/// optimistic lookahead (ignored for single-view terms, where it is a no-op).
+/// optimistic lookahead (ignored for single-view terms, where it is a no-op),
+/// with the stall timeout of [`stall_timeout`].
 pub(crate) fn round_robin(term_length: TermLength, optimistic_views: ViewDelta) -> RoundRobin {
     if term_length.get() == 1 {
         RoundRobin::default()
     } else {
         RoundRobin::default().with_term(
             term_length,
-            NZDuration!(Duration::from_secs(12)),
+            NonZeroDuration::new_panic(stall_timeout()),
             optimistic_views,
         )
     }
+}
+
+/// A view of the term with 1-based index `term` at `term_length`: the term's
+/// only view for single-view terms, its second view otherwise, so a stable
+/// leader's term is already under way there.
+#[cfg(any(feature = "mocks", test))]
+pub(crate) fn view_in_term(term: u64, term_length: TermLength) -> View {
+    let length = term_length.get();
+    View::new(if length == 1 {
+        term
+    } else {
+        (term - 1) * length + 2
+    })
 }
 
 #[derive(Clone)]
@@ -121,7 +190,7 @@ impl<S: Scheme<Sha256Digest>> ElectorConfig<S> for CustomRoundRobinShuffled {
         } else {
             config.with_term(
                 self.term_length,
-                NZDuration!(Duration::from_secs(12)),
+                NonZeroDuration::new_panic(stall_timeout()),
                 self.optimistic_views,
             )
         };
@@ -145,6 +214,12 @@ where
         term_length
     }
 
+    /// Whether [`Self::elector`] leads its terms on one fixed cycle through
+    /// every participant, so each participant leads exactly one term in every
+    /// run of as many consecutive terms as there are participants. Checks that
+    /// count the terms a Byzantine participant can lead in a row assume it.
+    const CYCLIC_LEADERS: bool = false;
+
     fn setup(
         context: &mut deterministic::Context,
         namespace: &[u8],
@@ -155,10 +230,15 @@ where
     );
 
     /// A view whose leader is the configured Byzantine participant in the
-    /// dedicated audit harness, if this instantiation has a statically known
-    /// leader schedule. Returning `None` disables rejected-certification
-    /// sampling for that instantiation.
-    fn audit_rejection_view(_configuration: Configuration) -> Option<View> {
+    /// dedicated audit harness at `term_length` (the length the engines run),
+    /// if this instantiation has a statically known leader schedule. With terms
+    /// longer than one view it is the second view of its term, so the
+    /// rejection lands inside a stable term. Returning
+    /// `None` disables rejected-certification sampling for that instantiation.
+    fn audit_rejection_view(
+        _configuration: Configuration,
+        _term_length: TermLength,
+    ) -> Option<View> {
         None
     }
 
@@ -198,6 +278,7 @@ impl Simplex for SimplexCertificateMock {
     type Scheme = cert_mock::Scheme<Ed25519PublicKey, false>;
 
     type Elector = RoundRobin;
+    const CYCLIC_LEADERS: bool = true;
 
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
         round_robin(term_length, optimistic_views)
@@ -215,12 +296,12 @@ impl Simplex for SimplexCertificateMock {
         (fixture.participants, fixture.schemes)
     }
 
-    fn audit_rejection_view(configuration: Configuration) -> Option<View> {
-        // Round robin elects participant (EPOCH + view) % n at term length 1:
-        // view 3 elects participant 0 for both n = 4 and n = 7.
+    fn audit_rejection_view(configuration: Configuration, term_length: TermLength) -> Option<View> {
+        // Round robin elects participant (EPOCH + term index) % n: term 3
+        // elects participant 0 for both n = 4 and n = 7.
         [N4F1C3, N7F2C5, N7F1C6]
             .contains(&configuration)
-            .then(|| View::new(3))
+            .then(|| view_in_term(3, term_length))
     }
 }
 
@@ -231,6 +312,7 @@ pub struct SimplexCertificateMockAttributable;
 impl Simplex for SimplexCertificateMockAttributable {
     type Scheme = attributable_mock::Scheme;
     type Elector = RoundRobin;
+    const CYCLIC_LEADERS: bool = true;
 
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
         round_robin(term_length, optimistic_views)
@@ -247,12 +329,12 @@ impl Simplex for SimplexCertificateMockAttributable {
         attributable_mock::fixture(context, namespace, n)
     }
 
-    fn audit_rejection_view(configuration: Configuration) -> Option<View> {
-        // Round robin elects participant (EPOCH + view) % n at term length 1:
-        // view 3 elects participant 0 for both n = 4 and n = 7.
+    fn audit_rejection_view(configuration: Configuration, term_length: TermLength) -> Option<View> {
+        // Round robin elects participant (EPOCH + term index) % n: term 3
+        // elects participant 0 for both n = 4 and n = 7.
         [N4F1C3, N7F2C5, N7F1C6]
             .contains(&configuration)
-            .then(|| View::new(3))
+            .then(|| view_in_term(3, term_length))
     }
 }
 
@@ -264,6 +346,7 @@ pub struct SimplexEd25519;
 impl Simplex for SimplexEd25519 {
     type Scheme = ed25519::Scheme<Ed25519PublicKey>;
     type Elector = RoundRobin;
+    const CYCLIC_LEADERS: bool = true;
 
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
         round_robin(term_length, optimistic_views)
@@ -291,6 +374,7 @@ pub struct SimplexSecp256r1;
 impl Simplex for SimplexSecp256r1 {
     type Scheme = secp256r1::Scheme<Ed25519PublicKey>;
     type Elector = RoundRobin;
+    const CYCLIC_LEADERS: bool = true;
 
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
         round_robin(term_length, optimistic_views)
@@ -375,6 +459,7 @@ pub struct SimplexCertificateMockCustomRoundRobin;
 impl Simplex for SimplexCertificateMockCustomRoundRobin {
     type Scheme = cert_mock::Scheme<Ed25519PublicKey, false>;
     type Elector = CustomRoundRobinShuffled;
+    const CYCLIC_LEADERS: bool = true;
 
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
         CustomRoundRobinShuffled {
@@ -424,8 +509,9 @@ impl Simplex for SimplexCertificateMockByzantineFirstLeader {
         (fixture.participants, fixture.schemes)
     }
 
-    fn audit_rejection_view(configuration: Configuration) -> Option<View> {
-        (configuration == N4F1C3).then(|| View::new(1))
+    fn audit_rejection_view(configuration: Configuration, term_length: TermLength) -> Option<View> {
+        // The first term is the Byzantine participant's.
+        (configuration == N4F1C3).then(|| view_in_term(1, term_length))
     }
 }
 
@@ -528,6 +614,7 @@ pub struct SimplexWotsC;
 impl Simplex for SimplexWotsC {
     type Scheme = wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, WotsCEpoch>;
     type Elector = RoundRobin;
+    const CYCLIC_LEADERS: bool = true;
 
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
         round_robin(term_length, optimistic_views)
@@ -600,6 +687,24 @@ mod tests {
     };
     use commonware_cryptography_wots_c::consensus::Epoch2p4Roots2;
     use commonware_utils::{NZU32, TryCollect, ordered::Set};
+
+    #[test]
+    fn stall_timeouts_are_drawn_in_range_and_disarmed() {
+        assert_eq!(stall_timeout(), DEFAULT_STALL_TIMEOUT);
+        {
+            let _guard = arm_stall_timeout(&[]);
+            assert_eq!(stall_timeout(), DEFAULT_STALL_TIMEOUT);
+        }
+        let mut drawn = std::collections::BTreeSet::new();
+        for seed in 0..=u8::MAX {
+            let _guard = arm_stall_timeout(&[seed; 16]);
+            let stall = stall_timeout();
+            assert!(STALL_TIMEOUT_MS.contains(&u64::try_from(stall.as_millis()).unwrap()));
+            drawn.insert(stall);
+        }
+        assert!(drawn.len() > 1);
+        assert_eq!(stall_timeout(), DEFAULT_STALL_TIMEOUT);
+    }
 
     /// Keys depend only on the validator count, and a restart rebuilds the same participant's
     /// signer with every slot unspent.
@@ -790,10 +895,15 @@ mod tests {
 
     /// The rejection view of the round-robin instantiations is led by the
     /// first faulty participant in every configuration that samples it, n = 4
-    /// and n = 7 alike, and no other configuration samples one.
+    /// and n = 7 alike, at every term length, and lies inside its term when
+    /// terms are longer than one view; no other configuration samples one.
     #[test]
     fn n7_audit_rejection_view_selects_byzantine_leader() {
-        fn leader_of<P: Simplex>(configuration: Configuration, view: View) -> usize {
+        fn leader_of<P: Simplex>(
+            configuration: Configuration,
+            view: View,
+            term_length: TermLength,
+        ) -> usize {
             use commonware_consensus::simplex::elector::Mode as _;
             use commonware_runtime::Runner as _;
 
@@ -808,24 +918,83 @@ mod tests {
                 <<P::Elector as ElectorConfig<P::Scheme>>::Elector as Elector<P::Scheme>>::Mode::input(
                     None,
                 );
-            P::elector(TermLength::ONE, ViewDelta::zero())
+            P::elector(term_length, ViewDelta::zero())
                 .build(&participants)
                 .elect(Round::new(Epoch::new(crate::EPOCH), view), input)
                 .get() as usize
         }
         fn check<P: Simplex>() {
-            for configuration in [N4F1C3, N7F2C5, N7F1C6] {
-                let view = P::audit_rejection_view(configuration)
-                    .expect("a configuration with a Byzantine participant samples a view");
-                assert_eq!(view, View::new(3));
-                assert_eq!(leader_of::<P>(configuration, view), BYZANTINE_IDX);
-            }
-            for configuration in [crate::N4F0C4, crate::N4F3C1, crate::N7F0C7, crate::N7F5C2] {
-                assert_eq!(P::audit_rejection_view(configuration), None);
+            for length in 1..=crate::MAX_TERM_LENGTH {
+                let term_length = TermLength::new(commonware_utils::NZU32!(length));
+                for configuration in [N4F1C3, N7F2C5, N7F1C6] {
+                    let view = P::audit_rejection_view(configuration, term_length)
+                        .expect("a configuration with a Byzantine participant samples a view");
+                    assert_eq!(
+                        leader_of::<P>(configuration, view, term_length),
+                        BYZANTINE_IDX
+                    );
+                    assert!(
+                        length == 1 || view.get() % u64::from(length) != 1,
+                        "view {view} starts a term of length {length}"
+                    );
+                }
+                for configuration in [crate::N4F0C4, crate::N4F3C1, crate::N7F0C7, crate::N7F5C2] {
+                    assert_eq!(P::audit_rejection_view(configuration, term_length), None);
+                }
             }
         }
         check::<SimplexCertificateMock>();
         check::<SimplexCertificateMockAttributable>();
+    }
+
+    /// Every instantiation that claims cyclic leaders leads each run of as many
+    /// consecutive terms as there are participants with every participant once,
+    /// at every term length, n = 4 and n = 7 alike.
+    #[test]
+    fn cyclic_electors_lead_every_participant_once_per_cycle() {
+        fn check<P: Simplex>() {
+            use commonware_consensus::simplex::elector::Mode as _;
+            use commonware_runtime::Runner as _;
+
+            assert!(P::CYCLIC_LEADERS);
+            for n in [4, 7] {
+                let participants = deterministic::Runner::seeded(0)
+                    .start(|mut context| async move { P::setup(&mut context, b"cyclic", n).0 });
+                let participants = participants
+                    .into_iter()
+                    .try_collect::<Set<_>>()
+                    .expect("public keys are unique");
+                let n = n as usize;
+                for length in 1..=crate::MAX_TERM_LENGTH {
+                    let term_length = TermLength::new(NZU32!(length));
+                    let elector = P::elector(term_length, ViewDelta::zero()).build(&participants);
+                    let mut leaders = std::collections::BTreeMap::new();
+                    for view in 1..=(3 * n as u64 * u64::from(length)) {
+                        let view = View::new(view);
+                        let input =
+                            <<P::Elector as ElectorConfig<P::Scheme>>::Elector as Elector<
+                                P::Scheme,
+                            >>::Mode::input(None);
+                        let leader = elector
+                            .elect(Round::new(Epoch::new(crate::EPOCH), view), input)
+                            .get();
+                        let term = view.term_index(term_length);
+                        assert_eq!(*leaders.entry(term).or_insert(leader), leader);
+                    }
+                    let leaders: Vec<u32> = leaders.into_values().collect();
+                    for cycle in leaders.windows(n) {
+                        let distinct = cycle.iter().collect::<std::collections::BTreeSet<_>>();
+                        assert_eq!(distinct.len(), n, "term length {length}: {leaders:?}");
+                    }
+                }
+            }
+        }
+        check::<SimplexCertificateMock>();
+        check::<SimplexCertificateMockAttributable>();
+        check::<SimplexEd25519>();
+        check::<SimplexSecp256r1>();
+        check::<SimplexCertificateMockCustomRoundRobin>();
+        check::<SimplexWotsC>();
     }
 
     #[test]

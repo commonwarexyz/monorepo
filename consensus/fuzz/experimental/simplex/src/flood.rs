@@ -814,6 +814,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
         .with_timeout(Some(counted_deadline(input.required_containers)));
     let required = input.required_containers;
     let bursts = input.bursts;
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
     deterministic::Runner::new(cfg).start(move |mut context| async move {
         let started = context.current();
         let config = base.configuration;
@@ -1046,6 +1047,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
             .iter()
             .map(|node| node.recorder.recording().clone())
             .collect();
+        invariants::check_engines_running(&invariants::returned_engines(&recordings));
         invariants::check_no_invalid_certificates(&recordings);
         invariants::check_recorded_vote_invariants(
             config.faults as usize,
@@ -1056,6 +1058,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
             base.handoff,
             &recordings,
         );
+        invariants::check_history(base.term_length, &recordings);
         invariants::check::<P>(
             config,
             base.term_length,

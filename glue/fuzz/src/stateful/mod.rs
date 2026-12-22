@@ -12,9 +12,10 @@
 //! primary half runs the correct application; its secondary half runs a faulty
 //! one. Every engine runs the real stack (Simplex, marshal in the Standard
 //! `Deferred` configuration, the real `Stateful` actor, and a QMDB-backed
-//! database set). The Twins target uses the `any` backend. The restart targets
-//! run four correct identities instead and crash and restart them on a
-//! schedule; the database-adapter restart target selects from every supported
+//! database set). The standard and coding Twins targets use the `any` backend,
+//! and two more Twins targets, one per marshal variant, select the backend. The
+//! restart targets run four correct identities instead and crash and restart
+//! them on a schedule; the database-adapter restart target selects from every supported
 //! backend class. The rollback target runs the same four correct identities
 //! and confines one leader's proposal to one peer, over every backend class.
 //!
@@ -27,8 +28,10 @@
 //! target asserts I16 on every run (all four nodes when pruning is disabled or
 //! `L` does not crash, and the surviving 3-node quorum `P`, `O1`, `O2` when
 //! pruning is enabled and `L` crashes). Every cluster target samples per-run
-//! early handoff (`Application::prepare`) and optimistic intra-term lookahead
-//! from a tagged byte stream. The probe target checks that every floor the
+//! early handoff (`Application::prepare`), optimistic intra-term lookahead,
+//! and the workload's branch key, which records each block's parent and view
+//! so that siblings leave different states, from a tagged byte stream. The
+//! probe target checks that every floor the
 //! discovering probe emits is justified by valid responses from distinct
 //! committee members.
 //!
@@ -48,7 +51,8 @@
 //! - `runner` holds what the cluster drivers share: cluster setup, correct-node
 //!   startup and restart, the height waiters, and the measurement point.
 //! - `twins` is the byzantine driver: five engines, no crashes. It runs over
-//!   the standard marshal and, as its own target, over the coding marshal.
+//!   the standard marshal and, as its own targets, over the coding marshal and
+//!   over a database backend the input selects under either marshal.
 //! - `restarts` is the environment driver: four correct engines, crashed and
 //!   restarted on a schedule.
 //! - `db_restarts` runs the restart driver over every database backend.
@@ -111,6 +115,7 @@ mod restarts;
 #[cfg(feature = "stateful-cert-mock-rollback-db")]
 mod rollback;
 pub(crate) mod runner;
+pub(crate) mod sizes;
 pub(crate) mod stack;
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 mod state_sync;
@@ -135,7 +140,8 @@ pub use db_sync::{
 pub use input::{
     DatabaseKind, PeerControls, ProbeEvent, PruneControls, SetShape, StatefulDbRestartsFuzzInput,
     StatefulDbSyncFuzzInput, StatefulProbeFuzzInput, StatefulRestartsFuzzInput,
-    StatefulRollbackDbFuzzInput, StatefulStateSyncFuzzInput, StatefulTwinsFuzzInput, SyncControls,
+    StatefulRollbackDbFuzzInput, StatefulStateSyncFuzzInput, StatefulTwinsDbFuzzInput,
+    StatefulTwinsFuzzInput, SyncControls,
 };
 pub use invariants::Counts;
 pub use liveness::{LivenessOutcome, LivenessSkip};
@@ -172,6 +178,10 @@ pub use torn_crash::TornCrash;
 pub use twins::{fuzz_stateful_cert_mock_twins, run_stateful_twins};
 #[cfg(feature = "stateful-cert-mock-twins-coding")]
 pub use twins::{fuzz_stateful_cert_mock_twins_coding, run_stateful_twins_coding};
+#[cfg(feature = "stateful-cert-mock-twins-coding-db")]
+pub use twins::{fuzz_stateful_cert_mock_twins_coding_db, run_stateful_twins_coding_db};
+#[cfg(feature = "stateful-cert-mock-twins-db")]
+pub use twins::{fuzz_stateful_cert_mock_twins_db, run_stateful_twins_db};
 
 /// Identity key type.
 pub(crate) type PublicKey = ed25519::PublicKey;

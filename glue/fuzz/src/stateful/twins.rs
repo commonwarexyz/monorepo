@@ -11,8 +11,15 @@
 //! The driver runs once over the standard marshal and, as a separate target,
 //! once over the coding marshal, where blocks reach marshal as erasure-coded
 //! shards and the stateful actor is driven through `Marshaled` rather than
-//! `Deferred`. The scenario, the applications, and the invariants are the same.
+//! `Deferred`. Two more targets run the standard and the coding marshal over a
+//! database adapter class the input selects. The scenario, the applications,
+//! and the invariants are the same.
 
+#[cfg(any(
+    feature = "stateful-cert-mock-twins-db",
+    feature = "stateful-cert-mock-twins-coding-db"
+))]
+use super::input::StatefulTwinsDbFuzzInput;
 use super::{
     NUM_IDENTITIES, RUN_TIMEOUT,
     app::{Block, CorrectApp, FaultSchedule, FaultyApp},
@@ -47,6 +54,14 @@ const TARGET: &str = "glue-stateful-twins";
 /// Label the coding-marshal driver reports under.
 #[cfg(feature = "stateful-cert-mock-twins-coding")]
 const CODING_TARGET: &str = "glue-stateful-twins-coding";
+
+/// Label the database-adapter driver reports under.
+#[cfg(feature = "stateful-cert-mock-twins-db")]
+const DB_TARGET: &str = "glue-stateful-twins-db";
+
+/// Label the coding-marshal database-adapter driver reports under.
+#[cfg(feature = "stateful-cert-mock-twins-coding-db")]
+const CODING_DB_TARGET: &str = "glue-stateful-twins-coding-db";
 
 /// The engine index of the compromised identity's secondary half.
 const SECONDARY_ENGINE: usize = NUM_IDENTITIES as usize;
@@ -88,6 +103,71 @@ pub fn run_stateful_twins_coding(input: StatefulTwinsFuzzInput) -> RunReport {
     execute::<Any, super::marshal::Coding>(CODING_TARGET, input)
 }
 
+/// libFuzzer entry point over the standard marshal and an adapter class the
+/// input selects.
+#[cfg(feature = "stateful-cert-mock-twins-db")]
+pub fn fuzz_stateful_cert_mock_twins_db(input: StatefulTwinsDbFuzzInput) {
+    let raw_bytes = input.twins.raw_bytes.clone();
+    let controls = format!("{input:?} {}", input.pipeline());
+    runner::report_input(&controls, &raw_bytes, || run_stateful_twins_db(input));
+}
+
+/// Run one twins scenario over the standard marshal and the selected
+/// database backend, and return what it measured.
+///
+/// A run is fully determined by its input bytes.
+#[cfg(feature = "stateful-cert-mock-twins-db")]
+pub fn run_stateful_twins_db(input: StatefulTwinsDbFuzzInput) -> RunReport {
+    execute_db::<super::marshal::Standard>(DB_TARGET, input)
+}
+
+/// libFuzzer entry point over the coding marshal and an adapter class the
+/// input selects.
+#[cfg(feature = "stateful-cert-mock-twins-coding-db")]
+pub fn fuzz_stateful_cert_mock_twins_coding_db(input: StatefulTwinsDbFuzzInput) {
+    let raw_bytes = input.twins.raw_bytes.clone();
+    let controls = format!("{input:?} {}", input.pipeline());
+    runner::report_input(&controls, &raw_bytes, || {
+        run_stateful_twins_coding_db(input)
+    });
+}
+
+/// Run one twins scenario over the coding marshal and the selected database
+/// backend, and return what it measured.
+///
+/// A run is fully determined by its input bytes.
+#[cfg(feature = "stateful-cert-mock-twins-coding-db")]
+pub fn run_stateful_twins_coding_db(input: StatefulTwinsDbFuzzInput) -> RunReport {
+    execute_db::<super::marshal::Coding>(CODING_DB_TARGET, input)
+}
+
+/// Run one twins scenario over marshal `M` and the selected database backend.
+/// The selection is dispatched statically, as the database-adapter restart
+/// driver does.
+#[cfg(any(
+    feature = "stateful-cert-mock-twins-db",
+    feature = "stateful-cert-mock-twins-coding-db"
+))]
+fn execute_db<M>(target: &'static str, input: StatefulTwinsDbFuzzInput) -> RunReport
+where
+    M: Marshal,
+    MarshalMailbox<super::Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+{
+    use super::{
+        backend::{Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard},
+        input::DatabaseKind,
+    };
+    let twins = input.twins;
+    match input.database {
+        DatabaseKind::Any => execute::<Any, M>(target, twins),
+        DatabaseKind::Current => execute::<Current, M>(target, twins),
+        DatabaseKind::ImmutableStandard => execute::<ImmutableStandard, M>(target, twins),
+        DatabaseKind::ImmutableCompact => execute::<ImmutableCompact, M>(target, twins),
+        DatabaseKind::KeylessStandard => execute::<KeylessStandard, M>(target, twins),
+        DatabaseKind::KeylessCompact => execute::<KeylessCompact, M>(target, twins),
+    }
+}
+
 /// Run one twins scenario over the five-engine cluster. A run is fully
 /// determined by its input bytes.
 fn execute<B, M>(target: &'static str, input: StatefulTwinsFuzzInput) -> RunReport
@@ -112,6 +192,7 @@ where
 {
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    let _sizes = super::sizes::arm(&entropy);
     deterministic::Runner::new(config)
         .start(|context| run::<B, M>(context, target, input, entropy, pipeline))
 }
@@ -170,7 +251,7 @@ where
                 &context,
                 &cluster,
                 index,
-                NodeConfig::new(elector.clone(), None, pipeline.handoff),
+                NodeConfig::new(elector.clone(), None, pipeline),
                 node.clone(),
             )
             .await,
@@ -282,10 +363,11 @@ where
                 cluster.genesis.clone(),
                 observations[compromised].clone(),
                 pipeline.handoff,
+                pipeline.branch_key,
             ),
             observations: observations[compromised].clone(),
             prune: None,
-            sync: SYNC_CONFIG,
+            sync: super::sizes::sync_config(SYNC_CONFIG),
             state_sync: false,
         },
         primary_channels,
@@ -307,12 +389,13 @@ where
                     cluster.genesis.clone(),
                     observations[SECONDARY_ENGINE].clone(),
                     pipeline.handoff,
+                    pipeline.branch_key,
                 ),
                 schedule,
             ),
             observations: observations[SECONDARY_ENGINE].clone(),
             prune: None,
-            sync: SYNC_CONFIG,
+            sync: super::sizes::sync_config(SYNC_CONFIG),
             state_sync: false,
         },
         secondary_channels,
@@ -452,6 +535,7 @@ mod tests {
                         let pipeline = PipelineConfig {
                             handoff,
                             optimistic_views: max_lookahead,
+                            branch_key: true,
                         };
                         let report = execute_with_pipeline::<Any, $marshal>(
                             $target,
@@ -564,6 +648,33 @@ mod tests {
             let checks = report.counts.fold_checks.expect("any keeps keyed state");
             assert_eq!(checks, report.counts.retention_checks, "{report}");
             assert!(report.counts.fold_keys >= 9 * checks, "{report}");
+        }
+    }
+
+    /// Every adapter class runs the twins scenario to its end.
+    #[cfg(feature = "stateful-cert-mock-twins-db")]
+    #[test]
+    fn every_adapter_twins_smoke() {
+        use crate::stateful::input::DatabaseKind;
+        for database in DatabaseKind::ALL {
+            run_stateful_twins_db(StatefulTwinsDbFuzzInput {
+                database,
+                twins: input(0, false, ALL_FAULTS, 2, 2, 5),
+            });
+        }
+    }
+
+    /// Every adapter class runs the twins scenario to its end over the coding
+    /// marshal.
+    #[cfg(feature = "stateful-cert-mock-twins-coding-db")]
+    #[test]
+    fn every_adapter_twins_coding_smoke() {
+        use crate::stateful::input::DatabaseKind;
+        for database in DatabaseKind::ALL {
+            run_stateful_twins_coding_db(StatefulTwinsDbFuzzInput {
+                database,
+                twins: input(0, false, ALL_FAULTS, 2, 2, 5),
+            });
         }
     }
 

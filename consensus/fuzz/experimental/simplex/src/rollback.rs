@@ -40,14 +40,13 @@ use crate::{
 };
 use arbitrary::{Arbitrary as _, Unstructured};
 use commonware_consensus::{
-    Handoff,
     simplex::{ForwardPolicy, mocks::relay},
-    types::{Epoch, TermLength, View, ViewDelta},
+    types::{Epoch, TermLength, View},
 };
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_TERM_LENGTH, Mode,
-    N4F0C4, PublicKeyOf, ReporterWiring, build_validator_with_reporter, default_link, fault_log,
-    fuzz_mailbox_size, print_fuzz_input,
+    N4F0C4, PublicKeyOf, ReporterWiring, build_validator_with_reporter, default_link,
+    draw_lookahead_and_handoff, fault_log, fuzz_mailbox_size, print_fuzz_input,
     progress::{self, HealMode, Phase, TargetPolicy},
     rollback::{self, Controller, Roles, RollbackInput, RollbackPlan, Sighting},
     setup_network,
@@ -78,10 +77,11 @@ const POLL: Duration = Duration::from_millis(1);
 /// The Chaos runner's input ([`FuzzInput`]) and the plan of a rollback input.
 ///
 /// The base stream gives the term length, the forwarding policy, the mailbox
-/// size, the reporter wiring and the seed of the runtime's tape. The rest is
-/// fixed: four honest validators ([`N4F0C4`]) on a connected network without
-/// degraded links, every validator certifies, no block is withheld, no
-/// lookahead and handoff `Wait`. The rollback stream gives the plan.
+/// size, the reporter wiring, the seed of the runtime's tape and last the
+/// lookahead and handoff ([`draw_lookahead_and_handoff`]). The rest is fixed:
+/// four honest validators ([`N4F0C4`]) on a connected network without degraded
+/// links, every validator certifies and no block is withheld. The rollback
+/// stream gives the plan.
 pub fn decode(input: &RollbackInput) -> (FuzzInput, RollbackPlan) {
     let mut base = input.base();
     let mut run =
@@ -92,8 +92,6 @@ pub fn decode(input: &RollbackInput) -> (FuzzInput, RollbackPlan) {
     run.certify = CertifyChoice::Always;
     run.block_filter = BlockFilterChoice::None;
     run.slow_certifiers = false;
-    run.optimistic_views = ViewDelta::zero();
-    run.handoff = Handoff::Wait;
     run.term_length = TermLength::new(
         NonZeroU32::new(base.random_range(1..=MAX_TERM_LENGTH)).expect("at least one view"),
     );
@@ -108,6 +106,7 @@ pub fn decode(input: &RollbackInput) -> (FuzzInput, RollbackPlan) {
     run.reporting = ReporterWiring::arbitrary(&mut Unstructured::new(&knobs[4..]))
         .expect("a short input decodes");
     run.raw_bytes = base.random_range(0..=u64::MAX).to_le_bytes().to_vec();
+    (run.optimistic_views, run.handoff) = draw_lookahead_and_handoff(&mut base, run.term_length);
     let plan = RollbackPlan::draw(&mut input.rollback());
     (run, plan)
 }
@@ -116,6 +115,7 @@ pub fn decode(input: &RollbackInput) -> (FuzzInput, RollbackPlan) {
 /// with its plan armed and the fault summary armed (printed on a panic). With
 /// `CONSENSUS_FUZZ_LOG` set it prints the input and the plan first.
 pub fn fuzz<P: Simplex>(input: RollbackInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let (run, plan) = decode(&input);
     print_fuzz_input::<P>(Mode::Chaos, &run);
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
@@ -233,6 +233,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
     let lookahead = input.optimistic_views;
     let window = post_gst_window(rollback::target_view(&plan, term_length, lookahead).get() + 1);
     let budget = window * 3 + STAGE_DEADLINE + plan.stage_delay + plan.down + CHAOS_FINISH_SETTLE;
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape());
     let executor = deterministic::Runner::new(
         deterministic::Config::new()
             .with_rng(FuzzRng::new(input.runtime_tape().to_vec()))
@@ -411,6 +412,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
             lookahead,
             input.handoff,
         );
+        crate::check_managed_engines(managed.iter_mut());
         #[cfg(test)]
         {
             use crate::chaos::runner::seams::{self, Plant};
@@ -438,6 +440,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
 mod tests {
     use super::*;
     use crate::SimplexCertificateMock;
+    use commonware_consensus::{Handoff, types::ViewDelta};
     use commonware_consensus_fuzz_core::{
         rollback::{DOWN_STEP, Event, MAX_DOWN_STEPS, STAGE_DELAYS_MS},
         simplex_audit::{self, AutomatonEvent},
@@ -632,8 +635,7 @@ mod tests {
             assert_eq!(run.configuration, N4F0C4);
             assert!(run.partition.is_connected());
             assert!(!run.degraded_network);
-            assert_eq!(run.optimistic_views, ViewDelta::zero());
-            assert_eq!(run.handoff, Handoff::Wait);
+            assert!(run.optimistic_views.get() <= run.term_length.get() + 2);
             assert!((1..=u64::from(MAX_TERM_LENGTH)).contains(&run.term_length.get()));
             assert_eq!(run.raw_bytes.len(), 8);
         }
@@ -693,8 +695,10 @@ mod tests {
     fn a_skipped_trigger_still_stages() {
         let (mut run, _) = decode(&RollbackInput::new(vec![0; 8]));
         run.term_length = TermLength::new(NonZeroU32::new(3).unwrap());
-        // Terms of three views: the target is 7, the trigger 5, and the
-        // leader of view 4 is cut until a node reaches 5.
+        run.optimistic_views = ViewDelta::zero();
+        run.handoff = Handoff::Wait;
+        // Terms of three views without lookahead: the target is 7, the trigger
+        // 5, and the leader of view 4 is cut until a node reaches 5.
         let plan = RollbackPlan {
             term_offset: 2,
             peer: 0,

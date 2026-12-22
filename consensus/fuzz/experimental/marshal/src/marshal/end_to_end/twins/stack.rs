@@ -9,6 +9,7 @@ use super::{
             FaultyConfig, NodeRole, SelectedBlockBuilderApp,
         },
         cache_pressure::{Pressure, PressureBuffer},
+        finalized_log::{FinalizedLog, LoggedBlocks, LoggedCertificates},
         invariants::Liveness,
         runner::report_unmeasured,
     },
@@ -43,7 +44,7 @@ use commonware_consensus_fuzz_core::{
     progress::{self, HealMode, Phase, Watch},
     rollback,
     simplex::Simplex,
-    slow, state_bounds,
+    sizes, slow, state_bounds,
     yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_cryptography::{
@@ -360,9 +361,14 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>> TwinsMarshal<P, A> for SelectedMarshal
 /// The runtime of every storage-owning part of a node: its durability operations
 /// wait [`yielding_sync::turns`] turns, zero outside a crash run.
 type StorageContext = YieldingSyncContext<deterministic::Context>;
-type Finalizations<P> =
-    immutable::Archive<StorageContext, Sha256Digest, Finalization<SchemeOf<P>, Sha256Digest>>;
-type FinalizedBlocks<P> = immutable::Archive<StorageContext, Sha256Digest, Arc<B<P>>>;
+/// The marshal's finalization store, recording its writes into a
+/// [`FinalizedLog`].
+type Finalizations<P> = LoggedCertificates<
+    immutable::Archive<StorageContext, Sha256Digest, Finalization<SchemeOf<P>, Sha256Digest>>,
+>;
+/// The marshal's finalized-block store, recording its writes into a
+/// [`FinalizedLog`].
+type FinalizedBlocks<P> = LoggedBlocks<immutable::Archive<StorageContext, Sha256Digest, Arc<B<P>>>>;
 type MarshalActor<P> = Actor<
     StorageContext,
     Standard<B<P>>,
@@ -505,9 +511,10 @@ pub(crate) async fn setup_network_links<P: Simplex>(
 /// `resolver` overrides the marshal backfill resolver: `None` registers the
 /// backfill channel and builds the standard P2P resolver here; `Some` uses a
 /// caller-built pair (the caller has already registered the backfill channel,
-/// and the wedge does not apply to it).
+/// and the wedge does not apply to it). The marshal's finalized stores record
+/// their writes into `log`.
 #[allow(clippy::too_many_arguments)]
-pub async fn setup_validator<P: Simplex>(
+pub(crate) async fn setup_validator<P: Simplex>(
     context: deterministic::Context,
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
     validator: PublicKeyOf<P>,
@@ -516,6 +523,7 @@ pub async fn setup_validator<P: Simplex>(
     resolver: Option<MarshalResolver<P>>,
     max_pending_acks: NonZeroUsize,
     wedge: Option<WedgeNode<SchemeOf<P>, Sha256Digest>>,
+    log: &FinalizedLog,
 ) -> Validator<P> {
     setup_validator_tapped::<P>(
         context,
@@ -529,6 +537,7 @@ pub async fn setup_validator<P: Simplex>(
         None,
         None,
         Duration::ZERO,
+        log,
     )
     .await
 }
@@ -567,7 +576,8 @@ pub(crate) fn spawn_acknowledger<Bk: Block>(
 /// as given. A restart passes the node's `application`, so that its sink keeps every
 /// delivery; without one the node gets a new sink. With a zero `ack_delay` the sink
 /// acknowledges each delivery at once; otherwise it is a slow application that
-/// acknowledges one pending delivery per `ack_delay`.
+/// acknowledges one pending delivery per `ack_delay`. The marshal's finalized
+/// stores record their writes into `log`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_tapped<P: Simplex>(
     context: deterministic::Context,
@@ -581,24 +591,25 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     tap: Option<&Arc<ReplicaTap<P>>>,
     application: Option<Application<B<P>>>,
     ack_delay: Duration,
+    log: &FinalizedLog,
 ) -> Validator<P> {
     let application = application.unwrap_or_else(Application::<B<P>>::manual_ack);
     spawn_acknowledger(&context, &application, ack_delay);
     let config = Config {
-        provider,
+        provider: provider.clone(),
         epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
         start,
-        mailbox_size: NZUsize!(100),
+        mailbox_size: sizes::mailbox(NZUsize!(100)),
         view_retention: ViewDelta::new(10),
-        max_repair: NZUsize!(10),
+        max_repair: sizes::max_repair(NZUsize!(10)),
         max_pending_acks,
         block_codec_config: (),
         partition_prefix: format!("validator-{validator}"),
-        prunable_items_per_section: NZU64!(10),
+        prunable_items_per_section: sizes::items_per_section(NZU64!(10)),
         replay_buffer: NZUsize!(1024),
         key_write_buffer: NZUsize!(1024),
         value_write_buffer: NZUsize!(1024),
-        page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+        page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
         strategy: Sequential,
     };
     let control = oracle.control(validator.clone());
@@ -688,7 +699,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
                 "{}-finalizations-by-height-ordinal",
                 config.partition_prefix
             ),
-            items_per_section: NZU64!(10),
+            items_per_section: sizes::items_per_section(NZU64!(10)),
             codec_config: SchemeOf::<P>::certificate_codec_config_unbounded(),
             replay_buffer: config.replay_buffer,
             freezer_key_write_buffer: config.key_write_buffer,
@@ -721,7 +732,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
             freezer_value_target_size: 1024,
             freezer_value_compression: None,
             ordinal_partition: format!("{}-finalized-blocks-ordinal", config.partition_prefix),
-            items_per_section: NZU64!(10),
+            items_per_section: sizes::items_per_section(NZU64!(10)),
             codec_config: config.block_codec_config,
             replay_buffer: config.replay_buffer,
             freezer_key_write_buffer: config.key_write_buffer,
@@ -734,8 +745,8 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
 
     let (actor, mailbox, floor) = Actor::init(
         YieldingSyncContext::new(context.child("actor"), yielding_sync::turns()),
-        finalizations_by_height,
-        finalized_blocks,
+        log.certificates(finalizations_by_height, provider),
+        log.blocks(finalized_blocks),
         config,
     )
     .await;
@@ -913,7 +924,7 @@ where
             relay,
             reporter,
             partition,
-            mailbox_size: NZUsize!(1024),
+            mailbox_size: sizes::mailbox(NZUsize!(1024)),
             epoch: Epoch::zero(),
             floor,
             leader_timeout: NonZeroDuration::new_panic(LEADER_TIMEOUT),
@@ -926,10 +937,10 @@ where
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
-            views_per_section: VIEWS_PER_SECTION,
-            replay_buffer: NZUsize!(1024 * 1024),
-            write_buffer: NZUsize!(1024 * 1024),
-            page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+            views_per_section: sizes::views_per_section(VIEWS_PER_SECTION),
+            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
+            page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
             strategy: Sequential,
             forward: forwarding,
             track_historical_votes: false,

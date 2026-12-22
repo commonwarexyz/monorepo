@@ -68,9 +68,6 @@ use std::{
 /// runs its input with every knob at its default.
 pub const TRIAGE_ENV: &str = "CONSENSUS_FUZZ_KNOBS_DEFAULTS";
 
-/// The stall timeout of a multi-view term, the value the old target's elector uses.
-const TERM_STALL_TIMEOUT: Duration = Duration::from_secs(12);
-
 /// The view of the nullify that [`Plant::FarVote`] adds.
 const FAR_VOTE_VIEW: u64 = 1_000_000;
 
@@ -91,7 +88,9 @@ pub(crate) fn plan_elector(
     } else {
         rotation.with_term(
             term_length,
-            NonZeroDuration::new_panic(TERM_STALL_TIMEOUT),
+            // The old target's stall timeout: drawn per input there, the
+            // default in a knob run, which arms none.
+            NonZeroDuration::new_panic(commonware_consensus_fuzz_core::simplex::stall_timeout()),
             lookahead,
         )
     }
@@ -710,6 +709,11 @@ where
     } = input;
     let mut plants = Plants::new(plants);
     let schedule = crate::fault_schedule(&input, false);
+    // What the Disrupter adds to its strategy, drawn per input.
+    let _disrupter = commonware_consensus_fuzz_core::disrupter::arm(
+        input.runtime_tape(),
+        P::effective_term_length(input.term_length),
+    );
     let cfg = bounded_fuzz_runtime_config(input.runtime_tape(), input.required_containers, 0)
         .with_timeout(Some(knobs_runtime_timeout(
             input.required_containers,
@@ -945,6 +949,8 @@ where
                 .map(|(_, reporter)| reporter.recording().clone())
                 .collect();
             let reporter_only = summaries(&recordings);
+            // Part of the record's first check call.
+            invariants::check_engines_running(&invariants::returned_engines(&recordings));
             invariants::check_no_invalid_certificates(&recordings);
             returned("check_no_invalid_certificates");
             invariants::check_no_invalid_reports_if_no_faults(config.faults, &reporter_only);
@@ -959,6 +965,9 @@ where
                 &recordings,
             );
             returned("check_recorded_vote_invariants");
+            // The history checks and the certificate-state checks are one call
+            // of the record: "check" returns once both have.
+            invariants::check_history(term_length, &recordings);
             let mut states = invariants::extract(reporter_only, config.n as usize);
             for edit in plants.edit_states.drain(..) {
                 edit(&mut states);
@@ -1112,6 +1121,7 @@ fn install_report_hook() {
 /// [`last_observation`](super::last_observation) then gives `None`, so the run frees
 /// what it allocates. In any other build the record stays, as after every run.
 pub fn fuzz<P: Simplex<Elector = RoundRobin>>(input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let input = if triage_requested() {
         input.with_default_plan()
     } else {

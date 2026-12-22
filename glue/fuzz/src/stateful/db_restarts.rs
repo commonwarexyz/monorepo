@@ -280,8 +280,9 @@ mod tests {
             DatabaseKind::KeylessStandard,
         ] {
             let _planted = plant::arm(plant::Workload::ValueAbove(2));
+            // The input draws the branch key, so the write carries its tag.
             assert_fold_fails(input(database, 3, 1, 1, 0), 2, |found| {
-                found == "the write of height 2 held 4, expected 3"
+                found.starts_with("the write of height 2 held 4") && found.ends_with(", expected 3")
             });
         }
         let _planted = plant::observe(plant::Observed::ValueAbove(2));

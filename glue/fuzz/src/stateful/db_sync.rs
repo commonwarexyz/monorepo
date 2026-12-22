@@ -602,6 +602,7 @@ impl<S: Shape> History<S> {
             parent: u64_to_digest(height - 1),
             height: Height::new(height),
             bump: SERVED_BUMP,
+            branch_key: false,
         }
     }
 

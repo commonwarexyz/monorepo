@@ -2107,7 +2107,7 @@ pub fn run_planted(scenario: &Scenario, plant: Option<Plant>) -> Outcome {
             } else {
                 Corruption::None
             };
-            start_validator_engine::<P, _, _, _, _, _, _, _, _, _, _, _>(
+            let engine = start_validator_engine::<P, _, _, _, _, _, _, _, _, _, _, _>(
                 &context,
                 blocker,
                 scheme,
@@ -2131,6 +2131,7 @@ pub fn run_planted(scenario: &Scenario, plant: Option<Plant>) -> Outcome {
                 ),
                 false,
             );
+            recorder.recording().keep_engine(engine);
             recorders.push((index, validator, recorder));
         }
 
@@ -2259,6 +2260,7 @@ pub fn run_planted(scenario: &Scenario, plant: Option<Plant>) -> Outcome {
             .iter()
             .map(|(_, _, recorder)| recorder.recording().clone())
             .collect();
+        invariants::check_engines_running(&invariants::returned_engines(&recordings));
         invariants::check_no_invalid_certificates(&recordings);
         invariants::check_recorded_vote_invariants(
             config.faults as usize,
@@ -2269,6 +2271,7 @@ pub fn run_planted(scenario: &Scenario, plant: Option<Plant>) -> Outcome {
             base.handoff,
             &recordings,
         );
+        invariants::check_history(base.term_length, &recordings);
         invariants::check::<P>(
             config,
             base.term_length,

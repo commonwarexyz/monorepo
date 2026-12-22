@@ -54,6 +54,13 @@ pub const UNIQUENESS_CHECKED: &str = "state_bounds_uniqueness_checked";
 /// [`reach`] label: `C6-I3` was evaluated for one engine.
 pub const RETENTION_CHECKED: &str = "state_bounds_retention_checked";
 
+/// Name suffix of the voter's counter of timed-out views, by leader and reason.
+pub const TIMEOUTS: &str = "engine_voter_state_timeouts_total";
+
+/// [`reach`] label: one stall timeout an engine took, counted from its
+/// [`TIMEOUTS`] samples with the reason `StallTimeout` when its gauges are read.
+pub const STALL_TIMEOUT: &str = "stall_timeout";
+
 /// The metric label that tells one engine's gauges from another's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
@@ -99,6 +106,19 @@ fn samples<'a>(metrics: &'a str, suffix: &'a str, label: &'a str) -> impl Iterat
                 .is_some_and(|prefix| prefix.ends_with('_'));
         (named && labels.split(',').any(|pair| pair == label)).then_some(value)
     })
+}
+
+/// The sum of the samples whose name ends in `suffix` for `node` that also carry
+/// the label `label` (a `name="value"` pair) in an encoded metrics text: zero when
+/// none does.
+pub fn counter_sum(metrics: &str, suffix: &str, node: &Node, label: &str) -> u64 {
+    let node = node.to_string();
+    metrics
+        .lines()
+        .filter(|line| line.split(['{', ',', '}']).any(|pair| pair == label))
+        .flat_map(|line| samples(line, suffix, &node))
+        .filter_map(|value| value.parse::<u64>().ok())
+        .sum()
 }
 
 /// Reads the gauge whose name ends in `suffix` for `node` from an encoded metrics
@@ -524,6 +544,9 @@ pub fn check_with_retention<S: certificate::Scheme, D: Digest>(
     let current = View::new(gauge(metrics, CURRENT_VIEW, node));
     let tracked = gauge(metrics, TRACKED_VIEWS, node);
     reach::record(MEASURED);
+    for _ in 0..counter_sum(metrics, TIMEOUTS, node, "reason=\"StallTimeout\"") {
+        reach::record(STALL_TIMEOUT);
+    }
     let admission = admission_bound(current, term_length, lookahead);
     let peer_votes = peer_votes(events, me);
     let second_finalization = second_finalization(events);

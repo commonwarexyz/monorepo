@@ -1391,7 +1391,10 @@ fn marshal_reads_answer_on_every_base() {
 
 #[test]
 fn a_dead_marshal_read_is_no_answer() {
-    use super::super::twins::stack::{genesis_block, setup_network, setup_validator};
+    use super::super::{
+        finalized_log::FinalizedLog,
+        twins::stack::{genesis_block, setup_network, setup_validator},
+    };
     use commonware_consensus::simplex::marshal::{Start, mocks::block::ready};
     use commonware_cryptography::certificate::ConstantProvider;
     use futures::FutureExt as _;
@@ -1412,6 +1415,7 @@ fn a_dead_marshal_read_is_no_answer() {
             None,
             commonware_utils::NZUsize!(8),
             None,
+            &FinalizedLog::default(),
         )
         .await;
         let reads = StandardReads::<SimplexCertificateMock>::new(validator.mailbox.clone());

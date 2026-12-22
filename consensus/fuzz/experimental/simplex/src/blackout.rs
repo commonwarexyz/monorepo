@@ -58,18 +58,18 @@ use crate::{
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
-    Handoff, IndexSubscription, Monitor as _,
+    IndexSubscription, Monitor as _,
     simplex::{
         ForwardPolicy, elector,
         mocks::{relay, reporter},
     },
-    types::{TermLength, View, ViewDelta},
+    types::{TermLength, View},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, N4F0C4, NAMESPACE, PublicKeyOf, ReporterWiring,
-    build_validator_with_reporter, clog,
+    BlockFilterChoice, CertifyChoice, MAX_TERM_LENGTH, N4F0C4, NAMESPACE, PublicKeyOf,
+    ReporterWiring, build_validator_with_reporter, clog, draw_lookahead_and_handoff,
     durability::JournalFrontier,
-    gray_failure, setup_network, setup_network_with_keys,
+    gray_failure, progress, setup_network, setup_network_with_keys,
     simplex::{Simplex, SimplexCertificateMock, SimplexWotsC},
     simplex_audit::ReporterRecords,
     slow, state_bounds,
@@ -130,6 +130,25 @@ pub const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
 pub const CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bounded wait, from `T`, for a fresh finalization at every live validator.
 pub const LIVENESS_WINDOW: Duration = Duration::from_secs(120);
+
+/// When the runtime of a run times out, across its runtime crash:
+/// [`progress::DEADLINE_MARGIN`] after the longest a passing run takes. Each of
+/// at most [`MAX_BLACKOUTS`] blackouts waits at most [`MAX_START_MS`] for its
+/// lead-in, [`MAX_ISOLATE_MS`] isolated, the crash plan's wait of at most
+/// `turns` milliseconds, [`MAX_DOWN_MS`] down and [`MAX_STAGGER_MS`] before each
+/// restart of its crash set; the liveness window and the final settle follow.
+/// A run still going then is stuck, and a missed window fails first with its
+/// own message.
+fn runtime_deadline(turns: u32) -> Duration {
+    let restarts = MAX_STAGGER_MS * PARTICIPANTS as u64;
+    let blackout = Duration::from_millis(
+        MAX_START_MS + MAX_ISOLATE_MS + u64::from(turns) + MAX_DOWN_MS + restarts,
+    );
+    blackout * MAX_BLACKOUTS as u32
+        + LIVENESS_WINDOW
+        + CHAOS_FINISH_SETTLE
+        + progress::DEADLINE_MARGIN
+}
 /// Absolute finalization floor of the liveness target; the fresh frontier above
 /// the baseline always dominates it.
 const REQUIRED_CONTAINERS: u64 = 1;
@@ -318,6 +337,11 @@ pub enum Plant {
     AmnesiacRestart {
         validator: usize,
     },
+    /// Right before a runtime crash, `validator`'s vote channel is closed, so
+    /// its engine returns on its own before the cut.
+    ReturnBeforeRuntimeCrash {
+        validator: usize,
+    },
 }
 
 /// Views above the highest view a reporter holds a vote for, at which
@@ -466,12 +490,14 @@ pub fn all_nullified(cut: &[CutValue]) -> bool {
 
 /// The fuzz entry.
 pub fn fuzz(input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     run(input);
 }
 
 /// The fuzz entry of the WOTS+C variant.
 pub fn fuzz_wots_c(input: FuzzInput) {
+    let _reach = commonware_consensus_fuzz_core::reach::RunLog::start();
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     run_inner::<SimplexWotsC>(input, Plant::None, false);
 }
@@ -491,17 +517,28 @@ pub fn run_wots_c_observed(input: FuzzInput, plant: Plant) -> (Report, Vec<Obser
     run_inner::<SimplexWotsC>(input, plant, true)
 }
 
+/// Mixed into every raw byte for the shape stream of [`base_input`].
+pub(crate) const SHAPE_TAG: u8 = 0xe1;
+
 /// The shared constructors' input for this scenario: four participants, connected,
-/// every engine certifying, single-view terms, no lookahead.
+/// every engine certifying. The shape stream (each raw byte XOR [`SHAPE_TAG`]) gives
+/// the term length, uniform over `[1, MAX_TERM_LENGTH]`, then the lookahead and the
+/// handoff ([`draw_lookahead_and_handoff`]); it reads no byte the script decodes.
 fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
+    let mut shape = FuzzRng::new(raw_bytes.iter().map(|byte| byte ^ SHAPE_TAG).collect());
+    let term_length = TermLength::new(
+        std::num::NonZeroU32::new(shape.random_range(1..=MAX_TERM_LENGTH))
+            .expect("at least one view"),
+    );
+    let (optimistic_views, handoff) = draw_lookahead_and_handoff(&mut shape, term_length);
     commonware_consensus_fuzz_core::FuzzInput {
         tape: Vec::new(),
         raw_bytes,
         required_containers: REQUIRED_CONTAINERS,
-        term_length: TermLength::ONE,
-        optimistic_views: ViewDelta::zero(),
+        term_length,
+        optimistic_views,
         slow_certifiers: false,
-        handoff: Handoff::Wait,
+        handoff,
         degraded_network: false,
         configuration: N4F0C4,
         partition: Partition::Connected,
@@ -625,6 +662,9 @@ struct CrashedValidator<P: Simplex> {
     generation: u32,
     frontier: JournalFrontier,
     records: ReporterRecords<<P as Simplex>::Scheme, Sha256Digest>,
+    /// Whether an engine of it returned on its own before the crash, for the
+    /// end check of the next runtime.
+    engine_returned: bool,
 }
 
 /// What a blackout run carries across its runtime crash.
@@ -652,7 +692,12 @@ struct BlackoutCarry<P: Simplex> {
 /// plan never crashes its runtime.
 fn run_inner<P: Simplex>(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Observed>) {
     let rng = FuzzRng::new(input.raw_bytes.clone());
-    let executor = deterministic::Runner::new(deterministic::Config::new().with_rng(rng));
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
+    let executor = deterministic::Runner::new(
+        deterministic::Config::new()
+            .with_rng(rng)
+            .with_timeout(Some(runtime_deadline(yielding_sync::turns()))),
+    );
     torn_crash::run(executor, |context, carry| {
         blackout_phase::<P>(context, input.clone(), plant, observe, carry)
     })
@@ -795,6 +840,7 @@ async fn blackout_phase<P: Simplex>(
                 crashed.generation,
                 reporter,
                 crashed.frontier,
+                crashed.engine_returned,
             );
             managed.insert(crashed.idx, mv);
         }
@@ -907,9 +953,25 @@ async fn blackout_phase<P: Simplex>(
                 .await;
             let runtime_crash = crash.filter(|(at, _)| *at == index).map(|(_, plan)| plan);
             if let Some(plan) = runtime_crash {
+                if let Plant::ReturnBeforeRuntimeCrash { validator } = plant {
+                    let quota = commonware_runtime::Quota::per_second(std::num::NonZeroU32::MAX);
+                    let _ = oracle
+                        .control(participants[validator].clone())
+                        .register(0, quota)
+                        .await;
+                    context.sleep(Duration::from_millis(10)).await;
+                }
                 plan.wait(&context).await;
             }
 
+            // An engine that returned on its own has no voter gauges for the cut to
+            // read, so the crash set's engines are judged first.
+            crate::check_managed_engines(
+                managed
+                    .iter_mut()
+                    .filter(|(i, _)| crash_set.contains(i))
+                    .map(|(_, mv)| mv),
+            );
             // The cut: one metrics snapshot and one reporter read per validator,
             // with no await in between, so every value is from one instant.
             let metrics = context.encode();
@@ -961,13 +1023,14 @@ async fn blackout_phase<P: Simplex>(
                 let validators = crash_set
                     .iter()
                     .map(|i| {
-                        let mv = &managed[i];
+                        let mv = managed.get_mut(i).expect("crash set holds live validators");
                         CrashedValidator {
                             idx: *i,
                             partition: mv.partition().to_string(),
                             generation: mv.generation(),
                             frontier: mv.frontier(),
                             records: mv.reporter().records(),
+                            engine_returned: mv.engine_returned(),
                         }
                     })
                     .collect();
@@ -1254,6 +1317,7 @@ async fn blackout_phase<P: Simplex>(
         base.optimistic_views,
         base.handoff,
     );
+    crate::check_managed_engines(managed.values_mut());
     recorder.push(
         &context,
         Observation::SafetyChecked {
@@ -1337,7 +1401,7 @@ mod tests {
             scheme::wots_c,
             types::{Activity, Finalization, Finalize, Proposal},
         },
-        types::{Epoch, Participant, Round},
+        types::{Epoch, Participant, Round, ViewDelta},
     };
     use commonware_consensus_fuzz_core::{
         EPOCH,
@@ -1414,6 +1478,31 @@ mod tests {
             "{stalled:?}"
         );
         assert_eq!(report.blackouts.len(), 1);
+    }
+
+    /// A cluster restart with state replays its journals under the smallest
+    /// storage and mailbox sizes, a section per view among them, and the run
+    /// holds every check (no-panic smoke).
+    #[test]
+    fn a_blackout_under_the_smallest_sizes_smoke() {
+        let _sizes = commonware_consensus_fuzz_core::sizes::force(
+            commonware_consensus_fuzz_core::sizes::Sizes::SMALLEST,
+        );
+        let input = FuzzInput {
+            raw_bytes: vec![7; 8],
+            absent: true,
+            latency_ms: 10,
+            jitter_ms: 10,
+            blackouts: vec![Blackout {
+                start_ms: MAX_START_MS,
+                isolate_ms: 500,
+                crash_mask: 0,
+                down_ms: 0,
+                stagger_ms: 0,
+                relink_first: true,
+            }],
+        };
+        let _ = run_observed(input, Plant::None);
     }
 
     /// A `start_ms` of zero cuts at once, with no wait for progress.

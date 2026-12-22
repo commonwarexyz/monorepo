@@ -71,8 +71,10 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     ManagedValidator, N4F1C3, PublicKeyOf, build_validator_with_reporter, byzantine, clog,
+    progress,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, RecordingReporter, summaries},
+    sizes,
     utils::Partition,
     yielding_sync,
 };
@@ -119,6 +121,21 @@ const CHAOS_TWINS_JITTER_MS: u64 = 2_000;
 /// window: once the prefix has ended and the node has recovered, three honest
 /// engines must all observe a fresh finalization within this horizon.
 const CHAOS_TWINS_LIVENESS_WINDOW: Duration = Duration::from_secs(120);
+
+/// When the runtime of a run times out: [`progress::DEADLINE_MARGIN`] after the
+/// longest a passing run takes. The pre-crash phase takes at most
+/// [`CHAOS_TWINS_MAX_PRE_CRASH_STEPS`] step windows, the down window at most
+/// [`CHAOS_TWINS_DOWN_STEPS`] paced steps (jitter and window each), and the
+/// liveness phase at most its window plus the paced step that starts just
+/// before the window ends. A run still going then is stuck, and a missed window
+/// fails first with its own message.
+fn runtime_deadline() -> Duration {
+    let paced = Duration::from_millis(CHAOS_TWINS_JITTER_MS) + CHAOS_TWINS_STEP_TIMEOUT;
+    let pre_crash = CHAOS_TWINS_STEP_TIMEOUT
+        * u32::try_from(CHAOS_TWINS_MAX_PRE_CRASH_STEPS).expect("the cap fits");
+    let down = paced * u32::try_from(CHAOS_TWINS_DOWN_STEPS).expect("the cap fits");
+    pre_crash + down + CHAOS_TWINS_LIVENESS_WINDOW + paced + progress::DEADLINE_MARGIN
+}
 
 /// The honest managed reporter type: the recording reporter over the twins
 /// elector (honest nodes share the scripted leader schedule).
@@ -372,12 +389,14 @@ fn spawn_twin_pair<P: Simplex>(
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
-            views_per_section: commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
-            replay_buffer: NZUsize!(1024 * 1024),
-            write_buffer: NZUsize!(1024 * 1024),
+            views_per_section: sizes::views_per_section(
+                commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
+            ),
+            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
             page_cache: CacheRef::new(
                 commonware_consensus_fuzz_core::PAGE_SIZE,
-                commonware_consensus_fuzz_core::PAGE_CACHE_SIZE,
+                sizes::page_cache(commonware_consensus_fuzz_core::PAGE_CACHE_SIZE),
             ),
             strategy: Sequential,
             forward: input.forwarding,
@@ -441,12 +460,14 @@ fn spawn_twin_pair<P: Simplex>(
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
-            views_per_section: commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
-            replay_buffer: NZUsize!(1024 * 1024),
-            write_buffer: NZUsize!(1024 * 1024),
+            views_per_section: sizes::views_per_section(
+                commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
+            ),
+            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
             page_cache: CacheRef::new(
                 commonware_consensus_fuzz_core::PAGE_SIZE,
-                commonware_consensus_fuzz_core::PAGE_CACHE_SIZE,
+                sizes::page_cache(commonware_consensus_fuzz_core::PAGE_CACHE_SIZE),
             ),
             strategy: Sequential,
             forward: input.forwarding,
@@ -663,7 +684,10 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
     log::clear();
 
     let rng = FuzzRng::new(input.runtime_tape().to_vec());
-    let cfg = deterministic::Config::new().with_rng(rng);
+    let cfg = deterministic::Config::new()
+        .with_rng(rng)
+        .with_timeout(Some(runtime_deadline()));
+    let _sizes = sizes::arm(input.runtime_tape());
     let executor = deterministic::Runner::new(cfg);
 
     executor.start(|mut context| async move {
@@ -918,6 +942,7 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
             input.optimistic_views,
             input.handoff,
         );
+        crate::check_managed_engines(managed.iter_mut());
         crate::check_honest_blocks(&oracle, &participants, &HashSet::from([byz])).await;
     });
 }
