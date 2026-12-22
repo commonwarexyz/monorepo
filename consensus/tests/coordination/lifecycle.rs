@@ -245,8 +245,7 @@ fn a_stalled_committee_yields_the_last_request_and_parks() {
             batch_size: NZUsize!(2),
             budget: &budget(&context),
         };
-        // The historical transport retains its reply across a timed-out
-        // attempt. The first request takes longer than the 50 ms lease.
+        // The proof becomes available after 70 ms. The first attempt times out after 50 ms.
         let arrival = context.current() + Duration::from_millis(70);
         let clock = context.child("replica");
         let fetch = |namespace, epoch, height| {
@@ -469,7 +468,10 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
             .confirm(&mut context, &second, &next, &verifier, &Sequential)
             .await
             .unwrap();
-        assert!(can_erase(inventory(), &[one, two]));
+        let checks = [one, two];
+        assert!(!can_erase(non_empty![&first, &first], &checks));
+        assert!(!can_erase(non_empty![&second, &first], &checks));
+        assert!(can_erase(inventory(), &checks));
     });
 }
 
