@@ -40,7 +40,6 @@ mod tests {
     #[test]
     fn test_fuzz_plan() {
         minifuzz::Builder::default()
-            .with_branch_logging()
             .with_search_limit(8)
             .test(|u| u.arbitrary::<Plan>()?.run(u));
     }
