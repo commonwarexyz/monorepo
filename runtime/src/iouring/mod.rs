@@ -74,10 +74,10 @@
 //! can retire after an idle period of [`Config::with_storage_keep_alive`],
 //! 10 seconds by default.
 //!
-//! Directory operations run one at a time in submission order across all
-//! partitions. An uncached read can wait for a direct descriptor before
-//! registering its I/O. If the task moves during that wait, the worker
-//! that resumes it registers the read.
+//! Directory operations run in submission order within each partition
+//! and can run concurrently across partitions. An uncached read can wait
+//! for a direct descriptor before registering its I/O. If the task moves
+//! during that wait, the worker that resumes it registers the read.
 //!
 //! After draining the rings, the runner stops accepting new storage jobs
 //! and waits for accepted jobs to finish. A context that outlives the
