@@ -87,6 +87,11 @@ where
     /// The derived bound sizes every application channel's inbound mailbox and its contribution
     /// to the shared outbound router mailbox. It also limits primary peer-set bit vectors decoded
     /// from the network.
+    ///
+    /// Peers may use different values, but each value must cover the largest primary peer set any
+    /// connected peer tracks. A peer gossips the sets it tracks even if the local node has not
+    /// registered them yet, and a bit vector over the limit closes the connection. Before any peer
+    /// registers a larger set, raise this value on every node.
     pub max_peers_per_set: NonZeroUsize,
 
     /// Capacity for internal actor mailboxes.
