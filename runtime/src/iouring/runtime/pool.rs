@@ -42,10 +42,9 @@ use std::{
 /// (see [`Worker::poll_pool`]).
 pub(super) const BATCH_TIME: Duration = Duration::from_micros(500);
 
-/// Time from the first poll that returns with pending submissions until the
-/// batch can end once the run queue has room. Work queued within a long poll
-/// waits for that poll to return before the slice starts. The slice also
-/// applies after an idle wait.
+/// Time a batch of task polls goes on once it finds submissions pending, so a
+/// burst sends its first I/O early and later polls can still add to the same
+/// pass.
 pub(super) const SUBMIT_SLICE: Duration = Duration::from_micros(200);
 
 /// Time a pool worker spends on a batch instead of [`BATCH_TIME`] while its
@@ -67,6 +66,12 @@ fn recheck(polled: usize, elapsed: Duration, left: Duration) -> usize {
     let polls = polled as u64;
     let fit = left.as_nanos() as u64 * polls / (elapsed.as_nanos() as u64).max(1);
     polled + (fit / 2).clamp(1, 2 * polls) as usize
+}
+
+/// When a batch that would end at `end` ends instead, once it finds submissions
+/// pending at `now`.
+fn submit_end(end: Instant, now: Instant) -> Instant {
+    end.min(now + SUBMIT_SLICE)
 }
 
 /// The threads of the pool workers after worker zero, which runs on the
@@ -137,8 +142,10 @@ impl Worker {
     /// [`Worker::backlog`]). It ends sooner if the worker's next sleep or
     /// request deadline comes due in between, since only a pass fires it. That
     /// deadline is the cached bound at the start, which can be early, costing
-    /// an extra pass, and misses registrations made during the batch. Pending
-    /// submissions end it [`SUBMIT_SLICE`] after a poll first leaves them.
+    /// an extra pass, and misses registrations made during the batch. Work
+    /// that waits for the driver's next pass (see
+    /// [`Local::has_pending_submissions`]) ends it [`SUBMIT_SLICE`] after the
+    /// batch first finds some, at its start or at a later read of the clock.
     ///
     /// The batch times itself. It reads the clock at its start, after its first
     /// poll, and then where [`recheck`] places the next read from the rate of
@@ -166,21 +173,33 @@ impl Worker {
             BATCH_TIME
         };
         let mut end = start + time;
-        if let Some(deadline) = self.local.borrow().next_deadline()
+        let (deadline, mut submits) = {
+            let local = self.local.borrow();
+            (local.next_deadline(), local.has_pending_submissions())
+        };
+        if let Some(deadline) = deadline
             && deadline > start
         {
             end = end.min(deadline);
         }
+        if submits {
+            end = submit_end(end, start);
+        }
 
         let mut polled = 0;
         let mut check = 1;
-        let mut submit_end = None;
         while polled < BATCH_SIZE {
             if polled == check {
                 let now = Instant::now();
+                let local = self.local.borrow();
+                if !submits && local.has_pending_submissions() {
+                    submits = true;
+                    end = submit_end(end, now);
+                }
+
                 if now < end {
                     check = recheck(polled, now - start, end - now);
-                } else if self.local.borrow().ready().room() > 0 {
+                } else if local.ready().room() > 0 {
                     break;
                 } else {
                     check += 1;
@@ -211,18 +230,6 @@ impl Worker {
                 // The future is gone, so releasing the set's reference and
                 // the runnable's runs no user code.
                 AfterPoll::Retire(task) => drop(self.shared.tasks.remove(&task)),
-            }
-
-            let local = self.local.borrow();
-            if local.has_pending_submissions() {
-                let now = Instant::now();
-                if now >= *submit_end.get_or_insert_with(|| now + SUBMIT_SLICE)
-                    && local.ready().room() > 0
-                {
-                    break;
-                }
-            } else {
-                submit_end = None;
             }
         }
     }
@@ -333,7 +340,7 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::{BACKLOG_SLICE, BATCH_TIME, recheck};
+    use super::{BACKLOG_SLICE, BATCH_TIME, SUBMIT_SLICE, recheck, submit_end};
     use crate::{
         IoBufMut, IoBufs, Runner as _,
         iouring::{
@@ -1641,50 +1648,103 @@ mod tests {
         });
     }
 
-    /// A send registered at the start of a burst after an idle wait reaches
-    /// its peer before the first full batch of polls would have ended.
-    #[test]
-    fn test_send_flushes_during_the_first_batch_after_idle() {
+    /// Sends end a batch once it has polled for [`SUBMIT_SLICE`] since it found
+    /// them, at its start if they were queued before it and otherwise after the
+    /// poll that queued them, and the next pass sends them.
+    ///
+    /// The batch is measured in polls that spin for a fixed time, so a slow or
+    /// preempted host can only shorten it, and the longest of many batches
+    /// reaches the slice.
+    #[rstest::rstest]
+    #[case::queued_before_the_batch(true)]
+    #[case::queued_by_the_first_poll(false)]
+    fn test_sends_end_a_batch_after_a_slice(#[case] before: bool) {
+        /// Time each poll spins, which does not divide the slice, so that an
+        /// earlier start of the slice ends the batch a poll earlier.
+        const POLL: Duration = Duration::from_micros(150);
+
+        /// Batches measured.
+        const BATCHES: usize = 20;
+
         Runner::new(config()).start(|context| async move {
             let (socket, mut peer) = UnixStream::pair().unwrap();
-            peer.set_nonblocking(true).unwrap();
-            let (started, task) = oneshot::channel();
-            let watcher = thread::spawn(move || {
-                wait_until_every_worker_waits(&context.shared.pool);
-                let sender = context.child("sender").spawn(move |context| async move {
-                    let send = Operation::register(Request::Send(SendRequest {
-                        fd: Arc::new(OwnedFd::from(socket)),
-                        write: IoBufs::from(vec![1]).into(),
-                        deadline: None,
-                    }));
-                    let burst = context.child("burst").spawn(move |_| async move {
-                        for poll in 1..BATCH_SIZE {
-                            if poll == BATCH_SIZE / 2 {
-                                let mut byte = [0];
-                                assert_eq!(
-                                    peer.read(&mut byte)
-                                        .unwrap_or_else(|err| {
-                                            panic!("the send must reach its peer by burst poll {poll} ({err})")
-                                        }),
-                                    1
-                                );
-                                assert_eq!(byte, [1]);
-                            }
-                            let start = Instant::now();
-                            while start.elapsed() < Duration::from_micros(25) {
-                                std::hint::spin_loop();
-                            }
-                            reschedule().await;
+            let fd = Arc::new(OwnedFd::from(socket));
+            let sends = Arc::new(Mutex::new(Vec::new()));
+            let queue = {
+                let sends = sends.clone();
+                move || {
+                    sends
+                        .lock()
+                        .push(Operation::register(Request::Send(SendRequest {
+                            fd: fd.clone(),
+                            write: IoBufs::from(vec![1]).into(),
+                            deadline: None,
+                        })));
+                }
+            };
+
+            // The first poll of each batch queues a send, at once or after the
+            // batch's service pass, where it waits for the next batch. The
+            // first batch found none queued before it, so it is not measured.
+            let pool = context.shared.pool.clone();
+            let poller = LongPoller::spawn_until(
+                &context,
+                POLL,
+                (Runs::default(), 0usize, 0usize),
+                move |(runs, batches, longest)| {
+                    let (_, run) = runs.count();
+                    if run == 1 {
+                        *batches += 1;
+                        if *batches > BATCHES + 1 {
+                            return true;
                         }
-                    });
-                    assert!(matches!(send.await, Ok(RequestOutput::Send(Ok(())))));
-                    burst.await.unwrap();
-                });
-                assert!(started.send(sender).is_ok());
-            });
-            task.await.unwrap().await.unwrap();
-            watcher.join().unwrap();
+
+                        if before {
+                            on_next_park(&pool, 0, ParkPoint::AfterMessages, queue.clone());
+                        } else {
+                            queue();
+                        }
+                    }
+
+                    if *batches > 1 {
+                        *longest = run.max(*longest);
+                    }
+
+                    false
+                },
+            );
+            let (_, _, longest) = poller.finish().await;
+
+            // The batch ends with the first poll to outlast the slice.
+            let slice = SUBMIT_SLICE.as_micros().div_ceil(POLL.as_micros()) as usize;
+            assert_eq!(longest, if before { slice } else { 1 + slice });
+
+            // Every send reached the peer.
+            let sends = mem::take(&mut *sends.lock());
+            assert_eq!(sends.len(), BATCHES + 1);
+            for send in sends {
+                assert!(matches!(send.await, Ok(RequestOutput::Send(Ok(())))));
+            }
+
+            peer.read_exact(&mut [0; BATCHES + 1]).unwrap();
         });
+    }
+
+    /// Pending submissions bring a batch's end forward to a slice that still
+    /// fits several polls, but never put it off.
+    #[test]
+    fn test_submit_end_leaves_a_slice() {
+        let now = Instant::now();
+
+        // After one poll of 25 us, at least two more fit before the clock is
+        // read again.
+        let end = submit_end(now + BATCH_TIME, now);
+        assert!(end < now + BATCH_TIME);
+        assert_eq!(recheck(1, Duration::from_micros(25), end - now), 3);
+
+        // A sooner end stays.
+        let end = now + BACKLOG_SLICE;
+        assert_eq!(submit_end(end, now), end);
     }
 
     /// A batch reads the clock again after half of the polls that still fit at
@@ -3688,11 +3748,19 @@ mod tests {
     }
 
     /// A send is queued in the first poll of a batch with a full run queue and
-    /// a storm of due sleeps. The send slice must wait until the first poll
-    /// leaves room for a timer wake, even though it runs out earlier.
+    /// a storm of due sleeps. Its slice runs out while every poll requeues, so
+    /// the batch goes on until the first poll that leaves room for a timer's
+    /// wake, and ends there, before its own time is up.
     #[test]
     fn test_submit_slice_waits_for_room_during_an_expiry_storm() {
-        const FIRST_ROOM: usize = BATCH_SIZE / 4;
+        /// Time each requeuing poll spins.
+        const POLL: Duration = Duration::from_micros(50);
+
+        /// The poll that leaves room, the second after the slice ran out.
+        const FIRST_ROOM: usize = (SUBMIT_SLICE.as_micros() / POLL.as_micros()) as usize + 2;
+
+        // The batch's own time runs out later.
+        const _: () = assert!(FIRST_ROOM < (BATCH_TIME.as_micros() / POLL.as_micros()) as usize);
 
         Runner::new(config()).start(|context| async move {
             let pool = context.shared.pool.clone();
@@ -3747,12 +3815,12 @@ mod tests {
                         if index == FIRST_ROOM {
                             return;
                         }
-                        // The submission slice runs out while polls still
-                        // requeue, several polls before one leaves room.
+
                         let start = Instant::now();
-                        while start.elapsed() < Duration::from_micros(50) {
+                        while start.elapsed() < POLL {
                             std::hint::spin_loop();
                         }
+
                         reschedule().await;
                         if let Some(send) = send {
                             assert!(matches!(send.await, Ok(RequestOutput::Send(Ok(())))));

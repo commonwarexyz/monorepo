@@ -568,7 +568,9 @@ impl Local {
         }
     }
 
-    /// Whether the driver has submissions waiting for a service pass.
+    /// Whether the driver has actionable staging, deadline registrations, or
+    /// cancellations waiting for a service pass (see
+    /// [`Driver::has_pending_submissions`]).
     #[inline]
     pub fn has_pending_submissions(&self) -> bool {
         self.driver
