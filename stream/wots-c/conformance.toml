@@ -1,3 +1,7 @@
+["commonware_stream_wots_c::conformance::RegisteredWotsCWire"]
+n_cases = 8
+hash = "a3ce4b29af32deb37edc8fafa29de28b4228cd788b454938df8be72863547787"
+
 ["commonware_stream_wots_c::conformance::WotsCWire"]
 n_cases = 8
 hash = "17fad64e855d6770ee1668abd2b541aeb5f2d44d7fb7456c1747d19a6079fa73"

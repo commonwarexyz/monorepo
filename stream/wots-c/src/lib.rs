@@ -9,6 +9,44 @@
 //! The default `WotsCBlake3W256Balanced` adds 288 signature bytes per record.
 //! `WotsCBlake3W16` uses smaller key tables.
 //!
+//! # Online upgrades
+//!
+//! [Registry](commonware_stream::signed::Registry) can serve SAKE/CUPS and WOTS+C on
+//! one listener. The node keeps its SAKE name. The registered peer set assigns each
+//! name a signing key for the WOTS+C entry.
+//!
+//! ```text
+//!   SAKE keyed     name                                       -> SAKE -> CUPS
+//!   SAKE named     name | entry | dialer hash | listener hash -> SAKE -> CUPS
+//!   WOTS+C named   name | entry | dialer hash | listener hash -> WOTS+C
+//! ```
+//!
+//! Each opening frame has a length prefix. WOTS+C computes both key hashes with
+//! the SAKE V2 key encoding and BLAKE3. After the chain parameters, each peer commits
+//! the entry byte, dialer name and listener name as separate transcript packets.
+//! Standalone [WotsC] starts directly with `Syn` and omits these packets.
+//!
+//! # Examples
+//!
+//! A node can register its WOTS+C identity alongside an existing SAKE configuration.
+//!
+//! ```
+//! use commonware_cryptography::{Blake3, ChaCha20Poly1305, ed25519};
+//! use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128f};
+//! use commonware_stream::{SakeCups, cups, sake, signed::Registry};
+//! use commonware_stream_wots_c::{Config, WotsC};
+//!
+//! fn configure(cups: SakeCups<ed25519::PublicKey, ChaCha20Poly1305>,
+//!              signer: PrivateKey<SlhDsaSha2_128f>) {
+//!     let signed: WotsC<_> = WotsC::new(signer, Config::default());
+//!     let registry = Registry::new(cups, 3, signed);
+//!     let _classical = registry.keyed::<ed25519::PublicKey, _, Blake3>(
+//!         sake::X25519, sake::KeyedVersion::V0, cups::Version::V0,
+//!     );
+//!     let _hash_based = registry.signed();
+//! }
+//! ```
+//!
 //! # Handshake
 //!
 //! ```text
@@ -118,6 +156,8 @@ commonware_macros::stability_scope!(ALPHA {
     #[cfg(test)]
     mod conformance;
     mod protocol;
+    #[cfg(test)]
+    mod registry;
 
     pub use protocol::{Config, Error, Receiver, Sender, WotsC};
 });

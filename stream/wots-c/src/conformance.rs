@@ -1,14 +1,19 @@
 //! WOTS+C stream wire conformance test.
 
-use crate::{Config, WotsC};
+use crate::{Config, WotsC, registry};
 use commonware_conformance::{Conformance, conformance_tests};
-use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+use commonware_cryptography::{
+    Signer as _,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_math::algebra::Random as _;
 use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
     mocks,
 };
-use commonware_stream::{Admission, Receiver as _, Sender as _, Upgrader as _};
+use commonware_stream::{
+    Admission, Entry as _, Receiver as _, Sender as _, Upgrader, signed::Registry,
+};
 use commonware_utils::sync::Mutex;
 use rand::RngExt as _;
 use std::{sync::Arc, time::Duration};
@@ -32,8 +37,19 @@ impl Sink for Tap {
     }
 }
 
-fn exchange(seed: u64) -> Vec<u8> {
-    let runner = deterministic::Runner::new(deterministic::Config::default().with_seed(seed));
+fn exchange<U>(
+    seed: u64,
+    node: impl Fn(u64, PrivateKey) -> (U, U::Suite) + Send + 'static,
+) -> Vec<u8>
+where
+    U: Upgrader<Name = PublicKey>,
+    U::Suite: Send + 'static,
+{
+    let runner = deterministic::Runner::new(
+        deterministic::Config::default()
+            .with_seed(seed)
+            .with_storage_fault_config(deterministic::FaultConfig::in_call_order()),
+    );
     runner.start(|mut context| async move {
         // Derive the clock and both identities from the conformance seed.
         let start = context.random_range(1 << 40..1 << 41);
@@ -55,22 +71,22 @@ fn exchange(seed: u64) -> Vec<u8> {
             log: l2d.clone(),
         };
 
-        let dialer_pk = dialer.public_key();
-        let listener_pk = listener.public_key();
-        let d_up: WotsC<_> = WotsC::new(dialer, Config::default());
-        let l_up: WotsC<_> = WotsC::new(listener, Config::default());
+        let (d_up, dialer_suite) = node(0, dialer);
+        let (l_up, listener_suite) = node(1, listener);
+        let dialer_pk = d_up.name();
+        let listener_pk = l_up.name();
 
         // Admit the expected dialer and echo one single record and one packed record.
         let expected_dialer = dialer_pk.clone();
         let l_handle = context.child("listener").spawn(move |l_ctx| async move {
-            let (peer, (), (), mut tx, mut rx) = l_up
+            let (peer, _, _, mut tx, mut rx) = l_up
                 .listen(
                     l_ctx,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     move |pk| async move {
                         if pk == expected_dialer {
-                            Admission::from(vec![()])
+                            Admission::from(vec![dialer_suite])
                         } else {
                             Admission::new(vec![])
                         }
@@ -89,13 +105,13 @@ fn exchange(seed: u64) -> Vec<u8> {
         });
 
         // Check the echoed messages in delivery order.
-        let ((), mut d_tx, mut d_rx) = d_up
+        let (_, mut d_tx, mut d_rx) = d_up
             .dial(
                 context.child("dialer"),
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 listener_pk,
-                (),
+                listener_suite,
                 None,
                 d_stream,
                 d_tap,
@@ -125,10 +141,26 @@ struct WotsCWire;
 
 impl Conformance for WotsCWire {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed)
+        exchange::<WotsC<_>>(seed, |_, key| (WotsC::new(key, Config::default()), ()))
+    }
+}
+
+/// Pins the common prelude, signatures over the names and entry, and both record directions.
+struct RegisteredWotsCWire;
+
+impl Conformance for RegisteredWotsCWire {
+    async fn commit(seed: u64) -> Vec<u8> {
+        exchange(seed, |index, key| {
+            let public = key.public_key();
+            let signed: WotsC<_> = WotsC::new(key, Config::default());
+            let registry = Registry::new(registry::cups(index), 7, signed);
+            let suite = registry.signed().suite(&public);
+            (registry, suite)
+        })
     }
 }
 
 conformance_tests! {
     WotsCWire => 8,
+    RegisteredWotsCWire => 8,
 }
