@@ -1,4 +1,6 @@
-use crate::hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root};
+use crate::hazmat::{
+    HasherExt as _, Mode, hash_subtree_non_root, merge_subtrees_non_root, merge_subtrees_root,
+};
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 use commonware_cryptography::{
@@ -87,6 +89,10 @@ impl blake3::Backend for Blake3 {
 
     fn finish(self) -> [u8; 32] {
         self.hasher.finalize_non_root()
+    }
+
+    fn hash_subtree(input: &[u8], offset: u64) -> [u8; 32] {
+        hash_subtree_non_root(input, offset, Mode::Hash)
     }
 
     fn merge(left: &[u8; 32], right: &[u8; 32], root: bool) -> [u8; 32] {
@@ -230,8 +236,8 @@ mod tests {
     #[test]
     fn parallel_subtrees() {
         // Empty parts and uneven boundaries force offsets into the middle of a part.
-        let data: Vec<_> = (0..33 * CHUNK_LEN + 1).map(|i| (i % 251) as u8).collect();
-        for size in [2, 3, 15, 16, 17, 32, 33] {
+        let data: Vec<_> = (0..512 * CHUNK_LEN + 1).map(|i| (i % 251) as u8).collect();
+        for size in [2, 3, 15, 16, 17, 32, 33, 512] {
             for tail in [0, 1] {
                 let input = &data[..size * CHUNK_LEN + tail];
                 let parts = [&input[..1], &[], &input[1..1111], &input[1111..]];

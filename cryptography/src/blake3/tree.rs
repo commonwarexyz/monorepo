@@ -117,6 +117,15 @@ pub trait Backend: Hasher<Digest = Digest> {
     /// Return the chaining value of a non-root subtree.
     fn finish(self) -> ChainingValue;
 
+    /// Hash a nonempty, contiguous subtree without the root flag. The byte offset
+    /// must be chunk-aligned. At a nonzero offset, the input length cannot exceed
+    /// the largest power of two that divides the offset.
+    fn hash_subtree(input: &[u8], offset: u64) -> ChainingValue {
+        let mut hasher = Self::start(offset);
+        hasher.update(input);
+        hasher.finish()
+    }
+
     /// Combine two child chaining values. Set the BLAKE3 root flag only for the final digest.
     fn merge(left: &ChainingValue, right: &ChainingValue, root: bool) -> ChainingValue;
 }
@@ -130,26 +139,30 @@ struct Input<'a> {
 
 impl Input<'_> {
     // Both the batch boundaries and the subtrees within a batch arrive in order.
-    fn seek(&mut self, offset: usize) {
+    fn seek(&mut self, offset: usize) -> &[u8] {
         while self.base + self.parts[0].len() <= offset {
             self.base += self.parts[0].len();
             self.parts = &self.parts[1..];
         }
+        &self.parts[0][offset - self.base..]
     }
 
     fn subtree<H: Backend>(&mut self, mut offset: usize, mut len: usize) -> ChainingValue {
-        // Chunk counters start at the subtree's position in the full message.
-        let mut hasher = H::start(offset as u64);
-
-        // A part can span several subtrees or end in the middle of a chunk.
-        while len > 0 {
-            self.seek(offset);
-            let part = &self.parts[0][offset - self.base..];
-            let take = part.len().min(len);
-            hasher.update(&part[..take]);
-            offset += take;
-            len -= take;
+        // A contiguous subtree can reduce all its chunks in one pass.
+        let mut part = self.seek(offset);
+        if let Some(input) = part.get(..len) {
+            return H::hash_subtree(input, offset as u64);
         }
+
+        // Stream across part boundaries without copying the subtree.
+        let mut hasher = H::start(offset as u64);
+        while part.len() < len {
+            hasher.update(part);
+            offset += part.len();
+            len -= part.len();
+            part = self.seek(offset);
+        }
+        hasher.update(&part[..len]);
         hasher.finish()
     }
 
