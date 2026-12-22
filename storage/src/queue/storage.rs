@@ -185,9 +185,13 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
         Ok((queue, pos))
     }
 
-    /// Append a batch of items with a single commit, returning positions `[start, end)`. The
-    /// reader can receive the items once this returns. If the operation fails or is interrupted, a new
-    /// reader may receive none, some, or all of the batch after restart, in order from the start.
+    /// Append a batch of items and return their positions `[start, end)`.
+    ///
+    /// A nonempty batch commits all pending items together and publishes them to the reader.
+    /// An empty batch skips the commit and leaves earlier appends pending.
+    ///
+    /// If the operation fails or is interrupted, a new reader may receive none, some, or all
+    /// of the batch after restart, in order from the start.
     ///
     /// # Errors
     ///
