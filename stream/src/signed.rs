@@ -13,10 +13,6 @@
 //!
 //! [Signed] runs the same signing exchange alone at SAKE V1. Both peers then go
 //! by their identity keys. The message limit is local to the record layer.
-//!
-//! In `commonware-p2p`, both `lookup` and `discovery` can use [Registry].
-//! P2P tracks the peer sets. For discovery, the SAKE identity key selected
-//! by each suite also signs address records.
 
 use crate::{Admission, Entry as _, Receiver, SakeCups, Sender, Upgrader, cups, sake};
 use commonware_codec::{CodecFixedShared, EncodeShared};
