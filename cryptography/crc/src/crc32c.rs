@@ -152,4 +152,19 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn portable_matches_bitwise_definition() {
+        // The SIMD tests compare against the portable path at lengths up to this one.
+        let data: [u8; 99_904] = core::array::from_fn(|i| (i * 37 + i / 11) as u8);
+        for seed in [0, u32::MAX, 0x0123_4567] {
+            for len in [4_304, 65_537, data.len()] {
+                assert_eq!(
+                    !portable(!seed, &data[..len]),
+                    crate::fuzz::crc32c(seed, &data[..len]),
+                    "portable CRC must match the bitwise definition for seed={seed} len={len}"
+                );
+            }
+        }
+    }
 }
