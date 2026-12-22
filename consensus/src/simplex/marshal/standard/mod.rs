@@ -1230,6 +1230,16 @@ mod tests {
         harness::live_floor_after_anchor::<H>(proof_first);
     }
 
+    #[test_traced("WARN")]
+    fn test_standard_anchor_and_successor_follow_finalized_storage() {
+        harness::anchor_and_successor_follow_finalized_storage::<StandardHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_standard_absent_position_has_no_successor() {
+        harness::absent_position_has_no_successor::<StandardHarness>();
+    }
+
     #[rstest]
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]

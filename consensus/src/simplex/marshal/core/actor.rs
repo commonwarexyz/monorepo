@@ -1079,7 +1079,11 @@ where
                     response.send_lossy(self.floor.snapshot());
                 }
             }
-            Message::GetAnchor { response, .. } => {
+            Message::GetAnchor {
+                successor,
+                response,
+                ..
+            } => {
                 let actor = self;
                 let anchor = match actor.floor.processed() {
                     Some(processed) => {
@@ -1088,7 +1092,20 @@ where
                             .await
                             .expect("processed position must be backed by a stored block");
                         let block = V::restore_across(stored, &actor.strategy).await;
-                        Some((processed, block))
+
+                        // The floor block already backs an absent position.
+                        let successor = match processed {
+                            Processed::Block(height) if successor => {
+                                match actor.get_finalized_block(height.next()).await {
+                                    Some(stored) => {
+                                        Some(V::restore_across(stored, &actor.strategy).await)
+                                    }
+                                    None => None,
+                                }
+                            }
+                            Processed::Block(_) | Processed::Absent(_) => None,
+                        };
+                        Some((processed, block, successor))
                     }
                     None => None,
                 };

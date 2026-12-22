@@ -1968,6 +1968,16 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_coding_anchor_and_successor_follow_finalized_storage() {
+        harness::anchor_and_successor_follow_finalized_storage::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_absent_position_has_no_successor() {
+        harness::absent_position_has_no_successor::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
     fn test_coding_start_anchor_starts_above_anchor_and_closes_epoch() {
         harness::start_anchor_starts_above_anchor_and_closes_epoch::<CodingHarness>();
     }
