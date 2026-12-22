@@ -819,18 +819,6 @@ impl<'a> Shift<'a> {
     pub fn take_global(&self, ready: &mut Ready) -> Option<Runnable> {
         self.pool.take(ready).or_else(|| ready.pop())
     }
-
-    /// Both steps of a pick on a bare run queue, for models that drive the real
-    /// cadence without a worker.
-    #[cfg(test)]
-    #[must_use]
-    pub fn next(&mut self, ready: &mut Ready) -> Option<Runnable> {
-        match self.step(|| ready.pop()) {
-            Pick::Ready(runnable) => Some(runnable),
-            Pick::Empty => None,
-            Pick::Global => self.take_global(ready),
-        }
-    }
 }
 
 /// Pool fixtures, the hook that pauses a run queue at its overflow, and tests
@@ -911,6 +899,18 @@ pub mod tests {
         };
         if let Some(hook) = hook {
             hook();
+        }
+    }
+
+    impl Shift<'_> {
+        /// Both steps of a pick on a bare run queue, without a worker.
+        #[must_use]
+        fn next(&mut self, ready: &mut Ready) -> Option<Runnable> {
+            match self.step(|| ready.pop()) {
+                Pick::Ready(runnable) => Some(runnable),
+                Pick::Empty => None,
+                Pick::Global => self.take_global(ready),
+            }
         }
     }
 
