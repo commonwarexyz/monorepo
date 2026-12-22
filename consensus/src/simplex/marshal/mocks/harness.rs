@@ -22,7 +22,7 @@ use crate::{
                 application::{Application, ApplicationReporter},
                 block::{Block, encode_block, ready},
                 resolver::{FetchRecord, RecordingResolver},
-                store::{DescendingRanges, Op, PacedStore, Recording, WithheldSync},
+                store::{DescendingRanges, Held, Op, PacedStore, Recording, WithheldSync},
             },
             resolver::{handler, p2p as resolver},
             standard::Standard,
@@ -7476,6 +7476,101 @@ async fn seed_stopped_state<H: TestHarness>(
     seed_processed_height(seed, partition_prefix, Height::new(10), None).await;
 }
 
+/// A crash can follow the write that settles a floor and precede the archive writes that prove it.
+/// A restart with the same floor must deliver the blocks from the cache, with no peer and no
+/// repeated report.
+///
+/// ```text
+///             processed | round floor | archived | cache
+///   crash        10     |   floor 4   |          | blocks 11 and 12, finalization 12
+///   delivers     12     |             |  11, 12  |
+/// ```
+pub fn settled_floor_delivers_after_crash<H: TestHarness>() {
+    const PREFIX: &str = "settled-floor-crash";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((schemes, chain), checkpoint) = runner.start_and_recover(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let chain = finalized_chain::<H, 12>(&schemes);
+        let config = Config {
+            start: Start::Anchor(chain[9].0.clone().into()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let (certificates, blocks) = (Held::new(certificates), Held::new(blocks));
+        let syncs = [certificates.controls().sync, blocks.controls().sync];
+        let application = Application::manual_ack();
+        let mut marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        marshal.mailbox.set_floor(chain[3].1.clone());
+        for (block, finalization) in &chain[10..] {
+            assert!(
+                marshal
+                    .mailbox
+                    .verified(finalization.round(), block.clone())
+                    .await
+            );
+        }
+
+        // The floor settles while the archive sync is held, and the crash loses the archive writes.
+        for sync in &syncs {
+            sync.close();
+        }
+        H::report_finalization(&mut marshal.mailbox, chain[11].1.clone()).await;
+        let settled = select! {
+            settled = marshal.mailbox.wait_for_floor() => settled.expect("marshal must reply"),
+            _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
+        };
+        assert_eq!(settled.cutoff(), Cutoff::Round(chain[3].1.round()));
+        for sync in &syncs {
+            assert_eq!(sync.held(), 1);
+        }
+        assert!(application.blocks().is_empty());
+        (schemes, chain)
+    });
+
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        let config = Config {
+            start: Start::Floor(chain[3].1.clone()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        assert_eq!(blocks.last_index(), Some(Height::new(10)));
+        assert_eq!(certificates.last_index(), None);
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(marshal.floor.cutoff(), Cutoff::Round(chain[3].1.round()));
+        select! {
+            height = application.acknowledged() => assert_eq!(height, Height::new(11)),
+            _ = context.sleep(Duration::from_secs(5)) => panic!("block 11 must be delivered"),
+        }
+        assert_processed_block_is_covered(&context, &marshal, &application, &chain[11]).await;
+    });
+}
+
 /// The part of the proving finalized block that a stop left only in the cache.
 #[derive(Clone, Copy, Debug)]
 pub enum CachedOnly {
@@ -7605,7 +7700,7 @@ pub fn stale_floor_settles_from_persisted_state<H: TestHarness, St: Stores<H>>(c
 }
 
 /// The finalization of the processed block can be cached before its round is recorded. Restart
-/// settles an older floor from it and stores nothing above the processed height.
+/// settles an older floor from it, then delivers the cached block above the processed height.
 ///
 /// ```text
 ///   processed | cached blocks | cached finalizations
@@ -7644,9 +7739,8 @@ pub fn stale_floor_settles_from_processed_block<H: TestHarness>() {
         };
         assert_eq!(settled.processed(), Some(Processed::Block(Height::new(10))));
         assert_eq!(settled.cutoff(), Cutoff::Round(ten.1.round()));
+        assert_processed_block_is_covered(&context, &marshal, &application, eleven).await;
         assert!(marshal.resolver.fetches().is_empty());
-        assert!(marshal.mailbox.get_block(Height::new(11)).await.is_none());
-        assert!(application.blocks().is_empty());
     });
 }
 
@@ -8146,6 +8240,97 @@ pub fn stale_floor_settles_from_unretained_block<H: TestHarness>(parent: bool) {
     });
 }
 
+/// A buffer can deliver a block between two messages that marshal took from its mailbox together.
+/// The finalization among them still settles the floor, although nothing keeps the block.
+///
+/// ```text
+///   processed | cached   | floor | taken together             | between them, not kept
+///      10     | block 11 |   4   | lookup and finalization 12 | block 12
+/// ```
+pub fn stale_floor_settles_from_block_between_messages<H: TestHarness>() {
+    const PREFIX: &str = "stale-floor-between-messages";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let chain = finalized_chain::<H, 12>(&schemes);
+        let [ten, eleven, twelve] = [9, 10, 11].map(|i| &chain[i]);
+        let config = Config {
+            start: Start::Anchor(ten.0.clone().into()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let blocks = Held::new(blocks);
+        let lookup = blocks.controls().block_lookup;
+        let buffer = HeldBlocks::<H>::announcing();
+        let application = Application::manual_ack();
+        let mut marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            Some(buffer.clone()),
+        )
+        .await;
+        marshal.mailbox.set_floor(chain[3].1.clone());
+        assert!(
+            marshal
+                .mailbox
+                .verified(eleven.1.round(), eleven.0.clone())
+                .await
+        );
+        let commitment = H::commitment(&twelve.0);
+        let subscription = marshal
+            .mailbox
+            .subscribe_by_commitment(commitment, CommitmentFallback::Wait);
+        let mailbox = marshal.mailbox.clone();
+        assert_eq!(
+            mailbox.get_processed().await,
+            Some(Processed::Block(Height::new(10)))
+        );
+
+        // Hold the lookup, with the finalization queued right behind it.
+        lookup.close();
+        let mut anchor = pin!(mailbox.get_anchor());
+        assert!(futures::poll!(&mut anchor).is_pending());
+        H::report_finalization(&mut marshal.mailbox, twelve.1.clone()).await;
+        wait_until(
+            &context,
+            Duration::from_secs(5),
+            "the lookup to start",
+            || lookup.held() == 1,
+        )
+        .await;
+
+        // Block 12 arrives before marshal handles its finalization.
+        buffer.deliver(twelve.0.clone());
+        lookup.open();
+        assert!(anchor.await.is_some());
+        subscription
+            .await
+            .expect("the subscriber must get the block");
+        let settled = select! {
+            settled = mailbox.wait_for_floor() => settled.expect("marshal must reply"),
+            _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
+        };
+        assert_eq!(settled.processed(), Some(Processed::Block(Height::new(10))));
+        assert_eq!(application.acknowledged().await, Height::new(11));
+        assert_processed_block_is_covered(&context, &marshal, &application, twelve).await;
+        let requested = handler::Key::Block(commitment);
+        assert!(
+            !marshal
+                .resolver
+                .fetches()
+                .iter()
+                .any(|fetch| fetch.key == requested)
+        );
+    });
+}
+
 /// A delivered block that the buffer does not keep must leave a newer floor pending. Repair stores
 /// it as the parent of block 14 and stops at the floor's own block.
 ///
@@ -8586,6 +8771,27 @@ pub fn arriving_block_is_only_cached_without_floor<H: TestHarness>() {
     });
 }
 
+/// Finalizes another coding of a finalized block in the same round. The two commitments share the
+/// block digest and differ in the coding root.
+fn finalize_other_coding(
+    (block, finalization): &Finalized<CodingHarness>,
+    schemes: &[S],
+) -> Finalization<S, TestCommitment> {
+    let commitment = CodingHarness::commitment(block);
+    let other = TestCommitment::from((
+        commitment.block(),
+        Sha256::hash(&[b"other root"]),
+        commitment.context(),
+        commitment.config(),
+    ));
+    let proposal = &finalization.proposal;
+    CodingHarness::make_finalization(
+        Proposal::new(proposal.round, proposal.parent, other),
+        schemes,
+        QUORUM,
+    )
+}
+
 /// A cached finalization that names another coding of the same block must not finalize the block.
 pub fn arriving_block_needs_its_own_commitment() {
     const PREFIX: &str = "arriving-other-commitment";
@@ -8622,21 +8828,9 @@ pub fn arriving_block_needs_its_own_commitment() {
                 .await
         );
 
-        // The two commitments share the block digest and differ in the coding root.
         let (block, finalization) = &chain[11];
-        let commitment = CodingHarness::commitment(block);
-        let other = TestCommitment::from((
-            commitment.block(),
-            Sha256::hash(&[b"other root"]),
-            commitment.context(),
-            commitment.config(),
-        ));
         let round = finalization.round();
-        let other = CodingHarness::make_finalization(
-            Proposal::new(round, View::new(11), other),
-            &schemes,
-            QUORUM,
-        );
+        let other = finalize_other_coding(&chain[11], &schemes);
         CodingHarness::report_finalization(&mut marshal.mailbox, other).await;
         let mailbox = marshal.mailbox.clone();
         let mut settled = pin!(mailbox.wait_for_floor());
@@ -8645,6 +8839,70 @@ pub fn arriving_block_needs_its_own_commitment() {
         assert!(mailbox.get_block(Height::new(12)).await.is_none());
         assert!(futures::poll!(&mut settled).is_pending());
         assert!(application.blocks().is_empty());
+    });
+}
+
+/// Repair must not archive a cached finalization that names another coding of the parent it stores.
+///
+/// ```text
+///   processed | archived                     | cache
+///      10     | block 12 and finalization 12 | block 11 and a finalization of its other coding
+/// ```
+pub fn repaired_parent_needs_its_own_commitment() {
+    const PREFIX: &str = "repaired-other-commitment";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let chain = finalized_chain::<CodingHarness, 12>(&schemes);
+        let [ten, eleven, twelve] = [9, 10, 11].map(|i| &chain[i]);
+        let other = (eleven.0.clone(), finalize_other_coding(eleven, &schemes));
+        seed_stopped_state::<CodingHarness>(
+            &context,
+            PREFIX,
+            &[ten, twelve],
+            &[twelve],
+            &[eleven],
+            &[&other],
+        )
+        .await;
+        let config = Config {
+            start: Start::Floor(chain[3].1.clone()),
+            ..actor_config::<CodingHarness>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let (certificates, blocks) =
+            <Prunable as Stores<CodingHarness>>::open(&context, PREFIX).await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<CodingHarness, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+
+        // Repair stores block 11 and settles the floor. Block 11 has no finalization of its own.
+        assert_eq!(application.acknowledged().await, Height::new(11));
+        assert_eq!(application.acknowledged().await, Height::new(12));
+        assert!(
+            marshal
+                .mailbox
+                .get_finalization(Height::new(11))
+                .await
+                .is_none()
+        );
+        assert!(
+            marshal
+                .mailbox
+                .get_finalization(Height::new(12))
+                .await
+                .is_some()
+        );
     });
 }
 

@@ -2111,6 +2111,21 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn stale_floor_settles_from_block_between_messages() {
+        harness::stale_floor_settles_from_block_between_messages::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn settled_floor_delivers_after_crash() {
+        harness::settled_floor_delivers_after_crash::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn repaired_parent_needs_its_own_commitment() {
+        harness::repaired_parent_needs_its_own_commitment();
+    }
+
+    #[test_traced("WARN")]
     fn pending_floor_skips_archived_finalizations() {
         harness::pending_floor_skips_archived_finalizations::<CodingHarness>();
     }

@@ -179,7 +179,7 @@ mod tests {
         panic::AssertUnwindSafe,
         sync::{
             Arc, Weak,
-            atomic::{AtomicU64, AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -1265,6 +1265,24 @@ mod tests {
     #[test_traced("WARN")]
     fn stale_floor_settles_after_restart<H: TestHarness>(#[case] _harness: PhantomData<H>) {
         harness::stale_floor_settles_after_restart::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_from_block_between_messages<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::stale_floor_settles_from_block_between_messages::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn settled_floor_delivers_after_crash<H: TestHarness>(#[case] _harness: PhantomData<H>) {
+        harness::settled_floor_delivers_after_crash::<H>();
     }
 
     #[rstest]
@@ -15586,26 +15604,12 @@ mod tests {
     #[derive(Clone)]
     struct RetiredThrough<E> {
         epocher: E,
-        retired: Arc<AtomicU64>,
-    }
-
-    impl<E> RetiredThrough<E> {
-        fn new(epocher: E, retired: Height) -> Self {
-            Self {
-                epocher,
-                retired: Arc::new(AtomicU64::new(retired.get())),
-            }
-        }
-
-        /// Retires every height at or below `retired` in all clones.
-        fn retire(&self, retired: Height) {
-            self.retired.store(retired.get(), Ordering::Relaxed);
-        }
+        retired: Height,
     }
 
     impl<E: Epocher> Epocher for RetiredThrough<E> {
         fn containing(&self, height: Height) -> Option<EpochInfo> {
-            if height.get() <= self.retired.load(Ordering::Relaxed) {
+            if height <= self.retired {
                 return None;
             }
             self.epocher.containing(height)
@@ -16291,7 +16295,10 @@ mod tests {
             finalized,
             with_epocher(
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
-                RetiredThrough::new(FixedEpocher::new(REPROPOSAL_EPOCH_LENGTH), Height::new(20)),
+                RetiredThrough {
+                    epocher: FixedEpocher::new(REPROPOSAL_EPOCH_LENGTH),
+                    retired: Height::new(20),
+                },
             ),
         )
         .await;
@@ -16829,24 +16836,27 @@ mod tests {
         });
     }
 
-    /// A processed block can arrive after its finalization and after the application retired its
-    /// height. Its cached finalization still settles an older floor.
+    /// A processed block can arrive after its finalization even though the application has retired
+    /// its height. Its cached finalization still settles an older floor.
     ///
     /// ```text
-    ///   processed | pending | reported       | retired   | arrives last
-    ///      10     | floor 4 | finalization 9 | through 9 | block 9
+    ///   processed | retired   | pending | reported       | arrives last
+    ///      10     | through 9 | floor 4 | finalization 9 | block 9
     /// ```
     #[rstest]
     #[test_traced("WARN")]
     fn test_standard_stale_floor_settles_from_block_at_retired_height(
-        #[values(false, true)] retired: bool,
+        #[values(0, 9)] retired: u64,
     ) {
         const PREFIX: &str = "stale-floor-retired-height";
         deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let chain = harness::finalized_chain::<StandardHarness, 10>(&schemes);
-            let epocher = RetiredThrough::new(FixedEpocher::new(BLOCKS_PER_EPOCH), Height::zero());
+            let epocher = RetiredThrough {
+                epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                retired: Height::new(retired),
+            };
             let mut config = test_config(
                 PREFIX,
                 ConstantProvider::new(schemes[0].clone()),
@@ -16859,7 +16869,7 @@ mod tests {
                 context.child("actor"),
                 certificates,
                 blocks,
-                with_epocher(config, epocher.clone()),
+                with_epocher(config, epocher),
             )
             .await;
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
@@ -16876,16 +16886,8 @@ mod tests {
             assert_eq!(mailbox.get_processed().await, processed);
             assert_eq!(resolver.fetches().len(), 2);
 
-            // The write of block 9 is queued when the application retires its height.
-            let (ack, receiver) = oneshot::channel();
-            mailbox.verified_deferred(finalization.round(), block.clone(), ack);
-            if retired {
-                epocher.retire(Height::new(9));
-            }
-            let write = receiver.await.expect("marshal must answer the write");
-            write.await.expect("block 9 must be durable");
-
-            // The floor settles with no peer and no later finalization.
+            // Block 9 settles the floor with no peer and no later finalization.
+            assert!(mailbox.verified(finalization.round(), block.clone()).await);
             let settled = commonware_macros::select! {
                 settled = mailbox.wait_for_floor() => settled.expect("marshal must reply"),
                 _ = context.sleep(Duration::from_secs(5)) => panic!("stale floor must settle"),
@@ -16910,7 +16912,10 @@ mod tests {
             let kept = epoch_retention(
                 &mut context,
                 "cache-retention-retired-heights",
-                RetiredThrough::new(FixedEpocher::new(NZU64!(3)), Height::new(30)),
+                RetiredThrough {
+                    epocher: FixedEpocher::new(NZU64!(3)),
+                    retired: Height::new(30),
+                },
                 NZU64!(3),
                 ViewDelta::new(10),
                 Epoch::zero(),

@@ -861,20 +861,6 @@ where
             .expect("failed to get finalization")
     }
 
-    /// Get a finalization cached in `epoch` by block digest.
-    pub(super) async fn get_finalization_in(
-        &self,
-        epoch: Epoch,
-        digest: <V::Block as Digestible>::Digest,
-    ) -> Option<Finalization<S, V::Commitment>> {
-        let cache = self.caches.get(&epoch)?;
-        cache
-            .finalizations
-            .get(Identifier::Key(&digest))
-            .await
-            .expect("failed to get cached finalization")
-    }
-
     /// Get a finalization from the prunable archive by block digest.
     ///
     /// SAFETY: For blocks/certificates admitted by marshal verification, a block digest
