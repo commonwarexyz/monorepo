@@ -5,7 +5,7 @@ use super::{
     types::{Ack, Activity, Certificate, Item},
 };
 use crate::types::{Epoch, Height, Participant};
-use commonware_cryptography::Digest;
+use commonware_cryptography::{Digest, certificate::Attestation};
 use commonware_parallel::Strategy;
 use commonware_utils::{Widen, non_empty, ordered::Quorum, sync::Mutex};
 use rand_core::CryptoRng;
@@ -29,6 +29,9 @@ pub enum Error {
     InvalidCertificate,
 }
 
+/// The checkpoint outcome and the signers whose pending votes failed verification.
+pub type BatchResult<S, D> = (Option<Activity<S, D>>, Vec<Participant>);
+
 /// Collects acknowledgments and certificates for one epoch and height.
 ///
 /// Discard the aggregator after it returns an [Activity]. The caller owns retries and persistence.
@@ -47,6 +50,7 @@ enum State<S: Scheme<D>, D: Digest> {
         digest: D,
         own: Option<Participant>,
         acks: BTreeMap<Participant, Ack<S, D>>,
+        pending: BTreeMap<Participant, Attestation<S>>,
         dissent: BTreeSet<Participant>,
     },
 }
@@ -117,8 +121,9 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
 
     /// Checks whether verified evidence conflicts with a digest before [Self::local].
     ///
-    /// Each call sees the evidence collected so far. The check holds a weak reference
-    /// and returns `false` once the aggregator and any concurrent readers release the evidence.
+    /// Finish each check before calling [Self::local]. A concurrent check can miss
+    /// evidence that [Self::local] has taken. The check holds a weak reference
+    /// and returns `false` once all owners release the evidence.
     pub fn guard(&self) -> impl Fn(D) -> bool + Send + 'static + use<S, D> {
         let early = match &self.state {
             State::Early(early) => Arc::downgrade(early),
@@ -132,7 +137,8 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
         }
     }
 
-    /// Supplies the local digest and signs it if the scheme can sign.
+    /// Checks the local digest against verified evidence. Signs once if the scheme
+    /// can sign and the check returns neither divergence nor a certificate.
     ///
     /// A change of local digest signals divergence. Each instance signs at most once.
     /// After a restart the caller must supply the same digest for this epoch and height.
@@ -181,22 +187,33 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
             digest,
             own,
             acks,
+            pending: BTreeMap::new(),
             dissent,
         };
         outcome.or_else(|| self.certify(strategy))
     }
 
-    /// Checks a direct vote from an authenticated sender. Ignores votes outside this
-    /// checkpoint and votes that cannot add evidence.
+    /// Collects a vote from an authenticated sender. Ignores unrelated and redundant votes.
+    ///
+    /// Checks early votes and dissent immediately. After local execution, batchable
+    /// schemes defer matching votes until a quorum can form. They then try to
+    /// produce a verified certificate. Success authenticates the certificate
+    /// without guaranteeing individual verification of each vote. On failure,
+    /// the aggregator keeps verified votes and reports invalid signer indices.
+    /// Other schemes check each vote on arrival.
+    ///
+    /// An error refers to the current vote. A successful call returns the activity,
+    /// if any, and invalid signer indices, which can come from earlier calls.
+    /// A batch that never fills can leave votes unchecked.
     pub fn ack(
         &mut self,
         rng: &mut impl CryptoRng,
         sender: &S::Name,
         ack: Ack<S, D>,
         strategy: &impl Strategy,
-    ) -> Result<Option<Activity<S, D>>, Error> {
+    ) -> Result<BatchResult<S, D>, Error> {
         if ack.item.epoch != self.epoch || ack.item.height != self.height {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
         let signer = ack.attestation.signer;
         if self.scheme.participants().index(sender) != Some(signer) {
@@ -207,12 +224,12 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
                 let previous = {
                     let evidence = early.lock();
                     if evidence.equivocators.contains(&signer) {
-                        return Ok(None);
+                        return Ok((None, Vec::new()));
                     }
                     evidence.acks.get(&signer).map(|vote| vote.item.digest)
                 };
                 if previous == Some(ack.item.digest) {
-                    return Ok(None);
+                    return Ok((None, Vec::new()));
                 }
                 if !ack.verify(rng, &self.scheme, strategy) {
                     return Err(Error::InvalidAck);
@@ -223,33 +240,65 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
                 } else {
                     evidence.acks.insert(signer, ack);
                 }
-                Ok(None)
+                Ok((None, Vec::new()))
             }
             State::Local {
                 digest,
                 acks,
+                pending,
                 dissent,
                 ..
             } => {
                 let agrees = ack.item.digest == *digest;
                 if (agrees && acks.contains_key(&signer)) || (!agrees && dissent.contains(&signer))
                 {
-                    return Ok(None);
+                    return Ok((None, Vec::new()));
+                }
+                if agrees && S::is_batchable() {
+                    pending.entry(signer).or_insert(ack.attestation);
+                    if acks.len() + pending.len() < self.quorum {
+                        return Ok((None, Vec::new()));
+                    }
+                    let item = ack.item;
+                    return match self.scheme.optimistic_assemble::<_, D, _, _>(
+                        rng,
+                        &item,
+                        mem::take(pending).into_values(),
+                        acks.values().map(|vote| &vote.attestation),
+                        strategy,
+                    ) {
+                        Ok(certificate) => Ok((
+                            Some(Activity::Certified(Certificate { item, certificate })),
+                            Vec::new(),
+                        )),
+                        Err(result) => {
+                            for attestation in result.verified {
+                                acks.insert(
+                                    attestation.signer,
+                                    Ack {
+                                        item: item.clone(),
+                                        attestation,
+                                    },
+                                );
+                            }
+                            Ok((self.certify(strategy), result.invalid))
+                        }
+                    };
                 }
                 if !ack.verify(rng, &self.scheme, strategy) {
                     return Err(Error::InvalidAck);
                 }
                 if !agrees {
                     dissent.insert(signer);
-                    return Ok(
+                    let activity =
                         (dissent.len() > self.max_faults).then_some(Activity::Diverged(Item {
                             digest: *digest,
                             ..ack.item
-                        })),
-                    );
+                        }));
+                    return Ok((activity, Vec::new()));
                 }
                 acks.insert(signer, ack);
-                Ok(self.certify(strategy))
+                Ok((self.certify(strategy), Vec::new()))
             }
         }
     }
@@ -313,7 +362,7 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aggregation::scheme::ed25519;
+    use crate::aggregation::scheme::{ed25519, secp256r1};
     use commonware_cryptography::{
         Hasher as _, Sha256, certificate::mocks::Fixture, ed25519::PublicKey, sha256::Digest,
     };
@@ -343,14 +392,16 @@ mod tests {
         value: u8,
     ) -> Option<Activity<TestScheme, Digest>> {
         let ack = Ack::sign(&fixture.schemes[index], item(value)).unwrap();
-        aggregator
+        let (activity, invalid) = aggregator
             .ack(
                 &mut test_rng(),
                 &fixture.participants[index],
                 ack,
                 &Sequential,
             )
-            .unwrap()
+            .unwrap();
+        assert!(invalid.is_empty());
+        activity
     }
 
     #[test]
@@ -370,6 +421,7 @@ mod tests {
         assert!(
             c.ack(&mut rng, sender, relabeled, &Sequential)
                 .unwrap()
+                .0
                 .is_none()
         );
         let mut forged = item(0);
@@ -412,6 +464,167 @@ mod tests {
             vote(&mut c, &f, 2, 1),
             Some(Activity::Diverged(local)) if local == item(0)
         ));
+    }
+
+    #[test]
+    fn ack_reports_earlier_invalid_signers_and_retains_valid_votes() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let scheme = &f.schemes[0];
+        let mut c = aggregator(scheme);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+
+        let mut submit = |index: usize, ack| {
+            c.ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .unwrap()
+        };
+        let mut forged = Ack::sign(&f.schemes[1], item(1)).unwrap();
+        forged.item = item(0);
+        for ack in [forged.clone(), forged] {
+            let (activity, invalid) = submit(1, ack);
+            assert!(activity.is_none());
+            assert!(invalid.is_empty());
+        }
+
+        let valid = Ack::sign(&f.schemes[2], item(0)).unwrap();
+        let (activity, invalid) = submit(2, valid);
+        assert!(activity.is_none());
+        assert_eq!(invalid, [Participant::from_usize(1)]);
+
+        // The corrected vote completes the quorum with the retained vote and our own.
+        let corrected = Ack::sign(&f.schemes[1], item(0)).unwrap();
+        let (activity, invalid) = submit(1, corrected);
+        assert!(invalid.is_empty());
+        let Some(Activity::Certified(proof)) = activity else {
+            panic!("the corrected vote completes the quorum");
+        };
+        assert_eq!(proof.item, item(0));
+        assert!(proof.verify(&mut rng, scheme, &Sequential));
+    }
+
+    #[test]
+    fn ack_verifies_dissent_even_with_a_matching_vote_pending() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut c = aggregator(&f.schemes[0]);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+
+        let mut submit =
+            |index: usize, ack| c.ack(&mut rng, &f.participants[index], ack, &Sequential);
+        let matching = Ack::sign(&f.schemes[1], item(0)).unwrap();
+        let (activity, invalid) = submit(1, matching).unwrap();
+        assert!(activity.is_none());
+        assert!(invalid.is_empty());
+
+        let dissent = Ack::sign(&f.schemes[1], item(1)).unwrap();
+        let (activity, invalid) = submit(1, dissent).unwrap();
+        assert!(activity.is_none());
+        assert!(invalid.is_empty());
+
+        let mut forged = Ack::sign(&f.schemes[2], item(0)).unwrap();
+        forged.item = item(2);
+        assert!(matches!(submit(2, forged), Err(Error::InvalidAck)));
+
+        let dissent = Ack::sign(&f.schemes[2], item(2)).unwrap();
+        let (activity, invalid) = submit(2, dissent).unwrap();
+        assert!(invalid.is_empty());
+        assert!(matches!(activity, Some(Activity::Diverged(local)) if local == item(0)));
+    }
+
+    #[test]
+    fn ack_defers_verification_until_pending_votes_reach_a_quorum() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 7);
+        let scheme = &f.schemes[0];
+        let mut c = aggregator(scheme);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+
+        let mut submit = |index: usize, forged: bool| {
+            let mut ack = Ack::sign(&f.schemes[index], item(u8::from(forged))).unwrap();
+            ack.item = item(0);
+            c.ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .unwrap()
+        };
+
+        // Four of the five votes in a quorum do not start verification.
+        for (index, forged) in [(1, true), (2, true), (3, false)] {
+            let (activity, invalid) = submit(index, forged);
+            assert!(activity.is_none());
+            assert!(invalid.is_empty());
+        }
+
+        // The fifth vote starts the batch. The batch reports each forged vote, including
+        // the vote that started it, and no valid signer.
+        let (activity, invalid) = submit(4, true);
+        assert!(activity.is_none());
+        assert_eq!(invalid, [1, 2, 4].map(Participant::from_usize));
+
+        // The batch retained the valid vote, so three more votes complete the quorum.
+        for index in [1, 2] {
+            let (activity, invalid) = submit(index, false);
+            assert!(activity.is_none());
+            assert!(invalid.is_empty());
+        }
+        let (activity, invalid) = submit(4, false);
+        assert!(invalid.is_empty());
+        let Some(Activity::Certified(proof)) = activity else {
+            panic!("five valid votes form a quorum");
+        };
+        assert_eq!(proof.item, item(0));
+        assert!(proof.verify(&mut rng, scheme, &Sequential));
+    }
+
+    #[test]
+    fn ack_verifies_immediately_without_a_batch() {
+        let mut rng = test_rng();
+
+        // A batchable scheme has no local digest to match before local execution.
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut c = aggregator(&f.schemes[0]);
+        let mut forged = Ack::sign(&f.schemes[1], item(1)).unwrap();
+        forged.item = item(0);
+        assert!(matches!(
+            c.ack(&mut rng, &f.participants[1], forged, &Sequential),
+            Err(Error::InvalidAck)
+        ));
+        for index in [1, 2] {
+            let ack = Ack::sign(&f.schemes[index], item(0)).unwrap();
+            let (activity, invalid) = c
+                .ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .unwrap();
+            assert!(activity.is_none());
+            assert!(invalid.is_empty());
+        }
+        assert!(matches!(
+            c.local(item(0).digest, &Sequential),
+            Some(Activity::Certified(proof)) if proof.item == item(0)
+        ));
+
+        // A scheme without batch verification checks each vote on arrival.
+        let f = secp256r1::fixture(&mut rng, NAMESPACE, 4);
+        let scheme = &f.schemes[0];
+        let mut c = Aggregator::new(item(0).epoch, item(0).height, scheme);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+        let mut forged = Ack::sign(&f.schemes[1], item(1)).unwrap();
+        forged.item = item(0);
+        assert!(matches!(
+            c.ack(&mut rng, &f.participants[1], forged, &Sequential),
+            Err(Error::InvalidAck)
+        ));
+        let mut outcome = None;
+        for index in [1, 2] {
+            assert!(outcome.is_none());
+            let ack = Ack::sign(&f.schemes[index], item(0)).unwrap();
+            let (activity, invalid) = c
+                .ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .unwrap();
+            assert!(invalid.is_empty());
+            outcome = activity;
+        }
+        let Some(Activity::Certified(proof)) = outcome else {
+            panic!("two peers and our vote form a quorum");
+        };
+        assert!(proof.verify(&mut rng, scheme, &Sequential));
     }
 
     #[test]

@@ -62,7 +62,7 @@ impl<S: Scheme, B: Block> Latest<S, B> {
 /// Checkpoint `k` certifies the block at height `(k + 1) * interval - 1`. Each block's
 /// digest commits to its parent, so the checkpoint covers the chain below it.
 pub struct Checkpoints<S: Scheme, B: Block> {
-    chain: Mailbox<B>,
+    pub(super) chain: Mailbox<B>,
     interval: NonZeroU64,
     first: Height,
     latest: Arc<Mutex<Latest<S, B>>>,
@@ -150,12 +150,14 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
 
     /// Wait for the base and authenticate its retained proof. Use the same verifier when
     /// execution reaches a newer target the sync left in the archive.
+    /// Returns the first checkpoint this committee can sign at or above the
+    /// first retained block of the executed chain.
     pub(super) async fn restore(
         &mut self,
         rng: &mut (impl CryptoRng + Supervisor),
         scheme: &S,
         strategy: &impl Strategy,
-    ) -> Result<(), Stopped>
+    ) -> Result<Height, Stopped>
     where
         S: scheme::Scheme<B::Digest>,
     {
@@ -180,7 +182,8 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
             );
             latest.lock().publish(certificate, block);
         };
-        self.chain.restore(Box::new(recover)).await
+        let retained = self.chain.restore(Box::new(recover)).await?;
+        Ok(first.max(Height::new(retained.get() / interval)))
     }
 
     /// Returns the number of blocks per checkpoint.

@@ -63,7 +63,7 @@ pub(super) type Recover<B> = Box<dyn FnMut(&Digested<B>, Bytes) + Send>;
 
 /// Registers the driver to recover the durable checkpoint and any later sync targets.
 pub(super) struct Restore<B: Digestible> {
-    pub response: oneshot::Sender<()>,
+    pub response: oneshot::Sender<Height>,
     pub recover: Recover<B>,
 }
 
@@ -241,7 +241,7 @@ impl<B: Block> Mailbox<B> {
         })
     }
 
-    pub(super) async fn restore(&self, recover: Recover<B>) -> Result<(), Stopped> {
+    pub(super) async fn restore(&self, recover: Recover<B>) -> Result<Height, Stopped> {
         let (response, receiver) = oneshot::channel();
         let _ = self
             .sender
@@ -257,8 +257,9 @@ impl<B: Block> Mailbox<B> {
     /// Offers `block`, which a checkpoint certifies, as the target of the state sync that gives a
     /// chain without a base its base.
     ///
-    /// Only offers above the current target move it, and the executor trusts that the certificate
-    /// was verified. Returns whether the chain still has no base, which is when offers matter.
+    /// Verify every target before offering it. The driver can sign the installed base
+    /// even if the executor skipped execution of that block. Only a higher target
+    /// moves the sync forward. Returns whether the chain still has no base.
     ///
     /// This offer carries only the block. Use [`probe::join`](fn@super::probe::join) to retain its certificate
     /// so the executor can serve the checkpoint and prune earlier blocks after installation.
