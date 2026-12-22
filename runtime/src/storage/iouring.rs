@@ -104,7 +104,7 @@ use open::{Files, Shared};
 use pool::{Pool, Reclaim};
 use std::{
     fs::{self, File},
-    future::{Future, poll_fn},
+    future::Future,
     io::{Error as IoError, ErrorKind},
     num::NonZeroU32,
     ops::RangeInclusive,
@@ -330,21 +330,8 @@ impl Storage {
             Err(error) => return (Removal::ready(Err(error)), None),
         };
 
-        // A ticket can outlive the runner. A Tokio task with no cooperative
-        // budget can still inspect a delivered result through try_recv.
-        let (send, mut receive) = oneshot::channel();
-        let result = Removal::submitted(poll_fn(move |cx| match receive.try_recv() {
-            Ok(outcome) => Poll::Ready(outcome),
-            Err(oneshot::error::TryRecvError::Closed) => Poll::Ready(Err(Error::Closed)),
-            Err(oneshot::error::TryRecvError::Empty) => receive
-                .poll_unpin(cx)
-                .map(|outcome| outcome.unwrap_or(Err(Error::Closed))),
-        }));
-
-        // Register the shared waker on the submitting worker. Otherwise a first
-        // peek with no budget can yield before registration, leaving every clone
-        // waiting for that task to yield even after the batch finishes.
-        let _ = result.peek();
+        let (send, receive) = oneshot::channel();
+        let result = Removal::from_receiver(receive);
         let storage = self.clone();
 
         // A failed dependency releases even the positions still queued
@@ -2501,12 +2488,15 @@ mod tests {
         let items = vec![("missing".to_owned(), vec![1])];
         let gate = storage.pool.reserve_removals(&items).unwrap();
 
-        // Leave one ticket untouched and peek at the other before delivery.
+        // Leave the first ticket unpolled until delivery.
         let (first, _) = storage.dispatch_removals(items.clone(), None);
-        let (second, _) = storage.dispatch_removals(items, None);
 
         crate::mocks::with_last_budget_unit(async {
             tokio::task::consume_budget().await;
+
+            // Submit and peek at the second while out of budget, before either
+            // batch can finish.
+            let (second, _) = storage.dispatch_removals(items, None);
             assert!(second.peek().is_none());
 
             // Drain both sends without giving Tokio a chance to replenish the budget.
