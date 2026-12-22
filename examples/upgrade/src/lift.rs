@@ -38,13 +38,13 @@ pub trait Certificates<D: Digest>: Clone + Send + 'static {
 /// Votes are dropped because [Verifier] only verifies and has no vote type. Marshal reads none.
 /// Nullifications are forwarded because marshal's application wrapper releases the state of
 /// earlier epochs on any activity of a later one.
-pub struct Lift<S: certificate::Scheme, D, R> {
+pub struct Lift<S: certificate::Attester, D, R> {
     reporter: R,
     wrap: fn(S::Certificate) -> Certificate,
     _digest: PhantomData<D>,
 }
 
-impl<S: certificate::Scheme, D, R: Clone> Clone for Lift<S, D, R> {
+impl<S: certificate::Attester, D, R: Clone> Clone for Lift<S, D, R> {
     fn clone(&self) -> Self {
         Self {
             reporter: self.reporter.clone(),
@@ -54,7 +54,7 @@ impl<S: certificate::Scheme, D, R: Clone> Clone for Lift<S, D, R> {
     }
 }
 
-impl<S: certificate::Scheme, D, R> Lift<S, D, R> {
+impl<S: certificate::Attester, D, R> Lift<S, D, R> {
     /// Returns a reporter that wraps each certificate with `wrap` and forwards it to
     /// `reporter`.
     pub const fn new(reporter: R, wrap: fn(S::Certificate) -> Certificate) -> Self {
@@ -79,7 +79,7 @@ impl<S: certificate::Scheme, D, R> Lift<S, D, R> {
 
 impl<S, D, R> Reporter for Lift<S, D, R>
 where
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
     R: Certificates<D>,
 {

@@ -7,7 +7,7 @@ use crate::{
     },
     types::{Attributable, Participant, Round as Rnd, View},
 };
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Attester};
 use commonware_runtime::telemetry::traces::TracedExt as _;
 use commonware_utils::{Array, futures::Aborter, ordered::Quorum};
 use std::{
@@ -90,7 +90,7 @@ pub enum VerifyRequest {
 }
 
 /// Per-[Rnd] state machine.
-pub struct Round<S: Scheme, D: Digest> {
+pub struct Round<S: Attester, D: Digest> {
     // When the local node entered this view (see `State::enter_view`). Unset
     // for rounds created early by optimistic lookahead or future-view
     // messages. Latency samples fall back to this when `proposed_at` is unset.
@@ -132,7 +132,7 @@ pub struct Round<S: Scheme, D: Digest> {
     verifying: Option<(Proposal<D>, D)>,
 }
 
-impl<S: Scheme, D: Digest> Round<S, D> {
+impl<S: Attester, D: Digest> Round<S, D> {
     pub const fn new(scheme: Arc<S>, round: Rnd) -> Self {
         Self {
             entered_at: None,
