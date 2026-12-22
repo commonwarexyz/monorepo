@@ -892,13 +892,6 @@ pub mod tests {
             &self.idle
         }
 
-        /// Steal from the other run queues into worker `index`'s, as
-        /// [`Queues::steal`] does.
-        #[cfg(feature = "loom")]
-        pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
-            self.queues.steal(index, start, ready)
-        }
-
         /// Whether a run queue other than worker `index`'s holds a backlog a
         /// steal would take from, as [`Queues::has_stealable`] reports.
         pub fn has_stealable(&self, index: u32) -> bool {
