@@ -1947,9 +1947,7 @@ mod ml_kem_tests {
             let (mut listener_sink, _dialer_stream) = mocks::Channel::init();
 
             // Send the name and the prefix of the Syn, and keep the channel open.
-            send_handshake_frame(&mut dialer_sink, key(0))
-                .await
-                .unwrap();
+            send_claim(&mut dialer_sink, &key(0), None).await.unwrap();
             let size = Syn::<ed25519::Signature, MlKem768>::SIZE;
             dialer_sink
                 .send(IoBuf::from(UInt(frame_size(size)).encode()))

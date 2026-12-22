@@ -319,7 +319,7 @@ impl<H, C> Cups<H, C> {
 
 impl<H, C: Cipher> Cups<H, C> {
     /// Derives both traffic keys with the hasher of the confirmed handshake.
-    fn ciphers(mut transcript: Secret, version: Version) -> (C, C) {
+    pub(crate) fn ciphers(mut transcript: Secret, version: Version) -> (C, C) {
         if let Some(modes) = modes![version] {
             transcript = transcript.fork_and_commit(CUPS_NAMESPACE, &modes.encode());
         }
@@ -347,7 +347,7 @@ impl<H, C: Cipher> Cups<H, C> {
     }
 
     /// Splits the derived ciphers into the sender and receiver halves of a connection.
-    const fn split<I: Stream, O: Sink>(
+    pub(crate) const fn split<I: Stream, O: Sink>(
         version: Version,
         send: C,
         recv: C,
