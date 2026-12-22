@@ -109,7 +109,7 @@ use std::{
     num::NonZeroU32,
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll},
@@ -138,10 +138,9 @@ pub struct Config {
 /// a partition and can run concurrently across partitions. A submitted removal runs
 /// even if its caller drops the future before the job starts.
 ///
-/// The runtime submits a batch in every partition it names before returning
-/// its [Removal]. It waits for the batch's predecessors without occupying
-/// filesystem workers. Shutdown abandons pending waits with [Error::Closed]
-/// and drains every batch already accepted by the storage pool.
+/// A batch reserves every partition it names before returning its [Removal].
+/// No worker waits for a turn. Shutdown can abandon a pending dependency
+/// with [Error::Closed], but drains batches waiting only for their turns.
 ///
 /// A removal that keeps a file open across unlink releases its turn and reports the durable result
 /// before closing that file. The same worker performs the close, outside the limit on queued
@@ -230,10 +229,8 @@ impl BatchReply {
 }
 
 impl super::Records for Storage {
-    fn open_dir(&self, path: &Path, partition: &str, name: &[u8]) -> Result<File, Error> {
-        retry_on_fd_exhaustion(&self.pool, || {
-            super::open_partition_dir(path, partition, name)
-        })
+    fn with_fd_recovery(&self, open: impl FnMut() -> Result<File, Error>) -> Result<File, Error> {
+        retry_on_fd_exhaustion(&self.pool, open)
     }
 
     fn forget(&self, partition: &str, name: &[u8]) {
@@ -316,9 +313,9 @@ impl Storage {
         }
     }
 
-    /// Reserve the whole batch before returning. The runtime drives a
-    /// pending wait independently of the caller. Only ready filesystem
-    /// work enters the storage pool.
+    /// Reserve every partition before returning the completion. Only an
+    /// unresolved dependency needs a task. A failed dependency releases
+    /// all positions without waiting for earlier operations to finish.
     pub(crate) fn submit_batch(
         &self,
         removals: Vec<(String, Vec<u8>)>,
@@ -334,18 +331,19 @@ impl Storage {
             return (after.unwrap_or_else(|| Removal::ready(Ok(()))), None);
         }
 
-        let mut reservation = match self.pool.reserve(&removals) {
+        let reservation = match self.pool.reserve(&removals) {
             Ok(reservation) => reservation,
             Err(error) => return (Removal::ready(Err(error)), None),
         };
         let (reply, result) = BatchReply::new();
         let storage = self.clone();
-        let run = move |reservation, reply: BatchReply| {
-            let pool = storage.pool.clone();
+        let submit = move |dependency| {
+            if let Err(error) = dependency {
+                reply.finish(Err(error), reservation);
+                return;
+            }
 
-            // Refusal drops the sender and turns. A job accepted before
-            // shutdown runs to completion even if its handle disappears.
-            let _ = pool.submit(move || {
+            reservation.submit(move |reservation| {
                 let mut unlinked = Unlinked::default();
                 let outcome = unlinked.remove_many(&storage, &storage.storage_directory, &removals);
 
@@ -353,33 +351,20 @@ impl Storage {
                 // is done with all of its own directory opens.
                 let removal = storage.pool.track_close(unlinked);
                 reply.finish(outcome, reservation);
-
                 storage.reclaim(removal);
             });
         };
-        if reservation.waiting.is_empty() && after.is_none() {
-            run(reservation, reply);
-            return (result, None);
-        }
 
-        let wait = async move {
-            // All positions are already reserved. A failed dependency
-            // can release them without waiting for a busy partition.
-            if let Some(after) = after
-                && let Err(error) = after.await
-            {
-                reply.finish(Err(error), reservation);
-                return;
-            }
-            for receive in reservation.waiting.drain(..) {
-                let Ok(turn) = receive.await else {
-                    return;
-                };
-                reservation.turns.push(turn);
-            }
-            run(reservation, reply);
-        };
-        (result, Some(wait))
+        // A finished dependency must not leave a ready batch waiting
+        // for a runtime poll that shutdown can discard.
+        match after {
+            None => submit(Ok(())),
+            Some(after) => match after.peek() {
+                Some(outcome) => submit(outcome),
+                None => return (result, Some(async move { submit(after.await) })),
+            },
+        }
+        (result, None)
     }
 
     /// Retain the directory hold while closing files, after delivering
@@ -1557,58 +1542,110 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// A dropped blob can still own the descriptor needed to open its
-    /// partition for removal. Exhaust descriptors only in a child process.
-    #[test]
-    fn test_partition_removal_reclaims_queued_descriptor() {
+    /// Lower the descriptor limit only in a child running this test.
+    fn with_descriptor_limit(test: &str, run: impl FnOnce()) {
         const CHILD: &str = "COMMONWARE_TEST_PARTITION_DESCRIPTOR_LIMIT";
-        if env::var_os(CHILD).is_none() {
-            let (_, module) = module_path!().split_once("::").unwrap();
-            let test = format!("{module}::test_partition_removal_reclaims_queued_descriptor");
-            let output = std::process::Command::new("sh")
-                .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
-                .arg(env::current_exe().unwrap())
-                .args(["--exact", &test, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "{stdout}{stderr}");
-            assert!(stdout.contains("1 passed"), "{stdout}");
+        if env::var_os(CHILD).is_some() {
+            run();
             return;
         }
 
-        let (storage, directory) = test_storage(NZU32!(2));
-        let (blob, _) = futures::executor::block_on(storage.open("p", b"x")).unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+            .arg(env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
 
-        // Keep the only background closer busy so the blob stays queued.
-        let (started, release) = storage.pool.pause_close();
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
-        drop(blob);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
 
-        // The removal worker must reclaim the queued descriptor itself.
+    /// Hold the remaining descriptors until the test drops the returned files.
+    fn exhaust_descriptors() -> Vec<File> {
         let mut files = Vec::new();
         loop {
             match File::open("/dev/null") {
                 Ok(file) => files.push(file),
                 Err(error) => {
                     assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
-                    break;
+                    return files;
                 }
             }
             assert!(files.len() < 64);
         }
+    }
 
-        let result = futures::executor::block_on(storage.remove("p", None));
-        drop(files);
-        release.send(()).unwrap();
-        result.unwrap();
-        assert!(!directory.join("p").exists());
+    /// A batch can give up a file it already unlinked without waiting on
+    /// an unrelated close or repeating a successful unlink.
+    #[test]
+    fn test_batch_reclaims_own_descriptor() {
+        with_descriptor_limit("test_batch_reclaims_own_descriptor", || {
+            let (storage, directory) = test_storage(NZU32!(2));
+            let partition = directory.join("p");
+            fs::create_dir(&partition).unwrap();
+            for name in [b"a", b"b"] {
+                fs::write(partition.join(hex(name)), []).unwrap();
+            }
 
-        storage.shutdown();
-        fs::remove_dir_all(directory).unwrap();
+            // Keep the only background close slot occupied while the
+            // batch runs out of descriptors between its two removals.
+            let (started, release) = storage.pool.pause_close();
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (send, receive) = mpsc::channel();
+            let worker = storage.clone();
+            storage
+                .pool
+                .submit_ordered("p", move |turn| {
+                    let mut files = Unlinked::default();
+                    let root = &worker.storage_directory;
+                    files.remove(&worker, root, turn.partition(), b"a").unwrap();
+                    assert!(!files.is_empty());
+
+                    let held = exhaust_descriptors();
+                    let result = files.remove(&worker, root, turn.partition(), b"b");
+                    drop(held);
+                    let _ = send.send(result);
+                })
+                .unwrap();
+
+            let result = receive.recv_timeout(Duration::from_secs(3));
+            release.send(()).unwrap();
+            storage.shutdown();
+            result.unwrap().unwrap();
+            assert_eq!(fs::read_dir(&partition).unwrap().count(), 0);
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    /// A dropped blob can still own the descriptor needed to open its
+    /// partition for removal.
+    #[test]
+    fn test_partition_removal_reclaims_queued_descriptor() {
+        with_descriptor_limit("test_partition_removal_reclaims_queued_descriptor", || {
+            let (storage, directory) = test_storage(NZU32!(2));
+            let (blob, _) = futures::executor::block_on(storage.open("p", b"x")).unwrap();
+
+            // Keep the only background closer busy so the blob stays queued.
+            let (started, release) = storage.pool.pause_close();
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(blob);
+
+            // The removal worker must reclaim the queued descriptor itself.
+            let files = exhaust_descriptors();
+            let result = futures::executor::block_on(storage.remove("p", None));
+            drop(files);
+            release.send(()).unwrap();
+            result.unwrap();
+            assert!(!directory.join("p").exists());
+
+            storage.shutdown();
+            fs::remove_dir_all(directory).unwrap();
+        });
     }
 
     /// Repeated opens must not accumulate descriptors while the ordinary
@@ -2313,13 +2350,46 @@ mod tests {
     fn test_batch_peek_before_notification() {
         let (reply, batch) = BatchReply::new();
         assert!(batch.peek().is_none());
+        let mut waiter = batch.clone();
+        assert!((&mut waiter).now_or_never().is_none());
+
         reply.outcome.set(Err(Error::WriteFailed)).unwrap();
         assert!(matches!(batch.peek(), Some(Err(Error::WriteFailed))));
+        for observer in [batch.clone(), waiter] {
+            assert!(matches!(
+                observer.now_or_never(),
+                Some(Err(Error::WriteFailed))
+            ));
+        }
+
         drop(reply);
         assert!(matches!(
             futures::executor::block_on(batch),
             Err(Error::WriteFailed)
         ));
+    }
+
+    /// A completed dependency needs no runtime poll before the storage
+    /// pool can accept the batch. Exit the root in the submitting poll.
+    #[test]
+    fn test_batch_ready_at_shutdown() {
+        let cfg = iouring::Config::default().with_worker_threads(NZUsize!(1));
+        let dir = cfg.storage_directory().clone();
+        let batch = iouring::Runner::new(cfg).start(|ctx| async move {
+            drop(ctx.open("p", b"a").await.unwrap());
+            drop(ctx.open("p", b"b").await.unwrap());
+
+            let mut first = ctx
+                .start_remove_many(vec![("p".into(), b"a".to_vec())], None)
+                .await;
+            (&mut first).await.unwrap();
+            ctx.start_remove_many(vec![("p".into(), b"b".to_vec())], Some(first))
+                .await
+        });
+
+        assert!(matches!(batch.peek(), Some(Ok(()))));
+        assert!(!dir.join("p").join(hex(b"b")).exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Cloning a waker can peek at the same batch while it is pending.
@@ -2359,10 +2429,37 @@ mod tests {
         let first = storage.pool.reserve(&items[..1]).unwrap();
         let (batch, wait) =
             storage.submit_batch(items, Some(Removal::ready(Err(Error::WriteFailed))));
-        assert!(wait.unwrap().now_or_never().is_some());
+        assert!(wait.is_none());
         assert!(matches!(batch.peek(), Some(Err(Error::WriteFailed))));
         assert!(!storage.pool.has_turn("free"));
         drop(first);
+        storage.shutdown();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A dependency can fail after some, but not all, of the reserved
+    /// turns have arrived. Release the granted turn and remove the other
+    /// position without running the batch.
+    #[test]
+    fn test_batch_failure_after_partial_grant() {
+        let (storage, dir) = single_threaded_storage();
+        let items = [("a".to_owned(), vec![1]), ("b".to_owned(), vec![2])];
+        let a = storage.pool.reserve(&items[..1]).unwrap();
+        let b = storage.pool.reserve(&items[1..]).unwrap();
+        let (send, receive) = oneshot::channel();
+        let after = Removal::submitted(async move { receive.await.unwrap() });
+        let (batch, wait) = storage.submit_batch(items.to_vec(), Some(after));
+
+        drop(a);
+        assert!(storage.pool.has_turn("a"));
+        send.send(Err(Error::WriteFailed)).unwrap();
+        assert!(wait.unwrap().now_or_never().is_some());
+        assert!(matches!(batch.peek(), Some(Err(Error::WriteFailed))));
+        assert!(!storage.pool.has_turn("a"));
+        assert!(storage.pool.has_turn("b"));
+
+        drop(b);
+        assert!(!storage.pool.has_turn("b"));
         storage.shutdown();
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2435,7 +2532,7 @@ mod tests {
     }
 
     /// Stop the runner between the first unlink and its directory sync.
-    /// Shutdown must drain this batch but can abandon its queued successor.
+    /// Shutdown must drain both this batch and its queued successor.
     #[test]
     fn test_shutdown_drains_batch_in_progress() {
         let cfg = iouring::Config::default();
@@ -2481,9 +2578,9 @@ mod tests {
 
         let (first, second) = runner.join().unwrap();
         assert!(matches!(first.peek(), Some(Ok(()))));
-        assert!(matches!(second.peek(), Some(Err(Error::Closed))));
+        assert!(matches!(second.peek(), Some(Ok(()))));
         assert!(!partition.join(hex(b"b")).exists());
-        assert!(partition.join(hex(b"c")).exists());
+        assert!(!partition.join(hex(b"c")).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2532,11 +2629,11 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Shutdown abandons an unresolved dependency and any waiters behind
-    /// it. The missing external signal cannot keep the directory locked.
+    /// An unresolved dependency and its explicit dependents cannot keep
+    /// the directory locked during shutdown.
     #[test]
     fn test_shutdown_abandons_waiting_batches() {
-        let cfg = iouring::Config::default();
+        let cfg = iouring::Config::default().with_worker_threads(NZUsize!(1));
         let dir = cfg.storage_directory().clone();
         let (first, second, ctx) = iouring::Runner::new(cfg).start(|ctx| async move {
             for name in [b"a", b"b"] {
@@ -2552,7 +2649,7 @@ mod tests {
             let second = ctx
                 .start_remove_many(
                     vec![("p".into(), b"b".to_vec()), ("q".into(), b"c".to_vec())],
-                    None,
+                    Some(first.clone()),
                 )
                 .await;
 

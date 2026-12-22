@@ -80,11 +80,11 @@
 //! during that wait, the worker that resumes it registers the read.
 //!
 //! [Removal batches](crate::Storage::start_remove_many) reserve every
-//! partition they name before returning a handle. A batch waiting for a
-//! turn or dependency runs as a background task independently of that
-//! handle. Shutdown can abandon this wait with [`crate::Error::Closed`].
-//! Once submitted to storage, the batch runs through its last directory
-//! sync or first error, even during shutdown.
+//! partition they name before returning a handle. The storage pool runs
+//! the batch once it owns every turn. Only an unresolved dependency needs
+//! a background task. Shutdown can abandon that wait with [`crate::Error::Closed`]
+//! and drains batches already queued in storage, including those waiting
+//! only for earlier operations on their partitions.
 //!
 //! After draining the rings, the runner stops accepting new storage jobs
 //! and waits for accepted jobs to finish. A context that outlives the
@@ -179,7 +179,7 @@ pub(crate) mod operation;
 mod panics;
 mod runtime;
 mod sched;
-mod slab;
+pub(crate) mod slab;
 mod spinner;
 mod wheel;
 
