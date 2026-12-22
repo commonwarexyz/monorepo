@@ -10,7 +10,7 @@ use super::{
 use crate::{
     multimmit::{
         actors::{
-            util::{Timing, WorkerPanicked, offload_timed},
+            util::{Timing, offload_timed},
             voter::{Completed, Completions},
         },
         machine::{VerificationCompletion, VerifyJob},
@@ -30,7 +30,7 @@ use std::{future::Future, marker::PhantomData, sync::Arc, time::SystemTime};
 use tracing::{Span, debug_span, info_span};
 
 /// One finished job with the span of the caller that issued it.
-type VerifyResult<S, D> = (Span, Result<VerificationCompletion<S, D>, WorkerPanicked>);
+type VerifyResult<S, D> = (Span, VerificationCompletion<S, D>);
 
 /// Jobs in flight, completed in any order.
 type VerifyResults<S, D> = Pool<'static, VerifyResult<S, D>>;
@@ -41,9 +41,6 @@ pub(crate) enum Fatal {
     /// The voter sent more jobs than the configured in-flight bound.
     #[error("verification job accounting exceeded its configured bound")]
     JobBound,
-    /// Carries the span of the job whose worker panicked.
-    #[error("verification worker panicked")]
-    WorkerPanicked(Span),
     /// The voter's completion path closed.
     #[error("voter completion path closed")]
     VoterClosed,
@@ -137,7 +134,13 @@ where
                 round,
                 job,
             }) => self.dispatch(span, round, job, issued_at),
-            Event::Completed(completion) => deliver(voter, completion),
+            Event::Completed((span, completion)) => {
+                if voter.completed(Completed { span, completion }).accepted() {
+                    Ok(())
+                } else {
+                    Err(Fatal::VoterClosed)
+                }
+            }
         }
     }
 
@@ -272,21 +275,5 @@ fn observe_transcripts<S: Scheme, D: Digest>(metrics: &ActorMetrics, job: &Verif
         metrics
             .certificate_known_messages
             .observe(item.known().len() as f64);
-    }
-}
-
-/// Forwards one completion to the voter.
-pub(super) fn deliver<S: Scheme, D: Digest>(
-    voter: &Completions<S, D>,
-    (span, outcome): VerifyResult<S, D>,
-) -> Result<(), Fatal> {
-    let completion = match outcome {
-        Ok(completion) => completion,
-        Err(WorkerPanicked) => return Err(Fatal::WorkerPanicked(span)),
-    };
-    if voter.completed(Completed { span, completion }).accepted() {
-        Ok(())
-    } else {
-        Err(Fatal::VoterClosed)
     }
 }

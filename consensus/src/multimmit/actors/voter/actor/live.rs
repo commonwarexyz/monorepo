@@ -676,12 +676,6 @@ where
             outcome,
         } = finished;
         let root = &trace.root;
-        let Ok(outcome) = outcome else {
-            if !self.finish_task(permit).at(root)? {
-                return Ok(());
-            }
-            return Err((root.clone(), Fatal::CryptoTaskPanicked));
-        };
         if !self.finish_task(permit).at(root)? {
             return Ok(());
         }

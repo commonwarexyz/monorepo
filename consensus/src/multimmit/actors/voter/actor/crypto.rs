@@ -5,7 +5,7 @@ use crate::{
     Viewable as _,
     multimmit::{
         actors::{
-            util::{WorkerPanicked, offload},
+            util::offload,
             voter::{
                 tasks::TaskPermit,
                 telemetry::{TraceContext, metrics::Metrics},
@@ -64,9 +64,8 @@ pub(crate) enum CryptoOutcome<S: Scheme, D: Digest> {
     },
 }
 
-/// An operation's result as it returns from the pool: its outcome, or a worker panic.
-pub(crate) type CryptoResult<S, D> =
-    Result<Result<CryptoOutcome<S, D>, SchemeError>, WorkerPanicked>;
+/// The outcome of a cryptographic operation or the error returned by the scheme.
+pub(crate) type CryptoResult<S, D> = Result<CryptoOutcome<S, D>, SchemeError>;
 
 /// A leader-path certificate assembled from a machine-selected, preverified quorum.
 pub(crate) trait QuorumJob<H: Hasher, P: Array, S: Scheme>: Send + 'static {
@@ -277,9 +276,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         wait: Histogram,
         span: Span,
         root: &Span,
-        operation: impl FnOnce(
-            T::CriticalStrategy,
-        ) -> Result<CryptoOutcome<T::Scheme, DigestOf<T>>, SchemeError>
+        operation: impl FnOnce(T::CriticalStrategy) -> CryptoResult<T::Scheme, DigestOf<T>>
         + Send
         + 'static,
     ) {

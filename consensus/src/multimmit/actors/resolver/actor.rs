@@ -13,7 +13,7 @@ use crate::{
     Epochable as _,
     multimmit::{
         actors::{
-            util::{self, Handler, WorkerPanicked, offload, some_or_pending},
+            util::{self, Handler, offload, some_or_pending},
             voter::Resolutions,
         },
         machine::{
@@ -52,7 +52,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use tracing::{Span, debug, error, info_span};
+use tracing::{Span, debug, info_span};
 
 /// The issuing context of one outstanding resolution job.
 struct Origin {
@@ -155,20 +155,6 @@ type CodecResults<S, D> = Pool<'static, CodecResult<S, D>>;
 /// Jobs a retained proof completes, awaiting submission of its copy, with their issuing span.
 type PendingLocal<S, D> = BTreeMap<ResolutionJob, (Arc<ViewProof<S, D>>, Span)>;
 
-/// A failure to submit the decoder or poll its result rejects this delivery.
-async fn decode_peer<T: Send + 'static>(
-    strategy: impl Strategy,
-    span: Span,
-    decode: impl FnOnce() -> Option<T> + Send + 'static,
-) -> (Span, Option<T>) {
-    let (span, result) = offload(strategy, 1, span, move |_| decode()).await;
-    let decoded = result.unwrap_or_else(|WorkerPanicked| {
-        span.in_scope(|| error!("resolver decode worker panicked"));
-        None
-    });
-    (span, decoded)
-}
-
 /// Decodes a peer delivery on the codec pool. Invalid proofs yield no results.
 async fn decode_delivery<St, S, D>(
     strategy: St,
@@ -181,7 +167,7 @@ where
     S: Scheme,
     D: Digest,
 {
-    let (span, proofs) = decode_peer(strategy, span, decode).await;
+    let (span, proofs) = offload(strategy, 1, span, move |_| decode()).await;
     (span, CodecCompletion::Decoded { proofs, response })
 }
 
@@ -197,7 +183,7 @@ where
     S: Scheme,
     D: Digest,
 {
-    let (span, certificates) = decode_peer(strategy, span, decode).await;
+    let (span, certificates) = offload(strategy, 1, span, move |_| decode()).await;
     (
         span,
         CodecCompletion::DecodedCertificate {
@@ -218,11 +204,7 @@ where
     S: Scheme,
     D: Digest,
 {
-    let (span, completion) = offload(strategy, 1, span, move |_| operation()).await;
-    (
-        span,
-        completion.expect("a resolver codec worker must not panic on local proofs"),
-    )
+    offload(strategy, 1, span, move |_| operation()).await
 }
 
 /// A peer delivery awaiting the first rejection or the last cancellation.

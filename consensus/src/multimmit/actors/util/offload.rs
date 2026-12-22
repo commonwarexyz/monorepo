@@ -1,21 +1,12 @@
-//! Offloads CPU-bound work to a strategy and reports submission or polling failures.
+//! Submits CPU work to a strategy and carries the caller's tracing span across the job.
 
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock,
     telemetry::metrics::{Histogram, HistogramExt as _},
 };
-use futures::FutureExt as _;
-use std::{
-    future::Future,
-    panic::{AssertUnwindSafe, catch_unwind},
-    time::SystemTime,
-};
+use std::{future::Future, time::SystemTime};
 use tracing::{Instrument as _, Span};
-
-/// Submission or polling of the result future panicked.
-#[derive(Debug)]
-pub(crate) struct WorkerPanicked;
 
 /// Latency histograms for one offloaded job.
 pub(crate) struct Timing {
@@ -31,33 +22,22 @@ pub(crate) struct Timing {
 ///
 /// Submission happens before this returns, so an inline strategy runs `op` immediately. Call it
 /// from an `async` block to defer submission until the future is first polled. `op` runs inside
-/// `span`, and the returned future is instrumented with `span` and hands it back. In unwind
-/// builds, an unwind from submission or polling resolves to [`WorkerPanicked`].
-/// A panic escaping `op` itself aborts inside the strategy.
+/// `span`, and the returned future is instrumented with `span` and hands it back.
 pub(crate) fn offload<S, T, O>(
     strategy: S,
     weight: usize,
     span: Span,
     op: O,
-) -> impl Future<Output = (Span, Result<T, WorkerPanicked>)> + Send
+) -> impl Future<Output = (Span, T)> + Send
 where
     S: Strategy,
     O: FnOnce(S) -> T + Send + 'static,
     T: Send + 'static,
 {
     let worker = span.clone();
-    let submitted = catch_unwind(AssertUnwindSafe(|| {
-        strategy.spawn(weight, move |strategy| worker.in_scope(|| op(strategy)))
-    }));
+    let job = strategy.spawn(weight, move |strategy| worker.in_scope(|| op(strategy)));
     async move {
-        let outcome = match submitted {
-            Ok(running) => AssertUnwindSafe(running)
-                .catch_unwind()
-                .instrument(span.clone())
-                .await
-                .map_err(|_| WorkerPanicked),
-            Err(_) => Err(WorkerPanicked),
-        };
+        let outcome = job.instrument(span.clone()).await;
         (span, outcome)
     }
 }
@@ -73,7 +53,7 @@ pub(crate) fn offload_timed<C, S, T, O>(
     weight: usize,
     span: Span,
     op: O,
-) -> impl Future<Output = (Span, Result<T, WorkerPanicked>)> + Send
+) -> impl Future<Output = (Span, T)> + Send
 where
     C: Clock,
     S: Strategy,
@@ -180,7 +160,7 @@ mod tests {
             assert!(context.encode().contains("dispatch_count 0\n"));
 
             // Polling submits it, so dispatch covers the whole wait and queue covers none.
-            assert_eq!(operation.await.1.unwrap(), 7);
+            assert_eq!(operation.await.1, 7);
             let encoded = context.encode();
             assert!(encoded.contains("queue_count 1\n"), "{encoded}");
             assert!(encoded.contains("queue_sum 0.0\n"), "{encoded}");
@@ -204,7 +184,7 @@ mod tests {
                 pool.current_thread_index().is_some()
             })
             .await;
-            assert!(on_strategy.expect("worker must complete"));
+            assert!(on_strategy);
         });
     }
 
@@ -230,10 +210,7 @@ mod tests {
                 probe.service_async();
             });
 
-            work.await
-                .expect("work task must complete")
-                .1
-                .expect("worker must complete");
+            work.await.expect("work task must complete");
             service.await.expect("async service must complete");
             observer.join().expect("observer must complete");
         });
