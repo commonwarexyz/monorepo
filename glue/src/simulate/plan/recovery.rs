@@ -66,7 +66,7 @@ async fn recover<D: EngineDefinition>(
 
     let mut watchers = Vec::new();
     for (_, host, storage) in &hosts {
-        let failed = storage.park_on_sync_failure();
+        let failed = storage.park_on_fault();
         storage.set_sync_rate(Some(rate));
         let victim = host.clone();
         watchers.push(ctx.child("sync_failure").spawn(move |_| async move {

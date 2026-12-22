@@ -1,7 +1,7 @@
 //! Storage fault controls for one host incarnation.
 
 use super::{FaultConfig, ResizeConfig, Revocation, WriteConfig};
-use crate::storage::faulty::SyncGate;
+use crate::storage::faulty::FaultGate;
 use commonware_utils::{Probability, channel::oneshot, sync::RwLock};
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// the host restarts. Get a new oracle from [super::Context::storage].
 #[derive(Clone)]
 pub struct Oracle {
-    pub(super) gate: Arc<SyncGate>,
+    pub(super) gate: Arc<FaultGate>,
     pub(super) config: Arc<RwLock<FaultConfig>>,
     pub(super) revoked: Arc<Revocation>,
 }
@@ -34,6 +34,28 @@ impl Oracle {
         self.change(|current| *current = config);
     }
 
+    /// Suspend calls that would return an injected fault. The first such call
+    /// signals the receiver. Other errors still reach the caller.
+    ///
+    /// Run faultable work in host tasks. Await the receiver outside the host
+    /// and call [`Host::crash`](super::Host::crash) to cancel those tasks.
+    /// A controller that awaits a parked call itself cannot act on the signal.
+    ///
+    /// Dropping the receiver or clearing fault rates does not resume parked
+    /// calls. A deferred mutation can take effect without notifying the
+    /// controller if its caller was dropped.
+    ///
+    /// Stop listening before restarting the host so an old signal cannot crash
+    /// its replacement. The new host keeps its fault rates but returns errors
+    /// normally. Clear the rates or arm a new receiver before resuming work.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called twice on the same host incarnation.
+    pub fn park_on_fault(&self) -> oneshot::Receiver<()> {
+        self.gate.arm()
+    }
+
     /// Set the open failure rate. Pass `None` to disable open failures.
     pub fn set_open_rate(&self, rate: Option<Probability>) {
         self.change(|c| c.open_rate = rate);
@@ -47,29 +69,6 @@ impl Oracle {
     /// Set write failures and crash retention for newly issued writes.
     pub fn set_write_faults(&self, faults: Option<WriteConfig>) {
         self.change(|c| c.write_rate = faults);
-    }
-
-    /// Suspend operations that hit an injected sync failure and notify the
-    /// controller on the first failure.
-    ///
-    /// Call this before starting the workload. From outside the host, await
-    /// the receiver and call [Host::crash](super::Host::crash). This lets the
-    /// controller cancel the host's tasks before they see the error.
-    ///
-    /// This covers `sync`, `start_sync` and the sync phase of a durable write.
-    /// A deferred write can finish after its caller drops the future. In that
-    /// case nobody observes the error and the controller receives no notification.
-    /// Other errors reach the caller as usual.
-    ///
-    /// Dropping the receiver does not resume suspended operations. Cancel any
-    /// operations polled outside the host separately. A restart restores normal
-    /// error reporting.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called twice without restarting the host.
-    pub fn park_on_sync_failure(&self) -> oneshot::Receiver<()> {
-        self.gate.arm()
     }
 
     /// Set the failure rate for `sync`, `start_sync` and the sync phase of a durable write.

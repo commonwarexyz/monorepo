@@ -129,9 +129,8 @@ const DEFAULT_REOPEN_FLUSH_RATE: Probability = probability!(0.5);
 /// Configuration for deterministic storage fault injection and for the order in which storage
 /// mutations take effect.
 ///
-/// Injected failures return [Error::Io]. A simulation can use
-/// [`park_on_sync_failure`](crate::deterministic::storage::Oracle::park_on_sync_failure)
-/// to suspend operations that hit an injected sync failure.
+/// Injected faults return [Error::Io] unless the host is configured to
+/// [park on faults](crate::deterministic::storage::Oracle::park_on_fault).
 /// [Config::default] injects no faults, reorders pending mutations, and makes a dropped
 /// open's unsynced mutations durable on the next open half of the time, as the io_uring and Tokio
 /// backends may. Neither is a fault, so replacing the configuration with [Config::default] to
@@ -156,8 +155,7 @@ pub struct Config {
     /// Failure rate for `sync`, `start_sync` and the sync phase of a durable write.
     pub sync_rate: Option<Probability>,
 
-    /// Failure and partial-failure configuration for `resize` operations. Injected failures return
-    /// [Error::Io].
+    /// Failure and partial-failure configuration for `resize` operations.
     pub resize_rate: Option<ResizeConfig>,
 
     /// Failure rate for `remove` operations.
@@ -319,34 +317,31 @@ impl Config {
     }
 }
 
-/// A durable write can fail while writing the data or syncing it. Both produce
-/// `Error::Io`, but only a sync failure should notify the controller.
+/// Distinguishes injected faults from I/O errors returned by the backing store.
 #[derive(Debug, thiserror::Error)]
 #[error("injected storage fault")]
-struct SyncFailure;
+struct Injected;
 
-/// A controller can park the failed operation until it crashes the host.
+/// Suspends faulted calls and notifies the controller on the first one.
 #[derive(Default)]
-pub(crate) struct SyncGate(OnceLock<Mutex<Option<oneshot::Sender<()>>>>);
+pub(crate) struct FaultGate(OnceLock<Mutex<Option<oneshot::Sender<()>>>>);
 
-impl SyncGate {
+impl FaultGate {
     pub(crate) fn arm(&self) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         assert!(
             self.0.set(Mutex::new(Some(tx))).is_ok(),
-            "sync gate already armed"
+            "fault gate already armed"
         );
         rx
     }
 
-    // Only the caller that would receive the error can trigger a crash.
-    // Release storage locks and byte owners before waking the controller.
-    async fn observe(&self, result: Result<(), Error>) -> Result<(), Error> {
-        if let Some(gate) = self.0.get()
-            && let Err(Error::Io(error)) = &result
-            && error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<SyncFailure>())
+    /// Call after releasing storage locks and retired buffers. Waking the
+    /// controller can synchronously crash the host.
+    pub(crate) async fn observe<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if let Err(Error::Io(error)) = &result
+            && let Some(gate) = self.0.get()
+            && error.get_ref().is_some_and(|cause| cause.is::<Injected>())
         {
             let sender = gate.lock().take();
             if let Some(sender) = sender {
@@ -361,7 +356,7 @@ impl SyncGate {
 /// Shared fault injection context.
 #[derive(Clone)]
 struct Injector {
-    gate: Arc<SyncGate>,
+    gate: Arc<FaultGate>,
     rng: Arc<Mutex<BoxDynRng>>,
     config: Arc<RwLock<Config>>,
     /// The logical open registry and mutation queue share the host's revocation flag.
@@ -623,11 +618,7 @@ impl Injector {
         // Sample the fault only after admission and settlement.
         let checked_work = || {
             if op.is_some_and(|op| self.should_fail(op)) {
-                return Err(if op == Some(Op::Sync) {
-                    IoError::other(SyncFailure)
-                } else {
-                    injected_io_error()
-                });
+                return Err(injected_io_error());
             }
             Ok(work)
         };
@@ -775,7 +766,7 @@ impl<S: crate::Storage> Storage<S> {
         &self.inner
     }
 
-    pub(crate) const fn sync_gate(&self) -> &Arc<SyncGate> {
+    pub(crate) const fn fault_gate(&self) -> &Arc<FaultGate> {
         &self.ctx.gate
     }
 
@@ -997,7 +988,7 @@ impl Storage<crate::storage::memory::Storage> {
 
 /// Create an IoError for injected faults.
 fn injected_io_error() -> IoError {
-    IoError::other("injected storage fault")
+    IoError::other(Injected)
 }
 
 /// Return whether a read of the `len` bytes at `offset` can draw a fault.
@@ -1417,7 +1408,7 @@ impl<B: crate::Blob> Blob<B> {
             if let Some((bufs, retention)) = pending {
                 self.record_pending(offset, bufs, retention);
             }
-            return Err(IoError::other(SyncFailure).into());
+            return Err(injected_io_error().into());
         }
 
         let pending = match (sync, write_retention) {
@@ -1469,7 +1460,8 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         if !self.preflight_read(offset, len)? {
             return read.await;
         }
-        self.ctx.apply(&self.accepted, Some(Op::Read), read).await
+        let result = self.ctx.apply(&self.accepted, Some(Op::Read), read).await;
+        self.ctx.gate.observe(result).await
     }
 
     async fn read_at_buf(
@@ -1488,7 +1480,8 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         if !self.preflight_read(offset, len)? {
             return read.await;
         }
-        self.ctx.apply(&self.accepted, Some(Op::Read), read).await
+        let result = self.ctx.apply(&self.accepted, Some(Op::Read), read).await;
+        self.ctx.gate.observe(result).await
     }
 
     async fn write_at(
@@ -1508,23 +1501,23 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         // guarded future, even if a fault draw panics while the future is polled.
         let (write_policy, sync_rate) = self.ctx.write_policy();
         let mut owners = vec![bufs.clone()];
-        if !self.should_defer() {
+        let result = if self.should_defer() {
+            // The queued mutation can outlive its caller.
+            let blob = self.handle();
+            let write = async move {
+                let mut retired = Vec::new();
+                let result = blob
+                    .write_now(offset, bufs, options, write_policy, sync_rate, &mut retired)
+                    .await;
+                (result, retired)
+            };
+            self.defer(write.boxed(), owners).await
+        } else {
             let write = self.write_now(offset, bufs, options, write_policy, sync_rate, &mut owners);
             let result = self.ctx.apply(&self.accepted, None, write).await;
             drop(owners);
-            return self.ctx.gate.observe(result).await;
-        }
-
-        // The queued mutation can outlive its caller.
-        let blob = self.handle();
-        let write = async move {
-            let mut retired = Vec::new();
-            let result = blob
-                .write_now(offset, bufs, options, write_policy, sync_rate, &mut retired)
-                .await;
-            (result, retired)
+            result
         };
-        let result = self.defer(write.boxed(), owners).await;
         self.ctx.gate.observe(result).await
     }
 
@@ -1536,15 +1529,16 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
             return self.inner.resize(len).await;
         }
         let policy = self.ctx.resize_policy();
-        if !self.should_defer() {
-            return self
-                .ctx
+        let result = if self.should_defer() {
+            let blob = self.handle();
+            let resize = async move { (blob.resize_now(len, policy).await, Vec::new()) };
+            self.defer(resize.boxed(), Vec::new()).await
+        } else {
+            self.ctx
                 .apply(&self.accepted, None, self.resize_now(len, policy))
-                .await;
-        }
-        let blob = self.handle();
-        let resize = async move { (blob.resize_now(len, policy).await, Vec::new()) };
-        self.defer(resize.boxed(), Vec::new()).await
+                .await
+        };
+        self.ctx.gate.observe(result).await
     }
 
     async fn sync(&self) -> Result<(), Error> {
@@ -3029,22 +3023,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_faulty_storage_write_at_sync_write_always_fails() {
-        let h = Harness::new(Config::in_call_order().write(WriteConfig {
+        let h = Harness::new(Config::default().write(WriteConfig {
             failure_rate: probability!(1.0),
             retention_rate: probability!(0.0),
             mode: PartialWriteMode::Prefix,
         }));
 
         let (blob, _) = h.storage.open("partition", b"test").await.unwrap();
-        let mut failed = h.storage.sync_gate().arm();
 
-        // The write fails before the sync phase, so its error must reach the caller.
         assert!(matches!(
-            blob.write_at(0, b"data".to_vec(), WriteOptions::SYNC)
-                .now_or_never(),
-            Some(Err(Error::Io(_)))
+            blob.write_at(0, b"data".to_vec(), WriteOptions::SYNC).await,
+            Err(Error::Io(_))
         ));
-        assert_eq!(failed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     }
 
     #[tokio::test]

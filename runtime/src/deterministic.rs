@@ -100,7 +100,7 @@ use crate::{
     prefixed_name,
     storage::{
         audited::{Blob as AuditedBlob, Storage as AuditedStorage},
-        faulty::{Blob as FaultyBlob, CrashBuffers, Retired, Storage as FaultyStorage},
+        faulty::{Blob as FaultyBlob, CrashBuffers, FaultGate, Retired, Storage as FaultyStorage},
         memory::{
             Blob as MemBlob, Snapshot as MemStorageSnapshot, Storage as MemStorage,
             open::{Blob as OpenBlob, Opens},
@@ -589,6 +589,10 @@ impl HostState {
 
     fn is_alive(&self) -> bool {
         !self.revoked.is_set()
+    }
+
+    const fn fault_gate(&self) -> &Arc<FaultGate> {
+        self.storage.inner().inner().fault_gate()
     }
 
     const fn fault_config(&self) -> &Arc<RwLock<FaultConfig>> {
@@ -1825,7 +1829,7 @@ impl Context {
     /// Cloned contexts share one policy. A restarted host gets a fresh oracle.
     pub fn storage(&self) -> storage::Oracle {
         storage::Oracle {
-            gate: self.host.storage.inner().inner().sync_gate().clone(),
+            gate: self.host.fault_gate().clone(),
             config: self.host.fault_config().clone(),
             revoked: self.host.revoked.clone(),
         }
@@ -2331,7 +2335,8 @@ impl crate::Storage for Context {
         // Keep the returned handle's revocation check inside metering.
         //
         //   blob call -> enter span -> check incarnation -> audit -> sample faults
-        self.host
+        let result = self
+            .host
             .storage
             .open_versioned_with(partition, async {
                 // Settle a previous open before admitting its replacement. Keep the
@@ -2359,7 +2364,8 @@ impl crate::Storage for Context {
                 drop(settled);
                 Ok(opened)
             })
-            .await
+            .await;
+        self.host.fault_gate().observe(result).await
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
@@ -2377,12 +2383,13 @@ impl crate::Storage for Context {
             ),
         );
         drop(retired);
-        result
+        self.host.fault_gate().observe(result).await
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         self.host.revoked.check()?;
-        self.host.storage.scan(partition).await
+        let result = self.host.storage.scan(partition).await;
+        self.host.fault_gate().observe(result).await
     }
 }
 
@@ -4326,13 +4333,114 @@ mod tests {
         });
     }
 
+    /// The controller can crash the host directly from the notification, even
+    /// for an operation that needed the namespace or mutation lock.
+    #[rstest::rstest]
+    fn test_park_on_fault(
+        #[values("open", "remove", "scan", "read", "read_buf", "write", "resize")] op: &str,
+    ) {
+        struct Controller(Host, Weak<[u8]>);
+        impl ArcWake for Controller {
+            fn wake_by_ref(this: &Arc<Self>) {
+                assert!(this.1.upgrade().is_none(), "write buffer still held");
+                this.0.crash();
+            }
+        }
+
+        let config = Config::default().with_rng(ScriptedRng::new([0]));
+        Runner::new(config).orchestrate(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let ctx = host.context();
+            let (blob, _) = ctx.open("p", b"key").await.unwrap();
+
+            // The next operation settles this write. Its buffer must be released
+            // before the controller wakes, even on a failed reopen or removal.
+            let (other, _) = ctx.open("p", b"other").await.unwrap();
+            let bytes: Arc<[u8]> = Arc::from(&b"x"[..]);
+            let owner = Arc::downgrade(&bytes);
+            let write = other.write_at(0, Bytes::from_owner(bytes), WriteOptions::default());
+            assert!(write.now_or_never().is_none());
+            drop(other);
+            assert!(owner.upgrade().is_some());
+
+            let storage = ctx.storage();
+            let mut failed = storage.park_on_fault();
+            let wake = waker(Arc::new(Controller(host, owner)));
+            assert!(
+                failed
+                    .poll_unpin(&mut task::Context::from_waker(&wake))
+                    .is_pending()
+            );
+
+            let always = probability!(1.0);
+            storage.set_config(
+                FaultConfig::in_call_order()
+                    .open(always)
+                    .remove(always)
+                    .scan(always)
+                    .read(always)
+                    .write(WriteConfig {
+                        failure_rate: always,
+                        retention_rate: probability!(0.0),
+                        mode: PartialWriteMode::Prefix,
+                    })
+                    .resize(ResizeConfig {
+                        failure_rate: always,
+                        partial_rate: probability!(0.0),
+                    }),
+            );
+            let read = ReadOptions::default();
+            let parked = match op {
+                "open" => ctx.open("p", b"other").now_or_never().is_none(),
+                "remove" => ctx.remove("p", Some(b"key")).now_or_never().is_none(),
+                "scan" => ctx.scan("p").now_or_never().is_none(),
+                "read" => blob.read_at(0, 1, read).now_or_never().is_none(),
+                "read_buf" => blob
+                    .read_at_buf(0, 1, vec![0u8], read)
+                    .now_or_never()
+                    .is_none(),
+                "write" => blob
+                    .write_at(0, b"x", WriteOptions::SYNC)
+                    .now_or_never()
+                    .is_none(),
+                "resize" => blob.resize(1).now_or_never().is_none(),
+                _ => unreachable!(),
+            };
+            assert!(parked);
+            assert_eq!(failed.try_recv(), Ok(()));
+            assert!(matches!(ctx.scan("p").await, Err(Error::Closed)));
+        });
+    }
+
+    #[test]
+    fn test_only_injected_faults_park() {
+        Runner::default().start(|ctx| async move {
+            let storage = ctx.storage();
+            let mut failed = storage.park_on_fault();
+            storage.set_open_rate(Some(probability!(1.0)));
+
+            // An invalid name produces the same public error variant as a fault.
+            assert!(matches!(
+                ctx.open("p", b"").now_or_never(),
+                Some(Err(Error::Io(_)))
+            ));
+            assert_eq!(failed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            assert!(ctx.open("p", b"a").now_or_never().is_none());
+            assert_eq!(failed.try_recv(), Ok(()));
+            assert!(ctx.open("p", b"b").now_or_never().is_none());
+
+            storage.set_open_rate(None);
+            ctx.open("p", b"a").await.unwrap();
+        });
+    }
+
     /// Each durability path stops before the caller sees the injected error.
     /// The crash preserves the synced prefix and applies the configured tail retention.
     #[rstest::rstest]
     #[case::sync("sync")]
     #[case::start_sync("start_sync")]
     #[case::write("write")]
-    fn test_park_on_sync_failure(
+    fn test_fault_during_sync(
         #[case] operation: &'static str,
         #[values(true, false)] reorder: bool,
         #[values(true, false)] retain: bool,
@@ -4346,7 +4454,7 @@ mod tests {
             }
             let (blob, _) = ctx.open("p", b"key").await.unwrap();
             blob.write_at(0, b"a", WriteOptions::SYNC).await.unwrap();
-            let failed = oracle.park_on_sync_failure();
+            let failed = oracle.park_on_fault();
             oracle.set_write_faults(Some(WriteConfig {
                 failure_rate: probability!(0.0),
                 retention_rate: if retain {
@@ -4391,27 +4499,53 @@ mod tests {
         });
     }
 
-    /// A dropped write still takes effect, but no caller observes its failed sync.
-    #[test]
-    fn detached_sync_failure_does_not_notify_controller() {
-        // Force the first poll to defer the write.
+    /// Another operation can settle a mutation. Only the mutation's own
+    /// caller can trigger the notification, even after fault rates change.
+    #[rstest::rstest]
+    fn test_deferred_fault(
+        #[values("write", "sync", "resize")] op: &str,
+        #[values(false, true)] cancelled: bool,
+    ) {
         let config = Config::default().with_rng(ScriptedRng::new([0]));
         Runner::new(config).start(|ctx| async move {
             let oracle = ctx.storage();
             let (blob, _) = ctx.open("p", b"key").await.unwrap();
-            let mut failed = oracle.park_on_sync_failure();
-            oracle.set_sync_rate(Some(probability!(1.0)));
-            assert!(
-                blob.write_at(0, b"a", WriteOptions::SYNC)
-                    .now_or_never()
-                    .is_none()
-            );
+            let mut failed = oracle.park_on_fault();
+            let always = probability!(1.0);
+            oracle.set_resize_faults(Some(ResizeConfig {
+                failure_rate: always,
+                partial_rate: probability!(0.0),
+            }));
+            if op == "write" {
+                oracle.set_write_faults(Some(WriteConfig {
+                    failure_rate: always,
+                    retention_rate: probability!(0.0),
+                    mode: PartialWriteMode::Prefix,
+                }));
+            } else {
+                oracle.set_sync_rate(Some(always));
+            }
+            let mut mutation = Box::pin(async {
+                if op == "resize" {
+                    blob.resize(1).await
+                } else {
+                    blob.write_at(0, b"a", WriteOptions::SYNC).await
+                }
+            });
+            assert!(mutation.as_mut().now_or_never().is_none());
+            let caller = (!cancelled).then_some(mutation);
 
-            // A later read applies the write under its original fault policy.
             oracle.set_config(FaultConfig::in_call_order());
-            let data = blob.read_at(0, 1, ReadOptions::default()).await.unwrap();
-            assert_eq!(data.coalesce(), b"a"[..]);
+            ctx.scan("p").await.unwrap();
+            if op == "sync" {
+                let data = blob.read_at(0, 1, ReadOptions::default()).await.unwrap();
+                assert_eq!(data.coalesce(), b"a"[..]);
+            }
             assert_eq!(failed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            if let Some(caller) = caller {
+                assert!(caller.now_or_never().is_none());
+                assert_eq!(failed.try_recv(), Ok(()));
+            }
         });
     }
 

@@ -61,6 +61,13 @@ loop {
 }
 ```
 
+To crash one host on a storage fault, use `Runner::orchestrate`. Call
+`ctx.storage().park_on_fault()` once on the target host and configure the
+fault rates. Each call that would return an injected error stays pending.
+From outside the host, await the returned receiver, then call `Host::crash`.
+A restarted host keeps its fault rates and returns errors normally until
+you call `park_on_fault()` again.
+
 ## Verification checklist
 
 - Check determinism with `context.auditor().state()` when relevant.
