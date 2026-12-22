@@ -12,7 +12,7 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::{
-    Blake3, Hasher as _,
+    Blake3, Hasher as _, Signer as _,
     certificate::{Provider, Scoped, UnboundedCodec as _},
 };
 use commonware_cryptography_wots_c::{
@@ -51,7 +51,7 @@ impl Committees {
         name: PublicKey,
         key: SlhPrivateKey,
     ) -> Self {
-        let local = roster.get_value(&name).map(|_| (name, key));
+        let local = (roster.get_value(&name) == Some(&key.public_key())).then_some((name, key));
         Self(Arc::new(State {
             first,
             boundary: OnceLock::new(),

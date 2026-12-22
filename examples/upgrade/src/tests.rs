@@ -28,7 +28,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Blake3, Committable as _, Digest as DigestTrait, Digestible as _, Sha3_256,
-    certificate::{Provider as _, indexed},
+    certificate::{Provider as _, Roster as _, indexed},
 };
 use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
 use commonware_p2p::Provider as _;
@@ -623,9 +623,14 @@ fn wots_c_stream_and_votes_survive_restart() {
 
         // Restart a validator partway through the first WOTS+C epoch.
         world.agree(&NODES, world.first(5) + 3).await;
-        world.stop(RESTARTED).await;
+        world.stop_in(RESTARTED, Era::WotsC).await;
         world.launch(RESTARTED, Reach::Both).await;
-        world.agree(&NODES, world.last(6)).await;
+
+        // With three validators left, the restarted validator must vote to finish this epoch.
+        world.stop_in(2, Era::WotsC).await;
+        world
+            .agree(&[0, 1, RESTARTED, OBSERVER], world.last(6))
+            .await;
         world.wait_for_link(0, RESTARTED, Era::WotsC).await;
         world.wait_for_link(0, OBSERVER, Era::WotsC).await;
 
@@ -654,7 +659,15 @@ fn wots_c_stream_and_votes_survive_restart() {
                 panic!("expected a WOTS+C certificate");
             };
             assert!(proof.fallback.is_none());
-            assert!(proof.wots.as_ref().unwrap().signatures.len() >= 3);
+            let wots = proof.wots.as_ref().unwrap();
+            let scheme = provider.verifier(finalization.epoch()).unwrap();
+            let restarted = scheme
+                .participants()
+                .position(&world.name(RESTARTED))
+                .unwrap();
+            assert!(wots.signers.iter().any(|i| usize::from(i) == restarted));
+
+            // The same names and keys with a different boundary must fail.
             let wrong = other.verifier(finalization.epoch()).unwrap();
             assert!(!finalization.verify(&mut test_rng(), wrong.as_ref(), &Sequential));
         }

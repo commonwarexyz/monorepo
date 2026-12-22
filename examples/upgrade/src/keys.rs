@@ -455,7 +455,10 @@ impl Network {
 mod tests {
     use super::*;
     use crate::handshake::{Completed, Connections, Observed, Role};
-    use commonware_cryptography::{Committable as _, Digest as _, certificate::Roster as _};
+    use commonware_cryptography::{
+        Committable as _, Digest as _,
+        certificate::{Provider as _, Roster as _},
+    };
     use commonware_p2p::{
         AddressableManager as _, Receiver as _, Recipients, Sender as _, authenticated::lookup,
     };
@@ -490,6 +493,30 @@ mod tests {
         assert!(observer.ml_dsa.me().is_none());
         assert!(observer.fn_dsa.me().is_none());
         assert!(observer.rekeyed.me().is_none());
+    }
+
+    #[test]
+    fn wots_c_signer_follows_the_key_registered_for_its_name() {
+        let mut network = network();
+        let epoch = network.plan.start(Era::WotsC);
+        let signer = |network: &Network, keys: &Keys| {
+            let committees = network.schemes(keys).wots_c;
+            committees.set_boundary(Digest::EMPTY);
+            let scheme = committees.verifier(epoch).unwrap();
+            scheme.me().and_then(|member| member.signer())
+        };
+
+        // A key held by another node cannot sign for this validator.
+        let mut keys = Keys::from_seed(0);
+        let original = signer(&network, &keys).unwrap();
+        keys.slh_dsa = Keys::from_seed(1).slh_dsa;
+        assert!(signer(&network, &keys).is_none());
+
+        // Rotate the key without changing the validator's name or position.
+        keys.slh_dsa = Keys::from_seed(4).slh_dsa;
+        assert!(signer(&network, &keys).is_none());
+        network.validators[0].identity.slh_dsa = keys.slh_dsa.public_key();
+        assert_eq!(signer(&network, &keys), Some(original));
     }
 
     /// Checks that the two FN-DSA keys of a node differ, so [Era::Rekeyed] changes the key of
