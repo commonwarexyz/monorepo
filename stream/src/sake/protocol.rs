@@ -77,7 +77,7 @@ impl From<HandshakeError> for Error {
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
 /// let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
-/// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+/// let handshake: Sake<_> = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake::KeyedVersion::V1);
 /// ```
 ///
@@ -90,7 +90,7 @@ impl From<HandshakeError> for Error {
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
 /// let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
-/// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+/// let handshake: Sake<_> = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake::Version::V2(1));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -296,7 +296,11 @@ impl Suite {
     }
 
     /// Returns the key the peer named `peer` must hold under the configuration of `mode`.
-    fn peer_key<M>(&self, mode: &dyn Mode<M>, peer: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
+    fn peer_key<M>(
+        &self,
+        mode: &dyn Mode<M>,
+        peer: &[u8],
+    ) -> Result<Arc<dyn Any + Send + Sync>, Error> {
         match &self.kind {
             Kind::Keyed { .. } => mode.decode_key(peer),
             Kind::Named { key, .. } => Ok(key.typed.clone()),
@@ -840,7 +844,7 @@ impl<S: Signer, K: Exchange<Output<H>: Into<M>>, H: Hasher, M> Mode<M> for Pair<
 /// let identity = Identity::new(signer.public_key())
 ///     .with::<Blake3>(signer, sake::X25519)
 ///     .with::<Blake3>(ed25519::PrivateKey::from_seed(1), sake::X25519);
-/// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+/// let handshake: Sake<_> = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// ```
 ///
 /// `M` is what a handshake establishes. The default [Secret] admits only KEMs and implements
