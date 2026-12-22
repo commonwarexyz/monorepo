@@ -563,7 +563,8 @@ where
         (self, application, buffer, resolver, waiters) = async move {
             // Get tip and send to application
             let tip = self.get_latest().await;
-            if let Some((height, digest, round)) = tip {
+            if let Some((height, commitment, round)) = tip {
+                let digest = V::commitment_to_inner(commitment);
                 self.advance_tip(round, height, digest, &mut application);
             }
 
@@ -1004,7 +1005,9 @@ where
                         }
                     }
                     BlockID::Height(height) => actor.get_info_by_height(height).await,
-                    BlockID::Latest => actor.get_latest().await.map(|(h, d, _)| (h, d)),
+                    BlockID::Latest => actor.get_latest().await.map(|(height, commitment, _)| {
+                        (height, V::commitment_to_inner(commitment))
+                    }),
                 };
                 response.send_lossy(info);
                 return Ok(actor);
@@ -1207,7 +1210,9 @@ where
                         None => None,
                     },
                     BlockID::Latest => match actor.get_latest().await {
-                        Some((_, digest, _)) => actor.find_block_by_digest(buffer, digest).await,
+                        Some((_, commitment, _)) => {
+                            actor.find_block_by_commitment(buffer, commitment).await
+                        }
                         None => None,
                     },
                 };
@@ -1992,11 +1997,13 @@ where
             .await
     }
 
-    /// Stores each block in `arrived` that has a cached finalization, unless that finalization is
-    /// archived. Repair then uses the others as missing parents, or as the blocks of archived
-    /// finalizations.
+    /// Stores each block in `arrived` that has an archived or cached finalization, unless the block
+    /// and that finalization are both archived. Repair then uses the others as missing parents.
     ///
-    /// The finalization is looked up by digest in every loaded cache epoch. The epocher may no
+    /// An archived finalization can lack its block. Repair may not reach that block, because it
+    /// anchors only the highest finalization once no floor is pending.
+    ///
+    /// A cached finalization is looked up by digest in every loaded cache epoch. The epocher may no
     /// longer place the block, because the application can retire a processed height.
     #[boxed]
     async fn finalize_arrived<Buf: Buffer<V>>(
@@ -2006,15 +2013,20 @@ where
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     ) -> Result<Box<Self>, Interrupted> {
         for block in self.arrived.clone() {
-            let commitment = V::commitment(&block);
-            let cached = self
-                .cache
-                .get_finalization_for(block.digest())
-                .await
-                .filter(|finalization| finalization.proposal.payload == commitment);
-            if let Some(finalization) = cached
-                && !self.has_archived_finalization(commitment).await
-            {
+            let (height, commitment) = (block.height(), V::commitment(&block));
+            let names_block = |finalization: &Finalization<P::Verifier, V::Commitment>| {
+                finalization.proposal.payload == commitment
+            };
+            let archived = self.get_finalization_by_height(height).await;
+            let finalization = match archived.filter(names_block) {
+                Some(_) if self.has_finalized_block(height) => None,
+                Some(finalization) => Some(finalization),
+                None => {
+                    let cached = self.cache.get_finalization_for(block.digest()).await;
+                    cached.filter(names_block)
+                }
+            };
+            if let Some(finalization) = finalization {
                 (self, _) = self
                     .store_cached_finalization(&block, finalization, buffer, application, resolver)
                     .await?;
@@ -2055,7 +2067,7 @@ where
         Ok(self)
     }
 
-    /// Stores a cached finalization with its local block, as [`Self::store_finalization`] does, and
+    /// Stores a known finalization with its local block, as [`Self::store_finalization`] does, and
     /// witnesses its round.
     async fn store_cached_finalization<Buf: Buffer<V>>(
         mut self: Box<Self>,
@@ -3095,23 +3107,19 @@ where
         let _ = self.finalized_height.try_set(height.get());
     }
 
-    /// Returns the height, digest, and round of the highest finalization in
+    /// Returns the height, commitment, and round of the highest finalization in
     /// `finalizations_by_height`.
     ///
     /// The `finalized_blocks` archive may lack the block this finalization names and may hold
     /// blocks above its height. The Durability section of the [module docs](crate::simplex::marshal)
     /// describes both states.
-    async fn get_latest(&self) -> Option<(Height, <V::Block as Digestible>::Digest, Round)> {
+    async fn get_latest(&self) -> Option<(Height, V::Commitment, Round)> {
         let height = self.finalizations_by_height.last_index()?;
         let finalization = self
             .get_finalization_by_height(height)
             .await
             .expect("finalization missing");
-        Some((
-            height,
-            V::commitment_to_inner(finalization.proposal.payload),
-            finalization.round(),
-        ))
+        Some((height, finalization.proposal.payload, finalization.round()))
     }
 
     /// Looks for a block in cache and finalized storage by digest.

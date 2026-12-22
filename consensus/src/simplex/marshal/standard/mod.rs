@@ -1393,8 +1393,9 @@ mod tests {
     #[test_traced("WARN")]
     fn stale_floor_settles_when_archived_finalization_gets_block<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
+        #[values(false, true)] settled: bool,
     ) {
-        harness::stale_floor_settles_when_archived_finalization_gets_block::<H>();
+        harness::stale_floor_settles_when_archived_finalization_gets_block::<H>(settled);
     }
 
     #[rstest]

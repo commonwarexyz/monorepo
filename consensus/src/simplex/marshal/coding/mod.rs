@@ -2056,9 +2056,19 @@ mod tests {
         harness::arriving_block_is_archived_once::<CodingHarness>();
     }
 
+    #[rstest]
     #[test_traced("WARN")]
-    fn stale_floor_settles_when_archived_finalization_gets_block() {
-        harness::stale_floor_settles_when_archived_finalization_gets_block::<CodingHarness>();
+    fn stale_floor_settles_when_archived_finalization_gets_block(
+        #[values(false, true)] settled: bool,
+    ) {
+        harness::stale_floor_settles_when_archived_finalization_gets_block::<CodingHarness>(
+            settled,
+        );
+    }
+
+    #[test_traced("WARN")]
+    fn latest_block_is_finalized_coding() {
+        harness::latest_block_is_finalized_coding();
     }
 
     #[rstest]
