@@ -54,9 +54,7 @@ mod transcript;
 mod tree;
 
 pub use transcript::XofReader;
-#[commonware_macros::stability(ALPHA)]
-pub use tree::hash_many;
-pub use tree::{Backend, hash_across};
+pub use tree::{Backend, hash_across, hash_many};
 
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
 pub type CoreBlake3 = blake3::Hasher;
@@ -119,7 +117,7 @@ impl Hasher for Blake3 {
         messages: &[M],
         strategy: &impl Strategy,
     ) -> Vec<Self::Digest> {
-        tree::hash_many::<Self, _>(
+        hash_many::<Self, _>(
             messages,
             |batch| batch.iter().map(|m| Self::hash(&[m.as_ref()])).collect(),
             strategy,
@@ -391,7 +389,7 @@ mod tests {
         let strategy = Explorer::parallel(&inline(NZUsize!(4)));
         let data = random(16 * CHUNK_LEN + 5, 9);
         let messages = [&data[..0], &data, &[], &[], &data[1..], &[]];
-        let digests = tree::hash_many::<Blake3, _>(
+        let digests = hash_many::<Blake3, _>(
             &messages,
             |batch| {
                 assert!(batch.iter().all(|m| m.is_empty()));
