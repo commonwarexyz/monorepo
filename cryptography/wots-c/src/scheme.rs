@@ -143,7 +143,7 @@ pub trait Variant:
 }
 
 pub(crate) mod private {
-    use super::{ChainJob, DigestOf, HashFamily, Variant};
+    use super::{ChainJob, DigestOf, HashFamily, MAX_L, Variant};
     use crate::simd::{Grind, MAX_N};
     use commonware_cryptography::Hasher as _;
 
@@ -162,8 +162,9 @@ pub(crate) mod private {
         /// Finds the first four-byte counter suffix that satisfies the digit constraints.
         fn grind_salt(input: Grind<'_>) -> (u32, [u8; MAX_N]);
 
-        /// Expands the framed key material into the concatenated starting nodes.
-        fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]);
+        /// Expands the framed key material into the first `len` bytes of `out`, which hold the
+        /// concatenated starting nodes. The bytes after them are scratch space.
+        fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8; MAX_L * MAX_N], len: usize);
 
         /// Advances independent chains in place. When recording a table, jobs occupy consecutive
         /// columns for each word of a node.
@@ -202,6 +203,15 @@ pub(crate) mod private {
     }
 }
 
+/// Wipes a borrowed secret on drop. Moving the value into an owning guard could leave a copy.
+struct WipeOnDrop<'a, T: Zeroize>(&'a mut T);
+
+impl<T: Zeroize> Drop for WipeOnDrop<'_, T> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// BLAKE3 with keyed, single-block chain steps and multiple salt candidates per output block.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Blake3;
@@ -237,24 +247,15 @@ impl private::HashSuite for Blake3 {
         commonware_simd::dispatch(simd::Blake3GrindOp(input))
     }
 
-    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]) {
+    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8; MAX_L * MAX_N], len: usize) {
         let mut h = Zeroizing::new(Blake3Hasher::new());
         for part in parts {
             h.update(part);
         }
 
-        // Whole-block reads write directly into the buffer.
-        let mut reader = h.finalize_xof();
-        let mut block = [0; BLOCK_LEN];
-        for chunk in out.chunks_mut(BLOCK_LEN) {
-            reader.fill(&mut block);
-            chunk.copy_from_slice(&block[..chunk.len()]);
-        }
-
-        // Moving the reader into a guard could leave a copy of the last input block.
-        reader.zeroize();
-        block = [0; BLOCK_LEN];
-        zeroize::optimization_barrier(&block);
+        // Whole blocks go straight into `out`. A partial block would pass through another buffer.
+        let reader = WipeOnDrop(&mut h.finalize_xof());
+        reader.0.fill(&mut out[..len.next_multiple_of(BLOCK_LEN)]);
     }
 
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
@@ -292,7 +293,7 @@ impl private::HashSuite for Sha256 {
         commonware_simd::dispatch(simd::Sha256GrindOp(input))
     }
 
-    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]) {
+    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8; MAX_L * MAX_N], len: usize) {
         // All output blocks share the same secret prefix.
         let mut base = Zeroizing::new(Self::Hasher::default());
         for part in parts {
@@ -301,7 +302,7 @@ impl private::HashSuite for Sha256 {
 
         // Append the little-endian block number before hashing each suffix.
         let mut h = Zeroizing::new(Self::Hasher::default());
-        for (block, chunk) in out.chunks_mut(32).enumerate() {
+        for (block, chunk) in out[..len].chunks_mut(32).enumerate() {
             (*h).clone_from(&base);
             h.update(&(block as u32).to_le_bytes());
             let mut digest = h.snapshot();
@@ -335,8 +336,8 @@ impl private::HashSuite for Sha3 {
         commonware_simd::dispatch(simd::Sha3GrindOp(input))
     }
 
-    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]) {
-        shake256(parts, out);
+    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8; MAX_L * MAX_N], len: usize) {
+        shake256(parts, &mut out[..len]);
     }
 
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
@@ -531,14 +532,15 @@ fn derive_chain_starts<V: Variant>(
 ) {
     // Every suite expands the same fields in the same order.
     let mut buf = Zeroizing::new([0; MAX_L * MAX_N]);
-    let nodes = &mut buf[..V::L * V::N];
+    let len = V::L * V::N;
     V::Suite::expand_chain_starts(
         &[DOMAIN_CHAIN_START, seed, label, &counter.to_le_bytes()],
-        nodes,
+        &mut buf,
+        len,
     );
 
     // A node can straddle two digest blocks.
-    for (slot, node) in out.iter_mut().zip(nodes.chunks_exact(V::N)) {
+    for (slot, node) in out.iter_mut().zip(buf[..len].chunks_exact(V::N)) {
         slot[..V::N].copy_from_slice(node);
     }
 }
@@ -1283,9 +1285,8 @@ impl<V: Variant> PreparedKey<V> {
         // Use the same salt search as a prepared key.
         let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
         let signature = &mut sig_bytes[..V::Signature::SIZE];
-        let mut salt_key = compute_salt_key::<V::Hasher>(seed, &label, counter);
-        let digits = grind_salt::<V>(&salt_key, &label, counter, msg_digest, &mut signature[..n]);
-        salt_key.zeroize();
+        let salt_key = WipeOnDrop(&mut compute_salt_key::<V::Hasher>(seed, &label, counter));
+        let digits = grind_salt::<V>(salt_key.0, &label, counter, msg_digest, &mut signature[..n]);
 
         // Advance each chain only as far as its selected digit.
         let key = derive_key_tweak::<V::Hasher>(&label, counter);
