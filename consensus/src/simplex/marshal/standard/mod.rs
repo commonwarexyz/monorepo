@@ -94,13 +94,15 @@ mod tests {
                     application::{Application, ApplicationReporter},
                     block::DigestCounter,
                     harness::{
-                        self, B, BLOCKS_PER_EPOCH, Ctx, D, DeferredHarness, EmptyProvider,
+                        self, B, BLOCKS_PER_EPOCH, BlockArrival, CachedOnly, Ctx, D,
+                        DeferredHarness, Descending, EmptyProvider, FloorBlockSeen, FloorInput,
                         InlineHarness, LINK, NAMESPACE, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE,
-                        QUORUM, S, StandardHarness, TEST_QUOTA, TestHarness, UNRELIABLE_LINK,
-                        Unheld, V, ValidatorHandle, answer_parent_request, default_leader,
-                        held_marshal, make_raw_block, opened_cache_epochs, parse_processed_height,
-                        proposed_without_marshal, seed_processed_height, setup_network_links,
-                        setup_network_with_participants, take_proposed, wait_until,
+                        Prunable, QUORUM, S, StandardHarness, TEST_QUOTA, TestHarness,
+                        UNRELIABLE_LINK, Unheld, V, ValidatorHandle, answer_parent_request,
+                        default_leader, held_marshal, make_raw_block, opened_cache_epochs,
+                        parse_processed_height, proposed_without_marshal, seed_processed_height,
+                        setup_network_links, setup_network_with_participants, take_proposed,
+                        wait_until,
                     },
                     store::{Op, PacedStore, Recording},
                     strategy::{Gate, GatedStrategy},
@@ -1225,6 +1227,159 @@ mod tests {
         #[values(false, true)] proof_first: bool,
     ) {
         harness::live_floor_after_anchor::<H>(proof_first);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_in_any_order<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(
+            [FloorInput::Parent, FloorInput::Successor, FloorInput::Floor],
+            [FloorInput::Parent, FloorInput::Floor, FloorInput::Successor],
+            [FloorInput::Floor, FloorInput::Parent, FloorInput::Successor],
+            [FloorInput::Successor, FloorInput::Parent, FloorInput::Floor],
+            [FloorInput::Floor, FloorInput::Successor, FloorInput::Parent],
+            [FloorInput::Successor, FloorInput::Floor, FloorInput::Parent]
+        )]
+        order: [FloorInput; 3],
+    ) {
+        harness::stale_floor_settles_in_any_order::<H>(order);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_after_restart<H: TestHarness>(#[case] _harness: PhantomData<H>) {
+        harness::stale_floor_settles_after_restart::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_after_startup_misses_parent<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::stale_floor_settles_after_startup_misses_parent::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_from_persisted_state<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(CachedOnly::Block, CachedOnly::Finalization, CachedOnly::Both)] cached: CachedOnly,
+    ) {
+        harness::stale_floor_settles_from_persisted_state::<H, Prunable>(cached);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_with_descending_ranges<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::stale_floor_settles_from_persisted_state::<H, Descending>(CachedOnly::Block);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_from_processed_block<H: TestHarness>(#[case] _harness: PhantomData<H>) {
+        harness::stale_floor_settles_from_processed_block::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_when_gap_fills<H: TestHarness>(#[case] _harness: PhantomData<H>) {
+        harness::stale_floor_settles_when_gap_fills::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn pending_floor_reads_stored_run_once<H: TestHarness>(#[case] _harness: PhantomData<H>) {
+        harness::pending_floor_reads_stored_run_once::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn stale_floor_settles_when_finalized_block_arrives<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(
+            BlockArrival::Verified,
+            BlockArrival::Certified,
+            BlockArrival::Notarized
+        )]
+        arrival: BlockArrival,
+        #[values(12, 13)] finalized_view: u64,
+    ) {
+        harness::stale_floor_settles_when_finalized_block_arrives::<H>(arrival, finalized_view);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn arriving_block_leaves_newer_floor_pending<H: TestHarness>(#[case] _harness: PhantomData<H>) {
+        harness::arriving_block_leaves_newer_floor_pending::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn arriving_block_is_only_cached_without_floor<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::arriving_block_is_only_cached_without_floor::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn pending_floor_skips_archived_finalizations<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::pending_floor_skips_archived_finalizations::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn cached_finalization_leaves_newer_floor_pending<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::cached_finalization_leaves_newer_floor_pending::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn repair_leaves_pending_floor_anchor<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(
+            FloorBlockSeen::Parent,
+            FloorBlockSeen::Archived,
+            FloorBlockSeen::Cached
+        )]
+        seen: FloorBlockSeen,
+    ) {
+        harness::repair_leaves_pending_floor_anchor::<H>(seen);
     }
 
     #[rstest]
@@ -8468,6 +8623,15 @@ mod tests {
                 },
             )
             .await;
+            assert!(
+                resolver.fetches().iter().all(|fetch| {
+                    !matches!(
+                        fetch.key,
+                        handler::Key::Block(commitment) if commitment == next_block.digest()
+                    )
+                }),
+                "gap repair must wait until the floor anchor is resolved"
+            );
 
             assert!(mailbox.verified(floor_round, ready(floor_block)).await);
             wait_until(

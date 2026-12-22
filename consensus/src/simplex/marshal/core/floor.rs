@@ -285,7 +285,7 @@ impl<S: Verifier, C: Digest> State<S, C> {
         Some(previous)
     }
 
-    /// Returns true while repair and application dispatch must wait for the floor anchor.
+    /// Returns true while application dispatch and gap requests must wait for the floor anchor.
     pub(super) const fn blocks_progress(&self) -> bool {
         self.pending.is_some()
     }
