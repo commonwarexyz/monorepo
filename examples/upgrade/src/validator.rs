@@ -5,8 +5,8 @@ use crate::{
     config::{
         BACKFILL_CHANNEL, BROADCAST_CHANNEL, CERTIFICATE_CHANNEL, CODING_BACKFILL_CHANNEL,
         IO_BUFFER_SIZE, ITEMS_PER_SECTION, MAILBOX_SIZE, MESSAGE_RATE, NAMESPACE, P2P_SUFFIX,
-        PAGE_CACHE_SIZE, PAGE_SIZE, RESOLVER_CHANNEL, SHARDS_CHANNEL, TRACKED_PEER_SETS,
-        VOTE_CHANNEL,
+        PAGE_CACHE_SIZE, PAGE_SIZE, RESOLVER_CHANNEL, SHARD_RECORDS, SHARDS_CHANNEL,
+        TRACKED_PEER_SETS, VOTE_CHANNEL,
     },
     epochs::Epochs,
     handshake::{Connections, Observed},
@@ -263,7 +263,7 @@ where
             strategy: Sequential,
             mailbox_size: MAILBOX_SIZE,
             peer_buffer_size: NZUsize!(16),
-            records: NZUsize!(16),
+            records: SHARD_RECORDS,
             peer_provider: oracle.clone(),
         },
     );

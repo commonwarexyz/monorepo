@@ -4,6 +4,7 @@
 //! A deployed network must keep seeds private and authenticate each validator's roots.
 
 use crate::{
+    config::SHARD_RECORDS,
     keys::{SlhPrivateKey, SlhPublicKey},
     types::{Digest, PublicKey},
 };
@@ -19,7 +20,12 @@ use commonware_cryptography_wots_c::{
     LABEL_LEN, TreeLayout, WotsCBlake3W256Balanced, consensus::EpochTree,
 };
 use commonware_utils::{TryFromIterator as _, ordered::BiMap, sync::Mutex};
-use std::sync::{Arc, OnceLock};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 const NAMESPACE: &[u8] = b"_COMMONWARE_EXAMPLES_UPGRADE_WOTS_C_BLAKE3_SLH_DSA_SHA2_128F";
 
@@ -31,6 +37,9 @@ type Tree = EpochTree<WotsCBlake3W256Balanced, Layout>;
 /// Simplex signs with WOTS+C under the roots registered for this epoch.
 pub type Scheme = fallback::Scheme<PublicKey, WotsCBlake3W256Balanced, Layout, SlhPrivateKey>;
 
+// Share the pending build as well as the finished committee.
+type Entry = Arc<OnceLock<Arc<Scheme>>>;
+
 /// Supplies the current engine and marshal with the same committee. Historical
 /// verification uses the same finalized boundary, validator name and epoch.
 #[derive(Clone)]
@@ -41,7 +50,9 @@ struct State {
     boundary: OnceLock<Digest>,
     roster: BiMap<PublicKey, SlhPublicKey>,
     local: Option<(PublicKey, SlhPrivateKey)>,
-    latest: Mutex<Option<(Epoch, Arc<Scheme>)>>,
+    cache: Mutex<BTreeMap<Epoch, Entry>>,
+    #[cfg(test)]
+    builds: AtomicUsize,
 }
 
 impl Committees {
@@ -57,7 +68,9 @@ impl Committees {
             boundary: OnceLock::new(),
             roster,
             local,
-            latest: Mutex::new(None),
+            cache: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            builds: AtomicUsize::new(0),
         }))
     }
 
@@ -83,15 +96,26 @@ impl Committees {
         }
         let boundary = state.boundary.get()?;
 
-        // The engine and the archive verifier share the current committee.
-        let mut latest = state.latest.lock();
-        if let Some((cached, scheme)) = latest.as_ref()
-            && *cached == epoch
-        {
-            return Some(scheme.clone());
-        }
+        // Keep as many recent epochs as the shard engine has records, plus one
+        // older lookup. Evict before insertion so repeated backfill reads hit.
+        //
+        //   With two records, a lookup for 15 leaves the two newest epochs in place.
+        //   [18, 19, 20] -> [19, 20] -> [15, 19, 20]
+        let entry = {
+            let mut cache = state.cache.lock();
+            if cache.len() > SHARD_RECORDS.get() && !cache.contains_key(&epoch) {
+                cache.pop_first();
+            }
+            cache.entry(epoch).or_default().clone()
+        };
 
+        // Only readers of this epoch wait for its trees.
+        Some(entry.get_or_init(|| self.build(epoch, boundary)).clone())
+    }
+
+    fn build(&self, epoch: Epoch, boundary: &Digest) -> Arc<Scheme> {
         // Register a distinct tree per validator. Keep only the local signing tree.
+        let state = &self.0;
         let mut local = None;
         let roots = BiMap::try_from_iter(state.roster.keys().iter().map(|name| {
             let seed = Blake3::hash(&[
@@ -103,6 +127,8 @@ impl Committees {
             let mut label = [0; LABEL_LEN];
             label.copy_from_slice(&Blake3::hash(&[seed.as_ref()])[..LABEL_LEN]);
             let tree = Tree::build(seed.0, label);
+            #[cfg(test)]
+            state.builds.fetch_add(1, Ordering::Relaxed);
             let roots = tree.roots();
             if let Some((me, key)) = &state.local
                 && me == name
@@ -123,12 +149,7 @@ impl Committees {
         }
         .expect("the signing tree and SLH-DSA key must name the same validator");
 
-        // A historical read must not displace the active epoch.
-        let scheme = Arc::new(scheme);
-        if latest.as_ref().is_none_or(|(cached, _)| *cached < epoch) {
-            *latest = Some((epoch, scheme.clone()));
-        }
-        Some(scheme)
+        Arc::new(scheme)
     }
 }
 
@@ -144,3 +165,6 @@ impl Provider for Committees {
         Scheme::certificate_codec_config_unbounded()
     }
 }
+
+#[cfg(test)]
+mod tests;
