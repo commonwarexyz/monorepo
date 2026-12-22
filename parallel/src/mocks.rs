@@ -18,7 +18,7 @@ use core::{
     num::NonZeroUsize,
     panic::Location,
 };
-use futures::future::{self, Either};
+use futures::future::Either;
 use std::{hash::DefaultHasher, sync::Arc, thread};
 
 /// The number of seeded rules [`explore`] runs after the serial and parallel ones.
@@ -200,7 +200,7 @@ impl Strategy for Explorer {
             );
             Either::Left(self.strategy.spawn(len, move |_| f(strategy)))
         } else {
-            Either::Right(future::ready(f(strategy)))
+            Either::Right(Sequential.spawn(len, move |_| f(strategy)))
         }
     }
 
@@ -451,7 +451,7 @@ impl Strategy for Explorer {
 /// planning parallelism. Code generic over [`Strategy`] must return the same output from every
 /// run, since the [`Strategy`] contract allows each of these shapes at any call.
 ///
-/// When `f` panics, the run's rule is printed on stderr before the panic propagates. To reproduce
+/// When `f` unwinds, the run's rule is printed on stderr before the panic propagates. To reproduce
 /// a seeded run, use [`Explorer::seeded`] with its seed on a strategy planning [`TASKS`] tasks.
 ///
 /// Each call builds that strategy and drops it on return. The pool outlives the call only while

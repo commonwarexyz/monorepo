@@ -1,17 +1,14 @@
-//! Package up unwind recovery. Note that if you are in some sensitive
-//! place, you can use the `AbortIfPanic` helper to protect against
-//! accidental panics in the scheduler code itself.
+//! Scoped jobs propagate panics after the borrowing work has finished.
+//! Detached jobs have no waiting scope, so an escaping panic aborts.
 
 use std::{
     any::Any,
+    mem,
     panic::{self, AssertUnwindSafe},
     thread,
 };
 
-/// Executes `f` and captures any panic, translating that panic into a
-/// `Err` result. The assumption is that any panic will be propagated
-/// later with `resume_unwinding`, and hence `f` can be treated as
-/// exception safe.
+/// Save the panic for the thread waiting for this scoped job.
 pub(super) fn halt_unwinding<F, R>(func: F) -> thread::Result<R>
 where
     F: FnOnce() -> R,
@@ -23,11 +20,20 @@ pub(super) fn resume_unwinding(payload: Box<dyn Any + Send>) -> ! {
     panic::resume_unwind(payload)
 }
 
+/// Run one independent job. An outer catch must never see its panic, even
+/// when a worker runs this job on the stack of another job.
+#[inline]
+pub(crate) fn run_job<T>(job: impl FnOnce() -> T) -> T {
+    let guard = AbortIfPanic;
+    let result = job();
+    mem::forget(guard);
+    result
+}
+
 pub(super) struct AbortIfPanic;
 
 impl Drop for AbortIfPanic {
     fn drop(&mut self) {
-        eprintln!("commonware_parallel scheduler: detected unexpected panic; aborting");
-        ::std::process::abort();
+        std::process::abort();
     }
 }

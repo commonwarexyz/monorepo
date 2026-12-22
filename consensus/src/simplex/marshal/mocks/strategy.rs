@@ -54,7 +54,7 @@ impl GatedStrategy {
 }
 
 impl Strategy for GatedStrategy {
-    fn spawn<F, T>(&self, _len: usize, f: F) -> impl Future<Output = T> + Send + 'static + use<F, T>
+    fn spawn<F, T>(&self, len: usize, f: F) -> impl Future<Output = T> + Send + 'static + use<F, T>
     where
         F: FnOnce(Self) -> T + Send + 'static,
         T: Send + 'static,
@@ -70,7 +70,7 @@ impl Strategy for GatedStrategy {
                     pending.started.send_lossy(());
                     pending.release.await.expect("job release dropped");
                 }
-                let result = f(strategy);
+                let result = Sequential.spawn(len, move |_| f(strategy)).await;
                 result_tx.send_lossy(result);
             });
         async move { result_rx.await.expect("job result dropped") }

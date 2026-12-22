@@ -104,7 +104,7 @@ where
     let job = ArcJob::new({
         let registry = Arc::clone(registry);
         move || {
-            registry.catch_unwind(|| BroadcastContext::with(&op));
+            BroadcastContext::with(&op);
             registry.terminate(); // (*) permit registry to terminate now
         }
     });

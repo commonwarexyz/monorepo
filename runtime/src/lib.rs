@@ -48,8 +48,10 @@
 //!
 //! These guarantees apply where Commonware calls the task or job. They exclude raw
 //! `tokio::spawn` tasks, independent executors, and values already delivered to callers.
-//! An offloaded [strategy](Strategizer::strategy) job returns an unwinding panic to its
-//! awaiting caller. Dropping the result future can discard that panic.
+//!
+//! A panic escaping a [strategy job](commonware_parallel::Strategy::spawn) aborts
+//! the process even in a deterministic test. This applies whether the job runs
+//! inline or on a pool worker and even if the caller dropped the result future.
 //!
 //! Custom wakers and destructors must not panic. For example, Tokio can invoke a timer
 //! waker on its own driver, outside a Commonware task. An unwind there can be contained

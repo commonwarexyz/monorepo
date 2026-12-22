@@ -614,7 +614,7 @@ impl GatedStrategy {
 }
 
 impl Strategy for GatedStrategy {
-    fn spawn<F, T>(&self, _len: usize, f: F) -> impl Future<Output = T> + Send + 'static + use<F, T>
+    fn spawn<F, T>(&self, len: usize, f: F) -> impl Future<Output = T> + Send + 'static + use<F, T>
     where
         F: FnOnce(Self) -> T + Send + 'static,
         T: Send + 'static,
@@ -625,7 +625,7 @@ impl Strategy for GatedStrategy {
             if let Some(gate) = gate {
                 gate.await;
             }
-            f(strategy)
+            Sequential.spawn(len, move |_| f(strategy)).await
         }
     }
 
