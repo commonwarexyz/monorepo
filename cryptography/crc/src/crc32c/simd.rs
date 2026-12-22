@@ -63,11 +63,15 @@ impl<S: Simd, F: FnOnce() -> u32, D: AsRef<[u8]>> Operation<S> for Update<F, D> 
             return short(simd, crc, data);
         }
 
-        // Whole KiB groups share one final reduction. For pages up to 4 KiB,
-        // the last vector can be short by up to 63 bytes.
-        if (1024..=16384).contains(&data.len()) {
+        if data.len() >= 1024 {
+            if data.len() > 65536 {
+                return X86::long(simd, crc, data);
+            }
+
+            // Through 16 KiB, whole KiB groups share one final reduction. Through 4 KiB,
+            // the last vector can also be short by up to 63 bytes.
             let (groups, tail) = data.as_chunks::<1024>();
-            if tail.is_empty() {
+            if tail.is_empty() && data.len() <= 16384 {
                 return X86::pages(simd, crc, groups, &[]);
             }
             if data.len() <= 4096 && tail.len() > 1024 - 64 {
@@ -173,11 +177,11 @@ const fn rewind<const N: usize>(mut crc: u32, skip: usize) -> [u32; N] {
     table
 }
 
-// The last CRC instruction or vector fold advances each stream by `reduction` bytes.
-// The multiplier accounts for the rest.
+// The last CRC instruction advances each stream by `reduction` bytes. The multiplier
+// accounts for the rest.
 //
-//     bytes after stream i = (row + 1) * stride
-//                          = shift + reduction
+//     distance for stream i = (row + 1) * stride
+//                           = shift + reduction
 const fn shifts<const N: usize, const ROWS: usize>(
     chunk: usize,
     block: usize,
@@ -209,6 +213,13 @@ fn splat<S: ClMul>(simd: S, [lo, hi]: [u64; 2]) -> S::U64 {
     simd.u64_load(&[lo, hi, lo, hi, lo, hi, lo, hi])
 }
 
+// Put each word at the start of its own 128-bit block.
+#[inline(always)]
+fn spread<S: ClMul>(simd: S, words: [u32; 4]) -> S::U64 {
+    let [a, b, c, d] = words.map(u64::from);
+    simd.u64_load(&[a, 0, b, 0, c, 0, d, 0])
+}
+
 #[inline(always)]
 fn fold<S: ClMul>(simd: S, a: S::U64, k: S::U64, b: S::U64) -> S::U64 {
     let lo = simd.u64_clmul::<0, 0>(a, k);
@@ -222,14 +233,42 @@ type X86 = Layout<64, 4, 4>;
 type Arm = Layout<16, 2, 8>;
 
 impl X86 {
+    // Hardware prefetch matters when a long input is not cached. It follows KiB groups,
+    // which read almost in address order, better than the streams in `update`, which are
+    // several KiB apart. Below the cutoff, starting several distant misses at once can
+    // matter more.
+    //
+    // Stay out of line so short calls do not pay for this copy of the page loop. `execute`
+    // enables the target features again inside the outlined function.
+    #[inline(never)]
+    fn long<S: X86V4C>(simd: S, crc: u32, data: &[u8]) -> u32 {
+        simd.execute(
+            #[inline(always)]
+            |simd: S| {
+                // Align the vector loads, then leave the last partial KiB to `update`.
+                let pad = data.as_ptr().addr().wrapping_neg() & 63;
+                let (head, rest) = data.split_at(pad);
+                let (groups, tail) = rest.as_chunks::<1024>();
+                let crc = Self::pages(simd, words(simd, crc, head), groups, &[]);
+                Self::update(simd, crc, tail)
+            },
+        )
+    }
+
     // Keep reads within one KiB while folding each column across groups.
     //
     //      4 x 128 bytes          4 x 64 bytes      4 x 64 bytes
     //     [ A ][ B ][ C ][ D ]  [ V0 V1 V2 V3 ]   [ V4 V5 V6 V7 ]
     #[inline(always)]
     fn pages<S: X86V4C>(simd: S, mut crc: u32, groups: &[[u8; 1024]], tail: &[u8]) -> u32 {
-        // The four CRCs enter at the start of V7, 64 bytes from the end of the group.
-        const K: [u32; 4] = shifts::<4, 1>(128, 512, 64)[0];
+        // CRC i enters at 128-bit block i of V7. Streams end 128 bytes apart and blocks start
+        // 16 bytes apart. The last block starts 16 bytes from the end of the group.
+        //
+        //     stream              A    B    C    D
+        //     bytes after it    896  768  640  512
+        //     block to the end   64   48   32   16
+        //     shift             832  720  608  496
+        const K: [u32; 4] = shifts::<4, 1>(128 - 16, 512 - 16, 0)[0];
 
         // The next group's first row follows 512 bytes of CRC streams.
         const BETWEEN_GROUPS: [u64; 2] = factors(512 + X86::ROW);
@@ -265,12 +304,9 @@ impl X86 {
             }
 
             // Merge the four streams into V7 so later folds advance their CRCs too.
-            let mut carry = 0;
-            for i in 0..4 {
-                carry ^= simd.clmul_u32(sums[i], K[i]);
-            }
-            let contribution = simd.u64_insert::<0>(simd.u64_splat(0), carry);
-            lanes[3] = simd.u64_xor(lanes[3], contribution);
+            // Each CRC gets its own 128-bit block, so one multiply shifts all four.
+            let carry = simd.u64_clmul::<0, 0>(spread(simd, sums), spread(simd, K));
+            lanes[3] = simd.u64_xor(lanes[3], carry);
         }
 
         // A masked load appends zeros. Shift back by the padding plus the eight bytes
@@ -678,7 +714,7 @@ mod tests {
 
     #[test]
     fn folding_boundaries() {
-        // A second group needs four stripes on x86 and two on Arm.
+        // The longest input below is a full group plus four x86 stripes.
         const LEN: usize = (MAX_STRIPES + 4) * X86::STRIPE;
 
         // Align the buffer so both backends start their first group at byte zero.
@@ -693,7 +729,8 @@ mod tests {
                 check(0, &aligned[..len + 7]);
             }
 
-            // Check when groups start and how a full group seeds the remaining bytes.
+            // Check when groups start and how a full Arm group seeds the remaining bytes. An x86
+            // input of that length takes the page loop.
             for len in [
                 row,
                 2 * stripe - 1,
@@ -715,6 +752,16 @@ mod tests {
         for count in 1..=17 {
             let len = count * 1024;
             check(0x1234_abcd, &aligned[1..1 + len]);
+        }
+
+        // Past 64 KiB, the page loop starts after the unaligned prefix. The lengths cover both
+        // sides of that cutoff, then tails that are empty, partial, or longer than a row.
+        for offset in [0, 1, 63] {
+            for len in [
+                65535, 65536, 65537, 66559, 66560, 66561, 66623, 66624, 66815, 66816, 66880, 67584,
+            ] {
+                check(0x1234_abcd, &aligned[offset..offset + len]);
+            }
         }
 
         // Cover every amount of leading padding with both kinds of seed.
