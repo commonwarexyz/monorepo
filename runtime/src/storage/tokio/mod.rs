@@ -1622,7 +1622,8 @@ mod tests {
 
         // The returned descriptor still reads the contents of a file with no name.
         fs::write(&path, b"contents").unwrap();
-        let mut file = crate::storage::unlink(&path).unwrap().unwrap();
+        let (mut file, len) = crate::storage::unlink(&path).unwrap().unwrap();
+        assert_eq!(len, 8);
         assert!(!path.exists());
         let mut contents = Vec::new();
         file.read_to_end(&mut contents).unwrap();

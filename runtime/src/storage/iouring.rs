@@ -111,12 +111,19 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
 
 pub(crate) mod open;
 mod pool;
+
+/// Small files usually take less time to close than to hand to another
+/// worker. Use the length already observed when checking the link count.
+const MIN_HANDOFF_BYTES: u64 = 1024 * 1024;
 
 /// Configuration for a [Storage].
 #[derive(Clone, Debug)]
@@ -141,6 +148,8 @@ pub struct Config {
 /// A batch reserves every partition it names before returning its [Removal].
 /// No worker waits for a turn. Shutdown can abandon a pending dependency
 /// with [Error::Closed], but drains batches waiting only for their turns.
+/// Long batches can overlap large file closes with later directory syncs.
+/// Each batch retains at most 16 unlinked files across all its workers.
 ///
 /// A removal that keeps a file open across unlink releases its turn and reports the durable result
 /// before closing that file. The same worker performs the close, outside the limit on queued
@@ -345,12 +354,7 @@ impl Storage {
             // The pool runs this job once every partition belongs to the batch.
             reservation.submit(move |reservation| {
                 let mut unlinked = Unlinked::default();
-                let outcome = unlinked.remove_many(
-                    storage.pool.as_ref(),
-                    &storage.pending,
-                    &storage.storage_directory,
-                    &removals,
-                );
+                let outcome = storage.remove_batch(&mut unlinked, &removals);
 
                 // Retained files cannot release descriptors until the batch
                 // is done with all of its own directory opens.
@@ -381,6 +385,44 @@ impl Storage {
         }
 
         (result, None)
+    }
+
+    /// Remove blobs in order. In long batches, overlap large file
+    /// closes with subsequent directory syncs.
+    fn remove_batch(
+        &self,
+        unlinked: &mut Unlinked,
+        removals: &[(String, Vec<u8>)],
+    ) -> Result<(), Error> {
+        let pool = self.pool.as_ref();
+
+        // A batch just above the limit has little work to overlap with a
+        // close. Keep it on one worker until there are two full windows.
+        if removals.len() < 2 * Unlinked::LIMIT {
+            return unlinked.remove_many(pool, &self.pending, &self.storage_directory, removals);
+        }
+
+        // Only this worker hands off files. Other workers can only reduce
+        // the count, so the value read before each open is an upper bound.
+        let outstanding = Arc::new(AtomicUsize::new(0));
+        for (index, (partition, name)) in removals.iter().enumerate() {
+            unlinked.make_room(outstanding.load(Ordering::Relaxed));
+            unlinked.remove(
+                pool,
+                &self.pending,
+                &self.storage_directory,
+                partition,
+                name,
+            )?;
+
+            if index + 1 < removals.len() {
+                unlinked.handoff(MIN_HANDOFF_BYTES, |file| {
+                    pool.try_close_unlinked(file, &self.hold, &outstanding)
+                });
+            }
+        }
+
+        Ok(())
     }
 
     /// Remove a blob or a partition and make the removal durable. The caller holds the
@@ -2615,6 +2657,141 @@ mod tests {
         assert!(matches!(second.peek(), Some(Ok(()))));
         assert!(!partition.join(hex(b"b")).exists());
         assert!(!partition.join(hex(b"c")).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// With one worker a batch must finish even when no close can run.
+    /// Only queued closes can keep the directory locked after the job exits.
+    #[rstest::rstest]
+    #[case::small(40, false)]
+    #[case::large(0, false)]
+    #[case::mixed(Unlinked::LIMIT, false)]
+    #[case::partial(0, true)]
+    fn test_batch_handoff_with_one_worker(#[case] first_large: usize, #[case] fail: bool) {
+        let (storage, dir) = single_threaded_storage();
+        let pool = storage.pool.clone();
+        let partition = dir.join("p");
+        fs::create_dir(&partition).unwrap();
+        let paths: Vec<_> = (0..40u8).map(|i| partition.join(hex(&[i]))).collect();
+        for (i, path) in paths.iter().enumerate() {
+            let size = if i < first_large {
+                4096
+            } else {
+                MIN_HANDOFF_BYTES
+            };
+            File::create(path).unwrap().set_len(size).unwrap();
+        }
+        let contender = File::options().write(true).open(dir.join(".hold")).unwrap();
+
+        // Queue the batch and a foreground job while the worker is
+        // paused. Seal the pool before the batch starts handing off files.
+        let resume = futures::executor::block_on(pool.pause());
+        let mut items: Vec<_> = (0..40u8).map(|i| ("p".to_owned(), vec![i])).collect();
+        if fail {
+            items.insert(25, ("p".to_owned(), b"missing".to_vec()));
+        }
+        let (batch, wait) = storage.dispatch_removals(items, None);
+        assert!(wait.is_none());
+        drop(storage);
+
+        let (send, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        pool.submit(move || {
+            send.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        })
+        .unwrap();
+        let stopping = pool.clone();
+        let stopped = thread::spawn(move || stopping.shutdown());
+        pool.wait_for_shutdown();
+        resume.send(()).unwrap();
+
+        // The queues alternate. At most one deferred close has run
+        // before the foreground job. Overflow closed inside the batch.
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        if fail {
+            assert!(matches!(batch.peek(), Some(Err(Error::BlobMissing(_, _)))));
+            assert!(!paths[24].exists());
+            assert!(paths[25].exists());
+        } else {
+            assert!(matches!(batch.peek(), Some(Ok(()))));
+        }
+
+        let held: Vec<_> = paths.iter().map(|p| removed_descriptors(p)).collect();
+        assert!(held.iter().sum::<usize>() <= Unlinked::LIMIT);
+        if first_large < paths.len() {
+            assert!(held[..first_large].iter().all(|&n| n == 0));
+            assert_eq!(held[first_large + 1], 1);
+            assert_eq!(held[first_large + 20], 0);
+            assert!(matches!(
+                contender.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+        } else {
+            assert_eq!(held.iter().sum::<usize>(), 0);
+        }
+
+        release.send(()).unwrap();
+        stopped.join().unwrap();
+        assert!(paths.iter().all(|p| removed_descriptors(p) == 0));
+        contender.try_lock().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Both a large last file and a full close queue leave the usual
+    /// tail of descriptors with the worker until after it reports success.
+    #[rstest::rstest]
+    #[case::large_last(false)]
+    #[case::full_queue(true)]
+    fn test_batch_retains_files_without_overlap(#[case] full: bool) {
+        let (storage, dir) = test_storage(NZU32!(2));
+        let partition = dir.join("p");
+        fs::create_dir(&partition).unwrap();
+        let items: Vec<_> = (0..40u8).map(|i| ("p".to_owned(), vec![i])).collect();
+        let paths: Vec<_> = items
+            .iter()
+            .map(|(_, name)| partition.join(hex(name)))
+            .collect();
+        for (i, path) in paths.iter().enumerate() {
+            let size = if full || i + 1 == paths.len() {
+                MIN_HANDOFF_BYTES
+            } else {
+                4096
+            };
+            File::create(path).unwrap().set_len(size).unwrap();
+        }
+
+        // Occupy the only background slot while the other worker runs
+        // the batch. No deferred file can disappear during the checks.
+        let (entered, release) = storage.pool.pause_close();
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        if full {
+            // Register all the opens before dropping any of them so that
+            // no later open can pick up an earlier close.
+            for _ in 0..Unlinked::LIMIT {
+                assert!(storage.pool.opened().is_none());
+            }
+            for _ in 0..Unlinked::LIMIT {
+                storage.pool.close(Files::new(
+                    File::open("/dev/null").unwrap(),
+                    storage.hold.clone(),
+                ));
+            }
+        }
+
+        let (closing, finish) = storage.pending.pause_close();
+        let (batch, wait) = storage.dispatch_removals(items, None);
+        assert!(wait.is_none());
+        futures::executor::block_on(closing).unwrap();
+        assert!(matches!(batch.peek(), Some(Ok(()))));
+        let first = paths.len() - Unlinked::LIMIT;
+        for (index, path) in paths.iter().enumerate() {
+            assert_eq!(removed_descriptors(path), usize::from(index >= first));
+        }
+
+        finish.send(()).unwrap();
+        release.send(()).unwrap();
+        storage.shutdown();
         fs::remove_dir_all(dir).unwrap();
     }
 

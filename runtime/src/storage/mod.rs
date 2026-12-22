@@ -127,7 +127,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         })
     }
 
-    /// Unlink the file at `path`, returning it open when the unlink left it with no name.
+    /// Unlink the file at `path`, returning the open file and its length when the unlink
+    /// left it with no name. The length is a hint for scheduling reclamation.
     ///
     /// A file system frees an unlinked file's blocks once nothing holds the file open, which can
     /// take time that grows with the file's size. Holding the file open across the unlink defers
@@ -142,7 +143,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     /// hard link or on a file system that unlinks an open file by renaming it. That file is
     /// closed before returning, so a renamed entry leaves the directory ahead of the caller's
     /// directory sync.
-    pub(crate) fn unlink(path: &Path) -> io::Result<Option<File>> {
+    pub(crate) fn unlink(path: &Path) -> io::Result<Option<(File, u64)>> {
         // A read-only open of a FIFO would otherwise wait for a writer.
         let file = OpenOptions::new()
             .read(true)
@@ -150,7 +151,10 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             .open(path)
             .ok();
         fs::remove_file(path)?;
-        Ok(file.filter(|file| file.metadata().is_ok_and(|metadata| metadata.nlink() == 0)))
+        Ok(file.and_then(|file| {
+            let metadata = file.metadata().ok()?;
+            (metadata.nlink() == 0).then_some((file, metadata.len()))
+        }))
     }
 
     /// Reads a blob's leading bytes and resolves its header (see [header::resolve]).

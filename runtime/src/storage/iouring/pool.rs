@@ -18,7 +18,7 @@
 //! worker stays to close them. Workers own only the [`Queue`], so they
 //! cannot keep the [`Pool`] alive while waiting for work.
 
-use super::{Unlinked, open::Files};
+use super::{Hold, Unlinked, open::Files};
 use crate::{
     Error,
     iouring::slab::{Id, Slab},
@@ -29,18 +29,26 @@ use commonware_utils::{
     sync::{Condvar, Mutex, MutexGuard},
 };
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
+    fs::File,
     io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 /// Maximum number of workers taking closes from the background queue.
 const CLOSE_LIMIT: usize = 2;
+
+/// A long batch keeps one file for descriptor pressure and opens the
+/// next one. Share the remaining slots across all batch close jobs.
+const BATCH_CLOSE_LIMIT: usize = Unlinked::LIMIT - 2;
 
 /// A synchronous filesystem operation submitted to the pool.
 type Job = Box<dyn FnOnce() + Send>;
@@ -49,7 +57,23 @@ type Job = Box<dyn FnOnce() + Send>;
 /// against the close limit.
 enum Work {
     Job(Job),
-    Close(Files),
+    Close(Close),
+}
+
+/// A batch returns its descriptor credit only after the files and their
+/// directory hold have dropped. Ordinary blob closes have no credit.
+struct Close {
+    files: Files,
+    credit: Option<BatchCredit>,
+}
+
+/// One file handed off by a batch and still counted against its limit.
+struct BatchCredit(Arc<AtomicUsize>);
+
+impl Drop for BatchCredit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Schedules filesystem jobs and file closes for one storage instance.
@@ -110,8 +134,8 @@ impl Drop for ReclaimGuard {
 struct State {
     /// Foreground jobs in the order they became runnable.
     jobs: VecDeque<Job>,
-    /// Deferred closes. Background workers take the oldest, helpers the newest.
-    closes: VecDeque<Files>,
+    /// Deferred closes. Background workers take the oldest, helpers the newest eligible file.
+    closes: VecDeque<Close>,
     /// Background closes counting against [`Queue::close_limit`].
     closing: usize,
     /// Foreground closes tracked by [`ReclaimGuard`], outside the background limit.
@@ -473,8 +497,13 @@ impl Pool {
             return None;
         }
 
-        // Leave the oldest closes to the background workers.
-        let files = state.closes.pop_back()?;
+        // Leave batch files to the background workers unless a descriptor
+        // allocation actually fails.
+        let index = state
+            .closes
+            .iter()
+            .rposition(|close| close.credit.is_none())?;
+        let files = state.closes.remove(index)?.files;
         Some(Reclaim::new(files, &self.0, &mut state))
     }
 
@@ -515,13 +544,41 @@ impl Pool {
     pub(super) fn close(&self, files: Files) {
         let mut state = self.0.state.lock();
         state.files -= 1;
-        state.closes.push_back(files);
+        self.0.push_close(
+            state,
+            Close {
+                files,
+                credit: None,
+            },
+        );
+    }
 
-        // One pickup starts the chain for the whole burst. Each worker
-        // checks for more work before it enters a blocking call.
-        if state.closing < self.0.close_limit && state.closes.len() == 1 {
-            Queue::wake_one(state);
+    /// Overlap reclamation with later unlinks in an admitted batch. The
+    /// file never counted as an open blob. Its close can arrive after
+    /// admission stops, while shutdown is still draining the batch.
+    pub(super) fn try_close_unlinked(
+        &self,
+        file: File,
+        hold: &Arc<Hold>,
+        outstanding: &Arc<AtomicUsize>,
+    ) -> Result<(), File> {
+        let state = self.0.state.lock();
+
+        // Never wait for another worker. The batch may hold the only one.
+        if state.closes.len() + state.closing + state.reclaiming >= BATCH_CLOSE_LIMIT {
+            return Err(file);
         }
+
+        let outstanding = outstanding.clone();
+        outstanding.fetch_add(1, Ordering::Relaxed);
+        self.0.push_close(
+            state,
+            Close {
+                files: Files::new(file, hold.clone()),
+                credit: Some(BatchCredit(outstanding)),
+            },
+        );
+        Ok(())
     }
 
     /// Refuse new jobs and wait for accepted jobs and queued closes to finish.
@@ -596,6 +653,14 @@ impl Queue {
     fn push(mut state: MutexGuard<'_, State>, job: Job) {
         state.jobs.push_back(job);
         Self::wake_one(state);
+    }
+
+    /// A burst of closes needs a single initial pickup.
+    fn push_close(&self, mut state: MutexGuard<'_, State>, close: Close) {
+        state.closes.push_back(close);
+        if state.closing < self.close_limit && state.closes.len() == 1 {
+            Self::wake_one(state);
+        }
     }
 
     /// Wake the most recently parked worker, if any, so idle peers can retire.
@@ -738,16 +803,13 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{
-        hold::Hold,
-        iouring::{
-            retry_on_fd_exhaustion,
-            tests::{create_test_directory, create_test_storage},
-        },
+    use crate::storage::iouring::{
+        retry_on_fd_exhaustion,
+        tests::{create_test_directory, create_test_storage},
     };
     use commonware_formatting::hex;
     use std::{
-        fs::{self, File},
+        fs,
         sync::{Weak, mpsc},
     };
 
@@ -1185,6 +1247,82 @@ mod tests {
         pool.shutdown();
     }
 
+    /// Running closes count against the handoff limit. A foreground
+    /// open takes a batch close only after a descriptor allocation fails.
+    #[test]
+    fn test_batch_close_budget() {
+        // Keep the only background close slot busy. Queue a handle behind
+        // it, then fill the remaining slots with files from a batch.
+        let pool = Pool::start(2, TIMEOUT);
+        let (started, release) = pool.pause_close();
+        started.recv_timeout(TIMEOUT).unwrap();
+        let (handle, closed) = test_files();
+        assert!(pool.opened().is_none());
+        pool.close(handle);
+
+        let directory = create_test_directory();
+        let hold = Hold::acquire(&directory).unwrap();
+        let outstanding = Arc::new(AtomicUsize::new(0));
+        let offer =
+            || pool.try_close_unlinked(File::open("/dev/null").unwrap(), &hold, &outstanding);
+        for _ in 2..BATCH_CLOSE_LIMIT {
+            offer().unwrap();
+        }
+
+        // Overflow stays with the batch. An open can retire the queued
+        // handle, freeing a slot, but it must leave batch files alone.
+        let retained = offer().unwrap_err();
+        drop(pool.opened().unwrap());
+        assert!(closed.upgrade().is_none());
+        pool.try_close_unlinked(retained, &hold, &outstanding)
+            .unwrap();
+        assert!(pool.opened().is_none());
+
+        // Descriptor exhaustion can reclaim a batch file. The retry must
+        // observe its credit returned before it opens another descriptor.
+        let full = BATCH_CLOSE_LIMIT - 1;
+        assert_eq!(outstanding.load(Ordering::Relaxed), full);
+        let mut first = true;
+        retry_on_fd_exhaustion(&pool, || {
+            if mem::take(&mut first) {
+                return Err(io::Error::from_raw_os_error(libc::EMFILE).into());
+            }
+            assert_eq!(outstanding.load(Ordering::Relaxed), full - 1);
+            Ok(())
+        })
+        .unwrap();
+
+        // Pause the newest file while a foreground worker closes it.
+        // Its slot stays occupied even after it leaves the queue.
+        offer().unwrap();
+        let (entered, finish) = pool
+            .0
+            .state
+            .lock()
+            .closes
+            .back_mut()
+            .unwrap()
+            .files
+            .pause_close();
+        let worker = pool.clone();
+        let closing = thread::spawn(move || worker.close_one());
+        entered.recv_timeout(TIMEOUT).unwrap();
+        let rejected = offer();
+        finish.send(()).unwrap();
+        closing.join().unwrap();
+        assert!(rejected.is_err());
+        offer().unwrap();
+
+        // Retire the two opens and drain the batch.
+        pool.close(test_files().0);
+        pool.close(test_files().0);
+        release.send(()).unwrap();
+        pool.shutdown();
+        assert_eq!(outstanding.load(Ordering::Relaxed), 0);
+        drop(hold);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     /// Under continuous demand each queue gets a turn. Once the close
     /// limit is reached only foreground jobs can start.
     #[test]
@@ -1193,7 +1331,10 @@ mod tests {
         let mut state = State::default();
         for _ in 0..3 {
             state.jobs.push_back(Box::new(|| {}));
-            state.closes.push_back(test_files().0);
+            state.closes.push_back(Close {
+                files: test_files().0,
+                credit: None,
+            });
         }
 
         for expected in [false, true, false, true, false] {

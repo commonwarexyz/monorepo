@@ -36,11 +36,38 @@ pub(crate) trait PartitionDirs {
 
 /// Files kept open after unlink so the worker can defer freeing their blocks.
 #[derive(Default)]
-pub(crate) struct Unlinked(VecDeque<File>);
+pub(crate) struct Unlinked(VecDeque<(File, u64)>);
 
 impl Unlinked {
     /// Maximum number of descriptors retained by one removal job.
-    const LIMIT: usize = 16;
+    pub(super) const LIMIT: usize = 16;
+
+    /// Files being closed by other workers still count towards the limit.
+    #[cfg(target_os = "linux")]
+    #[commonware_macros::stability(ALPHA)]
+    pub(super) fn make_room(&mut self, outstanding: usize) {
+        if self.0.len() + outstanding == Self::LIMIT {
+            self.0.pop_front();
+        }
+    }
+
+    /// Offer the previous file for reclamation once its successor is durable.
+    /// The newest stays available for a descriptor-pressure retry. A full
+    /// queue leaves the previous file in its original position.
+    #[cfg(target_os = "linux")]
+    #[commonware_macros::stability(ALPHA)]
+    pub(super) fn handoff(&mut self, min_len: u64, offer: impl FnOnce(File) -> Result<(), File>) {
+        let Some(index) = self.0.len().checked_sub(2) else {
+            return;
+        };
+        if self.0[index].1 < min_len {
+            return;
+        }
+        let (file, len) = self.0.remove(index).unwrap();
+        if let Err(file) = offer(file) {
+            self.0.insert(index, (file, len));
+        }
+    }
 
     /// Whether the batch holds no unlinked files.
     pub(crate) fn is_empty(&self) -> bool {
@@ -141,7 +168,7 @@ mod tests {
         let held: Vec<_> = unlinked
             .0
             .iter()
-            .map(|file| file.metadata().unwrap().ino())
+            .map(|(file, _)| file.metadata().unwrap().ino())
             .collect();
 
         assert_eq!(held, inodes[3..]);
