@@ -729,8 +729,8 @@ mod tests {
                 check(0, &aligned[..len + 7]);
             }
 
-            // Check when groups start and how a full Arm group seeds the remaining bytes. An x86
-            // input of that length takes the page loop.
+            // Check when groups start and how a full Arm group seeds the remaining bytes. A full
+            // x86 group takes the page loop.
             for len in [
                 row,
                 2 * stripe - 1,
