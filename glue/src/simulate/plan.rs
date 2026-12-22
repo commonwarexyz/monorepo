@@ -499,11 +499,19 @@ impl<D: EngineDefinition> Plan<D> {
         })
     }
 
-    /// Start the simulated network.
-    fn network(
+    /// Run the simulation. This is the main async entry point.
+    async fn run_inner(
         &self,
-        ctx: &deterministic::Context,
-    ) -> simulated::Oracle<D::Name, deterministic::Context> {
+        mut ctx: deterministic::Context,
+        start: impl AsyncFnOnce(
+            &mut Team<D>,
+            &deterministic::Context,
+            &simulated::Oracle<D::Name, deterministic::Context>,
+            Link,
+            mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
+            &BTreeSet<D::Name>,
+        ),
+    ) -> Result<PlanResult<D>, String> {
         let (network, oracle) = Network::<_, D::Name>::new(
             ctx.child("network"),
             simulated::Config {
@@ -526,16 +534,15 @@ impl<D: EngineDefinition> Plan<D> {
                 .expect("participants must be unique"),
         );
 
-        oracle
-    }
-
-    /// Run the simulation. This is the main async entry point.
-    async fn run_inner(&self, ctx: deterministic::Context) -> Result<PlanResult<D>, String> {
-        let oracle = self.network(&ctx);
+        let total = self.participants.len();
         let mut team = Team::new(self.engine.clone(), self.participants.clone());
-        let (monitor_tx, monitor_rx) = mpsc::unbounded_channel();
-        let delayed = self.delayed_participants();
+        let (monitor_tx, mut monitor_rx) = mpsc::unbounded_channel::<FinalizationUpdate<D::Name>>();
+        let (restart_tx, mut restart_rx) = mpsc::channel::<D::Name>(10);
+        let (crash_tx, mut crash_rx) = mpsc::channel::<()>(1);
+        let (schedule_tx, mut schedule_rx) = mpsc::channel::<ScheduleCmd<D::Name>>(10);
+        let scheduled_actions = Arc::new(AtomicU64::new(0));
 
+        let delayed = self.delayed_participants();
         if let Some(storage_fault) = &self.storage_fault {
             ctx.storage().set_config(storage_fault.clone());
             info!(
@@ -544,7 +551,8 @@ impl<D: EngineDefinition> Plan<D> {
                 "enabled storage fault injection"
             );
         }
-        team.start(
+        start(
+            &mut team,
             &ctx,
             &oracle,
             self.link.clone(),
@@ -552,26 +560,6 @@ impl<D: EngineDefinition> Plan<D> {
             &delayed,
         )
         .await;
-
-        self.drive(ctx, oracle, team, delayed, monitor_tx, monitor_rx)
-            .await
-    }
-
-    /// Run scheduled actions and check progress, including reports queued during startup.
-    async fn drive(
-        &self,
-        mut ctx: deterministic::Context,
-        oracle: simulated::Oracle<D::Name, deterministic::Context>,
-        mut team: Team<D>,
-        delayed: BTreeSet<D::Name>,
-        monitor_tx: mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
-        mut monitor_rx: mpsc::UnboundedReceiver<FinalizationUpdate<D::Name>>,
-    ) -> Result<PlanResult<D>, String> {
-        let total = self.participants.len();
-        let (restart_tx, mut restart_rx) = mpsc::channel::<D::Name>(10);
-        let (crash_tx, mut crash_rx) = mpsc::channel::<()>(1);
-        let (schedule_tx, mut schedule_rx) = mpsc::channel::<ScheduleCmd<D::Name>>(10);
-        let scheduled_actions = Arc::new(AtomicU64::new(0));
 
         // Spawn crash ticker for Random crashes.
         if let Some((frequency, _, _)) = self.random_crash() {
@@ -894,7 +882,7 @@ impl<D: EngineDefinition> Plan<D> {
             .with_seed(seed)
             .with_timeout(self.timeout);
         let runner = deterministic::Runner::new(cfg);
-        runner.start(|ctx| self.run_inner(ctx))
+        runner.start(|ctx| self.run_inner(ctx, Team::start))
     }
 }
 
@@ -1367,7 +1355,7 @@ mod tests {
                 .required_finalizations(1)
                 .finalization_property(property)
                 .build()
-                .run_inner(context)
+                .run_inner(context, Team::start)
                 .await
                 .expect("finite checks must complete despite continuous finalizations");
 
@@ -1559,7 +1547,7 @@ mod tests {
                 .finalization_property(property)
                 .crash(crash)
                 .build()
-                .run_inner(context)
+                .run_inner(context, Team::start)
                 .await
                 .expect("simulation must complete")
                 .crashes

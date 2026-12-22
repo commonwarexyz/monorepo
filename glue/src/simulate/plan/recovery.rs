@@ -1,6 +1,6 @@
 //! Crash validators on failed syncs while their peers keep running.
 
-use super::{EngineDefinition, Plan, PlanBuilder, Team};
+use super::{EngineDefinition, FinalizationUpdate, PlanBuilder, Team, simulated};
 use commonware_runtime::{Clock as _, Error, Spawner as _, Supervisor as _, deterministic};
 use commonware_utils::{Probability, channel::mpsc, probability};
 use std::{
@@ -20,7 +20,41 @@ impl<D: EngineDefinition> PlanBuilder<D> {
                 .with_timeout(plan.timeout);
 
             let runner = deterministic::Runner::new(config);
-            crashes += runner.orchestrate(|world| recover(plan, world, delay, rate));
+            runner.orchestrate(async |world| {
+                let ctx = world.host(Ipv4Addr::LOCALHOST.into()).context();
+                plan.run_inner(ctx, async |team, ctx, oracle, link, monitor, delayed| {
+                    Team::<D>::link(team.participants(), oracle, &link).await;
+
+                    // Leave the late joiner to the plan's round trigger.
+                    let mut hosts = Vec::new();
+                    for (index, name) in plan.participants.iter().enumerate() {
+                        if delayed.contains(name) {
+                            continue;
+                        }
+
+                        let host = world.host(Ipv6Addr::from(index as u128 + 1).into());
+                        let node = host.context();
+                        team.start_one(&node, oracle, name.clone(), monitor.clone(), false)
+                            .await;
+
+                        // Alternate between retaining and discarding unsynced writes on crash.
+                        let storage = node.storage();
+                        if index.is_multiple_of(2) {
+                            storage.set_write_faults(Some(deterministic::WriteConfig {
+                                failure_rate: probability!(0.0),
+                                retention_rate: probability!(1.0),
+                                mode: deterministic::PartialWriteMode::Prefix,
+                            }));
+                        }
+
+                        hosts.push((name.clone(), host, storage));
+                    }
+
+                    crashes += recover(ctx, team, oracle, monitor, hosts, delay, rate).await;
+                })
+                .await
+                .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+            });
         }
 
         assert!(crashes > 0, "no validator hit a sync fault");
@@ -28,43 +62,14 @@ impl<D: EngineDefinition> PlanBuilder<D> {
 }
 
 async fn recover<D: EngineDefinition>(
-    plan: Plan<D>,
-    world: deterministic::World,
+    ctx: &deterministic::Context,
+    team: &mut Team<D>,
+    oracle: &simulated::Oracle<D::Name, deterministic::Context>,
+    monitor: mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
+    hosts: Vec<(D::Name, deterministic::Host, deterministic::storage::Oracle)>,
     delay: Duration,
     rate: Probability,
 ) -> usize {
-    let ctx = world.host(Ipv4Addr::LOCALHOST.into()).context();
-    let oracle = plan.network(&ctx);
-    let mut team = Team::new(plan.engine.clone(), plan.participants.clone());
-    Team::<D>::link(&plan.participants, &oracle, &plan.link).await;
-    let (monitor_tx, monitor_rx) = mpsc::unbounded_channel();
-    let delayed = plan.delayed_participants();
-
-    // Exclude the late joiner from restarts so it still waits for its configured round.
-    let mut hosts = Vec::new();
-    for (index, name) in plan.participants.iter().enumerate() {
-        if delayed.contains(name) {
-            continue;
-        }
-
-        let host = world.host(Ipv6Addr::from(index as u128 + 1).into());
-        let node = host.context();
-        team.start_one(&node, &oracle, name.clone(), monitor_tx.clone(), false)
-            .await;
-
-        // Alternate between retaining and discarding unsynced writes on crash.
-        let storage = node.storage();
-        if index.is_multiple_of(2) {
-            storage.set_write_faults(Some(deterministic::WriteConfig {
-                failure_rate: probability!(0.0),
-                retention_rate: probability!(1.0),
-                mode: deterministic::PartialWriteMode::Prefix,
-            }));
-        }
-
-        hosts.push((name.clone(), host, storage));
-    }
-
     let start = ctx.current();
     ctx.sleep_until(start + delay).await;
 
@@ -103,15 +108,11 @@ async fn recover<D: EngineDefinition>(
         node.storage()
             .set_config(deterministic::FaultConfig::default());
 
-        team.restart(&node, &oracle, name, monitor_tx.clone(), false)
+        team.restart(&node, oracle, name, monitor.clone(), false)
             .await;
 
         next += Duration::from_millis(250);
     }
 
-    // Check the queued reports too, so a restart cannot hide conflicting finalizations.
-    plan.drive(ctx, oracle, team, delayed, monitor_tx, monitor_rx)
-        .await
-        .unwrap_or_else(|error| panic!("seed {}: {error}", plan.seed));
     crashes
 }
