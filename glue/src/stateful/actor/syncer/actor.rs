@@ -510,18 +510,48 @@ mod tests {
         });
     }
 
+    /// Drives `lookup` while every request it sends the marshal actor waits in overflow with a
+    /// queued prune at `height`.
+    ///
+    /// ```text
+    ///   one poll    fill mailbox --> poll lookup --> prune(height)
+    ///   mailbox     [full]
+    ///   overflow                     [request]       drops lookups by height below the prune
+    /// ```
+    async fn with_queued_prune<T>(
+        fixture: &MarshalFixture,
+        height: Height,
+        lookup: impl Future<Output = T>,
+    ) -> T {
+        let mut lookup = std::pin::pin!(lookup);
+        std::future::poll_fn(|cx| {
+            let mut requests: Vec<_> = (0..fixtures::MARSHAL_MAILBOX_SIZE.get())
+                .map(|_| Box::pin(fixture.mailbox.get_processed()))
+                .collect();
+            for request in &mut requests {
+                assert!(request.as_mut().poll(cx).is_pending());
+            }
+            let result = lookup.as_mut().poll(cx);
+            fixture.mailbox.prune(height);
+            result
+        })
+        .await
+    }
+
     /// Resuming state sync after a floor install resolves to the retained floor block only when
-    /// it is the selected finalization.
+    /// it is the selected finalization. A queued prune that marshal ignores must not change that.
     #[rstest::rstest]
-    #[case::selected_successor_within_section(3, 3, Some(3))]
-    #[case::selected_successor_at_section_boundary(4, 4, Some(4))]
-    #[case::selected_predecessor(4, 3, Some(3))]
-    #[case::selected_older(4, 2, Some(3))]
-    #[case::interrupted(3, 3, None)]
+    #[case::selected_successor_within_section(3, 3, Some(3), false)]
+    #[case::selected_successor_at_section_boundary(4, 4, Some(4), false)]
+    #[case::selected_predecessor(4, 3, Some(3), false)]
+    #[case::selected_older(4, 2, Some(3), false)]
+    #[case::interrupted(3, 3, None, false)]
+    #[case::ignored_prune(3, 3, Some(3), true)]
     fn resolve_selects_only_matching_retained_successor(
         #[case] height: u64,
         #[case] selected_height: u64,
         #[case] expected_height: Option<u64>,
+        #[case] ignored_prune: bool,
     ) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let mut signing = context.child("signing");
@@ -584,23 +614,6 @@ mod tests {
             );
             second.abort().await;
 
-            // Restart again and confirm F-1, its finalization, and F are all retained.
-            let third = fixtures::prunable_marshal_fixture(
-                context.child("third"),
-                "retained-floor-anchor",
-                fixture.schemes[0].clone(),
-                None,
-                Some(installed.clone()),
-                NZUsize!(1),
-                false,
-            )
-            .await;
-            assert_eq!(third.floor.processed(), Some(Processed::Block(predecessor)));
-            assert_eq!(third.floor.cutoff(), Cutoff::Round(installed.round()));
-            assert!(third.mailbox.get_block(predecessor).await.is_some());
-            assert!(third.mailbox.get_finalization(predecessor).await.is_some());
-            assert!(third.mailbox.get_block(block.height()).await.is_some());
-
             // A selection at F is read back from persisted metadata, as a resumed sync reads it.
             let selected_block = &blocks[selected_height as usize];
             let selected =
@@ -629,20 +642,59 @@ mod tests {
                 selected
             };
 
-            // Lose contact between the two lookups. A missing reply cannot
-            // establish that the selected floor was already processed.
+            // Restart again and confirm F-1, its finalization, and F are all retained.
+            let third = fixtures::prunable_marshal_fixture(
+                context.child("third"),
+                "retained-floor-anchor",
+                fixture.schemes[0].clone(),
+                None,
+                Some(installed.clone()),
+                NZUsize!(1),
+                false,
+            )
+            .await;
+            assert_eq!(third.floor.processed(), Some(Processed::Block(predecessor)));
+            assert_eq!(third.floor.cutoff(), Cutoff::Round(installed.round()));
+            if ignored_prune {
+                // Resolve before marshal finishes startup, so nothing is answered before
+                // the prune is queued. The prune is above F-1, so the actor ignores it.
+                let result = with_queued_prune(
+                    &third,
+                    Height::new(height + 1),
+                    resolve(&third.mailbox, third.floor, &selected),
+                )
+                .await;
+
+                // Marshal is still running and still holds F.
+                assert_eq!(
+                    third.mailbox.get_processed().await,
+                    Some(Processed::Block(predecessor))
+                );
+                assert!(third.mailbox.get_block(block.height()).await.is_some());
+
+                // Falling back to F-1 would start sync below the selected floor.
+                let resolved = result.expect("a queued prune must not interrupt resolution");
+                assert_eq!(
+                    Anchor::from_block(&resolved),
+                    Anchor::from_block(&digested(block.clone())),
+                );
+                third.abort().await;
+                return;
+            }
+            assert!(third.mailbox.get_block(predecessor).await.is_some());
+            assert!(third.mailbox.get_finalization(predecessor).await.is_some());
+            assert!(third.mailbox.get_block(block.height()).await.is_some());
+
+            // Stop marshal before it answers. A missing reply cannot establish that
+            // the selected floor was already processed.
             let mailbox = third.mailbox.clone();
             let mut lookup = Box::pin(resolve(&mailbox, third.floor, &selected));
             let Some(expected_height) = expected_height else {
                 assert!(futures::poll!(&mut lookup).is_pending());
-                assert_eq!(
-                    mailbox.get_processed().await,
-                    Some(Processed::Block(predecessor))
-                );
                 third.abort().await;
                 assert!(
                     lookup.await.is_none(),
-                    "a missing successor reply must interrupt resolution"
+                    "a missing reply must interrupt resolution"
                 );
                 return;
             };
@@ -658,16 +710,19 @@ mod tests {
     }
 
     /// A live floor installed after marshal's startup snapshot can prune the snapshot's anchor or
-    /// move the processed height past the selected block. Resolution follows the live position.
+    /// move the processed height past the selected block. Resolution follows the live position, even
+    /// when a prune is queued during its lookups.
     #[rstest::rstest]
-    #[case::pruned_snapshot_anchor(2, 4, 5, 2, 4)]
-    #[case::selected_below_live_floor(4, 6, 7, 5, 6)]
+    #[case::pruned_snapshot_anchor(2, 4, 5, 2, 4, false)]
+    #[case::prune_during_lookup(2, 4, 5, 2, 4, true)]
+    #[case::selected_below_live_floor(4, 6, 7, 5, 6, false)]
     fn resolve_follows_live_floor_after_startup(
         #[case] acknowledged: u64,
         #[case] stored: u64,
         #[case] live_floor: u64,
         #[case] selected_height: u64,
         #[case] expected_height: u64,
+        #[case] queued_prune: bool,
     ) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let mut signing = context.child("signing");
@@ -766,9 +821,21 @@ mod tests {
                 context.sleep(Duration::from_millis(1)).await;
             }
 
-            let resolved = resolve(&marshal, third.floor, &finalized(selected_height))
-                .await
-                .expect("marshal must confirm the floor");
+            // The live floor pruned the block above the snapshot, so sync must start from the live
+            // anchor. A queued prune at the live position leaves marshal running.
+            let selected = finalized(selected_height);
+            let lookup = resolve(&marshal, third.floor, &selected);
+            let resolved = if queued_prune {
+                assert!(third.floor.cutoff().covers(selected.round()));
+                let successor = Height::new(acknowledged + 1);
+                assert!(marshal.get_block(successor).await.is_none());
+                let resolved = with_queued_prune(&third, Height::new(live_floor - 1), lookup).await;
+                assert_eq!(marshal.get_processed().await, live);
+                resolved
+            } else {
+                lookup.await
+            }
+            .expect("marshal must confirm the floor");
             assert_eq!(
                 Anchor::from_block(&resolved),
                 Anchor::from_block(&digested(blocks[expected_height as usize].clone())),
