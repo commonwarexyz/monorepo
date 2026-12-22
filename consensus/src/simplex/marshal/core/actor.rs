@@ -518,6 +518,32 @@ where
         )
     }
 
+    /// Let failure-injection tests check what the actor delivered before it stopped.
+    #[cfg(test)]
+    pub(crate) fn start_observed<R, Buf>(
+        self,
+        application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        buffer: Option<Buf>,
+        resolver: (handler::Receiver<V::Commitment>, R),
+    ) -> Handle<std::thread::Result<()>>
+    where
+        R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
+        Buf: Buffer<V, Name = N>,
+    {
+        let mut actor = Box::new(self);
+        spawn_cell!(
+            actor.context,
+            std::panic::AssertUnwindSafe(async move {
+                match buffer {
+                    Some(buffer) => actor.run(application, buffer, resolver).await,
+                    None => actor.run(application, NoBuffer::<N>::new(), resolver).await,
+                }
+                .unwrap_or(())
+            })
+            .catch_unwind()
+        )
+    }
+
     /// Like [`Self::start`], without a broadcast buffer.
     pub fn start_unbuffered<R>(
         self,

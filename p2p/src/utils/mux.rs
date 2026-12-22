@@ -788,8 +788,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "message too large")]
+    #[commonware_macros::should_abort(expected = "message too large")]
     fn test_sub_sender_panics_above_limit_less_prefix() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {

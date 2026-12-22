@@ -340,6 +340,9 @@ mod tests {
         handoff: Handoff<()>,
         /// Receives the voter's task handle so a test can abort it and restart the voter.
         actor_handle: Option<Arc<Mutex<Option<Handle<()>>>>>,
+        /// Observe the journal result before the production panic boundary.
+        journal_result:
+            Option<oneshot::Sender<Handle<Result<(), commonware_storage::journal::Error>>>>,
         /// Views whose verification requests reached the mock application.
         verify_requests: Option<Arc<Mutex<Vec<View>>>>,
         /// Verification response senders held by the test instead of answered.
@@ -369,6 +372,7 @@ mod tests {
                 drop_proposals: false,
                 handoff: Handoff::Wait,
                 actor_handle: None,
+                journal_result: None,
                 verify_requests: None,
                 held_verifications: None,
                 fail_verification: false,
@@ -522,15 +526,16 @@ mod tests {
             .await
             .unwrap();
 
-        let handle = voter.start(
-            batcher::Mailbox::new(batcher_sender),
-            resolver::Mailbox::new(resolver_sender),
-            vote_sender,
-            certificate_sender,
-        );
-
-        if let Some(slot) = options.actor_handle {
-            *slot.lock() = Some(handle);
+        let batcher = batcher::Mailbox::new(batcher_sender);
+        let resolver = resolver::Mailbox::new(resolver_sender);
+        if let Some(result) = options.journal_result {
+            let handle = voter.start_observed(batcher, resolver, vote_sender, certificate_sender);
+            assert!(result.send(handle).is_ok());
+        } else {
+            let handle = voter.start(batcher, resolver, vote_sender, certificate_sender);
+            if let Some(slot) = options.actor_handle {
+                *slot.lock() = Some(handle);
+            }
         }
 
         (
@@ -1107,10 +1112,10 @@ mod tests {
         restart_batched_journal(NZU64!(13));
     }
 
-    #[test_traced("WARN")]
-    #[should_panic(
+    #[commonware_macros::should_abort(
         expected = "voter journal section for view 13 is incompatible with views_per_section=14"
     )]
+    #[test_traced("WARN")]
     fn test_voter_rejects_incompatible_section_width() {
         // Views 9 and 10 still fit section zero, but view 13 must be in section one.
         restart_batched_journal(NZU64!(14));
@@ -14187,11 +14192,7 @@ mod tests {
     #[case::aborted(Err(Error::Aborted))]
     #[case::failed(Err(Error::WriteFailed))]
     fn shutdown_during_vote_sync(#[case] result: Result<(), Error>) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Hold the first view open until the voter can sign its timeout.
             let Fixture {
@@ -14203,7 +14204,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let pending = PendingSyncs::default();
-            let handle = Arc::new(Mutex::new(None));
+            let (send, handle) = oneshot::channel();
             let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
                 &DelayedSyncContext {
                     inner: context.child("voter"),
@@ -14215,12 +14216,12 @@ mod tests {
                 RoundRobin::<Sha256>::default(),
                 VoterOptions {
                     stall_proposals: true,
-                    actor_handle: Some(handle.clone()),
+                    journal_result: Some(send),
                     ..Default::default()
                 },
             )
             .await;
-            let handle = handle.lock().take().unwrap();
+            let handle = handle.await.unwrap();
             let batcher::Message::Update { current, .. } = batcher.recv().await.unwrap() else {
                 panic!("expected initial view");
             };
@@ -14235,15 +14236,18 @@ mod tests {
             sync.blocked.await.unwrap();
             let _ = context.child("stop").stop(0, None).now_or_never();
             let durable = result.is_ok();
-            let failed = matches!(result, Err(Error::WriteFailed));
+            let expected = result.as_ref().err().map(std::mem::discriminant);
             sync.release.send(result).unwrap();
 
             // Check the batcher after the voter can no longer publish.
-            if failed {
-                assert!(matches!(handle.await, Err(Error::Exited)));
-            } else {
-                handle.await.unwrap();
-            }
+            let observed = match handle.await.unwrap() {
+                Ok(()) => None,
+                Err(commonware_storage::journal::Error::Runtime(error)) => {
+                    Some(std::mem::discriminant(&error))
+                }
+                Err(error) => panic!("unexpected journal error: {error}"),
+            };
+            assert_eq!(observed, expected);
             let vote = batcher.recv().await;
             if durable {
                 assert!(matches!(

@@ -979,8 +979,9 @@ mod test {
 
     /// Checks that a dial panics when its own suite carries another record version than the
     /// suite of the peer, as a caller that pairs its suites never passes one.
-    #[test]
-    #[should_panic(expected = "own suite does not pair with the suite of the peer")]
+    #[commonware_macros::should_abort(
+        expected = "own suite does not pair with the suite of the peer"
+    )]
     fn test_dial_panics_on_an_unpaired_own_suite() {
         deterministic::Runner::default().start(|context| async move {
             let (sink, stream) = mocks::Channel::init();
@@ -1001,8 +1002,9 @@ mod test {
 
     /// Checks that a listen panics when its bouncer admits a pair whose own suite carries
     /// another record version than its peer suite, also when a pair that pairs follows.
-    #[test]
-    #[should_panic(expected = "own suite of an admitted pair does not pair with its peer suite")]
+    #[commonware_macros::should_abort(
+        expected = "own suite of an admitted pair does not pair with its peer suite"
+    )]
     fn test_listen_panics_on_an_unpaired_admission() {
         deterministic::Runner::default().start(|context| async move {
             let (sink, stream) = mocks::Channel::init();

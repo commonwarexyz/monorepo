@@ -6351,8 +6351,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "positions must be strictly increasing")]
     #[test_traced]
-    #[should_panic(expected = "positions must be strictly increasing")]
     fn test_variable_read_many_rejects_unsorted_positions() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -6378,8 +6378,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "positions must be strictly increasing")]
     #[test_traced]
-    #[should_panic(expected = "positions must be strictly increasing")]
     fn test_variable_read_many_rejects_duplicate_positions() {
         // Duplicates are not strictly increasing either.
         let executor = deterministic::Runner::default();
@@ -11749,7 +11749,7 @@ mod tests {
     }
 
     /// Test `init_sync` with invalid parameters.
-    #[should_panic]
+    #[commonware_macros::should_abort(expected = "range must not be empty")]
     #[test_traced]
     fn test_init_sync_invalid_parameters() {
         let executor = deterministic::Runner::default();

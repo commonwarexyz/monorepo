@@ -346,8 +346,7 @@ mod tests {
     #[case::address_in_use(false, false)]
     #[case::address_in_use_during_stop(false, true)]
     fn bind_failure_during_startup(#[case] crash: bool, #[case] stop: bool) {
-        let config = deterministic::Config::default().with_catch_panics(true);
-        deterministic::Runner::new(config).orchestrate(|world| async move {
+        deterministic::Runner::default().orchestrate(|world| async move {
             // A cooperative stop leaves the host and its bindings live.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let context = host.context();
@@ -376,15 +375,19 @@ mod tests {
                         std::thread::yield_now();
                     }
                 }
-                actor.run(tracker::Mailbox::new(tracker), supervisor).await;
+                std::panic::AssertUnwindSafe(actor.run(tracker::Mailbox::new(tracker), supervisor))
+                    .catch_unwind()
+                    .await
             });
 
             // Only revocation excuses a failed bind.
             if crash {
                 worker.await.unwrap().join().unwrap();
-                task.await.unwrap();
+                task.await.unwrap().unwrap();
             } else {
-                assert!(matches!(task.await, Err(RuntimeError::Exited)));
+                let failure = task.await.unwrap().unwrap_err();
+                let message = failure.downcast_ref::<String>().unwrap();
+                assert!(message.contains("failed to bind listener"), "{message}");
             }
         });
     }

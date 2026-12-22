@@ -1000,8 +1000,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "cannot add chunk")]
     #[test_traced]
-    #[should_panic(expected = "cannot add chunk")]
     fn test_bitmap_build_chunked_panic() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1017,8 +1017,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "cannot add byte")]
     #[test_traced]
-    #[should_panic(expected = "cannot add byte")]
     fn test_bitmap_build_byte_panic() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1034,8 +1034,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "out of bounds")]
     #[test_traced]
-    #[should_panic(expected = "out of bounds")]
     fn test_bitmap_get_out_of_bounds_bit_panic() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1050,8 +1050,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "bit pruned: 255")]
     #[test_traced]
-    #[should_panic(expected = "pruned")]
     fn test_bitmap_get_pruned_bit_panic() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {

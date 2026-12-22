@@ -385,8 +385,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "message too large")]
+    #[commonware_macros::should_abort(expected = "message too large")]
     fn test_message_too_big() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {

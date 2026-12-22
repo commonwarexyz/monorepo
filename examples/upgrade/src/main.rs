@@ -139,7 +139,6 @@ fn main() {
     // Each node keeps its storage in a directory of its own.
     let config = tokio::Config::new()
         .with_worker_threads(cli.worker_threads)
-        .with_catch_panics(false)
         .with_storage_directory(args.storage_dir.join(format!("node-{}", args.index)));
     tokio::Runner::new(config).start(|context| async move {
         tokio::telemetry::init(

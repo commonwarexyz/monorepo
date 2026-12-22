@@ -370,8 +370,8 @@ fn state_sync_crash_during_sync() {
 
 #[rstest]
 #[test_group("slow")]
+#[commonware_macros::should_abort(expected = "runtime timeout")]
 #[test_traced("DEBUG")]
-#[should_panic(expected = "runtime timeout")]
 fn state_sync_partitioned_restart_stays_stuck_until_network_heals_single_db(
     #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
 ) {
@@ -385,8 +385,8 @@ fn state_sync_partitioned_restart_stays_stuck_until_network_heals_single_db(
 
 #[rstest]
 #[test_group("slow")]
+#[commonware_macros::should_abort(expected = "runtime timeout")]
 #[test_traced("DEBUG")]
-#[should_panic(expected = "runtime timeout")]
 fn state_sync_partitioned_restart_stays_stuck_until_network_heals_multi_db(
     #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
 ) {
@@ -440,14 +440,9 @@ where
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
-    let participants = engine.participants();
     finalize_plan(engine)
-        .crash(Crash::Schedule(default_storage_fault_schedule(
-            participants,
-        )))
         .timeout(Duration::from_secs(45))
-        .run()
-        .unwrap();
+        .run_with_sync_failures(Duration::from_secs(1), probability!(0.01));
 }
 
 fn finalize_plan<D>(engine: D) -> PlanBuilder<D>
@@ -460,48 +455,6 @@ where
         .seeds(0..5)
         .exit_condition(ProcessedHeightAtLeast::new(100))
         .property(BlockAgreementAtHeight::new(100))
-}
-
-fn storage_fault_config() -> deterministic::FaultConfig {
-    deterministic::FaultConfig::default().sync(probability!(0.01))
-}
-
-fn default_storage_fault_schedule<N>(restart_order: impl IntoIterator<Item = N>) -> Schedule<N>
-where
-    N: Array,
-{
-    storage_fault_schedule(
-        restart_order,
-        Duration::from_secs(1),
-        Duration::from_secs(2),
-        Duration::from_millis(2500),
-    )
-}
-
-fn storage_fault_schedule<N>(
-    restart_order: impl IntoIterator<Item = N>,
-    fault_at: Duration,
-    clear_at: Duration,
-    restart_at: Duration,
-) -> Schedule<N>
-where
-    N: Array,
-{
-    let mut schedule = Schedule::new()
-        .at(fault_at, Action::SetStorageFault(storage_fault_config()))
-        .at(
-            clear_at,
-            Action::SetStorageFault(deterministic::FaultConfig::default()),
-        );
-
-    for (index, participant) in restart_order.into_iter().enumerate() {
-        schedule = schedule.at(
-            restart_at + Duration::from_millis(250 * index as u64),
-            Action::Restart(participant),
-        );
-    }
-
-    schedule
 }
 
 fn run_determinism<D>(engine: D)
@@ -612,14 +565,11 @@ where
     D: EngineDefinition<Name = ed25519::PublicKey>,
     LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
-    // The late joiner is not running during the fault window, and a restart would start it
-    // before its delay round.
-    let active = engine.participants().into_iter().skip(1);
+    // With the late joiner offline, peers can spend the fault window waiting
+    // for a view timeout. Start injection while they are still syncing.
     state_sync_plan(engine)
-        .crash(Crash::Schedule(default_storage_fault_schedule(active)))
         .timeout(Duration::from_secs(90))
-        .run()
-        .unwrap();
+        .run_with_sync_failures(Duration::ZERO, probability!(0.1));
 }
 
 fn state_sync_plan<D>(engine: D) -> PlanBuilder<D>
