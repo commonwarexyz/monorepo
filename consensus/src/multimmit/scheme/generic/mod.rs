@@ -100,6 +100,9 @@ pub enum Error {
     /// The role schemes do not agree on the local participant.
     #[error("role schemes disagree on the local participant")]
     Membership,
+    /// The service that issues one-time signing keys stopped.
+    #[error("signing service stopped")]
+    Stopped,
 }
 
 /// The outcome of an optimistic data-availability assembly that did not produce a certificate.

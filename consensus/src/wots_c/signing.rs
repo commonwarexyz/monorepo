@@ -28,7 +28,7 @@ use commonware_storage::{
 use commonware_utils::{Participant, channel::watch, sequence::Unit, sync::Mutex};
 use rand_core::CryptoRng;
 use record::{Cursor, Private};
-use std::{collections::BTreeMap, pin::pin, sync::Arc};
+use std::{collections::BTreeMap, convert::Infallible, pin::pin, sync::Arc};
 
 /// Initial rebuild batch size so the second subtree after recovery becomes ready quickly.
 const INITIAL_REBUILD_BATCH: usize = 4;
@@ -249,12 +249,14 @@ impl<E: EpochConfig, V: Variant> Issuer<E, V> {
         Ok(key)
     }
 
-    // The page builder can still hold a progress sender after the writer
-    // stops. Only the writer owns the refill receiver.
-    async fn wait(&self, progress: &mut watch::Receiver<()>) -> Result<(), Error> {
+    // The page builder can still hold a progress sender after the service
+    // stops. Only the service owns refill receivers, and it drops the last one
+    // after deciding whether to fence. The caller then reads the outcome from
+    // [Active::check_running].
+    async fn wait(&self, progress: &mut watch::Receiver<()>) {
         select! {
-            _ = self.refill.closed() => Err(Error::Closed),
-            result = progress.changed() => result.map_err(|_| Error::Closed),
+            _ = self.refill.closed() => {},
+            _ = progress.changed() => {},
         }
     }
 
@@ -269,7 +271,7 @@ impl<E: EpochConfig, V: Variant> Issuer<E, V> {
         let mut keys = Vec::with_capacity(count.min(E::SLOTS));
         while keys.len() < count {
             if self.take(count - keys.len(), control, |key| keys.push(key))? == 0 {
-                self.wait(&mut progress).await?;
+                self.wait(&mut progress).await;
             }
         }
         Ok(keys)
@@ -290,9 +292,7 @@ impl<E: EpochConfig, V: Variant> Issuer<E, V> {
                 }
                 self.refill.send_replace(());
             }
-            if self.wait(&mut progress).await.is_err() {
-                return false;
-            }
+            self.wait(&mut progress).await;
         }
     }
 }
@@ -334,6 +334,21 @@ impl<E: EpochConfig, V: Variant> PreparedForest<E, V> {
     }
 }
 
+/// Keeps signers waiting until the supervisor knows why the service ended.
+///
+/// Dropping it reports [`Error::Closed`] to every signer.
+pub(super) struct Signers<E: EpochConfig, V: Variant> {
+    issuer: Arc<Issuer<E, V>>,
+    _refill: watch::Receiver<()>,
+}
+
+impl<E: EpochConfig, V: Variant> Signers<E, V> {
+    /// Reports [`Error::Fenced`] to every signer.
+    pub(super) fn fence(self) {
+        self.issuer.active.lock().fenced = true;
+    }
+}
+
 pub(super) struct Writer<C: Context, E: EpochConfig, V: Variant> {
     state: Metadata<C, Unit, Private<E, V>>,
     cursor: Cursor,
@@ -345,6 +360,13 @@ pub(super) struct Writer<C: Context, E: EpochConfig, V: Variant> {
 }
 
 impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, V> {
+    pub(super) fn signers(&self) -> Signers<E, V> {
+        Signers {
+            issuer: Arc::clone(&self.issuer),
+            _refill: self.refill.clone(),
+        }
+    }
+
     /// Rebuilds the remaining pages and prepares the next forest off the voter.
     fn prepare(
         &self,
@@ -485,6 +507,9 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         };
 
         match (stored, initial) {
+            (Some(Private::Active(cursor)), _) if cursor.context != catalog.context => {
+                Err(Error::Partition)
+            }
             (None, Some(initial)) => activate(initial),
             (Some(Private::Registered(_, entry)), Some(initial))
                 if *entry == catalog.keys[index] =>
@@ -499,9 +524,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
                 })
             }
             (Some(Private::Active(cursor)), None)
-                if cursor.context == catalog.context
-                    && cursor.owner == owner
-                    && cursor.end as usize <= E::SLOTS =>
+                if cursor.owner == owner && cursor.end as usize <= E::SLOTS =>
             {
                 let (serial, roots) = catalog.lookup(owner, cursor.id).ok_or(Error::Fenced)?;
                 if serial != cursor.serial
@@ -603,7 +626,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         context: C,
         publisher: Publisher<E, V>,
         strategy: impl Strategy,
-    ) -> Result<(), Error> {
+    ) -> Result<Infallible, Error> {
         loop {
             self = self.reserve_serial().await?;
             let build = self.prepare(context.child("prepare"), strategy.clone());

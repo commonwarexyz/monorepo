@@ -40,8 +40,9 @@
 //!    engine journal together on exclusive, rollback-protected storage.
 //! 3. Call [`Actor::start`] on a dedicated authenticated channel before starting
 //!    the engine. Supply its P2P blocker and allow one [`Manifest`] plus a
-//!    one-byte tag per frame. Supervise the returned handle alongside the
-//!    engine. Stop the engine on service failure.
+//!    one-byte tag per frame. The service owns the forests, so it panics if
+//!    their storage or signing state fails. If it stops for any other reason,
+//!    the engine stops once it needs another key.
 //! 4. Give the voter the [`Session`] and independent readers a [`Scheme::verifier`].
 //!    Construct [Simplex](crate::simplex::Engine::new_with_refresh) or
 //!    [Multimmit](crate::multimmit::Engine::open_with_refresh) with the
@@ -83,7 +84,7 @@
 //!
 //! A compromised [`Authority`] can sign competing manifests for the same
 //! validator. Competing forests remain bound to that same participant, roster,
-//! epoch, namespace, protocol and suite, and are addressed unambiguously by
+//! epoch, namespace, protocol and variant, and are addressed unambiguously by
 //! [`ForestId`]. Treat compromise of the SLH-DSA authority as full compromise
 //! of that validator for the epoch. Public IDs never grant access to private
 //! signing keys. Offline verification requires the authenticated roster and
@@ -110,6 +111,7 @@ use commonware_cryptography_wots_c::{
     SEED_LEN, WotsCBlake3W256Balanced,
     consensus::{EpochRoots, refresh::Forest},
 };
+use commonware_storage::Error as StorageError;
 pub use gate::{Gate, References, both};
 pub use scheme::{Role, Scheme};
 pub use signing::{Initial, Session};
@@ -154,18 +156,33 @@ pub enum Error {
     /// The refresh actor's bounded admission queue is full. Retry later.
     #[error("refresh service busy")]
     Busy,
-    /// The refresh actor or lease writer has stopped.
+    /// The refresh service has stopped without a failure.
     #[error("refresh service stopped")]
     Closed,
-    /// Signing state is missing, mismatched, exhausted or corrupted. Stop the validator.
+    /// Signing state is missing, mismatched, exhausted or corrupted, or its storage failed.
+    /// Stop the validator.
     #[error("signing authority unavailable")]
     Fenced,
+    /// The partition holds keys or manifests for a different [`Catalog`].
+    #[error("partition belongs to a different committee, epoch, protocol or WOTS+C variant")]
+    Partition,
     /// Private lease metadata update failed and consumed the store.
     #[error(transparent)]
     Storage(#[from] commonware_storage::metadata::Error),
     /// Public manifest journal read or update failed.
     #[error(transparent)]
     Journal(#[from] commonware_storage::journal::Error),
+}
+
+impl StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Closed => true,
+            Self::Storage(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

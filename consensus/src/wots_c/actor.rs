@@ -27,7 +27,7 @@ use commonware_runtime::{
     buffer::paged::{self, CacheRef},
 };
 use commonware_storage::{
-    Context,
+    Context, Error as _,
     journal::contiguous::{Contiguous, fixed},
 };
 use commonware_utils::{
@@ -38,10 +38,12 @@ use futures::FutureExt as _;
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    convert::Infallible,
     num::NonZeroUsize,
     sync::Arc,
     time::{Duration, SystemTime},
 };
+use tracing::debug;
 
 /// Wire tag requesting a manifest by [`ForestId`].
 const GET: u8 = 0;
@@ -218,8 +220,8 @@ fn encode_manifest_frame<E: EpochConfig, V: Variant>(
 ///
 /// Open with [`Actor::open`], optionally bind local signing authority once via
 /// [`Actor::signer`], and launch with [`Actor::start`] (or [`Actor::start_local`]
-/// for offline sealing). Start before the consensus engine and supervise the
-/// returned [`Handle`]. Stop the engine if the service exits with an error.
+/// for offline sealing). Start before the consensus engine. The returned
+/// [`Handle`] resolves once the service has stopped.
 ///
 /// Protect the private lease partition like the consensus journal (exclusive
 /// single writer, non-rollback storage). A read-only archive requires only the
@@ -254,8 +256,9 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     /// a validator, or call [`Self::start`] directly for a read-only archive.
     ///
     /// Returns [`Error::Config`] if `config` is invalid or `catalog` is already
-    /// bound or populated, [`Error::Invalid`] if a stored manifest fails
-    /// verification against `catalog`, or [`Error::Journal`] on storage failure.
+    /// bound or populated, [`Error::Partition`] if a stored manifest belongs to
+    /// another catalog, [`Error::Invalid`] if one fails verification, or
+    /// [`Error::Journal`] on storage failure.
     pub async fn open(
         context: C,
         config: Config,
@@ -303,6 +306,9 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         };
         for position in 0..actor.public.size() {
             let manifest = actor.public.read(position).await?;
+            if manifest.context != mailbox.catalog.context {
+                return Err(Error::Partition);
+            }
             let id = manifest.id();
             mailbox.catalog.check(id, &manifest)?;
             actor.index(id, manifest);
@@ -317,6 +323,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     /// May be called at most once per actor.
     ///
     /// Returns [`Error::Config`] if `authority` is not in the catalog roster,
+    /// [`Error::Partition`] if the partition was activated for another catalog,
     /// [`Error::Fenced`] if the private state is missing, mismatched, already
     /// active while `Some(initial)` was passed, or if `signer` was already
     /// called, or [`Error::Storage`] on metadata failure.
@@ -346,14 +353,20 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     /// `1 + Manifest::<E, V>::SIZE` bytes. Set its per-peer quota for that
     /// response size. Pass the network's [Blocker] to disconnect senders of
     /// malformed frames or invalid proofs and issuers of conflicting manifests.
-    /// An unavailable manifest is retryable. The returned [`Handle`] resolves to
-    /// `Ok(())` on context shutdown or `Err(_)` on a fatal storage, fencing or
-    /// channel error.
+    /// An unavailable manifest is retryable.
+    ///
+    /// The service stops quietly on context shutdown or when its channel closes.
+    ///
+    /// # Panics
+    ///
+    /// The service panics if storage fails or its signing state is corrupted.
+    /// Signers waiting for a key then receive [`Error::Fenced`] rather than
+    /// [`Error::Closed`].
     pub fn start(
         self,
         network: (impl Sender<Name = P>, impl Receiver<Name = P>),
         blocker: impl Blocker<Name = P>,
-    ) -> Handle<Result<(), Error>> {
+    ) -> Handle<()> {
         self.supervise(move |actor, prepared| actor.run(network, blocker, prepared))
     }
 
@@ -364,7 +377,11 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     /// while [`Mailbox::ensure`] succeeds only for already-local manifests and
     /// returns [`Error::Missing`] otherwise. Export any newly generated
     /// manifests via [`Catalog::export`] alongside the seal.
-    pub fn start_local(self) -> Handle<Result<(), Error>> {
+    ///
+    /// # Panics
+    ///
+    /// The service panics under the same conditions as [`Self::start`].
+    pub fn start_local(self) -> Handle<()> {
         self.supervise(|mut actor, mut prepared| async move {
             loop {
                 select! {
@@ -387,13 +404,14 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     fn supervise<F>(
         mut self,
         run: impl FnOnce(Self, Prepared<E, V>) -> F + Send + 'static,
-    ) -> Handle<Result<(), Error>>
+    ) -> Handle<()>
     where
-        F: Future<Output = Result<(), Error>> + Send + 'static,
+        F: Future<Output = Result<Infallible, Error>> + Send + 'static,
     {
         self.context.child("service").spawn(move |ctx| async move {
             let mut stopped = ctx.stopped();
             let writer = self.writer.take();
+            let signers = writer.as_ref().map(Writer::signers);
             let (tx, rx) = commonware_utils::channel::mpsc::channel(1);
             let strategy = self.strategy.clone();
             let child = ctx.child("signing");
@@ -406,11 +424,22 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                     }
                 }
             };
-            select! {
-                _ = &mut stopped => Ok(()),
+            let Err(error) = select! {
+                _ = &mut stopped => {
+                    debug!("context shutdown, stopping refresh service");
+                    return;
+                },
                 result = signing => result,
                 result = run(self, rx) => result,
+            };
+            if error.is_closed_or_aborted() {
+                debug!(?error, "refresh service interrupted");
+                return;
             }
+            if let Some(signers) = signers {
+                signers.fence();
+            }
+            panic!("refresh service failed: {error}");
         })
     }
 
@@ -448,7 +477,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         (mut sender, mut receiver): (impl Sender<Name = P>, impl Receiver<Name = P>),
         mut blocker: impl Blocker<Name = P>,
         mut prepared: Prepared<E, V>,
-    ) -> Result<(), Error> {
+    ) -> Result<Infallible, Error> {
         loop {
             while let Some((peer, reason)) = self.faults.pop_first() {
                 block!(blocker, peer, reason, "invalid forest refresh");
