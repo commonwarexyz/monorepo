@@ -10,6 +10,7 @@
 //!   no trusted setup required.
 //! - [`secp256r1`]: Attributable signatures with individual verification. HSM-friendly,
 //!   no trusted setup required.
+//! - [`ml_dsa`] and [`fn_dsa`]: Post-quantum signatures with one signature per signer.
 //! - [`bls12381_multisig`]: Attributable signatures with aggregated verification.
 //!   Compact certificates while preserving attribution.
 //! - [`bls12381_threshold`]: Non-attributable threshold signatures. Constant-size
@@ -76,6 +77,26 @@ pub mod ed25519 {
     use commonware_utils::N3f1;
 
     impl_certificate_ed25519!(&'a Item<D>, Namespace, N3f1);
+}
+
+pub mod fn_dsa {
+    //! FN-DSA (Falcon) certificates for aggregation.
+
+    use crate::aggregation::types::{Item, Namespace};
+    use commonware_cryptography_fn_dsa::impl_certificate_fn_dsa;
+    use commonware_utils::N3f1;
+
+    impl_certificate_fn_dsa!(&'a Item<D>, Namespace, N3f1);
+}
+
+pub mod ml_dsa {
+    //! ML-DSA certificates for aggregation.
+
+    use crate::aggregation::types::{Item, Namespace};
+    use commonware_cryptography_ml_dsa::impl_certificate_ml_dsa;
+    use commonware_utils::N3f1;
+
+    impl_certificate_ml_dsa!(&'a Item<D>, Namespace, N3f1);
 }
 
 pub mod secp256r1 {
