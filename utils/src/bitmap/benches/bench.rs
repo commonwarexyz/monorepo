@@ -17,7 +17,7 @@ mod write;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
 
-// Combines 256 runs in one 16-bit container with overlapping runs, then with 2048 single values.
+// Combines containers that hold runs with each other kind of container.
 fn bench_runs(
     group: &mut BenchmarkGroup<'_, WallTime>,
     op: impl Fn(&Bitmap, &Bitmap, u64) -> Bitmap,
@@ -30,11 +30,26 @@ fn bench_runs(
             values.insert(value);
         }
     }
-    for (name, other) in [("runs", &overlapping), ("values", &values)] {
+    let bitmap: Bitmap = (0..65536).step_by(2).collect();
+    for (name, other) in [
+        ("runs", &overlapping),
+        ("values", &values),
+        ("bitmap", &bitmap),
+    ] {
         group.bench_function(format!("runs=256 other={name} impl=ours"), |b| {
             b.iter(|| op(black_box(&runs), black_box(other), u64::MAX));
         });
     }
+
+    // Use a result with 2250 runs, which is smaller as a bitmap.
+    let pairs: Bitmap = (0..9000).filter(|value| value % 4 < 2).collect();
+    let one: Bitmap = [1].into_iter().collect();
+    group.bench_function("runs=2250 other=bitmap chained=true impl=ours", |b| {
+        b.iter(|| {
+            let result = black_box(&pairs).difference(black_box(&one), u64::MAX);
+            op(black_box(&bitmap), &result, u64::MAX)
+        });
+    });
 }
 
 criterion_main!(

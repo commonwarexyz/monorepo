@@ -142,6 +142,39 @@ pub enum Plan {
     PrunableOps {
         ops: Vec<PrunableOp>,
     },
+    /// Combine bitmaps built from ranges, so that containers of every kind meet.
+    RangeOperations {
+        ranges_a: Vec<ValueRange>,
+        ranges_b: Vec<ValueRange>,
+        limit: Option<u16>,
+    },
+}
+
+/// A range that may cross a container boundary, holding every value or every other value.
+#[derive(Arbitrary, Debug)]
+pub struct ValueRange {
+    start: u16,
+    len: u16,
+    alternate: bool,
+}
+
+fn build_from_ranges(ranges: &[ValueRange]) -> (Bitmap, BitMap) {
+    let mut bitmap = Bitmap::new();
+    let mut reference = BitMap::zeroes(2 << 16);
+    for range in ranges.iter().take(4) {
+        let start = u64::from(range.start);
+        let values = start..start + u64::from(range.len);
+        let step = if range.alternate { 2 } else { 1 };
+        for value in values.clone().step_by(step) {
+            reference.set(value, true);
+        }
+        if range.alternate {
+            bitmap.extend(values.step_by(step));
+        } else {
+            bitmap.insert_range(values);
+        }
+    }
+    (bitmap, reference)
 }
 
 fn build_bitmap(values: &[BoundedU64]) -> Bitmap {
@@ -542,6 +575,28 @@ impl Plan {
                 let encoded = p.encode();
                 let decoded = Prunable::decode_cfg(encoded, &(..=MAX_CONTAINERS).into()).unwrap();
                 assert_eq!(p, decoded);
+            }
+
+            Self::RangeOperations {
+                ranges_a,
+                ranges_b,
+                limit,
+            } => {
+                let (a, reference_a) = build_from_ranges(&ranges_a);
+                let (b, reference_b) = build_from_ranges(&ranges_b);
+                let limit = limit.map_or(u64::MAX, u64::from);
+
+                let mut either = reference_a.clone();
+                either.or(&reference_b);
+                assert_matches_reference(&a.union(&b, limit), &either, limit, "union");
+
+                let mut both = reference_a.clone();
+                both.and(&reference_b);
+                assert_matches_reference(&a.intersection(&b, limit), &both, limit, "intersection");
+
+                let mut only_a = reference_a;
+                only_a.xor(&both);
+                assert_matches_reference(&a.difference(&b, limit), &only_a, limit, "difference");
             }
         }
         Ok(())
