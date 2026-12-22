@@ -105,8 +105,26 @@ pub(crate) struct Shared {
     dont_cache_supported: AtomicBool,
 }
 
+/// Retire the open even if settlement wakes a waiter that panics.
+struct CloseOnDrop<'a> {
+    pool: &'a Pool,
+    files: &'a mut Option<Files>,
+}
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .close(self.files.take().expect("files present until drop"));
+    }
+}
+
 impl Drop for Shared {
     fn drop(&mut self) {
+        let _close = CloseOnDrop {
+            pool: &self.pool,
+            files: &mut self.files,
+        };
+
         // Settlement is independent of physical reclamation. The next
         // open can start as soon as every request has finished.
         if let Some(sender) = self.promise.take() {
@@ -117,10 +135,6 @@ impl Drop for Shared {
                 self.tracker.failure(),
             );
         }
-
-        // A partition removal may already have unlinked a still-registered file.
-        self.pool
-            .close(self.files.take().expect("files present until drop"));
     }
 }
 

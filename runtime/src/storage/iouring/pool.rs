@@ -542,13 +542,22 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{
-        hold::Hold,
-        iouring::{retry_on_fd_exhaustion, tests::create_test_directory},
+    use crate::{
+        Storage as _,
+        storage::{
+            Pending,
+            hold::Hold,
+            iouring::{
+                retry_on_fd_exhaustion,
+                tests::{create_test_directory, single_threaded_storage},
+            },
+        },
     };
+    use futures::executor::block_on;
     use std::{
         fs,
         sync::{Weak, mpsc},
+        task::{Context, Wake, Waker},
     };
 
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -592,6 +601,40 @@ mod tests {
         let observer = Arc::downgrade(&hold);
         let files = Files::new(File::open("/dev/null").unwrap(), hold);
         (files, observer)
+    }
+
+    /// A panicking reopen waiter must not keep a file and its worker registered forever.
+    #[test]
+    fn test_settlement_retires_open_on_unwind() {
+        struct PanicsOnWake;
+        impl Wake for PanicsOnWake {
+            fn wake(self: Arc<Self>) {
+                panic!("reopen wake failed");
+            }
+        }
+
+        // The last request keeps settlement pending after the handle is gone.
+        let (storage, dir) = single_threaded_storage();
+        let (blob, _) = block_on(storage.open("p", b"x")).unwrap();
+        let request = blob.shared.clone();
+        drop(blob);
+
+        let (_next, wait, _) = storage.pending.admit("p", b"x", true).unwrap();
+        let mut wait = std::pin::pin!(Pending::wait(wait));
+        let waker = Waker::from(Arc::new(PanicsOnWake));
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        // Settlement wakes the waiter inline. Shutdown must still drain the close.
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(request))).is_err());
+        storage.shutdown();
+        fs::remove_dir_all(dir).unwrap();
+
+        let state = storage.pool.0.state.lock();
+        assert_eq!((state.files, state.threads), (0, 0));
     }
 
     /// Descriptor exhaustion can reclaim queued files even with one worker.

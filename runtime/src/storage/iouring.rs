@@ -958,7 +958,7 @@ mod tests {
     static NEXT_STORAGE_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
     /// A single file worker lets a test pause the entire queue.
-    fn single_threaded_storage() -> (Storage, PathBuf) {
+    pub(super) fn single_threaded_storage() -> (Storage, PathBuf) {
         test_storage(NZU32!(1))
     }
 
