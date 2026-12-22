@@ -1332,7 +1332,7 @@ impl crate::Storage for Context {
         after: Option<Removal>,
     ) -> Removal {
         let storage = &self.shared.storage;
-        let (removal, wait) = storage.inner().submit_batch(removals, after);
+        let (removal, wait) = storage.inner().dispatch_removals(removals, after);
 
         // Only a pending `after` needs a task. Register it with the runner
         // so dropping the caller or its ticket cannot cancel the batch.

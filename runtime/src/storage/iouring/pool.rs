@@ -2,10 +2,10 @@
 //!
 //! Opens, scans, and removals take turns within each partition. Releasing
 //! a [`Turn`] moves that partition's next directory job to the ready queue,
-//! even if its caller never polls again. A batch reserves all of its
-//! partitions together. The last turn it acquires makes it runnable once
-//! its dependency has succeeded. Reopen flushes and direct descriptor
-//! opens go straight to the ready queue.
+//! even if its caller never polls again. A removal batch reserves all
+//! its partitions together. It can run once it owns every turn and its
+//! dependency has succeeded. Reopen flushes and direct descriptor opens
+//! go straight to the ready queue.
 //!
 //! Closing an unlinked file can take longer than unlinking it. Workers
 //! alternate between ready jobs and deferred closes, with a separate
@@ -121,8 +121,8 @@ struct State {
     /// Each entry has one owner (a job or a batch reservation).
     /// Its successors wait here without occupying a worker.
     waiting: HashMap<String, VecDeque<Waiter>>,
-    /// One entry per batch still waiting on at least one partition.
-    batches: Slab<Batch>,
+    /// Removal batches still waiting for at least one partition.
+    batches: Slab<RemovalBatch>,
     /// Workers started or reserved for spawning, including idle workers.
     threads: usize,
     /// Set bits identify worker numbers in use or reserved for spawning.
@@ -192,23 +192,23 @@ impl State {
 
 /// One position behind the current owner of a partition.
 enum Waiter {
-    /// A single directory operation can run as soon as it gets this turn.
-    Job(Job),
-    /// All busy partitions of a batch refer to the same [Batch].
-    Batch(Id),
+    /// An open, scan, or removal that needs only this turn.
+    Single(Job),
+    /// Every busy partition in a removal batch queues the same id.
+    RemovalBatch(Id),
 }
 
-/// A batch waiting for one or more partition turns. The last grant
+/// A removal batch waiting for partition turns. The last grant
 /// removes this entry, even if the dependency has yet to finish.
 #[derive(Default)]
-struct Batch {
+struct RemovalBatch {
     /// Partitions whose predecessors have yet to release their turns.
     remaining: usize,
     /// Installed once the dependency has succeeded.
     job: Option<Job>,
 }
 
-/// A batch's positions in all of its partition queues. A failed or
+/// A removal batch's positions in its partition queues. A failed or
 /// abandoned dependency removes pending positions and releases held turns.
 pub(super) struct Reservation {
     /// The pool that granted these positions.
@@ -258,10 +258,9 @@ impl Drop for Reservation {
             // for others. Removing a queued position leaves its owner alone.
             if let Some(id) = cancelled {
                 let waiting = state.waiting.get_mut(&partition).unwrap();
-                if let Some(index) = waiting
-                    .iter()
-                    .rposition(|waiter| matches!(waiter, Waiter::Batch(other) if *other == id))
-                {
+                if let Some(index) = waiting.iter().rposition(
+                    |waiter| matches!(waiter, Waiter::RemovalBatch(other) if *other == id),
+                ) {
                     waiting.remove(index);
                     continue;
                 }
@@ -405,7 +404,7 @@ impl Pool {
         }
 
         match state.waiting.entry(key) {
-            Entry::Occupied(mut entry) => entry.get_mut().push_back(Waiter::Job(job)),
+            Entry::Occupied(mut entry) => entry.get_mut().push_back(Waiter::Single(job)),
             Entry::Vacant(entry) => {
                 entry.insert(VecDeque::new());
                 Queue::push(state, job);
@@ -414,12 +413,15 @@ impl Pool {
         Ok(())
     }
 
-    /// Claim every partition in one critical section. Two batches can
-    /// never get opposite positions in the queues they share.
+    /// Reserve a removal batch's partitions together so two batches
+    /// cannot take opposite positions in the queues they share.
     ///
     /// A vacant queue grants its turn immediately. For each busy partition,
     /// count one grant still due and place its batch id behind the predecessor.
-    pub(super) fn reserve(&self, removals: &[(String, Vec<u8>)]) -> Result<Reservation, Error> {
+    pub(super) fn reserve_removals(
+        &self,
+        removals: &[(String, Vec<u8>)],
+    ) -> Result<Reservation, Error> {
         // Deduplicate only the reservations. Unlinks still follow the caller's order.
         let mut names: Vec<_> = removals.iter().map(|(name, _)| name.as_str()).collect();
         names.sort_unstable();
@@ -444,9 +446,10 @@ impl Pool {
                     entry.insert(VecDeque::new());
                 }
                 Entry::Occupied(mut entry) => {
-                    let id = *pending.get_or_insert_with(|| batches.insert(Batch::default()));
+                    let id =
+                        *pending.get_or_insert_with(|| batches.insert(RemovalBatch::default()));
                     batches.get_mut(id).unwrap().remaining += 1;
-                    entry.get_mut().push_back(Waiter::Batch(id));
+                    entry.get_mut().push_back(Waiter::RemovalBatch(id));
                 }
             }
         }
@@ -562,8 +565,8 @@ impl Queue {
         };
 
         match entry.get_mut().pop_front() {
-            Some(Waiter::Job(job)) => Some(job),
-            Some(Waiter::Batch(id)) => {
+            Some(Waiter::Single(job)) => Some(job),
+            Some(Waiter::RemovalBatch(id)) => {
                 let batch = state.batches.get_mut(id).unwrap();
                 batch.remaining -= 1;
                 if batch.remaining != 0 {
@@ -999,7 +1002,7 @@ mod tests {
     fn test_batch_cancellation_removes_waiters() {
         let pool = Pool::start(1, TIMEOUT);
         let items = [("busy".to_owned(), vec![1]), ("free".to_owned(), vec![2])];
-        let owner = pool.reserve(&items[..1]).unwrap();
+        let owner = pool.reserve_removals(&items[..1]).unwrap();
 
         let (send, receive) = mpsc::channel();
         pool.submit_ordered("busy", move |_| send.send(()).unwrap())
@@ -1007,7 +1010,7 @@ mod tests {
 
         // Repeated cancellations must not grow the queue behind the owner.
         for _ in 0..32 {
-            drop(pool.reserve(&items).unwrap());
+            drop(pool.reserve_removals(&items).unwrap());
             assert!(!pool.has_turn("free"));
         }
 
@@ -1024,13 +1027,13 @@ mod tests {
     fn test_batch_grant_before_dependency() {
         let pool = Pool::start(1, TIMEOUT);
         let items = [("a".to_owned(), vec![1]), ("b".to_owned(), vec![2])];
-        let a = pool.reserve(&items[..1]).unwrap();
-        let first = pool.reserve(&items[..1]).unwrap();
+        let a = pool.reserve_removals(&items[..1]).unwrap();
+        let first = pool.reserve_removals(&items[..1]).unwrap();
         drop(a);
 
         // Only the second batch is still waiting on a partition.
-        let b = pool.reserve(&items[1..]).unwrap();
-        let second = pool.reserve(&items[1..]).unwrap();
+        let b = pool.reserve_removals(&items[1..]).unwrap();
+        let second = pool.reserve_removals(&items[1..]).unwrap();
 
         // Submit out of order. Only the first batch may run before b is released.
         let (send, receive) = mpsc::channel();
@@ -1051,7 +1054,7 @@ mod tests {
     fn test_shutdown_while_reserving_batch() {
         let pool = Pool::start(2, TIMEOUT);
         let items = [("a".to_owned(), vec![1]), ("b".to_owned(), vec![2])];
-        let reservation = pool.reserve(&items).unwrap();
+        let reservation = pool.reserve_removals(&items).unwrap();
 
         // Queue a successor while the caller still owns both turns.
         let (send, receive) = mpsc::channel();
