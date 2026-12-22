@@ -1664,6 +1664,16 @@ mod test {
         });
     }
 
+    /// Accept timestamps from ten seconds old up to, but not including, five seconds ahead.
+    #[test]
+    fn test_window_bounds() {
+        deterministic::Runner::default().start(|context| async move {
+            context.sleep(Duration::from_secs(100)).await;
+            let (now, accepted) = window(&context, Duration::from_secs(5), Duration::from_secs(10));
+            assert_eq!(accepted, now - 10_000..now + 5_000);
+        });
+    }
+
     /// Checks that the upgrader limit equals the record limit, and that dial and listen panic
     /// only when `max_message_size` exceeds it.
     #[test]
