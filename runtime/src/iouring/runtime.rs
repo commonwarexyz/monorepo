@@ -1328,7 +1328,20 @@ impl crate::Storage for Context {
         removals: Vec<(String, Vec<u8>)>,
         after: Option<Removal>,
     ) -> Removal {
-        self.shared.storage.start_remove_many(removals, after).await
+        let storage = &self.shared.storage;
+        let (removal, wait) = storage.inner().submit_batch(removals, after);
+
+        // Only a batch waiting for a turn or a dependency needs an async
+        // task. It belongs to the runner, independent of the caller's tree.
+        // Clearing it during shutdown releases the turns and closes the
+        // completion. The storage pool drains work already handed to it.
+        if let Some(wait) = wait
+            && let Err(task) =
+                Task::register(wait, &self.shared.tasks, Arc::downgrade(&self.shared.pool))
+        {
+            task.clear();
+        }
+        storage.submitted(removal)
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {

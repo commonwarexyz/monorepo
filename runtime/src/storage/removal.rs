@@ -7,6 +7,7 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
 };
 
@@ -21,16 +22,22 @@ use std::{
 /// removal reports its result to every holder, however often it is polled, peeked, or cloned.
 #[derive(Clone)]
 #[must_use = "dropping a removal discards its batch's result"]
-pub struct Removal(
+pub struct Removal {
     // None represents immediate success without allocating a shared future.
-    Option<Shared<BoxFuture<'static, Result<(), Error>>>>,
-);
+    completion: Option<Shared<BoxFuture<'static, Result<(), Error>>>>,
+    // A producer that publishes before waking observers lets peek read
+    // the result directly, even while the shared future is still asleep.
+    published: Option<Arc<OnceLock<Result<(), Error>>>>,
+}
 
 impl Removal {
     /// A removal that has already finished with `result`.
     pub fn ready(result: Result<(), Error>) -> Self {
         match result {
-            Ok(()) => Self(None),
+            Ok(()) => Self {
+                completion: None,
+                published: None,
+            },
             Err(error) => Self::submitted(futures::future::ready(Err(error))),
         }
     }
@@ -41,16 +48,42 @@ impl Removal {
     /// action from it. This is meant for [crate::Storage] implementations. The type does not
     /// check it, and a `completion` that never resolves stalls every batch that follows it.
     pub fn submitted(completion: impl Future<Output = Result<(), Error>> + Send + 'static) -> Self {
-        Self(Some(Shared::new(completion.boxed())))
+        Self {
+            completion: Some(Shared::new(completion.boxed())),
+            published: None,
+        }
+    }
+
+    /// Observe an independently published outcome. Dropping the sender
+    /// without publishing abandons the batch during shutdown.
+    #[cfg(target_os = "linux")]
+    #[commonware_macros::stability(ALPHA)]
+    pub(super) fn published(
+        outcome: Arc<OnceLock<Result<(), Error>>>,
+        notification: impl Future + Send + 'static,
+    ) -> Self {
+        let published = Some(outcome.clone());
+        let mut removal = Self::submitted(async move {
+            let _ = notification.await;
+            outcome.get().cloned().unwrap_or(Err(Error::Closed))
+        });
+        removal.published = published;
+        removal
     }
 
     /// The result, if available without waiting. While another holder polls the shared
     /// future, this can return `None` even if the removal has just finished.
     pub fn peek(&self) -> Option<Result<(), Error>> {
+        if let Some(outcome) = self.published.as_ref().and_then(|slot| slot.get()) {
+            return Some(outcome.clone());
+        }
+
         // The shared future records its result only when polled, so poll a clone once without
         // waiting. A holder that finds the completion busy meanwhile is woken again when this
         // poll ends, so it never depends on this clone polling a second time.
-        self.clone().now_or_never()
+        self.completion
+            .clone()
+            .map_or(Some(Ok(())), |completion| completion.now_or_never())
     }
 }
 
@@ -58,9 +91,10 @@ impl Future for Removal {
     type Output = Result<(), Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0
-            .as_mut()
-            .map_or(Poll::Ready(Ok(())), |completion| completion.poll_unpin(cx))
+        let Some(completion) = self.completion.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        completion.poll_unpin(cx)
     }
 }
 

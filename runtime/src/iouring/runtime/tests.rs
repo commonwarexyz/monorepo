@@ -55,6 +55,11 @@ use std::{
 pub(super) const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Context {
+    /// The storage whose work this runner drains at shutdown.
+    pub(crate) fn storage(&self) -> &Storage {
+        self.shared.storage.inner()
+    }
+
     /// Shift the clock of the worker running the caller forward by `offset`, as
     /// if that much time had passed, and take a new service time so that I/O
     /// admission on this worker sees the shift at once. The shift lasts for the

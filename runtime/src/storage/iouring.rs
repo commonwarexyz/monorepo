@@ -81,11 +81,11 @@
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use super::{
-    Generation, Layout, Pending, create_header, hold::Hold, open_partition_dir, resolve_header,
-    sync_dir, sync_open_dir,
+    Generation, Layout, Pending, Unlinked, create_header, hold::Hold, resolve_header, sync_dir,
 };
 use crate::{
-    BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
+    BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, Removal,
+    WriteOptions,
     iouring::{
         engine::request::{
             Cache, ReadAtRequest, Request, RequestOutput, ResizeRequest, SyncRequest,
@@ -109,9 +109,9 @@ use std::{
     num::NonZeroU32,
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
 };
 
@@ -137,7 +137,11 @@ pub struct Config {
 /// Opens, scans, and removals submit on first poll. They run in submission order within
 /// a partition and can run concurrently across partitions. A submitted removal runs
 /// even if its caller drops the future before the job starts.
-/// [crate::Storage::start_remove_many] removes its whole batch before it returns.
+///
+/// The runtime submits a batch in every partition it names before returning
+/// its [Removal]. It waits for the batch's predecessors without occupying
+/// filesystem workers. Shutdown abandons pending waits with [Error::Closed]
+/// and drains every batch already accepted by the storage pool.
 ///
 /// A removal that keeps a file open across unlink releases its turn and reports the durable result
 /// before closing that file. The same worker performs the close, outside the limit on queued
@@ -173,7 +177,7 @@ pub struct Storage {
 #[derive(Default)]
 struct Cleanup {
     /// A removal retains its descriptor even if the directory sync fails.
-    unlinked: Option<File>,
+    unlinked: Unlinked,
     /// A successful open can take one outstanding close from the pool.
     reclaim: Option<Reclaim<Files>>,
 }
@@ -199,6 +203,41 @@ fn retry_on_fd_exhaustion<T>(
             }
             result => return result,
         }
+    }
+}
+
+/// Publish the outcome under the partition turns. A successor can read
+/// it immediately, even if a previous peek registered a pending wait.
+/// Wake observers only after releasing all granted and pending turns.
+struct BatchReply {
+    outcome: Arc<OnceLock<Result<(), Error>>>,
+    notify: oneshot::Sender<()>,
+}
+
+impl BatchReply {
+    fn new() -> (Self, Removal) {
+        let (notify, receive) = oneshot::channel();
+        let outcome = Arc::new(OnceLock::new());
+        let removal = Removal::published(outcome.clone(), receive);
+        (Self { outcome, notify }, removal)
+    }
+
+    fn finish(self, result: Result<(), Error>, reservation: pool::Reservation) {
+        let _ = self.outcome.set(result);
+        drop(reservation);
+        let _ = self.notify.send(());
+    }
+}
+
+impl super::Records for Storage {
+    fn open_dir(&self, path: &Path, partition: &str, name: &[u8]) -> Result<File, Error> {
+        retry_on_fd_exhaustion(&self.pool, || {
+            super::open_partition_dir(path, partition, name)
+        })
+    }
+
+    fn forget(&self, partition: &str, name: &[u8]) {
+        self.pending.forget(partition, Some(name));
     }
 }
 
@@ -251,18 +290,13 @@ impl Storage {
                 work(&storage, turn.partition(), &mut cleanup)
             }));
 
-            if let Some(file) = cleanup.unlinked {
-                // Register the close before the next job can run out of
-                // descriptors. Release the turn before waking the caller.
-                let close = storage.pool.track_close(file);
+            // Register the close before the next job can run out of
+            // descriptors. Release the turn before waking the caller.
+            let removal = storage.pool.track_close(cleanup.unlinked);
+            if removal.is_some() {
                 turn.release();
                 let _ = send.send(result);
-
-                #[cfg(test)]
-                storage.pending.before_close();
-
-                // The storage clone retains the directory hold through close.
-                drop(close);
+                storage.reclaim(removal);
                 return;
             }
 
@@ -282,6 +316,83 @@ impl Storage {
         }
     }
 
+    /// Reserve the whole batch before returning. The runtime drives a
+    /// pending wait independently of the caller. Only ready filesystem
+    /// work enters the storage pool.
+    pub(crate) fn submit_batch(
+        &self,
+        removals: Vec<(String, Vec<u8>)>,
+        after: Option<Removal>,
+    ) -> (
+        Removal,
+        Option<impl Future<Output = ()> + Send + 'static + use<>>,
+    ) {
+        if let Err(error) = super::validate_removals(&removals) {
+            return (Removal::ready(Err(error)), None);
+        }
+        if removals.is_empty() {
+            return (after.unwrap_or_else(|| Removal::ready(Ok(()))), None);
+        }
+
+        let mut reservation = match self.pool.reserve(&removals) {
+            Ok(reservation) => reservation,
+            Err(error) => return (Removal::ready(Err(error)), None),
+        };
+        let (reply, result) = BatchReply::new();
+        let storage = self.clone();
+        let run = move |reservation, reply: BatchReply| {
+            let pool = storage.pool.clone();
+
+            // Refusal drops the sender and turns. A job accepted before
+            // shutdown runs to completion even if its handle disappears.
+            let _ = pool.submit(move || {
+                let mut unlinked = Unlinked::default();
+                let outcome = unlinked.remove_many(&storage, &storage.storage_directory, &removals);
+
+                // Retained files cannot release descriptors until the batch
+                // is done with all of its own directory opens.
+                let removal = storage.pool.track_close(unlinked);
+                reply.finish(outcome, reservation);
+
+                storage.reclaim(removal);
+            });
+        };
+        if reservation.waiting.is_empty() && after.is_none() {
+            run(reservation, reply);
+            return (result, None);
+        }
+
+        let wait = async move {
+            // All positions are already reserved. A failed dependency
+            // can release them without waiting for a busy partition.
+            if let Some(after) = after
+                && let Err(error) = after.await
+            {
+                reply.finish(Err(error), reservation);
+                return;
+            }
+            for receive in reservation.waiting.drain(..) {
+                let Ok(turn) = receive.await else {
+                    return;
+                };
+                reservation.turns.push(turn);
+            }
+            run(reservation, reply);
+        };
+        (result, Some(wait))
+    }
+
+    /// Retain the directory hold while closing files, after delivering
+    /// the result. The storage pool drains the whole job at shutdown.
+    fn reclaim(&self, unlinked: Option<Reclaim<Unlinked>>) {
+        #[cfg(test)]
+        if unlinked.is_some() {
+            self.pending.before_close();
+        }
+
+        drop(unlinked);
+    }
+
     /// Remove a blob or a partition and make the removal durable. The caller holds the
     /// directory turn. A removed blob is left open in `unlinked` on success and on a failed
     /// directory sync, so the caller decides where it is closed.
@@ -289,25 +400,13 @@ impl Storage {
         &self,
         partition: &str,
         name: Option<&[u8]>,
-        unlinked: &mut Option<File>,
+        unlinked: &mut Unlinked,
     ) -> Result<(), Error> {
-        let path = self.storage_directory.join(partition);
         if let Some(name) = name {
-            // Open the directory for the sync below before the blob can take a descriptor.
-            let dir =
-                retry_on_fd_exhaustion(&self.pool, || open_partition_dir(&path, partition, name))?;
-
-            // Distinguish a missing blob from other filesystem failures.
-            *unlinked =
-                super::unlink(&path.join(hex(name))).map_err(|error| match error.kind() {
-                    ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
-                    _ => Error::Io(error.into()),
-                })?;
-
-            // Retire the removed name before the directory sync makes the removal durable.
-            self.pending.forget(partition, Some(name));
-            return sync_open_dir(&dir, &path);
+            return unlinked.remove(self, &self.storage_directory, partition, name);
         }
+
+        let path = self.storage_directory.join(partition);
 
         // Opening the partition can exhaust descriptors before the first unlink.
         // If traversal later needs another descriptor, the turn still excludes
@@ -966,7 +1065,7 @@ mod tests {
     }
 
     /// Use the runner's default filesystem concurrency.
-    fn create_test_storage() -> (Storage, PathBuf) {
+    pub(super) fn create_test_storage() -> (Storage, PathBuf) {
         test_storage(NZU32!(32))
     }
 
@@ -2161,14 +2260,365 @@ mod tests {
         });
     }
 
+    /// Submit opposite partition orders behind one blocked partition.
+    /// Both batches must reserve the free one before either can run.
+    #[test]
+    fn test_batch_reserves_overlapping_partitions() {
+        let cfg = iouring::Config::default().with_worker_threads(NZUsize!(1));
+        let dir = cfg.storage_directory().clone();
+        let storage_dir = dir.clone();
+        iouring::Runner::new(cfg).start(|ctx| async move {
+            for p in ["left", "right"] {
+                for name in [b"a", b"b"] {
+                    drop(ctx.open(p, name).await.unwrap());
+                }
+            }
+
+            let item = |p: &str, name: &[u8]| (p.to_owned(), name.to_vec());
+            let (release, gate) = mpsc::channel();
+            ctx.storage()
+                .pool
+                .submit_ordered("left", move |_turn| {
+                    gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                })
+                .unwrap();
+            let first = ctx
+                .start_remove_many(vec![item("left", b"a"), item("right", b"a")], None)
+                .await;
+            let second = ctx
+                .start_remove_many(vec![item("right", b"b"), item("left", b"b")], None)
+                .await;
+            let mut scan = pin!(ctx.scan("right"));
+            assert!(futures::poll!(&mut scan).is_pending());
+
+            // The whole batch, including the wait, is independent of its observers.
+            drop(first);
+            drop(ctx.open("other", b"x").await.unwrap());
+            assert!(second.peek().is_none());
+            for name in [b"a", b"b"] {
+                assert!(storage_dir.join("right").join(hex(name)).exists());
+            }
+            release.send(()).unwrap();
+
+            assert!(scan.await.unwrap().is_empty());
+            second.await.unwrap();
+            assert!(ctx.scan("left").await.unwrap().is_empty());
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// After a pending peek, publication must be visible in the window
+    /// between releasing the partition and waking the shared completion.
+    #[test]
+    fn test_batch_peek_before_notification() {
+        let (reply, batch) = BatchReply::new();
+        assert!(batch.peek().is_none());
+        reply.outcome.set(Err(Error::WriteFailed)).unwrap();
+        assert!(matches!(batch.peek(), Some(Err(Error::WriteFailed))));
+        drop(reply);
+        assert!(matches!(
+            futures::executor::block_on(batch),
+            Err(Error::WriteFailed)
+        ));
+    }
+
+    /// Cloning a waker can peek at the same batch while it is pending.
+    /// The scan then fences the removal before the next peek.
+    #[test]
+    fn test_batch_observer_can_peek_during_registration() {
+        let cfg = iouring::Config::default();
+        let dir = cfg.storage_directory().clone();
+        iouring::Runner::new(cfg).start(|ctx| async move {
+            drop(ctx.open("p", b"x").await.unwrap());
+            let items = vec![("p".to_owned(), b"x".to_vec())];
+            let first = ctx.storage().pool.reserve(&items).unwrap();
+            let mut batch = ctx.start_remove_many(items, None).await;
+
+            let sibling = batch.clone();
+            let waker = admitting_waker(move || assert!(sibling.peek().is_none()));
+            assert!(
+                Pin::new(&mut batch)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+
+            drop(first);
+            assert!(ctx.scan("p").await.unwrap().is_empty());
+            assert!(matches!(batch.peek(), Some(Ok(()))));
+            batch.await.unwrap();
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A dependency failure releases the free partition even if another
+    /// turn will not be available until after the result is observed.
+    #[test]
+    fn test_failed_batch_releases_uncontended_partition() {
+        let (storage, dir) = create_test_storage();
+        let items = vec![("busy".to_owned(), vec![1]), ("free".to_owned(), vec![2])];
+        let first = storage.pool.reserve(&items[..1]).unwrap();
+        let (batch, wait) =
+            storage.submit_batch(items, Some(Removal::ready(Err(Error::WriteFailed))));
+        assert!(wait.unwrap().now_or_never().is_some());
+        assert!(matches!(batch.peek(), Some(Err(Error::WriteFailed))));
+        assert!(!storage.pool.has_turn("free"));
+        drop(first);
+        storage.shutdown();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An external dependency never takes a storage worker. Its exact
+    /// error propagates across partition boundaries.
+    #[test]
+    fn test_dropped_batch_preserves_lineage() {
+        let cfg = iouring::Config::default().with_worker_threads(NZUsize!(1));
+        let dir = cfg.storage_directory().clone();
+        iouring::Runner::new(cfg).start(|ctx| async move {
+            for p in ["first", "second", "free"] {
+                drop(ctx.open(p, b"a").await.unwrap());
+            }
+            let item = |p: &str| vec![(p.to_owned(), b"a".to_vec())];
+            for failed in [true, false] {
+                let (send, gate) = oneshot::channel();
+                let after = Removal::submitted(async move { gate.await.unwrap() });
+                let first = ctx.start_remove_many(item("first"), Some(after)).await;
+                let second = ctx.start_remove_many(item("second"), Some(first)).await;
+
+                let mut scan = pin!(ctx.scan("second"));
+                assert!(futures::poll!(&mut scan).is_pending());
+                assert_eq!(ctx.scan("free").await.unwrap(), [b"a".to_vec()]);
+                assert!(second.peek().is_none());
+                if failed {
+                    send.send(Err(Error::WriteFailed)).unwrap();
+                    assert!(matches!(second.await, Err(Error::WriteFailed)));
+                } else {
+                    drop(second);
+                    send.send(Ok(())).unwrap();
+                }
+
+                assert_eq!(scan.await.unwrap().is_empty(), !failed);
+                assert_eq!(ctx.scan("first").await.unwrap().is_empty(), !failed);
+            }
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A partial failure stops the batch. Later operations and the caller
+    /// can observe that prefix before the retained file has closed.
+    #[test]
+    fn test_batch_failure_before_close() {
+        let cfg = iouring::Config::default();
+        let dir = cfg.storage_directory().clone();
+        iouring::Runner::new(cfg).start(|ctx| async move {
+            for name in [b"a", b"c"] {
+                drop(ctx.open("p", name).await.unwrap());
+            }
+            let (closing, finish) = ctx.storage().pending.pause_close();
+            let batch = ctx
+                .start_remove_many(
+                    [b"a", b"b", b"c"]
+                        .map(|name| ("p".to_owned(), name.to_vec()))
+                        .into(),
+                    None,
+                )
+                .await;
+            closing.await.unwrap();
+
+            assert!(
+                matches!(batch.peek(), Some(Err(Error::BlobMissing(p, name)))
+                if p == "p" && name == hex(b"b"))
+            );
+            assert_eq!(ctx.scan("p").await.unwrap(), [b"c".to_vec()]);
+            finish.send(()).unwrap();
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Stop the runner between the first unlink and its directory sync.
+    /// Shutdown must drain this batch but can abandon its queued successor.
+    #[test]
+    fn test_shutdown_drains_batch_in_progress() {
+        let cfg = iouring::Config::default();
+        let dir = cfg.storage_directory().clone();
+        let partition = dir.join("p");
+        fs::create_dir_all(&partition).unwrap();
+        for name in [b"a", b"b", b"c"] {
+            fs::write(partition.join(hex(name)), []).unwrap();
+        }
+
+        let (send, ready) = mpsc::channel();
+        let (start, gate) = oneshot::channel();
+        let runner = thread::spawn(move || {
+            iouring::Runner::new(cfg).start(|ctx| async move {
+                let storage = ctx.storage();
+                send.send((storage.pending.clone(), storage.pool.clone()))
+                    .unwrap();
+                gate.await.unwrap();
+
+                let item = |name: &[u8]| ("p".to_owned(), name.to_vec());
+                let first = ctx
+                    .start_remove_many(vec![item(b"a"), item(b"b")], None)
+                    .await;
+                let second = ctx.start_remove_many(vec![item(b"c")], None).await;
+                (first, second)
+            })
+        });
+
+        // Forget takes this lock after unlink and before fsync. No worker
+        // needs the registry to accept the batch or close admission.
+        let (pending, pool) = ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        let entries = pending.entries.lock();
+        start.send(()).unwrap();
+        pool.wait_for_shutdown();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while partition.join(hex(b"a")).try_exists().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(partition.join(hex(b"b")).exists());
+        assert!(!runner.is_finished());
+        drop(entries);
+
+        let (first, second) = runner.join().unwrap();
+        assert!(matches!(first.peek(), Some(Ok(()))));
+        assert!(matches!(second.peek(), Some(Err(Error::Closed))));
+        assert!(!partition.join(hex(b"b")).exists());
+        assert!(partition.join(hex(b"c")).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A completed ticket frees its turns, but the runner cannot release
+    /// the directory or return while the worker is still closing files.
+    #[test]
+    fn test_shutdown_drains_batch_closes() {
+        let cfg = iouring::Config::default();
+        let dir = cfg.storage_directory().clone();
+        // Seed more names than the batch can hold open, without any
+        // other blob handles whose own closes might still be pending.
+        let partition = dir.join("p");
+        fs::create_dir_all(&partition).unwrap();
+        let paths: Vec<_> = (0..40u8).map(|i| partition.join(hex(&[i]))).collect();
+        for path in &paths {
+            fs::write(path, []).unwrap();
+        }
+
+        let (send, ready) = mpsc::channel();
+        let runner = thread::spawn(move || {
+            iouring::Runner::new(cfg).start(|ctx| async move {
+                let (closing, finish) = ctx.storage().pending.pause_close();
+                let removals = (0..40u8).map(|i| ("p".to_owned(), vec![i])).collect();
+                let batch = ctx.start_remove_many(removals, None).await;
+                closing.await.unwrap();
+                batch.await.unwrap();
+                assert!(ctx.scan("p").await.unwrap().is_empty());
+                send.send((ctx.storage().pool.clone(), finish)).unwrap();
+            });
+        });
+
+        let (pool, finish) = ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        pool.wait_for_shutdown();
+        let contender = File::options().write(true).open(dir.join(".hold")).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        let held: usize = paths.iter().map(|p| removed_descriptors(p)).sum();
+        assert!((1..=16).contains(&held));
+        assert!(!runner.is_finished());
+        finish.send(()).unwrap();
+        runner.join().unwrap();
+        assert!(paths.iter().all(|p| removed_descriptors(p) == 0));
+        contender.try_lock().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Shutdown abandons an unresolved dependency and any waiters behind
+    /// it. The missing external signal cannot keep the directory locked.
+    #[test]
+    fn test_shutdown_abandons_waiting_batches() {
+        let cfg = iouring::Config::default();
+        let dir = cfg.storage_directory().clone();
+        let (first, second, ctx) = iouring::Runner::new(cfg).start(|ctx| async move {
+            for name in [b"a", b"b"] {
+                drop(ctx.open("p", name).await.unwrap());
+            }
+            for name in [b"c", b"d"] {
+                drop(ctx.open("q", name).await.unwrap());
+            }
+            let after = Removal::submitted(std::future::pending());
+            let first = ctx
+                .start_remove_many(vec![("p".into(), b"a".to_vec())], Some(after))
+                .await;
+            let second = ctx
+                .start_remove_many(
+                    vec![("p".into(), b"b".to_vec()), ("q".into(), b"c".to_vec())],
+                    None,
+                )
+                .await;
+
+            // The second batch owns q while waiting on p. Cancelling
+            // its waiter must pass q to this already accepted removal.
+            assert!(ctx.remove("q", Some(b"d")).now_or_never().is_none());
+            (first, second, ctx)
+        });
+
+        let late = futures::executor::block_on(
+            ctx.start_remove_many(vec![("p".into(), b"a".to_vec())], None),
+        );
+        for removal in [first, second, late] {
+            assert!(matches!(removal.peek(), Some(Err(Error::Closed))));
+        }
+        drop(ctx);
+        for name in [b"a", b"b"] {
+            assert!(dir.join("p").join(hex(name)).exists());
+        }
+        assert!(dir.join("q").join(hex(b"c")).exists());
+        assert!(!dir.join("q").join(hex(b"d")).exists());
+        let contender = File::options().write(true).open(dir.join(".hold")).unwrap();
+        contender.try_lock().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A blocking caller must get a ticket before deletion and must be
+    /// able to await it even when it owns the only blocking thread.
+    #[test]
+    fn test_removal_batch_on_single_blocking_thread() {
+        let dir = create_test_directory();
+        let cfg = iouring::Config::default()
+            .with_worker_threads(NZUsize!(1))
+            .with_max_blocking_threads(NZU32!(1))
+            .with_storage_directory(dir.clone());
+        iouring::Runner::new(cfg).start(|ctx| async move {
+            let caller = ctx.child("batch").shared(true).spawn(|ctx| async move {
+                drop(ctx.open("p", b"a").await.unwrap());
+                let (send, after) = oneshot::channel();
+                let after = Removal::submitted(async move { after.await.unwrap() });
+                let batch = ctx
+                    .start_remove_many(vec![("p".into(), b"a".to_vec())], Some(after))
+                    .await;
+                assert!(batch.peek().is_none());
+                send.send(Ok(())).unwrap();
+                futures::executor::block_on(batch).unwrap();
+                assert!(ctx.scan("p").await.unwrap().is_empty());
+            });
+            commonware_macros::select! {
+                result = caller => result.unwrap(),
+                _ = ctx.sleep(Duration::from_secs(10)) => panic!("batch exhausted the pool"),
+            }
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Exercise the full storage implementation including native batch
+    /// submission and its runtime-owned waiters.
     #[test]
     fn test_iouring_storage() {
-        iouring::Runner::default().start(|context| async move {
-            // Verify the io_uring storage backend satisfies the shared storage trait suite.
-            let (storage, storage_directory) = create_test_storage();
-            run_storage_tests(context, storage).await;
-            let _ = std::fs::remove_dir_all(storage_directory);
+        let cfg = iouring::Config::default();
+        let dir = cfg.storage_directory().clone();
+        iouring::Runner::new(cfg).start(|context| async move {
+            run_storage_tests(context.child("tests"), context).await;
         });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
