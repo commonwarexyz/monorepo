@@ -1,4 +1,4 @@
-//! A cloneable future whose clones share one output (see [Shared]).
+//! Drive one future from several tasks with [Shared].
 
 use crate::sync::Mutex;
 use futures::task::{ArcWake, waker_ref};
@@ -16,13 +16,11 @@ use std::{
 /// Number of wake targets that fit in the inline notification list.
 const INLINE_WAKES: usize = 4;
 
-/// A cloneable future that drives `F` through whichever clone is polled and resolves every clone
-/// to a clone of its output.
+/// A future that any of its clones can drive. The output is cloned for each caller.
 ///
-/// Several tasks can wait on one future without a task of its own, and each completes even if the
-/// clone that created the future is never polled again. Clones complete together, and a clone
-/// polled after completion resolves immediately. Dropping the last clone drops the inner future,
-/// or its output, after which no [WeakShared] handle can recover it.
+/// The inner future needs no task of its own. Once it completes, polling any clone returns
+/// immediately. Dropping the last clone drops the inner future or its output, after which
+/// no [WeakShared] handle can recover it.
 ///
 /// Polling requires `F` to be [Unpin] (box it first otherwise) and its output to be [Clone].
 /// The shared state is itself the inner future's waker, and a waker must be `'static`, [Send],
@@ -30,15 +28,13 @@ const INLINE_WAKES: usize = 4;
 ///
 /// # Liveness
 ///
-/// Exactly one clone polls the inner future at a time. A clone that finds it busy registers
-/// its waker and returns [Poll::Pending]. Waking the inner future notifies all waiting clones.
-/// Overlapping wakes can coalesce until a clone polls again (see [Wakers](#wakers)).
+/// Only one clone polls the inner future at a time. If the inner future returns
+/// [Poll::Pending], it is polled again only after a wake, including one received
+/// during the poll. Until then, polling a clone only updates its waker.
 ///
-/// If the inner future is woken during a poll, or another clone finds it busy, the polling
-/// clone notifies the others again when it finishes. A clone that went back to sleep can
-/// then observe the result or drive the next poll. Progress never depends on a particular
-/// clone being polled again. Until the inner future is woken, polling a waiting clone only
-/// updates its registration.
+/// A clone that finds a poll in progress registers its waker and returns [Poll::Pending].
+/// When the poll finishes, the waiting clones are notified so that any of them can observe
+/// the result or drive the next poll.
 ///
 /// # Panics
 ///
@@ -47,13 +43,16 @@ const INLINE_WAKES: usize = 4;
 ///
 /// # Wakers
 ///
-/// Waker callbacks may poll or drop a sibling. Cloning, waking and dropping a caller's waker
-/// all happen outside the state lock. Concurrent wakes of the same observer can coalesce until
-/// it polls again. That poll registers for subsequent wakes even if a callback is still running.
+/// Waking the inner future notifies all waiting clones. Wakes for the same clone can
+/// coalesce until it polls again. That poll registers for subsequent wakes even if the
+/// previous callback is still running.
+///
+/// A waker callback can poll or drop another clone. [Shared] clones, wakes, and drops
+/// caller-provided wakers outside the state lock.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Shared<F: Future> {
     inner: Arc<Inner<F>>,
-    /// This clone's slot in [State::wakers], assigned when it first waits.
+    /// This clone's slot in [State::slots], assigned when it first waits.
     key: Option<usize>,
 }
 
@@ -68,8 +67,8 @@ pub struct WeakShared<F: Future>(Weak<Inner<F>>);
 struct Inner<F: Future> {
     /// Number of live [Shared] clones. Once zero, it never increases again.
     clones: AtomicUsize,
-    /// A hint for new observers. Once a poll waits, prepare a waker before
-    /// locking until completion. The stage under the lock is authoritative.
+    /// A hint that a new clone will need a waker. Preparing it before locking saves
+    /// a second lock acquisition. The state under the lock is authoritative.
     waiting: AtomicBool,
     state: Mutex<State<F>>,
 }
@@ -81,10 +80,9 @@ struct State<F: Future> {
     woken: bool,
     /// Whether a clone found the inner future busy since a clone last started polling it.
     contended: bool,
-    /// The waker of each clone waiting on the future, indexed by the clone's key. Completion
-    /// takes them all.
-    wakers: Vec<Slot>,
-    /// Vacant slots that no notifier still owns.
+    /// Registrations indexed by [Shared::key]. Completion or poisoning takes the whole table.
+    slots: Vec<WakerSlot>,
+    /// Vacant indices available for reuse. A wake in progress reserves its index until it ends.
     free: Vec<usize>,
 }
 
@@ -102,25 +100,25 @@ enum Stage<F: Future> {
     Released,
 }
 
-/// A notification borrows a slot by taking its waker out of the lock.
-/// If a clone polls or drops meanwhile, it retires that slot. Only the
-/// notifier can recycle it, so a late return cannot overwrite a new waker.
-enum Slot {
-    /// The observer is registered and can be notified.
+/// One clone's registration. A wake takes the waker out of the table so the callback
+/// can run without the lock. If the clone polls again meanwhile, it gets a new slot.
+enum WakerSlot {
+    /// Registered and ready to be woken.
     Waiting(Waker),
-    /// The notifier owns the waker and will restore it after the callback.
+    /// [Wakes] holds the waker and will restore it if the slot is still in this state.
     Waking,
-    /// The observer dropped or registered a new waker elsewhere.
+    /// No clone uses this slot. It can be reused once it appears in [State::free].
     Vacant,
 }
 
-impl Slot {
+impl WakerSlot {
     fn will_wake(&self, waker: &Waker) -> bool {
         matches!(self, Self::Waiting(old) if old.will_wake(waker))
     }
 }
 
-/// Targets of a nonterminal notification. Keep the common case inline.
+/// Wakers borrowed for a notification, with the first few stored inline.
+/// Dropping [Wakes] restores the registrations still in use.
 struct Wakes<'a, F: Future> {
     inner: &'a Inner<F>,
     inline: [Option<(usize, Waker)>; INLINE_WAKES],
@@ -143,15 +141,15 @@ impl<F: Future> Drop for Wakes<'_, F> {
 
         // Completion and poisoning permanently remove every slot.
         let mut state = self.inner.state.lock();
-        if state.wakers.is_empty() {
+        if state.slots.is_empty() {
             return;
         }
 
         // Restore live registrations. Drop displaced wakers outside the lock.
         for (key, waker) in self.inline.iter_mut().flatten().chain(&mut self.spilled) {
-            let slot = &mut state.wakers[*key];
-            if matches!(slot, Slot::Waking) {
-                *slot = Slot::Waiting(mem::replace(waker, Waker::noop().clone()));
+            let slot = &mut state.slots[*key];
+            if matches!(slot, WakerSlot::Waking) {
+                *slot = WakerSlot::Waiting(mem::replace(waker, Waker::noop().clone()));
             } else {
                 state.free.push(*key);
             }
@@ -165,31 +163,32 @@ impl<F: Future> State<F> {
     #[must_use]
     fn register(&mut self, key: &mut Option<usize>, waker: Waker) -> Option<Waker> {
         if let Some(index) = *key {
-            let slot = &mut self.wakers[index];
-            if let Slot::Waiting(old) = slot {
+            let slot = &mut self.slots[index];
+            if let WakerSlot::Waiting(old) = slot {
                 return Some(mem::replace(old, waker));
             }
 
             // A notification owns the previous slot until it returns.
-            *slot = Slot::Vacant;
+            *slot = WakerSlot::Vacant;
         }
 
-        let slot = Slot::Waiting(waker);
+        let slot = WakerSlot::Waiting(waker);
         *key = Some(if let Some(index) = self.free.pop() {
-            self.wakers[index] = slot;
+            self.slots[index] = slot;
             index
         } else {
-            self.wakers.push(slot);
-            self.wakers.len() - 1
+            self.slots.push(slot);
+            self.slots.len() - 1
         });
         None
     }
 
-    /// A completed future has already taken all the slots. A notification
-    /// in progress will recycle its own slot.
+    /// Remove a clone's registration and return its waker for disposal outside the lock.
+    /// A wake in progress owns the slot until its callback returns.
     #[must_use]
     fn deregister(&mut self, key: usize) -> Option<Waker> {
-        if let Slot::Waiting(waker) = mem::replace(self.wakers.get_mut(key)?, Slot::Vacant) {
+        if let WakerSlot::Waiting(waker) = mem::replace(self.slots.get_mut(key)?, WakerSlot::Vacant)
+        {
             self.free.push(key);
             Some(waker)
         } else {
@@ -206,12 +205,12 @@ impl<F: Future> State<F> {
         };
 
         let mut inline = wakes.inline.iter_mut();
-        for (key, slot) in self.wakers.iter_mut().enumerate() {
-            if Some(key) == except || !matches!(slot, Slot::Waiting(_)) {
+        for (key, slot) in self.slots.iter_mut().enumerate() {
+            if Some(key) == except || !matches!(slot, WakerSlot::Waiting(_)) {
                 continue;
             }
 
-            let Slot::Waiting(waker) = mem::replace(slot, Slot::Waking) else {
+            let WakerSlot::Waiting(waker) = mem::replace(slot, WakerSlot::Waking) else {
                 unreachable!();
             };
             match inline.next() {
@@ -223,9 +222,9 @@ impl<F: Future> State<F> {
     }
 
     /// The terminal notification consumes the registrations.
-    fn finish(&mut self, stage: Stage<F>) -> Vec<Slot> {
+    fn finish(&mut self, stage: Stage<F>) -> Vec<WakerSlot> {
         self.stage = stage;
-        mem::take(&mut self.wakers)
+        mem::take(&mut self.slots)
     }
 }
 
@@ -240,7 +239,7 @@ impl<F: Future> Shared<F> {
                     stage: Stage::Idle(future),
                     woken: true,
                     contended: false,
-                    wakers: Vec::new(),
+                    slots: Vec::new(),
                     free: Vec::new(),
                 }),
             }),
@@ -320,7 +319,7 @@ where
             // inner future needs no registration unless it returns Pending.
             let needs_waker = this
                 .key
-                .map_or(!drive, |key| !state.wakers[key].will_wake(cx.waker()));
+                .map_or(!drive, |key| !state.slots[key].will_wake(cx.waker()));
 
             if needs_waker && registration.is_none() {
                 // Cloning can poll or drop a sibling. Start over because the
@@ -398,13 +397,13 @@ where
                 let own = this
                     .key
                     .take()
-                    .map(|key| mem::replace(&mut state.wakers[key], Slot::Vacant));
+                    .map(|key| mem::replace(&mut state.slots[key], WakerSlot::Vacant));
                 this.inner.waiting.store(false, Ordering::Relaxed);
-                let wakers = state.finish(Stage::Ready(shared));
+                let slots = state.finish(Stage::Ready(shared));
                 drop(state);
                 drop(own);
-                for slot in wakers {
-                    if let Slot::Waiting(waker) = slot {
+                for slot in slots {
+                    if let WakerSlot::Waiting(waker) = slot {
                         waker.wake();
                     }
                 }
@@ -449,15 +448,15 @@ where
     }
 }
 
-/// Poisons a [Shared] when dropped, which happens only if polling its inner future unwinds.
+/// Poison the future if a clone unwinds while it owns the inner future.
 struct Poison<'a, F: Future>(&'a Inner<F>);
 
 impl<F: Future> Drop for Poison<'_, F> {
     fn drop(&mut self) {
         // Wake every waiting clone so it observes the panic instead of waiting forever.
-        let wakers = self.0.state.lock().finish(Stage::Poisoned);
-        for slot in wakers {
-            if let Slot::Waiting(waker) = slot {
+        let slots = self.0.state.lock().finish(Stage::Poisoned);
+        for slot in slots {
+            if let WakerSlot::Waiting(waker) = slot {
                 waker.wake();
             }
         }

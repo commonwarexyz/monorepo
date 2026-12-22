@@ -31,9 +31,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             /// The descriptor reopens `file` through `/proc/self/fd` read only with `O_DIRECT`, so
             /// it reaches the same inode after the name is removed or reused. The open blocks the
             /// caller. When the filesystem rejects direct I/O for this file, `direct` remembers the
-            /// rejection and every call returns `None`. Any other failure, such as a descriptor
-            /// limit or a permission change, returns the error and leaves `direct` empty for the next
-            /// call to try again.
+            /// rejection and every call returns `Ok(None)`. Other failures return the error
+            /// and leave `direct` empty so the next call can try again.
             pub(crate) fn open_direct<'a>(
                 direct: &'a OnceCell<Option<File>>,
                 file: &File,

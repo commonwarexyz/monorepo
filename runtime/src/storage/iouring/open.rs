@@ -1,27 +1,18 @@
-//! The state of one blob open, shared by its blob handle and by the requests issued through it.
+//! File lifetime and durability accounting for one open blob.
 //!
-//! The open's handle and every request issued through it hold the same [`Shared`], so the file, the
-//! directory hold and the open's durability accounting live until the handle is dropped and the
-//! kernel has finished with the file. The last reference publishes unflushed writes and any
-//! retained failure before handing the descriptors to the storage pool to close. The next open
-//! settles that debt before returning ([`Shared::settle_predecessor`]).
+//! The blob and every request issued through it retain the same [`Shared`]. Its last
+//! reference records unsynced writes and any durability failure before handing the
+//! files to the storage pool to close. A reopen checks that record and flushes any
+//! outstanding writes before returning (see [`Shared::settle_predecessor`]).
 //!
-//! The open counts the mutations that no completed sync covers. The adapter records a plain write
-//! or a resize with [`Shared::record_mutation`] before it issues the request, and asks
-//! [`Shared::needs_sync`] before it issues a sync. A sync or durable write takes its snapshot with
-//! [`Shared::begin_sync`] when it is built, acquires the gate ([`Shared::gate`]) before staging,
-//! checks the open again once it holds it, and holds the gate until its outcome is recorded. Each
-//! write, sync or resize calls the `settle_*` method of its kind when its completion is handled on
-//! its worker, so a caller that stops waiting changes nothing. A failed sync or durable write
-//! leaves a failure that the open retains for every later durability request and for the next open.
+//! A plain write or resize records its mutation before registration. A sync or durable
+//! write snapshots the completed mutations it can cover, then acquires [`Shared::gate`]
+//! before staging. It rechecks the open under the gate and holds it until the worker
+//! records the outcome. This keeps durability accounting independent of caller cancellation.
 //!
-//! The open also holds the lazily opened `O_DIRECT` descriptor and the flag that records whether
-//! the cache bypass hint is still worth submitting. Concurrent readers share a storage job
-//! ([`Shared::prepare_direct`]). Each registered read retains the open, so its descriptor
-//! ([`Shared::direct_file`]) outlives the read.
-//!
-//! This module imports nothing from `crate::iouring`, so the engine's requests use it without the
-//! engine and the storage adapter importing each other.
+//! Concurrent uncached reads share one attempt to open a direct descriptor through
+//! [`Shared::prepare_direct`]. Each request keeps that descriptor alive through the
+//! same [`Shared`] as the buffered file.
 
 use super::Pool;
 use crate::{
@@ -66,16 +57,12 @@ impl Files {
     }
 }
 
-/// A blob's file with the writes no completed sync covers.
-///
-/// Every request issued through the open retains it, so it carries the directory hold into the
-/// ring and keeps the open's settlement pending until the kernel has finished with the file.
-/// The last reference publishes any debt for the next open, then queues both descriptors
-/// for closing. The storage thread releases the directory hold after closing them.
+/// One open file and the durability state shared by its handle and requests.
 pub(crate) struct Shared {
     /// Taken only on final drop, after every kernel request has retired.
     files: Option<Files>,
-    /// Readers share the in-progress attempt, including a transient failure.
+    /// The current attempt to open the direct descriptor. Readers share its
+    /// result, but a later read can retry a transient failure.
     opening: Mutex<Option<SharedFuture<oneshot::Receiver<bool>>>>,
     /// Accepts the final close even if the blob outlives the runner.
     pool: Arc<Pool>,
@@ -305,8 +292,8 @@ impl Shared {
         result
     }
 
-    /// Issue one open for concurrent first reads. The job owns the attempt
-    /// so cancellation of the first reader cannot strand another reader.
+    /// Return whether this read can use the direct descriptor. The storage
+    /// job owns the attempt so the first reader can cancel without stranding others.
     pub(super) async fn prepare_direct(self: &Arc<Self>) -> bool {
         // A permanent answer needs neither the mutex nor a job.
         if let Some(result) = self.files().direct.get() {

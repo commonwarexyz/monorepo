@@ -1,18 +1,20 @@
-//! Run synchronous filesystem calls for one storage instance.
+//! A thread pool for one storage instance's synchronous filesystem calls.
 //!
-//! Only the first directory operation is runnable. Finishing its turn
-//! promotes the next one, even if its caller has stopped polling. Other
-//! work, including predecessor flushes and closes, needs no turn.
+//! Opens, scans, and removals take turns in submission order. Releasing a
+//! [`Turn`] moves the next directory job to the ready queue, even if its
+//! caller never polls again. Reopen flushes and direct descriptor opens
+//! go straight to the ready queue.
 //!
-//! Foreground jobs and deferred closes alternate when both are ready.
-//! At most two workers take background closes at a time. A successful open
-//! can also retire a queued file after its turn to limit descriptor use.
-//! On descriptor exhaustion a worker may reclaim a file during its turn
-//! or wait for a close already in progress. It never waits for queued work.
+//! Closing an unlinked file can take longer than unlinking it. Workers
+//! alternate between ready jobs and deferred closes, with a separate
+//! limit on background closes. An opener can help drain a backlog after
+//! its turn. On descriptor exhaustion it can also run a queued close or
+//! wait for a close already in progress. Even a lone worker can make
+//! progress because it never waits for a queued job.
 //!
-//! Storage and its open files own the pool. Workers retain only the queue,
-//! so the last owner can tell even a parked worker to exit. That owner
-//! may be a worker itself and cannot join the threads from its destructor.
+//! Shutdown drains accepted work. If any files outlive the runner, one
+//! worker stays to close them. Workers own only the [`Queue`], so they
+//! cannot keep the [`Pool`] alive while waiting for work.
 
 use crate::Error;
 use commonware_utils::{
@@ -31,7 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Limit background reclamation so foreground jobs can still run.
+/// Maximum number of workers taking closes from the background queue.
 const CLOSE_LIMIT: usize = 2;
 
 /// One synchronous filesystem operation or file close.
@@ -41,25 +43,26 @@ pub(super) type Job = Box<dyn FnOnce() + Send>;
 pub(super) struct Pool(Arc<Queue>);
 
 struct Queue {
-    /// All scheduling decisions are made under this lock.
+    /// Work queues and worker counts, updated together under one lock.
     state: Mutex<State>,
-    /// Wake shutdown when the last job finishes.
+    /// Notifies shutdown to recheck whether all work has drained.
     drained: Condvar,
-    /// Only completion of a close wakes workers waiting for a descriptor.
+    /// Signals a completed close to workers retrying a descriptor allocation.
     reclaimed: Condvar,
-    /// Maximum simultaneous filesystem calls.
+    /// Maximum number of storage threads, including the resident.
     limit: usize,
-    /// Maximum concurrent background closes. A foreground job can still
-    /// run while every allowed close is busy.
+    /// Maximum concurrent background closes. Below the thread limit
+    /// unless the pool has only one worker.
     close_limit: usize,
-    /// Idle lifetime of a worker beyond the first.
+    /// How long a surplus worker waits for work before it can retire.
     keep_alive: Duration,
     #[cfg(test)]
     fail_growth: AtomicBool,
 }
 
-/// A foreground worker owns the close until the descriptors have dropped.
-/// Only count work that can finish without another turn or pool job.
+/// Counts a foreground close until its descriptors drop. Workers short of
+/// descriptors may wait for it, so the close must finish without waiting
+/// for a directory turn or another job.
 pub(super) struct ReclaimGuard(Arc<Queue>);
 
 impl ReclaimGuard {
@@ -79,29 +82,31 @@ impl Drop for ReclaimGuard {
 
 #[derive(Default)]
 struct State {
-    /// Ready caller-awaited jobs in submission order.
+    /// Foreground jobs in the order they became runnable.
     jobs: VecDeque<Job>,
-    /// Physical file reclamation can be slow even after a durable unlink.
+    /// Deferred closes. Background workers take the oldest, helpers the newest.
     closes: VecDeque<Job>,
-    /// Workers currently executing deferred closes.
+    /// Background closes counting against [`Queue::close_limit`].
     closing: usize,
-    /// Foreground workers closing files outside the background limit.
+    /// Foreground closes tracked by [`ReclaimGuard`], outside the background limit.
     reclaiming: usize,
-    /// Alternate when both queues are ready so neither can starve.
+    /// Whether to take a close next when both queues have runnable work.
     prefer_close: bool,
-    /// While one directory job has the turn, its successors wait here.
+    /// Successors of the current directory job, in submission order.
+    /// `None` means the next submission can take the turn immediately.
     waiting: Option<VecDeque<Job>>,
-    /// Live workers, including threads being started outside the lock.
+    /// Workers started or reserved for spawning, including idle workers.
     threads: usize,
-    /// Thread numbers are reserved before spawning, then reused after retirement.
+    /// Set bits identify worker numbers in use or reserved for spawning.
     numbers: BitMap,
-    /// Workers executing a job outside the lock.
+    /// Workers running a job or a close.
     busy: usize,
-    /// Refuse new calls, but still accept closes from escaped blobs.
+    /// Whether shutdown has stopped new submissions. Closes are still accepted.
     closed: bool,
-    /// Wake the most recently parked worker so idle peers can expire.
+    /// Parked workers in the order they went idle.
     idle: Vec<thread::Thread>,
-    /// Each open can still submit one close, even after shutdown.
+    /// Blob opens whose final close has yet to be queued. Each keeps the
+    /// resident worker alive, even after shutdown.
     files: usize,
 }
 
@@ -190,7 +195,7 @@ impl Drop for Turn {
 }
 
 impl Pool {
-    /// Start one resident. A backlog may grow the pool up to `limit`.
+    /// Start the resident worker. The pool grows up to `limit` when all workers are busy.
     pub(super) fn start(limit: usize, keep_alive: Duration) -> Arc<Self> {
         assert!(limit > 0);
         let mut state = State::default();
@@ -213,8 +218,9 @@ impl Pool {
         Arc::new(Self(queue))
     }
 
-    /// Transfer ownership before waiting for the result. Abandoning the
-    /// receiver never interrupts a syscall sequence.
+    /// Run `f` on a storage worker without taking a directory turn. Return
+    /// its result or resume its panic on the caller. Dropping the future
+    /// does not cancel an accepted job.
     pub(super) async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> Result<T, Error> + Send + 'static,
@@ -352,15 +358,15 @@ impl Pool {
         }
     }
 
-    /// Called after the rings retire their final requests. A queued directory
-    /// operation always has a runnable or executing predecessor.
+    /// Stop accepting jobs and wait for admitted work and queued closes to
+    /// finish. Files still in use can submit their closes after this returns.
     pub(super) fn shutdown(&self) {
         let mut state = self.0.state.lock();
         state.closed = true;
         state.wake_all();
 
-        // A file that outlives the runner can still enqueue a close.
-        // Keep just the resident for it once all admitted jobs have drained.
+        // A waiting directory job always has a ready or running predecessor.
+        // Only the resident stays if a file can still enqueue a close.
         while state.busy != 0
             || !state.jobs.is_empty()
             || !state.closes.is_empty()
@@ -382,12 +388,13 @@ impl Drop for Pool {
 }
 
 impl Queue {
-    /// A foreground job can wake a worker even while closes are queued.
+    /// Queue a runnable foreground job and wake an idle worker if available.
     fn push(mut state: MutexGuard<'_, State>, job: Job) {
         state.jobs.push_back(job);
         Self::wake_one(state);
     }
 
+    /// Wake the most recently parked worker, if any, so idle peers can retire.
     fn wake_one(mut state: MutexGuard<'_, State>) {
         if let Some(worker) = state.idle.pop() {
             drop(state);
@@ -431,7 +438,7 @@ impl Queue {
         }
     }
 
-    /// Threads share no runtime state and never own a ring.
+    /// Start a storage worker with the reserved thread number.
     fn spawn(self: &Arc<Self>, number: u64) -> io::Result<()> {
         #[cfg(test)]
         if number != 0 && self.fail_growth.swap(false, Ordering::Relaxed) {
@@ -445,6 +452,8 @@ impl Queue {
         Ok(())
     }
 
+    /// Run jobs until shutdown or idle retirement. Worker zero stays until
+    /// the pool is closed, all jobs finish, and no file can queue another close.
     fn run(self: Arc<Self>, number: u64) {
         let resident = number == 0;
         let me = thread::current();

@@ -4,9 +4,9 @@
 //! calling thread and the others on threads of their own named
 //! `iou-pool-{index}`. Each dedicated task gets a separate thread and io_uring
 //! ring. Blocking tasks run one at a time on blocking threads, each as the root
-//! of its blocking worker, which has no ring and whose I/O the blocking I/O
-//! worker performs. All workers share configuration and services through
-//! [`Shared`], while execution state stays in each worker's [`Local`].
+//! of its ringless worker. One blocking I/O worker handles their ring
+//! requests. Workers share configuration and services through [`Shared`],
+//! while execution state stays in each worker's [`Local`].
 //!
 //! ## Layout
 //!
@@ -179,18 +179,17 @@
 //! a task left behind find theirs closed. A worker that fails is replaced by a
 //! new one. [`blocking`] describes how blocking threads wait for tasks.
 //!
-//! I/O and sleeps register on the polling worker. An uncached read may first
-//! wait for its descriptor and resume on another worker before registering.
-//! A blocking worker hands its I/O to the blocking I/O worker. A request on
-//! a worker's own ring is observed locally until its first poll on another
-//! thread. The owner then forwards the result through a channel that every
-//! later poll uses. A blocking task's I/O is observed through such a
-//! channel from registration on, since no thread that polls it owns the ring
-//! that performs it. Later polls of a sleep use its registering worker's timers
-//! even on another thread. A drop on that worker queues removal while the
-//! worker is open. Otherwise the drop removes the registration directly (see
-//! [`super::sched::timers`]). Mailboxes carry root wakes, the observation
-//! transfers and cancellations of I/O, and the admissions and releases of
+//! A ring request stays on the worker whose ring executes it. An uncached
+//! read can move between workers while waiting for its descriptor, before
+//! registration. After registration, the first poll on another thread asks
+//! the owner to forward the result through a channel. Every later poll uses
+//! that channel. Blocking tasks use a channel from the start because the
+//! blocking I/O worker owns their requests.
+//!
+//! A sleep stays in the timers of the worker that first polled it. Dropping
+//! it on that worker while it is open queues removal. Other drops remove it
+//! directly (see [`super::sched::timers`]). Mailboxes carry root wakes, I/O
+//! forwarding and cancellation requests, and admissions and releases of
 //! blocking tasks' I/O.
 //!
 //! Each turn polls a bounded batch of tasks and checks the root's wake flag,
@@ -262,7 +261,8 @@
 //!                                  take a worker failure sent meanwhile
 //!                                                    |
 //!                                                    v
-//!                                  drain admitted storage jobs and closes
+//!                                  stop new storage jobs and drain the
+//!                                  storage pool, including queued closes
 //!                                                    |
 //!                                                    v
 //!                                        return result or resume panic
