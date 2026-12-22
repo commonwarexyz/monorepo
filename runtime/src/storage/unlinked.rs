@@ -13,9 +13,17 @@ use std::{
 /// A storage instance's side of a blob removal: its partition directories, and what it records
 /// about them and about the names of its blobs.
 ///
-/// [Unlinked::remove] calls the methods in the order they are declared and stops at the first
-/// failure.
+/// [Unlinked::remove] completes each directory sync before starting the next removal.
 pub(crate) trait Records {
+    /// Allow the storage instance to recover descriptors for a directory open
+    /// if the batch has already given up its own descriptors.
+    fn with_fd_recovery(
+        &self,
+        mut open: impl FnMut() -> Result<File, Error>,
+    ) -> Result<File, Error> {
+        open()
+    }
+
     /// Open the directory of `partition` at `path` for the sync that makes the removal of its
     /// blob `name` durable (see [open_partition_dir]).
     fn open_dir(&self, path: &Path, partition: &str, name: &[u8]) -> Result<File, Error> {
@@ -81,20 +89,21 @@ impl Unlinked {
         partition: &str,
         name: &[u8],
     ) -> Result<(), Error> {
-        // Open the directory for the sync below before the blob can take a descriptor. The
-        // blobs already held open may have taken the last one, and they can be given back, at
-        // the cost of closing them inside the turn.
+        // Open the directory before the blob can take a descriptor. On
+        // exhaustion, reclaim our own files before waiting on unrelated
+        // closes. Never repeat an unlink or a sync.
         let path = root.join(partition);
-        let dir = match records.open_dir(&path, partition, name) {
+        let open = || records.open_dir(&path, partition, name);
+        let dir = records.with_fd_recovery(|| match open() {
             Err(Error::BlobOpenFailed(_, _, err))
                 if !self.is_empty()
                     && matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
             {
                 self.0.clear();
-                records.open_dir(&path, partition, name)?
+                open()
             }
-            dir => dir?,
-        };
+            dir => dir,
+        })?;
 
         // Invalidate before unlinking so a failed removal cannot leave the partition marked
         // durable. Only a surviving partition regains its record after a successful sync.

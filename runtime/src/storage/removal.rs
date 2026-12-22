@@ -23,10 +23,11 @@ use std::{
 #[derive(Clone)]
 #[must_use = "dropping a removal discards its batch's result"]
 pub struct Removal {
-    // None represents immediate success without allocating a shared future.
+    // Immediate success needs no future. A published result also lets a
+    // holder drop its future and deregister its waker.
     completion: Option<Shared<BoxFuture<'static, Result<(), Error>>>>,
-    // A producer that publishes before waking observers lets peek read
-    // the result directly, even while the shared future is still asleep.
+    // Both peek and poll can read a published result before the
+    // producer wakes observers registered with the shared future.
     published: Option<Arc<OnceLock<Result<(), Error>>>>,
 }
 
@@ -91,6 +92,13 @@ impl Future for Removal {
     type Output = Result<(), Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(outcome) = self.published.as_ref().and_then(|slot| slot.get()).cloned() {
+            // Deregister any waker from an earlier pending poll. Keep the
+            // published result for subsequent polls and clones.
+            self.completion = None;
+            return Poll::Ready(outcome);
+        }
+
         let Some(completion) = self.completion.as_mut() else {
             return Poll::Ready(Ok(()));
         };

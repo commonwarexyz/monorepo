@@ -2,7 +2,9 @@
 //!
 //! Opens, scans, and removals take turns within each partition. Releasing
 //! a [`Turn`] moves that partition's next directory job to the ready queue,
-//! even if its caller never polls again. Reopen flushes and direct descriptor
+//! even if its caller never polls again. A batch reserves all of its
+//! partitions together. The last turn it acquires makes it runnable once
+//! its dependency has succeeded. Reopen flushes and direct descriptor
 //! opens go straight to the ready queue.
 //!
 //! Closing an unlinked file can take longer than unlinking it. Workers
@@ -17,7 +19,10 @@
 //! cannot keep the [`Pool`] alive while waiting for work.
 
 use super::{Unlinked, open::Files};
-use crate::Error;
+use crate::{
+    Error,
+    iouring::slab::{Id, Slab},
+};
 use commonware_utils::{
     bitmap::BitMap,
     channel::oneshot,
@@ -115,7 +120,9 @@ struct State {
     prefer_close: bool,
     /// Each entry has one owner (a job or a batch reservation).
     /// Its successors wait here without occupying a worker.
-    waiting: HashMap<String, VecDeque<Job>>,
+    waiting: HashMap<String, VecDeque<Waiter>>,
+    /// One entry per batch still waiting on at least one partition.
+    batches: Slab<Batch>,
     /// Workers started or reserved for spawning, including idle workers.
     threads: usize,
     /// Set bits identify worker numbers in use or reserved for spawning.
@@ -183,14 +190,83 @@ impl State {
     }
 }
 
-/// All of a batch's places in the partition queues. An abandoned
-/// reservation releases granted turns immediately. Pending handoffs
-/// release their turns when they find the receiver gone.
+/// The next operation in one partition. A batch has one position in
+/// each busy partition, all referring to the same [Batch].
+enum Waiter {
+    Job(Job),
+    Batch(Id),
+}
+
+/// A contended batch can receive its last turn before or after its job.
+#[derive(Default)]
+struct Batch {
+    /// Partitions whose predecessors have yet to release their turns.
+    remaining: usize,
+    /// Installed once the dependency has succeeded.
+    job: Option<Job>,
+}
+
+/// A batch's positions in all of its partition queues. A failed or
+/// abandoned dependency removes pending positions and releases held turns.
 pub(super) struct Reservation {
-    /// Partitions available at submission.
-    pub(super) turns: Vec<Turn>,
-    /// Handoffs from partitions with a queued predecessor.
-    pub(super) waiting: Vec<oneshot::Receiver<Turn>>,
+    /// The pool that granted these positions.
+    queue: Arc<Queue>,
+    /// Every reserved partition, once each, including turns not yet granted.
+    partitions: Vec<String>,
+    /// The last grant retires this id, even if the dependency is still pending.
+    pending: Option<Id>,
+}
+
+impl Reservation {
+    /// Commit the batch to storage. If it already owns every turn, queue
+    /// it now. Otherwise the last predecessor will queue it directly.
+    pub(super) fn submit(mut self, work: impl FnOnce(Self) + Send + 'static) {
+        let queue = self.queue.clone();
+        let pending = self.pending.take();
+        let job: Job = Box::new(move || work(self));
+
+        let mut state = queue.state.lock();
+        if let Some(batch) = pending.and_then(|id| state.batches.get_mut(id)) {
+            batch.job = Some(job);
+        } else {
+            Queue::push(state, job);
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock();
+        // Only an unsubmitted reservation can still have queued positions.
+        // A retired id means every turn has already been granted.
+        let cancelled = self
+            .pending
+            .filter(|&id| state.batches.remove(id).is_some());
+        let mut wake = false;
+        for partition in self.partitions.drain(..) {
+            if let Some(id) = cancelled {
+                let waiting = state.waiting.get_mut(&partition).unwrap();
+                if let Some(index) = waiting
+                    .iter()
+                    .rposition(|waiter| matches!(waiter, Waiter::Batch(other) if *other == id))
+                {
+                    waiting.remove(index);
+                    continue;
+                }
+            }
+
+            // We own this turn. A worker picking up the first ready job
+            // wakes peers for any further jobs released by this batch.
+            if let Some(job) = self.queue.release(&mut state, partition) {
+                state.jobs.push_back(job);
+                wake = true;
+            }
+        }
+
+        if wake {
+            Queue::wake_one(state);
+        }
+    }
 }
 
 /// A directory operation releases its turn on every exit, including a panic.
@@ -219,18 +295,7 @@ impl Drop for Turn {
     fn drop(&mut self) {
         let partition = mem::take(&mut self.partition);
         let mut state = self.queue.state.lock();
-        let Entry::Occupied(mut entry) = state.waiting.entry(partition) else {
-            unreachable!("a directory turn must have a partition queue");
-        };
-        let Some(job) = entry.get_mut().pop_front() else {
-            entry.remove();
-
-            // A submitter racing shutdown may release the final turn
-            // outside a storage worker after the pool has sealed.
-            if state.closed && state.waiting.is_empty() {
-                state.wake_all();
-                self.queue.drained.notify_all();
-            }
+        let Some(job) = self.queue.release(&mut state, partition) else {
             return;
         };
 
@@ -327,7 +392,7 @@ impl Pool {
         }
 
         match state.waiting.entry(key) {
-            Entry::Occupied(mut entry) => entry.get_mut().push_back(job),
+            Entry::Occupied(mut entry) => entry.get_mut().push_back(Waiter::Job(job)),
             Entry::Vacant(entry) => {
                 entry.insert(VecDeque::new());
                 Queue::push(state, job);
@@ -339,44 +404,41 @@ impl Pool {
     /// Claim every partition in one critical section. Two batches can
     /// never get opposite positions in the queues they share.
     ///
-    /// A vacant queue grants its turn immediately. A busy one hands its
-    /// turn to the waiter when the predecessor releases it. Register all
-    /// of these handoffs before waiting for any of them.
+    /// A vacant queue grants its turn immediately. For each busy partition,
+    /// count one grant still due and place its batch id behind the predecessor.
     pub(super) fn reserve(&self, removals: &[(String, Vec<u8>)]) -> Result<Reservation, Error> {
         let mut names: Vec<_> = removals.iter().map(|(name, _)| name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
+        let partitions: Vec<_> = names.into_iter().map(str::to_owned).collect();
 
-        let mut turns = Vec::with_capacity(names.len());
-        let mut waiting = Vec::new();
         let mut state = self.0.state.lock();
         if state.closed {
             return Err(Error::Closed);
         }
 
-        for name in names {
-            let partition = name.to_owned();
-            let turn = Turn {
-                queue: self.0.clone(),
-                partition: partition.clone(),
-                // An abandoned waiter can release this turn off the pool.
-                wake: true,
-            };
-            match state.waiting.entry(partition) {
+        let State {
+            waiting, batches, ..
+        } = &mut *state;
+        let mut pending = None;
+        for partition in &partitions {
+            match waiting.entry(partition.clone()) {
                 Entry::Vacant(entry) => {
                     entry.insert(VecDeque::new());
-                    turns.push(turn);
                 }
                 Entry::Occupied(mut entry) => {
-                    let (send, receive) = oneshot::channel();
-                    entry.get_mut().push_back(Box::new(move || {
-                        let _ = send.send(turn);
-                    }));
-                    waiting.push(receive);
+                    let id = *pending.get_or_insert_with(|| batches.insert(Batch::default()));
+                    batches.get_mut(id).unwrap().remaining += 1;
+                    entry.get_mut().push_back(Waiter::Batch(id));
                 }
             }
         }
-        Ok(Reservation { turns, waiting })
+
+        Ok(Reservation {
+            queue: self.0.clone(),
+            partitions,
+            pending,
+        })
     }
 
     /// Register an open and keep the resident worker alive for its final close.
@@ -475,6 +537,36 @@ impl Drop for Pool {
 }
 
 impl Queue {
+    /// Pass one partition to its successor. A batch only becomes runnable
+    /// on the last grant, and only if its dependency has already succeeded.
+    fn release(&self, state: &mut State, partition: String) -> Option<Job> {
+        let Entry::Occupied(mut entry) = state.waiting.entry(partition) else {
+            unreachable!("a directory turn must have a partition queue");
+        };
+        match entry.get_mut().pop_front() {
+            Some(Waiter::Job(job)) => Some(job),
+            Some(Waiter::Batch(id)) => {
+                let batch = state.batches.get_mut(id).unwrap();
+                batch.remaining -= 1;
+                if batch.remaining != 0 {
+                    return None;
+                }
+                state.batches.remove(id).unwrap().job
+            }
+            None => {
+                entry.remove();
+
+                // A submitter racing shutdown may release the final turn
+                // outside a storage worker after the pool has sealed.
+                if state.closed && state.waiting.is_empty() {
+                    state.wake_all();
+                    self.drained.notify_all();
+                }
+                None
+            }
+        }
+    }
+
     /// Queue a runnable foreground job and wake an idle worker if available.
     fn push(mut state: MutexGuard<'_, State>, job: Job) {
         state.jobs.push_back(job);
@@ -911,6 +1003,52 @@ mod tests {
         }
         pool.shutdown();
         assert!(pool.0.state.lock().waiting.is_empty());
+    }
+
+    /// A failed dependency must leave no handoff behind a busy partition.
+    /// Keep a real successor queued throughout to check its position survives.
+    #[test]
+    fn test_batch_cancellation_removes_waiters() {
+        let pool = Pool::start(1, TIMEOUT);
+        let items = [("busy".to_owned(), vec![1]), ("free".to_owned(), vec![2])];
+        let owner = pool.reserve(&items[..1]).unwrap();
+        let (send, receive) = mpsc::channel();
+        pool.submit_ordered("busy", move |_| send.send(()).unwrap())
+            .unwrap();
+
+        for _ in 0..32 {
+            drop(pool.reserve(&items).unwrap());
+            assert!(!pool.has_turn("free"));
+        }
+        assert_eq!(pool.0.state.lock().waiting["busy"].len(), 1);
+
+        drop(owner);
+        receive.recv_timeout(TIMEOUT).unwrap();
+        pool.shutdown();
+    }
+
+    /// The last grant can arrive while a dependency is still pending.
+    /// Reusing the slot for another batch must not redirect the first job.
+    #[test]
+    fn test_batch_grant_before_dependency() {
+        let pool = Pool::start(1, TIMEOUT);
+        let items = [("a".to_owned(), vec![1]), ("b".to_owned(), vec![2])];
+        let a = pool.reserve(&items[..1]).unwrap();
+        let first = pool.reserve(&items[..1]).unwrap();
+        drop(a);
+
+        // Only the second batch is still waiting on a partition.
+        let b = pool.reserve(&items[1..]).unwrap();
+        let second = pool.reserve(&items[1..]).unwrap();
+        let (send, receive) = mpsc::channel();
+        let next = send.clone();
+        second.submit(move |_| next.send(2).unwrap());
+        first.submit(move |_| send.send(1).unwrap());
+        assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 1);
+
+        drop(b);
+        assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 2);
+        pool.shutdown();
     }
 
     /// An external caller can reserve a batch just before admission

@@ -566,6 +566,9 @@ impl Config {
     /// Even sequential removals can keep every thread busy closing files,
     /// delaying other filesystem calls until a thread is free.
     ///
+    /// Each running removal batch can hold up to 16 unlinked files and
+    /// one directory open. Allow for these descriptors when sizing the pool.
+    ///
     /// These threads have no rings and do not count toward
     /// [`Self::with_max_blocking_threads`].
     pub const fn with_max_storage_threads(mut self, threads: NonZeroU32) -> Self {
@@ -1331,10 +1334,9 @@ impl crate::Storage for Context {
         let storage = &self.shared.storage;
         let (removal, wait) = storage.inner().submit_batch(removals, after);
 
-        // Only a batch waiting for a turn or a dependency needs an async
-        // task. It belongs to the runner, independent of the caller's tree.
-        // Clearing it during shutdown releases the turns and closes the
-        // completion. The storage pool drains work already handed to it.
+        // The runner owns the dependency wait, independent of the caller's
+        // tree. Clearing the task at shutdown releases the batch's positions
+        // and closes its completion. Storage drives all partition waits.
         if let Some(wait) = wait
             && let Err(task) =
                 Task::register(wait, &self.shared.tasks, Arc::downgrade(&self.shared.pool))
