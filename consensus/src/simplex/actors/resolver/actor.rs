@@ -1560,7 +1560,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::closed(false)]
-    #[should_panic(expected = "failed to read certificate")]
+    #[commonware_macros::should_abort(expected = "failed to read certificate")]
     #[case::failed(true)]
     fn interrupted_certificate_read(#[case] fail: bool) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {

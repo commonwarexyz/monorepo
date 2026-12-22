@@ -1973,8 +1973,10 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(
+        expected = "Failed to initialize store with bits: MissingRecord(6)"
+    )]
     #[test_traced]
-    #[should_panic(expected = "Failed to initialize store with bits: MissingRecord(6)")]
     fn test_init_none_option_missing_record_panics() {
         // Initialize the deterministic context
         let executor = deterministic::Runner::default();

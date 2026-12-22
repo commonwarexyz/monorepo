@@ -778,8 +778,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "load target must be empty")]
+    #[commonware_macros::should_abort(expected = "load target must be empty")]
     fn test_range_load_into_loaded_partition_panics() {
         deterministic::Runner::default().start(|context| async move {
             let index = Index::<OneCap, u64, 1>::new(context, OneCap);
@@ -826,8 +825,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_split_cursor_delete_before_next_panics() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_split_index(context);

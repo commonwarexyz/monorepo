@@ -291,8 +291,9 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "completed state sync height cannot move backward")]
+    #[commonware_macros::should_abort(
+        expected = "completed state sync height cannot move backward"
+    )]
     fn complete_height_cannot_move_backward() {
         deterministic::Runner::default().start(|context| async move {
             let partition_prefix = "complete_height_cannot_move_backward";

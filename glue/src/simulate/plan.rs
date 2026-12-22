@@ -1389,8 +1389,7 @@ mod tests {
     }
 
     /// Draining the accepted backlog after completion must not start delayed validators.
-    #[test]
-    #[should_panic(expected = "delayed validators were never started")]
+    #[commonware_macros::should_abort(expected = "delayed validators were never started")]
     fn delayed_start_does_not_follow_completion() {
         // The active node queues three tips at once. Completion commits after the
         // first tip, while the delay round is only reached by the queued third tip.
@@ -1654,8 +1653,9 @@ mod tests {
     }
 
     /// A participant that passes the window before another enters it fails the run.
-    #[test]
-    #[should_panic(expected = "reported processed height must not be past the crash window")]
+    #[commonware_macros::should_abort(
+        expected = "reported processed height must not be past the crash window"
+    )]
     fn processed_height_crash_requires_every_participant_inside_window() {
         // The fast validator processes height 10, past the window, after about 100ms. The slow
         // validator has then processed only height 3 and has yet to enter the window.

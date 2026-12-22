@@ -1496,8 +1496,7 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
         );
     }
 
-    #[test]
-    #[should_panic(expected = "registered with different type")]
+    #[commonware_macros::should_abort(expected = "registered with different type")]
     fn test_duplicate_metrics_different_type_panics() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {

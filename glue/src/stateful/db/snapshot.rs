@@ -283,8 +283,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "published height must not regress")]
+    #[commonware_macros::should_abort(expected = "published height must not regress")]
     fn publish_rejects_a_lower_height() {
         deterministic::Runner::default().start(|context| async move {
             let (mut publisher, _subscriber) = Publisher::<u32>::new(&context);

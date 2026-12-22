@@ -967,8 +967,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "ranges must be sorted and non-overlapping")]
     #[test_traced("DEBUG")]
-    #[should_panic(expected = "ranges must be sorted and non-overlapping")]
     fn test_sealed_read_many_into_rejects_unsorted_offsets() {
         let executor = deterministic::Runner::default();
         executor.start(|context: deterministic::Context| async move {

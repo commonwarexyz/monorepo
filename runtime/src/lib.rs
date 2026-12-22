@@ -22,6 +22,38 @@
 //! On Linux, pools in the same runner try to use disjoint sets of CPUs.
 //! Clone a strategy to share its workers.
 //!
+//! # Panics
+//!
+//! The application chooses its [panic strategy](https://doc.rust-lang.org/cargo/reference/profiles.html#panic).
+//! For nodes that should stop on any Rust panic, set `panic = "abort"` in the application's
+//! deployment profile. A panic then terminates the process on every runner, even inside
+//! [`catch_unwind`](std::panic::catch_unwind).
+//!
+//! With `panic = "unwind"`, a task can catch a panic around isolated application work whose
+//! state it can safely discard. Return a `Result` to report the failure. Awaiting a [`Handle`]
+//! only receives the task's result. It cannot catch a panic in the spawned task.
+//!
+//! **All runners abort the process** if a panic escapes construction, polling or
+//! destruction of the root or an admitted task. This covers synchronous factories,
+//! futures dropped before their first poll, after completion, on cancellation or during
+//! shutdown, and results the runtime cannot deliver. The same rule applies to ordinary,
+//! blocking and dedicated tasks, even if their handles were dropped. An unwind escaping
+//! a Commonware worker or its internal jobs also aborts the process.
+//!
+//! These guarantees apply where Commonware calls the task or job. They exclude raw
+//! `tokio::spawn` tasks, independent executors, and values already delivered to callers.
+//! An offloaded [strategy](Strategizer::strategy) job returns an unwinding panic to its
+//! awaiting caller. Dropping the result future can discard that panic.
+//!
+//! Custom wakers and destructors must not panic. For example, Tokio can invoke a timer
+//! waker on its own driver, outside a Commonware task. An unwind there can be contained
+//! by Tokio and leave the runtime unable to make progress. The same callback on a
+//! Commonware io_uring worker aborts the process.
+//!
+//! Panics provide no guarantee of graceful shutdown or cleanup. A hook or destructor can
+//! run or block before an unwind reaches the runtime. Catching a panic across Commonware
+//! internals does not make the affected state safe to reuse.
+//!
 //! # Status
 //!
 //! Stability varies by primitive. See [README](https://github.com/commonwarexyz/monorepo#stability) for details.
@@ -182,8 +214,6 @@ stability_scope!(BETA {
     /// Errors that can occur when interacting with the runtime.
     #[derive(Error, Debug, Clone)]
     pub enum Error {
-        #[error("exited")]
-        Exited,
         /// The resource is closed. Network and storage operations return this
         /// error when the runtime revokes the local handle.
         #[error("closed")]
@@ -267,7 +297,7 @@ stability_scope!(BETA {
         /// Context defines the environment available to tasks.
         type Context;
 
-        /// Start running a root task.
+        /// Start running a root task. See the [panic policy](crate#panics).
         ///
         /// When this function returns, all spawned tasks will be canceled. If clean
         /// shutdown cannot be implemented via `Drop`, consider using [Spawner::stop] and
@@ -397,7 +427,7 @@ stability_scope!(BETA {
         /// Spawn a task with the current context.
         ///
         /// Unlike directly awaiting a future, the task starts running immediately even if the caller
-        /// never awaits the returned [`Handle`].
+        /// never awaits the returned [`Handle`]. See the [panic policy](crate#panics).
         ///
         /// # Mandatory Supervision
         ///
@@ -1425,7 +1455,6 @@ mod tests {
     };
     use rstest::rstest;
     use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
         pin::Pin,
         sync::{
             Arc,
@@ -1439,7 +1468,6 @@ mod tests {
     fn test_closed_or_aborted() {
         assert!(Error::Closed.is_closed_or_aborted());
         assert!(Error::Aborted.is_closed_or_aborted());
-        assert!(!Error::Exited.is_closed_or_aborted());
         assert!(!Error::Timeout.is_closed_or_aborted());
         assert!(!Error::WriteFailed.is_closed_or_aborted());
     }
@@ -1721,118 +1749,6 @@ mod tests {
             handle.abort();
             assert!(matches!(handle.await, Err(Error::Closed)));
         });
-    }
-
-    #[rstest]
-    #[case::deterministic(deterministic::Runner::default())]
-    #[case::deterministic_caught(deterministic::Runner::new(
-        deterministic::Config::default().with_catch_panics(true)
-    ))]
-    #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    #[case::tokio_caught(tokio::Runner::new(tokio::Config::default().with_catch_panics(true)))]
-    #[cfg_attr(target_os = "linux", case::iouring_caught(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
-    #[should_panic(expected = "blah")]
-    fn test_panic_aborts_root<R: Runner>(#[case] runner: R) {
-        let result: Result<(), Error> = runner.start(|_| async move {
-            panic!("blah");
-        });
-        result.unwrap_err();
-    }
-
-    #[rstest]
-    #[case::deterministic(deterministic::Runner::default())]
-    #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    #[should_panic(expected = "blah")]
-    fn test_panic_aborts_spawn<R: Runner>(#[case] runner: R)
-    where
-        R::Context: Spawner + Clock,
-    {
-        runner.start(|context| async move {
-            context.child("panic").spawn(|_| async move {
-                panic!("blah");
-            });
-
-            // Loop until panic
-            loop {
-                context.sleep(Duration::from_millis(100)).await;
-            }
-        });
-    }
-
-    #[rstest]
-    #[case::deterministic(deterministic::Runner::new(
-        deterministic::Config::default().with_catch_panics(true)
-    ))]
-    #[case::tokio(tokio::Runner::new(tokio::Config::default().with_catch_panics(true)))]
-    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
-    fn test_panic_aborts_spawn_caught<R: Runner>(#[case] runner: R)
-    where
-        R::Context: Spawner + Clock,
-    {
-        let result: Result<(), Error> = runner.start(|context| async move {
-            let result = context.child("panic").spawn(|_| async move {
-                panic!("blah");
-            });
-            result.await
-        });
-        assert!(matches!(result, Err(Error::Exited)));
-    }
-
-    #[rstest]
-    #[case::deterministic(deterministic::Runner::default())]
-    #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    #[should_panic(expected = "boom")]
-    fn test_multiple_panics<R: Runner>(#[case] runner: R)
-    where
-        R::Context: Spawner + Clock,
-    {
-        runner.start(|context| async move {
-            context.child("panic").spawn(|_| async move {
-                panic!("boom 1");
-            });
-            context.child("panic").spawn(|_| async move {
-                panic!("boom 2");
-            });
-            context.child("panic").spawn(|_| async move {
-                panic!("boom 3");
-            });
-
-            // Loop until panic
-            loop {
-                context.sleep(Duration::from_millis(100)).await;
-            }
-        });
-    }
-
-    #[rstest]
-    #[case::deterministic(deterministic::Runner::new(
-        deterministic::Config::default().with_catch_panics(true)
-    ))]
-    #[case::tokio(tokio::Runner::new(tokio::Config::default().with_catch_panics(true)))]
-    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
-    fn test_multiple_panics_caught<R: Runner>(#[case] runner: R)
-    where
-        R::Context: Spawner + Clock,
-    {
-        let (res1, res2, res3) = runner.start(|context| async move {
-            let handle1 = context.child("panic").spawn(|_| async move {
-                panic!("boom 1");
-            });
-            let handle2 = context.child("panic").spawn(|_| async move {
-                panic!("boom 2");
-            });
-            let handle3 = context.child("panic").spawn(|_| async move {
-                panic!("boom 3");
-            });
-
-            join!(handle1, handle2, handle3)
-        });
-        assert!(matches!(res1, Err(Error::Exited)));
-        assert!(matches!(res2, Err(Error::Exited)));
-        assert!(matches!(res3, Err(Error::Exited)));
     }
 
     #[rstest]
@@ -3046,58 +2962,6 @@ mod tests {
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
     #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    #[should_panic(expected = "blocking task panicked")]
-    fn test_spawn_blocking_panic<R: Runner>(
-        #[case] runner: R,
-        #[values(Execution::Shared(true), Execution::Dedicated)] execution: Execution,
-    ) where
-        R::Context: Spawner + Clock,
-    {
-        runner.start(|context| async move {
-            let spawner = match execution {
-                Execution::Dedicated => context.child("blocking").dedicated(),
-                Execution::Shared(blocking) => context.child("blocking").shared(blocking),
-            };
-            spawner.spawn(|_| async move {
-                panic!("blocking task panicked");
-            });
-
-            // Loop until panic
-            loop {
-                context.sleep(Duration::from_millis(100)).await;
-            }
-        });
-    }
-
-    #[rstest]
-    #[case::deterministic(deterministic::Runner::new(
-        deterministic::Config::default().with_catch_panics(true)
-    ))]
-    #[case::tokio(tokio::Runner::new(tokio::Config::default().with_catch_panics(true)))]
-    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
-    fn test_spawn_blocking_panic_caught<R: Runner>(
-        #[case] runner: R,
-        #[values(Execution::Shared(true), Execution::Dedicated)] execution: Execution,
-    ) where
-        R::Context: Spawner + Clock,
-    {
-        let result: Result<(), Error> = runner.start(|context| async move {
-            let spawner = match execution {
-                Execution::Dedicated => context.child("blocking").dedicated(),
-                Execution::Shared(blocking) => context.child("blocking").shared(blocking),
-            };
-            let handle = spawner.spawn(|_| async move {
-                panic!("blocking task panicked");
-            });
-            handle.await
-        });
-        assert!(matches!(result, Err(Error::Exited)));
-    }
-
-    #[rstest]
-    #[case::deterministic(deterministic::Runner::default())]
-    #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_circular_reference_prevents_cleanup<R: Runner>(#[case] runner: R) {
         runner.start(|_| async move {
             // Setup tracked resource
@@ -3217,34 +3081,6 @@ mod tests {
         // Dropping the guard after the runtime has torn down will trigger a wake on
         // a task whose executor has been dropped.
         drop(holder);
-    }
-
-    #[rstest]
-    #[case::deterministic(deterministic::Runner::default())]
-    #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    fn test_factory_panic_finishes_running_metric<R: Runner>(#[case] runner: R)
-    where
-        R::Context: Spawner + Metrics,
-    {
-        // A task factory that unwinds must finish the running gauge and close its
-        // supervision node, even though the execution wrapper never received them.
-        runner.start(|context| async move {
-            let child = context.child("panicking_factory");
-            let panic = catch_unwind(AssertUnwindSafe(|| {
-                child.spawn(|_| -> std::future::Ready<()> { panic!("factory failed") })
-            }))
-            .err()
-            .expect("factory panic must reach its caller");
-            assert_eq!(panic.downcast_ref::<&str>(), Some(&"factory failed"));
-
-            // The attempted spawn stays counted, but nothing is left running.
-            assert_eq!(count_running_tasks(&context, "panicking_factory"), 0);
-            let buffer = context.encode();
-            assert!(buffer.contains(
-                "runtime_tasks_spawned_total{name=\"panicking_factory\",kind=\"Task\",execution=\"Shared\"} 1"
-            ));
-        });
     }
 
     #[rstest]

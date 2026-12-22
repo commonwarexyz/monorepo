@@ -30,8 +30,8 @@
 //!   build entries with.
 //! - [`deferred`]: [`Deferred`](deferred::Deferred), the batch of wakes, waker
 //!   drops, outputs, retired resources and channel sends that are collected
-//!   while the worker's state is borrowed and that the worker runs once it is
-//!   not, each behind a panic boundary that retains the first failure.
+//!   while the worker's state is borrowed and that the worker runs once the borrow is
+//!   released.
 //! - [`park`]: the worker's futex word. Its one [`Parker`](park::Parker) waits
 //!   in a thread futex wait and arms the word for the ring wait that the driver
 //!   stages, and [`Unparker`](park::Unparker)s notify.
@@ -103,8 +103,8 @@
 //!
 //! Production code here imports nothing from the scheduler (`sched`), the
 //! runtime (`runtime`) or the operation futures (`operation`). Beyond the
-//! crate's error and buffer types it uses the three leaf modules at the root,
-//! `slab`, `wheel` and `panics`, and the storage adapter's leaf module
+//! crate's error and buffer types it uses two leaf modules at the root,
+//! `slab` and `wheel`, and the storage adapter's leaf module
 //! `storage::iouring::open` for an open's durability state.
 
 pub(super) mod deferred;

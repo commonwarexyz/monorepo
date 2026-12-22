@@ -168,8 +168,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "failed to sync test")]
+    #[commonware_macros::should_abort(expected = "failed to sync test")]
     fn test_durable_panics_on_sync_failure() {
         let runner = deterministic::Runner::default();
         runner.start(|_| async move {
