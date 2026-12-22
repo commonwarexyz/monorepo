@@ -136,6 +136,9 @@ where
     /// Repair fetches the lowest missing heights above the processed height and moves up as they
     /// fill, so a larger value fills a gap with more parallel requests. Blocks requested by
     /// commitment, hints, and subscriptions are not counted.
+    ///
+    /// This also sets how marshal takes turns while both its mailbox and backfill responses are
+    /// waiting: this many mailbox messages, then up to this many responses.
     pub max_repair: NonZeroUsize,
 
     /// Maximum number of dispatched blocks awaiting application acknowledgement,

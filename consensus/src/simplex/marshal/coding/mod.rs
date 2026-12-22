@@ -265,14 +265,14 @@ mod tests {
         targeted: Arc<Mutex<Vec<CodingTargetedFetch>>>,
         auto_delivery: Arc<Mutex<Option<Bytes>>>,
         delivery_responses: Arc<Mutex<Vec<oneshot::Receiver<Outcome>>>>,
-        sender: Option<mailbox::Sender<handler::Message<TestCommitment>>>,
+        sender: Option<handler::Handler<TestCommitment>>,
     }
 
     impl RecordingResolver {
         fn holding(metrics: impl Metrics) -> (handler::Receiver<TestCommitment>, Self) {
-            let (sender, receiver) = mailbox::new(metrics, NZUsize!(100));
+            let (receiver, sender) = handler::init(metrics, NZUsize!(100));
             (
-                handler::Receiver::new(receiver),
+                receiver,
                 Self {
                     fetches: Arc::new(Mutex::new(Vec::new())),
                     active_fetches: Arc::new(Mutex::new(Vec::new())),

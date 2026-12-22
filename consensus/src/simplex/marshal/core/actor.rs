@@ -578,6 +578,10 @@ where
         .await?;
 
         let mut syncs = SyncPool::new();
+
+        // Mailbox messages handled in the current burst of max_repair. The count spans iterations,
+        // so the arms above the mailbox are polled between two messages.
+        let mut mailbox_burst = 0;
         select_loop! {
             self.context,
             on_start => {
@@ -648,7 +652,11 @@ where
                     .handle_ack(result, &mut application, &mut buffer, &mut resolver)
                     .await?;
             },
-            // Handle consensus inputs before backfill or resolver traffic
+            // Handle consensus inputs before backfill. Consensus can keep the mailbox busy, as it
+            // does while storage is slow, so a batch of waiting deliveries follows every max_repair
+            // messages. Those deliveries fill the gaps that hold back dispatch to the application.
+            //
+            //   max_repair messages | up to max_repair deliveries | max_repair messages | ...
             Some(message) = self.mailbox.recv() else {
                 debug!("mailbox closed, shutting down");
                 break;
@@ -669,16 +677,52 @@ where
                     )
                     .instrument(span)
                     .await?;
+
+                // Give waiting deliveries a turn at the end of each burst.
+                mailbox_burst = (mailbox_burst + 1) % self.max_repair;
+                if mailbox_burst == 0
+                    && let Ok(message) = resolver_rx.deliveries.try_recv()
+                {
+                    self = self
+                        .handle_resolver_message(
+                            message,
+                            &mut resolver_rx.deliveries,
+                            &mut resolver,
+                            &mut syncs,
+                            &mut buffer,
+                            &mut application,
+                        )
+                        .await?;
+                }
             },
-            // Handle resolver messages last (batched up to max_repair, sync once)
-            Some(message) = resolver_rx.recv() else {
+            // Handle deliveries before peer requests. A delivery answers a fetch this node has
+            // outstanding, so a peer cannot queue one unasked. A batch holds at most max_repair
+            // messages, which bounds the work it puts ahead of the mailbox.
+            Some(message) = resolver_rx.deliveries.recv() else {
                 debug!("handler closed, shutting down");
                 break;
             } => {
                 self = self
                     .handle_resolver_message(
                         message,
-                        &mut resolver_rx,
+                        &mut resolver_rx.deliveries,
+                        &mut resolver,
+                        &mut syncs,
+                        &mut buffer,
+                        &mut application,
+                    )
+                    .await?;
+            },
+            // Handle peer requests last (batched up to max_repair). Any peer can send them, so
+            // they wait until no other arm is ready.
+            Some(message) = resolver_rx.requests.recv() else {
+                debug!("handler closed, shutting down");
+                break;
+            } => {
+                self = self
+                    .handle_resolver_message(
+                        message,
+                        &mut resolver_rx.requests,
                         &mut resolver,
                         &mut syncs,
                         &mut buffer,
@@ -1166,12 +1210,12 @@ where
         Ok(self)
     }
 
-    /// Handles a batch of resolver messages, starting one pooled
+    /// Handles a batch of resolver messages from one `queue`, starting one pooled
     /// finalized-archive sync if any accepted delivery buffered a write.
     async fn handle_resolver_message<Buf, R>(
         mut self: Box<Self>,
         message: handler::Message<V::Commitment>,
-        resolver_rx: &mut handler::Receiver<V::Commitment>,
+        queue: &mut mailbox::Receiver<handler::Message<V::Commitment>>,
         resolver: &mut R,
         syncs: &mut SyncPool,
         buffer: &mut Buf,
@@ -1189,7 +1233,7 @@ where
         // immediately, certificate-bearing deliveries are batched for verification,
         // and produce responses wait until repair has had a chance to fill gaps.
         for msg in std::iter::once(message)
-            .chain(std::iter::from_fn(|| resolver_rx.try_recv().ok()))
+            .chain(std::iter::from_fn(|| queue.try_recv().ok()))
             .take(self.max_repair.get())
         {
             if msg.response_closed() {

@@ -121,7 +121,7 @@ mod tests {
         },
     };
     use bytes::{BufMut, Bytes};
-    use commonware_actor::{Feedback, mailbox};
+    use commonware_actor::Feedback;
     use commonware_broadcast::{Broadcaster as _, buffered};
     use commonware_codec::{Buf, DecodeExt as _, Encode, FixedSize, Read, Write};
     use commonware_cryptography::{
@@ -167,7 +167,10 @@ mod tests {
         sync::Mutex,
         vec::NonEmptyVec,
     };
-    use futures::{FutureExt as _, StreamExt as _};
+    use futures::{
+        FutureExt as _, StreamExt as _,
+        future::{join, join_all},
+    };
     use rand_core::Rng;
     use rstest::rstest;
     use std::{
@@ -4225,6 +4228,79 @@ mod tests {
         );
     }
 
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6563.
+    ///
+    /// Marshal's mailbox and the deliveries that answer its own fetches both have messages waiting.
+    /// A busy mailbox does not stop deliveries from filling gaps in the finalized chain. A long run
+    /// of deliveries does not hold back the mailbox. A peer request waits until both are empty.
+    #[test_traced("WARN")]
+    fn issue_6563_regression() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Start marshal on empty stores with a max_repair of two, so each turn covers two
+            // messages.
+            const PREFIX: &str = "busy-mailbox";
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let chain = harness::finalized_chain::<StandardHarness, 5>(&schemes);
+            let (certificates, blocks) =
+                <harness::Prunable as harness::Stores<StandardHarness>>::open(&context, PREFIX)
+                    .await;
+            let marshal = harness::start_actor::<StandardHarness, _, _, _>(
+                &context,
+                certificates,
+                blocks,
+                Config {
+                    max_repair: NZUsize!(2),
+                    ..harness::actor_config::<StandardHarness>(
+                        PREFIX,
+                        ConstantProvider::new(schemes[0].clone()),
+                        NZUsize!(1),
+                    )
+                },
+                Application::<B>::default(),
+                None,
+            )
+            .await;
+
+            // Queue everything before the actor first runs, starting with a peer request for the
+            // last block. Each delivery extends the finalized chain by one block, and each lookup
+            // reads its tip.
+            let last = &chain[4].0;
+            let (response, request) = oneshot::channel();
+            let produce = handler::Message::Produce {
+                key: handler::Key::Block(last.digest()),
+                response,
+            };
+            assert!(marshal.resolver.enqueue(produce).accepted());
+            let deliveries = join_all(chain.iter().map(|(block, finalization)| {
+                let height = block.height();
+                harness::deliver(
+                    &marshal,
+                    handler::Key::Finalized { height },
+                    handler::Annotation::Finalized(handler::Finalized::ByHeight { height }),
+                    harness::finalized_response::<StandardHarness>(block, finalization),
+                )
+            }));
+            let lookups = join_all((0..5).map(|_| marshal.mailbox.get_info(Identifier::Latest)));
+            let (outcomes, tips) = join(deliveries, lookups).await;
+
+            // Each lookup sees the blocks delivered before it, and the request finds the last block.
+            //
+            //   lookups 1-2 | blocks 1-2 | lookups 3-4 | blocks 3-4 | lookup 5 | block 5 | request
+            //   tip: none   |            | tip: 2      |            | tip: 4   |         | block 5
+            assert_eq!(outcomes, [Outcome::Resolved(Resolution::Complete); 5]);
+            let heights: Vec<_> = tips
+                .into_iter()
+                .map(|tip| tip.map(|(height, _)| height.get()))
+                .collect();
+            assert_eq!(heights, [None, None, Some(2), Some(2), Some(4)]);
+            let served = request
+                .await
+                .expect("the request must wait for the last delivery");
+            assert_eq!(served, last.encode());
+        });
+    }
+
     /// Verifies a block below a round that consensus then finalizes, and returns a `kind`
     /// wrapper's certification of that block, requested after the finalization report prunes
     /// the block's gate.
@@ -7121,8 +7197,8 @@ mod tests {
 
     /// A resolver that records each fetch invocation; other methods are no-ops.
     ///
-    /// `_keepalive` optionally retains a resolver-message sender so the
-    /// actor's corresponding receiver stays alive when nothing else owns it.
+    /// `sender` optionally retains the actor's handler so the actor's receiver
+    /// stays open when nothing else owns it.
     #[derive(Clone, Default)]
     struct RecordingResolver {
         fetches: Arc<Mutex<Vec<FetchRecord>>>,
@@ -7131,14 +7207,14 @@ mod tests {
         retains: Arc<Mutex<usize>>,
         auto_delivery: Arc<Mutex<Option<Bytes>>>,
         delivery_responses: Arc<Mutex<Vec<oneshot::Receiver<Outcome>>>>,
-        sender: Option<mailbox::Sender<handler::Message<D>>>,
+        sender: Option<handler::Handler<D>>,
     }
 
     impl RecordingResolver {
         fn holding(metrics: impl Metrics) -> (handler::Receiver<D>, Self) {
-            let (sender, receiver) = mailbox::new(metrics, NZUsize!(100));
+            let (receiver, sender) = handler::init(metrics, NZUsize!(100));
             (
-                handler::Receiver::new(receiver),
+                receiver,
                 Self {
                     fetches: Arc::new(Mutex::new(Vec::new())),
                     active_fetches: Arc::new(Mutex::new(Vec::new())),
@@ -11067,7 +11143,7 @@ mod tests {
                 buffered::Engine::new(context.child("broadcast"), broadcast_config);
             broadcast_engine.start(network_channel);
 
-            let (resolver_tx, resolver_rx) = mailbox::new(context.child("mailbox"), NZUsize!(100));
+            let (resolver_rx, resolver_tx) = handler::init(context.child("mailbox"), NZUsize!(100));
 
             let (actor, _mailbox, _) = Actor::init(
                 context.child("actor"),
@@ -11079,10 +11155,7 @@ mod tests {
             actor.start(
                 Application::<B>::default(),
                 buffer,
-                (
-                    handler::Receiver::new(resolver_rx),
-                    RecordingResolver::default(),
-                ),
+                (resolver_rx, RecordingResolver::default()),
             );
 
             // Inject a Finalized delivery with garbage payload. The provider has no verifier, so
