@@ -148,8 +148,8 @@ impl Conformance for WotsCWire {
     async fn commit(seed: u64) -> Vec<u8> {
         exchange(seed, MAX_MESSAGE_SIZE, |_, key| {
             let bound = Duration::from_secs(60);
-            let identity = Identity::new(key.public_key())
-                .with::<Blake3>(key, Signing::<Chains>::default());
+            let identity =
+                Identity::new(key.public_key()).with::<Blake3>(key, Signing::<Chains>::default());
             let node = Node::new(Sake::new(identity, bound, bound));
             let suite = node
                 .signed_keyed::<PublicKey, Blake3>(KeyedVersion::V1)
