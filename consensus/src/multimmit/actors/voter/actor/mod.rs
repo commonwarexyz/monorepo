@@ -207,9 +207,6 @@ pub(crate) enum Fatal {
     /// The application declined or failed a mandatory build or custody check.
     #[error("the automaton failed a mandatory application operation")]
     Automaton,
-    /// A worker panicked while signing, assembling, or recovering.
-    #[error("a cryptographic worker panicked")]
-    CryptoTaskPanicked,
     /// A mandatory peer actor stopped accepting messages.
     #[error("a mandatory control channel closed")]
     Closed,
