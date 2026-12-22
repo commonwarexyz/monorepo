@@ -4695,7 +4695,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "failed to sync finalization at (1, 2): write failed")]
     fn test_standard_failed_epoch_flush_panics_while_another_stalls() {
-        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| {
+        deterministic::Runner::timed(Duration::from_secs(30)).test(|context| {
             end_higher_epoch_flush(context, commonware_runtime::Error::WriteFailed)
         });
     }
@@ -4810,7 +4810,7 @@ mod tests {
     fn test_standard_failed_sync_panics_under_a_full_write_buffer(
         #[values(false, true)] archived: bool,
     ) {
-        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| {
+        deterministic::Runner::timed(Duration::from_secs(30)).test(|context| {
             end_sync_under_full_buffer(context, archived, commonware_runtime::Error::WriteFailed)
         });
     }
