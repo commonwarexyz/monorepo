@@ -13,6 +13,10 @@
 //!
 //! [Signed] runs the same signing exchange alone at SAKE V1. Both peers then go
 //! by their identity keys. The message limit is local to the record layer.
+//!
+//! In `commonware-p2p`, [Registry] works with authenticated `lookup` only.
+//! The `discovery` network also needs an identity that signs and verifies
+//! address records for each suite. [Registry] does not expose one.
 
 use crate::{Admission, Entry as _, Receiver, SakeCups, Sender, Upgrader, cups, sake};
 use commonware_codec::CodecFixedShared;
@@ -80,6 +84,8 @@ impl sake::Material {
 #[derive(Clone, Debug)]
 pub struct Config {
     /// SAKE accepts timestamps in `[now - bound, now + bound)`.
+    /// Use at least one millisecond. Smaller bounds round down to zero and
+    /// leave the window empty, so every handshake fails.
     pub synchrony_bound: Duration,
 }
 
