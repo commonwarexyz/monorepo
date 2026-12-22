@@ -40,8 +40,6 @@ use tracing::{debug, debug_span, error};
 /// Why the ingress actor stopped before shutdown.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Fatal {
-    #[error("ingress worker panicked")]
-    WorkerPanicked,
     #[error("received more observation credits than cohorts in flight")]
     ExcessCredits,
     #[error("voter observation path failed")]
@@ -164,9 +162,6 @@ where
             Err(Fatal::Verifier(verifier::Fatal::VoterClosed)) => {
                 debug!("voter stopped, stopping ingress and verifier");
             }
-            Err(Fatal::Verifier(verifier::Fatal::WorkerPanicked(span))) => {
-                span.in_scope(|| error!("verification worker panicked"));
-            }
             Err(fatal) => error!(%fatal, "ingress stopped"),
         }
     }
@@ -199,7 +194,7 @@ where
                 }
             },
             Some(first) = ingress.recv() else break => {
-                ingress.drain_ready(first, budget, &self.metrics)?;
+                ingress.drain_ready(first, budget, &self.metrics);
                 self.metrics.buffered_items.record_peak(ingress.lanes.items());
                 self.metrics.buffered_bytes.record_peak(ingress.lanes.bytes());
                 self.metrics.peaks(ingress.lanes.lane_peak, ingress.lanes.peer_peak);
@@ -392,7 +387,7 @@ where
         first: Arrival<P, S, H::Digest>,
         budget: usize,
         metrics: &ActorMetrics,
-    ) -> Result<(), Fatal> {
+    ) {
         let mut ready = Some(first);
         for _ in 0..budget {
             let Some(Arrival { plane, outcome }) = ready.take().or_else(|| self.try_ready()) else {
@@ -400,7 +395,6 @@ where
             };
             self.next = plane.next();
             match outcome {
-                IngressOutcome::Panicked => return Err(Fatal::WorkerPanicked),
                 IngressOutcome::Invalid {
                     reason: InvalidIngress::Decode,
                 } => {}
@@ -431,7 +425,6 @@ where
                 }
             }
         }
-        Ok(())
     }
 
     /// Buffers one identified group whole, or drops it whole and counts the drop by cause.

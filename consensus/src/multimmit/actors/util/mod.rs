@@ -15,5 +15,5 @@ mod policy;
 pub use completion::Completion;
 pub(crate) use gate::{gated, some_or_pending};
 pub(crate) use handler::{Handler, HandlerMessage};
-pub(crate) use offload::{Timing, WorkerPanicked, offload, offload_timed};
+pub(crate) use offload::{Timing, offload, offload_timed};
 pub(crate) use policy::reliable_policy;

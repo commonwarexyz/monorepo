@@ -131,16 +131,14 @@ fn ready_ingress_batches_before_flush_without_waiting() {
                 .next_completed()
                 .now_or_never()
                 .expect("the first completion must be ready");
-            ingress
-                .drain_ready(
-                    Arrival {
-                        plane: Plane::Consensus,
-                        outcome: first,
-                    },
-                    capacity,
-                    &actor.metrics,
-                )
-                .unwrap();
+            ingress.drain_ready(
+                Arrival {
+                    plane: Plane::Consensus,
+                    outcome: first,
+                },
+                capacity,
+                &actor.metrics,
+            );
             assert_eq!(ingress.lanes.items(), admitted);
             assert_eq!(
                 ingress.consensus.jobs.len(),
@@ -237,16 +235,14 @@ fn ready_ingress_rotates_after_invalid_results_and_stops_at_budget() {
             Artifact::NoVote(committee.novote(Participant::new(1), View::new(1))),
             now,
         );
-        ingress
-            .drain_ready(
-                Arrival {
-                    plane: Plane::Consensus,
-                    outcome: first,
-                },
-                3,
-                &actor.metrics,
-            )
-            .unwrap();
+        ingress.drain_ready(
+            Arrival {
+                plane: Plane::Consensus,
+                outcome: first,
+            },
+            3,
+            &actor.metrics,
+        );
         assert_eq!(ingress.next, Plane::Consensus);
         assert_eq!(ingress.lanes.items(), 2);
         assert_eq!(
@@ -265,16 +261,14 @@ fn ready_ingress_rotates_after_invalid_results_and_stops_at_budget() {
             .next_completed()
             .now_or_never()
             .unwrap();
-        ingress
-            .drain_ready(
-                Arrival {
-                    plane: Plane::Consensus,
-                    outcome: first,
-                },
-                4,
-                &actor.metrics,
-            )
-            .unwrap();
+        ingress.drain_ready(
+            Arrival {
+                plane: Plane::Consensus,
+                outcome: first,
+            },
+            4,
+            &actor.metrics,
+        );
         assert_eq!(ingress.next, Plane::Certificate);
         assert_eq!(ingress.lanes.items(), 5);
         assert_eq!(
@@ -286,56 +280,6 @@ fn ready_ingress_rotates_after_invalid_results_and_stops_at_budget() {
             (0, 0, 1)
         );
         assert_eq!(context.current(), now);
-    });
-}
-
-#[test]
-fn ready_ingress_propagates_worker_panics() {
-    deterministic::Runner::default().start(|context| async move {
-        let committee = Committee::<FnDsa>::builder(40, 6).build();
-        let actor = ingress_actor::<Sha256, _>(context.child("batcher"), &committee, Sequential);
-        let mut ingress = idle_ingress(&actor);
-
-        // A panicked first arrival is fatal.
-        assert!(
-            ingress
-                .drain_ready(
-                    Arrival {
-                        plane: Plane::Consensus,
-                        outcome: IngressOutcome::Panicked,
-                    },
-                    4,
-                    &actor.metrics,
-                )
-                .is_err()
-        );
-        assert_eq!(ingress.lanes.items(), 0);
-
-        // A panic behind a ready arrival is fatal once the arrival is buffered.
-        ingress
-            .consensus
-            .jobs
-            .push(std::future::ready(IngressOutcome::Panicked));
-        let first = ready(
-            &committee.identities[1],
-            LaneId::Consensus,
-            Artifact::NoVote(committee.novote(Participant::new(1), View::new(1))),
-            context.current(),
-        );
-        assert!(
-            ingress
-                .drain_ready(
-                    Arrival {
-                        plane: Plane::Consensus,
-                        outcome: first,
-                    },
-                    4,
-                    &actor.metrics,
-                )
-                .is_err()
-        );
-        assert_eq!(ingress.lanes.items(), 1);
-        assert!(ingress.consensus.jobs.is_empty());
     });
 }
 

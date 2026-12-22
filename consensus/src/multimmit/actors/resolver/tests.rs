@@ -99,31 +99,6 @@ fn committee() -> Committee<FnDsa> {
     Committee::builder(7, 6).build()
 }
 
-/// Answers a resolver request for `requested` with `proof`, checking the request.
-fn resolver_response(
-    request: impl AsRef<[u8]>,
-    requested: View,
-    proof: ViewProof<FnDsa, Digest>,
-) -> Bytes {
-    let mut request = Copying(request.as_ref());
-    let id = u64::read(&mut request).expect("a resolver request must carry an id");
-    assert_eq!(
-        u8::read(&mut request).expect("a resolver request must carry a tag"),
-        0
-    );
-    assert_eq!(
-        ResolverKey::read(&mut request).expect("a resolver request must carry a key"),
-        ResolverKey::View(requested)
-    );
-    assert!(request.0.is_empty());
-
-    let mut response = BytesMut::new();
-    id.write(&mut response);
-    1u8.write(&mut response);
-    proof.encode().write(&mut response);
-    response.freeze()
-}
-
 /// Records the priority of every message the wrapped sender sends.
 #[derive(Clone)]
 struct PrioritySender<S> {
@@ -682,19 +657,21 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
     });
 }
 
-#[test]
-fn wrong_view_response_is_rejected_without_blocking_its_peer() {
-    check_peer_retry(ViewRequirement::Exit);
+#[rstest::rstest]
+#[case::wrong_view(false)]
+#[case::truncated(true)]
+fn invalid_response_is_rejected_without_blocking_its_peer(#[case] truncate: bool) {
+    check_peer_retry(ViewRequirement::Exit, truncate);
 }
 
 #[test]
 fn floor_probe_bypasses_local_exits_and_fetches_a_covering_lqc() {
-    check_peer_retry(ViewRequirement::FloorProbe);
+    check_peer_retry(ViewRequirement::FloorProbe, false);
 }
 
-/// Checks that a wrong-view response is counted without blocking its peer, and that a correct
+/// Checks that an invalid response is counted without blocking its peer, and that a correct
 /// peer's answer to the retry completes a `requirement` job.
-fn check_peer_retry(requirement: ViewRequirement) {
+fn check_peer_retry(requirement: ViewRequirement, truncate: bool) {
     Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let committee = committee();
         let local = committee.identities[0].clone();
@@ -771,17 +748,26 @@ fn check_peer_retry(requirement: ViewRequirement) {
                 .accepted()
         );
 
-        // The malicious peer answers with a nullification of the wrong view.
+        // The malicious peer sends a truncated proof or a valid proof for the wrong view.
         let (sender, request) = malicious_receiver
             .recv()
             .await
             .expect("the malicious peer must receive the request");
         assert_eq!(sender, local);
-        let wrong: ViewProof<FnDsa, Digest> =
-            ViewProof::Nullification(Box::new(committee.nullification(requested.next())));
+        let view = if truncate {
+            requested
+        } else {
+            requested.next()
+        };
+        let proof: ViewProof<FnDsa, Digest> =
+            ViewProof::Nullification(Box::new(committee.nullification(view)));
+        let mut value = proof.encode();
+        if truncate {
+            value.truncate(value.len() - 1);
+        }
         let _ = malicious_sender.send(
             Recipients::One(local.clone()),
-            resolver_response(request, requested, wrong),
+            resolver_value_response(request, ResolverKey::View(requested), value),
             true,
         );
 
@@ -809,7 +795,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
         };
         let _ = correct_sender.send(
             Recipients::One(local),
-            resolver_response(request, requested, expected.clone()),
+            resolver_value_response(request, ResolverKey::View(requested), expected.encode()),
             true,
         );
         let Some(VoterMessage::Resolution { completion, .. }) = voter_receiver.recv().await else {
