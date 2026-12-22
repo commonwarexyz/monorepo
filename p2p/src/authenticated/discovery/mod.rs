@@ -605,6 +605,8 @@
 //! ```
 
 use commonware_runtime::IoBuf;
+#[commonware_macros::stability(ALPHA)]
+use commonware_stream::signed;
 use commonware_stream::{
     SakeCupsSuite, Upgrader as StreamUpgrader,
     cups::Cups,
@@ -746,6 +748,50 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
     }
 }
 
+#[commonware_macros::stability(ALPHA)]
+impl<N: Clone, C, R, P, H> HasIdentity for signed::Registry<N, C, R, P, H> {
+    type Identity = Self;
+
+    fn identity(&self) -> &Self {
+        self
+    }
+}
+
+/// Each address record uses the identity key of its entry, independent of the connection.
+#[commonware_macros::stability(ALPHA)]
+impl<N: Array, C, R, P, H> Records<N, signed::Suite> for signed::Registry<N, C, R, P, H>
+where
+    Self: StreamUpgrader,
+{
+    fn signatures(&self) -> Signatures<N> {
+        self.sake_identity().signatures()
+    }
+
+    fn sign(
+        &self,
+        own: &signed::Suite,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+    ) -> Option<IoBuf> {
+        self.sign(own, namespace, message)
+    }
+
+    fn verify(
+        &self,
+        name: &N,
+        suite: &signed::Suite,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        self.verify(name, suite, namespace, message, signature)
+    }
+
+    fn scheme(&self, suite: &signed::Suite) -> Option<u8> {
+        suite.scheme()
+    }
+}
+
 /// CUPS selects record framing. The handshake suite selects the identity key.
 impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
     fn signatures(&self) -> Signatures<N> {
@@ -813,6 +859,7 @@ mod tests {
         secp256r1::standard,
         transcript::{Transcript, Version as Framing},
     };
+    use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
         Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink as _,
@@ -821,7 +868,8 @@ mod tests {
         telemetry::metrics::{count_running_tasks, metric_samples},
         tokio,
     };
-    use commonware_stream::{Entry as _, Peers, SakeCups, cups, sake};
+    use commonware_stream::{Entry as _, Peers, SakeCups, cups, sake, signed::Registry};
+    use commonware_stream_wots_c::Chains;
     use commonware_utils::{
         NZDuration, NZU32, NZUsize, SystemTimeExt as _, TryCollect, Widen,
         bitmap::BitMap,
@@ -3344,6 +3392,45 @@ mod tests {
         assert!(verify(&labeled));
     }
 
+    #[test]
+    fn registry_address_records_follow_the_selected_key_and_scheme() {
+        // Keep the first key after installing a new default under the same scheme.
+        let peers = MultiPeers::new(1, 4200);
+        let key = ed25519::PrivateKey::from_seed(10);
+        let next = ed25519::PrivateKey::from_seed(11);
+        let registry = |scheme| {
+            Registry::<_, ChaCha20Poly1305, Chains, _, Blake3>::new(
+                peers.handshake(0, false),
+                scheme,
+                key.clone(),
+            )
+        };
+        let local = registry(3).with(next.clone());
+        let own = local.signed().suite(&key.public_key());
+        let sign =
+            |suite: &signed::Suite| Records::sign(&local, suite, GOSSIP_NAMESPACE, GOSSIP_MESSAGE);
+        let signature = sign(&own).unwrap();
+
+        // The address signature must verify only under the selected key.
+        let verify = |suite: &signed::Suite| {
+            Records::verify(
+                &local,
+                &local.name(),
+                suite,
+                GOSSIP_NAMESPACE,
+                GOSSIP_MESSAGE,
+                signature.as_ref(),
+            )
+        };
+        assert!(verify(&own));
+        assert!(!verify(&local.signed().suite(&next.public_key())));
+
+        // A different registry assigns the same key to a different scheme byte.
+        let foreign = registry(4).signed().suite(&key.public_key());
+        assert!(sign(&foreign).is_none());
+        assert!(!verify(&foreign));
+    }
+
     /// Applies the timing of [Config::test] to `config`.
     fn tune<U: Upgrader>(config: &mut Config<U>) {
         config.peer_connection_cooldown = Duration::from_millis(250);
@@ -3553,35 +3640,41 @@ mod tests {
             self.start_with(
                 context,
                 i,
-                self.handshake(i, true),
+                (
+                    Cups::<_, ChaCha20Poly1305>::new(self.handshake(i, true)),
+                    keyed_suite(),
+                ),
                 dialable,
                 tracked,
                 stage,
             )
         }
 
-        /// Starts peer `i` on `handshake`, advertising `dialable`, tracking `tracked` sets, and
-        /// broadcasting `stage`. Returns its oracle and the receiver of its broadcasts.
-        fn start_with(
+        /// Starts peer `i` with the given transport and suite for reaching peer 0.
+        /// It advertises `dialable`, tracks `tracked` sets and broadcasts `stage`.
+        fn start_with<U: Upgrader<Name = ed25519::PublicKey>>(
             &self,
             context: &deterministic::Context,
             i: usize,
-            handshake: Sake<ed25519::PublicKey>,
+            (handshake, bootstrap): (U, U::Suite),
             dialable: SocketAddr,
             tracked: NonZeroUsize,
             stage: Arc<AtomicU8>,
         ) -> (
-            Oracle<ed25519::PublicKey, SakeCupsSuite>,
+            Oracle<ed25519::PublicKey, U::Suite>,
             channels::Receiver<ed25519::PublicKey>,
-        ) {
+        )
+        where
+            U::Suite: Suite,
+        {
             let names = self.names();
             let bootstrappers = if i == 0 {
                 Vec::new()
             } else {
-                vec![(names[0].clone(), self.address(0).into(), keyed_suite())]
+                vec![(names[0].clone(), self.address(0).into(), bootstrap)]
             };
             let mut config = Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(handshake),
+                handshake,
                 b"test_namespace",
                 self.address(i),
                 dialable,
@@ -3596,6 +3689,72 @@ mod tests {
             let (network, oracle) = Network::new(context.child("network"), config);
             (oracle, broadcast(&context, network, stage))
         }
+    }
+
+    /// A newcomer can learn a peer's address only from a signed record relayed after the switch.
+    #[test_traced]
+    fn discovery_switches_from_cups_to_wots_c() {
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            // Keep the Ed25519 names while moving to larger ML-DSA identity signatures.
+            let peers = MultiPeers::new(3, 4200);
+            let names = peers.names();
+            let keys = [0, 1, 2].map(ml_dsa::PrivateKey::<MlDsa65>::from_seed);
+            let [first, second, newcomer] = [0, 1, 2].map(|i| {
+                Registry::<_, ChaCha20Poly1305, Chains, _, Blake3>::new(
+                    peers.handshake(i, false),
+                    3,
+                    keys[i].clone(),
+                )
+            });
+            let cups = first.keyed::<ed25519::PublicKey, _, Blake3>(
+                sake::X25519,
+                sake::KeyedVersion::V1,
+                cups::Version::V1,
+            );
+            let signed = first.signed();
+
+            // Only the first two nodes know the keyed set.
+            let mut nodes = Vec::new();
+            for (i, transport) in [first, second].into_iter().enumerate() {
+                let (mut oracle, receiver) = peers.start_with(
+                    &context,
+                    i,
+                    (transport, cups.suite(&())),
+                    peers.address(i),
+                    NZUsize!(1),
+                    Arc::default(),
+                );
+                oracle.track(
+                    0,
+                    cups.peers(Set::from_iter_dedup(names[..2].iter().cloned())),
+                );
+                nodes.push((oracle, receiver));
+            }
+            hear_from(&mut nodes[0].1, &names[1..2], 0).await;
+
+            // Evict the keyed set so both nodes must use the signed entry.
+            let set = Map::from_iter_dedup(
+                names
+                    .iter()
+                    .cloned()
+                    .zip(keys.iter().map(Signer::public_key)),
+            );
+            for (oracle, _) in &mut nodes {
+                oracle.track(1, signed.peers(set.clone()));
+            }
+
+            // The newcomer knows only node 0 and advertises an unreachable address.
+            let (mut oracle, mut receiver) = peers.start_with(
+                &context,
+                2,
+                (newcomer, signed.suite(&keys[0].public_key())),
+                local_address(4299),
+                NZUsize!(1),
+                Arc::default(),
+            );
+            oracle.track(1, signed.peers(set));
+            hear_from(&mut receiver, &names[..2], 0).await;
+        });
     }
 
     /// Checks gossip on a [Sake] with an Ed25519 and a secp256r1 configuration. Peers named

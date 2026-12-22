@@ -14,19 +14,20 @@
 //! [Signed] runs the same signing exchange alone at SAKE V1. Both peers then go
 //! by their identity keys. The message limit is local to the record layer.
 //!
-//! In `commonware-p2p`, [Registry] works with authenticated `lookup` only.
-//! The `discovery` network also needs an identity that signs and verifies
-//! address records for each suite. [Registry] does not expose one.
+//! In `commonware-p2p`, both `lookup` and `discovery` can use [Registry].
+//! P2P tracks the peer sets. For discovery, the SAKE identity key selected
+//! by each suite also signs address records.
 
 use crate::{Admission, Entry as _, Receiver, SakeCups, Sender, Upgrader, cups, sake};
-use commonware_codec::CodecFixedShared;
+use commonware_codec::{CodecFixedShared, EncodeShared};
 use commonware_cryptography::{
     Blake3, Cipher, Kem, PublicKey, Signer,
     handshake::sake::signing::{Keys, Session, Signing},
     transcript::Hasher,
 };
 use commonware_macros::boxed;
-use commonware_runtime::{Clock, IoBufs, Sink, Stream};
+use commonware_runtime::{Clock, IoBuf, IoBufs, Sink, Stream};
+use commonware_utils::NonEmptyBytes;
 use rand_core::CryptoRng;
 use std::{future::Future, marker::PhantomData, time::Duration};
 
@@ -316,6 +317,38 @@ impl<N: Clone, C, R, P, H> Clone for Registry<N, C, R, P, H> {
             signed: self.signed.clone(),
             cipher: PhantomData,
         }
+    }
+}
+
+impl<N: EncodeShared + 'static, C, R, P, H> Registry<N, C, R, P, H> {
+    /// The SAKE identity shared by all entries, including rotated keys.
+    pub const fn sake_identity(&self) -> &sake::Identity<N> {
+        self.handshake.identity()
+    }
+
+    /// Sign with the identity key selected by `own`. Returns `None` for an
+    /// incompatible entry or a key this node does not hold.
+    pub fn sign(&self, own: &Suite, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
+        if !own.matches_registry(self.signed.scheme) {
+            return None;
+        }
+        self.sake_identity()
+            .sign(&own.handshake, namespace, message)
+    }
+
+    /// Verify under the identity key that `suite` gives `name`.
+    pub fn verify(
+        &self,
+        name: &N,
+        suite: &Suite,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        suite.matches_registry(self.signed.scheme)
+            && self
+                .sake_identity()
+                .verify(name, &suite.handshake, namespace, message, signature)
     }
 }
 
