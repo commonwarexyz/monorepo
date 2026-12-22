@@ -20,7 +20,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     mod tracker;
     pub(crate) use tracker::Tracker;
     mod unlinked;
-    pub(crate) use unlinked::{Records, Unlinked};
+    pub(crate) use unlinked::{PartitionDirs, Unlinked};
 
     cfg_if! {
         if #[cfg(target_os = "linux")] {
