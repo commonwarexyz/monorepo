@@ -376,6 +376,8 @@ where
     /// Collect and serve exact certificates using asynchronous execution and proof reads.
     ///
     /// Supply the same deterministic digests and per-height notifications as [Driver::drive].
+    /// Return `None` from `local` if the height has not executed. Waiting for future
+    /// execution stops packet processing and retries.
     /// The progress callback sees the durable prefix even when another batch is
     /// ready. Return true to stop when no writes remain.
     /// The archive must have one writer. Reopen it after interruption or failure.
