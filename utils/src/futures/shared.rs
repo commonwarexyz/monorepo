@@ -5,7 +5,7 @@ use futures::task::{ArcWake, waker_ref};
 use std::{
     future::Future,
     mem,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
         Arc, Weak,
@@ -48,8 +48,7 @@ const INLINE_WAKES: usize = 4;
 /// A panic while polling the inner future propagates to the polling clone and poisons the future.
 /// Every waiting clone is woken, and polling any clone afterwards panics.
 ///
-/// If a waker panics, the other waiters are still notified. The first panic propagates
-/// unless the thread was already unwinding.
+/// Panics raised while waking an observer are contained so other observers can make progress.
 ///
 /// # Wakers
 ///
@@ -132,26 +131,16 @@ struct Wakes<'a, F: Future> {
     spilled: Vec<(usize, Waker)>,
 }
 
-/// A waiter may get only one wake. Finish the whole notification before
-/// propagating a callback panic, even if the caller will catch it.
+/// A waker belongs to its observer. Its failure must not unwind the task
+/// driving another clone or keep later observers from receiving their wakes.
 fn notify_all<T>(items: impl IntoIterator<Item = T>, notify: impl Fn(T)) {
-    let mut first = None;
     for item in items {
-        let Err(panic) = catch_unwind(AssertUnwindSafe(|| notify(item))) else {
-            continue;
-        };
-
-        // Poisoning already runs during unwinding. A second panic would abort.
-        if first.is_none() && !std::thread::panicking() {
-            first = Some(panic);
-        } else if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| notify(item)))
+            && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
+        {
             // A panicking destructor could keep producing new payloads.
             mem::forget(nested);
         }
-    }
-
-    if let Some(panic) = first {
-        resume_unwind(panic);
     }
 }
 
@@ -821,7 +810,7 @@ mod tests {
 
         // A wake borrows the registrations, so the next poll can notify both again.
         control.ready.store(true, SeqCst);
-        assert!(panic::catch_unwind(AssertUnwindSafe(|| control.wake())).is_err());
+        control.wake();
         assert_eq!(wakes.count(), 1);
 
         // If the inner poll itself panics, its failure must survive the wake.
@@ -829,12 +818,12 @@ mod tests {
             *control.hook.lock() = Some(Box::new(|| panic!("inner future failed")));
         }
         let result = panic::catch_unwind(AssertUnwindSafe(|| poll(&mut driver, Waker::noop())));
-        let panic = result.unwrap_err();
         assert_eq!(wakes.count(), 2);
         if poison {
+            let panic = result.unwrap_err();
             assert_eq!(panic.downcast_ref::<&str>(), Some(&"inner future failed"));
         } else {
-            assert_eq!(panic.downcast_ref::<&str>(), Some(&"observer failed"));
+            assert_eq!(result.unwrap(), Poll::Ready(7));
             assert_eq!(poll(&mut second, &waker), Poll::Ready(7));
         }
     }
