@@ -6,8 +6,7 @@ use commonware_cryptography::{
     ChaCha20Poly1305, Sha3_256, Signer as _,
     ed25519::{PrivateKey, PublicKey, Signature},
     handshake::sake::{
-        Context, Error as HandshakeError, Names, Syn, Version, listen_start,
-        signing::Signing,
+        Context, Error as HandshakeError, Names, Syn, Version, listen_start, signing::Signing,
     },
     secp256r1::standard,
     transcript::Transcript,
@@ -215,8 +214,7 @@ fn listener_accepts_every_entry_for_the_same_peer() {
             .await;
             assert!(matches!(
                 (selected, tx, rx),
-                (0 | 1, Half::Cups(_), Half::Cups(_))
-                    | (2 | 3, Half::Signed(_), Half::Signed(_))
+                (0 | 1, Half::Cups(_), Half::Cups(_)) | (2 | 3, Half::Signed(_), Half::Signed(_))
             ));
         }
     });
