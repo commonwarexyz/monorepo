@@ -3,7 +3,10 @@
 use crate::journal::{
     authenticated,
     contiguous::{fixed, variable},
-    segmented::{fixed as segmented_fixed, glob, oversized, variable as segmented_variable},
+    segmented::{
+        fixed as segmented_fixed, glob, oversized, value_cache::ValueCache,
+        variable as segmented_variable,
+    },
 };
 use commonware_codec::{Buf, FixedSize, RangeCfg, Read, ReadExt, Write};
 use commonware_conformance::conformance_tests;
@@ -213,6 +216,7 @@ impl<const COMPRESSED: bool> StorageWorkload for SegmentedGlobWorkload<COMPRESSE
         seed: u64,
     ) -> Result<(), Self::Error> {
         let config = glob::Config {
+            value_cache: Some(ValueCache::new(NZUsize!(1024))),
             partition: format!("segmented-glob-conformance-{seed}"),
             compression: COMPRESSED.then_some(3),
             codec_config: (RangeCfg::new(0..256), ()),
@@ -337,6 +341,7 @@ impl<const COMPRESSED: bool> StorageWorkload for SegmentedOversizedWorkload<COMP
         seed: u64,
     ) -> Result<(), Self::Error> {
         let config = oversized::Config {
+            value_cache: Some(ValueCache::new(NZUsize!(1024))),
             index_partition: format!("segmented-oversized-index-conformance-{seed}"),
             value_partition: format!("segmented-oversized-value-conformance-{seed}"),
             index_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),

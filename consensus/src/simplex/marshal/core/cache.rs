@@ -44,13 +44,22 @@ pub(crate) const ARCHIVES: [&str; 5] =
     [VERIFIED, NOTARIZED, CERTIFIED, NOTARIZATIONS, FINALIZATIONS];
 
 /// Configuration parameters for prunable archives.
-pub(crate) struct Config {
+pub(crate) struct Config<V: Variant, S: Verifier> {
     pub partition_prefix: String,
     pub prunable_items_per_section: NonZero<u64>,
     pub replay_buffer: NonZeroUsize,
     pub key_write_buffer: NonZeroUsize,
     pub value_write_buffer: NonZeroUsize,
     pub key_page_cache: CacheRef,
+
+    /// Cache of the blocks in every epoch's block archives.
+    pub block_cache: Option<ValueCache<V::StoredBlock>>,
+
+    /// Cache of every epoch's notarizations.
+    pub notarization_cache: Option<ValueCache<Notarization<S, V::Commitment>>>,
+
+    /// Cache of every epoch's finalizations.
+    pub finalization_cache: Option<ValueCache<Finalization<S, V::Commitment>>>,
 }
 
 type BlockArchive<R, V> = prunable::Archive<
@@ -103,13 +112,6 @@ where
     V: Variant,
     S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
-    /// Keep blocks stored or read from now on in `cache`.
-    fn set_block_cache(&mut self, cache: &ValueCache<V::StoredBlock>) {
-        self.verified_blocks.set_value_cache(cache);
-        self.notarized_blocks.set_value_cache(cache);
-        self.certified_blocks.set_value_cache(cache);
-    }
-
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
         // Each archive keeps the completion for epoch teardown.
@@ -179,7 +181,7 @@ where
     context: R,
 
     /// Configuration for underlying prunable archives
-    cfg: Config,
+    cfg: Config<V, S>,
 
     /// Codec configuration for block type
     block_codec_config: <V::ApplicationBlock as Read>::Cfg,
@@ -201,9 +203,6 @@ where
 
     /// A map from epoch to its cache
     caches: BTreeMap<Epoch, Cache<R, V, S>>,
-
-    /// Cache of the values stored in every epoch's block archives, if any.
-    block_cache: Option<ValueCache<V::StoredBlock>>,
 }
 
 impl<R, V, S> Manager<R, V, S>
@@ -216,7 +215,7 @@ where
     #[boxed]
     pub(crate) async fn init(
         context: R,
-        cfg: Config,
+        cfg: Config<V, S>,
         block_codec_config: <V::ApplicationBlock as Read>::Cfg,
         certificate_codec_config: <S::Certificate as Read>::Cfg,
     ) -> Self {
@@ -242,16 +241,7 @@ where
             metadata,
             view_floor: None,
             caches: BTreeMap::new(),
-            block_cache: None,
         }
-    }
-
-    /// Keep blocks stored or read in the block archives of every epoch opened from now on in
-    /// `cache`.
-    ///
-    /// Call this before loading or opening any epoch.
-    pub(crate) fn set_block_cache(&mut self, cache: &ValueCache<V::StoredBlock>) {
-        self.block_cache = Some(cache.clone());
     }
 
     /// Restore the floor that [`Self::view_floor`] returned before a restart. Call this before
@@ -374,21 +364,24 @@ where
                 &self.cfg,
                 epoch,
                 VERIFIED,
-                self.block_codec_config.clone()
+                self.block_codec_config.clone(),
+                &self.cfg.block_cache,
             ),
             Self::init_archive(
                 &context,
                 &self.cfg,
                 epoch,
                 NOTARIZED,
-                self.block_codec_config.clone()
+                self.block_codec_config.clone(),
+                &self.cfg.block_cache,
             ),
             Self::init_archive(
                 &context,
                 &self.cfg,
                 epoch,
                 CERTIFIED,
-                self.block_codec_config.clone()
+                self.block_codec_config.clone(),
+                &self.cfg.block_cache,
             ),
             Self::init_archive(
                 &context,
@@ -396,6 +389,7 @@ where
                 epoch,
                 NOTARIZATIONS,
                 self.certificate_codec_config.clone(),
+                &self.cfg.notarization_cache,
             ),
             Self::init_archive(
                 &context,
@@ -403,6 +397,7 @@ where
                 epoch,
                 FINALIZATIONS,
                 self.certificate_codec_config.clone(),
+                &self.cfg.finalization_cache,
             ),
         );
         let mut cache = Cache {
@@ -412,9 +407,6 @@ where
             notarizations,
             finalizations,
         };
-        if let Some(block_cache) = &self.block_cache {
-            cache.set_block_cache(block_cache);
-        }
 
         // Skip writes to deleted sections, as before the restart, and finish deleting any that
         // remain.
@@ -428,7 +420,7 @@ where
     }
 
     /// Metadata, key, and value partitions of the `name` archive for `epoch`.
-    pub(crate) fn partitions(cfg: &Config, epoch: Epoch, name: &str) -> [String; 3] {
+    pub(crate) fn partitions(cfg: &Config<V, S>, epoch: Epoch, name: &str) -> [String; 3] {
         ["metadata", "key", "value"]
             .map(|kind| format!("{}-cache-{epoch}-{name}-{kind}", cfg.partition_prefix))
     }
@@ -436,10 +428,11 @@ where
     /// Helper to initialize an archive.
     async fn init_archive<T: CodecShared>(
         ctx: &R,
-        cfg: &Config,
+        cfg: &Config<V, S>,
         epoch: Epoch,
         name: &'static str,
         codec_config: T::Cfg,
+        value_cache: &Option<ValueCache<T>>,
     ) -> prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, T> {
         let start = ctx.current();
         let [metadata_partition, key_partition, value_partition] =
@@ -453,6 +446,7 @@ where
             items_per_section: cfg.prunable_items_per_section,
             compression: None,
             codec_config,
+            value_cache: value_cache.clone(),
             replay_buffer: cfg.replay_buffer,
             key_write_buffer: cfg.key_write_buffer,
             value_write_buffer: cfg.value_write_buffer,

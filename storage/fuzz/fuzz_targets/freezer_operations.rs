@@ -2,7 +2,10 @@
 
 use arbitrary::Arbitrary;
 use commonware_runtime::{Runner, Supervisor as _, buffer::paged::CacheRef, deterministic};
-use commonware_storage::freezer::{Config, Freezer, Identifier};
+use commonware_storage::{
+    freezer::{Config, Freezer, Identifier},
+    journal::segmented::value_cache::ValueCache,
+};
 use commonware_utils::{NZU8, NZU16, NZU32, NZUsize, sequence::FixedBytes};
 use libfuzzer_sys::fuzz_target;
 use std::{
@@ -51,6 +54,7 @@ fn fuzz(input: FuzzInput) {
 
     runner.start(|context| async move {
         let cfg = Config {
+            value_cache: Some(ValueCache::new(NZUsize!(1024))),
             key_partition: "fuzz-key".into(),
             key_write_buffer: NZUsize!(1024 * 1024),
             key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),

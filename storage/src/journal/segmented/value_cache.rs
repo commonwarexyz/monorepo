@@ -1,9 +1,9 @@
 //! A bounded cache of decoded values, shared by the value journals given it.
 //!
-//! A [Glob](super::glob::Glob) reads every value from its blob, then checks and decodes it. A
-//! journal given a [ValueCache] keeps the values it appends and the values it reads, so a later
-//! read of one needs no I/O, checksum or decode. Journals of one value type can share a cache,
-//! and with it one capacity.
+//! A [Glob](super::glob::Glob) keeps the values it appends and the values it reads in its cache,
+//! so a later read of one needs no I/O, checksum or decode. On a miss, the journal reads the value
+//! through its write buffer, checks and decodes it, and caches it. Journals of one value type can
+//! share a cache, and with it one capacity.
 //!
 //! The cache replaces values with [Clock2Q+](commonware_utils::cache), which favors recently
 //! appended values and limits how much a sequential scan of older values can displace. Pruning or

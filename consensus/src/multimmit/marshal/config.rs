@@ -40,6 +40,12 @@ pub struct Limits {
     /// Bytes of history records waiting in the consensus feed. Marshal fails when the backlog
     /// exceeds this bound, since dropping a record would lose a link of the history.
     pub max_record_backlog_bytes: NonZeroUsize,
+    /// Most stored blocks cached in memory once written or read, or `None` to read every stored
+    /// block from storage. These come on top of [`Self::max_hot_bytes`].
+    pub cached_blocks: Option<NonZeroUsize>,
+    /// Most stored proof parts cached in memory once written or read, or `None` to read every
+    /// stored part from storage.
+    pub cached_proofs: Option<NonZeroUsize>,
     /// Blocks per storage segment, fixed when the namespace is created.
     pub blocks_per_segment: NonZeroU64,
     /// Proof parts per storage segment, fixed when the namespace is created.
@@ -58,6 +64,9 @@ impl Default for Limits {
 
 /// Default memory budget passed to [`Limits::within_memory`].
 const DEFAULT_MEMORY_BYTES: NonZeroUsize = NZUsize!(1024 * 1024 * 1024);
+
+/// Most bytes of maximum-size blocks that [`Limits::for_block_bytes`] caches.
+const DEFAULT_CACHED_BYTES: usize = 128 * 1024 * 1024;
 
 /// Number of journal writers: the custody and bulk block streams and the proofs log.
 const WRITERS: usize = 3;
@@ -81,6 +90,8 @@ impl Limits {
             max_fetch_bytes: max_block_bytes,
             max_serving: NZUsize!(16),
             max_record_backlog_bytes: max_block_bytes,
+            cached_blocks: NonZeroUsize::new((DEFAULT_CACHED_BYTES / block).min(128)),
+            cached_proofs: None,
             blocks_per_segment: NonZeroU64::new(blocks_per_segment)
                 .expect("blocks per segment must be nonzero"),
             proofs_per_segment: NZU64!(1024),
@@ -93,8 +104,8 @@ impl Limits {
     /// Returns these bounds with the memory budgets sized so that [`Self::memory_bound`] is at
     /// most `memory_bytes`, or as close to it as one block per budget allows.
     ///
-    /// The fixed parts (delivered blocks awaiting acknowledgement, responses being served, and
-    /// journal buffers) are taken first. Of the rest, bodies held ahead of delivery and fetches
+    /// The fixed parts (delivered blocks awaiting acknowledgement, responses being served, cached
+    /// blocks and proof parts, and journal buffers) are taken first. Of the rest, bodies held ahead of delivery and fetches
     /// in flight take three eighths each, and staged blocks and the record backlog one eighth
     /// each. Each budget holds at least what one block or one response needs. A budget raised to
     /// that floor takes it from the others in proportion, so the bound is exceeded only when the
@@ -162,7 +173,7 @@ impl Limits {
     }
 
     /// Returns the memory the bounds hold regardless of the budget: delivered blocks awaiting
-    /// acknowledgement, responses being served, and journal buffers.
+    /// acknowledgement, responses being served, cached blocks and proof parts, and journal buffers.
     const fn fixed_memory(&self) -> usize {
         let delivered = self
             .max_pending_acks
@@ -172,12 +183,26 @@ impl Limits {
             .max_serving
             .get()
             .saturating_mul(self.max_response_bytes.get());
+        let blocks = match self.cached_blocks {
+            Some(blocks) => blocks.get().saturating_mul(self.max_block_bytes.get()),
+            None => 0,
+        };
+
+        // A complete proof fits one response, so no part is larger.
+        let proofs = match self.cached_proofs {
+            Some(parts) => parts.get().saturating_mul(self.max_response_bytes.get()),
+            None => 0,
+        };
         let buffers = self
             .write_buffer
             .get()
             .saturating_mul(WRITERS)
             .saturating_add(self.replay_buffer.get());
-        delivered.saturating_add(serving).saturating_add(buffers)
+        delivered
+            .saturating_add(serving)
+            .saturating_add(blocks)
+            .saturating_add(proofs)
+            .saturating_add(buffers)
     }
 }
 
@@ -290,6 +315,40 @@ mod tests {
                 assert!(limits.max_fetch_bytes >= limits.max_response_bytes);
             }
         }
+    }
+
+    #[test]
+    fn default_block_cache_is_bounded_in_blocks_and_bytes() {
+        for (block, cached) in [
+            (64 * 1024, Some(128)),
+            (1024 * 1024, Some(128)),
+            (4 * 1024 * 1024, Some(32)),
+            (256 * 1024 * 1024, None),
+        ] {
+            let limits = Limits::for_block_bytes(NonZeroUsize::new(block).unwrap());
+            assert_eq!(limits.cached_blocks.map(NonZeroUsize::get), cached);
+        }
+    }
+
+    #[test]
+    fn cached_values_take_from_the_budgets() {
+        let limits = Limits {
+            cached_blocks: None,
+            ..Limits::for_block_bytes(NZUsize!(1024 * 1024))
+        }
+        .within_memory(DEFAULT_MEMORY_BYTES);
+        let cached = Limits {
+            cached_blocks: Some(NZUsize!(64)),
+            cached_proofs: Some(NZUsize!(4)),
+            ..limits
+        };
+        assert_eq!(
+            cached.fixed_memory() - limits.fixed_memory(),
+            64 * limits.max_block_bytes.get() + 4 * limits.max_response_bytes.get()
+        );
+        let sized = cached.within_memory(DEFAULT_MEMORY_BYTES);
+        assert!(sized.memory_bound() <= DEFAULT_MEMORY_BYTES.get());
+        assert!(sized.max_hot_bytes < limits.max_hot_bytes);
     }
 
     #[test]

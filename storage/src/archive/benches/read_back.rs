@@ -1,5 +1,6 @@
 //! Benchmark for reading values back shortly after they were written, through the archive and the
-//! reader it hands out, with and without a value cache.
+//! reader it hands out, with a value cache that holds all of them and with one that holds a single
+//! value.
 
 use super::utils::prunable_config;
 use commonware_bench::Inputs;
@@ -60,8 +61,16 @@ impl Source {
     }
 }
 
-async fn init(context: Context) -> prunable::Archive<TwoCap, Context, Key, Value> {
-    let cfg = prunable_config("archive-read-back", NZU64!(ITEMS_PER_SECTION), None);
+async fn init(
+    context: Context,
+    cache: Option<&ValueCache<Value>>,
+) -> prunable::Archive<TwoCap, Context, Key, Value> {
+    let cfg = prunable_config(
+        "archive-read-back",
+        NZU64!(ITEMS_PER_SECTION),
+        None,
+        cache.cloned(),
+    );
     prunable::Archive::init(context, cfg).await.unwrap()
 }
 
@@ -103,17 +112,14 @@ fn bench_read_back(c: &mut Criterion) {
                 "{}/value={} cache={} source={}",
                 module_path!(),
                 size,
-                if cached { "on" } else { "off" },
+                if cached { "all" } else { "none" },
                 source.name(),
             );
             c.bench_function(&label, |b| {
                 b.to_async(&runner).iter_custom(move |iters| async move {
                     let ctx = context::get::<Context>();
-                    let mut archive = init(ctx.child("storage")).await;
-                    let cache = ValueCache::new(NZUsize!(CACHE_CAPACITY));
-                    if cached {
-                        archive.set_value_cache(&cache);
-                    }
+                    let cache = cached.then(|| ValueCache::new(NZUsize!(CACHE_CAPACITY)));
+                    let mut archive = init(ctx.child("storage"), cache.as_ref()).await;
 
                     // Write and sync the values, then time reading all of them back by index,
                     // `iters` times.
@@ -135,7 +141,7 @@ fn bench_read_back(c: &mut Criterion) {
                         read(&archive, source, count).await;
                     }
                     let elapsed = start.elapsed();
-                    if cached {
+                    if let Some(cache) = cache {
                         // The cache served every read.
                         let stats = cache.stats();
                         assert_eq!((stats.hits, stats.misses), (count * iters, 0));

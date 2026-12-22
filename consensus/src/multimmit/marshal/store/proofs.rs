@@ -33,7 +33,10 @@ use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::Digest;
-use commonware_storage::{Context, journal::segmented::oversized::Record};
+use commonware_storage::{
+    Context,
+    journal::segmented::{oversized::Record, value_cache::ValueCache},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::{NonZeroU64, NonZeroUsize},
@@ -626,6 +629,8 @@ pub(crate) struct Config {
     pub(crate) buffers: Buffers,
     /// Decoding bounds for parts.
     pub(crate) codec: CodecConfig,
+    /// Most parts cached, or `None` to read every part from storage.
+    pub(crate) cached_proofs: Option<NonZeroUsize>,
     /// Parts in each segment. It is fixed when the store is created.
     pub(crate) segment_capacity: NonZeroU64,
     /// Most segments retained.
@@ -689,6 +694,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
                 prefix: config.prefix,
                 buffers: config.buffers,
                 codec: config.codec,
+                value_cache: config.cached_proofs.map(ValueCache::new),
                 segment_capacity: config.segment_capacity,
                 max_segments: config.max_segments,
             },
@@ -1161,6 +1167,7 @@ mod tests {
                 replay_buffer: NZUsize!(1024),
             },
             codec: CodecConfig::new(4, 2, PathLimits::new(2, 1)).unwrap(),
+            cached_proofs: None,
             segment_capacity: NZU64!(2),
             max_segments: NZUsize!(1024),
         }

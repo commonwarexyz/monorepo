@@ -101,9 +101,10 @@ mod tests {
                         self, BLOCKS_PER_EPOCH, CodingB, CodingCtx, CodingHarness, D,
                         EmptyProvider, K, LINK, NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, S,
                         Stores, TEST_QUOTA, TestHarness, UNRELIABLE_LINK, Unheld, V,
-                        answer_parent_request, default_leader, genesis_commitment, held_marshal,
-                        make_coding_block, opened_cache_epochs, proposed_without_marshal,
-                        setup_network_links, setup_network_with_participants, take_proposed,
+                        VALUE_CACHE_SIZE, answer_parent_request, default_leader,
+                        genesis_commitment, held_marshal, make_coding_block, opened_cache_epochs,
+                        proposed_without_marshal, setup_network_links,
+                        setup_network_with_participants, take_proposed,
                     },
                     store::{Op, Recording},
                     verifying::{
@@ -147,7 +148,10 @@ mod tests {
         },
         utils::reschedule,
     };
-    use commonware_storage::archive::{Archive as _, Identifier as ArchiveID, immutable};
+    use commonware_storage::{
+        archive::{Archive as _, Identifier as ArchiveID, immutable},
+        journal::segmented::value_cache::ValueCache,
+    };
     use commonware_utils::{
         NZU8, NZU16, NZU32, NZU64, NZUsize,
         channel::oneshot::{self, error::TryRecvError},
@@ -428,13 +432,25 @@ mod tests {
         D,
         StoredCodedBlock<CodingB, ReedSolomon<Sha256>, Sha256>,
     >;
+    type TestConfig<P> = Config<
+        P,
+        FixedEpocher,
+        Sequential,
+        CodingB,
+        Arc<TestCodedBlock>,
+        StoredCodedBlock<CodingB, ReedSolomon<Sha256>, Sha256>,
+        TestCommitment,
+    >;
 
     /// Builds a marshal actor configuration for tests.
     fn test_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
         provider: P,
-    ) -> Config<P, FixedEpocher, Sequential, CodingB, Arc<TestCodedBlock>, TestCommitment> {
+    ) -> TestConfig<P> {
         Config {
+            block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+            notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+            finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
             start: Start::Genesis(CodingHarness::genesis_block(NUM_VALIDATORS as u16).into()),
@@ -457,18 +473,12 @@ mod tests {
     async fn immutable_finalized_stores(
         context: &deterministic::Context,
         partition_prefix: &str,
-        config: &Config<
-            impl Provider<Scope = Epoch, Verifier = S>,
-            FixedEpocher,
-            Sequential,
-            CodingB,
-            Arc<TestCodedBlock>,
-            TestCommitment,
-        >,
+        config: &TestConfig<impl Provider<Scope = Epoch, Verifier = S>>,
     ) -> (Finalizations, FinalizedBlocks) {
         let finalizations_by_height = immutable::Archive::init(
             context.child("finalizations_by_height"),
             immutable::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 metadata_partition: format!("{partition_prefix}-finalizations-by-height-metadata"),
                 freezer_table_partition: format!(
                     "{partition_prefix}-finalizations-by-height-freezer-table"
@@ -500,6 +510,7 @@ mod tests {
         let finalized_blocks = immutable::Archive::init(
             context.child("finalized_blocks"),
             immutable::Config {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 metadata_partition: format!("{partition_prefix}-finalized_blocks-metadata"),
                 freezer_table_partition: format!(
                     "{partition_prefix}-finalized_blocks-freezer-table"
@@ -2137,6 +2148,9 @@ mod tests {
             let cache = core::cache::Manager::<_, TestCodingVariant, S>::init(
                 context.child("seed_cache"),
                 core::cache::Config {
+                    block_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    notarization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                    finalization_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                     partition_prefix: format!("{PREFIX}-cache"),
                     prunable_items_per_section: config.prunable_items_per_section,
                     replay_buffer: config.replay_buffer,

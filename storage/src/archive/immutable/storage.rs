@@ -2,7 +2,7 @@ use crate::{
     Context,
     archive::{Error, Identifier, immutable::Config},
     freezer::{self, Checkpoint, Cursor, Freezer},
-    journal::segmented::{glob, value_cache::ValueCache},
+    journal::segmented::glob,
     metadata::{self, Metadata},
     ordinal::{self, Ordinal},
     view::{Latest, Publisher},
@@ -167,7 +167,7 @@ struct Inner<E: Context, K: Array, V: CodecShared> {
 
 impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
     /// See [Archive::init].
-    async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
+    async fn init(context: E, cfg: Config<V::Cfg, V>) -> Result<Self, Error> {
         // Initialize metadata
         let metadata = Metadata::<E, U64, Record>::init(
             context.child("metadata"),
@@ -202,6 +202,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
                 table_resize_chunk_size: cfg.freezer_table_resize_chunk_size,
                 table_replay_buffer: cfg.replay_buffer,
                 codec_config: cfg.codec_config,
+                value_cache: cfg.value_cache,
             },
             checkpoint,
         )
@@ -517,7 +518,7 @@ impl<E: Context, K: Array, V: CodecShared> std::fmt::Debug for Archive<E, K, V> 
 
 impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
     /// Initialize a new [Archive] with the given [Config].
-    pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
+    pub async fn init(context: E, cfg: Config<V::Cfg, V>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
 
@@ -529,15 +530,6 @@ impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
             gets: self.0.gets.metric().clone(),
             has: self.0.has.metric().clone(),
         }
-    }
-
-    /// Keep values appended or read from now on in `cache`, which then serves reads of them.
-    ///
-    /// The store then asks the OS not to keep the values it writes or reads in the page cache.
-    /// Replaces any cache set before, dropping the values cached there. [Self::reader] may read
-    /// values flushed before the cache is set without it.
-    pub fn set_value_cache(&mut self, cache: &ValueCache<V>) {
-        self.0.freezer.set_value_cache(cache);
     }
 }
 

@@ -96,7 +96,7 @@ pub trait Record: CodecFixedShared + Clone {
 
 /// Configuration for oversized journal.
 #[derive(Clone)]
-pub struct Config<C> {
+pub struct Config<C, V> {
     /// Partition for the fixed index journal.
     pub index_partition: String,
 
@@ -123,6 +123,10 @@ pub struct Config<C> {
 
     /// Codec configuration for values.
     pub codec_config: C,
+
+    /// The cache the journal keeps the values it appends and reads in, or `None` to read every value
+    /// from storage. Either way, the journal asks the OS not to keep values in its page cache.
+    pub value_cache: Option<ValueCache<V>>,
 }
 
 /// Only a new flush makes buffered writes readable. An interrupted flush can still
@@ -346,7 +350,7 @@ impl<E: Context, I: Record, V: CodecShared> From<Pending<E, I, V>> for Oversized
 
 impl<E: Context, I: Record, V: CodecShared> Pending<E, I, V> {
     /// Split `cfg` into the configurations of the index and value journals.
-    fn configs(cfg: Config<V::Cfg>) -> (FixedConfig, GlobConfig<V::Cfg>) {
+    fn configs(cfg: Config<V::Cfg, V>) -> (FixedConfig, GlobConfig<V::Cfg, V>) {
         let index_cfg = FixedConfig {
             partition: cfg.index_partition,
             page_cache: cfg.index_page_cache,
@@ -358,6 +362,7 @@ impl<E: Context, I: Record, V: CodecShared> Pending<E, I, V> {
             compression: cfg.compression,
             codec_config: cfg.codec_config,
             write_buffer: cfg.value_write_buffer,
+            value_cache: cfg.value_cache,
         };
         (index_cfg, value_cfg)
     }
@@ -367,7 +372,7 @@ impl<E: Context, I: Record, V: CodecShared> Pending<E, I, V> {
     /// starts only after every floor's value extent is verified.
     async fn preflight_floors(
         context: E,
-        cfg: Config<V::Cfg>,
+        cfg: Config<V::Cfg, V>,
         floors: &BTreeMap<u64, u64>,
         read_options: ReadOptions,
     ) -> Result<(FixedRecovery<E, I>, GlobRecovery<E, V>), Error> {
@@ -384,7 +389,7 @@ impl<E: Context, I: Record, V: CodecShared> Pending<E, I, V> {
     /// bytes and removing every later section unread.
     async fn restore(
         context: E,
-        cfg: Config<V::Cfg>,
+        cfg: Config<V::Cfg, V>,
         section: u64,
         index_size: u64,
     ) -> Result<Self, Error> {
@@ -580,7 +585,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     /// empty checkpoint `(0, 0)` opens empty storage without creating or writing any blob.
     pub async fn init_with_checkpoint(
         context: E,
-        cfg: Config<V::Cfg>,
+        cfg: Config<V::Cfg, V>,
         checkpoint: (u64, u64),
     ) -> Result<Self, Error> {
         let (section, index_size) = checkpoint;
@@ -595,7 +600,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     /// in order and the first invalid entry truncates its section.
     pub async fn init_with_markers(
         context: E,
-        cfg: Config<V::Cfg>,
+        cfg: Config<V::Cfg, V>,
         marker_partition: String,
         read_options: ReadOptions,
     ) -> Result<Recovery<E, I, V>, Error> {
@@ -751,14 +756,6 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     /// The offset should be the byte offset from `append()` or from the entry's `value_location()`.
     pub async fn get_value(&self, section: u64, offset: u64, size: u32) -> Result<V, Error> {
         self.values.get(section, offset, size).await
-    }
-
-    /// Keep values appended or read from now on in `cache`, which then serves reads of them.
-    ///
-    /// The store then asks the OS not to keep the values it writes or reads in the page cache.
-    /// Replaces any cache set before, dropping the values cached there.
-    pub fn set_value_cache(&mut self, cache: &ValueCache<V>) {
-        self.values.set_value_cache(cache);
     }
 
     /// Capture an owned reader of the values currently appended to `section`.
@@ -1356,9 +1353,9 @@ mod tests {
     }
 
     /// Leave a partial terminal index page that paged recovery would repair on open.
-    async fn tear_index_tail(
+    async fn tear_index_tail<V>(
         context: &impl commonware_runtime::Storage,
-        cfg: &Config<()>,
+        cfg: &Config<(), V>,
         section: u64,
     ) {
         let (blob, len) = context
@@ -1548,8 +1545,11 @@ mod tests {
         });
     }
 
-    fn test_cfg() -> Config<()> {
+    const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
+
+    fn test_cfg<V: Clone>() -> Config<(), V> {
         Config {
+            value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
             index_partition: "test-index".into(),
             value_partition: "test-values".into(),
             index_page_cache: CacheRef::new(NZU16!(64), NZUsize!(8)),
@@ -1562,7 +1562,7 @@ mod tests {
     }
 
     /// Test configuration sized so each index page holds exactly one entry.
-    fn entry_cfg() -> Config<()> {
+    fn entry_cfg<V: Clone>() -> Config<(), V> {
         let mut cfg = test_cfg();
         cfg.index_page_cache = CacheRef::new(NZU16!(TestEntry::SIZE as u16), NZUsize!(8));
         cfg
@@ -1577,7 +1577,7 @@ mod tests {
     /// Open a marker-tracked journal and drain its validation replay.
     async fn open_tracked<E: crate::Context>(
         context: E,
-        cfg: Config<()>,
+        cfg: Config<(), TestValue>,
     ) -> Result<Oversized<E, TestEntry, TestValue>, Error> {
         let mut replay =
             Oversized::init_with_markers(context, cfg, MARKERS.into(), ReadOptions::default())
@@ -1637,7 +1637,7 @@ mod tests {
     /// Open a tracked journal and drain its replay.
     async fn init_tracked<E: Context>(
         context: &E,
-        cfg: Config<()>,
+        cfg: Config<(), TestValue>,
         metadata_partition: &str,
     ) -> Oversized<E, TestEntry, TestValue> {
         let mut replay = Oversized::init_with_markers(
@@ -4686,6 +4686,7 @@ mod tests {
             // Remove section 1's values while its index remains.
             use crate::journal::segmented::glob::{Config as GlobConfig, Glob};
             let glob_cfg = GlobConfig {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition: cfg.value_partition.clone(),
                 compression: cfg.compression,
                 codec_config: (),
@@ -5368,6 +5369,7 @@ mod tests {
 
             // Manually create an orphan value section (section 3) without corresponding index
             let glob_cfg = GlobConfig {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition: cfg.value_partition.clone(),
                 compression: cfg.compression,
                 codec_config: (),
@@ -5426,6 +5428,7 @@ mod tests {
 
             // Manually create multiple orphan value sections (2, 3, 4)
             let glob_cfg = GlobConfig {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition: cfg.value_partition.clone(),
                 compression: cfg.compression,
                 codec_config: (),
@@ -5471,6 +5474,7 @@ mod tests {
 
             // Manually create value sections without any index entries
             let glob_cfg = GlobConfig {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition: cfg.value_partition.clone(),
                 compression: cfg.compression,
                 codec_config: (),
@@ -5530,6 +5534,7 @@ mod tests {
 
             // Manually create orphan value sections (2, 3)
             let glob_cfg = GlobConfig {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition: cfg.value_partition.clone(),
                 compression: cfg.compression,
                 codec_config: (),
@@ -5668,6 +5673,7 @@ mod tests {
 
             // Manually create orphan value section 2
             let glob_cfg = GlobConfig {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition: cfg.value_partition.clone(),
                 compression: cfg.compression,
                 codec_config: (),
@@ -5739,6 +5745,7 @@ mod tests {
 
             // Manually create orphan value sections 2, 4, 6 (filling gaps and beyond)
             let glob_cfg = GlobConfig {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition: cfg.value_partition.clone(),
                 compression: cfg.compression,
                 codec_config: (),
@@ -6435,6 +6442,7 @@ mod tests {
 
             // Phase 2: Create orphan value sections 2, 3, 4 (no index entries)
             let glob_cfg = GlobConfig {
+                value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                 partition: cfg.value_partition.clone(),
                 compression: cfg.compression,
                 codec_config: (),

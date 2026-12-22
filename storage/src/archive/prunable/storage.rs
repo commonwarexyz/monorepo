@@ -9,7 +9,6 @@ use crate::{
             oversized::{
                 Config as OversizedConfig, Oversized, Record as OversizedRecord, SectionReader,
             },
-            value_cache::ValueCache,
         },
     },
     rmap::RMap,
@@ -475,7 +474,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
     }
 
     /// See [Archive::init].
-    async fn init(context: E, cfg: Config<T, V::Cfg>) -> Result<Self, Error> {
+    async fn init(context: E, cfg: Config<T, V::Cfg, V>) -> Result<Self, Error> {
         let items_per_section = cfg.items_per_section.get();
         let oversized_cfg = OversizedConfig {
             index_partition: cfg.key_partition,
@@ -486,12 +485,13 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             replay_buffer: cfg.replay_buffer,
             compression: cfg.compression,
             codec_config: cfg.codec_config,
+            value_cache: cfg.value_cache,
         };
         let mut replay = Oversized::<E, Record<K>, V>::init_with_markers(
             context.child("oversized"),
             oversized_cfg,
             cfg.metadata_partition,
-            commonware_runtime::ReadOptions::default(),
+            commonware_runtime::ReadOptions::DONT_CACHE,
         )
         .await?;
 
@@ -1027,17 +1027,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
     ///
     /// Replays the index journal to rebuild the in-memory index, CRC-validating every value
     /// above its section's durable marker.
-    pub async fn init(context: E, cfg: Config<T, V::Cfg>) -> Result<Self, Error> {
+    pub async fn init(context: E, cfg: Config<T, V::Cfg, V>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
-    }
-
-    /// Keep values appended or read from now on in `cache`, which then serves reads of them.
-    ///
-    /// The store then asks the OS not to keep the values it writes or reads in the page cache.
-    /// Replaces any cache set before, dropping the values cached there. [Self::reader] may read
-    /// values flushed before the cache is set without it.
-    pub fn set_value_cache(&mut self, cache: &ValueCache<V>) {
-        self.0.oversized.set_value_cache(cache);
     }
 
     /// Hide all indices below `min` from lookups and ignore future puts below that boundary.

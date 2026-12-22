@@ -67,7 +67,9 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::prunable,
-    journal::contiguous::variable::Config as VariableLogConfig,
+    journal::{
+        contiguous::variable::Config as VariableLogConfig, segmented::value_cache::ValueCache,
+    },
     mmr::{self, Location},
     qmdb::{
         any::unordered::fixed,
@@ -735,6 +737,9 @@ macro_rules! serving_engine {
                         finalizations_by_height,
                         finalized_blocks,
                         marshal::Config {
+                            block_cache: Some(ValueCache::new(NZUsize!(64))),
+                            notarization_cache: Some(ValueCache::new(NZUsize!(64))),
+                            finalization_cache: Some(ValueCache::new(NZUsize!(64))),
                             provider: provider.clone(),
                             epocher: FixedEpocher::new(EPOCH_LENGTH),
                             start: plan.marshal_start(digested(genesis_block.clone())),
