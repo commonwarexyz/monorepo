@@ -318,14 +318,6 @@ impl Registry {
         );
     }
 
-    /// Runs `f`, aborting the process if it panics, since a panic in detached work has nowhere
-    /// to propagate.
-    pub(super) fn catch_unwind(&self, f: impl FnOnce()) {
-        if let Err(_err) = unwind::halt_unwinding(f) {
-            let _abort_guard = unwind::AbortIfPanic;
-        }
-    }
-
     /// Waits for the worker threads to stop, so tests can check that termination works.
     #[cfg(test)]
     pub(super) fn wait_until_stopped(&self) {
@@ -846,11 +838,8 @@ impl WorkerThread {
 
     #[cold]
     unsafe fn wait_until_cold(&self, latch: &CoreLatch) {
-        // the code below should swallow all panics and hence never
-        // unwind; but if something does wrong, we want to abort,
-        // because otherwise other code in the scheduler may assume that the
-        // latch has been signaled, and that can lead to random memory
-        // accesses, which would be *very bad*
+        // A waiter cannot unwind while another worker might still hold a
+        // reference to its stack. Only return once the latch is set.
         let abort_guard = unwind::AbortIfPanic;
         let sleep = &self.registry.groups[self.group].sleep;
 
@@ -1093,9 +1082,7 @@ unsafe fn main_loop(thread: ThreadBuilder) {
     let registry = &*worker_thread.registry;
     let index = worker_thread.index;
 
-    // Worker threads should not panic. If they do, just abort, as the
-    // internal state of the thread pool is corrupted. Note that if
-    // **user code** panics, we should catch that and redirect.
+    // A panic in the start handler or scheduler must not leave the pool short a worker.
     let abort_guard = unwind::AbortIfPanic;
 
     // Inform a user callback that we started a thread.
@@ -1105,7 +1092,7 @@ unsafe fn main_loop(thread: ThreadBuilder) {
             group: worker_thread.group,
             offset: worker_thread.offset,
         };
-        registry.catch_unwind(|| handler(position));
+        handler(position);
     }
 
     // SAFETY: `worker_thread` is this thread's worker state.

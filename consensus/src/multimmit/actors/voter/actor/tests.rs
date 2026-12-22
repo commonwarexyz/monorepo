@@ -1693,44 +1693,33 @@ fn pending_checkpoint_does_not_retain_originating_round_span() {
 
 #[test]
 fn terminal_context_owns_errors_until_the_failed_work_is_released() {
-    for queued_verification in [false, true] {
-        let round_closed = Arc::new(AtomicBool::new(false));
-        let traces = TraceStorage::default();
-        let subscriber = tracing_subscriber::registry()
-            .with(CollectingLayer::new(traces.clone()))
-            .with(CloseLayer {
-                round_closed: Arc::clone(&round_closed),
-            });
-        tracing::subscriber::with_default(subscriber, || {
-            deterministic::Runner::default().start(|context| async move {
-                let metrics = Metrics::new(&context, 1);
-                let root = info_span!(parent: None, "test.task_round");
-                let operation = info_span!(parent: &root, "test.task");
-                let completed = TraceContext::new(operation, root);
-                let later = info_span!(parent: None, "test.later_round");
-                let (root, fatal) = if queued_verification {
-                    (completed.root.clone(), Fatal::VerificationClosed)
-                } else {
-                    let (_, outcome) = offload(Sequential, 1, completed.span.clone(), |_| -> () {
-                        panic!("the offloaded worker must panic");
-                    })
-                    .await;
-                    assert!(outcome.is_err());
-                    (completed.root.clone(), Fatal::CryptoTaskPanicked)
-                };
-                assert!(!round_closed.load(Ordering::Relaxed));
-                later.in_scope(|| record_fatal(&metrics, &root, &fatal));
-                let errors = traces.get_by_level(tracing::Level::ERROR);
-                assert_eq!(errors.len(), 1);
-                assert_eq!(errors[0].spans.len(), 1);
-                assert_eq!(errors[0].spans[0].content, "test.task_round");
-                assert_eq!(metrics.fatal.get(), 1);
-                drop(root);
-                drop(completed);
-                assert!(round_closed.load(Ordering::Relaxed));
-            });
+    let round_closed = Arc::new(AtomicBool::new(false));
+    let traces = TraceStorage::default();
+    let subscriber = tracing_subscriber::registry()
+        .with(CollectingLayer::new(traces.clone()))
+        .with(CloseLayer {
+            round_closed: Arc::clone(&round_closed),
         });
-    }
+    tracing::subscriber::with_default(subscriber, || {
+        deterministic::Runner::default().start(|context| async move {
+            let metrics = Metrics::new(&context, 1);
+            let root = info_span!(parent: None, "test.task_round");
+            let operation = info_span!(parent: &root, "test.task");
+            let completed = TraceContext::new(operation, root);
+            let later = info_span!(parent: None, "test.later_round");
+            let root = completed.root.clone();
+            assert!(!round_closed.load(Ordering::Relaxed));
+            later.in_scope(|| record_fatal(&metrics, &root, &Fatal::VerificationClosed));
+            let errors = traces.get_by_level(tracing::Level::ERROR);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].spans.len(), 1);
+            assert_eq!(errors[0].spans[0].content, "test.task_round");
+            assert_eq!(metrics.fatal.get(), 1);
+            drop(root);
+            drop(completed);
+            assert!(round_closed.load(Ordering::Relaxed));
+        });
+    });
 }
 
 #[derive(Default)]

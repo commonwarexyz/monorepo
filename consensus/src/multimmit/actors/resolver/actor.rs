@@ -115,7 +115,7 @@ impl<B: Blocker> Blocker for NonBlocking<B> {
 type HandlerMessage = util::HandlerMessage<ResolverKey, Subscriber, bool>;
 
 /// The result of one proof encode or decode on the codec pool.
-pub(super) enum CodecCompletion<S: Scheme, D: Digest> {
+enum CodecCompletion<S: Scheme, D: Digest> {
     /// A peer response decoded for each subscribed job, or `None` if it is unusable.
     Decoded {
         proofs: Option<Vec<(ResolutionJob, ViewProof<S, D>)>>,
@@ -155,10 +155,7 @@ type CodecResults<S, D> = Pool<'static, CodecResult<S, D>>;
 /// Jobs a retained proof completes, awaiting submission of its copy, with their issuing span.
 type PendingLocal<S, D> = BTreeMap<ResolutionJob, (Arc<ViewProof<S, D>>, Span)>;
 
-/// Decodes peer input on `strategy`, turning a worker panic into an unusable result.
-///
-/// A panic while decoding peer input rejects only that delivery. A panic in local codec work
-/// propagates through [`encode_local`].
+/// A failure to submit the decoder or poll its result rejects this delivery.
 async fn decode_peer<T: Send + 'static>(
     strategy: impl Strategy,
     span: Span,
@@ -172,9 +169,8 @@ async fn decode_peer<T: Send + 'static>(
     (span, decoded)
 }
 
-/// Decodes an untrusted delivery on `strategy`, counting a worker panic as an invalid response so
-/// a codec defect cannot stop the actor.
-pub(super) async fn decode_delivery<St, S, D>(
+/// Decodes a peer delivery on the codec pool. Invalid proofs yield no results.
+async fn decode_delivery<St, S, D>(
     strategy: St,
     span: Span,
     response: oneshot::Sender<bool>,
@@ -189,8 +185,7 @@ where
     (span, CodecCompletion::Decoded { proofs, response })
 }
 
-/// Decodes an untrusted DA-certificate delivery on `strategy`, counting a worker panic as an
-/// invalid response.
+/// Decodes a peer delivery of DA certificates on the codec pool.
 async fn decode_certificate_delivery<St, S, D>(
     strategy: St,
     span: Span,
@@ -212,8 +207,7 @@ where
     )
 }
 
-/// Runs codec work over locally held proofs on `strategy`. A worker panic is a local defect and
-/// propagates.
+/// Submits local codec work when the resolver first polls the job.
 async fn encode_local<St, S, D>(
     strategy: St,
     span: Span,

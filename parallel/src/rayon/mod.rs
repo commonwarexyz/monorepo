@@ -116,6 +116,7 @@ pub(crate) use self::{
     meter::{Clock, Parked, Waiting, charge, is_waiting, measure_with, unparked},
     registry::Placement,
     sort::{par_mergesort, par_quicksort},
+    unwind::run_job,
 };
 pub(crate) use sleep::THREADS_MAX;
 

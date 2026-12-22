@@ -113,74 +113,21 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
-    use crate::{Execution, Runner, Spawner, Supervisor as _, deterministic, reschedule, tokio};
-    use commonware_utils::channel::oneshot;
+    pub(crate) use crate::mocks::assert_aborts;
+    use crate::{
+        Execution, Runner, Spawner, Strategizer as _, Supervisor as _, deterministic, reschedule,
+        tokio,
+    };
+    use commonware_parallel::{Sequential, Strategy as _, mocks};
+    use commonware_utils::{NZUsize, channel::oneshot};
     use futures::FutureExt as _;
     use std::{
-        env,
         future::{Ready, pending, poll_fn},
-        io::Read as _,
-        os::unix::process::ExitStatusExt as _,
         panic::{AssertUnwindSafe, catch_unwind},
-        process::{Command, Stdio},
         task::Poll,
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
-
-    /// Run one case of the current test in a child process. The child must abort
-    /// with the expected diagnostic. Use a distinct name for each case in a test.
-    pub(crate) fn assert_aborts(case: &str, marker: &str, run: impl FnOnce()) {
-        const CASE: &str = "COMMONWARE_ABORT_CASE";
-        if let Ok(selected) = env::var(CASE) {
-            if selected == case {
-                run();
-                std::process::exit(1);
-            }
-            return;
-        }
-
-        // These children abort by design. Suppress core files in the child only.
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", r#"ulimit -c 0 && exec "$@""#, "abort-test"])
-            .arg(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                thread::current().name().unwrap(),
-                "--nocapture",
-                "--include-ignored",
-            ])
-            .env(CASE, case)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut pipe = child.stderr.take().unwrap();
-        let reader = thread::spawn(move || {
-            let mut output = Vec::new();
-            pipe.read_to_end(&mut output).unwrap();
-            output
-        });
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let status = loop {
-            // A descendant can keep stderr open after the child exits.
-            if reader.is_finished()
-                && let Some(status) = child.try_wait().unwrap()
-            {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("{case} timed out");
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-        let output = reader.join().unwrap();
-        let stderr = String::from_utf8_lossy(&output);
-        assert_eq!(status.signal(), Some(libc::SIGABRT), "{case}: {stderr}");
-        assert!(stderr.contains(marker), "{case}: {stderr}");
-    }
 
     // A task poll must abort before an owning await drops the failed future.
     // Exit with a distinct status in place of a destructor that could block.
@@ -444,6 +391,39 @@ pub(crate) mod tests {
     fn deterministic_local_catch() {
         local_catch::<deterministic::Runner>();
         reentry::<deterministic::Runner>();
+    }
+
+    /// A strategy job has its own panic boundary, even inside a World poll.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn strategy_job_panics_abort() {
+        assert_aborts("sequential", "sequential job failed", || {
+            drop(Sequential.spawn(1, |_| panic!("sequential job failed")));
+        });
+        assert_aborts("inline", "inline job failed", || {
+            deterministic::Runner::default().test(|context| async move {
+                context
+                    .strategy(NZUsize!(1))
+                    .spawn(1, |_| panic!("inline job failed"))
+                    .await
+            });
+        });
+        assert_aborts("pool", "pooled job failed", || {
+            let strategy = mocks::Explorer::parallel(&mocks::pooled(NZUsize!(2), NZUsize!(2)));
+            futures::executor::block_on(strategy.spawn(1, |_| panic!("pooled job failed")));
+        });
+        assert_aborts("detached", "detached job failed", || {
+            let strategy = mocks::Explorer::parallel(&mocks::pooled(NZUsize!(2), NZUsize!(2)));
+            let (release, wait) = std::sync::mpsc::channel();
+
+            // Drop the receiver before the job fails. No waiter can propagate its panic.
+            drop(strategy.spawn(1, move |_| {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                panic!("detached job failed")
+            }));
+            release.send(()).unwrap();
+            thread::sleep(Duration::from_secs(5));
+        });
     }
 
     #[test]

@@ -374,7 +374,7 @@ impl Policy {
     /// caller. The calling thread's inline burst budget then sends an inline choice to the pool
     /// when the thread already has a spawn outstanding and the job exceeds what is left of its
     /// allowance, checking `job_ns` when the inline choice is a recovery probe. Returns the plan,
-    /// whether the entry is still unseeded, the guard of an inline job that the budget tracks, and
+    /// whether the entry is still unseeded, the timing of an inline job that the budget tracks, and
     /// the overlap token of an offloaded job.
     pub(super) fn choose_outside_spawn(
         &self,
@@ -384,7 +384,7 @@ impl Policy {
     ) -> (
         SpawnPlan,
         bool,
-        Option<OutsideInlineGuard>,
+        Option<OutsideInline>,
         Option<InFlightGuard>,
     ) {
         let mut plan = SpawnPlan::fixed(SpawnExecution::Inline);
@@ -476,8 +476,7 @@ impl Policy {
     }
 
     /// Builds a guard that records a measured offloaded spawn's round trip. With `seed`, the call
-    /// claimed the cold seed, and the guard releases that slot when the future is dropped or
-    /// unwinds.
+    /// claimed the cold seed, and dropping the future releases that slot.
     pub(super) fn spawn_recorder(
         &self,
         caller: &'static Location<'static>,
@@ -1415,22 +1414,20 @@ impl OutsideBudget {
 
     /// Enters a timed inline job that arrived at `start`. With `track`, the job leaves an overlap
     /// token on its ready future when it finishes.
-    const fn begin_inline(&mut self, start: Instant, track: bool) -> OutsideInlineGuard {
+    const fn begin_inline(&mut self, start: Instant, track: bool) -> OutsideInline {
         self.enter_inline();
-        OutsideInlineGuard {
+        OutsideInline {
             start: Some(start),
             track,
-            finished: false,
         }
     }
 
     /// Enters a clock-free micro-job. Its estimate covers the micro-jobs nested in it.
-    const fn begin_micro(&mut self) -> OutsideInlineGuard {
+    const fn begin_micro(&mut self) -> OutsideInline {
         self.micro_depth = self.micro_depth.saturating_add(1);
-        OutsideInlineGuard {
+        OutsideInline {
             start: None,
             track: false,
-            finished: false,
         }
     }
 
@@ -1451,23 +1448,22 @@ thread_local! {
     static OUTSIDE_BUDGET: RefCell<OutsideBudget> = const { RefCell::new(OutsideBudget::new()) };
 }
 
-/// Guard tracking an outside caller's inline `Strategy::spawn` execution.
-pub(super) struct OutsideInlineGuard {
+/// An inline job charges the caller's budget until it returns.
+#[must_use = "finish the inline job to restore the caller's budget depth"]
+pub(super) struct OutsideInline {
     /// When a timed job arrived, or `None` for a clock-free micro-job.
     start: Option<Instant>,
     /// Whether the job's ready future holds an overlap token until its first poll or drop.
     track: bool,
-    finished: bool,
 }
 
-impl OutsideInlineGuard {
+impl OutsideInline {
     /// Records normal completion of the inline job and returns its elapsed wall duration along with
     /// any overlap token to hold until the returned future is polled or dropped. The token starts
     /// here and not when the job starts, so a spawn the job makes and waits for does not count
     /// the job that is running it as overlap. A clock-free micro-job reads no clock and returns a
     /// zero duration and no token.
-    pub(super) fn finish(mut self) -> (Duration, Option<InFlightGuard>) {
-        self.finished = true;
+    pub(super) fn finish(self) -> (Duration, Option<InFlightGuard>) {
         let Some(start) = self.start else {
             OUTSIDE_BUDGET.with_borrow_mut(|budget| {
                 budget.micro_depth = budget.micro_depth.saturating_sub(1);
@@ -1483,28 +1479,11 @@ impl OutsideInlineGuard {
     }
 }
 
-impl Drop for OutsideInlineGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            OUTSIDE_BUDGET.with_borrow_mut(|budget| match self.start {
-                Some(_) => budget.exit_inline(Instant::now()),
-                None => budget.micro_depth = budget.micro_depth.saturating_sub(1),
-            });
-        }
-    }
-}
-
 /// Marks the end of offload submission setup so time spent inside `spawn` does not refill the
 /// calling thread's inline budget.
 pub(super) fn end_outside_offload_setup() {
     let now = Instant::now();
     OUTSIDE_BUDGET.with_borrow_mut(|budget| budget.end_offload_setup(now));
-}
-
-/// The calling thread's count of timed inline outside spawns still executing.
-#[cfg(test)]
-pub(super) fn outside_inline_depth() -> u32 {
-    OUTSIDE_BUDGET.with_borrow(|budget| budget.inline_depth)
 }
 
 /// Whether the calling thread currently holds an unpolled or unfinished outside spawn token.
@@ -5051,7 +5030,7 @@ mod tests {
         assert!(spilled_measured > 0);
         assert!(probed_offload > 0);
         drop(held);
-        drop(draining);
+        drop(draining.finish());
     }
 
     /// When offload is preferred because `inline_ns` is stale and high, the boundary recovery
@@ -5155,7 +5134,7 @@ mod tests {
         assert!(!plan.measure);
         assert!(plan.spilled);
         assert!(inline.is_none());
-        drop((token, held, draining));
+        drop((token, held, draining.finish()));
     }
 
     /// Periodic unpolled bursts after a single quiet cold seed engage the per-thread budget on

@@ -2239,32 +2239,39 @@ mod tests {
         late_leader_vote_after_certification(ed25519::fixture);
     }
 
-    #[test_async]
-    #[should_panic(expected = "verified quorum must assemble")]
-    async fn test_construct_panics_on_recovery_failure() {
-        let mut rng = test_rng();
-        let Fixture { schemes, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
-        let schemes: Vec<_> = schemes
-            .into_iter()
-            .map(|scheme| wrapped::Scheme::new(scheme, wrapped::Behavior::RecoveryFailure))
-            .collect();
-        let quorum = schemes[0].participants().quorum::<N3f1>();
-        let quorum_size = usize::try_from(quorum).expect("quorum exceeds usize::MAX");
-        let round = Round::new(Epoch::new(0), View::new(1));
-        let mut verifier = Verifier::<_, Sha256>::new(round, schemes[0].clone(), quorum);
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_construct_aborts_on_recovery_failure() {
+        commonware_runtime::mocks::assert_aborts(
+            "recovery",
+            "verified quorum must assemble: RecoveryFailed",
+            || {
+                let mut rng = test_rng();
+                let Fixture { schemes, .. } = ed25519::fixture(&mut rng, NAMESPACE, 5);
+                let schemes: Vec<_> = schemes
+                    .into_iter()
+                    .map(|scheme| wrapped::Scheme::new(scheme, wrapped::Behavior::RecoveryFailure))
+                    .collect();
+                let quorum = schemes[0].participants().quorum::<N3f1>();
+                let quorum_size = usize::try_from(quorum).expect("quorum exceeds usize::MAX");
+                let round = Round::new(Epoch::new(0), View::new(1));
+                let mut verifier = Verifier::<_, Sha256>::new(round, schemes[0].clone(), quorum);
 
-        let leader_notarize = create_notarize(&schemes[0], round, View::new(0), 1);
-        verifier.set_leader(leader_notarize.signer(), Some(&leader_notarize));
-        for scheme in schemes.iter().take(quorum_size) {
-            verifier.add(
-                Vote::Notarize(create_notarize(scheme, round, View::new(0), 1)),
-                true,
-            );
-        }
+                let leader_notarize = create_notarize(&schemes[0], round, View::new(0), 1);
+                verifier.set_leader(leader_notarize.signer(), Some(&leader_notarize));
+                for scheme in schemes.iter().take(quorum_size) {
+                    verifier.add(
+                        Vote::Notarize(create_notarize(scheme, round, View::new(0), 1)),
+                        true,
+                    );
+                }
 
-        let _ = verifier
-            .try_construct_notarization(&mut rng, &Sequential)
-            .await;
+                futures::executor::block_on(
+                    verifier.try_construct_notarization(&mut rng, &Sequential),
+                );
+            },
+        );
     }
 
     #[test_async]

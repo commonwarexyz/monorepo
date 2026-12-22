@@ -95,6 +95,9 @@ Hosts share a process, so a crash cannot undo mutations to shared application
 state. A poll can drop its local variables as it unwinds, before the controller
 revokes the host.
 
+A panic escaping a `Strategy::spawn` job aborts the process even in a World.
+A host watch cannot intercept it, including when the job runs inline.
+
 On every backend, `Runner::start` aborts the process on an escaping task panic.
 Run these tests with `just test` or `cargo nextest run` so each has its own
 process. With plain `cargo test`, an abort ends the entire test binary and can

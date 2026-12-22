@@ -1,7 +1,6 @@
 //! Mechanics shared by Multimmit actors.
 //!
-//! - [`offload`](fn@offload): runs CPU-bound work on a strategy's worker pool and catches worker
-//!   panics.
+//! - [`offload`](fn@offload): runs CPU work on a strategy in the caller's tracing span.
 //! - [`gated`] and [`some_or_pending`]: keep a disabled or closed `select!` source quiet.
 //! - [`Completion`]: resolves when an accepted request finishes.
 //! - [`reliable_policy`]: a mailbox policy that retains every overflowing message.

@@ -1,9 +1,7 @@
-//! Resolver actor tests: response priority, retained proof state, control overflow, and codec
-//! worker failures.
+//! Resolver actor tests for response priority, retained proofs, control overflow and codec work.
 
 use super::{
-    Actor, CertificateRequest, Config, Mailbox, Message, ResolveRequest, ResolverKey,
-    actor::{CodecCompletion, State, decode_delivery},
+    Actor, CertificateRequest, Config, Mailbox, Message, ResolveRequest, ResolverKey, actor::State,
     mailbox::ControlOverflow,
 };
 use crate::{
@@ -1024,28 +1022,6 @@ fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
             && *a.header() == header_at(&committee, first_chain, 5)
             && *b.header() == header_at(&committee, second_chain, 4)
     ));
-}
-
-#[test]
-fn panicked_decode_is_an_invalid_response() {
-    let strategies = [
-        mocks::inline(NonZeroUsize::MIN),
-        Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap()))
-            .expect("compute pool must start"),
-    ];
-    for strategy in strategies {
-        let (response, _verdict) = oneshot::channel();
-        let (_, completion) = futures::executor::block_on(decode_delivery::<_, FnDsa, Digest>(
-            strategy,
-            Span::none(),
-            response,
-            || panic!("malformed proof"),
-        ));
-        assert!(
-            matches!(completion, CodecCompletion::Decoded { proofs: None, .. }),
-            "a panicked decode must complete without proofs"
-        );
-    }
 }
 
 /// Answers a resolver request for `key` with `value`, checking the request.
