@@ -173,7 +173,7 @@ fn late_assigned_shard_reuses_the_previous_committee() {
             let shard = block.shard(index as u16).unwrap();
             assert_eq!(
                 sender.send(Recipients::One(me.clone()), shard.encode(), false),
-                [me.clone()]
+                std::slice::from_ref(&me)
             );
         };
 
