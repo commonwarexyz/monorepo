@@ -16,7 +16,7 @@
 //!
 //! ```text
 //!   first frame                                  handshake      records
-//!   name                                         SAKE V0/V1     CUPS or WOTS+C
+//!   name                                         SAKE V0/V1     CUPS
 //!   name | scheme | dialer hash | listener hash  SAKE V2        CUPS or WOTS+C
 //! ```
 //!
@@ -44,7 +44,7 @@
 //!     let before = upgrader.keyed::<ed25519::PublicKey, _, Blake3>(
 //!         sake::X25519, sake::KeyedVersion::V0, cups::Version::V0,
 //!     );
-//!     let after = upgrader.signed_named::<PublicKey<SlhDsaSha2_128f>, Sha3_256>(1);
+//!     let after = upgrader.signed::<PublicKey<SlhDsaSha2_128f>, Sha3_256>(1);
 //! }
 //! ```
 //!
