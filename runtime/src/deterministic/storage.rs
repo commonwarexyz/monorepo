@@ -49,25 +49,30 @@ impl Oracle {
         self.change(|c| c.write_rate = faults);
     }
 
-    /// Park operations that encounter an injected sync failure and notify the
-    /// controller on the first one. This covers `sync`, `start_sync` and the
-    /// sync phase of a durable write. Other failures still return errors.
+    /// Suspend operations that hit an injected sync failure and notify the
+    /// controller on the first failure.
     ///
-    /// Run the workload on the affected host. A controller on a different host
-    /// can await the receiver and crash the affected host to cancel its tasks.
-    /// A parked future polled elsewhere must be cancelled separately. A durable
-    /// write that settles after its caller is dropped still triggers notification.
-    /// The gate lasts for this incarnation, even if the receiver is dropped.
-    /// A restart creates a fresh, unarmed gate.
+    /// Call this before starting the workload. From outside the host, await
+    /// the receiver and call [Host::crash](super::Host::crash). This lets the
+    /// controller cancel the host's tasks before they see the error.
+    ///
+    /// This covers `sync`, `start_sync` and the sync phase of a durable write.
+    /// A deferred write can finish after its caller drops the future. In that
+    /// case nobody observes the error and the controller receives no notification.
+    /// Other errors reach the caller as usual.
+    ///
+    /// Dropping the receiver does not resume suspended operations. Cancel any
+    /// operations polled outside the host separately. A restart restores normal
+    /// error reporting.
     ///
     /// # Panics
     ///
-    /// Panics if this incarnation is already armed.
+    /// Panics if called twice without restarting the host.
     pub fn park_on_sync_failure(&self) -> oneshot::Receiver<()> {
         self.gate.arm()
     }
 
-    /// Set the failure rate for both `sync` and `start_sync`.
+    /// Set the failure rate for `sync`, `start_sync` and the sync phase of a durable write.
     pub fn set_sync_rate(&self, rate: Option<Probability>) {
         self.change(|c| c.sync_rate = rate);
     }

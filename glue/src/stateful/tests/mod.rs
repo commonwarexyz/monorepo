@@ -440,24 +440,10 @@ where
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
-    let participants = engine.participants();
-    let schedule = Schedule::new().at(
-        Duration::from_secs(1),
-        Action::SetStorageFault(deterministic::FaultConfig::default().sync(probability!(0.01))),
-    );
-    let results = finalize_plan(engine)
-        .crash(Crash::OnSyncFailure)
-        .crash(Crash::Schedule(clear_faults_and_restart(
-            schedule,
-            participants,
-        )))
+    // Fail syncs from 1s to 2s, then check agreement at height 100 after restart.
+    finalize_plan(engine)
         .timeout(Duration::from_secs(45))
-        .run()
-        .unwrap();
-    assert!(
-        results.iter().any(|run| run.crashes > 0),
-        "no validator hit a sync fault"
-    );
+        .run_with_sync_failures(Duration::from_secs(1), probability!(0.01));
 }
 
 fn finalize_plan<D>(engine: D) -> PlanBuilder<D>
@@ -470,29 +456,6 @@ where
         .seeds(0..5)
         .exit_condition(ProcessedHeightAtLeast::new(100))
         .property(BlockAgreementAtHeight::new(100))
-}
-
-/// Clear the fault window before restarting the active validators in order.
-fn clear_faults_and_restart<N>(
-    schedule: Schedule<N>,
-    restart_order: impl IntoIterator<Item = N>,
-) -> Schedule<N>
-where
-    N: Array,
-{
-    let mut schedule = schedule.at(
-        Duration::from_secs(2),
-        Action::SetStorageFault(deterministic::FaultConfig::default()),
-    );
-    let restart_at = Duration::from_millis(2500);
-    for (index, participant) in restart_order.into_iter().enumerate() {
-        schedule = schedule.at(
-            restart_at + Duration::from_millis(250 * index as u64),
-            Action::Restart(participant),
-        );
-    }
-
-    schedule
 }
 
 fn run_determinism<D>(engine: D)
@@ -603,25 +566,11 @@ where
     D: EngineDefinition<Name = ed25519::PublicKey>,
     LateJoinerStateSyncHandoff: ExitCondition<ed25519::PublicKey, D::State>,
 {
-    // The late joiner is not running during the fault window, and a restart would start it
-    // before its delay round.
-    let active = engine.participants().into_iter().skip(1);
     // A missing validator can leave peers waiting for a view timeout.
-    // Arm faults before the first vote, while there are still syncs to fail.
-    let results = state_sync_plan(engine)
-        .with_storage_fault(deterministic::FaultConfig::default().sync(probability!(0.1)))
-        .crash(Crash::OnSyncFailure)
-        .crash(Crash::Schedule(clear_faults_and_restart(
-            Schedule::new(),
-            active,
-        )))
+    // Inject faults from startup while there are still syncs to fail.
+    state_sync_plan(engine)
         .timeout(Duration::from_secs(90))
-        .run()
-        .unwrap();
-    assert!(
-        results.iter().any(|run| run.crashes > 0),
-        "no validator hit a sync fault"
-    );
+        .run_with_sync_failures(Duration::ZERO, probability!(0.1));
 }
 
 fn state_sync_plan<D>(engine: D) -> PlanBuilder<D>

@@ -129,8 +129,9 @@ const DEFAULT_REOPEN_FLUSH_RATE: Probability = probability!(0.5);
 /// Configuration for deterministic storage fault injection and for the order in which storage
 /// mutations take effect.
 ///
-/// Injected failures return [Error::Io] unless a deterministic controller has armed
-/// `park_on_sync_failure` to park the affected operations instead of returning a sync error.
+/// Injected failures return [Error::Io]. A simulation can use
+/// [`park_on_sync_failure`](crate::deterministic::storage::Oracle::park_on_sync_failure)
+/// to suspend operations that hit an injected sync failure.
 /// [Config::default] injects no faults, reorders pending mutations, and makes a dropped
 /// open's unsynced mutations durable on the next open half of the time, as the io_uring and Tokio
 /// backends may. Neither is a fault, so replacing the configuration with [Config::default] to
@@ -171,10 +172,10 @@ pub struct Config {
     /// A nonzero rate models the [crate::Blob] contract as the io_uring and Tokio backends
     /// exercise it on in-memory storage. Non-memory backends apply mutations in call order, and
     /// the reordering policy never defers reads, syncs, opens, removes, or scans.
-    /// A deferred mutation is accepted on its
-    /// first poll with the fault policy active at that call and takes effect at a later point
-    /// chosen from the shared RNG: a poll of its own future, or a later storage call that drives
-    /// pending mutations. Concurrent pending mutations therefore take effect in any order, and
+    /// A deferred mutation is accepted on its first poll with the fault policy active at that
+    /// call and takes effect at a later point chosen from the shared RNG, either on a poll of
+    /// its own future or during a later storage call that drives pending mutations.
+    /// Concurrent pending mutations therefore take effect in any order, and
     /// dropping a mutation's future does not cancel it. A concurrent read sees each pending
     /// mutation monotonically, either before or after it takes effect. A mutation's future
     /// completes only once it has taken effect. Opening a blob first applies every mutation still
@@ -318,7 +319,8 @@ impl Config {
     }
 }
 
-/// Distinguish an injected sync failure from an ordinary I/O or write error.
+/// A durable write can fail while writing the data or syncing it. Both produce
+/// `Error::Io`, but only a sync failure should notify the controller.
 #[derive(Debug, thiserror::Error)]
 #[error("injected storage fault")]
 struct SyncFailure;
@@ -337,20 +339,17 @@ impl SyncGate {
         rx
     }
 
-    fn parks(&self, result: &Result<(), Error>) -> bool {
-        self.0.get().is_some()
-            && matches!(result, Err(Error::Io(error)) if error.get_ref().is_some_and(|cause| cause.is::<SyncFailure>()))
-    }
-
-    fn take(&self) -> Option<oneshot::Sender<()>> {
-        self.0.get()?.lock().take()
-    }
-
-    // Notify only after releasing the mutation queue and the gate. A controller
-    // can synchronously reenter storage when its waker runs.
+    // Only the caller that would receive the error can trigger a crash.
+    // Release storage locks and byte owners before waking the controller.
     async fn observe(&self, result: Result<(), Error>) -> Result<(), Error> {
-        if self.parks(&result) {
-            if let Some(sender) = self.take() {
+        if let Some(gate) = self.0.get()
+            && let Err(Error::Io(error)) = &result
+            && error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<SyncFailure>())
+        {
+            let sender = gate.lock().take();
+            if let Some(sender) = sender {
                 let _ = sender.send(());
             }
             return std::future::pending().await;
@@ -439,14 +438,14 @@ pub(crate) struct CrashBuffers {
 /// before dropping it.
 pub(crate) struct Retired<B> {
     mutations: Vec<PendingMutation<B>>,
-    accepted: Settled,
+    accepted: Vec<Accepted>,
 }
 
 impl<B> Default for Retired<B> {
     fn default() -> Self {
         Self {
             mutations: Vec::new(),
-            accepted: Settled::default(),
+            accepted: Vec::new(),
         }
     }
 }
@@ -484,23 +483,6 @@ struct Accepted {
     retired: Vec<IoBufs>,
 }
 
-/// Completed mutations leave the queue together. Release every retired buffer
-/// before notifying a controller that can synchronously crash the host.
-#[derive(Default)]
-struct Settled {
-    completed: Vec<Accepted>,
-    failure: Option<oneshot::Sender<()>>,
-}
-
-impl Drop for Settled {
-    fn drop(&mut self) {
-        if let Some(sender) = self.failure.take() {
-            self.completed.clear();
-            let _ = sender.send(());
-        }
-    }
-}
-
 /// One queue serializes fault selection and application for a host's memory blobs.
 /// A crash drains it after revoking the host and waiting for namespace transactions.
 type AcceptedMutations = Arc<Mutex<Vec<Accepted>>>;
@@ -515,9 +497,9 @@ fn settle(
     pending: &mut Vec<Accepted>,
     ctx: &Injector,
     only: Option<&Arc<FileGeneration>>,
-) -> Settled {
+) -> Vec<Accepted> {
     if pending.is_empty() {
-        return Settled::default();
+        return Vec::new();
     }
 
     // Mutations left pending after reordering is disabled take effect at once.
@@ -544,7 +526,6 @@ fn settle(
     }
 
     // Only memory blobs can defer. A reopen must settle this entire generation.
-    let mut failure = None;
     for mutation in due {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             mutation
@@ -554,9 +535,6 @@ fn settle(
         match outcome {
             Ok(Poll::Ready((result, retired))) => {
                 mutation.retired.extend(retired);
-                if failure.is_none() && ctx.gate.parks(&result) {
-                    failure = ctx.gate.take();
-                }
                 mutation
                     .result
                     .set(result)
@@ -576,10 +554,9 @@ fn settle(
     }
 
     // Move completed work out before releasing its buffer owners.
-    let completed = pending
+    pending
         .extract_if(.., |entry| entry.result.get().is_some())
-        .collect();
-    Settled { completed, failure }
+        .collect()
 }
 
 fn clear_pending<B>(
@@ -596,7 +573,7 @@ fn clear_pending<B>(
         .collect();
     Retired {
         mutations: retired,
-        accepted: Settled::default(),
+        accepted: Vec::new(),
     }
 }
 
@@ -3052,18 +3029,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_faulty_storage_write_at_sync_write_always_fails() {
-        let h = Harness::new(Config::default().write(WriteConfig {
+        let h = Harness::new(Config::in_call_order().write(WriteConfig {
             failure_rate: probability!(1.0),
             retention_rate: probability!(0.0),
             mode: PartialWriteMode::Prefix,
         }));
 
         let (blob, _) = h.storage.open("partition", b"test").await.unwrap();
+        let mut failed = h.storage.sync_gate().arm();
 
+        // The write fails before the sync phase, so its error must reach the caller.
         assert!(matches!(
-            blob.write_at(0, b"data".to_vec(), WriteOptions::SYNC).await,
-            Err(Error::Io(_))
+            blob.write_at(0, b"data".to_vec(), WriteOptions::SYNC)
+                .now_or_never(),
+            Some(Err(Error::Io(_)))
         ));
+        assert_eq!(failed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     }
 
     #[tokio::test]
