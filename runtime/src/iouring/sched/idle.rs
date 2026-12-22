@@ -1216,15 +1216,15 @@ pub mod tests {
         release(&pool, &mut readies, tasks);
     }
 
-    /// A look that finds a lone runnable that a wake queued treats it as no
-    /// work: neither the search nor the look keeps a count for it, and the
-    /// worker parks with no wake coming, so the runnable waits for its owner.
+    /// A look that finds an unmarked lone runnable treats it as no work:
+    /// neither the search nor the look keeps a count for it, and the worker
+    /// parks with no wake coming, so the runnable waits for its owner.
     ///
     /// A worker parked this way holds no count, so a second push kicks and
     /// claims it. It resumes with the claim's count and searches with that one,
     /// and leaving the search returns the only count.
     #[test]
-    fn test_kick_claims_a_worker_that_refused_a_woken_lone_runnable() {
+    fn test_kick_claims_a_worker_that_refused_an_unmarked_lone_runnable() {
         let pool = pool(2);
         let set = Tasks::new(1);
         let (mut zero, mut one) = (ready(&pool, 0), ready(&pool, 1));
@@ -2166,8 +2166,8 @@ mod loom_tests {
         });
     }
 
-    /// A lone runnable that a wake queued stays with its owner, whose pop races
-    /// the other worker's search and look.
+    /// An unmarked lone runnable stays with its owner, whose pop races the
+    /// other worker's search and look.
     ///
     /// Those refuse it, take no count for it, and leave the worker parked until
     /// the last run wakes it. The owner's pop gets the runnable, so it runs
@@ -2175,7 +2175,7 @@ mod loom_tests {
     /// runnable that left a count held, or a worker that waited for it with no
     /// wake, fails the final checks or deadlocks.
     #[test]
-    fn test_owner_pop_races_the_look_at_a_woken_lone_runnable() {
+    fn test_owner_pop_races_the_look_at_an_unmarked_lone_runnable() {
         loom::model(|| {
             let (pool, parker) = pool_with_parker(2, 1);
             let pool = Arc::new(pool);
@@ -2230,7 +2230,7 @@ mod loom_tests {
         });
     }
 
-    /// A kick races a look that refuses a lone runnable that a wake queued.
+    /// A kick races a look that refuses an unmarked lone runnable.
     ///
     /// The other worker's search and look refuse it, taking no count for it,
     /// while the owner, blocked as in a long poll until one runnable has run
@@ -2243,7 +2243,7 @@ mod loom_tests {
     /// count or a leaked one fails the final checks. The owner then runs what
     /// is left, racing the worker's next search and look.
     #[test]
-    fn test_kick_races_a_look_that_refuses_a_woken_lone_runnable() {
+    fn test_kick_races_a_look_that_refuses_an_unmarked_lone_runnable() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(2);
         builder.check(|| {
