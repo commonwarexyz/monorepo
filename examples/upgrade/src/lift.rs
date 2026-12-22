@@ -237,7 +237,7 @@ mod tests {
         schedule
     }
 
-    /// Checks that a finalization of each SAKE era reaches the reporter wrapped as its variant
+    /// Checks that a finalization of each CUPS era reaches the reporter wrapped as its variant
     /// and verifies under the provider marshal uses in its own epoch, and that a certificate
     /// does not verify in the epoch of another committee.
     #[test]

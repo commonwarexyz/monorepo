@@ -155,14 +155,14 @@ pub use committees::{Certificate, Kind as Committee, Verifier};
 /// Cryptography of an epoch.
 ///
 /// ```text
-///                   Classical     MlDsa         FnDsa         Rekeyed       MlKem1024     WotsC
-///   handshake       SAKE V0       SAKE V2 (0)   SAKE V2 (1)   SAKE V2 (1)   SAKE V2 (2)   WOTS+C
-///   key exchange    X25519        ML-KEM-768    ML-KEM-768    ML-KEM-768    ML-KEM-1024   -
-///   handshake key   Ed25519       ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'   SLH-DSA
-///   records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1       WOTS+C
-///   certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'   WOTS+C
-///   committee       Classical     MlDsa         FnDsa         Rekeyed       Rekeyed       WotsC
-///   dissemination   Standard      Coding        Coding        Coding        Coding        Coding
+///                   Classical    MlDsa        FnDsa        Rekeyed      MlKem1024    WotsC
+///   handshake       SAKE V0      SAKE V2 (0)  SAKE V2 (1)  SAKE V2 (1)  SAKE V2 (2)  SAKE V2 (3)
+///   key exchange    X25519       ML-KEM-768   ML-KEM-768   ML-KEM-768   ML-KEM-1024  WOTS+C keys
+///   handshake key   Ed25519      ML-DSA-65    FN-DSA-512   FN-DSA-512'  FN-DSA-512'  SLH-DSA
+///   records         CUPS V0      CUPS V1      CUPS V1      CUPS V1      CUPS V1      WOTS+C
+///   certificates    BLS12-381    ML-DSA-65    FN-DSA-512   FN-DSA-512'  FN-DSA-512'  WOTS+C
+///   committee       Classical    MlDsa        FnDsa        Rekeyed      Rekeyed      WotsC
+///   dissemination   Standard     Coding       Coding       Coding       Coding       Coding
 /// ```
 ///
 /// `FN-DSA-512'` is the second FN-DSA-512 key of each node. `Rekeyed` changes the keys and keeps

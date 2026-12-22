@@ -20,18 +20,18 @@ use commonware_cryptography::{
     },
     certificate::{ConstantProvider, indexed},
     ed25519,
+    handshake::sake::signing::Signing,
 };
 use commonware_cryptography_ml_kem::MlKem1024;
 use commonware_cryptography_slh_dsa::{self as slh_dsa, SlhDsaSha2_128f};
 use commonware_math::algebra::Random as _;
 use commonware_p2p::{Address, AddressedPeerSet, TrackedPeers};
 use commonware_stream::{
-    Entry as _,
-    cups::{self, Cups},
+    Entry as _, cups,
     sake::{self, Sake},
     signed,
 };
-use commonware_stream_wots_c::{self as wots_c, WotsC};
+use commonware_stream_wots_c::Chains;
 use commonware_utils::{
     TryFromIterator as _,
     ordered::{BiMap, Map},
@@ -42,17 +42,17 @@ use std::{hash::Hash, net::SocketAddr, sync::Arc};
 /// BLS12-381 key a validator signs classical certificates with.
 pub type BlsPublicKey = <MinSig as Variant>::Public;
 
-/// SLH-DSA-SHA2-128f identity used in the WOTS+C handshake.
+/// SLH-DSA-SHA2-128f identity that authenticates the WOTS+C chain keys in SAKE.
 pub type SlhPublicKey = slh_dsa::PublicKey<SlhDsaSha2_128f>;
 
 /// Signing key for the SLH-DSA stream identity and the consensus fallback.
 pub type SlhPrivateKey = slh_dsa::PrivateKey<SlhDsaSha2_128f>;
 
 /// Credentials one peer set assigns to a node.
-pub type Suite = signed::Suite<SlhPublicKey>;
+pub type Suite = signed::Suite;
 
 /// One registry for all six eras of the network.
-pub type Handshake = signed::Registry<PublicKey, ChaCha20Poly1305, WotsC<SlhPrivateKey>>;
+pub type Handshake = signed::Registry<PublicKey, ChaCha20Poly1305, Chains, SlhPublicKey, Blake3>;
 
 /// SAKE V2 scheme byte of the ML-DSA-65 and ML-KEM-768 entry.
 const ML_DSA_SCHEME: u8 = 0;
@@ -63,7 +63,7 @@ const FN_DSA_SCHEME: u8 = 1;
 /// SAKE V2 scheme byte of the FN-DSA-512 and ML-KEM-1024 entry.
 const ML_KEM_1024_SCHEME: u8 = 2;
 
-/// Scheme byte of the SLH-DSA and WOTS+C entry.
+/// SAKE V2 scheme byte of the SLH-DSA and WOTS+C entry.
 const WOTS_C_SCHEME: u8 = 3;
 
 /// Long-term keys of one node. WOTS+C vote keys are derived separately for each epoch.
@@ -128,7 +128,7 @@ impl Keys {
         }
     }
 
-    /// Registers the keys each handshake can use under the same peer name.
+    /// Registers all SAKE credentials under the same peer name.
     ///
     /// ```text
     ///   key           key exchange              transcript   entry (scheme byte)
@@ -136,7 +136,7 @@ impl Keys {
     ///   ML-DSA-65     ML-KEM-768                SHA3-256     SAKE V2 (0)
     ///   FN-DSA-512    ML-KEM-768                SHA3-256     SAKE V2 (1)
     ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SHA3-256     SAKE V2 (1), SAKE V2 (2)
-    ///   SLH-DSA       -                         BLAKE3       WOTS+C (3)
+    ///   SLH-DSA       WOTS+C chain keys         BLAKE3       SAKE V2 (3)
     /// ```
     pub fn handshake(&self) -> Handshake {
         // Register both FN-DSA keys before peers begin rotating.
@@ -146,16 +146,10 @@ impl Keys {
             .with::<Sha3_256>(self.fn_dsa.clone(), KEM)
             .with::<Sha3_256>(self.rekeyed.clone(), KEM)
             .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024);
-        let cups = Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
+        let sake = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
 
-        // Reserve a distinct scheme byte for signed records on the same listener.
-        let wots_c = WotsC::new(
-            self.slh_dsa.clone(),
-            wots_c::Config {
-                synchrony_bound: SYNCHRONY_BOUND,
-            },
-        );
-        Handshake::new(cups, WOTS_C_SCHEME, wots_c)
+        // The SLH-DSA key signs the SAKE exchange of fresh WOTS+C chain keys.
+        Handshake::new(sake, WOTS_C_SCHEME, self.slh_dsa.clone())
     }
 }
 
@@ -181,29 +175,27 @@ pub struct Identity {
     pub slh_dsa: SlhPublicKey,
 }
 
-type CupsEntry<E> = signed::CupsEntry<E, SlhPublicKey>;
-
 /// Each peer set registers its members under one entry. The entry fixes the public key type,
 /// key exchange, transcript hasher and record protocol for every connection in the set.
 ///
 /// ```text
-///   entry         scheme  key type     KEM           transcript   records   eras
+///   entry         scheme  key type     exchange      transcript   records   eras
 ///   classical     -       Ed25519      X25519        BLAKE3       CUPS V0   Classical
 ///   ml_dsa        0       ML-DSA-65    ML-KEM-768    SHA3-256     CUPS V1   MlDsa
 ///   fn_dsa        1       FN-DSA-512   ML-KEM-768    SHA3-256     CUPS V1   FnDsa, Rekeyed
 ///   ml_kem_1024   2       FN-DSA-512   ML-KEM-1024   SHA3-256     CUPS V1   MlKem1024
-///   wots_c        3       SLH-DSA      -             BLAKE3       WOTS+C    WotsC
+///   wots_c        3       SLH-DSA      WOTS+C keys   BLAKE3       WOTS+C    WotsC
 /// ```
 ///
 /// The scheme byte names an entry and never a key. [Era::Rekeyed] gives every node a new key
 /// under the entry of [Era::FnDsa], and [Era::MlKem1024] moves those keys to a new entry.
 #[derive(Clone, Debug)]
 pub struct Entries {
-    classical: CupsEntry<sake::Keyed<PublicKey, sake::X25519>>,
-    ml_dsa: CupsEntry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
-    fn_dsa: CupsEntry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
-    ml_kem_1024: CupsEntry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
-    wots_c: signed::SignedEntry<SlhPublicKey>,
+    classical: signed::Entry<sake::Keyed<PublicKey, sake::X25519>>,
+    ml_dsa: signed::Entry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
+    fn_dsa: signed::Entry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
+    ml_kem_1024: signed::Entry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
+    wots_c: signed::Entry<sake::Named<SlhPublicKey, Signing<Chains>, Blake3>>,
 }
 
 impl Entries {

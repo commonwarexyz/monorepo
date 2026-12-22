@@ -215,7 +215,7 @@ impl Observed {
         #[cfg(not(test))]
         let receiver = ObservedReceiver {
             inner: receiver,
-            wots_peer: matches!(suite, Suite::Signed { .. }).then(|| completed.peer.clone()),
+            wots_peer: (completed.era == Some(Era::WotsC)).then(|| completed.peer.clone()),
         };
         self.connections.record(completed, suite);
         receiver

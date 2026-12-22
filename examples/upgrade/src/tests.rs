@@ -37,6 +37,7 @@ use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deter
 use commonware_stream::{
     Admission, Receiver as _, SakeCupsSuite, Sender as _, Upgrader as _, cups, sake,
 };
+use commonware_stream_wots_c::Chains;
 use commonware_utils::{NZU64, channel::oneshot, test_rng};
 use rstest::rstest;
 use std::{
@@ -122,7 +123,7 @@ const fn dead(index: u64) -> SocketAddr {
 impl Identity {
     /// Build the suite specified for this era independently of the registered entries.
     pub(super) fn expected_suite(&self, era: Era) -> Suite {
-        Suite::Cups(match era {
+        Suite::cups(match era {
             Era::Classical => SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::KeyedVersion::V0,
@@ -152,12 +153,7 @@ impl Identity {
                 2,
                 cups::Version::V1,
             ),
-            Era::WotsC => {
-                return Suite::Signed {
-                    scheme: 3,
-                    key: self.slh_dsa.clone(),
-                };
-            }
+            Era::WotsC => return Suite::signed::<Chains, Blake3>(self.slh_dsa.clone(), 3),
         })
     }
 }
@@ -713,9 +709,7 @@ fn wots_c_requires_the_admitted_identity_pair() {
             assert!(dialed.is_err());
             assert!(matches!(
                 accepted,
-                Err(commonware_stream::signed::Error::Handshake(
-                    sake::Error::UnacceptedKey | sake::Error::UnacceptedPair
-                ))
+                Err(sake::Error::UnacceptedKey | sake::Error::UnacceptedPair)
             ));
         }
         assert_eq!(world.count(Era::WotsC), 0);

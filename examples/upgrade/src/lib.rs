@@ -7,9 +7,9 @@
 //! WOTS+C streams and votes. See [Plan](config::Plan) for the schedule and [Era](types::Era)
 //! for the keys and certificates each epoch uses.
 //!
-//! The classical suite uses BLAKE3 for SAKE and CUPS. Later SAKE suites use SHA3-256
-//! for SAKE and SHAKE256 for both CUPS traffic keys. A node can still accept classical connections
-//! while it tracks a classical peer set.
+//! SAKE authenticates every connection. It uses BLAKE3 in the classical and WOTS+C eras.
+//! In between, SAKE uses SHA3-256 and CUPS derives its traffic keys with SHAKE256.
+//! A node can still accept classical connections while it tracks a classical peer set.
 //!
 //! The hash of a block changes too. The block type of a marshal fixes the hash of its blocks, so
 //! the hash changes where one marshal hands off to another: SHA-256 under the standard marshal
@@ -55,7 +55,7 @@
 //!
 //! Five parts must agree on the era of an epoch, and each follows [Plan](config::Plan):
 //!
-//! - [Keys::handshake](keys::Keys::handshake) registers SAKE/CUPS and WOTS+C together.
+//! - [Keys::handshake](keys::Keys::handshake) registers all six eras on one SAKE identity.
 //!   The registered [suites](keys::Suite) select the protocol and both credentials.
 //! - The peer sets of an epoch register every node under one entry with one key
 //!   ([Plan::peer_sets](config::Plan::peer_sets)). The network keeps a connection made under
