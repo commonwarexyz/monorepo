@@ -30,7 +30,7 @@ pub enum Error {
 pub(super) const SAKE: u8 = 0;
 pub(super) const WOTS_C: u8 = 1;
 
-/// In a mixed network, prefix the dialer's first write with the protocol selector.
+/// Prefix the dialer's first write with the protocol selector.
 /// A handshake that rejects its own credential before writing sends nothing.
 pub struct Tagged<O> {
     pub(super) sink: O,
@@ -55,7 +55,7 @@ pub enum Sender<O: Sink> {
     /// Encrypted CUPS records.
     Cups(cups::Sender<ChaCha20Poly1305, Tagged<O>>),
     /// Signed WOTS+C records.
-    WotsC(wots_c::Sender<Tagged<O>>),
+    WotsC(Box<wots_c::Sender<Tagged<O>>>),
 }
 
 impl<O: Sink> stream::Sender for Sender<O> {
@@ -88,7 +88,7 @@ pub enum Receiver<I: Stream> {
     /// Encrypted CUPS records.
     Cups(cups::Receiver<ChaCha20Poly1305, I>),
     /// Signed WOTS+C records and the peer that sent them.
-    WotsC(wots_c::Receiver<I>, PublicKey),
+    WotsC(Box<wots_c::Receiver<I>>, PublicKey),
 }
 
 impl<I: Stream> stream::Receiver for Receiver<I> {

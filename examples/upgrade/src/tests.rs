@@ -18,7 +18,7 @@ use crate::{
     config::{Dissemination, Era, Plan},
     handshake::{Completed, Connections, Observed, Role},
     keys::{Identity, Keys, Network, Suite},
-    types::{Certificate, CodingMarshal, Committee, Provider, PublicKey, Verifier},
+    types::{Certificate, CodingMarshal, Committee, Digest, Provider, PublicKey, Verifier},
     validator::{self, Started},
 };
 use commonware_consensus::{
@@ -58,18 +58,18 @@ const OBSERVER: u64 = 4;
 /// Position of every node.
 const NODES: [u64; 5] = [0, 1, 2, RESTARTED, OBSERVER];
 
-/// Plan of [upgrade]: epochs of ten heights and eras of two epochs.
+/// In [upgrade], each epoch spans ten heights and each upgrade is two epochs apart.
 ///
 /// ```text
-///   epoch          0 .. 1      2 .. 3    4 .. 5    6 .. 7    8 ..
-///   era            Classical   MlDsa     FnDsa     Rekeyed   MlKem1024
-///   committee      Classical   MlDsa     FnDsa     Rekeyed   Rekeyed
+///   epoch          0 .. 1      2 .. 3    4 .. 5    6 .. 7    8 .. 9      10 ..
+///   era            Classical   MlDsa     FnDsa     Rekeyed   MlKem1024   WotsC
+///   committee      Classical   MlDsa     FnDsa     Rekeyed   Rekeyed     WotsC
 ///   dissemination  Standard    Coding
 /// ```
-const UPGRADE_PLAN: Plan = Plan::new(NZU64!(10), [2, 4, 6, 8]);
+const UPGRADE_PLAN: Plan = Plan::new(NZU64!(10), [2, 4, 6, 8, 10]);
 
 /// Plan of [two_eras_behind]: [Era::FnDsa] from epoch 2, and no later era within the run.
-const BEHIND_PLAN: Plan = Plan::new(NZU64!(20), [1, 2, 1_000, 2_000]);
+const BEHIND_PLAN: Plan = Plan::new(NZU64!(20), [1, 2, 1_000, 2_000, 3_000]);
 
 /// Epoch of [BEHIND_PLAN] the validators reach before a node starts from genesis, two eras behind
 /// them. The node shares two suites with them: the classical one of epoch 0 and the ML-DSA one
@@ -167,10 +167,8 @@ struct World {
     /// Public keys of each node.
     identities: Vec<Identity>,
 
-    /// Committee of each epoch a check has read a certificate of, and the provider that
-    /// verifies certificates with it. They are built from the keys of the network alone.
+    /// Committee of each epoch a check has read a certificate of.
     schedule: indexed::Index<Epoch, Committee>,
-    provider: Provider,
 
     /// Number of times each node was started.
     runs: Vec<u64>,
@@ -184,17 +182,13 @@ impl World {
     /// running.
     fn new(context: deterministic::Context, plan: Plan) -> Self {
         let network = Network::from_seeds(plan, VALIDATORS, 1, named);
-        let schedule = indexed::Index::new();
         Self {
             context,
             plan,
             connections: Connections::default(),
             nodes: NODES.iter().map(|_| None).collect(),
             identities: network.peers().map(|peer| peer.identity.clone()).collect(),
-            provider: network
-                .schemes(&Keys::from_seed(OBSERVER))
-                .provider(schedule.clone()),
-            schedule,
+            schedule: indexed::Index::new(),
             runs: vec![0; NODES.len()],
             listening: vec![None; NODES.len()],
         }
@@ -333,7 +327,7 @@ impl World {
     /// Stops the node at position `index` once it has entered `era`, and checks that it is
     /// still in the first epoch of it.
     async fn stop_in(&mut self, index: u64, era: Era) {
-        let epoch = self.plan.start(era).unwrap().get();
+        let epoch = self.plan.start(era).get();
         self.enter(&[index], epoch).await;
         let tip = self.tip(index);
         assert!(
@@ -386,7 +380,7 @@ impl World {
     /// Returns the first epoch in which a node that ran from genesis tracks no set of `era`, so
     /// it accepts no handshake under a suite of it.
     fn evicted(&self, era: Era) -> u64 {
-        (self.plan.start(era).unwrap().get()..)
+        (self.plan.start(era).get()..)
             .find(|&epoch| {
                 let tracked = self.plan.tracked(Epoch::new(epoch));
                 tracked.iter().all(|(_, named)| *named != era)
@@ -394,10 +388,20 @@ impl World {
             .unwrap()
     }
 
+    /// Rebuild the verifier from the last standard block this node stored.
+    async fn provider(&self, index: u64) -> Provider {
+        let height = Height::new(self.last(self.plan.start(Era::MlDsa).get() - 1));
+        let block = self.node(index).standard.get_block(height).await.unwrap();
+        let schemes = self.network(named).schemes(&Keys::from_seed(OBSERVER));
+        schemes.wots_c.set_boundary(block.digest());
+        schemes.provider(self.schedule.clone())
+    }
+
     /// Checks that `finalization` carries a certificate of the committee of its epoch and
     /// verifies under the keys of that committee, and returns the committee.
     fn check_certificate<D: DigestTrait>(
         &self,
+        provider: &Provider,
         index: u64,
         finalization: &Finalization<Verifier, D>,
     ) -> Committee {
@@ -405,8 +409,7 @@ impl World {
         let committee = self.plan.era(epoch).committee();
         let payload = finalization.proposal.payload;
         self.schedule.set(epoch, committee);
-        let scheme = self
-            .provider
+        let scheme = provider
             .verifier(epoch)
             .expect("schedule must name the epoch");
         assert!(
@@ -438,6 +441,7 @@ impl World {
     ) -> (Vec<Committee>, BTreeSet<Dissemination>) {
         let epocher = self.plan.epocher();
         let coding_marshal = self.coding(index).await;
+        let provider = self.provider(index).await;
         let mut committees = Vec::new();
         let mut modes = BTreeSet::new();
         for height in (1..=through).map(Height::new) {
@@ -455,7 +459,7 @@ impl World {
                         continue;
                     };
                     assert_eq!(finalization.epoch(), epoch);
-                    self.check_certificate(index, &finalization)
+                    self.check_certificate(&provider, index, &finalization)
                 }
                 Dissemination::Coding => {
                     assert!(
@@ -466,7 +470,7 @@ impl World {
                         continue;
                     };
                     assert_eq!(finalization.epoch(), epoch);
-                    self.check_certificate(index, &finalization)
+                    self.check_certificate(&provider, index, &finalization)
                 }
             };
             if !committees.contains(&committee) {
@@ -608,7 +612,7 @@ fn link_requires_traffic_in_both_directions() {
 fn wots_c_stream_and_votes_survive_restart() {
     runner(0).start(|context| async move {
         // Start all five nodes on the classical committee.
-        let plan = Plan::new(NZU64!(10), [1, 2, 3, 4]).with_wots_c(5, 17);
+        let plan = Plan::new(NZU64!(10), [1, 2, 3, 4, 5]);
         let mut world = World::new(context, plan);
         for i in NODES {
             world.launch(i, Reach::Both).await;
@@ -624,10 +628,14 @@ fn wots_c_stream_and_votes_survive_restart() {
         world.wait_for_link(0, RESTARTED, Era::WotsC).await;
         world.wait_for_link(0, OBSERVER, Era::WotsC).await;
 
-        // Verify actual stored quorums across the change of signing trees.
-        let other = Network::from_seeds(plan.with_wots_c(5, 18), VALIDATORS, 1, named)
-            .schemes(&Keys::from_seed(OBSERVER))
-            .provider(world.schedule.clone());
+        // Compare the restarted node's boundary with a different digest.
+        let provider = world.provider(RESTARTED).await;
+        let other = world.network(named).schemes(&Keys::from_seed(OBSERVER));
+        assert!(other.wots_c.verifier(Epoch::new(5)).is_none());
+        other.wots_c.set_boundary(Digest::EMPTY);
+        let other = other.provider(world.schedule.clone());
+
+        // Check the last certificate on each side of a signing tree change.
         for epoch in [5, 6] {
             let height = Height::new(world.last(epoch));
             let finalization = world
@@ -638,7 +646,7 @@ fn wots_c_stream_and_votes_survive_restart() {
                 .unwrap();
             assert_eq!(finalization.epoch(), Epoch::new(epoch));
             assert_eq!(
-                world.check_certificate(OBSERVER, &finalization),
+                world.check_certificate(&provider, OBSERVER, &finalization),
                 Committee::WotsC
             );
             let Certificate::WotsC(proof) = &finalization.certificate else {
@@ -646,8 +654,8 @@ fn wots_c_stream_and_votes_survive_restart() {
             };
             assert!(proof.fallback.is_none());
             assert!(proof.wots.as_ref().unwrap().signatures.len() >= 3);
-            let different_run = other.verifier(finalization.epoch()).unwrap();
-            assert!(!finalization.verify(&mut test_rng(), different_run.as_ref(), &Sequential));
+            let wrong = other.verifier(finalization.epoch()).unwrap();
+            assert!(!finalization.verify(&mut test_rng(), wrong.as_ref(), &Sequential));
         }
     });
 }
@@ -656,7 +664,7 @@ fn wots_c_stream_and_votes_survive_restart() {
 #[test]
 fn wots_c_requires_the_admitted_identity_pair() {
     runner(0).start(|context| async move {
-        let world = World::new(context, UPGRADE_PLAN.with_wots_c(10, 3));
+        let world = World::new(context, UPGRADE_PLAN);
         let network = world.network(named);
         let node = |i| {
             Observed::new(
@@ -734,7 +742,7 @@ pub(crate) enum Cut {
 #[case::after_anchor(Cut::AfterAnchor)]
 #[case::after_name(Cut::AfterName)]
 fn restart_at_coding_handoff(#[case] cut: Cut) {
-    let plan = Plan::new(NZU64!(5), [1, 3, 5, 7]);
+    let plan = Plan::new(NZU64!(5), [1, 3, 5, 7, 9]);
     let height = plan.epocher().last(Epoch::zero()).unwrap();
 
     // Stop the validator at the selected handoff step.
@@ -803,12 +811,12 @@ fn restart_at_coding_handoff(#[case] cut: Cut) {
 /// the run.
 ///
 /// ```text
-///   epoch          0     2     4     6     8          11        15        19        23
-///   validators     ====================================================================
-///   observer             ==============================================================
-///   era            Clas. MlDsa FnDsa Rekey MlKem1024
+///   epoch          0     2     4     6     8        9      10     13     17     21     25
+///   validators     ========================================================================
+///   observer             ==================================================================
+///   era            Clas. MlDsa FnDsa Rekey MlKem1024       WotsC
 ///   marshal        std   coding
-///   evicted                                           ^Clas.    ^MlDsa    ^FnDsa    ^Rekeyed
+///   evicted                                         Clas.         MlDsa  FnDsa  Rekey  KEM
 /// ```
 fn upgrade(seed: u64) -> String {
     runner(seed).start(|context| async move {
@@ -820,21 +828,27 @@ fn upgrade(seed: u64) -> String {
             world.launch(index, Reach::Both).await;
         }
         world.reach_any(&validators, 2).await;
-        for era in [Era::FnDsa, Era::Rekeyed, Era::MlKem1024] {
+        for era in [Era::FnDsa, Era::Rekeyed, Era::MlKem1024, Era::WotsC] {
             assert_eq!(world.count(era), 0, "no node registered a set of {era:?}");
         }
 
         // Once the validators run ML-DSA on the coding marshal, start a node that has never
         // run. It syncs every block from genesis across both marshals.
         world
-            .enter(&validators, UPGRADE_PLAN.start(Era::MlDsa).unwrap().get())
+            .enter(&validators, UPGRADE_PLAN.start(Era::MlDsa).get())
             .await;
         world.launch(OBSERVER, Reach::Both).await;
 
         // Run through the remaining upgrades. Once every node has evicted the last set of an
         // era, sample the handshakes completed under its suites.
         let mut samples = Vec::new();
-        for era in [Era::Classical, Era::MlDsa, Era::FnDsa, Era::Rekeyed] {
+        for era in [
+            Era::Classical,
+            Era::MlDsa,
+            Era::FnDsa,
+            Era::Rekeyed,
+            Era::MlKem1024,
+        ] {
             world.enter(&NODES, world.evicted(era)).await;
             let completed = world.count(era);
             assert!(completed > 0, "no handshake completed under {era:?}");
@@ -850,7 +864,7 @@ fn upgrade(seed: u64) -> String {
         // Every pair exchanges traffic under the final suite.
         for (i, &node) in NODES.iter().enumerate() {
             for &peer in &NODES[..i] {
-                world.wait_for_link(node, peer, Era::MlKem1024).await;
+                world.wait_for_link(node, peer, Era::WotsC).await;
             }
         }
         for (era, sample) in samples {
@@ -872,12 +886,13 @@ fn upgrade(seed: u64) -> String {
                     Committee::Classical,
                     Committee::MlDsa,
                     Committee::FnDsa,
-                    Committee::Rekeyed
+                    Committee::Rekeyed,
+                    Committee::WotsC,
                 ]
             );
             assert_eq!(modes.len(), 2);
-            for era in [Era::FnDsa, Era::Rekeyed, Era::MlKem1024] {
-                let epoch = UPGRADE_PLAN.start(era).unwrap().get();
+            for era in [Era::FnDsa, Era::Rekeyed, Era::MlKem1024, Era::WotsC] {
+                let epoch = UPGRADE_PLAN.start(era).get();
                 world.coding_chain_continues(index, epoch).await;
             }
         }
@@ -996,7 +1011,7 @@ fn rejoin(seed: u64, run: Rejoin) {
 
         // Stop the validator in its era and let the others enter theirs.
         world.stop_in(RESTARTED, behind).await;
-        world.enter(&others, plan.start(ahead).unwrap().get()).await;
+        world.enter(&others, plan.start(ahead).get()).await;
         if let Some(era) = retired {
             world.enter(&others, world.evicted(era)).await;
         }
@@ -1059,21 +1074,17 @@ fn restart(seed: u64, plan: Plan, era: Era, behind: Era) {
             world.launch(index, Reach::Both).await;
         }
         world.stop_in(OBSERVER, behind).await;
-        world
-            .enter(&validators, plan.start(era).unwrap().get())
-            .await;
+        world.enter(&validators, plan.start(era).get()).await;
 
         // Only the observer may initiate this connection. Even a dial to its old port
         // reserves the observer and can cause lookup to refuse the incoming handshake.
         world.stop(RESTARTED).await;
         world.launch(RESTARTED, Reach::DialsValidators).await;
-        world
-            .wait_for_peer_sets(RESTARTED, plan.start(era).unwrap())
-            .await;
+        world.wait_for_peer_sets(RESTARTED, plan.start(era)).await;
 
         // The certificates it stored before the restart still decode as the committee of
         // their epoch and verify under the keys of that committee.
-        let stored = world.first(plan.start(era).unwrap().get());
+        let stored = world.first(plan.start(era).get());
         let (committees, _) = world.check_finalizations(RESTARTED, stored).await;
         assert!(committees.contains(&Committee::FnDsa));
         assert!(committees.contains(&behind.committee()));
@@ -1102,20 +1113,17 @@ fn restart(seed: u64, plan: Plan, era: Era, behind: Era) {
 ///
 /// The validators enter [Era::Rekeyed] in epoch 4 and track the sets of [Era::FnDsa] through
 /// epoch 10.
-const KEY_CHANGE_PLAN: Plan = Plan::new(NZU64!(20), [1, 2, 4, 20]);
+const KEY_CHANGE_PLAN: Plan = Plan::new(NZU64!(20), [1, 2, 4, 20, 24]);
 
 /// Plan of the runs across the entry change: epochs of twenty heights, [Era::Rekeyed] in epochs
 /// 3 and 4, and [Era::MlKem1024] from epoch 5.
 ///
 /// The validators enter [Era::MlKem1024] in epoch 5 and track the sets of [Era::Rekeyed] through
-/// epoch 19.
-const ENTRY_CHANGE_PLAN: Plan = Plan::new(NZU64!(20), [1, 2, 3, 5]);
+/// epoch 11.
+const ENTRY_CHANGE_PLAN: Plan = Plan::new(NZU64!(20), [1, 2, 3, 5, 21]);
 
-/// Checks that a network of four validators finalizes through all five eras without stopping:
-/// it changes its handshake, record protocol, certificate scheme, and marshal dissemination
-/// (`standard` -> `coding`) at one epoch boundary, its handshake and certificate scheme at a
-/// second, the keys of both at a third, and the entry of its handshake at a fourth. No handshake
-/// completes under a suite after its sets are evicted, and the run is deterministic.
+/// Four validators and a late observer reach the same tip through all six eras.
+/// Each link moves to WOTS+C and retired suites admit no new handshakes.
 #[test]
 fn network_upgrades_without_stopping() {
     let state = upgrade(0);

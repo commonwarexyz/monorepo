@@ -3,7 +3,7 @@
 //! Validators are named by an Ed25519 public key that never changes. The network moves from
 //! classical cryptography to ML-DSA at epoch `A` and from ML-DSA to FN-DSA at epoch `B`. At
 //! epoch `C` every node changes its FN-DSA key, and at epoch `D` the handshake moves from
-//! ML-KEM-768 to ML-KEM-1024. An optional epoch `E` switches to SLH-DSA identities and
+//! ML-KEM-768 to ML-KEM-1024. Epoch `E` switches to SLH-DSA identities and
 //! WOTS+C streams and votes. See [Plan](config::Plan) for the schedule and [Era](types::Era)
 //! for the keys and certificates each epoch uses.
 //!

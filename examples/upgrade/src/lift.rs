@@ -152,8 +152,8 @@ mod tests {
     };
 
     /// Plan of the test network: epochs of ten heights, ML-DSA from epoch 2, FN-DSA from epoch
-    /// 3, new FN-DSA keys from epoch 4, and ML-KEM-1024 from epoch 5.
-    const PLAN: Plan = Plan::new(NZU64!(10), [2, 3, 4, 5]);
+    /// 3, new FN-DSA keys from epoch 4, ML-KEM-1024 from epoch 5 and WOTS+C from epoch 6.
+    const PLAN: Plan = Plan::new(NZU64!(10), [2, 3, 4, 5, 6]);
 
     /// Returns a network of four validators on [PLAN].
     fn network() -> Network {
@@ -237,7 +237,7 @@ mod tests {
         schedule
     }
 
-    /// Checks that a finalization of each committee reaches the reporter wrapped as its variant
+    /// Checks that a finalization of each SAKE era reaches the reporter wrapped as its variant
     /// and verifies under the provider marshal uses in its own epoch, and that a certificate
     /// does not verify in the epoch of another committee.
     #[test]

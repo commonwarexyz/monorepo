@@ -283,7 +283,7 @@ pub struct Schemes {
     pub rekeyed: FnDsa,
 
     /// Per-epoch signing trees for [Committee::WotsC].
-    pub(crate) wots_c: crate::wots::Committees,
+    pub wots_c: crate::wots::Committees,
 }
 
 impl Schemes {
@@ -417,7 +417,7 @@ impl Network {
             rekeyed: FnDsa::signer(NAMESPACE, rekeyed.clone(), keys.rekeyed.clone())
                 .unwrap_or_else(|| FnDsa::verifier(NAMESPACE, rekeyed)),
             wots_c: crate::wots::Committees::new(
-                self.plan,
+                self.plan.start(Era::WotsC),
                 self.participants(|identity| identity.slh_dsa.clone()),
                 keys.identity.public_key(),
                 keys.slh_dsa.clone(),
@@ -476,7 +476,7 @@ mod tests {
 
     /// Returns a network of three validators and one observer, derived from seeds 0 to 3.
     fn network() -> Network {
-        let plan = Plan::new(NZU64!(10), [2, 5, 7, 9]);
+        let plan = Plan::new(NZU64!(10), [2, 5, 7, 9, 11]);
         Network::from_seeds(plan, 3, 1, |seed| {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000 + seed as u16)
         })
@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn coding_anchor_ignores_validator_order() {
         deterministic::Runner::default().start(|_| async move {
-            let plan = Plan::new(NZU64!(10), [2, 5, 7, 9]);
+            let plan = Plan::new(NZU64!(10), [2, 5, 7, 9, 11]);
             let network = Network::from_seeds(plan, 4, 0, |seed| {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000 + seed as u16)
             });

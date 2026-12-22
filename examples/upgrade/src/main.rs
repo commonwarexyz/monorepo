@@ -84,13 +84,9 @@ struct Validator {
     ml_kem_1024_epoch: NonZeroU64,
 
     /// First epoch with SLH-DSA identities, WOTS+C votes and signed plaintext records.
-    /// Set this on every node to an epoch after `ml_kem_1024_epoch`.
-    #[arg(long, requires = "run_id")]
-    wots_c_epoch: Option<NonZeroU64>,
-
-    /// Shared WOTS+C run id. Pick a fresh value for each new chain and keep it on restart.
-    #[arg(long, requires = "wots_c_epoch")]
-    run_id: Option<u64>,
+    /// It must exceed `ml_kem_1024_epoch`.
+    #[arg(long, default_value = "18")]
+    wots_c_epoch: NonZeroU64,
 
     /// Directory that holds the storage of every node.
     #[arg(long, default_value = "./data")]
@@ -109,18 +105,16 @@ impl Validator {
 
     /// Returns what this node runs with.
     fn config(&self) -> validator::Config {
-        let mut plan = Plan::new(
+        let plan = Plan::new(
             self.epoch_length,
             [
                 self.ml_dsa_epoch.get(),
                 self.fn_dsa_epoch.get(),
                 self.rekeyed_epoch.get(),
                 self.ml_kem_1024_epoch.get(),
+                self.wots_c_epoch.get(),
             ],
         );
-        if let (Some(epoch), Some(run)) = (self.wots_c_epoch, self.run_id) {
-            plan = plan.with_wots_c(epoch.get(), run);
-        }
         validator::Config {
             keys: Keys::from_seed(self.index),
             network: Network::from_seeds(plan, self.validators, self.observers, |index| {
