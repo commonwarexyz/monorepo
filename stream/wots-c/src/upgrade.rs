@@ -6,7 +6,8 @@ use commonware_cryptography::{
     ChaCha20Poly1305, Sha3_256, Signer as _,
     ed25519::{PrivateKey, PublicKey, Signature},
     handshake::sake::{
-        Context, Error as HandshakeError, Names, Syn, Version, listen_start, signing::Signing,
+        Context, Error as HandshakeError, Names, Syn, Version, listen_end, listen_start,
+        signing::Signing,
     },
     secp256r1::standard,
     transcript::Transcript,
@@ -285,12 +286,12 @@ fn signed_entry_dials_a_direct_sake_listener() {
             let frame = recv_frame(&mut inbound, LIMIT).await.unwrap();
             let proof = ChainedSignature::decode(frame).unwrap();
             assert!(matches!(
-                replay.finish(proof.clone()),
+                listen_end(replay, proof.clone()),
                 Err(HandshakeError::InvalidConfirmation)
             ));
 
             // Only the dialer spends its first signing key on the confirmation.
-            let session = state.finish(proof).unwrap();
+            let session = listen_end(state, proof).unwrap();
             assert_eq!(session.verifier.counter(), 1);
             assert_eq!(session.signer.counter(), 0);
         };

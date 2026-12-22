@@ -408,6 +408,10 @@ commonware_macros::stability_scope!(BETA {
         /// Sends messages in order, preserving each message's boundary.
         ///
         /// An empty batch succeeds without sending data.
+        ///
+        /// Implementations may pack a batch into one record. A receiver with a limit of `L` bytes
+        /// must accept that record if the messages, counting 5 extra bytes for each, total at most
+        /// `L`. A larger batch may be rejected even if every message fits.
         fn send_many<I>(&mut self, messages: I) -> impl Future<Output = Result<(), Self::Error>> + Send
         where
             I: IntoIterator + Send,

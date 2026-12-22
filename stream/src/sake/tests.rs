@@ -263,6 +263,7 @@ fn test_v2_rehashed_claim_fails_signature<H: Hasher>(#[case] _dialer: PhantomDat
         dialed.handshake().clone(),
         listener.handshake,
         vec![accepted.handshake().clone()],
+        0,
         |prelude| {
             let claim = Claim {
                 scheme: 7,
@@ -495,6 +496,7 @@ fn test_a_relay_cannot_change_the_scheme() {
         Suite::named::<_, _, Blake3>(key(1), X25519, 7),
         multi(label(1), 1, &kinds),
         vec![scheme(3), scheme(7)],
+        0,
         |prelude| {
             assert_eq!(prelude[Name::SIZE], 7);
             prelude[Name::SIZE] = 3;
@@ -1251,6 +1253,7 @@ fn test_a_relay_cannot_change_a_key_hash(
         labeled(1, 7),
         listener,
         vec![labeled(0, 7), labeled(10, 7)],
+        0,
         move |prelude| {
             assert_eq!(prelude.len(), Name::SIZE + 65);
             assert_eq!(prelude[..Name::SIZE], *label(0).encode());
@@ -1263,6 +1266,32 @@ fn test_a_relay_cannot_change_a_key_hash(
     );
     assert_rejected(outcome);
     assert_eq!(checked.load(Ordering::Relaxed), 1);
+}
+
+/// Checks that the listener verifies the dialer's confirmation. The signatures of a replayed `Syn`
+/// are valid, so only this check shows that the dialer holds the shared secret of this session.
+#[rstest]
+#[case::keyed(key(0), key(1), keyed(V1), keyed(V1))]
+#[case::named(label(0), label(1), labeled(1, 7), labeled(0, 7))]
+fn test_listener_rejects_a_changed_confirmation(
+    #[case] dialer: Name,
+    #[case] listener: Name,
+    #[case] dialed: Suite,
+    #[case] accepted: Suite,
+) {
+    let (_, listened) = relayed(
+        holding(dialer, &[0]),
+        listener.clone(),
+        dialed,
+        holding(listener, &[1]),
+        vec![accepted],
+        2,
+        |ack| ack[0] ^= 1,
+    );
+    assert!(matches!(
+        listened,
+        Err(Error::HandshakeError(HandshakeError::InvalidConfirmation))
+    ));
 }
 
 /// Checks that a dialer that holds two keys authenticates with the one its own suite names and
@@ -1621,6 +1650,7 @@ fn relay(relay: Relay) -> Outcome<(), Name> {
         toward,
         stock(listener, 1),
         vec![from],
+        0,
         rewrite,
     );
     (

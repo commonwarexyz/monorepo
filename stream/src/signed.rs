@@ -11,6 +11,10 @@
 //! ```
 //!
 //! Each entry fixes its own identity key type, exchange and transcript hasher.
+//!
+//! [Records] is the interface of a signed record protocol. `commonware-stream-wots-c` implements
+//! it with WOTS+C as `Chains`. Its documentation shows a node that adds a signed entry next to a
+//! CUPS entry.
 
 use crate::{Admission, Receiver, SakeCups, Secret, Sender, Upgrader, cups, sake};
 use commonware_codec::CodecFixedShared;
@@ -94,12 +98,30 @@ impl Suite {
         self.handshake.scheme()
     }
 
-    /// Builds the suite of a CUPS entry without a local signer.
+    /// Builds the suite of a [SakeSigned::keyed] entry without a local signer.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn cups(suite: crate::SakeCupsSuite) -> Self {
+    pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
+        kem: K,
+        version: sake::KeyedVersion,
+        cups: cups::Version,
+    ) -> Self {
         Self {
-            handshake: suite.handshake().clone(),
-            cups: Some(suite.version()),
+            handshake: sake::Suite::keyed::<P, K, H>(kem, version),
+            cups: Some(cups),
+        }
+    }
+
+    /// Builds the suite of a [SakeSigned::named] entry without a local signer.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn named<P: PublicKey, K: Kem, H: Hasher>(
+        key: P,
+        kem: K,
+        scheme: u8,
+        cups: cups::Version,
+    ) -> Self {
+        Self {
+            handshake: sake::Suite::named::<P, K, H>(key, kem, scheme),
+            cups: Some(cups),
         }
     }
 
@@ -141,8 +163,9 @@ impl<E: crate::Entry<Suite = sake::Suite>> crate::Entry for Entry<E> {
 /// [Upgrader] that runs [SAKE](sake::Sake) between peers named by `N`, then the records the
 /// peer's [Suite] selects: CUPS sealed by `C`, or `R`.
 ///
-/// [Self::keyed] and [Self::named] create the entries of the same methods on [SakeCups] and
-/// interoperate with them. As there, assign each V2 entry its own scheme byte.
+/// [Self::keyed] and [Self::named] create the same entries as the methods of those names on
+/// [SakeCups]. Their suites have a different Rust type and the same bytes on the wire, so a peer
+/// still on [SakeCups] can connect. As there, assign each V2 entry its own scheme byte.
 ///
 /// Register every key on the [Identity](sake::Identity). A signing key for `R` takes
 /// [Signing] in place of a KEM.

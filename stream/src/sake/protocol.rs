@@ -10,7 +10,7 @@ use commonware_cryptography::{
     Blake3, Kem, PublicKey, Signer, Verifier,
     handshake::sake::{
         Context, Error as HandshakeError, Exchange, Names, Syn, SynAck, Version, dial_end,
-        dial_start, listen_start,
+        dial_start, listen_end, listen_start,
     },
     transcript::{self, Hasher, Summary, Transcript},
 };
@@ -653,7 +653,7 @@ impl<S: Signer, K: Exchange<Output<H>: Into<M>>, H: Hasher, M> Mode<M> for Pair<
             size: frame_size(K::Ack::SIZE),
             finish: Box::new(move |frame| {
                 let ack = K::Ack::decode(frame)?;
-                Ok(K::finish_listen::<H>(state, ack)?.into())
+                Ok(listen_end(state, ack)?.into())
             }),
         };
         Ok((end, IoBuf::from(syn_ack.encode())))
@@ -888,12 +888,13 @@ impl<N, M> Sake<N, M> {
         &self.identity
     }
 
-    /// Creates a [Named] entry at SAKE V2 with `scheme` and transcript hasher `H`.
+    /// Creates a [Named] entry at SAKE V2 with `scheme` and transcript hasher `H`. The exchange
+    /// must establish `M`, as in [Identity::with].
     ///
     /// # Panics
     ///
     /// Panics if the identity has no signer registered under `(P, K, H)`.
-    pub fn named<P: PublicKey, K: Exchange, H: Hasher>(
+    pub fn named<P: PublicKey, K: Exchange<Output<H>: Into<M>>, H: Hasher>(
         &self,
         _exchange: K,
         scheme: u8,
@@ -927,7 +928,10 @@ impl<N: Encode, M> Sake<N, M> {
         &self,
         _kem: K,
         version: KeyedVersion,
-    ) -> Keyed<P, K, H> {
+    ) -> Keyed<P, K, H>
+    where
+        Transcript<H>: Into<M>,
+    {
         let id = Id::of::<P, K, H>();
         assert!(
             self.identity
@@ -1660,6 +1664,16 @@ mod test {
         });
     }
 
+    /// Accept timestamps from ten seconds old up to, but not including, five seconds ahead.
+    #[test]
+    fn test_window_bounds() {
+        deterministic::Runner::default().start(|context| async move {
+            context.sleep(Duration::from_secs(100)).await;
+            let (now, accepted) = window(&context, Duration::from_secs(5), Duration::from_secs(10));
+            assert_eq!(accepted, now - 10_000..now + 5_000);
+        });
+    }
+
     /// Checks that the upgrader limit equals the record limit, and that dial and listen panic
     /// only when `max_message_size` exceeds it.
     #[test]
@@ -2120,6 +2134,7 @@ mod test {
             dialed,
             sake_handshake(listener.public_key(), listener),
             accepted,
+            0,
             move |prelude| {
                 if add {
                     assert_eq!(prelude.len(), PublicKey::SIZE);
