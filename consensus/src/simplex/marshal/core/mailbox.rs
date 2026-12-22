@@ -31,6 +31,14 @@ use std::{
 };
 use tracing::{Span, info_span};
 
+/// The processed position, the stored block that backs it, and the finalized block stored just
+/// above a processed block if the request asked for it.
+type AnchorReply<V> = Option<(
+    Processed,
+    <V as Variant>::Block,
+    Option<<V as Variant>::Block>,
+)>;
+
 /// Messages sent to the marshal [Actor](super::Actor).
 ///
 /// These messages are sent from the consensus engine and other parts of the
@@ -84,7 +92,7 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         /// Also read the finalized block stored just above a processed block.
         successor: bool,
         /// A channel to send the processed position, its backing block, and any successor read.
-        response: oneshot::Sender<Option<(Processed, V::Block, Option<V::Block>)>>,
+        response: oneshot::Sender<AnchorReply<V>>,
     },
     /// A hint that a finalized block may be available at a given height.
     ///
@@ -998,11 +1006,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     }
 
     /// If `successor` is set, marshal also reads the block above a processed block.
-    async fn request_anchor(
-        &self,
-        span: Span,
-        successor: bool,
-    ) -> Option<(Processed, V::Block, Option<V::Block>)> {
+    async fn request_anchor(&self, span: Span, successor: bool) -> AnchorReply<V> {
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetAnchor {
             span,
