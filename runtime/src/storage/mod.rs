@@ -19,6 +19,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     pub(crate) use pending::{Generation, Pending, Sender};
     mod tracker;
     pub(crate) use tracker::Tracker;
+    mod unlinked;
+    pub(crate) use unlinked::{Records, Unlinked};
 
     cfg_if! {
         if #[cfg(target_os = "linux")] {
