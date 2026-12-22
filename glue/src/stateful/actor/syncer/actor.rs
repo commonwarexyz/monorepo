@@ -586,10 +586,9 @@ mod tests {
                         .await
                 );
                 marshal.report(Activity::Finalization(finalization));
-                assert_eq!(
-                    marshal.get_processed().await,
-                    Some(Processed::Block(block.height()))
-                );
+                while marshal.get_processed().await != Some(Processed::Block(block.height())) {
+                    reschedule().await;
+                }
             }
             first.abort().await;
             drop(marshal);
@@ -760,10 +759,10 @@ mod tests {
                         .await
                 );
                 marshal.report(Activity::Finalization(finalization));
-                assert_eq!(
-                    marshal.get_processed().await,
-                    Some(Processed::Block(Height::new(height)))
-                );
+                let processed = Some(Processed::Block(Height::new(height)));
+                while marshal.get_processed().await != processed {
+                    reschedule().await;
+                }
             }
             first.abort().await;
             drop(marshal);
@@ -790,9 +789,12 @@ mod tests {
                 );
                 marshal.report(Activity::Finalization(finalization));
                 while marshal.get_block(Height::new(height)).await.is_none() {
-                    context.sleep(Duration::from_millis(1)).await;
+                    reschedule().await;
                 }
             }
+
+            // Marshal answers this lookup after it started flushing the last block.
+            let _ = marshal.get_processed().await;
             second.abort().await;
             drop(marshal);
 
