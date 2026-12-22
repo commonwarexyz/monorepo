@@ -4,10 +4,11 @@
 //! [`Global`] owns the queue and the atomic mirror of its length. Its methods
 //! store the mirror under the queue's lock. After a successful push, the
 //! [pool](super::pool) calls
-//! [`Idle::notify_global`](super::idle::Idle::notify_global), which fences
-//! before looking for a published worker to wake. The pool discards what a
-//! closed queue refuses or a close takes. See the pool's Global queue section
-//! for the protocol.
+//! [`Idle::notify_global`](super::idle::Idle::notify_global), or
+//! [`Idle::notify_global_n`](super::idle::Idle::notify_global_n) for a pair of
+//! spawns, which fences before looking for a published worker to wake. The
+//! pool discards what a closed queue refuses or a close takes. See the pool's
+//! Global queue section for the protocol.
 //!
 //! [`Queues`] holds the global queue with the shared end of every worker's run
 //! queue, a [`LocalQueue`]. Each worker takes the owner's end of its own, its
@@ -69,6 +70,9 @@ struct State {
     open: bool,
     /// Runnables waiting for any worker, oldest first.
     runnables: VecDeque<Runnable>,
+    /// How many of the oldest runnables are left of a pair pushed into the
+    /// empty queue ([`Global::push_pair`]), which takes move one at a time.
+    pair: usize,
 }
 
 /// The pool's global queue and the mirror of its length, each padded to a cache
@@ -99,6 +103,7 @@ impl Global {
             state: CachePadded::new(Mutex::new(State {
                 open: true,
                 runnables: VecDeque::new(),
+                pair: 0,
             })),
         }
     }
@@ -138,6 +143,26 @@ impl Global {
         Ok(())
     }
 
+    /// Append two new tasks' first runnables, oldest first, as [`Self::push`]
+    /// does. If the queue was empty, takes return them one at a time, so a
+    /// worker that takes the first does not queue the second behind it, and
+    /// two workers can start them. Behind other runnables they join the queue
+    /// as any push does.
+    pub fn push_pair(&self, first: Runnable, second: Runnable) -> Result<(), [Runnable; 2]> {
+        let mut queue = self.lock();
+        if !queue.open {
+            return Err([first, second]);
+        }
+        if queue.runnables.is_empty() {
+            queue.pair = 2;
+        }
+        queue.runnables.extend([first, second]);
+
+        // Under the lock, as a push stores it.
+        self.len.store(queue.runnables.len(), Ordering::Release);
+        Ok(())
+    }
+
     /// Take a share of the queue: one runnable more than an even split between
     /// the pool's workers, whose number `workers` returns. Returns the oldest
     /// and queues the rest in `ready`, no more than it has room for and no more
@@ -159,11 +184,15 @@ impl Global {
         let mut queue = self.lock();
 
         // One more than an even split, so a lone runnable still moves and a
-        // burst spreads over the workers that look. Another take may have
-        // emptied the queue since the check above, so the share never exceeds
-        // what is left.
+        // burst spreads over the workers that look, but one at a time from a
+        // pair pushed into the empty queue. Another take may have emptied the
+        // queue since the check above, so the share never exceeds what is left.
         let len = queue.runnables.len();
-        let share = (len / workers() + 1).min(len);
+        let share = if queue.pair > 0 {
+            1
+        } else {
+            (len / workers() + 1).min(len)
+        };
 
         // The caller polls the first runnable next, and the run queue takes the
         // rest. Filling at most its oldest half keeps every taken runnable out
@@ -171,6 +200,7 @@ impl Global {
         // The room read here only grows before the pushes below.
         let admitted = ready.room().min(HALF.saturating_sub(ready.len()));
         let count = share.min(admitted + 1);
+        queue.pair = queue.pair.saturating_sub(count);
 
         // The rest join the tail of the run queue, behind the work already
         // there, published with one tail store before the length below, so a
@@ -192,6 +222,7 @@ impl Global {
     pub fn close(&self) -> VecDeque<Runnable> {
         let mut queue = self.lock();
         queue.open = false;
+        queue.pair = 0;
         self.len.store(0, Ordering::Release);
         mem::take(&mut queue.runnables)
     }
@@ -244,6 +275,8 @@ impl Queues {
     /// moved any runnable. The caller holds a search count and supplies worker
     /// `index`'s empty run queue, with `start` inside the pool. A pending claim
     /// can leave insufficient room even in an empty destination.
+    ///
+    /// A lone runnable is taken only if a spawn queued it.
     #[inline]
     pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
         let workers = self.locals.len();
@@ -278,6 +311,7 @@ pub mod tests {
             }
             let mut queue = self.lock();
             let runnable = queue.runnables.pop_front();
+            queue.pair = queue.pair.saturating_sub(usize::from(runnable.is_some()));
             self.len.store(queue.runnables.len(), Ordering::Release);
             runnable
         }

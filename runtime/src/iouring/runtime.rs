@@ -111,10 +111,14 @@
 //!
 //! Factories run on the spawning caller. Registration allocates an ordinary
 //! task and retains it in [`Tasks`] on the caller's thread, then delivers its
-//! first runnable. A pool worker keeps it when nothing else is queued there or
-//! when it is the pool's only worker. Every other spawn, including one from a
-//! busy pool worker, goes to the pool's global queue, which wakes a parked
-//! worker.
+//! first runnable. A pool worker keeps it when it is the pool's only worker,
+//! or when nothing else is queued there and it is the first spawn of the poll
+//! running there, or a spawn outside any poll. While the global queue is
+//! empty, the second spawn of a poll takes the first back if it is still
+//! queued alone and pushes both into it as a pair, which wakes up to two
+//! parked workers and which takes return one at a time. Every other spawn,
+//! including one from a busy pool worker and every later spawn of the poll,
+//! goes to the pool's global queue, which wakes a parked worker.
 //!
 //! A wake queues the task in the run queue of the pool worker that wakes it. A
 //! wake from outside the pool or on a closing worker pushes it into the global
@@ -123,18 +127,25 @@
 //! its run queue overflows or to a worker that steals it, as the
 //! [pool](super::sched::pool) describes.
 //!
-//! A push that leaves a stealable backlog offers it to a parked worker unless
-//! an existing search count covers finding or handing on that work. A count
+//! A push that leaves two or more queued runnables offers them to a parked
+//! worker unless an existing search count covers finding or handing on that
+//! work. A lone runnable wakes no one, and a worker looking for work takes it
+//! only if a spawn queued it. Its owner usually polls a lone woken runnable
+//! next, so this keeps tasks that work together on one worker from splitting,
+//! and one stuck behind its owner's long poll waits for its owner. A count
 //! can belong to a searching worker or to a wake that has reserved it but has
 //! not yet claimed a worker.
 //!
 //! ```text
 //! ordinary spawn:
 //!   check Tasks --> factory --> Task::register
-//!                                  +-- pool worker, quiet or alone --> its run queue
-//!                                  `-- otherwise --> global queue --> any pool worker
-//!                                                                     +-- first: poll
-//!                                                                     `-- rest: run queue
+//!     +-- pool worker alone, or quiet on its poll's first spawn --> run queue
+//!     +-- second spawn of a poll, first still queued alone
+//!     |     --> both, as a pair --> global queue
+//!     `-- otherwise --> global queue --> any pool worker
+//!                                          +-- first: poll
+//!                                          `-- rest: run queue, none from
+//!                                              a pair
 //!
 //! dedicated spawn:
 //!   dedicated::Gate::reserve --> factory --> dedicated::launch
@@ -207,9 +218,9 @@
 //! global queue if its run queue is empty and the global mirror is nonzero.
 //! Taking a share returns one runnable to poll next and queues the rest in the
 //! run queue, no more than it has room for and no more than would fill it to
-//! half. A pool worker that finds both queues empty after a service pass tries
-//! to steal before parking, or relies on workers already holding search counts
-//! when the search cap refuses it.
+//! half. A pool worker that finds both queues empty after a service pass
+//! tries to steal before parking, or relies on workers already holding search
+//! counts when the search cap refuses it.
 //!
 //! Before parking, the worker checks readiness again because polls and
 //! callbacks can produce more work. Pool workers coordinate through
@@ -326,7 +337,7 @@ use super::{
         idle::{MAX_WORKERS, Searcher},
         local::{Local, Role, RootWaker, Scope, Service, Snapshot},
         pool::{Pool, Shift},
-        task::Task,
+        task::{Task, with_root_poll},
         tasks::Tasks,
         timers::Sleep,
     },
@@ -1837,8 +1848,9 @@ impl Worker {
 
                 // A local wake during this poll sets root_ready again, and a
                 // foreign wake queues a message that sets it when applied.
-                // Pending must not clear a wake caused by the root itself.
-                if let Poll::Ready(output) = root.as_mut().poll(&mut cx) {
+                // Pending must not clear a wake caused by the root itself. The
+                // poll's record tracks the root's spawns, as a task's does.
+                if let Poll::Ready(output) = with_root_poll(|| root.as_mut().poll(&mut cx)) {
                     return Some(output);
                 }
             }
@@ -1951,6 +1963,11 @@ impl Worker {
                 // Running again ends a search, and the catch-up's callbacks run
                 // user code.
                 searcher.leave_search();
+
+                #[cfg(test)]
+                if !self.local.borrow().ready().is_empty() {
+                    tests::at_park(tests::ParkPoint::Took);
+                }
 
                 if owed {
                     self.catch_up(None);
