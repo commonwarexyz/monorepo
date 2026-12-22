@@ -2,16 +2,13 @@
 
 use super::{Executor, Host, HostSlot, HostState, Label, World};
 use commonware_utils::channel::oneshot;
-use std::{
-    any::Any,
-    panic::resume_unwind,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{any::Any, net::IpAddr, panic::resume_unwind, sync::Arc};
 
 type Payload = Box<dyn Any + Send>;
 
 pub(super) enum Failure {
     Message(&'static str),
+    MissingPanic(IpAddr, &'static str),
     Panic(Payload),
 }
 
@@ -25,14 +22,17 @@ impl Failure {
     pub(super) fn raise(self) -> ! {
         match self {
             Self::Message(reason) => panic!("{reason}"),
+            Self::MissingPanic(ip, message) => {
+                panic!("expected host panic did not occur on {ip}: {message}")
+            }
             Self::Panic(payload) => resume_unwind(payload),
         }
     }
 }
 
 pub(super) struct Watch {
-    message: &'static str,
-    required: bool,
+    pub(super) message: &'static str,
+    pub(super) required: bool,
     sender: oneshot::Sender<String>,
 }
 
@@ -71,9 +71,9 @@ impl World {
     ///
     /// An unmatched panic fails the run, as does a matching panic after the
     /// receiver was dropped. An explicit crash or restart closes the receiver
-    /// and clears the watch. Futures
-    /// polled directly by the controller belong to the controller, even when
-    /// they use a host's context.
+    /// and clears the watch. If another thread has already claimed the host
+    /// for a crash, a panic from the last poll fails the run. Futures polled
+    /// directly by the controller cannot trigger a host watch.
     ///
     /// # Panics
     ///
@@ -98,23 +98,31 @@ impl World {
             "host belongs to another world"
         );
         let executor = self.executor();
-        let hosts = executor.hosts_for_admission();
-        let HostSlot::Running(state) = &hosts[&host.ip] else {
-            panic!("host {} is down", host.ip);
-        };
-        let mut watch = state.watch.lock();
-        assert!(state.is_alive(), "host {} is crashing", host.ip);
-        assert!(watch.is_none(), "already watching host {}", host.ip);
         let (sender, receiver) = oneshot::channel();
-        *watch = Some(Watch {
-            message,
-            required,
-            sender,
-        });
-        if required {
-            executor.expected_panics.fetch_add(1, Ordering::Relaxed);
-        }
-        receiver
+
+        // A panic hook may inspect the world. Report errors only after releasing
+        // the host table and the watch lock.
+        let reason = {
+            let hosts = executor.hosts_for_admission();
+            if let Some(HostSlot::Running(state)) = hosts.get(&host.ip) {
+                let mut watch = state.watch.lock();
+                if !state.is_alive() {
+                    "is crashing"
+                } else if watch.is_some() {
+                    "already has a panic watch"
+                } else {
+                    *watch = Some(Watch {
+                        message,
+                        required,
+                        sender,
+                    });
+                    return receiver;
+                }
+            } else {
+                "is down"
+            }
+        };
+        panic!("host {} {reason}", host.ip);
     }
 }
 
@@ -132,12 +140,10 @@ impl HostState {
             .or_else(|| payload.downcast_ref::<&str>().copied());
         if let Some(watch) = watch
             && message.is_some_and(|text| text.contains(watch.message))
+            && !watch.sender.is_closed()
             && Host::crash_incarnation(executor, self)
             && watch.sender.send(label.name().to_owned()).is_ok()
         {
-            if watch.required {
-                executor.expected_panics.fetch_sub(1, Ordering::Relaxed);
-            }
             return Ok(());
         }
         Err(Failure::Panic(payload))
@@ -188,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "expected host panic did not occur")]
+    #[should_panic(expected = "expected host panic did not occur on 127.0.0.1: missing")]
     fn missing_panic_fails_the_test_even_after_restart() {
         Runner::default().orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
@@ -196,6 +202,57 @@ mod tests {
             host.restart();
             assert!(failure.await.is_err());
         });
+    }
+
+    #[test]
+    #[should_panic(expected = "expected host panic did not occur on 127.0.0.1: absent")]
+    fn waiting_for_an_unmet_expectation_identifies_the_host() {
+        Runner::timed(Duration::from_millis(1)).orchestrate(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let _ = world.expect_panic(&host, "absent").await;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "host 127.0.0.1 already has a panic watch")]
+    fn duplicate_watch_fails_the_test() {
+        Runner::default().orchestrate(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let _watch = world.watch_panic(&host, "first");
+            drop(world.watch_panic(&host, "second"));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "host 127.0.0.1 is down")]
+    fn watching_a_crashed_host_fails_the_test() {
+        Runner::default().orchestrate(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            host.crash();
+            drop(world.watch_panic(&host, "after crash"));
+        });
+    }
+
+    #[test]
+    fn optional_watch_allows_clean_completion() {
+        Runner::default().orchestrate(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let mut watch = world.watch_panic(&host, "optional");
+            host.context()
+                .child("worker")
+                .spawn(|_| async {})
+                .await
+                .unwrap();
+            assert!((&mut watch).now_or_never().is_none());
+            host.crash();
+            assert!(watch.await.is_err());
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "executor still has weak references")]
+    fn escaping_context_fails_the_test() {
+        drop(Runner::default().test(|ctx| async move { ctx }));
     }
 
     #[rstest::rstest]
@@ -226,6 +283,30 @@ mod tests {
                 .child("worker")
                 .spawn(|_| async { panic!("unexpected bug") });
             let _ = task.await;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "last poll failed")]
+    fn explicit_crash_takes_precedence_over_a_watch() {
+        std::thread::scope(|scope| {
+            Runner::default().orchestrate(|world| async move {
+                let host = world.host(Ipv4Addr::LOCALHOST.into());
+                let _watch = world.expect_panic(&host, "last poll failed");
+                let ctx = host.context();
+                let (start, ready) = commonware_utils::channel::oneshot::channel();
+                scope.spawn(move || {
+                    ready.blocking_recv().unwrap();
+                    host.crash();
+                });
+                drop(ctx.child("worker").spawn(move |ctx| async move {
+                    let stopped = ctx.stopped();
+                    start.send(()).unwrap();
+                    let _ = futures::executor::block_on(stopped);
+                    panic!("last poll failed");
+                }));
+                pending::<()>().await;
+            });
         });
     }
 

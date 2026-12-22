@@ -327,6 +327,17 @@ fn world_aborts_outside_user_polls() {
         });
     });
     assert_aborts("shutdown", "escaped destructor panic", || {
+        // If the first panic unwinds through the sweep, dropping the rest
+        // of the task table can block before the outer guard gets control.
+        struct Sibling;
+        impl Drop for Sibling {
+            fn drop(&mut self) {
+                if thread::panicking() {
+                    std::process::exit(86);
+                }
+            }
+        }
+
         deterministic::Runner::default().test(|ctx| async move {
             let (started, live) = oneshot::channel();
             drop(ctx.child("worker").spawn(move |_| async move {
@@ -335,6 +346,11 @@ fn world_aborts_outside_user_polls() {
                 pending::<()>().await;
             }));
             live.await.unwrap();
+            let sibling = Sibling;
+            drop(ctx.child("sibling").spawn(move |_| async move {
+                let _sibling = sibling;
+                pending::<()>().await;
+            }));
         });
     });
 }
