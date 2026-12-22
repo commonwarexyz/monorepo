@@ -5990,8 +5990,8 @@ pub fn actor_config<H: TestHarness>(
 pub struct Marshal<H: TestHarness> {
     /// Mailbox of the running actor.
     pub mailbox: Mailbox<S, H::Variant>,
-    /// Records the actor's requests and holds its handler channel, so a case can deliver
-    /// responses through it.
+    /// Records the actor's requests and holds its handler, so a case can deliver responses
+    /// through it.
     pub resolver: RecordingResolver<H::Commitment>,
     /// Runs the actor until aborted.
     pub handle: Handle<()>,
@@ -6718,13 +6718,13 @@ pub fn restart_during_view_prune<H: TestHarness>() {
     });
 
     deterministic::Runner::from(checkpoint).start(async |context| {
-        // The old section reappears without rolling back application progress.
+        // The old section stays hidden and application progress does not roll back.
         let (mut marshal, application, _) = start(&context, provider).await;
         assert_eq!(
             marshal.mailbox.get_processed().await,
             Some(Processed::Block(Height::new(6)))
         );
-        assert!(marshal.mailbox.get_verified(retired).await.is_some());
+        assert!(marshal.mailbox.get_verified(retired).await.is_none());
         assert_eq!(
             marshal
                 .mailbox
@@ -6734,10 +6734,9 @@ pub fn restart_during_view_prune<H: TestHarness>() {
             Some(application_encoding::<H>(next.0.clone().into()))
         );
 
-        // Supply only the certificate. Processing the recovered block prunes the old view again.
+        // Supply only the certificate. Marshal delivers the recovered block.
         H::report_finalization(&mut marshal.mailbox, next.1.clone()).await;
         assert_processed_block_is_covered(&context, &marshal, &application, &next).await;
-        assert!(marshal.mailbox.get_verified(retired).await.is_none());
     });
 }
 
