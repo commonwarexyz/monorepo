@@ -2327,7 +2327,7 @@ mod test {
             db.prefetch_neighbors(&writes, &deletes).await.unwrap();
             assert_eq!(
                 mem::take(&mut *state.prefetched.lock()),
-                [neighbors.clone()]
+                [neighbors.as_slice()]
             );
 
             // The capacity shows how many positions were held at once, even if some were removed.
