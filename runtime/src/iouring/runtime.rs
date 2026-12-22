@@ -214,9 +214,8 @@
 //! See [`super::sched::idle`] for parking order.
 //!
 //! A held search count suppresses kicks, so a worker returns it before user
-//! code and before another turn without parking. Every drive-loop exit,
-//! including unwinding, withdraws any live idle publication and returns a held
-//! count before root destruction.
+//! code and before another turn without parking. Leaving the drive loop
+//! withdraws any live idle publication and returns a held count.
 //!
 //! ## Shutdown
 //!
@@ -814,10 +813,9 @@ pub struct Shared {
 /// A reserved dedicated or blocking task, with the runtime services and
 /// reservation that go with it to the thread that runs it.
 ///
-/// Field order destroys a refused task, or one whose thread cannot be created,
-/// and Shared before the reservation is released.
+/// Field order destroys a refused task and Shared before releasing the reservation.
 struct Launch<R> {
-    /// Task to execute, or destroy if refused or thread creation fails.
+    /// Task to execute, or destroy if refused.
     task: BoxedTask,
     /// Runtime services retained until execution and cleanup finish.
     shared: Arc<Shared>,
@@ -828,7 +826,9 @@ struct Launch<R> {
 impl<R> Launch<R> {
     /// Unmoved fields drop in declaration order after the worker returns.
     fn run(self, run: impl FnOnce(&Arc<Shared>, BoxedTask)) {
-        run(&self.shared, self.task);
+        // Keep the reservation outside the guard. Releasing it on unwind
+        // could let the runner return before the worker aborts.
+        guard::run(|| run(&self.shared, self.task));
     }
 }
 
@@ -1268,19 +1268,23 @@ impl Worker {
             Role::Solo => None,
         };
 
-        let local = fault
-            .and_then(|()| {
-                Local::new(
-                    &parker,
-                    shared.cfg.ring_size,
-                    shared.cfg.storage_queue_depth,
-                    seat,
-                    mailbox,
-                )
-            })
-            .unwrap_or_else(|error| {
-                panic!("failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)")
-            });
+        // Abort setup failures before the uncalled root factory can drop
+        // a task whose destructor waits for another worker.
+        let local = guard::run(|| {
+            fault
+                .and_then(|()| {
+                    Local::new(
+                        &parker,
+                        shared.cfg.ring_size,
+                        shared.cfg.storage_queue_depth,
+                        seat,
+                        mailbox,
+                    )
+                })
+                .unwrap_or_else(|error| {
+                    panic!("failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)")
+                })
+        });
         let mut worker = Self::new(shared, local, parker);
         let output = guard::run(|| worker.run_root(build, service));
         (worker, output)
@@ -1317,7 +1321,7 @@ impl Worker {
 
         // Drop the root with TLS installed, before closing admission. Abort a
         // drive failure before root destruction or cleanup can wait on a peer.
-        let output = guard::run(|| {
+        let output = {
             let root = pin!(build());
 
             // A pool worker's pick cadence, for the whole drive loop.
@@ -1325,7 +1329,7 @@ impl Worker {
                 .is_pool()
                 .then(|| Shift::new(&shared.pool, shared.cfg.global_queue_interval.get()));
             guard::run(|| self.drive(root, &root_waker, shift.as_mut()))
-        });
+        };
 
         // Include work spawned by root destruction in the shutdown barrier.
         // Close the dedicated gate and the blocking pool before the task set
@@ -1572,9 +1576,8 @@ impl Worker {
         };
         let owner = shared.tasks.id();
 
-        // A pool worker's part in searching and waking. Dropped on every
-        // return and unwind of this loop, it withdraws a live idle publication
-        // and returns a held search count before the caller destroys the root.
+        // Leaving the loop withdraws a live idle publication and returns
+        // any held search count before the caller drops a completed root.
         let mut searcher = index.map(|index| shared.pool.searcher(index));
 
         // The runner calibrated its spinner at startup, so a clone spins at
@@ -1596,8 +1599,7 @@ impl Worker {
 
         // A sleep polled with the root's waker on this thread may skip its
         // timers' lock, as with a task's waker (see the timers module). The
-        // record ends with this loop, on return or unwind, since only this loop
-        // polls the root for the wakes that such a poll relies on.
+        // record lasts only for this loop, which polls the root on those wakes.
         let _root = RootWaker::install(root_waker);
 
         loop {

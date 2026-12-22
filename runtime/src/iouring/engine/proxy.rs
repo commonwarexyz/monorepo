@@ -29,7 +29,7 @@
 //! released before the worker admits it stops being observed at admission,
 //! before the driver can stage it.
 //!
-//! Destroying the root, on any path, takes the proxy off the thread and then
+//! When a blocking task completes or is cancelled, dropping its root removes the proxy and
 //! releases the tickets that an operation still holds, so no request is handed
 //! over or tracked from then on, and an operation that escaped the task reports
 //! closure when polled, even with its result already sent. A closing worker

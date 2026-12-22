@@ -82,8 +82,9 @@
 //! outside the worker borrow. Closure detaches local and forwarded observers and
 //! cancels eligible requests. The worker continues servicing until all requests
 //! retire, keeping the driver in place throughout the drain. Dropping the
-//! driver on its owner thread synchronously cancels a live ring futex wait, so
-//! no stale wait stays queued at the word's address once the word can be freed.
+//! driver on its owner thread synchronously cancels a live ring futex wait.
+//! If cancellation fails, the driver retains the futex word so its address
+//! cannot be reused while the kernel still has a wait queued there.
 
 use super::{
     deferred::Deferred,
@@ -4269,6 +4270,22 @@ pub mod tests {
         harness.until(1);
         assert_eq!(received(&harness.completed[0]), b"x");
         harness.drain();
+    }
+
+    #[test]
+    fn dropping_driver_before_target_completion_aborts() {
+        assert_aborts("in_flight", "target still pending", || {
+            let mut harness = Harness::new(1);
+            let (left, _right) = UnixStream::pair().unwrap();
+            // Stage without submitting so even a broken guard cannot expose memory to the kernel.
+            harness.stage(recv(left, 1, None), None, 0);
+            harness
+                .driver
+                .state
+                .handle_cqe(CANCEL, -libc::ENOENT, &mut harness.deferred);
+            eprintln!("target still pending");
+            drop(harness);
+        });
     }
 
     #[test]

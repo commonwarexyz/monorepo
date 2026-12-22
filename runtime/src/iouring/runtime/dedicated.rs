@@ -13,7 +13,7 @@
 use super::{Launch, Worker};
 use crate::iouring::{engine::park::Parker, sched::local::Role};
 use commonware_utils::sync::{Condvar, Mutex};
-use std::{sync::Arc, thread};
+use std::{mem::ManuallyDrop, sync::Arc, thread};
 
 /// Registration and cleanup barrier for dedicated tasks.
 #[derive(Default)]
@@ -105,22 +105,23 @@ pub(super) fn launch(launch: Launch<Reservation>) -> Result<(), Launch<Reservati
         return Err(launch);
     }
 
+    // On failure std drops the closure before returning the error. Only the
+    // new thread may destroy the task or release its shutdown reservation.
+    let launch = ManuallyDrop::new(launch);
     #[cfg(test)]
-    let launch = tests::before_dedicated_launch(launch);
+    tests::before_dedicated_launch(&launch.shared.dedicated);
 
     thread::Builder::new()
         .name("iou-dedicated".into())
         .stack_size(launch.shared.cfg.thread_stack_size)
         .spawn(move || {
-            super::guard::run(|| {
-                launch.run(|shared, task| {
-                    let parker = Parker::new();
-                    let (mut worker, ()) =
-                        Worker::run(shared.clone(), Role::Solo, parker, None, || task, None);
+            ManuallyDrop::into_inner(launch).run(|shared, task| {
+                let parker = Parker::new();
+                let (mut worker, ()) =
+                    Worker::run(shared.clone(), Role::Solo, parker, None, || task, None);
 
-                    worker.cleanup();
-                });
-            })
+                worker.cleanup();
+            });
         })
         .expect("failed to spawn thread");
 
@@ -148,23 +149,14 @@ mod tests {
         }
     }
 
-    /// Model a rejected thread destroying `launch` before reporting launch
-    /// failure.
-    pub(super) fn before_dedicated_launch(
-        launch: Launch<dedicated::Reservation>,
-    ) -> Launch<dedicated::Reservation> {
-        if take_worker_fault(ptr::from_ref(&*launch.shared.dedicated).cast(), |fault| {
+    pub(super) fn before_dedicated_launch(gate: &Gate) {
+        if take_worker_fault(ptr::from_ref(gate).cast(), |fault| {
             matches!(fault, WorkerFault::Launch)
         })
         .is_some()
         {
-            // Dispose before raising the injected panic so a destructor can
-            // itself panic without causing a second panic during unwinding.
-            drop(launch);
             panic!("failed to spawn thread: injected worker launch failure");
         }
-
-        launch
     }
 
     /// A reservation taken before [`Gate::close`] stays counted after it, and

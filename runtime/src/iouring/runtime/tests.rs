@@ -2344,6 +2344,21 @@ fn test_worker_closure_wakes_shared_observers_before_forwarding(#[case] timer: b
     }
 }
 
+/// A failed launch or ring setup must abort before running user destructors
+/// or releasing the reservation that lets shutdown return.
+fn unstarted_task(_: Context) -> impl Future<Output = ()> {
+    struct MustNotDrop;
+
+    impl Drop for MustNotDrop {
+        fn drop(&mut self) {
+            std::process::exit(86);
+        }
+    }
+
+    let capture = MustNotDrop;
+    async move { drop(capture) }
+}
+
 /// A failed launch must not wait for a peer that never received a stop signal.
 #[cfg_attr(miri, ignore)]
 #[test]
@@ -2373,7 +2388,7 @@ fn test_worker_launch_failure_aborts() {
                     _ => unreachable!(),
                 };
                 let _fault = inject_worker_fault(key, WorkerFault::Launch);
-                child.spawn(|_| async {}).await.unwrap();
+                child.spawn(unstarted_task).await.unwrap();
             });
         });
     }
@@ -2401,10 +2416,14 @@ fn test_worker_startup_failure_aborts() {
                             FaultKey::Shared(Arc::downgrade(&context.shared)),
                             WorkerFault::Startup,
                         );
+                        let _release = inject_worker_fault(
+                            FaultKey::Dedicated(Arc::downgrade(&context.shared.dedicated)),
+                            WorkerFault::AfterRelease(Box::new(|| std::process::exit(87))),
+                        );
                         context
                             .child("failed")
                             .dedicated()
-                            .spawn(|_| async {})
+                            .spawn(unstarted_task)
                             .await
                             .unwrap();
                     },
