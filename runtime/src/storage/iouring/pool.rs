@@ -5,15 +5,18 @@
 //! work, including predecessor flushes and closes, needs no turn.
 //!
 //! Foreground jobs and deferred closes alternate when both are ready.
-//! At most two workers take queued closes at a time. A foreground job
-//! can also close files itself. When descriptors run out, it can reclaim
-//! a queued file without waiting for another worker.
+//! At most two workers take background closes at a time. A successful open
+//! can also retire a queued file after its turn to limit descriptor use.
+//! If descriptors run out, a job may need to close a file during its turn
+//! to retry the failed open. It never waits for another worker.
 //!
-//! Threads own only the queue. Dropping the last pool handle can happen
-//! on a ring worker, so it signals the threads without joining them.
+//! Storage and its open files own the pool. Workers retain only the queue,
+//! so the last owner can tell even a parked worker to exit. That owner
+//! may be a worker itself and cannot join the threads from its destructor.
 
 use crate::Error;
 use commonware_utils::{
+    bitmap::BitMap,
     channel::oneshot,
     sync::{Condvar, Mutex, MutexGuard},
 };
@@ -28,16 +31,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Bound filesystem concurrency independently of user blocking tasks.
-const LIMIT: usize = 32;
-
-/// Reclaim files in parallel without a burst of closes monopolizing the pool.
+/// Limit background reclamation so foreground jobs can still run.
 const CLOSE_LIMIT: usize = 2;
 
-/// Retire surplus workers after a quiet period.
-const KEEP_ALIVE: Duration = Duration::from_secs(10);
-
-type Job = Box<dyn FnOnce() + Send>;
+/// One synchronous filesystem operation or file close.
+pub(super) type Job = Box<dyn FnOnce() + Send>;
 
 /// A handle shared by storage, its jobs and its open files.
 pub(super) struct Pool(Arc<Queue>);
@@ -72,6 +70,8 @@ struct State {
     waiting: Option<VecDeque<Job>>,
     /// Live workers, including threads being started outside the lock.
     threads: usize,
+    /// Thread numbers are reserved before spawning, then reused after retirement.
+    numbers: BitMap,
     /// Workers executing a job outside the lock.
     busy: usize,
     /// Refuse new calls, but still accept closes from escaped blobs.
@@ -83,6 +83,27 @@ struct State {
 }
 
 impl State {
+    /// Reserve the lowest free thread number while holding the queue lock.
+    fn reserve(&mut self) -> u64 {
+        let free = self.numbers.iter().position(|taken| !taken);
+        let number = if let Some(index) = free {
+            self.numbers.set(index as u64, true);
+            index as u64
+        } else {
+            self.numbers.push(true);
+            self.numbers.len() - 1
+        };
+
+        self.threads += 1;
+        number
+    }
+
+    /// Release the number on either a failed spawn or normal retirement.
+    fn retire(&mut self, number: u64) {
+        self.numbers.set(number, false);
+        self.threads -= 1;
+    }
+
     /// Number of jobs another worker could start immediately.
     fn ready(&self, close_limit: usize) -> usize {
         self.jobs.len() + self.closes.len().min(close_limit - self.closing)
@@ -99,6 +120,7 @@ impl State {
             return Some((close, true));
         }
 
+        // Give a queued close the next opportunity after each foreground job.
         let job = self.jobs.pop_front()?;
         self.prefer_close = true;
         Some((job, false))
@@ -132,7 +154,7 @@ impl Drop for Turn {
         let mut state = self.queue.state.lock();
         if let Some(job) = state.waiting.as_mut().unwrap().pop_front() {
             if self.wake {
-                self.queue.push(state, job, true);
+                Queue::push(state, job);
             } else {
                 // Returning directly to the work loop. Take the next job
                 // there instead of waking a second worker to race this one.
@@ -145,19 +167,13 @@ impl Drop for Turn {
 }
 
 impl Pool {
-    /// Keep one worker available even when the first job is a final close.
-    pub(super) fn new() -> Arc<Self> {
-        Self::start(LIMIT, KEEP_ALIVE)
-    }
-
     /// Start one resident. A backlog may grow the pool up to `limit`.
     pub(super) fn start(limit: usize, keep_alive: Duration) -> Arc<Self> {
         assert!(limit > 0);
+        let mut state = State::default();
+        let resident = state.reserve();
         let queue = Arc::new(Queue {
-            state: Mutex::new(State {
-                threads: 1,
-                ..State::default()
-            }),
+            state: Mutex::new(state),
             drained: Condvar::new(),
             limit,
             close_limit: limit.saturating_sub(1).clamp(1, CLOSE_LIMIT),
@@ -165,7 +181,11 @@ impl Pool {
             #[cfg(test)]
             fail_growth: AtomicBool::new(false),
         });
-        queue.spawn(true).expect("failed to start storage worker");
+
+        queue
+            .spawn(resident)
+            .expect("failed to start storage worker");
+
         Arc::new(Self(queue))
     }
 
@@ -179,10 +199,8 @@ impl Pool {
         self.submit(move || {
             let _ = send.send(catch_unwind(AssertUnwindSafe(f)));
         })?;
-        match super::storage_wait(receive)
-            .await
-            .map_err(|_| Error::Closed)?
-        {
+
+        match receive.await.map_err(|_| Error::Closed)? {
             Ok(result) => result,
             Err(panic) => resume_unwind(panic),
         }
@@ -195,12 +213,15 @@ impl Pool {
             return Err(Error::Closed);
         }
 
-        self.0.push(state, Box::new(job), true);
+        Queue::push(state, Box::new(job));
         Ok(())
     }
 
     /// Reserve a turn without occupying a worker while a predecessor runs.
-    pub(super) fn directory(&self, f: impl FnOnce(Turn) + Send + 'static) -> Result<(), Error> {
+    pub(super) fn submit_ordered(
+        &self,
+        f: impl FnOnce(Turn) + Send + 'static,
+    ) -> Result<(), Error> {
         let queue = self.0.clone();
         let job: Job = Box::new(move || f(Turn { queue, wake: false }));
         let mut state = self.0.state.lock();
@@ -208,26 +229,27 @@ impl Pool {
             return Err(Error::Closed);
         }
 
+        // The first job owns the turn. Its successors become runnable
+        // one at a time when the preceding turn is released.
         if let Some(waiting) = &mut state.waiting {
             waiting.push_back(job);
         } else {
             state.waiting = Some(VecDeque::new());
-            self.0.push(state, job, true);
+            Queue::push(state, job);
         }
         Ok(())
     }
 
-    /// Keep a stream of opens and drops from outrunning the closers.
-    /// Leave files to the background workers while they have capacity.
-    pub(super) fn before_open(&self) {
+    /// Help the background workers only when the backlog exceeds their
+    /// available slots. The opening job runs this close after releasing
+    /// its directory turn. Leave the oldest files to the background workers.
+    pub(super) fn take_close(&self) -> Option<Job> {
         let mut state = self.0.state.lock();
         if state.closes.len() <= self.0.close_limit - state.closing {
-            return;
+            return None;
         }
 
-        let close = state.closes.pop_back().unwrap();
-        drop(state);
-        close();
+        state.closes.pop_back()
     }
 
     /// Give a failed descriptor acquisition one more chance after
@@ -250,8 +272,9 @@ impl Pool {
         result
     }
 
-    /// A blob can outlive the runner. Keep one worker for its eventual
-    /// close without making shutdown wait for the handle itself.
+    /// Register a file from an admitted open, while the job still keeps
+    /// shutdown from finishing. A surviving file keeps the resident alive
+    /// for its eventual close without delaying the runner's return.
     pub(super) fn opened(&self) {
         self.0.state.lock().files += 1;
     }
@@ -260,7 +283,13 @@ impl Pool {
     pub(super) fn close(&self, files: impl Send + 'static) {
         let mut state = self.0.state.lock();
         state.files -= 1;
-        self.0.push(state, Box::new(move || drop(files)), false);
+        state.closes.push_back(Box::new(move || drop(files)));
+
+        // One pickup starts the chain for the whole burst. Each worker
+        // checks for more work before it enters a blocking call.
+        if state.closing < self.0.close_limit && state.closes.len() == 1 {
+            Queue::wake_one(state);
+        }
     }
 
     /// Called after the rings retire their final requests. A queued directory
@@ -269,6 +298,9 @@ impl Pool {
         let mut state = self.0.state.lock();
         state.closed = true;
         state.wake_all();
+
+        // A file that outlives the runner can still enqueue a close.
+        // Keep just the resident for it once all admitted jobs have drained.
         while state.busy != 0
             || !state.jobs.is_empty()
             || !state.closes.is_empty()
@@ -276,7 +308,8 @@ impl Pool {
         {
             self.0.drained.wait(&mut state);
         }
-        debug_assert!(state.waiting.is_none());
+
+        assert!(state.waiting.is_none());
     }
 }
 
@@ -289,17 +322,14 @@ impl Drop for Pool {
 }
 
 impl Queue {
-    /// A burst of closes needs a single initial pickup. A foreground job
-    /// can wake another worker even if earlier closes are still waiting.
-    fn push(&self, mut state: MutexGuard<'_, State>, job: Job, observed: bool) {
-        if observed {
-            state.jobs.push_back(job);
-        } else {
-            state.closes.push_back(job);
-        }
-        if (observed || (state.closing < self.close_limit && state.closes.len() == 1))
-            && let Some(worker) = state.idle.pop()
-        {
+    /// A foreground job can wake a worker even while closes are queued.
+    fn push(mut state: MutexGuard<'_, State>, job: Job) {
+        state.jobs.push_back(job);
+        Self::wake_one(state);
+    }
+
+    fn wake_one(mut state: MutexGuard<'_, State>) {
+        if let Some(worker) = state.idle.pop() {
             drop(state);
             worker.unpark();
         }
@@ -308,25 +338,32 @@ impl Queue {
     /// Before entering a blocking call, pass on any backlog and keep one
     /// worker available for arrivals. Only filesystem workers grow the pool.
     fn schedule(self: &Arc<Self>, mut state: MutexGuard<'_, State>) {
+        // A thread that is neither busy nor parked has already been
+        // started or woken to take work. Count it before waking a peer.
         let picking_up = state.threads - state.busy - state.idle.len();
+
         if state.ready(self.close_limit) > picking_up
             && let Some(worker) = state.idle.pop()
         {
             drop(state);
             worker.unpark();
         } else if state.busy == state.threads && state.threads < self.limit && !state.closed {
-            state.threads += 1;
+            // Spawning is slow. Reserve the number under the lock, then
+            // release the lock before asking the OS for another thread.
+            let number = state.reserve();
             drop(state);
 
             // Failure to grow leaves the job for an existing worker.
-            if let Err(error) = self.spawn(false) {
+            if let Err(error) = self.spawn(number) {
                 let mut state = self.state.lock();
-                state.threads -= 1;
+                state.retire(number);
+
                 if state.ready(self.close_limit) > 0
                     && let Some(worker) = state.idle.pop()
                 {
                     worker.unpark();
                 }
+
                 drop(state);
                 self.drained.notify_all();
                 tracing::warn!(%error, "failed to grow storage pool");
@@ -335,22 +372,24 @@ impl Queue {
     }
 
     /// Threads share no runtime state and never own a ring.
-    fn spawn(self: &Arc<Self>, resident: bool) -> io::Result<()> {
+    fn spawn(self: &Arc<Self>, number: u64) -> io::Result<()> {
         #[cfg(test)]
-        if !resident && self.fail_growth.swap(false, Ordering::Relaxed) {
+        if number != 0 && self.fail_growth.swap(false, Ordering::Relaxed) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
 
         let queue = self.clone();
         thread::Builder::new()
-            .name("iou-fs".into())
-            .spawn(move || queue.run(resident))?;
+            .name(format!("iou-fs-{number}"))
+            .spawn(move || queue.run(number))?;
         Ok(())
     }
 
-    fn run(self: Arc<Self>, resident: bool) {
+    fn run(self: Arc<Self>, number: u64) {
+        let resident = number == 0;
         let me = thread::current();
         let mut state = self.state.lock();
+
         loop {
             let idle = Instant::now();
             let (job, closing) = loop {
@@ -365,8 +404,9 @@ impl Queue {
                 } else {
                     !resident && state.threads > state.busy + 1 && idle.elapsed() >= self.keep_alive
                 };
+
                 if retire {
-                    state.threads -= 1;
+                    state.retire(number);
                     self.drained.notify_all();
                     return;
                 }
@@ -375,6 +415,7 @@ impl Queue {
                 // spurious wake can leave our entry on the idle list.
                 state.idle.push(me.clone());
                 drop(state);
+
                 if resident {
                     thread::park();
                 } else {
@@ -389,8 +430,9 @@ impl Queue {
                 }
             };
 
+            // Account for this worker before deciding whether a peer
+            // needs to pick up the next job.
             state.busy += 1;
-
             self.schedule(state);
 
             // A result receiver can run arbitrary wake code. Never lose a
@@ -404,6 +446,9 @@ impl Queue {
             if closing {
                 state.closing -= 1;
             }
+
+            // The resident and the thread draining the pool may have
+            // waited for this job or a close it enqueued.
             if state.closed && state.busy == 0 && state.jobs.is_empty() && state.closes.is_empty() {
                 state.wake_all();
                 self.drained.notify_all();
@@ -420,6 +465,11 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(10);
 
     impl Pool {
+        /// A small pool for opens constructed directly by tests.
+        pub(crate) fn new() -> Arc<Self> {
+            Self::start(2, TIMEOUT)
+        }
+
         /// Whether a directory job currently owns the turn.
         pub(crate) fn has_turn(&self) -> bool {
             self.0.state.lock().waiting.is_some()
@@ -444,6 +494,7 @@ mod tests {
     /// the queue and cannot loop even if another caller takes the slot.
     #[test]
     fn test_descriptor_pressure_retries_only_the_open() {
+        // Hold the only worker so the retry must reclaim the file itself.
         let pool = Pool::start(1, TIMEOUT);
         let release = futures::executor::block_on(pool.pause());
 
@@ -452,6 +503,8 @@ mod tests {
             pool.opened();
             pool.close(send);
 
+            // Fail both attempts. A third would loop if a competing opener
+            // had already consumed the descriptor that was just released.
             let mut attempts = 0;
             let result: Result<(), Error> = pool.retry_open(|| {
                 attempts += 1;
@@ -460,6 +513,7 @@ mod tests {
                 }
                 Err(io::Error::from_raw_os_error(code).into())
             });
+
             assert!(matches!(result, Err(Error::Io(error)) if error.raw_os_error() == Some(code)));
             assert_eq!(attempts, if code == libc::EIO { 1 } else { 2 });
         }
@@ -472,6 +526,7 @@ mod tests {
     /// queued work and retry growth before the next job blocks.
     #[test]
     fn test_failed_growth_preserves_queued_work() {
+        // Fail the first spare thread and block the resident in its job.
         let pool = Pool::start(2, TIMEOUT);
         pool.0.fail_growth.store(true, Ordering::Relaxed);
 
@@ -482,6 +537,7 @@ mod tests {
             gate.recv_timeout(TIMEOUT).unwrap();
         })
         .unwrap();
+
         entered.recv_timeout(TIMEOUT).unwrap();
         assert!(!pool.0.fail_growth.load(Ordering::Relaxed));
         assert_eq!(pool.0.state.lock().threads, 1);
@@ -499,30 +555,40 @@ mod tests {
     /// needs no further submission, and surplus threads expire.
     #[test]
     fn test_growth_and_retirement() {
+        // Block one more job than there are worker slots.
         let pool = Pool::start(3, Duration::from_millis(20));
         let (send, receive) = mpsc::channel();
         let mut gates = Vec::new();
+
         for i in 0..4 {
             let send = send.clone();
             let (release, wait) = mpsc::channel();
             gates.push(release);
             pool.submit(move || {
-                send.send(i).unwrap();
+                send.send((i, thread::current().name().unwrap().to_owned()))
+                    .unwrap();
                 wait.recv_timeout(TIMEOUT).unwrap();
             })
             .unwrap();
         }
 
-        let mut started: Vec<_> = (0..3)
+        // Pickup order can vary across threads. Names must be distinct
+        // and bounded by the configured maximum.
+        let (mut started, mut names): (Vec<_>, Vec<_>) = (0..3)
             .map(|_| receive.recv_timeout(TIMEOUT).unwrap())
-            .collect();
+            .unzip();
+
+        names.sort_unstable();
+        assert_eq!(names, ["iou-fs-0", "iou-fs-1", "iou-fs-2"]);
         started.sort_unstable();
         assert_eq!(started, [0, 1, 2]);
         assert_eq!(pool.0.state.lock().threads, 3);
 
         // The fourth job needs no new submission to start.
         gates.remove(0).send(()).unwrap();
-        assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 3);
+        assert_eq!(receive.recv_timeout(TIMEOUT).unwrap().0, 3);
+
+        // Once idle, only the resident should retain its number.
         for gate in gates {
             gate.send(()).unwrap();
         }
@@ -533,6 +599,7 @@ mod tests {
             assert!(!pool.0.drained.wait_until(&mut state, deadline).timed_out());
         }
         assert_eq!(state.threads, 1);
+        assert_eq!(state.numbers.iter().position(|used| !used), Some(1));
         drop(state);
 
         pool.shutdown();
@@ -552,9 +619,11 @@ mod tests {
             }
         }
 
+        // Fill the two background slots and queue a third close.
         let pool = Pool::start(3, TIMEOUT);
         let (send, receive) = mpsc::channel();
         let mut gates = Vec::new();
+
         for i in 0..3 {
             let (release, wait) = mpsc::channel();
             gates.push(release);
@@ -570,9 +639,10 @@ mod tests {
         ];
         running.sort_unstable();
         assert_eq!(running, [0, 1]);
-        pool.directory(move |_| send.send(3).unwrap()).unwrap();
+        pool.submit_ordered(move |_| send.send(3).unwrap()).unwrap();
         assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 3);
 
+        // Release one close. Its successor can now use the returned slot.
         gates[0].send(()).unwrap();
         assert_eq!(receive.recv_timeout(TIMEOUT).unwrap(), 2);
         for gate in &gates[1..] {
@@ -585,6 +655,7 @@ mod tests {
     /// limit is reached only foreground jobs can start.
     #[test]
     fn test_ready_queues_alternate() {
+        // Keep both queues ready until the two close slots are occupied.
         let mut state = State::default();
         for _ in 0..3 {
             state.jobs.push_back(Box::new(|| {}));
@@ -595,6 +666,8 @@ mod tests {
             let (_, close) = state.next(2).unwrap();
             assert_eq!(close, expected);
         }
+
+        // The last close waits for a slot even though no other job is ready.
         assert!(state.next(2).is_none());
         state.closing -= 1;
         assert!(state.next(2).unwrap().1);
@@ -608,20 +681,26 @@ mod tests {
         let (send, receive) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let (done, result) = mpsc::channel();
-        pool.directory(move |_turn| {
+
+        // The first job keeps the second one out of the runnable queue.
+        pool.submit_ordered(move |_turn| {
             send.send(()).unwrap();
             wait.recv_timeout(TIMEOUT).unwrap();
         })
         .unwrap();
         receive.recv_timeout(TIMEOUT).unwrap();
+
+        // The second job hands its sender to the close queue. The channel
+        // disconnects only when the last close completes.
         let closing = pool.clone();
-        pool.directory(move |_turn| {
+        pool.submit_ordered(move |_turn| {
             closing.opened();
             done.send(()).unwrap();
             closing.close(done);
         })
         .unwrap();
 
+        // Observe the shutdown gate before attempting more submissions.
         let stopping = pool.clone();
         let join = thread::spawn(move || stopping.shutdown());
         let deadline = Instant::now() + TIMEOUT;
@@ -631,10 +710,11 @@ mod tests {
         }
 
         assert!(matches!(pool.submit(|| {}), Err(Error::Closed)));
-        assert!(matches!(pool.directory(|_| {}), Err(Error::Closed)));
+        assert!(matches!(pool.submit_ordered(|_| {}), Err(Error::Closed)));
         assert_eq!(result.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert!(!join.is_finished());
 
+        // Once released, both the queued job and its close must drain.
         release.send(()).unwrap();
         join.join().unwrap();
         result.try_recv().expect("the second job ran");

@@ -41,27 +41,28 @@ use commonware_utils::{
 use once_cell::sync::OnceCell;
 use std::{
     fs::File,
-    future::poll_fn,
     ops::Deref,
-    pin::Pin,
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Wake, Waker},
 };
 
-/// A shared attempt clones its registered wakers under a lock. A reader's
-/// own waker can cancel a sibling when cloned, so only clone this Arc there.
-struct Reader(Waker);
+/// Declaration order closes the direct descriptor first, then the buffered
+/// file, and finally releases the storage directory hold inside [Held].
+struct Files {
+    /// Unset until the first successful open or a permanent rejection (`None`).
+    direct: OnceCell<Option<File>>,
+    /// Buffered descriptor and directory hold.
+    file: Held,
+}
 
-impl Wake for Reader {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.wake_by_ref();
+impl Files {
+    const fn new(file: File, hold: Arc<Hold>) -> Self {
+        Self {
+            direct: OnceCell::new(),
+            file: Held::new(file, hold),
+        }
     }
 }
 
@@ -72,25 +73,21 @@ impl Wake for Reader {
 /// The last reference publishes any debt for the next open, then queues both descriptors
 /// for closing. The storage thread releases the directory hold after closing them.
 pub(crate) struct Shared {
-    /// The `O_DIRECT` descriptor on `file`'s inode, memoized by [open_direct]. Empty until an open
-    /// succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this open.
-    /// Declared before `file` so both descriptors close before the hold is released.
-    direct: OnceCell<Option<File>>,
+    /// Taken only on final drop, after every kernel request has retired.
+    files: Option<Files>,
     /// Readers share the in-progress attempt, including a transient failure.
     opening: Mutex<Option<SharedFuture<oneshot::Receiver<bool>>>>,
-    /// Taken only on final drop, after the last kernel request retires.
-    file: Option<Held>,
-    /// The opening pool can close these files even after the runner exits.
-    /// Detached engine test files have no owning storage.
-    pool: Option<Arc<Pool>>,
+    /// Accepts the final close even if the blob outlives the runner.
+    pool: Arc<Pool>,
     /// Mutations and retained durability errors on this open.
     tracker: Tracker,
     /// Serializes kernel durability operations through terminal accounting.
     /// Only driver-owned futures may wait on this mutex. Permits are released while
     /// the worker is borrowed, so their wakers must not borrow the worker again.
     durability: Arc<AsyncMutex<()>>,
-    /// Settlement registry and the name this open can settle.
+    /// Registry that receives the final durability state.
     pending: Arc<Pending>,
+    /// Partition and blob name this open can settle.
     key: (String, Vec<u8>),
     /// Settles the open once its last handle dropped and every request finished.
     promise: OnceLock<Sender>,
@@ -112,11 +109,8 @@ impl Drop for Shared {
             );
         }
 
-        // Close the direct file first. Held releases the buffered file
-        // before the directory hold.
-        if let Some(pool) = &self.pool {
-            pool.close((self.direct.take(), self.file.take()));
-        }
+        // A partition removal may already have unlinked a still-registered file.
+        self.pool.close(self.files.take());
     }
 }
 
@@ -130,10 +124,9 @@ impl Shared {
     ) -> Arc<Self> {
         pool.opened();
         Arc::new(Self {
-            direct: OnceCell::new(),
-            file: Some(Held::new(file, hold)),
+            files: Some(Files::new(file, hold)),
             opening: Mutex::default(),
-            pool: Some(pool),
+            pool,
             tracker: Tracker::default(),
             durability: Arc::new(AsyncMutex::new(())),
             pending: generation.pending.clone(),
@@ -141,6 +134,11 @@ impl Shared {
             promise: OnceLock::new(),
             dont_cache_supported: AtomicBool::new(true),
         })
+    }
+
+    /// Both descriptors remain available until the last request releases this open.
+    const fn files(&self) -> &Files {
+        self.files.as_ref().expect("files present until drop")
     }
 
     /// Retain the sender that publishes this open's settlement on drop.
@@ -310,17 +308,21 @@ impl Shared {
     /// Issue one open for concurrent first reads. The job owns the attempt
     /// so cancellation of the first reader cannot strand another reader.
     pub(super) async fn prepare_direct(self: &Arc<Self>) -> bool {
-        if let Some(result) = self.direct.get() {
+        // A permanent answer needs neither the mutex nor a job.
+        if let Some(result) = self.files().direct.get() {
             return result.is_some();
         }
 
         let mut start = None;
-        let mut wait = {
+        let wait = {
             let mut opening = self.opening.lock();
-            if let Some(result) = self.direct.get() {
+
+            // Another job may have finished between the fast path and this lock.
+            if let Some(result) = self.files().direct.get() {
                 return result.is_some();
             }
 
+            // Only the reader that installs the channel submits the job.
             opening
                 .get_or_insert_with(|| {
                     let (send, receive) = oneshot::channel();
@@ -330,12 +332,14 @@ impl Shared {
                 .clone()
         };
 
+        // Submit without the lock. The job owns the file and sender even
+        // if this reader drops its copy of the shared receiver.
         if let Some(send) = start {
             let shared = self.clone();
             let submitted = self.pool().submit(move || {
                 let direct = shared
                     .pool()
-                    .retry_open(|| open_direct(&shared.direct, &shared).map_err(Into::into))
+                    .retry_open(|| open_direct(&shared.files().direct, &shared).map_err(Into::into))
                     .is_ok_and(|file| file.is_some());
 
                 // A transient failure leaves the descriptor undecided. The
@@ -345,28 +349,26 @@ impl Shared {
                 drop(shared);
                 let _ = send.send(direct);
             });
+
+            // Shutdown rejected the job and dropped its sender. Let all
+            // observers of this attempt use the buffered descriptor.
             if submitted.is_err() {
                 let attempt = self.opening.lock().take();
                 drop(attempt);
             }
         }
 
-        super::storage_wait(poll_fn(|cx| {
-            let waker = Waker::from(Arc::new(Reader(cx.waker().clone())));
-            Pin::new(&mut wait).poll(&mut Context::from_waker(&waker))
-        }))
-        .await
-        .unwrap_or(false)
+        wait.await.unwrap_or(false)
     }
 
     /// Storage jobs always belong to the pool that opened the file.
     pub(super) fn pool(&self) -> &Pool {
-        self.pool.as_deref().expect("a blob belongs to storage")
+        &self.pool
     }
 
     /// Return the direct descriptor if it is already open.
     pub(crate) fn direct_file(&self) -> Option<&File> {
-        self.direct.get().and_then(Option::as_ref)
+        self.files().direct.get().and_then(Option::as_ref)
     }
 }
 
@@ -374,7 +376,7 @@ impl Deref for Shared {
     type Target = File;
 
     fn deref(&self) -> &File {
-        self.file.as_ref().expect("file present until drop")
+        &self.files().file
     }
 }
 
@@ -382,11 +384,13 @@ impl Deref for Shared {
 impl Shared {
     /// Retain a file and directory hold for requests issued outside any open.
     pub(crate) fn detached(file: File, hold: Arc<Hold>) -> Arc<Self> {
+        let pool = Pool::new();
+        pool.opened();
+
         Arc::new(Self {
-            direct: OnceCell::new(),
-            file: Some(Held::new(file, hold)),
+            files: Some(Files::new(file, hold)),
             opening: Mutex::default(),
-            pool: None,
+            pool,
             tracker: Tracker::default(),
             durability: Arc::new(AsyncMutex::new(())),
             pending: Arc::new(Pending::default()),
@@ -394,6 +398,12 @@ impl Shared {
             promise: OnceLock::new(),
             dont_cache_supported: AtomicBool::new(true),
         })
+    }
+
+    /// Wait for a detached file's queued close before probing its directory hold.
+    pub(crate) fn close_barrier(&self) -> impl FnOnce() + use<> {
+        let pool = self.pool.clone();
+        move || pool.shutdown()
     }
 
     /// Check whether any buffered mutation remains uncovered.
@@ -423,18 +433,18 @@ impl Shared {
 
     /// Whether the direct descriptor has yet to be opened or rejected.
     pub(super) fn direct_slot_empty(&self) -> bool {
-        self.direct.get().is_none()
+        self.files().direct.get().is_none()
     }
 
     /// Simulate the result of opening the direct descriptor.
     pub(super) fn set_direct_slot(&self, result: Option<File>) {
-        assert!(self.direct.set(result).is_ok());
+        assert!(self.files().direct.set(result).is_ok());
     }
 
     /// Use `file` as the direct descriptor.
     pub(crate) fn set_direct(&self, file: File) {
         assert!(
-            self.direct.set(Some(file)).is_ok(),
+            self.files().direct.set(Some(file)).is_ok(),
             "the direct descriptor must not be set yet"
         );
     }

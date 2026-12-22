@@ -1618,6 +1618,21 @@ fn test_config_validation_before_startup() {
         Duration::from_secs(10)
     );
 
+    assert_eq!(defaults.max_storage_threads(), NZU32!(32));
+    assert_eq!(defaults.storage_keep_alive().get(), Duration::from_secs(10));
+
+    // Storage has its own limits, independent of blocking task capacity.
+    let storage = defaults
+        .clone()
+        .with_max_storage_threads(NZU32!(3))
+        .with_storage_keep_alive(NZDuration!(Duration::from_secs(2)));
+    assert_eq!(storage.max_storage_threads(), NZU32!(3));
+    assert_eq!(storage.storage_keep_alive().get(), Duration::from_secs(2));
+    assert_eq!(
+        storage.max_blocking_threads(),
+        defaults.max_blocking_threads()
+    );
+
     assert_eq!(defaults.global_queue_interval(), NZU32!(31));
     assert_eq!(defaults.storage_queue_depth(), NZU32!(1024));
     defaults.validate();

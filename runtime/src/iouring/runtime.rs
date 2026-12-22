@@ -181,10 +181,10 @@
 //!
 //! I/O and sleeps register on the polling worker. An uncached read may first
 //! wait for its descriptor and resume on another worker before registering.
-//! A blocking worker hands its I/O to the blocking I/O worker. I/O
-//! on a worker's own ring is observed on that worker until its first poll on
-//! another thread, which has the worker forward the result through a channel
-//! that every later poll uses. A blocking task's I/O is observed through such a
+//! A blocking worker hands its I/O to the blocking I/O worker. A request on
+//! a worker's own ring is observed locally until its first poll on another
+//! thread. The owner then forwards the result through a channel that every
+//! later poll uses. A blocking task's I/O is observed through such a
 //! channel from registration on, since no thread that polls it owns the ring
 //! that performs it. Later polls of a sleep use its registering worker's timers
 //! even on another thread. A drop on that worker queues removal while the
@@ -408,6 +408,10 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// depending on whether the two threads are spinning or asleep, and blocking
 /// tasks share that worker's ring and storage queue depth. Keep I/O-heavy work
 /// off blocking tasks.
+///
+/// Synchronous filesystem calls use a separate pool of ringless threads.
+/// [`Self::with_max_storage_threads`] sets the limit and
+/// [`Self::with_storage_keep_alive`] controls when idle threads retire.
 #[derive(Clone)]
 pub struct Config {
     /// Pool workers, including the calling thread.
@@ -420,6 +424,10 @@ pub struct Config {
     /// How long a blocking thread beyond the minimum waits idle for another
     /// task before it exits, defaulting to 10 seconds.
     blocking_keep_alive: NonZeroDuration,
+    /// Maximum number of threads for synchronous filesystem calls.
+    max_storage_threads: NonZeroU32,
+    /// Idle lifetime of surplus filesystem threads.
+    storage_keep_alive: NonZeroDuration,
     /// Every Nth poll of a busy pool worker looks at the global queue first,
     /// defaulting to 31.
     global_queue_interval: NonZeroU32,
@@ -462,6 +470,8 @@ impl Config {
             max_blocking_threads: NZU32!(512),
             min_blocking_threads: 0,
             blocking_keep_alive: NZDuration!(Duration::from_secs(10)),
+            max_storage_threads: NZU32!(32),
+            storage_keep_alive: NZDuration!(Duration::from_secs(10)),
             global_queue_interval: NZU32!(31),
             ring_size: if cfg!(test) {
                 NZU32!(128)
@@ -542,6 +552,24 @@ impl Config {
     /// ones that reach this keep-alive and exit.
     pub const fn with_blocking_keep_alive(mut self, keep_alive: NonZeroDuration) -> Self {
         self.blocking_keep_alive = keep_alive;
+        self
+    }
+
+    /// Set the maximum number of threads for synchronous filesystem calls.
+    /// Defaults to 32. Storage starts one thread and grows the pool on demand.
+    /// With only one thread, a slow file close delays every queued call.
+    ///
+    /// These threads have no rings and do not count toward
+    /// [`Self::with_max_blocking_threads`].
+    pub const fn with_max_storage_threads(mut self, threads: NonZeroU32) -> Self {
+        self.max_storage_threads = threads;
+        self
+    }
+
+    /// Set how long surplus storage threads wait idle before exiting.
+    /// Defaults to 10 seconds. Storage keeps one thread for final closes.
+    pub const fn with_storage_keep_alive(mut self, keep_alive: NonZeroDuration) -> Self {
+        self.storage_keep_alive = keep_alive;
         self
     }
 
@@ -712,6 +740,16 @@ impl Config {
     /// another task before it exits.
     pub const fn blocking_keep_alive(&self) -> NonZeroDuration {
         self.blocking_keep_alive
+    }
+
+    /// Return the maximum number of storage threads.
+    pub const fn max_storage_threads(&self) -> NonZeroU32 {
+        self.max_storage_threads
+    }
+
+    /// Return how long surplus storage threads wait idle before exiting.
+    pub const fn storage_keep_alive(&self) -> NonZeroDuration {
+        self.storage_keep_alive
     }
 
     /// Return how often a busy pool worker looks at the global queue first:
@@ -2267,6 +2305,8 @@ impl crate::Runner for Runner {
         let storage = Storage::new(StorageConfig {
             storage_directory: self.cfg.storage_directory.clone(),
             blob_layouts: self.cfg.storage_blob_layouts.clone(),
+            max_threads: self.cfg.max_storage_threads,
+            keep_alive: self.cfg.storage_keep_alive,
         });
 
         // Storage construction acquires the directory hold first. This sync

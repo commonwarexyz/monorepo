@@ -69,8 +69,12 @@
 //!
 //! # Storage
 //!
-//! Storage has its own threads for synchronous filesystem calls. All workers
-//! submit opens, scans and removals in one order. The first uncached read
+//! Storage starts one thread for synchronous filesystem calls and grows to
+//! [`Config::with_max_storage_threads`] threads (32 by default). These threads
+//! have no rings and are separate from the blocking task pool. Surplus threads
+//! exit after [`Config::with_storage_keep_alive`] idle, 10 seconds by default.
+//!
+//! All workers submit opens, scans and removals in one order. An uncached read
 //! can wait for a direct descriptor before registering its I/O. If the task
 //! moves during that wait, the worker that resumes it registers the read.
 //!
@@ -88,6 +92,9 @@
 //! still requires normal storage recovery.
 //!
 //! # Requirements and Progress
+//!
+//! Start the runner outside any Tokio task. Worker zero runs on the calling
+//! thread and assumes its polls have no enclosing cooperative budget.
 //!
 //! The runtime requires Linux 7.0 or newer. Each ring uses single-issuer mode
 //! with deferred task work and rewinds its submission queue on every enter.
