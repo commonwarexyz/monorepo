@@ -414,7 +414,8 @@ fn check_export_size<S: Scheme, D: Digest>(
 /// closed with [`OpenError::Sealed`].
 ///
 /// With refreshable WOTS+C keys, keep the signing service running until sealing completes.
-/// If the service has stopped, reopen it with [`crate::wots_c::Actor::start_local`]. Export
+/// If the service stops first, sealing returns [`OpenError::Signing`]. Reopen the service with
+/// [`crate::wots_c::Actor::start_local`] and retry. Export
 /// the [manifests](crate::multimmit::scheme::Generic::sealed_manifests) named by the carried
 /// blocks while their origin catalogs are still available.
 ///
@@ -619,7 +620,7 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     // Once fenced, the epoch can use its control reserve to finish lost producer signatures.
     for header in missing {
         let reservation = match S::reserve(scheme, 1, true) {
-            Some(keys) => Some(keys.await.map_err(|_| OpenError::SignerRequired)?),
+            Some(keys) => Some(keys.await.map_err(OpenError::Signing)?),
             None => None,
         };
         let block = reservation

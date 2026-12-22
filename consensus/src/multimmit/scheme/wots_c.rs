@@ -155,11 +155,15 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
         let scheme = scheme.clone();
         Some(async move {
             scheme.me().ok_or(Error::VerifierOnly)?;
-            let keys = scheme
-                .ordinary()
-                .reserve(count, control)
-                .await
-                .map_err(|_| Error::Signature)?;
+            let keys =
+                scheme
+                    .ordinary()
+                    .reserve(count, control)
+                    .await
+                    .map_err(|error| match error {
+                        wots_c::Error::Closed => Error::Stopped,
+                        _ => Error::Signature,
+                    })?;
             scheme.with_roles(|ordinary, da, nullify| {
                 (
                     ordinary.with_reservation(Arc::clone(&keys)),

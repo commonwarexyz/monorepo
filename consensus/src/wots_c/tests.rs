@@ -34,18 +34,19 @@ use commonware_cryptography::{
 use commonware_cryptography_wots_c::{
     TreeLayout, WotsCBlake3_256, WotsCBlake3W256, WotsCSha256W256Balanced, WotsCSha256W512,
 };
-use commonware_macros::select;
+use commonware_macros::{select, test_collect_traces};
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
 use commonware_resolver::{Consumer as _, Delivery, Outcome};
 use commonware_runtime::{
-    Clock as _, Quota, Runner as _, Supervisor as _,
+    Clock as _, Quota, Runner as _, Spawner as _, Supervisor as _,
     buffer::paged::{self, CacheRef},
     deterministic,
+    telemetry::traces::collector::TraceStorage,
 };
 use commonware_utils::{
     NZDuration, NZU32, NZU64, NZUsize, Participant, TestRng, channel::oneshot, non_empty,
-    non_empty_vec, ordered::Set,
+    non_empty_vec, ordered::Set, probability,
 };
 use futures::FutureExt as _;
 use std::{
@@ -53,6 +54,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
+use tracing::Level;
 
 type P = ed25519::PublicKey;
 type E = TreeLayout<2, 3>;
@@ -137,16 +139,26 @@ fn same_width_variants_cannot_reinterpret_a_registration_or_reopen_a_signer() {
             .unwrap();
         assert!(matches!(
             actor.signer(key.clone(), None).await,
-            Err(Error::Fenced)
+            Err(Error::Partition)
         ));
 
         let original = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
-        let (actor, _) = Actor::open(ctx.child("original"), cfg, original, Sequential)
+        let (actor, _) = Actor::open(ctx.child("original"), cfg.clone(), original, Sequential)
             .await
             .unwrap();
-        let (_actor, session) = actor.signer(key, None).await.unwrap();
+        let (actor, session) = actor.signer(key, None).await.unwrap();
         let vote = Nullify::<S>::sign::<Digest>(&S::signer(session).unwrap(), round(1)).unwrap();
         assert_eq!(vote.attestation.signature.get().unwrap().vote.slot, 4);
+
+        // The other family shares the manifest partition, which now holds a replacement forest.
+        let service = actor.start_local();
+        ctx.sleep(Duration::from_millis(10)).await;
+        service.abort();
+        let _ = service.await;
+        assert!(matches!(
+            Actor::open(ctx.child("family"), cfg, family, Sequential).await,
+            Err(Error::Partition)
+        ));
     });
 }
 
@@ -583,7 +595,10 @@ fn reopening_requires_the_original_private_record_and_context() {
         let (actor, _) = Actor::open(ctx.child("reopen"), config("bound"), wrong, Sequential)
             .await
             .unwrap();
-        assert!(matches!(actor.signer(key, None).await, Err(Error::Fenced)));
+        assert!(matches!(
+            actor.signer(key, None).await,
+            Err(Error::Partition)
+        ));
     });
 }
 
@@ -679,8 +694,8 @@ fn malformed_certificates_do_not_shift_batch_verdicts() {
     });
 }
 
-#[test]
-fn live_multimmit_finalizes_across_refresh_without_announcements() {
+#[test_collect_traces("ERROR")]
+fn live_multimmit_finalizes_across_refresh_without_announcements(traces: TraceStorage) {
     runner().start(|ctx| async move {
         let Committee {
             peers,
@@ -700,6 +715,7 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
         );
         let mut engines = Vec::new();
         let mut reports = Vec::new();
+        let mut services = Vec::new();
         for (i, (authority, initial)) in keys.into_iter().enumerate() {
             let node = ctx.child("validator").with_attribute("node", i);
             let control = oracle.control(peers[i].clone());
@@ -719,10 +735,10 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
             .await
             .unwrap();
             let (service, session) = service.signer(authority, Some(initial)).await.unwrap();
-            service.start(
+            services.push(service.start(
                 control.register(4, BOUNDED_QUOTA).await.unwrap(),
                 control.clone(),
-            );
+            ));
             let scheme = M::signer(protocol.parameters(), session).unwrap();
             let app = MockApplication::new();
             let reporter = RecordingReporter::<M, Digest>::default();
@@ -843,9 +859,14 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
         assert_eq!(repair.await, RepairStatus::Ready);
         assert!(inspect(&peers[0], &exact, &bytes).is_none());
         assert!(inspect(&peers[0], &wrong, &bytes).is_none());
-        for engine in engines {
-            engine.abort();
+
+        // The first engine to need another key stops without reporting a failure.
+        for service in &services {
+            service.abort();
         }
+        let joins = engines.into_iter().map(|engine| engine.join().boxed());
+        let _ = futures::future::select_all(joins).await;
+        assert!(traces.get_by_level(Level::ERROR).is_empty());
     });
 }
 
@@ -1839,6 +1860,52 @@ fn closing_writer_wakes_pending_signers() {
         assert!(matches!(batch.await, Err(Error::Closed)));
         assert!(!ready.await);
     });
+}
+
+/// Starts a service, leaves a signer waiting for more keys than it can grant, and ends the
+/// service with `end`. Returns what the signer and the supervisor observe.
+fn end_service(end: fn(&deterministic::Context)) -> (Error, Result<(), commonware_runtime::Error>) {
+    let config = deterministic::Config::new()
+        .with_timeout(Some(Duration::from_secs(10)))
+        .with_catch_panics(true);
+    deterministic::Runner::new(config).start(|mut ctx| async move {
+        let authority = Authority::from_seed(91);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(id(1), initial.registration(&authority))];
+        let catalog = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster).unwrap();
+        let (actor, _) = Actor::open(
+            ctx.child("service"),
+            self::config("end"),
+            catalog,
+            Sequential,
+        )
+        .await
+        .unwrap();
+        let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
+        let service = actor.start_local();
+        let mut keys = std::pin::pin!(session.issuer.reserve(usize::MAX, false));
+        assert!(futures::poll!(&mut keys).is_pending());
+        end(&ctx);
+        let Err(error) = keys.await else {
+            panic!("the service cannot grant every key");
+        };
+        (error, service.await)
+    })
+}
+
+#[test]
+fn signers_distinguish_a_stopped_service_from_a_failed_one() {
+    let (signer, service) = end_service(|ctx| {
+        let ctx = ctx.child("stop");
+        ctx.child("task")
+            .spawn(move |_| async move { ctx.stop(0, None).await });
+    });
+    assert!(matches!(signer, Error::Closed));
+    assert!(service.is_ok());
+
+    let (signer, service) = end_service(|ctx| ctx.storage().set_sync_rate(Some(probability!(1.0))));
+    assert!(matches!(signer, Error::Fenced));
+    assert!(matches!(service, Err(commonware_runtime::Error::Exited)));
 }
 
 #[test]

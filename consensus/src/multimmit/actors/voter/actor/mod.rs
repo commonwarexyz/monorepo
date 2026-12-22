@@ -55,7 +55,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 #[cfg(test)]
 pub(crate) use test_hooks::{TestDurableAttempt, TestEvent, TestHooks};
-use tracing::{Span, error, info};
+use tracing::{Span, debug, error, info};
 
 /// The types one voter runs over, named once so every item shares their bounds.
 ///
@@ -203,19 +203,28 @@ pub(crate) enum Fatal {
     Persistence(#[from] persistence::Error),
     /// A local signature or certificate could not be produced.
     #[error("signing or certificate assembly failed: {0}")]
-    Scheme(#[from] SchemeError),
+    Scheme(#[source] SchemeError),
     /// The application declined or failed a mandatory build or custody check.
     #[error("the automaton failed a mandatory application operation")]
     Automaton,
     /// A worker panicked while signing, assembling, or recovering.
     #[error("a cryptographic worker panicked")]
     CryptoTaskPanicked,
-    /// A mandatory peer actor stopped accepting messages.
-    #[error("a mandatory control channel closed")]
+    /// A mandatory peer actor or the signing service stopped.
+    #[error("a dependency stopped")]
     Closed,
     /// The verifier stopped accepting verification jobs.
     #[error("the verifier closed")]
     VerificationClosed,
+}
+
+impl From<SchemeError> for Fatal {
+    fn from(error: SchemeError) -> Self {
+        match error {
+            SchemeError::Stopped => Self::Closed,
+            error => Self::Scheme(error),
+        }
+    }
 }
 
 impl<T> From<Admission<T>> for Fatal {
@@ -244,7 +253,13 @@ fn assert_skip_timeout<T: VoterTypes>(config: &ConfigOf<T>) {
 pub(crate) type Failure = (Span, Fatal);
 
 /// Records one terminal failure on the root of the work that failed.
+///
+/// A stopped dependency is not a failure of this voter.
 pub(crate) fn record_fatal(metrics: &Metrics, root: &Span, fatal: &Fatal) {
+    if matches!(fatal, Fatal::Closed) {
+        root.in_scope(|| debug!("a dependency stopped, stopping voter"));
+        return;
+    }
     metrics.fatal.inc();
     root.in_scope(|| error!(?fatal, "voter failed"));
 }
