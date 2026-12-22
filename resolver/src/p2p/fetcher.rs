@@ -1212,8 +1212,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "assertion failed")]
+    #[commonware_macros::should_abort(expected = "assertion failed")]
     fn test_add_retry_duplicate_panics() {
         let runner = Runner::default();
         runner.start(|context| async {

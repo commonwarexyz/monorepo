@@ -2065,9 +2065,9 @@ mod tests {
     #[rstest::rstest]
     #[case::closed(|| QmdbError::Journal(JournalError::Runtime(RuntimeError::Closed)))]
     #[case::aborted(|| QmdbError::Merkle(MerkleError::Journal(JournalError::Runtime(RuntimeError::Aborted))))]
-    #[should_panic(expected = "journal error: runtime error: read failed")]
+    #[commonware_macros::should_abort(expected = "journal error: runtime error: read failed")]
     #[case::failed(|| QmdbError::Journal(JournalError::Runtime(RuntimeError::ReadFailed)))]
-    #[should_panic(expected = "data corrupted: invalid commit")]
+    #[commonware_macros::should_abort(expected = "data corrupted: invalid commit")]
     #[case::corrupt(|| QmdbError::DataCorrupted("invalid commit"))]
     fn interrupted_snapshot_read(#[case] error: fn() -> QmdbError<mmr::Family>) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {

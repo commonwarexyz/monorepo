@@ -105,19 +105,14 @@ impl<D: EngineDefinition> Team<D> {
         self.states.insert(name, state);
     }
 
-    /// Start all non-delayed validators and link all peers.
-    pub async fn start(
-        &mut self,
-        ctx: &deterministic::Context,
+    /// Connect every pair of participants, including delayed validators.
+    pub(super) async fn link(
+        participants: &[D::Name],
         oracle: &Oracle<D::Name, deterministic::Context>,
-        link: Link,
-        monitor: mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
-        delayed: &BTreeSet<D::Name>,
+        link: &Link,
     ) {
-        // Link all participants
-        let participants = self.participants.clone();
-        for v1 in &participants {
-            for v2 in &participants {
+        for v1 in participants {
+            for v2 in participants {
                 if v1 == v2 {
                     continue;
                 }
@@ -127,9 +122,21 @@ impl<D: EngineDefinition> Team<D> {
                     .unwrap();
             }
         }
+    }
+
+    /// Start all non-delayed validators and link all peers.
+    pub async fn start(
+        &mut self,
+        ctx: &deterministic::Context,
+        oracle: &Oracle<D::Name, deterministic::Context>,
+        link: Link,
+        monitor: mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
+        delayed: &BTreeSet<D::Name>,
+    ) {
+        Self::link(&self.participants, oracle, &link).await;
 
         // Start non-delayed participants
-        for name in participants {
+        for name in self.participants.clone() {
             if delayed.contains(&name) {
                 info!(target: "simulator", ?name, "delayed participant");
                 continue;

@@ -3,10 +3,10 @@
 //!
 //! # Panics
 //!
-//! Unless configured otherwise, any task panic will lead to a runtime panic.
-//! This includes panics raised while dropping a task's future or output,
-//! after which a handle still awaiting the task resolves to
-//! [crate::Error::Closed].
+//! An unwind escaping a Commonware root, task or internal job aborts the process,
+//! including during cancellation and shutdown. Raw `tokio::spawn` tasks and callbacks
+//! invoked directly by Tokio's drivers follow Tokio's own panic behavior.
+//! See the [panic policy](crate#panics).
 //!
 //! # Storage
 //!

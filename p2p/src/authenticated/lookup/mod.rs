@@ -985,8 +985,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "maximum message size exceeds stream limit")]
+    #[commonware_macros::should_abort(expected = "maximum message size exceeds stream limit")]
     fn test_max_message_size_exceeds_stream_limit() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1014,8 +1013,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[should_panic(expected = "maximum message size exceeds stream limit")]
+    #[commonware_macros::should_abort(expected = "maximum message size exceeds stream limit")]
     fn test_max_message_size_above_stream_boundary() {
         deterministic::Runner::default().start(|context| async move {
             let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
@@ -1028,8 +1026,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "message too large")]
     #[test_traced]
-    #[should_panic(expected = "message too large")]
     fn test_message_too_large() {
         // Configure test
         let base_port = 3000;

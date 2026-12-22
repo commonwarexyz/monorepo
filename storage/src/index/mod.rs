@@ -1806,8 +1806,8 @@ mod tests {
         cursor.update(321);
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_cursor_update_before_next_panics() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1816,8 +1816,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_cursor_update_before_next_panics() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1826,8 +1826,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_partitioned_index_cursor_update_before_next_panics() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1848,8 +1848,8 @@ mod tests {
         cursor.delete();
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_cursor_delete_before_next_panics() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1858,8 +1858,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_cursor_delete_before_next_panics() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1868,8 +1868,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_partitioned_index_cursor_delete_before_next_panics() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1892,8 +1892,8 @@ mod tests {
         cursor.update(321);
     }
 
+    #[commonware_macros::should_abort(expected = "no active item in Cursor")]
     #[test_traced]
-    #[should_panic(expected = "no active item in Cursor")]
     fn test_hash_index_cursor_update_after_done() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1902,8 +1902,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "no active item in Cursor")]
     #[test_traced]
-    #[should_panic(expected = "no active item in Cursor")]
     fn test_ordered_index_cursor_update_after_done() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1912,8 +1912,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "no active item in Cursor")]
     #[test_traced]
-    #[should_panic(expected = "no active item in Cursor")]
     fn test_partitioned_index_cursor_update_after_done() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1934,8 +1934,8 @@ mod tests {
         cursor.insert(321);
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_cursor_insert_before_next() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1944,8 +1944,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_cursor_insert_before_next() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1954,8 +1954,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_partitioned_index_cursor_insert_before_next() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1978,8 +1978,8 @@ mod tests {
         cursor.delete();
     }
 
+    #[commonware_macros::should_abort(expected = "no active item in Cursor")]
     #[test_traced]
-    #[should_panic(expected = "no active item in Cursor")]
     fn test_hash_index_cursor_delete_after_done() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1988,8 +1988,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "no active item in Cursor")]
     #[test_traced]
-    #[should_panic(expected = "no active item in Cursor")]
     fn test_ordered_index_cursor_delete_after_done() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -1998,8 +1998,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "no active item in Cursor")]
     #[test_traced]
-    #[should_panic(expected = "no active item in Cursor")]
     fn test_partitioned_index_cursor_delete_after_done() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2072,8 +2072,8 @@ mod tests {
         cursor.delete();
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_cursor_double_delete() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2082,8 +2082,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_cursor_double_delete() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2312,8 +2312,8 @@ mod tests {
         cur.delete();
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_insert_at_entry_then_delete_head() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2322,8 +2322,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_insert_at_entry_then_delete_head() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2332,8 +2332,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_partitioned_index_insert_at_entry_then_delete_head() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2358,8 +2358,8 @@ mod tests {
         cur.insert(15);
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_delete_then_insert_without_next() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2368,8 +2368,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_delete_then_insert_without_next() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2378,8 +2378,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_partitioned_index_delete_then_insert_without_next() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2403,8 +2403,8 @@ mod tests {
         cur.insert(25);
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_inserts_without_next() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2413,8 +2413,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_inserts_without_next() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2423,8 +2423,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_partitioned_index_inserts_without_next() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2541,8 +2541,8 @@ mod tests {
         cur.update(2);
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_update_before_next_panics() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2551,8 +2551,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_update_before_next_panics() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -2561,8 +2561,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "must call Cursor::next()")]
     #[test_traced]
-    #[should_panic(expected = "must call Cursor::next()")]
     fn test_partitioned_index_update_before_next_panics() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {

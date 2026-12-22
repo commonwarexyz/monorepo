@@ -2,7 +2,7 @@ use super::{
     Layout, PartitionDirs, Pending, Unlinked, create_header, hold::Hold, open_partition_dir,
     resolve_header, sync_dir, sync_open_dir,
 };
-use crate::{BlobVersion, Error, Removal};
+use crate::{BlobVersion, Error, Removal, utils::guard};
 use commonware_formatting::hex;
 use commonware_utils::{
     channel::oneshot,
@@ -16,7 +16,6 @@ use std::{
     future::Future as _,
     io::ErrorKind,
     ops::RangeInclusive,
-    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
     task::{Context, Poll, Waker},
@@ -79,8 +78,7 @@ impl Config {
 /// then reports the result. A later scan can observe the removals before the result arrives.
 /// Closing the unlinked blobs on the blocking pool frees their space unless another handle or
 /// link to the file remains. A batch holds a bounded number of removed blobs open, and a
-/// successor [Storage::new] on the same directory waits for their closes. A panic in a removal
-/// batch is reported through its [Removal] as [Error::Closed].
+/// successor [Storage::new] on the same directory waits for their closes.
 ///
 /// The last owner closes the blob on the opening runtime's blocking pool, even if its name
 /// is still registered. Both descriptors retain the directory hold until they close. An open
@@ -296,8 +294,7 @@ impl Storage {
     /// `f` is submitted at the first poll and runs whether or not the returned future is polled
     /// or dropped afterwards. Dropping the future therefore neither abandons `f` mid-sequence nor
     /// lets a successor storage instance initialize before `f` has finished, and a caller that
-    /// stops polling never holds the partition's turn. A panic in `f` resumes in the caller when
-    /// it polls for the result. A closure dropped unstarted at runtime shutdown yields
+    /// stops polling never holds the partition's turn. A closure dropped unstarted at shutdown yields
     /// [Error::Closed]. If delivery fails, the worker calls `discard` on a successful result.
     async fn dispatch<T: Send + 'static>(
         &self,
@@ -308,12 +305,7 @@ impl Storage {
         let submitted = self.submit(&[partition], None, Some(discard), move |partitions, _| {
             f(partitions)
         });
-
-        match submitted.await {
-            Ok(Ok(result)) => result,
-            Ok(Err(panic)) => std::panic::resume_unwind(panic),
-            Err(_) => Err(Error::Closed),
-        }
+        submitted.await.unwrap_or(Err(Error::Closed))
     }
 
     /// Wait for earlier directory operations to release their turns by taking a turn in every
@@ -340,16 +332,16 @@ impl Storage {
     /// `after`'s failure. A queued closure dropped unstarted at runtime shutdown closes the
     /// receiver.
     ///
-    /// The receiver reports what `f` returned, or the payload of its panic. With `discard_in_turn`,
-    /// the worker delivers the result or discards it before releasing the turns. Otherwise it
-    /// releases them first. It then closes the blobs in [Unlinked] under the directory hold.
+    /// With `discard_in_turn`, the worker delivers the result or discards it before releasing
+    /// the turns. Otherwise it releases them first. It then closes the blobs in [Unlinked]
+    /// under the directory hold.
     fn submit<T: Send + 'static>(
         &self,
         partitions: &[impl AsRef<str>],
         after: Option<Removal>,
         discard_in_turn: Option<fn(T)>,
         f: impl FnOnce(&Partitions, &mut Unlinked) -> Result<T, Error> + Send + 'static,
-    ) -> oneshot::Receiver<std::thread::Result<Result<T, Error>>> {
+    ) -> oneshot::Receiver<Result<T, Error>> {
         let hold = self.hold.clone();
         let records = self.partitions.clone();
         #[cfg(test)]
@@ -361,13 +353,13 @@ impl Storage {
         // Run `f` on the blocking pool with every turn, or report `after`'s failure.
         let run = move |turns: Vec<Turn>, after: Result<(), Error>| match after {
             Ok(()) => {
-                tokio::task::spawn_blocking(move || {
+                guard::spawn_blocking(move || {
                     let mut unlinked = Unlinked::default();
-                    let outcome = catch_unwind(AssertUnwindSafe(|| f(&records, &mut unlinked)));
+                    let outcome = f(&records, &mut unlinked);
 
                     if let Some(discard) = discard_in_turn {
                         // Discard an abandoned open before a successor can try the same name.
-                        if let Err(Ok(Ok(value))) = sender.send(outcome) {
+                        if let Err(Ok(value)) = sender.send(outcome) {
                             discard(value);
                         }
                         drop(turns);
@@ -396,7 +388,7 @@ impl Storage {
             }
             Err(err) => {
                 drop(turns);
-                let _ = sender.send(Ok(Err(err)));
+                let _ = sender.send(Err(err));
             }
         };
 
@@ -420,7 +412,7 @@ impl Storage {
         match (waiting.is_empty(), after) {
             (true, None) => run(turns, Ok(())),
             (_, after) => {
-                tokio::spawn(async move {
+                tokio::spawn(guard::task(async move {
                     for acquire in waiting {
                         turns.push(acquire.await);
                     }
@@ -429,7 +421,7 @@ impl Storage {
                         None => Ok(()),
                     };
                     run(turns, after);
-                });
+                }));
             }
         }
         receiver
@@ -613,15 +605,11 @@ impl crate::Storage for Storage {
             unlinked.remove_many(partitions, &pending, &storage_directory, &removals)
         });
 
-        // A batch has no single caller to unwind, so its panic is reported as closed. Tokio's
-        // receiver reports pending to a task that has used up its cooperative budget. The
+        // Tokio's receiver reports pending to a task that has used up its cooperative budget. The
         // completion polls it exempt from that budget, so an exhausted budget cannot hide a
         // result that has already been delivered.
         Removal::submitted(tokio::task::unconstrained(async move {
-            match batch.await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) | Err(_) => Err(Error::Closed),
-            }
+            batch.await.unwrap_or(Err(Error::Closed))
         }))
     }
 
@@ -1196,6 +1184,23 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn queued_directory_panic_aborts_without_a_caller() {
+        guard::tests::assert_aborts("directory", "directory job failed", || {
+            Runner::default().start(|_| async {
+                let directory = env::temp_dir().join(format!("queued_panic_{}", random_suffix()));
+                let storage = Storage::new(Config::new(directory, Layout::ALL));
+                let turn = storage.queue("partition").lock_owned().await;
+                let job =
+                    storage.dispatch("partition", drop::<()>, |_| panic!("directory job failed"));
+                assert!(job.now_or_never().is_none());
+                drop(turn);
+                storage.drain().await;
+            });
+        });
+    }
+
     /// An operation that queued behind another runs when its turn comes although its caller
     /// stopped polling it or dropped it, so it does not hold up the operations behind it.
     #[tokio::test]
@@ -1225,45 +1230,6 @@ mod tests {
             assert!(futures::poll!(&mut removal).is_pending());
             drop(removal);
             drop(turn);
-            assert!(matches!(
-                storage.scan("partition").await,
-                Err(Error::PartitionMissing(_))
-            ));
-            drop(storage);
-            fs::remove_dir_all(storage_directory).unwrap();
-        })
-        .await
-        .unwrap();
-    }
-
-    /// A panic in the blocking work of an open, a scan, or a whole-partition removal resumes in
-    /// its caller. The work of a batch reports its panic to whoever holds the receiver. Either
-    /// way the partition's turn is released.
-    #[tokio::test]
-    async fn test_panic_in_blocking_work_releases_turn() {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let storage_directory =
-                env::temp_dir().join(format!("storage_tokio_panic_{}", random_suffix()));
-            let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
-
-            let dispatched = storage.dispatch("partition", drop, |_| -> Result<(), Error> {
-                panic!("dispatched work panicked")
-            });
-            let payload = std::panic::AssertUnwindSafe(dispatched)
-                .catch_unwind()
-                .await
-                .unwrap_err();
-            assert_eq!(
-                payload.downcast_ref::<&str>(),
-                Some(&"dispatched work panicked")
-            );
-            let submitted =
-                storage.submit(&["partition"], None, None, |_, _| -> Result<(), Error> {
-                    panic!("submitted work panicked")
-                });
-            assert!(matches!(submitted.await, Ok(Err(_))));
-
-            // The partition is free for the next operation.
             assert!(matches!(
                 storage.scan("partition").await,
                 Err(Error::PartitionMissing(_))
@@ -2071,17 +2037,13 @@ mod tests {
                 // Canceling delivery must drop the unclaimed blob and release its name
                 // while the open's worker is still paused.
                 drop(first);
-                let retry = std::panic::AssertUnwindSafe(storage.open("partition", b"blob"))
-                    .catch_unwind()
-                    .await;
+                let retry = storage.open("partition", b"blob").await;
                 drop(release);
 
                 // The independent open and the retry both succeed. The retry sees the seeded
                 // contents, or an empty blob when unseeded.
                 drop(independent.unwrap());
-                let (blob, size) = retry
-                    .expect("retry panicked")
-                    .expect("canceled output retained the name");
+                let (blob, size) = retry.expect("canceled output retained the name");
                 assert_eq!(size, expected.len() as u64);
                 if !expected.is_empty() {
                     assert_eq!(

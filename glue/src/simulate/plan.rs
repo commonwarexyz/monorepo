@@ -28,6 +28,9 @@ use std::{
 };
 use tracing::{error, info};
 
+#[cfg(test)]
+mod recovery;
+
 /// Command sent from the action scheduler to the select loop.
 enum ScheduleCmd<N: Array> {
     Crash(N),
@@ -214,6 +217,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
     }
 
     /// Enable deterministic storage fault injection for the simulation.
+    /// If a validator panics on a storage error, the simulation ends.
     pub const fn with_storage_fault(mut self, faults: deterministic::FaultConfig) -> Self {
         self.storage_fault = Some(faults);
         self
@@ -286,16 +290,6 @@ impl<D: EngineDefinition> PlanBuilder<D> {
 }
 
 impl<D: EngineDefinition> Plan<D> {
-    fn uses_storage_faults(&self) -> bool {
-        self.storage_fault.is_some()
-            || self.schedules().any(|schedule| {
-                schedule
-                    .events
-                    .iter()
-                    .any(|(_, action)| matches!(action, Action::SetStorageFault(_)))
-            })
-    }
-
     fn delay_reached(&self, tracker: &ProgressTracker<D::Name>) -> bool {
         self.crashes.iter().any(|crash| match crash {
             Crash::DelayRound { round, .. } => tracker.max_round().is_some_and(|max| max >= *round),
@@ -506,7 +500,18 @@ impl<D: EngineDefinition> Plan<D> {
     }
 
     /// Run the simulation. This is the main async entry point.
-    async fn run_inner(&self, mut ctx: deterministic::Context) -> Result<PlanResult<D>, String> {
+    async fn run_inner(
+        &self,
+        mut ctx: deterministic::Context,
+        start: impl AsyncFnOnce(
+            &mut Team<D>,
+            &deterministic::Context,
+            &simulated::Oracle<D::Name, deterministic::Context>,
+            Link,
+            mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
+            &BTreeSet<D::Name>,
+        ),
+    ) -> Result<PlanResult<D>, String> {
         let (network, oracle) = Network::<_, D::Name>::new(
             ctx.child("network"),
             simulated::Config {
@@ -546,7 +551,8 @@ impl<D: EngineDefinition> Plan<D> {
                 "enabled storage fault injection"
             );
         }
-        team.start(
+        start(
+            &mut team,
             &ctx,
             &oracle,
             self.link.clone(),
@@ -874,10 +880,9 @@ impl<D: EngineDefinition> Plan<D> {
     pub fn run_with_seed(&self, seed: u64) -> Result<PlanResult<D>, String> {
         let cfg = deterministic::Config::new()
             .with_seed(seed)
-            .with_catch_panics(self.uses_storage_faults())
             .with_timeout(self.timeout);
         let runner = deterministic::Runner::new(cfg);
-        runner.start(|ctx| self.run_inner(ctx))
+        runner.start(|ctx| self.run_inner(ctx, Team::start))
     }
 }
 
@@ -1350,7 +1355,7 @@ mod tests {
                 .required_finalizations(1)
                 .finalization_property(property)
                 .build()
-                .run_inner(context)
+                .run_inner(context, Team::start)
                 .await
                 .expect("finite checks must complete despite continuous finalizations");
 
@@ -1384,8 +1389,7 @@ mod tests {
     }
 
     /// Draining the accepted backlog after completion must not start delayed validators.
-    #[test]
-    #[should_panic(expected = "delayed validators were never started")]
+    #[commonware_macros::should_abort(expected = "delayed validators were never started")]
     fn delayed_start_does_not_follow_completion() {
         // The active node queues three tips at once. Completion commits after the
         // first tip, while the delay round is only reached by the queued third tip.
@@ -1542,7 +1546,7 @@ mod tests {
                 .finalization_property(property)
                 .crash(crash)
                 .build()
-                .run_inner(context)
+                .run_inner(context, Team::start)
                 .await
                 .expect("simulation must complete")
                 .crashes
@@ -1649,8 +1653,9 @@ mod tests {
     }
 
     /// A participant that passes the window before another enters it fails the run.
-    #[test]
-    #[should_panic(expected = "reported processed height must not be past the crash window")]
+    #[commonware_macros::should_abort(
+        expected = "reported processed height must not be past the crash window"
+    )]
     fn processed_height_crash_requires_every_participant_inside_window() {
         // The fast validator processes height 10, past the window, after about 100ms. The slow
         // validator has then processed only height 3 and has yet to enter the window.

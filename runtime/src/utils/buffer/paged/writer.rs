@@ -2627,8 +2627,10 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(
+        expected = "buf must hold one slot per range totaling its length"
+    )]
     #[test_traced("DEBUG")]
-    #[should_panic(expected = "buf must hold one slot per range totaling its length")]
     fn test_read_many_into_rejects_invalid_buffer_len() {
         let executor = deterministic::Runner::default();
         executor.start(|context: deterministic::Context| async move {
@@ -2647,8 +2649,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "ranges must be sorted and non-overlapping")]
     #[test_traced("DEBUG")]
-    #[should_panic(expected = "ranges must be sorted and non-overlapping")]
     fn test_read_many_into_rejects_unsorted_offsets() {
         let executor = deterministic::Runner::default();
         executor.start(|context: deterministic::Context| async move {
@@ -2666,8 +2668,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "ranges must be sorted and non-overlapping")]
     #[test_traced("DEBUG")]
-    #[should_panic(expected = "ranges must be sorted and non-overlapping")]
     fn test_read_many_into_rejects_overlapping_offsets() {
         let executor = deterministic::Runner::default();
         executor.start(|context: deterministic::Context| async move {
