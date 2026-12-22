@@ -10,7 +10,7 @@
 //! spawned or woken from outside the pool go to the global queue that any
 //! worker takes from. When the pool has more than one worker, so do tasks
 //! spawned on a worker with other work queued, and every spawn of a poll after
-//! its first. With three or more workers, the second also moves the first
+//! its first. While that queue is empty, the second also moves the first
 //! there if it is still queued alone, and the pair wakes up to two parked
 //! workers.
 //!

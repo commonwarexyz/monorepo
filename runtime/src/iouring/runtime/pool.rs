@@ -2477,24 +2477,19 @@ mod tests {
         });
     }
 
-    /// The second of a poll's first two spawns runs while the first, polled
-    /// elsewhere, waits for it, whether or not the pool exports them as a
-    /// pair.
+    /// Takes return the two runnables of a pair one at a time, so the second
+    /// runs while the first, polled elsewhere, waits for it.
     ///
-    /// The root spawns two children with the other workers parked. With three
-    /// workers the two go into the global queue as a pair, and a take of the
-    /// pair alone moves one, so each worker that takes a child polls it alone.
-    /// With two workers a take would move both, so the first stays marked in
-    /// the root's run queue and only the second is exported. The first child
-    /// spins until the second has run. A take that moved both into one worker's
-    /// run queue would leave the second behind the first, unmarked, where no
-    /// other worker could take it.
-    #[rstest::rstest]
-    #[case(2)]
-    #[case(3)]
-    fn test_second_of_exported_pair_runs_while_first_waits(#[case] workers: usize) {
-        let config = config().with_worker_threads(NZUsize!(workers));
-        Runner::new(config).start(|context| async move {
+    /// The root spawns two children with worker one parked, which pushes them
+    /// into the empty global queue as a pair. Whichever worker takes a child
+    /// polls it alone, with nothing more of the pair in its run queue. The
+    /// first child spins until the second has run, and the root's worker is
+    /// free to run the second meanwhile. A take of an even share, both of two
+    /// runnables between two workers, would leave the second behind the first,
+    /// unmarked, where no other worker could take it.
+    #[test]
+    fn test_second_of_exported_pair_runs_while_first_waits() {
+        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
             let pool = context.shared.pool.clone();
             every_worker_waits(&pool).await;
             let first_started = Arc::new(AtomicBool::new(false));
