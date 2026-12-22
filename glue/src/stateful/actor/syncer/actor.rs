@@ -587,7 +587,7 @@ mod tests {
                 );
                 marshal.report(Activity::Finalization(finalization));
                 while marshal.get_processed().await != Some(Processed::Block(block.height())) {
-                    context.sleep(Duration::from_millis(1)).await;
+                    reschedule().await;
                 }
             }
             first.abort().await;
@@ -761,7 +761,7 @@ mod tests {
                 marshal.report(Activity::Finalization(finalization));
                 let processed = Some(Processed::Block(Height::new(height)));
                 while marshal.get_processed().await != processed {
-                    context.sleep(Duration::from_millis(1)).await;
+                    reschedule().await;
                 }
             }
             first.abort().await;
