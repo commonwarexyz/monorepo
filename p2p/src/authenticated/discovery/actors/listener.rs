@@ -3,25 +3,20 @@
 use crate::authenticated::{
     Mailbox, Suite, connection,
     discovery::actors::{spawner, tracker},
+    handshake,
     stream::Config as StreamConfig,
 };
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, ContextCell, Handle, KeyedRateLimiter, Listener, Metrics, Network, Quota, SinkOf,
-    Spawner, StreamOf, spawn_cell,
+    Clock, ContextCell, Handle, Listener, Metrics, Network, Quota, SinkOf, Spawner, StreamOf,
+    spawn_cell,
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_stream::{Admission, Upgrader};
-use commonware_utils::{Array, IpAddrExt, concurrency::Limiter, net::SubnetMask};
+use commonware_utils::{Array, IpAddrExt};
 use rand_core::CryptoRng;
 use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
 use tracing::debug;
-
-/// Subnet mask of `/24` for IPv4 and `/48` for IPv6 networks.
-const SUBNET_MASK: SubnetMask = SubnetMask::new(24, 48);
-
-/// Interval at which to prune tracked IPs and Subnets.
-const CLEANUP_INTERVAL: u32 = 16_384;
 
 /// Configuration for the listener actor.
 pub struct Config<U: Upgrader> {
@@ -39,13 +34,8 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
     address: SocketAddr,
     stream: Arc<StreamConfig<U>>,
     allow_private_ips: bool,
-    handshake_limiter: Limiter,
-    allowed_handshake_rate_per_ip: Quota,
-    allowed_handshake_rate_per_subnet: Quota,
+    handshake_limiter: handshake::Limiter<E>,
     handshakes_blocked: Counter,
-    handshakes_concurrent_rate_limited: Counter,
-    handshakes_ip_rate_limited: Counter,
-    handshakes_subnet_rate_limited: Counter,
 }
 
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
@@ -59,17 +49,11 @@ where
             "handshakes_blocked",
             "number of handshake attempts blocked because the IP was private",
         );
-        let handshakes_concurrent_rate_limited = context.counter(
-            "handshake_concurrent_rate_limited",
-            "number of handshake attempts dropped because maximum concurrent handshakes was reached",
-        );
-        let handshakes_ip_rate_limited = context.counter(
-            "handshake_ip_rate_limited",
-            "number of handshake attempts dropped because an IP exceeded its rate limit",
-        );
-        let handshakes_subnet_rate_limited = context.counter(
-            "handshake_subnet_rate_limited",
-            "number of handshake attempts dropped because a subnet exceeded its rate limit",
+        let handshake_limiter = handshake::Limiter::new(
+            &context,
+            cfg.max_concurrent_handshakes,
+            cfg.allowed_handshake_rate_per_ip,
+            cfg.allowed_handshake_rate_per_subnet,
         );
 
         Self {
@@ -78,13 +62,8 @@ where
             address: cfg.address,
             stream: cfg.stream,
             allow_private_ips: cfg.allow_private_ips,
-            handshake_limiter: Limiter::new(cfg.max_concurrent_handshakes),
-            allowed_handshake_rate_per_ip: cfg.allowed_handshake_rate_per_ip,
-            allowed_handshake_rate_per_subnet: cfg.allowed_handshake_rate_per_subnet,
+            handshake_limiter,
             handshakes_blocked,
-            handshakes_concurrent_rate_limited,
-            handshakes_ip_rate_limited,
-            handshakes_subnet_rate_limited,
         }
     }
 
@@ -176,7 +155,7 @@ where
 
     #[allow(clippy::type_complexity)]
     async fn run(
-        self,
+        mut self,
         tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: Mailbox<
             spawner::Message<
@@ -187,16 +166,6 @@ where
             >,
         >,
     ) {
-        // Create the rate limiters
-        let mut ip_rate_limiter = KeyedRateLimiter::new(
-            self.allowed_handshake_rate_per_ip,
-            self.context.child("ip_rate_limiter"),
-        );
-        let mut subnet_rate_limiter = KeyedRateLimiter::new(
-            self.allowed_handshake_rate_per_subnet,
-            self.context.child("subnet_rate_limiter"),
-        );
-
         // Start listening for incoming connections
         let Some(mut listener) = connection::bind(self.context.as_present(), self.address).await
         else {
@@ -204,7 +173,6 @@ where
         };
 
         // Loop over incoming connections as fast as our rate limiter allows
-        let mut accepted = 0;
         select_loop! {
             self.context,
             on_stopped => {
@@ -229,39 +197,8 @@ where
                     continue;
                 }
 
-                // Cleanup the rate limiters periodically
-                if accepted > CLEANUP_INTERVAL {
-                    ip_rate_limiter.retain_recent();
-                    subnet_rate_limiter.retain_recent();
-                    accepted = 0;
-                }
-                accepted += 1;
-                let ip_limited = if ip_rate_limiter.check_key(&ip).is_err() {
-                    self.handshakes_ip_rate_limited.inc();
-                    debug!(?address, "ip exceeded handshake rate limit");
-                    true
-                } else {
-                    false
-                };
-                let subnet = ip.subnet(&SUBNET_MASK);
-                let subnet_limited = if subnet_rate_limiter.check_key(&subnet).is_err() {
-                    self.handshakes_subnet_rate_limited.inc();
-                    debug!(?address, "subnet exceeded handshake rate limit");
-                    true
-                } else {
-                    false
-                };
-
-                // We wait to check whether the handshake is permitted until after updating both the ip
-                // and subnet rate limiters
-                if ip_limited || subnet_limited {
-                    continue;
-                }
-
-                // Check whether there are too many ongoing handshakes
-                let Some(reservation) = self.handshake_limiter.try_acquire() else {
-                    self.handshakes_concurrent_rate_limited.inc();
-                    debug!(?address, "maximum concurrent handshakes reached");
+                // Only connections that pass the IP check count toward the handshake limits
+                let Some(reservation) = self.handshake_limiter.try_acquire(ip) else {
                     continue;
                 };
 
@@ -315,6 +252,7 @@ mod tests {
     fn listener(
         context: &deterministic::Context,
         address: SocketAddr,
+        allow_private_ips: bool,
         allowed_handshake_rate_per_ip: Quota,
         allowed_handshake_rate_per_subnet: Quota,
     ) -> Actor<deterministic::Context, Timeout<SakeCups<PublicKey, ChaCha20Poly1305>>> {
@@ -330,10 +268,10 @@ mod tests {
                 address,
                 stream: Arc::new(StreamConfig::new(
                     Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
-                    b"test-rate-limit",
+                    b"test-listener",
                     1024,
                 )),
-                allow_private_ips: true,
+                allow_private_ips,
                 max_concurrent_handshakes: NZU32!(8),
                 allowed_handshake_rate_per_ip,
                 allowed_handshake_rate_per_subnet,
@@ -361,7 +299,7 @@ mod tests {
                 host.context().stop(0, None).await.unwrap();
             }
             let quota = Quota::per_hour(NZU32!(1));
-            let mut actor = listener(&context, address, quota, quota);
+            let mut actor = listener(&context, address, true, quota, quota);
             let (tracker, _requests) = mailbox::new(context.child("tracker"), NZUsize!(1));
             let (supervisor, _peers) = Mailbox::new(context.child("supervisor"), NZUsize!(1));
 
@@ -389,176 +327,22 @@ mod tests {
         });
     }
 
-    fn check_rate_limits<CheckMetrics>(
+    /// Dials the listener from loopback twice, waits for the listener to drop each connection,
+    /// and returns the encoded metrics.
+    fn dial_listener(
+        allow_private_ips: bool,
         allowed_handshake_rate_per_ip: Quota,
         allowed_handshake_rate_per_subnet: Quota,
-        check_metrics: CheckMetrics,
-    ) where
-        CheckMetrics: FnOnce(&str),
-    {
+    ) -> String {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
             let actor = listener(
                 &context,
                 address,
+                allow_private_ips,
                 allowed_handshake_rate_per_ip,
                 allowed_handshake_rate_per_subnet,
-            );
-
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
-                context.child("tracker_mailbox"),
-                NZUsize!(1024),
-            );
-            let tracker_task = context.child("tracker").spawn(|_| async move {
-                while let Some(message) = tracker_rx.recv().await {
-                    match message {
-                        tracker::Message::Acceptable { responder, .. } => {
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
-                                sake::X25519,
-                                sake::KeyedVersion::V1,
-                                cups::Version::V1,
-                            );
-                            let _ = responder.send(Decision {
-                                live: None,
-                                pairs: vec![(suite, None)],
-                            });
-                        }
-                        tracker::Message::Listen { reservation, .. } => {
-                            let _ = reservation.send(None);
-                        }
-                        tracker::Message::Release { .. } => {}
-                        _ => panic!("unexpected tracker message"),
-                    }
-                }
-            });
-
-            let (supervisor_mailbox, mut supervisor_rx) =
-                Mailbox::new(context.child("supervisor_mailbox"), NZUsize!(1));
-            let supervisor_task = context
-                .child("supervisor")
-                .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
-            let listener_handle =
-                actor.start(tracker::Mailbox::new(tracker_mailbox), supervisor_mailbox);
-
-            // Allow a single handshake attempt from this IP.
-            let (sink, mut stream) = loop {
-                match context.dial(address).await {
-                    Ok(pair) => break pair,
-                    Err(RuntimeError::ConnectionFailed) => {
-                        context.sleep(Duration::from_millis(1)).await;
-                    }
-                    Err(err) => panic!("unexpected dial error: {err:?}"),
-                }
-            };
-
-            // Wait for some message or drop.
-            let _ = stream.recv(1).await;
-            drop((sink, stream));
-
-            // Additional attempts should be rate limited immediately.
-            for _ in 0..3 {
-                let (sink, mut stream) = context.dial(address).await.expect("dial");
-
-                // Wait for some message or drop.
-                let _ = stream.recv(1).await;
-                drop((sink, stream));
-            }
-
-            let metrics = context.encode();
-            check_metrics(&metrics);
-
-            listener_handle.abort();
-            tracker_task.abort();
-            supervisor_task.abort();
-        });
-    }
-
-    #[test_traced("DEBUG")]
-    fn rate_limits_ip() {
-        check_rate_limits(
-            Quota::per_hour(NZU32!(1)),
-            Quota::per_hour(NZU32!(100)),
-            |metrics| {
-                assert!(
-                    metrics.contains("handshake_ip_rate_limited_total 3"),
-                    "{}",
-                    metrics
-                );
-                assert!(
-                    metrics.contains("handshake_subnet_rate_limited_total 0"),
-                    "{}",
-                    metrics
-                );
-            },
-        );
-    }
-
-    #[test_traced("DEBUG")]
-    fn rate_limits_subnet() {
-        check_rate_limits(
-            Quota::per_hour(NZU32!(100)),
-            Quota::per_hour(NZU32!(1)),
-            |metrics| {
-                assert!(
-                    metrics.contains("handshake_subnet_rate_limited_total 3"),
-                    "{}",
-                    metrics
-                );
-                assert!(
-                    metrics.contains("handshake_ip_rate_limited_total 0"),
-                    "{}",
-                    metrics
-                );
-            },
-        );
-    }
-
-    #[test_traced("DEBUG")]
-    fn rate_limits_both() {
-        check_rate_limits(
-            Quota::per_hour(NZU32!(1)),
-            Quota::per_hour(NZU32!(1)),
-            |metrics| {
-                assert!(
-                    metrics.contains("handshake_ip_rate_limited_total 3"),
-                    "{}",
-                    metrics
-                );
-                assert!(
-                    metrics.contains("handshake_subnet_rate_limited_total 3"),
-                    "{}",
-                    metrics
-                );
-            },
-        );
-    }
-
-    #[test_traced("DEBUG")]
-    fn blocks_private_ips() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
-            let handshake = test_upgrader(
-                PrivateKey::from_seed(1),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-            );
-
-            let actor = Actor::new(
-                context.child("listener"),
-                Config {
-                    address,
-                    stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
-                        b"test-private-ips",
-                        1024,
-                    )),
-                    allow_private_ips: false,
-                    max_concurrent_handshakes: NZU32!(8),
-                    allowed_handshake_rate_per_ip: Quota::per_hour(NZU32!(100)),
-                    allowed_handshake_rate_per_subnet: Quota::per_hour(NZU32!(100)),
-                },
             );
 
             let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
@@ -611,17 +395,54 @@ mod tests {
             let _ = stream.recv(1).await;
             drop((sink, stream));
 
-            // Check metrics - should be blocked because it's a private IP
+            let (sink, mut stream) = context.dial(address).await.expect("dial");
+            let _ = stream.recv(1).await;
+            drop((sink, stream));
             let metrics = context.encode();
-            assert!(
-                metrics.contains("handshakes_blocked_total 1"),
-                "{}",
-                metrics
-            );
 
             listener_handle.abort();
             tracker_task.abort();
             supervisor_task.abort();
-        });
+            metrics
+        })
+    }
+
+    #[test_traced("DEBUG")]
+    fn blocks_private_ips() {
+        // The listener blocks a private IP before charging any quota
+        let metrics = dial_listener(
+            false,
+            Quota::per_hour(NZU32!(1)),
+            Quota::per_hour(NZU32!(100)),
+        );
+        assert!(
+            metrics.contains("listener_handshakes_blocked_total 2"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("listener_handshake_ip_rate_limited_total 0"),
+            "{metrics}"
+        );
+    }
+
+    #[test_traced("DEBUG")]
+    fn rate_limits_subnet() {
+        let metrics = dial_listener(
+            true,
+            Quota::per_hour(NZU32!(100)),
+            Quota::per_hour(NZU32!(1)),
+        );
+        assert!(
+            metrics.contains("listener_handshakes_blocked_total 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("listener_handshake_ip_rate_limited_total 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("listener_handshake_subnet_rate_limited_total 1"),
+            "{metrics}"
+        );
     }
 }
