@@ -21,7 +21,7 @@ use commonware_runtime::{
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Array, Widen, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, NZU32, Widen, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
 use std::{
     sync::{Arc, OnceLock},
@@ -152,10 +152,10 @@ where
             self.send_batch_size,
         );
 
-        // Use half the gossip frequency for rate limiting to allow for timing
-        // jitter at message boundaries.
+        // A delay can make two messages arrive together. To recover its spare cell,
+        // the quota must refill faster than the peer sends.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
-        let rate = Quota::with_period(half).unwrap();
+        let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
         let label = metrics::Message::new_bit_vec(&peer);
         let mut bit_vec_throttle = Throttle::new(limiter, received, rate_limited, &label);
@@ -226,8 +226,6 @@ where
                 // Taking this handle on the first greeting keeps the per-frame
                 // greeting check local to the receiver.
                 let mut pending_greeting = Some(peer_start);
-                let mut first_bit_vec_received = false;
-                let mut first_peers_received = false;
                 loop {
                     // Receive and decode a message from the peer.
                     let msg = conn_receiver.recv().await.map_err(Error::ReceiveFailed)?;
@@ -290,22 +288,14 @@ where
                             return Err(Error::MissingGreeting);
                         }
                         types::Payload::Data(data) => inbox.deliver(data).await?,
-                        // We skip rate limiting for the first BitVec and first Peers or NamedPeers
-                        // message because they are expected immediately after the greeting exchange
-                        // (we send BitVec right after our greeting, and they may respond with Peers
-                        // or NamedPeers).
                         types::Payload::BitVec(bit_vec) => {
-                            // Rate limit every BitVec message after the first
-                            bit_vec_throttle.receive(first_bit_vec_received).await;
-                            first_bit_vec_received = true;
+                            bit_vec_throttle.receive().await;
 
                             // Gather useful peers
                             tracker.bit_vec(peer.clone(), id, bit_vec);
                         }
                         types::Payload::Peers(peers) => {
-                            // Rate limit every Peers or NamedPeers message after the first
-                            peers_throttle.receive(first_peers_received).await;
-                            first_peers_received = true;
+                            peers_throttle.receive().await;
 
                             // Verify each info under the key its name is
                             self.info_verifier
@@ -316,15 +306,9 @@ where
                             tracker.keyed(peers);
                         }
                         types::Payload::NamedPeers(peers) => {
-                            // Rate limit every Peers or NamedPeers message after the first
                             peers_throttle
-                                .receive_as(
-                                    &received_named_peers,
-                                    &limited_named_peers,
-                                    first_peers_received,
-                                )
+                                .receive_as(&received_named_peers, &limited_named_peers)
                                 .await;
-                            first_peers_received = true;
 
                             // Verify each record under the suite the set of the message
                             // registers for its peer
@@ -1835,8 +1819,8 @@ mod tests {
         });
     }
 
-    /// Checks that a throttled `NamedPeers` message is counted as rate limited under its own
-    /// label rather than under the label of `Peers`.
+    /// Checks that `Peers` and `NamedPeers` share a quota but the receiver counts rate-limited
+    /// `NamedPeers` messages under their own label.
     #[test]
     fn test_named_peers_rate_limited_under_own_label() {
         deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
@@ -1866,24 +1850,58 @@ mod tests {
             send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
             assert_keyed(&keyed(&mut tracker).await, &greeting);
 
-            // The first message is never throttled and the second takes the only cell of the
-            // period, so the third waits for the limiter.
-            for _ in 0..3 {
-                send(
-                    &mut remote,
-                    types::Payload::NamedPeers(types::NamedPeers {
-                        index: 0,
-                        named: Vec::new(),
-                    }),
-                )
-                .await;
-            }
+            // `NamedPeers` and `Peers` spend both cells, so the second `NamedPeers` waits.
+            let named_frame = || {
+                types::Payload::NamedPeers(types::NamedPeers {
+                    index: 0,
+                    named: Vec::new(),
+                })
+            };
+            send(&mut remote, named_frame()).await;
+            send(&mut remote, types::Payload::Peers(Vec::new())).await;
+            send(&mut remote, named_frame()).await;
             context.sleep(Duration::from_secs(1)).await;
 
             let named_peers = metrics::Message::new_named_peers(&remote_pk);
             let peers = metrics::Message::new_peers(&remote_pk);
             assert_eq!(rate_limited.get(&named_peers).map(|c| c.get()), Some(1));
             assert_eq!(rate_limited.get(&peers).map_or(0, |c| c.get()), 0);
+        });
+    }
+
+    /// Checks that the receiver admits bit vectors sent at 0, 12 and 16 seconds without a wait and
+    /// holds the one sent at 24 seconds until 30 seconds. The quota allows a burst of two and
+    /// refills one cell every 15 seconds.
+    #[test]
+    fn test_bit_vec_quota_admits_a_burst_of_two() {
+        deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+            let (mut remote, (_actor, _known, mut tracker, _handle)) = greeted(&context).await;
+
+            // Returns the indices of the bit vectors that reached the tracker since the last call.
+            let mut admitted = move || {
+                let mut indices = Vec::new();
+                while let Ok(message) = tracker.try_recv() {
+                    if let tracker::Message::BitVec { bit_vec, .. } = message {
+                        indices.push(bit_vec.index);
+                    }
+                }
+                indices
+            };
+
+            send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
+            context.sleep(Duration::from_secs(12)).await;
+            send(&mut remote, types::Payload::BitVec(bit_vec(1))).await;
+            context.sleep(Duration::from_secs(4)).await;
+            send(&mut remote, types::Payload::BitVec(bit_vec(2))).await;
+            context.sleep(Duration::from_secs(8)).await;
+            assert_eq!(admitted(), [0, 1, 2]);
+
+            // The fourth waits for the cell that refills 30 seconds after the first.
+            send(&mut remote, types::Payload::BitVec(bit_vec(3))).await;
+            context.sleep(Duration::from_secs(5)).await;
+            assert!(admitted().is_empty());
+            context.sleep(Duration::from_secs(2)).await;
+            assert_eq!(admitted(), [3]);
         });
     }
 
