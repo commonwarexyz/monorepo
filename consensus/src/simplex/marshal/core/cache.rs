@@ -186,6 +186,10 @@ where
     /// the current epoch) therefore has nothing stored for most of the range.
     metadata: Metadata<R, u8, (Epoch, Epoch)>,
 
+    /// Lowest round the view-indexed archives accept a write for. See
+    /// [`Self::restore_view_floor`].
+    view_floor: Round,
+
     /// A map from epoch to its cache
     caches: BTreeMap<Epoch, Cache<R, V, S>>,
 }
@@ -224,6 +228,7 @@ where
             block_codec_config,
             certificate_codec_config,
             metadata,
+            view_floor: Round::zero(),
             caches: BTreeMap::new(),
         }
     }
@@ -242,6 +247,25 @@ where
             }
         }
         self
+    }
+
+    /// Skip every later write to a view-indexed archive below `round`.
+    ///
+    /// An archive does not store the floor it was pruned to, so a reopened one accepts views whose
+    /// sections it already deleted. A restarted voter reports its whole oldest journal section
+    /// again, which can reach far below that floor.
+    ///
+    /// ```text
+    /// view             1 ............... 80 ....... 90 ....... 100
+    /// voter reports    |<-------------------------------------->|
+    /// cache on disk    | deleted        | kept                  |
+    /// writes           | skipped                    | accepted  |
+    ///                                               ^ `round`
+    /// ```
+    ///
+    /// Views below `round` that are still on disk stay readable until the next prune.
+    pub(crate) const fn restore_view_floor(&mut self, round: Round) {
+        self.view_floor = round;
     }
 
     /// Whether any partition of `epoch`'s archives exists on disk.
@@ -319,6 +343,22 @@ where
         let (cache, out) = op(cache).await;
         self.caches.insert(epoch, cache);
         (self, Some(out))
+    }
+
+    /// Runs `op` on the cache for `round` like [`Self::with_epoch`], or returns `None` when
+    /// `round` is below the view floor.
+    async fn with_round<T, Fut>(
+        self,
+        round: Round,
+        op: impl FnOnce(Cache<R, V, S>) -> Fut,
+    ) -> (Self, Option<T>)
+    where
+        Fut: Future<Output = (Cache<R, V, S>, T)>,
+    {
+        if round < self.view_floor {
+            return (self, None);
+        }
+        self.with_epoch(round.epoch(), op).await
     }
 
     /// Helper to initialize the cache for a given epoch.
@@ -435,7 +475,7 @@ where
         let view = round.view().get();
         let handle;
         (self, handle) = self
-            .with_epoch(round.epoch(), |mut cache| async move {
+            .with_round(round, |mut cache| async move {
                 // Deduplicate against this view only: the same digest may legitimately
                 // be stored again at a later view (boundary re-proposal), and each view
                 // needs its own copy to survive per-view retention pruning.
@@ -522,7 +562,7 @@ where
         let view = round.view().get();
         let handle;
         (self, handle) = self
-            .with_epoch(round.epoch(), |mut cache| async move {
+            .with_round(round, |mut cache| async move {
                 let stored: V::StoredBlock = block.clone().into();
                 let result = cache
                     .notarized_blocks
@@ -584,7 +624,7 @@ where
         let view = round.view().get();
         let handle;
         (self, handle) = self
-            .with_epoch(round.epoch(), |mut cache| async move {
+            .with_round(round, |mut cache| async move {
                 let result = cache
                     .notarizations
                     .put_start_sync(view, digest, notarization)
@@ -623,7 +663,7 @@ where
         let view = round.view().get();
         let handle;
         (self, handle) = self
-            .with_epoch(round.epoch(), |mut cache| async move {
+            .with_round(round, |mut cache| async move {
                 let result = cache
                     .finalizations
                     .put_start_sync(view, digest, finalization)

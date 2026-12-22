@@ -6741,6 +6741,90 @@ pub fn restart_during_view_prune<H: TestHarness>() {
     });
 }
 
+/// A restarted voter reports old certificates again. Marshal skips the cache write of a view it no
+/// longer retains and still stores every report it lacks.
+///
+/// ```text
+/// view               3        4        5  ..  15             16
+/// before restart     block                    processed      block
+/// reported again     fin      not      not                   fin
+/// outcome            archive  skipped  cached                cached, archived and delivered
+///                                      ^ ten views behind the processed finalization
+/// ```
+pub fn restart_replay_keeps_needed_reports<H: TestHarness>() {
+    const PREFIX: &str = "restart-replay-keeps-needed-reports";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+
+        // Heights through 15 are processed. Block three was archived without its finalization.
+        let chain = finalized_chain::<H, 16>(&schemes);
+        let [processed @ .., next] = &chain;
+        let bare = &processed[2];
+        let blocks: Vec<_> = processed.iter().map(|(block, _)| block).collect();
+        let finalized: Vec<_> = processed
+            .iter()
+            .filter(|(block, _)| H::height(block) != H::height(&bare.0))
+            .collect();
+        seed_stores::<H, Prunable>(&context, PREFIX, &blocks, &finalized).await;
+        seed_processed_height(context.child("seed"), PREFIX, Height::new(15), None).await;
+
+        // Start marshal on that state with the next block verified but not finalized.
+        let (certificates, archive) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let mut marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            archive,
+            actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            ),
+            application.clone(),
+            None,
+        )
+        .await;
+        assert!(
+            marshal
+                .mailbox
+                .verified(next.1.round(), next.0.clone().into())
+                .await
+        );
+
+        // Report what only the voter journal held, in view order.
+        let [below, retained] = [&processed[3], &processed[4]].map(|(_, finalization)| {
+            H::make_notarization(finalization.proposal.clone(), &schemes, QUORUM)
+        });
+        H::report_finalization(&mut marshal.mailbox, bare.1.clone()).await;
+        H::report_notarization(&mut marshal.mailbox, below.clone()).await;
+        H::report_notarization(&mut marshal.mailbox, retained.clone()).await;
+        H::report_finalization(&mut marshal.mailbox, next.1.clone()).await;
+
+        // The next block is delivered and the processed block has its finalization back.
+        assert_processed_block_is_covered(&context, &marshal, &application, next).await;
+        assert_eq!(
+            marshal.mailbox.get_finalization(H::height(&bare.0)).await,
+            Some(bare.1.clone())
+        );
+        marshal.handle.abort();
+        let _ = marshal.handle.await;
+
+        // The cache kept every report at or above the retained view and nothing below it.
+        assert_cached_finalization::<H>(context.child("finalization"), PREFIX, next).await;
+        let cache = seed_cache::<H>(context.child("notarizations"), PREFIX)
+            .await
+            .load_persisted_epochs()
+            .await;
+        assert_eq!(
+            cache.get_notarization(retained.round()).await,
+            Some(retained)
+        );
+        assert!(cache.get_notarization(below.round()).await.is_none());
+    });
+}
+
 /// Runs the interrupted-sync restore for a finalization that consensus reported. The crash
 /// keeps block one and loses its finalization by height. Restart delivers the block under the
 /// finalization it restored from the cache. Nothing hints the height, and marshal asks no peer

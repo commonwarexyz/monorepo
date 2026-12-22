@@ -1901,6 +1901,11 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_coding_restart_replay_keeps_needed_reports() {
+        harness::restart_replay_keeps_needed_reports::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
     fn test_coding_restart_restores_reported_finalization_after_interrupted_sync() {
         harness::restart_restores_reported_finalization_after_interrupted_sync::<CodingHarness>();
     }

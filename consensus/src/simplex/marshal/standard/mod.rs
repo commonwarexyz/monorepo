@@ -73,7 +73,7 @@ mod tests {
     pub(super) use crate::simplex::marshal::mocks::block::ready;
     use crate::{
         Application as ConsensusApplication, Automaton, Block as _, CertifiableAutomaton, Handoff,
-        Heightable, Relay, Reporter, Viewable,
+        Heightable, Relay, Reporter, Reporters, Viewable,
         simplex::{
             self, Plan,
             config::{ForwardPolicy, SkipBudget, SkipPolicy},
@@ -150,6 +150,7 @@ mod tests {
         telemetry::metrics::{
             MetricsExt as _,
             histogram::{Buckets, Timed},
+            metric_sum,
         },
         utils::reschedule,
     };
@@ -1091,6 +1092,16 @@ mod tests {
     #[test_traced("WARN")]
     fn test_standard_restart_during_view_prune<H: TestHarness>(#[case] _harness: PhantomData<H>) {
         harness::restart_during_view_prune::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_restart_replay_keeps_needed_reports<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_replay_keeps_needed_reports::<H>();
     }
 
     #[rstest]
@@ -2237,6 +2248,71 @@ mod tests {
                     .iter()
                     .any(|(_, name)| name.is_none())
             );
+        });
+    }
+
+    /// The view floor compares whole rounds, so it covers every view of an earlier epoch and no
+    /// view of a later one. It does not apply to blocks cached by height.
+    #[test_traced("WARN")]
+    fn test_cache_view_floor_skips_only_views_below_it() {
+        let executor = deterministic::Runner::timed(Duration::from_secs(10));
+        executor.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let mut cache = init_seed_cache(context.child("cache"), "view-floor").await;
+            cache.restore_view_floor(Round::new(Epoch::new(1), View::new(5)));
+            let make_block = |timestamp| {
+                ready(make_raw_block(
+                    Sha256::hash(&[b""]),
+                    Height::new(1),
+                    timestamp,
+                ))
+            };
+
+            // Write every kind of view-indexed entry on both sides of the floor.
+            for (epoch, view, kept) in [(0, 9, false), (1, 4, false), (1, 5, true), (2, 1, true)] {
+                let round = Round::new(Epoch::new(epoch), View::new(view));
+                let verified = make_block(100 * epoch + view);
+                let notarized = make_block(1_000 + 100 * epoch + view);
+                let digest = notarized.digest();
+                let proposal = Proposal::new(round, View::zero(), digest);
+                let notarization =
+                    StandardHarness::make_notarization(proposal.clone(), &schemes, QUORUM);
+                let finalization = StandardHarness::make_finalization(proposal, &schemes, QUORUM);
+                let mut syncs = Vec::new();
+                let mut sync;
+                (cache, sync) = cache
+                    .put_verified(round, verified.digest(), &verified)
+                    .await;
+                syncs.push(sync);
+                (cache, sync) = cache.put_notarized(round, digest, &notarized).await;
+                syncs.push(sync);
+                (cache, sync) = cache.put_notarization(round, digest, &notarization).await;
+                syncs.push(sync);
+                cache = cache.put_finalization(round, digest, &finalization).await;
+                for sync in syncs {
+                    sync.await.expect("cache write must sync");
+                }
+
+                assert_eq!(cache.get_verified(round).await.is_some(), kept);
+                assert_eq!(
+                    cache.find_block_matching(digest, |_| true).await.is_some(),
+                    kept
+                );
+                assert_eq!(cache.get_notarization(round).await.is_some(), kept);
+                assert_eq!(cache.get_finalization_for(digest).await.is_some(), kept);
+            }
+
+            // A block cached by height is stored even in an epoch below the floor.
+            let certified = make_block(10_000);
+            let digest = certified.digest();
+            let (cache, sync) = cache
+                .put_certified(Epoch::zero(), Height::new(1), digest, &certified)
+                .await;
+            sync.expect("a new block must be written")
+                .await
+                .expect("cache write must sync");
+            assert!(cache.find_block_matching(digest, |_| true).await.is_some());
         });
     }
 
@@ -14224,6 +14300,221 @@ mod tests {
     #[test_traced("WARN")]
     fn test_pipelined_handoff_releases_abandoned_build_after_finalization() {
         pipeline_handoff(Pipeline::Abandon);
+    }
+
+    /// Counts the notarizations and finalizations a voter reports.
+    #[derive(Clone, Default)]
+    struct CertificateCounter(Arc<AtomicUsize>);
+
+    impl CertificateCounter {
+        fn count(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Reporter for CertificateCounter {
+        type Activity = Activity<S, D>;
+
+        fn report(&mut self, activity: Self::Activity) -> Feedback {
+            if matches!(
+                activity,
+                Activity::Notarization(_) | Activity::Finalization(_)
+            ) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            Feedback::Ok
+        }
+    }
+
+    /// Finalizes `views` views through a voter that journals `views_per_section` views per
+    /// section, restarts the node and lets it go quiet.
+    ///
+    /// Returns the certificates the voter replayed into marshal and the storage writes and syncs
+    /// of the whole restart.
+    fn quiet_restart_cost(views: u64, views_per_section: NonZeroU64) -> (usize, f64, f64) {
+        const PREFIX: &str = "quiet-restart-cost";
+        let start =
+            async |context: &deterministic::Context, participants: &[PublicKey], schemes: &[S]| {
+                // Marshal keeps ten views in cache sections of ten, far below the voter's width.
+                let (certificates, blocks) =
+                    <harness::Prunable as harness::Stores<StandardHarness>>::open(context, PREFIX)
+                        .await;
+                let marshal = harness::start_actor::<StandardHarness, _, _, _>(
+                    context,
+                    certificates,
+                    blocks,
+                    Config {
+                        epocher: FixedEpocher::new(NZU64!(1024)),
+                        ..test_config(
+                            PREFIX,
+                            ConstantProvider::new(schemes[0].clone()),
+                            NZUsize!(1),
+                        )
+                    },
+                    Application::<B>::default(),
+                    None,
+                )
+                .await;
+
+                // Only the first validator runs consensus. The second supplies certificates to it.
+                let mut oracle = setup_network_with_participants(
+                    context.child("network"),
+                    NZUsize!(1),
+                    participants.to_vec(),
+                    1024 * 1024,
+                )
+                .await;
+                let control = oracle.control(participants[0].clone());
+                let votes = control.register(3, TEST_QUOTA).await.unwrap();
+                let certificates = control.register(4, TEST_QUOTA).await.unwrap();
+                let resolver = control.register(5, TEST_QUOTA).await.unwrap();
+                let (sender, _) = oracle
+                    .control(participants[1].clone())
+                    .register(4, TEST_QUOTA)
+                    .await
+                    .unwrap();
+                setup_network_links(&mut oracle, participants, LINK).await;
+
+                // Timeouts far beyond the test keep the voter quiet once it has replayed its journal.
+                let wrapper = Inline::new(
+                    context.child("wrapper"),
+                    MockVerifyingApp::<B, S>::new(),
+                    marshal.mailbox.clone(),
+                    FixedEpocher::new(NZU64!(1024)),
+                );
+                let counter = CertificateCounter::default();
+                let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+                let engine = simplex::Engine::new(
+                    context.child("simplex"),
+                    simplex::config::Config {
+                        scheme: schemes[0].clone(),
+                        elector: RoundRobin::<Sha256>::default(),
+                        blocker: oracle.control(participants[0].clone()),
+                        automaton: wrapper.clone(),
+                        relay: wrapper.clone(),
+                        reporter: Reporters::from((wrapper, counter.clone())),
+                        strategy: Sequential,
+                        partition: format!("{PREFIX}-voter"),
+                        mailbox_size: NZUsize!(128),
+                        epoch: Epoch::zero(),
+                        floor: simplex::config::Floor::Genesis(genesis.digest()),
+                        views_per_section,
+                        replay_buffer: NZUsize!(1024),
+                        write_buffer: NZUsize!(1024),
+                        page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                        leader_timeout: NZDuration!(Duration::from_secs(3_600)),
+                        certification_timeout: Duration::from_secs(7_200),
+                        timeout_retry: NZDuration!(Duration::from_secs(3_600)),
+                        view_retention: ViewDelta::new(10),
+                        skip: SkipPolicy::Disabled,
+                        fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                        fetch_retry_delay: Duration::from_millis(100),
+                        forward: ForwardPolicy::Disabled,
+                        track_historical_votes: false,
+                    },
+                )
+                .start(votes, certificates, resolver);
+                (marshal, engine, counter, sender)
+            };
+
+        // Finalize one block per view and wait for marshal to process it.
+        let runner = deterministic::Runner::timed(Duration::from_secs(600));
+        let ((participants, schemes), checkpoint) =
+            runner.start_and_recover(async |mut context| {
+                let Fixture {
+                    participants,
+                    schemes,
+                    ..
+                } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let (marshal, _engine, counter, mut sender) =
+                    start(&context, &participants, &schemes).await;
+                let mut parent = StandardHarness::genesis_block(NUM_VALIDATORS as u16).digest();
+                for view in 1..=views {
+                    let round = Round::new(Epoch::zero(), View::new(view));
+                    let block = make_raw_block(parent, Height::new(view), view);
+                    parent = block.digest();
+                    assert!(marshal.mailbox.verified(round, ready(block)).await);
+                    let proposal = Proposal::new(round, View::new(view - 1), parent);
+                    let certificates = [
+                        Certificate::<S, D>::Notarization(StandardHarness::make_notarization(
+                            proposal.clone(),
+                            &schemes,
+                            QUORUM,
+                        )),
+                        Certificate::Finalization(StandardHarness::make_finalization(
+                            proposal, &schemes, QUORUM,
+                        )),
+                    ];
+                    for certificate in certificates {
+                        let reported = counter.count() + 1;
+                        sender.send(
+                            Recipients::One(participants[0].clone()),
+                            certificate.encode(),
+                            true,
+                        );
+                        while counter.count() < reported {
+                            context.sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                    while marshal.mailbox.get_processed().await
+                        != Some(Processed::Block(Height::new(view)))
+                    {
+                        context.sleep(Duration::from_millis(10)).await;
+                    }
+                }
+
+                // Leave no write in flight.
+                context.sleep(Duration::from_secs(1)).await;
+                (participants, schemes)
+            });
+
+        // Restart from that state. No peer sends anything, so only the journal feeds marshal.
+        deterministic::Runner::from(checkpoint).start(async |context| {
+            let (marshal, _engine, counter, _sender) =
+                start(&context, &participants, &schemes).await;
+            context.sleep(Duration::from_secs(5)).await;
+            assert_eq!(
+                marshal.mailbox.get_processed().await,
+                Some(Processed::Block(Height::new(views)))
+            );
+            let metrics = context.encode();
+            (
+                counter.count(),
+                metric_sum(&metrics, "storage_writes_total", &[]),
+                metric_sum(&metrics, "storage_syncs_total", &[]),
+            )
+        })
+    }
+
+    /// A voter replays its whole oldest journal section on restart. When that section is wider
+    /// than the cache's, marshal has already deleted most of the views it covers and must not
+    /// write them again.
+    ///
+    /// ```text
+    /// view             1 ............... 80 ................ 100
+    /// voter journal    [ one section, all reported again       ]
+    /// marshal cache    | deleted        | sections 80, 90, 100 |
+    /// ```
+    #[test_traced("WARN")]
+    fn test_standard_restart_replay_does_not_rewrite_pruned_views() {
+        const VIEWS: u64 = 100;
+        let (narrow_replayed, narrow_writes, narrow_syncs) = quiet_restart_cost(VIEWS, NZU64!(1));
+        let (wide_replayed, wide_writes, wide_syncs) = quiet_restart_cost(VIEWS, NZU64!(1024));
+
+        // The wide journal reports every certificate again, and the narrow one only recent views.
+        assert_eq!(wide_replayed as u64, 2 * VIEWS);
+        assert!(narrow_replayed < wide_replayed / 2);
+
+        // The extra reports cost no storage writes or syncs.
+        assert!(
+            wide_writes <= narrow_writes && wide_syncs <= narrow_syncs,
+            "replaying {wide_replayed} certificates took {wide_writes} writes and {wide_syncs} \
+             syncs, against {narrow_writes} and {narrow_syncs} for {narrow_replayed}"
+        );
     }
 
     /// Builds a configuration that starts from `floor` with every test height in epoch zero.

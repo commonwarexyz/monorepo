@@ -541,6 +541,15 @@ where
             // written before the last shutdown.
             self.cache = self.cache.load_persisted_epochs().await;
 
+            // The voter can report views the cache pruned before the restart. Drop them below the
+            // round where the next witnessed finalization prunes. Every finalization below the
+            // witnessed round names a processed block or its archived successor.
+            self.cache.restore_view_floor(retained_from(
+                &self.epocher,
+                self.floor.witnessed(),
+                self.view_retention,
+            ));
+
             // Dispatch stops at the highest stored finalization. Recover a cached finalization
             // for a block stored above it before the first dispatch.
             self = self.restore_finalization(&mut application).await?;
