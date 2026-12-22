@@ -1,5 +1,4 @@
 use commonware_allocator::mimalloc;
-use commonware_bench::Inputs;
 use commonware_utils::bitmap::roaring::Bitmap;
 use criterion::{BenchmarkGroup, criterion_main, measurement::WallTime};
 use std::hint::black_box;
@@ -18,46 +17,23 @@ mod write;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
 
-// Overlapping ranges with a gap between successive pairs in one 16-bit container.
+// Combines 256 runs in one 16-bit container with overlapping runs, then with 2048 single values.
 fn bench_runs(
     group: &mut BenchmarkGroup<'_, WallTime>,
     op: impl Fn(&Bitmap, &Bitmap, u64) -> Bitmap,
 ) {
-    let counts: &[u64] = match Inputs::current() {
-        Inputs::Smoke => &[1],
-        Inputs::Standard => &[1, 256],
-        Inputs::Full => &[1, 16, 256, 512],
-    };
-    for &runs in counts {
-        let width = 65536 / runs;
-        let mut a = Bitmap::new();
-        let mut b = Bitmap::new();
-        for i in 0..runs {
-            let start = i * width;
-            a.insert_range(start..start + width * 5 / 8);
-            b.insert_range(start + width / 4..start + width * 7 / 8);
-        }
-        for limit in [32, 65536] {
-            group.bench_function(format!("runs={runs} limit={limit} impl=ours"), |bencher| {
-                bencher.iter(|| op(black_box(&a), black_box(&b), limit));
-            });
+    let (mut runs, mut overlapping, mut values) = (Bitmap::new(), Bitmap::new(), Bitmap::new());
+    for start in (0..65536).step_by(256) {
+        runs.insert_range(start..start + 160);
+        overlapping.insert_range(start + 64..start + 224);
+        for value in (start..start + 256).step_by(32) {
+            values.insert(value);
         }
     }
-
-    // A short range near the end of a much longer list of runs.
-    let mut a = Bitmap::new();
-    a.insert_range(64000..64064);
-    let mut b = Bitmap::new();
-    b.insert_range(768..832);
-    for i in 0..2000 {
-        let start = 1024 + 32 * i;
-        b.insert_range(start..start + 12);
-    }
-    for limit in [1, 65536] {
-        group.bench_function(
-            format!("runs=1 other_runs=2001 limit={limit} impl=ours"),
-            |bencher| bencher.iter(|| op(black_box(&a), black_box(&b), limit)),
-        );
+    for (name, other) in [("runs", &overlapping), ("values", &values)] {
+        group.bench_function(format!("runs=256 other={name} impl=ours"), |b| {
+            b.iter(|| op(black_box(&runs), black_box(other), u64::MAX));
+        });
     }
 }
 

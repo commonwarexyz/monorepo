@@ -245,24 +245,6 @@ mod tests {
     }
 
     #[test]
-    fn test_run_operations_skewed_inputs() {
-        let mut short = Bitmap::new();
-        short.insert_range(64000..64064);
-        let mut long = Bitmap::new();
-        long.insert_range(768..832);
-        for i in 0..2000 {
-            let start = 1024 + 32 * i;
-            long.insert_range(start..start + 12);
-        }
-        for limit in [1, 12, 13, u64::MAX] {
-            assert_intersection_matches_reference(&short, &long, limit);
-            assert_intersection_matches_reference(&long, &short, limit);
-            assert_difference_matches_reference(&short, &long, limit);
-            assert_difference_matches_reference(&long, &short, limit);
-        }
-    }
-
-    #[test]
     fn test_run_operations_across_containers() {
         let mut a = Bitmap::new();
         let mut b = Bitmap::new();

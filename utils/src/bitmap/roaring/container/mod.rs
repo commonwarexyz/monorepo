@@ -219,28 +219,74 @@ impl Container {
         if len <= limit {
             return (self.clone(), len);
         }
-        if let Self::Run(runs) = self {
-            // A union with nothing copies whole runs up to the limit.
-            return Self::from_runs(runs.union(&Run::new(), limit));
-        }
 
-        let mut result = Self::new();
-        let mut remaining = limit;
-        for value in self.iter() {
-            if remaining == 0 {
-                break;
-            }
-            result.insert(value);
-            remaining -= 1;
-        }
-        (result, limit - remaining)
+        Self::from_runs(self.runs(), limit)
     }
 
-    /// Keeps even sparse results as runs so that later operations with runs can still merge them.
-    fn from_runs((runs, count): (Run, u64)) -> (Self, u64) {
-        let mut result = Self::Run(runs);
+    /// Returns the values as sorted, disjoint runs. Outside a Run container, each value is its own
+    /// run.
+    fn runs(&self) -> impl Iterator<Item = (u16, u16)> {
+        let (runs, values) = match self {
+            Self::Run(r) => (Some(r.runs()), None),
+            _ => (None, Some(self.iter())),
+        };
+        let values = values.into_iter().flatten().map(|value| (value, value));
+        runs.into_iter().flatten().chain(values)
+    }
+
+    /// Builds a container from the first `limit` values of sorted, disjoint runs. Up to 4096 values
+    /// become an Array.
+    ///
+    /// Returns the container and the number of values in it.
+    fn from_runs(mut runs: impl Iterator<Item = (u16, u16)>, limit: u64) -> (Self, u64) {
+        let mut joined: Vec<(u16, u16)> = Vec::new();
+        let mut remaining = limit;
+        while remaining > 0
+            && let Some((start, end)) = runs.next()
+        {
+            let len = (u64::from(end - start) + 1).min(remaining);
+            let end = start + (len - 1) as u16;
+            remaining -= len;
+            match joined.last_mut() {
+                Some((_, last)) if *last + 1 == start => *last = end,
+                _ => joined.push((start, end)),
+            }
+        }
+
+        let count = limit - remaining;
+        let mut result = if count <= array::MAX_CARDINALITY as u64 {
+            let mut values = Vec::with_capacity(count as usize);
+            for (start, end) in joined {
+                values.extend(start..=end);
+            }
+            Self::Array(Array::from(values))
+        } else {
+            Self::Run(Run { runs: joined })
+        };
         result.normalize_in_memory();
         (result, count)
+    }
+
+    /// Returns the first `limit` values in this container that `keep` selects, given whether each
+    /// container holds them.
+    ///
+    /// Returns the result container and the number of values in it.
+    fn select(&self, other: &Self, limit: u64, keep: impl Fn(bool, bool) -> bool) -> (Self, u64) {
+        // Merging visits each run at most once. Checking values one by one visits all of them or at
+        // least `limit`.
+        let runs = |container: &Self| match container {
+            Self::Run(r) => r.run_count() as u64,
+            _ => container.len() as u64,
+        };
+        let visits = runs(self) + runs(other);
+        if visits < limit && visits < self.len() as u64 {
+            return Self::from_runs(run::merge(self.runs(), other.runs(), keep), limit);
+        }
+
+        let values = self
+            .iter()
+            .filter(|&value| keep(true, other.contains(value)));
+        Self::from_runs(values.map(|value| (value, value)), limit)
     }
 
     /// Computes the union of two containers, returning at most `limit` values.
@@ -266,44 +312,7 @@ impl Container {
             return Self::Bitmap(Box::new(result)).limit(limit);
         }
 
-        if let (Self::Run(a), Self::Run(b)) = (self, other) {
-            return Self::from_runs(a.union(b, limit));
-        }
-
-        let mut result = Self::new();
-        let mut remaining = limit;
-        let mut a_iter = self.iter().peekable();
-        let mut b_iter = other.iter().peekable();
-
-        while remaining > 0 {
-            match (a_iter.peek(), b_iter.peek()) {
-                (Some(&a_value), Some(&b_value)) => {
-                    if a_value < b_value {
-                        result.insert(a_value);
-                        a_iter.next();
-                    } else if b_value < a_value {
-                        result.insert(b_value);
-                        b_iter.next();
-                    } else {
-                        result.insert(a_value);
-                        a_iter.next();
-                        b_iter.next();
-                    }
-                }
-                (Some(&value), None) => {
-                    result.insert(value);
-                    a_iter.next();
-                }
-                (None, Some(&value)) => {
-                    result.insert(value);
-                    b_iter.next();
-                }
-                (None, None) => break,
-            }
-            remaining -= 1;
-        }
-
-        (result, limit - remaining)
+        Self::from_runs(run::merge(self.runs(), other.runs(), |a, b| a || b), limit)
     }
 
     /// Computes the intersection of two containers, returning at most `limit` values.
@@ -327,29 +336,13 @@ impl Container {
             return Self::Bitmap(Box::new(result)).limit(limit);
         }
 
-        if let (Self::Run(a), Self::Run(b)) = (self, other) {
-            return Self::from_runs(a.intersection(b, limit));
-        }
-
         let (smaller, larger) = if self.len() <= other.len() {
             (self, other)
         } else {
             (other, self)
         };
 
-        let mut result = Self::new();
-        let mut remaining = limit;
-        for value in smaller.iter() {
-            if remaining == 0 {
-                break;
-            }
-            if larger.contains(value) {
-                result.insert(value);
-                remaining -= 1;
-            }
-        }
-
-        (result, limit - remaining)
+        smaller.select(larger, limit, |a, b| a && b)
     }
 
     /// Computes the difference `self - other`, returning at most `limit` values.
@@ -373,23 +366,7 @@ impl Container {
             return Self::Bitmap(Box::new(result)).limit(limit);
         }
 
-        if let (Self::Run(a), Self::Run(b)) = (self, other) {
-            return Self::from_runs(a.difference(b, limit));
-        }
-
-        let mut result = Self::new();
-        let mut remaining = limit;
-        for value in self.iter() {
-            if remaining == 0 {
-                break;
-            }
-            if !other.contains(value) {
-                result.insert(value);
-                remaining -= 1;
-            }
-        }
-
-        (result, limit - remaining)
+        self.select(other, limit, |a, b| a && !b)
     }
 
     /// Returns `true` if every value in this container is present in `other`.
@@ -435,11 +412,7 @@ impl Container {
     /// Converts a Bitmap container to an Array container.
     fn convert_bitmap_to_array(&mut self) {
         if let Self::Bitmap(b) = self {
-            // Use the cached cardinality. The iterator's size hint recounts the bits.
-            let mut values = Vec::with_capacity(b.len() as usize);
-            for value in b.iter() {
-                values.push(value);
-            }
+            let values: Vec<u16> = b.iter().collect();
             *self = Self::Array(Array::from(values));
         }
     }
@@ -499,7 +472,7 @@ impl Container {
     /// Applies in-memory representation normalization with hysteresis.
     fn normalize_in_memory(&mut self) {
         if self.is_empty() {
-            *self = Self::Array(Array::new());
+            *self = Self::new();
             return;
         }
 
@@ -1144,30 +1117,36 @@ mod tests {
     }
 
     #[test]
-    fn test_run_operations_all_small_sets() {
-        // Exhaust all boundary orderings, including ties and an inclusive end of u16::MAX.
+    fn test_set_operations_all_small_sets() {
+        // Cover every ordering of run boundaries, including a run that ends at u16::MAX.
         let values = |mask: u16| {
             (0..5)
                 .filter(move |bit| mask & (1 << bit) != 0)
                 .map(|bit| u16::MAX - 4 + bit)
         };
-        let runs = |mask| Container::Run(Run::from(&Array::from(values(mask).collect())));
-        for a in 0..32 {
-            for b in 0..32 {
-                let (left, right) = (runs(a), runs(b));
+        let containers = |mask| {
+            let array = Array::from(values(mask).collect());
+            [
+                Container::Run(Run::from(&array)),
+                Container::Bitmap(Box::new(Bitmap::from(&array))),
+                Container::Array(array),
+            ]
+        };
+        let sets: Vec<_> = (0..32).map(containers).collect();
+        for (a, b) in (0..32).flat_map(|a| (0..32).map(move |b| (a, b))) {
+            for (left, right) in sets[a as usize]
+                .iter()
+                .flat_map(|left| sets[b as usize].iter().map(move |right| (left, right)))
+            {
                 for limit in 0..=5 {
                     for ((result, count), mask) in [
-                        (left.union(&right, limit), a | b),
-                        (left.intersection(&right, limit), a & b),
-                        (left.difference(&right, limit), a & !b),
+                        (left.union(right, limit), a | b),
+                        (left.intersection(right, limit), a & b),
+                        (left.difference(right, limit), a & !b),
                         (left.limit(limit), a),
                     ] {
-                        let expected = Container::Array(Array::from(
-                            values(mask).take(limit as usize).collect(),
-                        ));
-                        assert_eq!(count, u64::from(expected.len()));
-                        assert_eq!(result, expected);
-                        assert_eq!(result.encode(), expected.encode());
+                        assert!(result.iter().eq(values(mask).take(limit as usize)));
+                        assert_eq!(count, u64::from(result.len()));
                     }
                 }
             }
@@ -1175,25 +1154,25 @@ mod tests {
     }
 
     #[test]
-    fn test_limit_keeps_runs() {
-        let runs = Run::from_runs_checked(vec![(0, 9), (20, 29)]).unwrap();
-        let (result, count) = Container::Run(runs).limit(15);
-        assert_eq!(count, 15);
-        assert!(matches!(result, Container::Run(r) if r.runs().eq([(0, 9), (20, 24)])));
-    }
+    fn test_set_operations_choose_result_kind() {
+        let runs = |count: u16, offset, len| {
+            let runs = (0..count).map(|i| (16 * i + offset, 16 * i + offset + len - 1));
+            Container::Run(Run {
+                runs: runs.collect(),
+            })
+        };
+        let (result, count) = runs(1024, 0, 4).union(&runs(1024, 2, 2), u64::MAX);
+        assert_eq!(count, 4096);
+        assert!(matches!(result, Container::Array(_)));
 
-    #[test]
-    fn test_run_union_normalizes_many_output_runs() {
-        let mut left = Run::new();
-        let mut right = Run::new();
-        for i in 0..1500 {
-            left.insert_range(8 * i..8 * i + 2);
-            right.insert_range(8 * i + 4..8 * i + 6);
-        }
-        let (result, count) = Container::Run(left).union(&Container::Run(right), u64::MAX);
-        assert_eq!(count, 6000);
+        let (result, count) = runs(1024, 0, 4).union(&runs(1024, 2, 3), u64::MAX);
+        assert_eq!(count, 5120);
+        assert!(matches!(result, Container::Run(r) if r.run_count() == 1024));
+
+        let (result, count) = runs(2000, 0, 4).union(&runs(2000, 8, 4), u64::MAX);
+        assert_eq!(count, 16000);
         assert!(matches!(result, Container::Bitmap(_)));
-        assert!(result.iter().eq((0..12000).filter(|v| v % 4 < 2)));
+        assert!(result.iter().eq((0..32000).filter(|v| v % 8 < 4)));
     }
 
     #[test]
