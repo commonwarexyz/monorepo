@@ -70,6 +70,12 @@ commonware_macros::stability_scope!(BETA {
     /// and the SAKE and CUPS versions to run with it.
     pub type SakeCupsSuite = cups::Suite<sake::Suite>;
 
+    impl AsRef<sake::Suite> for SakeCupsSuite {
+        fn as_ref(&self) -> &sake::Suite {
+            self.handshake()
+        }
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     impl SakeCupsSuite {
         /// Builds the suite of a [SakeCups::keyed] entry without a local signer.

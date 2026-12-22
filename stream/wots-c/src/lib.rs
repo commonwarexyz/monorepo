@@ -7,43 +7,44 @@
 //! The default `WotsCBlake3W256Balanced` adds 288 signature bytes per record.
 //! `WotsCBlake3W16` uses smaller key tables.
 //!
-//! # Online upgrades
+//! # Upgrading from CUPS
 //!
-//! A [Registry](commonware_stream::signed::Registry) keeps one SAKE identity
-//! and one listener while peer sets change their keys and record protocol.
-//! Use a distinct scheme byte for each named entry. SAKE hashes both identity
-//! keys and the handshake transcript with the entry's selected hasher.
+//! [Chains] plugs into [SakeSigned](commonware_stream::signed::SakeSigned), which also serves
+//! every [SakeCups](commonware_stream::SakeCups) entry. Register a key for [Chains] on the
+//! node's identity, add an entry and track a peer set under it. The node keeps its name and
+//! listener.
 //!
 //! ```text
 //!   first frame                                  handshake      records
-//!   name                                         SAKE V0/V1     CUPS
-//!   name | scheme | dialer hash | listener hash  SAKE V2        CUPS
-//!   name | scheme | dialer hash | listener hash  SAKE V2        WOTS+C
+//!   name                                         SAKE V0/V1     CUPS or WOTS+C
+//!   name | scheme | dialer hash | listener hash  SAKE V2        CUPS or WOTS+C
 //! ```
 //!
-//! The standalone [WotsC] stream uses SAKE V1 with each identity key as its name.
-//! In `WotsC<S, V, H>`, `H` selects the transcript hasher independently of the
-//! WOTS+C variant `V`. Both peers must agree on the variant and hasher.
-//!
-//! # Examples
-//!
-//! A node can keep BLAKE3 for its WOTS+C chains and use SHA3-256 for SAKE.
+//! Each entry selects its own identity key type and transcript hasher. Neither depends on
+//! the WOTS+C variant or on any other entry. This node moves from Ed25519 and CUPS to
+//! SLH-DSA and WOTS+C.
 //!
 //! ```
-//! use commonware_cryptography::{Blake3, ChaCha20Poly1305, Sha3_256, ed25519};
+//! use commonware_cryptography::{
+//!     Blake3, ChaCha20Poly1305, Sha3_256, Signer as _, ed25519, handshake::sake::signing::Signing,
+//! };
 //! use commonware_cryptography_slh_dsa::{PrivateKey, PublicKey, SlhDsaSha2_128f};
-//! use commonware_stream::{cups, sake, signed::Registry};
+//! use commonware_stream::{cups, sake::{self, Identity, Sake}, signed::SakeSigned};
 //! use commonware_stream_wots_c::Chains;
+//! use std::time::Duration;
 //!
-//! type Network = Registry<ed25519::PublicKey, ChaCha20Poly1305, Chains,
-//!                         PublicKey<SlhDsaSha2_128f>, Sha3_256>;
+//! fn configure(old: ed25519::PrivateKey, new: PrivateKey<SlhDsaSha2_128f>) {
+//!     let identity = Identity::new(old.public_key())
+//!         .with::<Blake3>(old, sake::X25519)
+//!         .with::<Sha3_256>(new, Signing::<Chains>::default());
+//!     let sake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
+//!     let upgrader = SakeSigned::<_, ChaCha20Poly1305, Chains>::new(sake);
 //!
-//! fn configure(sake: sake::Sake<ed25519::PublicKey>, signer: PrivateKey<SlhDsaSha2_128f>) {
-//!     let registry = Network::new(sake, 3, signer);
-//!     let _classical = registry.keyed::<ed25519::PublicKey, _, Blake3>(
+//!     // Track one peer set under each entry.
+//!     let before = upgrader.keyed::<ed25519::PublicKey, _, Blake3>(
 //!         sake::X25519, sake::KeyedVersion::V0, cups::Version::V0,
 //!     );
-//!     let _signed = registry.signed();
+//!     let after = upgrader.signed_named::<PublicKey<SlhDsaSha2_128f>, Sha3_256>(1);
 //! }
 //! ```
 //!
@@ -148,8 +149,7 @@ commonware_macros::stability_scope!(ALPHA {
     mod conformance;
     mod protocol;
     #[cfg(test)]
-    mod registry;
+    mod upgrade;
 
-    pub use commonware_stream::signed::Config;
-    pub use protocol::{ChainKey, Chains, Error, Receiver, Sender, WotsC};
+    pub use protocol::{ChainKey, Chains, Error, Receiver, Sender};
 });

@@ -2,12 +2,13 @@
 
 use super::{
     channels::{self, Channels},
-    data::{Data, EncodedData},
+    data::{Data, EncodedData, MAX_PAYLOAD_OVERHEAD},
     relay::{self, Receivers},
     throttle::Throttle,
 };
 use crate::Channel;
 use commonware_actor::mailbox;
+use commonware_codec::varint::MAX_U32_VARINT_SIZE;
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, Error as RuntimeError, Handle, IoBufs, Network, RateLimiter, Spawner, Supervisor,
@@ -15,7 +16,7 @@ use commonware_runtime::{
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::Sender as StreamSender;
-use commonware_utils::{Array, channel::oneshot};
+use commonware_utils::{Array, Widen, channel::oneshot};
 use std::{collections::BTreeMap, future::Future, hash::Hash, net::SocketAddr};
 use thiserror::Error;
 use tracing::debug;
@@ -105,11 +106,16 @@ pub(crate) struct Outbox<N: Array, T: Control> {
     sent: BTreeMap<Channel, Counter>,
     pending: Vec<Frame>,
     size: usize,
+
+    /// Bytes of one application message at the limit. The stream's own limit can be larger,
+    /// because it also fits gossip that depends on local settings.
+    max_batch_bytes: usize,
 }
 
 impl<N: Array, T: Control> Outbox<N, T> {
     /// Creates an outbox that batches at most `size` payloads, with a send counter for each of
-    /// `channels`.
+    /// `channels`. `max_message_size` is the application payload limit that peers share.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new<L: Label<N>>(
         peer: N,
         kill: oneshot::Receiver<()>,
@@ -118,6 +124,7 @@ impl<N: Array, T: Control> Outbox<N, T> {
         channels: impl Iterator<Item = Channel>,
         sent: &CounterFamily<L>,
         size: usize,
+        max_message_size: usize,
     ) -> Self {
         let sent = channels
             .map(|channel| (channel, sent.get_or_create_owned(&L::data(&peer, channel))))
@@ -131,6 +138,8 @@ impl<N: Array, T: Control> Outbox<N, T> {
             sent,
             pending: Vec::with_capacity(size),
             size,
+            max_batch_bytes: max_message_size
+                .saturating_add(Widen::<usize>::widen(MAX_PAYLOAD_OVERHEAD)),
         }
     }
 
@@ -203,8 +212,12 @@ impl<N: Array, T: Control> Outbox<N, T> {
                 };
                 counter.inc();
             }
-            let batch = self.pending.drain(..).map(|frame| frame.payload);
-            sender.send_many(batch).await
+            while !self.pending.is_empty() {
+                let count = next_batch(&self.pending, self.max_batch_bytes);
+                let batch = self.pending.drain(..count).map(|frame| frame.payload);
+                sender.send_many(batch).await?;
+            }
+            Ok(())
         };
 
         // Poll termination first on every wake, leaving gossip in its mailbox.
@@ -213,6 +226,20 @@ impl<N: Array, T: Control> Outbox<N, T> {
             result = send => result.map_err(map_send),
         }
     }
+}
+
+/// Returns how many leading `frames` to pass to the stream together.
+///
+/// A stream may pack a batch into one record, with a length before each message. The peer must
+/// accept that record, so together the frames and lengths take at most `max_bytes`. A larger
+/// frame goes alone.
+fn next_batch(frames: &[Frame], max_bytes: usize) -> usize {
+    let mut bytes = 0usize;
+    let fits = frames.iter().take_while(|frame| {
+        bytes = bytes.saturating_add(frame.payload.len() + MAX_U32_VARINT_SIZE);
+        bytes <= max_bytes
+    });
+    fits.count().max(1)
 }
 
 /// Inbound rate limiters, application senders and the invalid counter for one connection.
@@ -301,5 +328,34 @@ pub(crate) async fn wait<E: Send + 'static>(
         },
         send_result = &mut send => send_result,
         receive_result = &mut receive => receive_result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_fit_one_message_at_the_limit() {
+        let frames = |sizes: &[usize]| -> Vec<_> {
+            sizes
+                .iter()
+                .map(|size| Frame {
+                    payload: IoBufs::from(vec![0; *size]),
+                    sent: Sent::Data(0),
+                })
+                .collect()
+        };
+
+        // Each frame also takes a length of up to 5 bytes.
+        for (sizes, expected) in [
+            (&[45, 45, 1][..], 2),
+            (&[45, 46], 1),
+            (&[5; 12], 10),
+            (&[1_000, 1], 1),
+            (&[1, 1_000], 1),
+        ] {
+            assert_eq!(next_batch(&frames(sizes), 100), expected);
+        }
     }
 }

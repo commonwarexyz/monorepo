@@ -51,8 +51,8 @@ pub type SlhPrivateKey = slh_dsa::PrivateKey<SlhDsaSha2_128f>;
 /// Credentials one peer set assigns to a node.
 pub type Suite = signed::Suite;
 
-/// One registry for all six eras of the network.
-pub type Handshake = signed::Registry<PublicKey, ChaCha20Poly1305, Chains, SlhPublicKey, Blake3>;
+/// Transport that serves the entries of all six eras.
+pub type Handshake = signed::SakeSigned<PublicKey, ChaCha20Poly1305, Chains>;
 
 /// SAKE V2 scheme byte of the ML-DSA-65 and ML-KEM-768 entry.
 const ML_DSA_SCHEME: u8 = 0;
@@ -145,11 +145,9 @@ impl Keys {
             .with::<Sha3_256>(self.ml_dsa.clone(), KEM)
             .with::<Sha3_256>(self.fn_dsa.clone(), KEM)
             .with::<Sha3_256>(self.rekeyed.clone(), KEM)
-            .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024);
-        let sake = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
-
-        // The SLH-DSA key signs the SAKE exchange of fresh WOTS+C chain keys.
-        Handshake::new(sake, WOTS_C_SCHEME, self.slh_dsa.clone())
+            .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024)
+            .with::<Blake3>(self.slh_dsa.clone(), Signing::<Chains>::default());
+        Handshake::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
     }
 }
 
@@ -210,7 +208,7 @@ impl Entries {
             ml_dsa: handshake.named(KEM, ML_DSA_SCHEME, cups::Version::V1),
             fn_dsa: handshake.named(KEM, FN_DSA_SCHEME, cups::Version::V1),
             ml_kem_1024: handshake.named(MlKem1024, ML_KEM_1024_SCHEME, cups::Version::V1),
-            wots_c: handshake.signed(),
+            wots_c: handshake.signed_named(WOTS_C_SCHEME),
         }
     }
 
