@@ -479,13 +479,21 @@ commonware_macros::stability_scope!(ALPHA {
 
     /// Incremental BLAKE3 hasher supporting standard, keyed, and derive-key modes as well as
     /// extendable output (XOF).
-    #[derive(Clone, Zeroize)]
+    #[derive(Clone)]
     pub struct Hasher {
         chunk_state: ChunkState,
         key: [u32; 8],
         cv_stack: [[u8; 32]; MAX_STACK_DEPTH],
         cv_stack_len: u8,
         initial_chunk_counter: u64,
+    }
+
+    impl Zeroize for Hasher {
+        fn zeroize(&mut self) {
+            // Overwrite the whole value with an empty unkeyed hasher. This avoids a byte loop.
+            *self = const { Self::new() };
+            zeroize::optimization_barrier(self);
+        }
     }
 
     impl fmt::Debug for Hasher {

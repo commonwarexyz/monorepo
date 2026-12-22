@@ -25,7 +25,11 @@ impl SecretHasher for Keccak256 {
 
 impl transcript::Hasher for Keccak256 {
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
-        Self(crate::sha3_256::derive(tag, parent))
+        Self(crate::sha3_256::derive(tag, parent, &[]))
+    }
+
+    fn fork(tag: u8, parent: &[u8; 32], label: [&[u8]; 2]) -> Self {
+        Self(crate::sha3_256::derive(tag, parent, &label))
     }
 
     fn noise(

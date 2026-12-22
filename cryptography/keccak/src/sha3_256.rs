@@ -84,8 +84,8 @@ impl Hasher {
     }
 }
 
-/// Starts the state that [commonware_cryptography::transcript::Hasher::derive] returns.
-pub(super) fn derive(tag: u8, parent: &[u8; 32]) -> Hasher {
+/// Starts a transcript state from the tag, parent summary and first packet.
+pub(super) fn derive(tag: u8, parent: &[u8; 32], packet: &[&[u8]]) -> Hasher {
     // Absorb both fields in one update.
     let mut input = [tag; 33];
     input[1..].copy_from_slice(parent);
@@ -93,6 +93,9 @@ pub(super) fn derive(tag: u8, parent: &[u8; 32]) -> Hasher {
     hasher.update(&input);
     input = [0; 33];
     zeroize::optimization_barrier(&input);
+    for part in packet {
+        hasher.update(part);
+    }
 
     // The clone becomes the return value and the original is wiped on drop. A move would skip that.
     hasher.clone()

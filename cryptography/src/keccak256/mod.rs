@@ -31,7 +31,8 @@ const DIGEST_LENGTH: usize = 32;
 ///
 /// This type does not yet meet the wiping requirements of [crate::SecretHasher] and
 /// [crate::transcript::Hasher]. The underlying implementation copies the last input block to pad
-/// it, and leaves the copies in memory after a snapshot or after deriving noise.
+/// it, and leaves the copies in memory after a snapshot or after deriving noise. Starting a forked
+/// or resumed transcript leaves a copy of the derived state, which holds the parent summary.
 /// `commonware_cryptography_keccak::Keccak256` computes the same digests and wipes these buffers.
 #[derive(Clone, Debug, Default)]
 pub struct Keccak256(pub(super) CoreKeccak256);

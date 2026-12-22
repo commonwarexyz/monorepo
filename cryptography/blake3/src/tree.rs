@@ -185,7 +185,7 @@ pub(crate) fn parent_cv(
 }
 
 /// Incremental state for a single 1024-byte chunk.
-#[derive(Clone, Zeroize)]
+#[derive(Clone)]
 pub(crate) struct ChunkState {
     pub cv: [u32; 8],
     pub chunk_counter: u64,

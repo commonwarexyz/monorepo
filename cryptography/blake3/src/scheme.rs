@@ -70,6 +70,13 @@ impl transcript::Hasher for Blake3 {
         }
     }
 
+    fn fork(tag: u8, parent: &[u8; 32], [label, length]: [&[u8]; 2]) -> Self {
+        // The clone becomes the return value and the guard wipes the original.
+        let state = WipeOnDrop(&mut Self::derive(tag, parent));
+        state.0.update(label).update(length);
+        state.0.clone()
+    }
+
     fn noise(
         tag: u8,
         parent: &[u8; 32],

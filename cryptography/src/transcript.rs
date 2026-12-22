@@ -31,7 +31,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 ///
 /// Clones start with the same state. Updating or clearing one must leave the other unchanged.
 ///
-/// Implementations must wipe temporary hashers after deriving noise.
+/// Implementations must wipe every copy of a derived state except the one they return, including
+/// the hashers and readers behind [Self::noise]. The provided [Self::derive] and [Self::fork]
+/// return a local without wiping it, so a hasher that meets this contract overrides both.
 pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     /// Start a derived state bound to the operation tag and parent summary.
     ///
@@ -40,6 +42,17 @@ pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         let mut hasher = Self::default();
         hasher.update(&[tag]).update(parent);
+        hasher
+    }
+
+    /// Start a derived state that has absorbed its first packet. The label slices hold the
+    /// payload and its encoded length, in that order.
+    ///
+    /// The result must equal [Self::derive] followed by an update with each label slice. An
+    /// override that holds secrets must leave no copy of the state other than the returned one.
+    fn fork(tag: u8, parent: &[u8; 32], [label, length]: [&[u8]; 2]) -> Self {
+        let mut hasher = Self::derive(tag, parent);
+        hasher.update(label).update(length);
         hasher
     }
 
@@ -250,13 +263,8 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(summary, resumed.summarize());
     /// ```
     pub fn resume(summary: Summary, version: Version) -> Self {
-        Self::derive(StartTag::Resume, &summary, version)
-    }
-
-    /// Start at a packet boundary. The tag distinguishes resuming from forking the same summary.
-    fn derive(tag: StartTag, summary: &Summary, version: Version) -> Self {
         Self {
-            hasher: H::derive(tag as u8, &summary.hash),
+            hasher: H::derive(StartTag::Resume as u8, &summary.hash),
             pending: 0,
             version,
         }
@@ -323,11 +331,15 @@ impl<H: Hasher> Transcript<H> {
         self
     }
 
-    /// Wipe the parent summary before the fork absorbs its label.
+    /// Build the fork directly in the return value. Inlined next to the guard on `parent`, the
+    /// state would be built in a temporary and copied out.
     #[inline(never)]
-    fn start_fork(&self) -> Self {
-        let parent = WipeOnDrop(&mut self.summarize());
-        Self::derive(StartTag::Fork, parent.0, self.version)
+    fn start_fork(parent: &Summary, label: [&[u8]; 2], version: Version) -> Self {
+        Self {
+            hasher: H::fork(StartTag::Fork as u8, &parent.hash, label),
+            pending: 0,
+            version,
+        }
     }
 
     /// Start a branch from the current summary and commit `label` as its first packet.
@@ -340,9 +352,14 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
     pub fn fork(&self, label: &'static [u8]) -> Self {
-        let mut out = self.start_fork();
-        out.commit(label);
-        out
+        let mut buf = [0; MAX_U64_VARINT_SIZE];
+        let length = self
+            .version
+            .encode_length(Widen::widen(label.len()), &mut buf);
+
+        // The summary can be key material. Wipe it even if the provider panics.
+        let parent = WipeOnDrop(&mut self.summarize());
+        Self::start_fork(parent.0, [label, length], self.version)
     }
 
     /// Derive a deterministic byte stream from the current history and label.
