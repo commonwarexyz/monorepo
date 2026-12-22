@@ -215,16 +215,13 @@
 //!
 //! A pool worker looks at the global queue first at most every
 //! [`Config::with_global_queue_interval`] picks, and about every
-//! [`GLOBAL_CHECK`] of polling when its polls are long. Such a forced look,
-//! when a measured rate of long polls has brought it forward, takes only one
-//! runnable if the worker has peers, its run queue holds at most one runnable,
-//! and its last take moved a share. On other picks it tries the global queue if
-//! its run queue is empty and the global mirror is nonzero. Taking a share
-//! returns one runnable to poll next and queues the rest in the run queue, no
-//! more than it has room for and no more than would fill it to half. A pool
-//! worker that finds both queues empty after a service pass tries to steal
-//! before parking, or relies on workers already holding search counts when the
-//! search cap refuses it.
+//! [`GLOBAL_CHECK`] of polling when its polls are long. On other picks it
+//! tries the global queue if its run queue is empty and the global mirror is
+//! nonzero. Taking a share returns one runnable to poll next and queues the
+//! rest in the run queue, no more than it has room for and no more than would
+//! fill it to half. A pool worker that finds both queues empty after a service
+//! pass tries to steal before parking, or relies on workers already holding
+//! search counts when the search cap refuses it.
 //!
 //! [`GLOBAL_CHECK`]: super::sched::pool::GLOBAL_CHECK
 //!

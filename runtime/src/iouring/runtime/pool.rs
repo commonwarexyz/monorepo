@@ -186,12 +186,9 @@ impl Worker {
     /// pool's global queue on a forced pick, at most
     /// [`super::Config::with_global_queue_interval`] calls apart (see
     /// [`Shift`]), otherwise the oldest runnable in this worker's run queue,
-    /// otherwise a share of the global queue. A forced pick that a measured
-    /// rate of long polls has brought forward takes only one runnable instead
-    /// if this worker has peers, its run queue holds at most one runnable, and
-    /// its last take moved a share. An empty global take falls back to the run
-    /// queue. `shift` must be this pool worker's, and the caller must hold no
-    /// Local borrow.
+    /// otherwise a share of the global queue. An empty global take falls back
+    /// to the run queue. `shift` must be this pool worker's, and the caller
+    /// must hold no Local borrow.
     // The drive loop is instantiated in the caller's crate, so the common case
     // is inlined there and the global queue sits behind a call.
     #[inline]
@@ -200,18 +197,17 @@ impl Worker {
         match shift.step(|| self.local.borrow_mut().ready_mut().pop()) {
             Pick::Ready(runnable) => Some(runnable),
             Pick::Empty => None,
-            Pick::Global { paced } => Self::take_global(&self.local, shift, paced),
+            Pick::Global => Self::take_global(&self.local, shift),
         }
     }
 
-    /// Take from the global queue through `shift` for a pick that is `paced` or
-    /// not: a share, or only one runnable as [`Shift::take_global`] describes,
-    /// falling back to the run queue, with Local borrowed only inside. `local`
-    /// must be an unborrowed pool worker of `shift`'s pool.
+    /// Take a share of the global queue through `shift`, falling back to the
+    /// run queue, with Local borrowed only inside. `local` must be an
+    /// unborrowed pool worker of `shift`'s pool.
     #[inline(never)]
     #[must_use]
-    fn take_global(local: &RefCell<Local>, shift: &mut Shift<'_>, paced: bool) -> Option<Runnable> {
-        shift.take_global(local.borrow_mut().ready_mut(), paced)
+    fn take_global(local: &RefCell<Local>, shift: &Shift<'_>) -> Option<Runnable> {
+        shift.take_global(local.borrow_mut().ready_mut())
     }
 
     /// Try to steal from the other run queues, then publish this worker idle
@@ -1464,11 +1460,10 @@ mod tests {
     }
 
     /// A stream of foreign wakes reaches workers that each poll one
-    /// long-running requeuer. A paced take behind a lone runnable moves only
-    /// the runnable it polls next, but the take after it moves a share, so a
-    /// burst drains in a few of the requeuers' polls rather than one wake per
-    /// forced look: the k-th wake waits a bounded number of polls longer than
-    /// the first wake its worker runs, not about k.
+    /// long-running requeuer. A paced take moves a share, so a burst drains in
+    /// a few of the requeuers' polls rather than one wake per forced look: the
+    /// k-th wake waits a bounded number of polls longer than the first wake its
+    /// worker runs, not about k.
     ///
     /// Each wake's wait counts the polls of the requeuer on the worker that
     /// runs it, from just before its own send. A host that preempts a worker or
