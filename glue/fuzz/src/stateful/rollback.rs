@@ -632,6 +632,7 @@ fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
         .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
     // `L`'s engine may crash, so its syncs wait and the crash can land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    let _sizes = super::sizes::arm(&input.raw_bytes);
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config)
             .start(|context| run::<B>(context, input, plan, pipeline, mode, window, trace))

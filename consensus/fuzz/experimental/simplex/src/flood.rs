@@ -814,6 +814,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
         .with_timeout(Some(counted_deadline(input.required_containers)));
     let required = input.required_containers;
     let bursts = input.bursts;
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
     deterministic::Runner::new(cfg).start(move |mut context| async move {
         let started = context.current();
         let config = base.configuration;

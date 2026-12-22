@@ -32,13 +32,13 @@ use super::{
     trace_oracle, yielding_sync,
 };
 use commonware_consensus::types::View;
-use commonware_glue::stateful::db::SyncEngineConfig;
+use commonware_glue::stateful::{PruneConfig, db::SyncEngineConfig};
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, Runner as _, deterministic, telemetry::traces::collector::TraceStorage,
 };
 use commonware_utils::FuzzRng;
-use std::time::Duration;
+use std::{num::NonZeroU64, time::Duration};
 
 /// Label this driver reports under.
 const TARGET: &str = "glue-stateful-state-sync";
@@ -88,10 +88,37 @@ fn execute_with_pipeline(input: StatefulStateSyncFuzzInput, pipeline: PipelineCo
     // Restarts may interrupt the joiner, so every sync waits and a crash can
     // land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    let _sizes = super::sizes::arm(&entropy);
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config)
             .start(|context| run(context, input, entropy, pipeline, mode, window, trace))
     })
+}
+
+/// The serving nodes' and the joiner's configurations. Both sync with batches
+/// of `sync_batch`, unless the run's size plan takes a small fetch batch or
+/// applies one operation at a time; only the joiner requests peer state sync.
+fn node_configs<EC: Clone>(
+    elector: EC,
+    prune: Option<PruneConfig>,
+    pipeline: PipelineConfig,
+    sync_batch: NonZeroU64,
+) -> (NodeConfig<EC>, NodeConfig<EC>) {
+    let sync = super::sizes::sync_config(SyncEngineConfig {
+        fetch_batch_size: sync_batch,
+        apply_batch_size: sync_batch,
+        ..SYNC_CONFIG
+    });
+    let serving = NodeConfig {
+        sync,
+        ..NodeConfig::new(elector.clone(), prune, pipeline)
+    };
+    let joining = NodeConfig {
+        sync,
+        state_sync: true,
+        ..NodeConfig::new(elector, prune, pipeline)
+    };
+    (serving, joining)
 }
 
 async fn run(
@@ -106,20 +133,7 @@ async fn run(
     let cluster = runner::setup::<Any, Standard>(&mut context).await;
     let elector = round_robin(input.term_length, pipeline.optimistic_views);
     let prune = input.prune.map(PruneControls::config);
-    let sync = SyncEngineConfig {
-        fetch_batch_size: input.sync_batch,
-        apply_batch_size: input.sync_batch,
-        ..SYNC_CONFIG
-    };
-    let serving = NodeConfig {
-        sync,
-        ..NodeConfig::new(elector.clone(), prune, pipeline)
-    };
-    let joining = NodeConfig {
-        sync,
-        state_sync: true,
-        ..NodeConfig::new(elector, prune, pipeline)
-    };
+    let (serving, joining) = node_configs(elector, prune, pipeline, input.sync_batch);
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
         .map(|_| EngineObservations::new())
@@ -404,6 +418,44 @@ mod tests {
                 JOINER_STAGE_FALLBACK
             );
         });
+    }
+
+    /// The joiner, the only node that requests peer state sync, and the
+    /// serving nodes take the size plan's sync batches over the input's, and
+    /// keep the input's when the plan keeps the defaults.
+    #[test]
+    fn the_size_plan_sizes_the_joiner_sync() {
+        let input = input(3, 4, 16, 0, None, 0);
+        let pipeline = input.pipeline();
+        let configs = || {
+            node_configs(
+                round_robin(input.term_length, pipeline.optimistic_views),
+                None,
+                pipeline,
+                input.sync_batch,
+            )
+        };
+        let (serving, joining) = configs();
+        assert!(joining.state_sync && !serving.state_sync);
+        for sync in [serving.sync, joining.sync] {
+            assert_eq!(sync.fetch_batch_size, NZU64!(16));
+            assert_eq!(sync.apply_batch_size, NZU64!(16));
+        }
+        let _sizes = super::super::sizes::force(super::super::sizes::Sizes::SMALLEST);
+        let (serving, joining) = configs();
+        assert!(joining.state_sync);
+        for sync in [serving.sync, joining.sync] {
+            assert_eq!(sync.fetch_batch_size, NZU64!(1));
+            assert_eq!(sync.apply_batch_size, NZU64!(1));
+        }
+    }
+
+    /// The joiner syncs and hands off under the smallest sizes, batches of one
+    /// included (no-panic smoke).
+    #[test]
+    fn the_smallest_sizes_smoke() {
+        let _sizes = super::super::sizes::force(super::super::sizes::Sizes::SMALLEST);
+        let _ = run_stateful_state_sync(input(3, 4, 16, 0, None, 0));
     }
 
     /// Serving nodes that prune still let the joiner sync when they retain

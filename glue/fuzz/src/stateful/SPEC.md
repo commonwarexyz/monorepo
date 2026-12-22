@@ -167,9 +167,9 @@ produces, and on whether a block verifies.
   `TargetPolicy::AdvanceGlobalMax`, and a separate timer-derived recovery window):
   - `restarts`, `restarts_db`, and `state_sync` assert I16 over all four nodes whenever
     `prune == None` and no clogs or slow links are armed; pruned runs (`prune == Some(_)`) remain
-    safety-only because `PruneControls` retains only `MAX_PENDING_ACKS + 1 + retained_marshal_blocks`
-    (3 to 9 blocks), which can legally strand a restarted or late-joining node behind the prune
-    boundary.
+    safety-only because `PruneControls` retains only `W + 1 + retained_marshal_blocks`, where `W`
+    is the run's acknowledgement window (2, or 1 or 4 under a size plan; `sizes.rs`), so 2 to 11
+    blocks, which can legally strand a restarted or late-joining node behind the prune boundary.
   - `rollback_db` asserts I16 on every run: over all four nodes when `prune == None` or `L` does
     not crash, and over the surviving 3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)` and
     `L` crashes (since `L` can legally fall behind the marshal prune boundary while down, whereas
@@ -331,7 +331,8 @@ produces, and on whether a block verifies.
   discover its floor through the real `Probe` from the serving nodes, sync its database set
   through the real p2p sync source from their resolvers, and hand off to marshal-driven processing
   through the real Stateful actor. Every node serves floors and sync operations. The input MUST
-  control the sync batch size, an optional crash of the joiner at a chosen stage of its sync and
+  control the sync batch size (the run's size plan, `sizes.rs`, may take a fetch batch of 1 or 2
+  and an apply batch of 1 instead), an optional crash of the joiner at a chosen stage of its sync and
   handoff, the general restart schedule over every node, and pruning per R24. A restarted joiner
   MUST request state sync again and leave the startup plan to decide: an interrupted sync resumes
   from its persisted floor or a newer discovered one, and a completed sync is never repeated.
@@ -935,7 +936,7 @@ state-sync targets.
   flight, not durable; genesis (height 0) is acknowledged through redelivery without being applied.
   `marshal_durable` is the higher of the previous start's recovered marshal processed height and,
   when the previous incarnation did not sync and was delivered strictly more than
-  `W = MAX_PENDING_ACKS` distinct heights, its `(len - W)`-th delivered height; `min_durable` is
+  `W` (the run's acknowledgement window, `sizes::max_pending_acks`) distinct heights, its `(len - W)`-th delivered height; `min_durable` is
   the higher of `marshal_durable` and the previous start's sync height. The sync height is the
   stateful actor's own record, which it may persist before marshal syncs the matching
   acknowledgement (genesis when nothing was processed, or a completed peer sync), so it bounds

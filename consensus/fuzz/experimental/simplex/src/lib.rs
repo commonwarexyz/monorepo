@@ -54,7 +54,7 @@ use commonware_consensus_fuzz_core::{
     run_twins_with_backend_and_hook, scheduled_partition, setup_baseline_network,
     setup_degraded_network, setup_network, simplex,
     simplex_audit::{self, ActivityRecorder, RecordingReporter, summaries},
-    slow, spawn_filtered_honest_validator, spawn_network_fault_scheduler,
+    sizes, slow, spawn_filtered_honest_validator, spawn_network_fault_scheduler,
     spawn_network_fault_scheduler_over, start_disrupter_with_epoch_and_relay, state_bounds,
     twins_prefix_views, types,
     utils::{
@@ -1979,10 +1979,12 @@ fn run_standard_once_with<P: simplex::Simplex>(
     let schedule = fault_schedule(&input, hook.is_some());
     // One run in four answers each handoff request on its own.
     let _per_request = block_relay::arm_per_request(input.runtime_tape());
-    // The engines take a stall timeout drawn per input.
+    // The engines take a stall timeout drawn per input, and every run without
+    // a continuation a size plan.
     let _stall = hook
         .is_none()
         .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
+    let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
     let executor = deterministic::Runner::new(runtime_config(
         input.runtime_tape(),
         &input,
@@ -2574,10 +2576,11 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     let schedule = fault_schedule(&input, hook.is_some());
     // One run in four answers each handoff request on its own.
     let _per_request = block_relay::arm_per_request(input.runtime_tape());
-    // The engines take a stall timeout drawn per input.
+    // The engines take a stall timeout and a size plan drawn per input.
     let _stall = hook
         .is_none()
         .then(|| simplex::arm_stall_timeout(input.runtime_tape()));
+    let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
     let executor = deterministic::Runner::new(runtime_config(
         input.runtime_tape(),
         &input,
@@ -3253,10 +3256,10 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
                 fetch_retry_delay: settings.fetch_retry_delay,
                 view_retention: settings.view_retention,
                 skip: settings.skip,
-                views_per_section: VIEWS_PER_SECTION,
-                replay_buffer: NZUsize!(1024 * 1024),
-                write_buffer: NZUsize!(1024 * 1024),
-                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                views_per_section: sizes::views_per_section(VIEWS_PER_SECTION),
+                replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+                write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
+                page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
                 strategy: Sequential,
                 forward: settings.forward,
                 track_historical_votes: settings.track_historical_votes,
@@ -3370,10 +3373,10 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
                         timeout: Duration::from_secs(11),
                         budget: SkipBudget::Participants,
                     },
-                    views_per_section: VIEWS_PER_SECTION,
-                    replay_buffer: NZUsize!(1024 * 1024),
-                    write_buffer: NZUsize!(1024 * 1024),
-                    page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                    views_per_section: sizes::views_per_section(VIEWS_PER_SECTION),
+                    replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+                    write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
+                    page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
                     strategy: Sequential,
                     forward,
                     track_historical_votes: false,
@@ -4263,6 +4266,8 @@ fn run_twins_full<P: simplex::Simplex>(
         TwinsRole::Mutator if plan.is_some() => cfg = cfg.with_timeout(Some(window)),
         TwinsRole::Mutator => {}
     }
+    // A run without a continuation takes a size plan.
+    let _sizes = hook.is_none().then(|| sizes::arm(input.runtime_tape()));
     let executor = deterministic::Runner::new(cfg);
     let hb_log = happens_before.then(happens_before::capture::EventLog::new);
 
@@ -5549,6 +5554,7 @@ mod tests {
             blackout::SHAPE_TAG,
             block_relay::PER_REQUEST_TAG,
             simplex::STALL_TAG,
+            sizes::SIZES_TAG,
         ];
         assert!(!tags.contains(&LEAD_IN_TAG), "{tags:?}");
     }
@@ -5588,6 +5594,7 @@ mod tests {
             blackout::SHAPE_TAG,
             block_relay::PER_REQUEST_TAG,
             simplex::STALL_TAG,
+            sizes::SIZES_TAG,
         ];
         let unique: std::collections::BTreeSet<u8> = tags.into_iter().collect();
         assert_eq!(

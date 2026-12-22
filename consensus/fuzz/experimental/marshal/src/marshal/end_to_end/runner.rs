@@ -138,7 +138,7 @@ use commonware_consensus_fuzz_core::{
     progress::{self, HealMode, Phase, TargetPolicy},
     reach,
     simplex::Simplex,
-    slow, start_disrupter_with_epoch, state_bounds,
+    sizes, slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
     utils::{BaselineTopology, Partition, SetPartition, apply_partition, set_link},
     yielding_sync,
@@ -980,6 +980,8 @@ where
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(rollback::runtime_timeout());
+    // Every run without a continuation takes a size plan.
+    let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
     let executor = deterministic::Runner::new(cfg);
 
     let term_length = input.term_length;
@@ -1051,7 +1053,9 @@ where
             None
         };
         let knobs = gray::knobs();
-        let max_pending_acks = knobs.map_or(MAX_PENDING_ACKS, |knobs| knobs.max_pending_acks);
+        let max_pending_acks = knobs.map_or(sizes::max_pending_acks(MAX_PENDING_ACKS), |knobs| {
+            knobs.max_pending_acks
+        });
         let ack_delay = knobs.map_or(Duration::ZERO, |knobs| knobs.ack_delay);
 
         let required = input.required_containers;
@@ -2277,6 +2281,8 @@ where
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(rollback::runtime_timeout());
+    // Every run without a continuation takes a size plan.
+    let _sizes = hook.is_none().then(|| sizes::arm(&input.raw_bytes));
     let executor = deterministic::Runner::new(cfg);
     // In a crash or rollback run the syncs of every node suspend, as in the
     // standard stack.
@@ -2315,7 +2321,9 @@ where
             None
         };
         let knobs = gray::knobs();
-        let max_pending_acks = knobs.map_or(MAX_PENDING_ACKS, |knobs| knobs.max_pending_acks);
+        let max_pending_acks = knobs.map_or(sizes::max_pending_acks(MAX_PENDING_ACKS), |knobs| {
+            knobs.max_pending_acks
+        });
         let ack_delay = knobs.map_or(Duration::ZERO, |knobs| knobs.ack_delay);
 
         let required = input.required_containers;
@@ -2968,6 +2976,25 @@ mod tests {
         let _ = run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
     }
 
+    /// A `Stage` run that must reach the last height of its epoch holds every
+    /// check, its progress among them, on both stacks under the smallest sizes:
+    /// an archive section per block, one repair at a time, mailboxes of one, an
+    /// acknowledgement window of one and a journal section per view (no-panic
+    /// smoke).
+    #[test]
+    fn stage_runs_under_the_smallest_sizes_smoke() {
+        let _sizes = commonware_consensus_fuzz_core::sizes::force(
+            commonware_consensus_fuzz_core::sizes::Sizes::SMALLEST,
+        );
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(
+            stage_input(MAX_REQUIRED),
+            None,
+            None,
+            None,
+        );
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(MAX_REQUIRED));
+    }
+
     /// The coding stack checks the same `Stage` run.
     #[test]
     #[should_panic(expected = "marshal: no post-GST progress")]
@@ -3487,6 +3514,8 @@ mod tests {
     /// the rule inside one incarnation allows at most an exact repeat of the tip.
     #[test]
     fn crash_replays_unacknowledged_deliveries() {
+        // The replay needs the default acknowledgement window.
+        let _sizes = sizes::force(sizes::Sizes::default());
         for inline in [false, true] {
             let crash = Crash {
                 ack_delay: Duration::from_secs(1),
@@ -3574,6 +3603,8 @@ mod tests {
     /// and the stack.
     #[test]
     fn a_post_gst_miss_names_each_node_and_the_stack() {
+        // The message names the default acknowledgement window.
+        let _sizes = sizes::force(sizes::Sizes::default());
         let input = smoke_input(vec![0], 3);
         let crash = crash(
             Duration::from_secs(2),
@@ -3718,6 +3749,8 @@ mod tests {
     /// delivered before.
     #[test]
     fn coding_crash_replays_unacknowledged_deliveries() {
+        // The replay needs the default acknowledgement window.
+        let _sizes = sizes::force(sizes::Sizes::default());
         let crash = Crash {
             ack_delay: Duration::from_secs(1),
             ..crash(

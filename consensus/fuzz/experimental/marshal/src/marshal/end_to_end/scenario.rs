@@ -450,6 +450,7 @@ pub fn run_scenario<P: Simplex>(
     let actions = input.actions.clone();
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
     let executor = deterministic::Runner::new(cfg);
     let fault_bytes = input.raw_bytes.clone();
 

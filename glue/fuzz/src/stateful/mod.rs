@@ -115,6 +115,7 @@ mod restarts;
 #[cfg(feature = "stateful-cert-mock-rollback-db")]
 mod rollback;
 pub(crate) mod runner;
+pub(crate) mod sizes;
 pub(crate) mod stack;
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 mod state_sync;

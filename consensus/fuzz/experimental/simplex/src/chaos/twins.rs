@@ -74,6 +74,7 @@ use commonware_consensus_fuzz_core::{
     progress,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, RecordingReporter, summaries},
+    sizes,
     utils::Partition,
     yielding_sync,
 };
@@ -388,12 +389,14 @@ fn spawn_twin_pair<P: Simplex>(
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
-            views_per_section: commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
-            replay_buffer: NZUsize!(1024 * 1024),
-            write_buffer: NZUsize!(1024 * 1024),
+            views_per_section: sizes::views_per_section(
+                commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
+            ),
+            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
             page_cache: CacheRef::new(
                 commonware_consensus_fuzz_core::PAGE_SIZE,
-                commonware_consensus_fuzz_core::PAGE_CACHE_SIZE,
+                sizes::page_cache(commonware_consensus_fuzz_core::PAGE_CACHE_SIZE),
             ),
             strategy: Sequential,
             forward: input.forwarding,
@@ -457,12 +460,14 @@ fn spawn_twin_pair<P: Simplex>(
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
-            views_per_section: commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
-            replay_buffer: NZUsize!(1024 * 1024),
-            write_buffer: NZUsize!(1024 * 1024),
+            views_per_section: sizes::views_per_section(
+                commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
+            ),
+            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
             page_cache: CacheRef::new(
                 commonware_consensus_fuzz_core::PAGE_SIZE,
-                commonware_consensus_fuzz_core::PAGE_CACHE_SIZE,
+                sizes::page_cache(commonware_consensus_fuzz_core::PAGE_CACHE_SIZE),
             ),
             strategy: Sequential,
             forward: input.forwarding,
@@ -682,6 +687,7 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_timeout(Some(runtime_deadline()));
+    let _sizes = sizes::arm(input.runtime_tape());
     let executor = deterministic::Runner::new(cfg);
 
     executor.start(|mut context| async move {

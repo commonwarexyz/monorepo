@@ -19,6 +19,7 @@ pub mod rollback;
 pub mod simplex;
 pub mod simplex_audit;
 pub mod single_node_tear;
+pub mod sizes;
 pub mod slow;
 pub mod state_bounds;
 #[cfg(any(feature = "mocks", test))]
@@ -1484,6 +1485,8 @@ pub struct EngineSettings {
     pub track_historical_votes: bool,
 }
 
+/// The settings every harness shares; the storage sizes come from the run's
+/// size plan ([`sizes`]), which keeps them at these values when unarmed.
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
@@ -1495,9 +1498,9 @@ impl Default for EngineSettings {
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
-            views_per_section: VIEWS_PER_SECTION,
-            replay_buffer: NZUsize!(1024 * 1024),
-            write_buffer: NZUsize!(1024 * 1024),
+            views_per_section: sizes::views_per_section(VIEWS_PER_SECTION),
+            replay_buffer: sizes::replay_buffer(NZUsize!(1024 * 1024)),
+            write_buffer: sizes::write_buffer(NZUsize!(1024 * 1024)),
             track_historical_votes: false,
         }
     }
@@ -1738,7 +1741,7 @@ where
         views_per_section: settings.views_per_section,
         replay_buffer: settings.replay_buffer,
         write_buffer: settings.write_buffer,
-        page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+        page_cache: CacheRef::new(PAGE_SIZE, sizes::page_cache(PAGE_CACHE_SIZE)),
         strategy: Sequential,
         forward: forwarding,
         track_historical_votes: settings.track_historical_votes,

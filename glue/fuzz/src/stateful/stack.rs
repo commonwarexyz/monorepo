@@ -18,12 +18,12 @@
 //! peers once its marshal is attached.
 
 use super::{
-    Ctx, Digest, EPOCH_LENGTH, IO_BUFFER_SIZE, MAILBOX_SIZE, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKey,
-    Scheme,
+    Ctx, Digest, EPOCH_LENGTH, IO_BUFFER_SIZE, PAGE_SIZE, PublicKey, Scheme,
     app::Block,
     backend::{Backend, Databases, Runtime},
     invariants::{EngineObservations, ObservingReporter, Startup},
     marshal::{ErasedApplication, ErasedReporter, Marshal},
+    sizes,
     yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_codec::FixedSize as _;
@@ -84,18 +84,9 @@ pub(super) const RESOLVER_TIMEOUT: Duration = Duration::from_millis(500);
 const RESOLVER_RETRY: Duration = Duration::from_millis(100);
 pub(super) const PROBE_RETRY: Duration = Duration::from_millis(500);
 const VIEW_RETENTION: ViewDelta = ViewDelta::new(10);
-const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(16);
-
-/// Finalized blocks marshal may hold unacknowledged. Pruning retains this
-/// many blocks plus one behind the newest finalized height before any
-/// configured retention.
-pub(super) const MAX_PENDING_ACKS: std::num::NonZeroUsize = NZUsize!(2);
 
 /// How long a stable leader may stall before its term is abandoned.
 pub(super) const TERM_STALL_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Items per archive section.
-const SECTION_ITEMS: NonZeroU64 = NZU64!(10);
 
 /// Operations the database resolver serves per request.
 const MAX_SERVE_OPS: NonZeroU64 = NZU64!(16);
@@ -233,7 +224,7 @@ pub(crate) fn archive_config<C>(
         value_partition: format!("{prefix}-{name}-value"),
         compression: None,
         codec_config,
-        items_per_section: SECTION_ITEMS,
+        items_per_section: sizes::section_items(),
         key_write_buffer: IO_BUFFER_SIZE,
         value_write_buffer: IO_BUFFER_SIZE,
         replay_buffer: IO_BUFFER_SIZE,
@@ -362,7 +353,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         sync,
         state_sync,
     } = config;
-    let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+    let page_cache = CacheRef::new(PAGE_SIZE, sizes::page_cache());
     let db_config = B::config(&partition_prefix, page_cache.clone());
     let provider = ConstantProvider::new(scheme.clone());
 
@@ -373,7 +364,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             name: identity.clone(),
             peer_provider: oracle.manager(),
             blocker: oracle.control(identity.clone()),
-            mailbox_size: MAILBOX_SIZE,
+            mailbox_size: sizes::mailbox(),
             fetch_timeout: NZDuration!(RESOLVER_TIMEOUT),
             fetch_retry_delay: RESOLVER_RETRY,
             priority_requests: false,
@@ -422,7 +413,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             context: context.child("probe"),
             provider: provider.clone(),
             strategy: Sequential,
-            mailbox_size: MAILBOX_SIZE,
+            mailbox_size: sizes::mailbox(),
             blocker: oracle.control(identity.clone()),
             minimum_epoch: Epoch::zero(),
             retry_timeout: NZDuration!(PROBE_RETRY),
@@ -451,16 +442,16 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
                 epocher: FixedEpocher::new(EPOCH_LENGTH),
                 start: plan.marshal_start(M::stored_genesis(&genesis)),
                 partition_prefix: partition_prefix.clone(),
-                mailbox_size: MAILBOX_SIZE,
+                mailbox_size: sizes::mailbox(),
                 view_retention: VIEW_RETENTION,
-                prunable_items_per_section: SECTION_ITEMS,
+                prunable_items_per_section: sizes::section_items(),
                 page_cache: page_cache.clone(),
                 replay_buffer: IO_BUFFER_SIZE,
                 key_write_buffer: IO_BUFFER_SIZE,
                 value_write_buffer: IO_BUFFER_SIZE,
                 block_codec_config: (),
-                max_repair: NZUsize!(10),
-                max_pending_acks: MAX_PENDING_ACKS,
+                max_repair: sizes::max_repair(),
+                max_pending_acks: sizes::max_pending_acks(),
                 strategy: Sequential,
             },
         )
@@ -488,7 +479,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(identity.clone()),
                 operation_codec_config: (),
-                mailbox_size: MAILBOX_SIZE,
+                mailbox_size: sizes::mailbox(),
                 me: Some(identity.clone()),
                 fetch_timeout: NZDuration!(RESOLVER_TIMEOUT),
                 fetch_retry_delay: RESOLVER_RETRY,
@@ -525,7 +516,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             db_config,
             provider: (),
             marshal: (marshal_mailbox.clone(), floor),
-            mailbox_size: MAILBOX_SIZE,
+            mailbox_size: sizes::mailbox(),
             plan,
             resolvers: database_sync,
             snapshot_publisher,
@@ -568,10 +559,10 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             reporter: automaton,
             strategy: Sequential,
             partition: format!("{partition_prefix}-simplex"),
-            mailbox_size: MAILBOX_SIZE,
+            mailbox_size: sizes::mailbox(),
             epoch: Epoch::zero(),
             floor: simplex::config::Floor::Genesis(M::genesis_payload(&genesis)),
-            views_per_section: VIEWS_PER_SECTION,
+            views_per_section: sizes::views_per_section(),
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
             page_cache,

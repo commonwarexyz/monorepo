@@ -350,6 +350,7 @@ fn runtime_config(input: &FloorFuzzInput) -> deterministic::Config {
 /// One floor run, checked by the audited Standard oracles with the floor
 /// extensions.
 fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(input.base.runtime_tape());
     let executor = deterministic::Runner::new(runtime_config(&input));
     executor.start(move |mut context| async move {
         let FloorFuzzInput {

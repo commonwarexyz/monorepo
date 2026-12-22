@@ -336,3 +336,16 @@ fn every_shuffled_row_passes() {
 fn every_threshold_vrf_row_passes() {
     run_elector(Elector::Vrf);
 }
+
+/// Every row holds its runner's checks under the smallest storage and mailbox
+/// sizes (`sizes::Sizes::SMALLEST`): a journal section per view, buffers of
+/// one and two pages, a one-page cache and mailboxes of one.
+#[test]
+fn every_row_passes_under_the_smallest_sizes() {
+    let _sizes = commonware_consensus_fuzz_core::sizes::force(
+        commonware_consensus_fuzz_core::sizes::Sizes::SMALLEST,
+    );
+    for elector in [Elector::RoundRobin, Elector::Shuffled, Elector::Vrf] {
+        run_elector(elector);
+    }
+}

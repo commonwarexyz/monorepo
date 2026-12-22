@@ -192,6 +192,7 @@ where
 {
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    let _sizes = super::sizes::arm(&entropy);
     deterministic::Runner::new(config)
         .start(|context| run::<B, M>(context, target, input, entropy, pipeline))
 }
@@ -366,7 +367,7 @@ where
             ),
             observations: observations[compromised].clone(),
             prune: None,
-            sync: SYNC_CONFIG,
+            sync: super::sizes::sync_config(SYNC_CONFIG),
             state_sync: false,
         },
         primary_channels,
@@ -394,7 +395,7 @@ where
             ),
             observations: observations[SECONDARY_ENGINE].clone(),
             prune: None,
-            sync: SYNC_CONFIG,
+            sync: super::sizes::sync_config(SYNC_CONFIG),
             state_sync: false,
         },
         secondary_channels,

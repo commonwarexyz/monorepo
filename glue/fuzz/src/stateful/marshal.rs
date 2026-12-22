@@ -20,17 +20,6 @@
 //! proposal, and verification on the consensus side of the boundary; the
 //! stateful actor, which is the system under test, is reached exactly as before.
 
-#[cfg(any(
-    test,
-    feature = "stateful-cert-mock-restarts",
-    feature = "stateful-cert-mock-restarts-db",
-    feature = "stateful-cert-mock-rollback-db",
-    feature = "stateful-cert-mock-state-sync",
-    feature = "stateful-cert-mock-twins",
-    feature = "stateful-cert-mock-twins-coding",
-    feature = "stateful-probe"
-))]
-use super::MAILBOX_SIZE;
 use super::{
     Ctx, Digest, EPOCH_LENGTH, PublicKey, Scheme, app::Block, backend::Runtime,
     stack::ChannelReceiver,
@@ -372,7 +361,7 @@ mod standard {
                 context,
                 buffered::Config {
                     name: identity.clone(),
-                    mailbox_size: MAILBOX_SIZE,
+                    mailbox_size: crate::stateful::sizes::mailbox(),
                     deque_size: 10,
                     priority: false,
                     codec_config: (),
@@ -512,7 +501,7 @@ mod coding {
                     blocker: oracle.control(identity),
                     block_codec_config: (),
                     strategy: Sequential,
-                    mailbox_size: MAILBOX_SIZE,
+                    mailbox_size: crate::stateful::sizes::mailbox(),
                     peer_buffer_size: NZUsize!(64),
                     records: RECORDS,
                     peer_provider: oracle.manager(),

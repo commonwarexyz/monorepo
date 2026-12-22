@@ -233,6 +233,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
     let lookahead = input.optimistic_views;
     let window = post_gst_window(rollback::target_view(&plan, term_length, lookahead).get() + 1);
     let budget = window * 3 + STAGE_DEADLINE + plan.stage_delay + plan.down + CHAOS_FINISH_SETTLE;
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(input.runtime_tape());
     let executor = deterministic::Runner::new(
         deterministic::Config::new()
             .with_rng(FuzzRng::new(input.runtime_tape().to_vec()))

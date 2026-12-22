@@ -19,8 +19,7 @@ use super::{
     liveness::LivenessOutcome,
     marshal::Marshal,
     stack::{
-        ElectorConfig, EngineConfig, MAX_PENDING_ACKS, PipelineConfig, SYNC_CONFIG,
-        register_channels, spawn_engine,
+        ElectorConfig, EngineConfig, PipelineConfig, SYNC_CONFIG, register_channels, spawn_engine,
     },
 };
 use commonware_consensus::{
@@ -387,19 +386,16 @@ pub(super) struct NodeConfig<EC> {
 }
 
 impl<EC> NodeConfig<EC> {
-    /// A node that never state syncs, with pruning `prune`, and the early
-    /// handoff decision and branch key of `pipeline`.
-    pub(super) const fn new(
-        elector: EC,
-        prune: Option<PruneConfig>,
-        pipeline: PipelineConfig,
-    ) -> Self {
+    /// A node that never state syncs, with pruning `prune`, the early
+    /// handoff decision and branch key of `pipeline`, and the sync tuning of
+    /// the run's size plan.
+    pub(super) fn new(elector: EC, prune: Option<PruneConfig>, pipeline: PipelineConfig) -> Self {
         Self {
             elector,
             prune,
             handoff: pipeline.handoff,
             branch_key: pipeline.branch_key,
-            sync: SYNC_CONFIG,
+            sync: super::sizes::sync_config(SYNC_CONFIG),
             state_sync: false,
             #[cfg(feature = "stateful-cert-mock-rollback-db")]
             rollback: None,
@@ -561,7 +557,7 @@ pub(super) fn retention_window<B: Backend, M: Marshal>(
 ) -> RetentionWindow {
     RetentionWindow {
         heights: prune.map_or(u64::MAX, |config| {
-            (MAX_PENDING_ACKS.get() + config.retained_qmdb_blocks) as u64
+            (super::sizes::max_pending_acks().get() + config.retained_qmdb_blocks) as u64
         }),
         initial_floor: B::prune_floor(&genesis.commitment),
     }
@@ -668,7 +664,7 @@ pub(super) fn check_invariants<B: Backend, M: Marshal, EC>(
     let (retention_checks, prunes) =
         invariants::check_retention(&correct, retention_window::<B, M>(prune, genesis));
     let (sync_starts, synced_nodes) = invariants::check_state_sync(&correct);
-    invariants::check_durability_bracket(&correct, MAX_PENDING_ACKS.get());
+    invariants::check_durability_bracket(&correct, super::sizes::max_pending_acks().get());
     let (chain_heights, unlinked_anchors) =
         invariants::check_chain_of_blocks(&correct, genesis.digest());
     let state_comparisons = invariants::check_state_agreement(&correct);

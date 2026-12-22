@@ -147,6 +147,7 @@ where
 {
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let config = deterministic::Config::new().with_rng(rng);
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
     let executor = deterministic::Runner::new(config);
 
     executor.start(|mut context| async move {
@@ -321,7 +322,11 @@ where
                     .expect("failed to replay seeded voter journal");
                 for notarization in &handoff.engine_journal {
                     let view = notarization.round().view();
-                    let section = view.get() / VIEWS_PER_SECTION;
+                    // The engines read this journal with the run's section size.
+                    let section = view.get()
+                        / commonware_consensus_fuzz_core::sizes::views_per_section(
+                            VIEWS_PER_SECTION,
+                        );
                     let artifact = Artifact::Notarization(notarization.clone());
                     (journal, _, _) = journal
                         .append(section, &artifact)

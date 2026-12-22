@@ -1219,6 +1219,10 @@ where
     let probe_input: Arc<str> = format!("{:?}", MarshalTwinsInputDebug(&input)).into();
     let rng = FuzzRng::new(entropy.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
+    // Every run without a continuation takes a size plan.
+    let _sizes = hook
+        .is_none()
+        .then(|| commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes));
     let executor = deterministic::Runner::new(cfg);
 
     executor.start(|mut context| async move {

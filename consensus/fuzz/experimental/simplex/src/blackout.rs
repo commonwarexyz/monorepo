@@ -692,6 +692,7 @@ struct BlackoutCarry<P: Simplex> {
 /// plan never crashes its runtime.
 fn run_inner<P: Simplex>(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Observed>) {
     let rng = FuzzRng::new(input.raw_bytes.clone());
+    let _sizes = commonware_consensus_fuzz_core::sizes::arm(&input.raw_bytes);
     let executor = deterministic::Runner::new(
         deterministic::Config::new()
             .with_rng(rng)
@@ -1477,6 +1478,31 @@ mod tests {
             "{stalled:?}"
         );
         assert_eq!(report.blackouts.len(), 1);
+    }
+
+    /// A cluster restart with state replays its journals under the smallest
+    /// storage and mailbox sizes, a section per view among them, and the run
+    /// holds every check (no-panic smoke).
+    #[test]
+    fn a_blackout_under_the_smallest_sizes_smoke() {
+        let _sizes = commonware_consensus_fuzz_core::sizes::force(
+            commonware_consensus_fuzz_core::sizes::Sizes::SMALLEST,
+        );
+        let input = FuzzInput {
+            raw_bytes: vec![7; 8],
+            absent: true,
+            latency_ms: 10,
+            jitter_ms: 10,
+            blackouts: vec![Blackout {
+                start_ms: MAX_START_MS,
+                isolate_ms: 500,
+                crash_mask: 0,
+                down_ms: 0,
+                stagger_ms: 0,
+                relink_first: true,
+            }],
+        };
+        let _ = run_observed(input, Plant::None);
     }
 
     /// A `start_ms` of zero cuts at once, with no wait for progress.

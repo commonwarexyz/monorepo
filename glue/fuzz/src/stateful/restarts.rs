@@ -85,6 +85,7 @@ pub(super) fn execute_with_pipeline<B: Backend>(
         .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
     // Every engine restarts, so its syncs wait and a crash can land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    let _sizes = super::sizes::arm(&entropy);
     trace_oracle::run_with_oracle(|trace| {
         deterministic::Runner::new(config).start(|context| {
             run::<B>(
@@ -270,6 +271,16 @@ mod tests {
             report.counts.prunes > 0,
             "pruning never ran under the aggressive configuration: {report}"
         );
+    }
+
+    /// Pruned restarts hold every invariant under the smallest sizes: a
+    /// journal section per view, an archive section per block, a one-page
+    /// cache, one repair at a time, mailboxes of one and an acknowledgement
+    /// window of one (no-panic smoke).
+    #[test]
+    fn the_smallest_sizes_smoke() {
+        let _sizes = super::super::sizes::force(super::super::sizes::Sizes::SMALLEST);
+        let _ = run_stateful_restarts(input(8, 1, 2, 17));
     }
 
     /// A run with pruning disabled checks retention against an unbounded
