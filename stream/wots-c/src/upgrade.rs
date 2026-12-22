@@ -6,10 +6,11 @@ use commonware_cryptography::{
     ChaCha20Poly1305, Sha3_256, Signer as _,
     ed25519::{PrivateKey, PublicKey, Signature},
     handshake::sake::{
-        Context, Error as HandshakeError, Names, Syn, Version, dial_end, dial_start, listen_start,
+        Context, Error as HandshakeError, Names, Syn, Version, listen_start,
         signing::Signing,
     },
     secp256r1::standard,
+    transcript::Transcript,
 };
 use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::{ChainedSignature, WotsCBlake3W16};
@@ -23,8 +24,9 @@ use commonware_stream::{
     signed::{self, Half, SakeSigned},
     utils::codec::{recv_frame, send_frame},
 };
-use commonware_utils::{SystemTimeExt as _, test_rng};
+use commonware_utils::SystemTimeExt as _;
 use futures::join;
+use rstest::rstest;
 use std::{fmt::Debug, time::Duration};
 
 const NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_REGISTRY_TESTS";
@@ -39,10 +41,13 @@ fn key(index: u64) -> PublicKey {
 }
 
 /// Names a node by the key it uses for CUPS. `keys` registers any others.
-pub(super) fn handshake(
+pub(super) fn handshake<M>(
     index: u64,
-    keys: impl FnOnce(Identity<PublicKey>) -> Identity<PublicKey>,
-) -> Sake<PublicKey> {
+    keys: impl FnOnce(Identity<PublicKey, M>) -> Identity<PublicKey, M>,
+) -> Sake<PublicKey, M>
+where
+    Transcript<Blake3>: Into<M>,
+{
     let identity = Identity::new(key(index)).with::<Blake3>(PrivateKey::from_seed(index), X25519);
     let bound = Duration::from_secs(10);
     Sake::new(keys(identity), bound, bound)
@@ -59,7 +64,7 @@ fn node(index: u64, signing: impl IntoIterator<Item = u64>) -> Mixed {
 
 /// The entry [node] registers its signing keys for.
 fn signed(node: &Mixed) -> signed::Entry<sake::Named<PublicKey, Signing<Records>, Blake3>> {
-    node.signed_named(SCHEME)
+    node.signed(SCHEME)
 }
 
 /// Each pair lists the dialer's suite first. The listener must select `pairs[selected]`.
@@ -172,7 +177,7 @@ fn cups_only_peers_can_dial_and_listen() {
 #[test]
 fn listener_accepts_every_entry_for_the_same_peer() {
     deterministic::Runner::seeded(13).start(|context| async move {
-        // Use one Ed25519 key for four entries so only the entry tells them apart.
+        // Use one Ed25519 key for three entries so only the entry tells them apart.
         let p256 = |i| standard::PrivateKey::from_seed(i);
         let node = |i| {
             Mixed::new(handshake(i, |identity| {
@@ -185,15 +190,11 @@ fn listener_accepts_every_entry_for_the_same_peer() {
         let cups_keyed = listener
             .keyed::<PublicKey, _, Blake3>(X25519, KeyedVersion::V0, cups::Version::V0)
             .suite(&());
-        let signed_keyed = listener
-            .signed_keyed::<PublicKey, Blake3>(KeyedVersion::V1)
-            .suite(&());
         let cups = listener.named::<PublicKey, _, Blake3>(X25519, 2, cups::Version::V1);
         let blake3 = signed(&listener);
-        let sha3 = listener.signed_named::<standard::PublicKey, Sha3_256>(SCHEME + 1);
+        let sha3 = listener.signed::<standard::PublicKey, Sha3_256>(SCHEME + 1);
         let pairs = [
             (cups_keyed.clone(), cups_keyed),
-            (signed_keyed.clone(), signed_keyed),
             (cups.suite(&key(0)), cups.suite(&key(1))),
             (blake3.suite(&key(0)), blake3.suite(&key(1))),
             (
@@ -214,35 +215,24 @@ fn listener_accepts_every_entry_for_the_same_peer() {
             .await;
             assert!(matches!(
                 (selected, tx, rx),
-                (0 | 2, Half::Cups(_), Half::Cups(_))
-                    | (1 | 3 | 4, Half::Signed(_), Half::Signed(_))
+                (0 | 1, Half::Cups(_), Half::Cups(_))
+                    | (2 | 3, Half::Signed(_), Half::Signed(_))
             ));
         }
     });
 }
 
-#[test]
-fn wots_c_keys_complete_sake_v0() {
-    // V0 uses the identity keys directly and ignores the names.
-    let mut rng = test_rng();
-    let names = Names::new(b"", b"");
-    let peer = |local, remote| {
-        Context::<_, _, Signing<Records>>::new(
-            NAMESPACE,
-            0,
-            0..1,
-            PrivateKey::from_seed(local),
-            key(remote),
-            Version::V0,
-        )
-    };
-
-    // Both peers must agree on the session after the listener verifies the proof.
-    let (dialer, syn) = dial_start(&mut rng, peer(0, 1), names);
-    let (listener, reply) = listen_start(&mut rng, peer(1, 0), names, syn).unwrap();
-    let (proof, dialer) = dial_end(dialer, reply).unwrap();
-    let listener = listener.finish(proof).unwrap();
-    assert_eq!(dialer.id, listener.id);
+#[rstest]
+#[should_panic(expected = "signing keys require SAKE V2")]
+fn signing_keys_reject_keyed_versions(#[values(Version::V0, Version::V1)] version: Version) {
+    let _ = Context::<_, _, Signing<Records>>::new(
+        NAMESPACE,
+        0,
+        0..1,
+        PrivateKey::from_seed(0),
+        key(1),
+        version,
+    );
 }
 
 #[test]
@@ -445,7 +435,7 @@ fn signed_exchange_authenticates_the_claim_chain_key_and_proof() {
             let a = node(0, [10]);
             let b = node(1, [11]);
             let remote = signed(&a).suite(&key(11));
-            let allowed = b.signed_named::<_, Blake3>(scheme).suite(&key(10));
+            let allowed = b.signed::<_, Blake3>(scheme).suite(&key(10));
             let (inner, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
             let relay = Relay {

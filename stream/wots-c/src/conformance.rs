@@ -16,7 +16,6 @@ use commonware_runtime::{
 };
 use commonware_stream::{
     Admission, Entry as _, Receiver as _, Sender as _, Upgrader,
-    sake::{Identity, KeyedVersion, Sake},
     signed::{self, SakeSigned},
 };
 use commonware_utils::sync::Mutex;
@@ -142,39 +141,21 @@ fn exchange(
     })
 }
 
-/// Pins records under a SAKE V1 entry, where each name is the identity key.
-struct WotsCWire;
-
-impl Conformance for WotsCWire {
-    async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, MAX_MESSAGE_SIZE, |_, key| {
-            let bound = Duration::from_secs(60);
-            let identity =
-                Identity::new(key.public_key()).with::<Blake3>(key, Signing::<Chains>::default());
-            let node = Node::new(Sake::new(identity, bound, bound));
-            let suite = node
-                .signed_keyed::<PublicKey, Blake3>(KeyedVersion::V1)
-                .suite(&());
-            (node, suite)
-        })
-    }
-}
-
 fn registered<H: Hasher>(seed: u64, limit: u32) -> Vec<u8> {
     exchange(seed, limit, |index, key| {
         let public = key.public_key();
         let node = Node::new(handshake(index, |identity| {
             identity.with::<H>(key, Signing::<Chains>::default())
         }));
-        let suite = node.signed_named::<_, H>(7).suite(&public);
+        let suite = node.signed::<_, H>(7).suite(&public);
         (node, suite)
     })
 }
 
 /// Pins the common prelude, signatures over the names and entry, and both record directions.
-struct RegisteredWotsCWire;
+struct WotsCWire;
 
-impl Conformance for RegisteredWotsCWire {
+impl Conformance for WotsCWire {
     async fn commit(seed: u64) -> Vec<u8> {
         registered::<Blake3>(seed, MAX_MESSAGE_SIZE)
     }
@@ -207,7 +188,6 @@ fn transcript_hasher_selects_both_key_hashes() {
 
 conformance_tests! {
     WotsCWire => 8,
-    RegisteredWotsCWire => 8,
 }
 
 #[cfg(feature = "arbitrary")]

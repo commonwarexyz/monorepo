@@ -296,7 +296,7 @@ impl Suite {
     }
 
     /// Returns the key the peer named `peer` must hold under the configuration of `mode`.
-    fn peer_key(&self, mode: &dyn Mode, peer: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
+    fn peer_key<M>(&self, mode: &dyn Mode<M>, peer: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
         match &self.kind {
             Kind::Keyed { .. } => mode.decode_key(peer),
             Kind::Named { key, .. } => Ok(key.typed.clone()),
@@ -418,7 +418,7 @@ impl<P: PublicKey, K: Exchange, H: Hasher> crate::Entry for Named<P, K, H> {
 
 /// A SAKE [Entry](crate::Entry) for peers named by their public keys of type `P`.
 ///
-/// The entry selects the version, exchange `K` and transcript hasher `H` (default [Blake3]).
+/// The entry selects the version, KEM `K` and transcript hasher `H` (default [Blake3]).
 /// The peer set supplies only names. [Sake::keyed] checks that the local node holds the
 /// signer for the key its own name encodes.
 ///
@@ -455,7 +455,7 @@ impl<P, K, H> fmt::Debug for Keyed<P, K, H> {
     }
 }
 
-impl<P: PublicKey, K: Exchange, H: Hasher> crate::Entry for Keyed<P, K, H> {
+impl<P: PublicKey, K: Kem, H: Hasher> crate::Entry for Keyed<P, K, H> {
     type Suite = Suite;
     type Key = ();
 
@@ -476,42 +476,22 @@ struct Session<'a> {
     names: Names<'a>,
 }
 
-/// Only a KEM transcript can supply a CUPS secret. A signing session retains the
-/// concrete record keys of the selected configuration.
-pub enum Material {
-    Shared(Secret),
-    #[cfg(not(commonware_stability_BETA))]
-    Signed(Box<dyn Any + Send>),
-}
-
-impl<H: Hasher> From<Transcript<H>> for Material {
-    fn from(transcript: Transcript<H>) -> Self {
-        Self::Shared(transcript.into())
-    }
-}
-
-impl Material {
-    pub(crate) fn secret(self) -> Result<Secret, Error> {
-        match self {
-            Self::Shared(secret) => Ok(secret),
-            #[cfg(not(commonware_stability_BETA))]
-            Self::Signed(_) => Err(Error::Unsupported),
-        }
-    }
-}
-
 /// Checks the encoded SynAck and returns the encoded Ack and the session it confirms.
-type DialEnd = Box<dyn FnOnce(IoBufs) -> Result<(IoBuf, Material), Error> + Send>;
+type DialEnd<M> = Box<dyn FnOnce(IoBufs) -> Result<(IoBuf, M), Error> + Send>;
 
 /// The selected exchange fixes both the read bound and the verifier for the last frame.
-struct ListenEnd {
+struct ListenEnd<M> {
     size: u32,
-    finish: Box<dyn FnOnce(IoBufs) -> Result<Material, Error> + Send>,
+    finish: Box<dyn FnOnce(IoBufs) -> Result<M, Error> + Send>,
 }
 
+/// Signers in the order added, each with the types of its configuration.
+type Signers<M> = Vec<(TypeId, Arc<dyn Mode<M>>)>;
+
 /// One signer with its key type, exchange and transcript hasher erased. Each role
-/// returns a continuation that finishes the handshake with those same types.
-trait Mode: Send + Sync {
+/// returns a continuation that finishes the handshake with those same types and returns
+/// the established `M`.
+trait Mode<M>: Send + Sync {
     /// Returns the public key of this signer.
     fn key(&self) -> &Key;
 
@@ -539,7 +519,7 @@ trait Mode: Send + Sync {
         rng: &mut dyn CryptoRng,
         session: Session<'_>,
         key: &(dyn Any + Send + Sync),
-    ) -> (IoBuf, DialEnd);
+    ) -> (IoBuf, DialEnd<M>);
 
     /// Verify the encoded `syn` with `key`. Return the [ListenEnd] that checks the dialer's
     /// confirmation, along with the encoded `SynAck` to send.
@@ -553,7 +533,7 @@ trait Mode: Send + Sync {
         session: Session<'_>,
         key: &(dyn Any + Send + Sync),
         syn: IoBuf,
-    ) -> Result<(ListenEnd, IoBuf), Error>;
+    ) -> Result<(ListenEnd<M>, IoBuf), Error>;
 
     /// Encoded size of a signature of this configuration.
     fn signature_size(&self) -> usize;
@@ -583,9 +563,12 @@ struct Pair<S, K, H> {
     types: PhantomData<fn() -> (K, H)>,
 }
 
-impl<S: Signer, K: Exchange<Output<H>: Into<Material>>, H: Hasher> Pair<S, K, H> {
+impl<S: Signer, K: Exchange, H: Hasher> Pair<S, K, H> {
     /// Caches the V2 key hash before erasing the configuration.
-    fn erased(signer: S, _exchange: K) -> (Id, Arc<dyn Mode>) {
+    fn erased<M>(signer: S, _exchange: K) -> (Id, Arc<dyn Mode<M>>)
+    where
+        K::Output<H>: Into<M>,
+    {
         let key = Key::new::<H>(signer.public_key());
         let pair = Self {
             signer,
@@ -615,7 +598,7 @@ impl<S: Signer, K: Exchange<Output<H>: Into<Material>>, H: Hasher> Pair<S, K, H>
     }
 }
 
-impl<S: Signer, K: Exchange<Output<H>: Into<Material>>, H: Hasher> Mode for Pair<S, K, H> {
+impl<S: Signer, K: Exchange<Output<H>: Into<M>>, H: Hasher, M> Mode<M> for Pair<S, K, H> {
     fn key(&self) -> &Key {
         &self.key
     }
@@ -641,7 +624,7 @@ impl<S: Signer, K: Exchange<Output<H>: Into<Material>>, H: Hasher> Mode for Pair
         rng: &mut dyn CryptoRng,
         session: Session<'_>,
         key: &(dyn Any + Send + Sync),
-    ) -> (IoBuf, DialEnd) {
+    ) -> (IoBuf, DialEnd<M>) {
         let names = session.names;
         let (state, syn) = dial_start(rng, self.context(session, key), names);
         let end = move |syn_ack: IoBufs| {
@@ -658,7 +641,7 @@ impl<S: Signer, K: Exchange<Output<H>: Into<Material>>, H: Hasher> Mode for Pair
         session: Session<'_>,
         key: &(dyn Any + Send + Sync),
         syn: IoBuf,
-    ) -> Result<(ListenEnd, IoBuf), Error> {
+    ) -> Result<(ListenEnd<M>, IoBuf), Error> {
         let syn = Syn::<S::Signature, K>::decode(syn)?;
         let names = session.names;
         let (state, syn_ack) = listen_start(rng, self.context(session, key), names, syn)?;
@@ -859,20 +842,33 @@ impl<S: Signer, K: Exchange<Output<H>: Into<Material>>, H: Hasher> Mode for Pair
 ///     .with::<Blake3>(ed25519::PrivateKey::from_seed(1), sake::X25519);
 /// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// ```
-#[derive(Clone)]
-pub struct Sake<N> {
-    identity: Identity<N>,
+///
+/// `M` is what a handshake establishes. The default [Secret] admits only KEMs and implements
+/// [crate::Handshake].
+pub struct Sake<N, M = Secret> {
+    identity: Identity<N, M>,
     synchrony_bound: Duration,
     max_handshake_age: Duration,
 }
 
-impl<N> Sake<N> {
+// Manual implementation avoids the `M: Clone` bound a derive would add.
+impl<N: Clone, M> Clone for Sake<N, M> {
+    fn clone(&self) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            synchrony_bound: self.synchrony_bound,
+            max_handshake_age: self.max_handshake_age,
+        }
+    }
+}
+
+impl<N, M> Sake<N, M> {
     /// Authenticates connections with the keys registered on `identity`.
     ///
     /// `synchrony_bound` limits clock drift into the future. `max_handshake_age` limits
     /// the age of handshake messages.
     pub const fn new(
-        identity: Identity<N>,
+        identity: Identity<N, M>,
         synchrony_bound: Duration,
         max_handshake_age: Duration,
     ) -> Self {
@@ -884,7 +880,7 @@ impl<N> Sake<N> {
     }
 
     /// The identity used to authenticate this node.
-    pub const fn identity(&self) -> &Identity<N> {
+    pub const fn identity(&self) -> &Identity<N, M> {
         &self.identity
     }
 
@@ -893,12 +889,9 @@ impl<N> Sake<N> {
     /// # Panics
     ///
     /// Panics if the identity has no signer registered under `(P, K, H)`.
-    pub fn named<P: PublicKey, K: Kem, H: Hasher>(&self, _kem: K, scheme: u8) -> Named<P, K, H> {
-        self.named_entry::<P, K, H>(scheme)
-    }
-
-    pub(crate) fn named_entry<P: PublicKey, K: Exchange, H: Hasher>(
+    pub fn named<P: PublicKey, K: Exchange, H: Hasher>(
         &self,
+        _exchange: K,
         scheme: u8,
     ) -> Named<P, K, H> {
         let id = Id::of::<P, K, H>();
@@ -916,7 +909,7 @@ impl<N> Sake<N> {
     }
 }
 
-impl<N: Encode> Sake<N> {
+impl<N: Encode, M> Sake<N, M> {
     /// Creates a [Keyed] entry for the given `version` and transcript hasher `H`.
     ///
     /// The local name can have any type `N` whose encoding matches a public key of type `P`. For
@@ -929,13 +922,6 @@ impl<N: Encode> Sake<N> {
     pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
         &self,
         _kem: K,
-        version: KeyedVersion,
-    ) -> Keyed<P, K, H> {
-        self.keyed_entry::<P, K, H>(version)
-    }
-
-    pub(crate) fn keyed_entry<P: PublicKey, K: Exchange, H: Hasher>(
-        &self,
         version: KeyedVersion,
     ) -> Keyed<P, K, H> {
         let id = Id::of::<P, K, H>();
@@ -969,13 +955,24 @@ impl<N: Encode> Sake<N> {
 ///         SAKE transcript          Discovery address record
 ///         connection suite         connection or peer-set suite
 /// ```
-#[derive(Clone)]
-pub struct Identity<N> {
+///
+/// `M` is what the exchange of every key establishes ([Sake]).
+pub struct Identity<N, M = Secret> {
     name: N,
-    signers: Arc<Vec<(TypeId, Arc<dyn Mode>)>>,
+    signers: Arc<Signers<M>>,
 }
 
-impl<N> Identity<N> {
+// Manual implementation avoids the `M: Clone` bound a derive would add.
+impl<N: Clone, M> Clone for Identity<N, M> {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            signers: self.signers.clone(),
+        }
+    }
+}
+
+impl<N, M> Identity<N, M> {
     /// Creates an identity with no keys.
     pub fn new(name: N) -> Self {
         Self {
@@ -990,7 +987,7 @@ impl<N> Identity<N> {
     }
 
     /// Register `signer` for its public key type, the given exchange and transcript hasher `H`.
-    /// The exchange is a KEM or an exchange of record signing keys.
+    /// The exchange must establish `M`. Only a KEM establishes a [Secret].
     ///
     /// The same key can serve several configurations. Each configuration can hold several keys
     /// and uses the last signer added as its default.
@@ -1001,7 +998,7 @@ impl<N> Identity<N> {
     pub fn with<H: Hasher>(
         mut self,
         signer: impl Signer,
-        exchange: impl Exchange<Output<H>: Into<Material>>,
+        exchange: impl Exchange<Output<H>: Into<M>>,
     ) -> Self {
         let (id, signer) = Pair::<_, _, H>::erased(signer, exchange);
         let key = signer.key();
@@ -1027,7 +1024,7 @@ impl<N> Identity<N> {
     }
 
     /// Returns the signers of the configuration `id` names, in the order added.
-    fn of(&self, id: &Id) -> impl DoubleEndedIterator<Item = &Arc<dyn Mode>> {
+    fn of(&self, id: &Id) -> impl DoubleEndedIterator<Item = &Arc<dyn Mode<M>>> {
         let types = id.types;
         self.signers
             .iter()
@@ -1037,13 +1034,13 @@ impl<N> Identity<N> {
 
     /// Returns the default signer of the configuration `id` names, the one added last, if the
     /// configuration was added.
-    fn default_signer(&self, id: &Id) -> Option<&Arc<dyn Mode>> {
+    fn default_signer(&self, id: &Id) -> Option<&Arc<dyn Mode<M>>> {
         self.of(id).next_back()
     }
 
     /// Returns the signer of the configuration `id` names whose encoded public key is `key`, if
     /// it was added.
-    fn holding(&self, id: &Id, key: &[u8]) -> Option<&Arc<dyn Mode>> {
+    fn holding(&self, id: &Id, key: &[u8]) -> Option<&Arc<dyn Mode<M>>> {
         self.of(id).find(|mode| mode.key().encoded.as_ref() == key)
     }
 
@@ -1059,7 +1056,7 @@ impl<N> Identity<N> {
         peer: &Suite,
         own: Option<&Suite>,
         name: &[u8],
-    ) -> Result<(&Arc<dyn Mode>, Suite), Error> {
+    ) -> Result<(&Arc<dyn Mode<M>>, Suite), Error> {
         let id = peer.id;
         if let Some(own) = own {
             let signer = self.holding(&id, own.key(name)).ok_or(Error::Unsupported)?;
@@ -1085,7 +1082,7 @@ impl<N> Identity<N> {
     }
 }
 
-impl<N: EncodeShared + 'static> Identity<N> {
+impl<N: EncodeShared + 'static, M> Identity<N, M> {
     /// Signs `message` in `namespace` with the signer whose public key `own` names for the
     /// local name, returning the encoded signature bytes.
     ///
@@ -1124,7 +1121,7 @@ impl<N: EncodeShared + 'static> Identity<N> {
     }
 
     /// Returns a signer whose public key type is `N`, if one was added.
-    fn keyed_mode(&self) -> Option<&dyn Mode> {
+    fn keyed_mode(&self) -> Option<&dyn Mode<M>> {
         let name_type = TypeId::of::<N>();
         self.signers
             .iter()
@@ -1309,10 +1306,8 @@ impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
         I: Stream,
         O: Sink,
     {
-        let (own, material) = self
-            .connect(context, namespace, peer, (suite, own), stream, sink)
-            .await?;
-        Ok((own, material.secret()?))
+        self.connect(context, namespace, peer, (suite, own), stream, sink)
+            .await
     }
 
     async fn listen<E, I, O, B, F, T>(
@@ -1331,14 +1326,11 @@ impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
         F: Future<Output = Admission<(Self::Suite, T), Self::Suite>> + Send,
         T: Send,
     {
-        let (peer, suite, value, own, material) = self
-            .accept(context, namespace, bouncer, stream, sink)
-            .await?;
-        Ok((peer, suite, value, own, material.secret()?))
+        self.accept(context, namespace, bouncer, stream, sink).await
     }
 }
 
-impl<N: CodecFixedShared + Clone + 'static> Sake<N> {
+impl<N: CodecFixedShared + Clone + 'static, M: Send + 'static> Sake<N, M> {
     pub(crate) async fn connect<E, I, O>(
         self,
         mut context: E,
@@ -1347,7 +1339,7 @@ impl<N: CodecFixedShared + Clone + 'static> Sake<N> {
         (suite, own): (Suite, Option<Suite>),
         stream: &mut I,
         sink: &mut O,
-    ) -> Result<(Suite, Material), Error>
+    ) -> Result<(Suite, M), Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
@@ -1410,7 +1402,7 @@ impl<N: CodecFixedShared + Clone + 'static> Sake<N> {
         bouncer: B,
         stream: &mut I,
         sink: &mut O,
-    ) -> Result<(N, Suite, T, Suite, Material), Error>
+    ) -> Result<(N, Suite, T, Suite, M), Error>
     where
         E: Clock + CryptoRng,
         I: Stream,

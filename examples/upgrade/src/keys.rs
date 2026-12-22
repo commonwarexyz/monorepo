@@ -208,7 +208,7 @@ impl Entries {
             ml_dsa: handshake.named(KEM, ML_DSA_SCHEME, cups::Version::V1),
             fn_dsa: handshake.named(KEM, FN_DSA_SCHEME, cups::Version::V1),
             ml_kem_1024: handshake.named(MlKem1024, ML_KEM_1024_SCHEME, cups::Version::V1),
-            wots_c: handshake.signed_named(WOTS_C_SCHEME),
+            wots_c: handshake.signed(WOTS_C_SCHEME),
         }
     }
 

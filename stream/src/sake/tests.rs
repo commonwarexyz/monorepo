@@ -642,11 +642,11 @@ fn test_v2_claim_ignores_a_keyed_suite_that_cannot_resolve() {
 
 /// Wraps a signer and counts the `Syn`s it is asked to check.
 struct Counting {
-    inner: Arc<dyn Mode>,
+    inner: Arc<dyn Mode<Secret>>,
     listens: Arc<AtomicUsize>,
 }
 
-impl Mode for Counting {
+impl Mode<Secret> for Counting {
     fn key(&self) -> &Key {
         self.inner.key()
     }
@@ -672,7 +672,7 @@ impl Mode for Counting {
         rng: &mut dyn CryptoRng,
         session: Session<'_>,
         key: &(dyn Any + Send + Sync),
-    ) -> (IoBuf, DialEnd) {
+    ) -> (IoBuf, DialEnd<Secret>) {
         self.inner.dial(rng, session, key)
     }
 
@@ -682,7 +682,7 @@ impl Mode for Counting {
         session: Session<'_>,
         key: &(dyn Any + Send + Sync),
         syn: IoBuf,
-    ) -> Result<(ListenEnd, IoBuf), Error> {
+    ) -> Result<(ListenEnd<Secret>, IoBuf), Error> {
         self.listens.fetch_add(1, Ordering::Relaxed);
         self.inner.listen(rng, session, key, syn)
     }
@@ -1095,7 +1095,7 @@ fn test_key_hash<H: Hasher>(#[case] _hasher: PhantomData<H>) {
     assert_ne!(expected, hash(Framing::V0));
 
     // Register the same key as a held signer and as a peer under a named entry.
-    let identity = Identity::new(0u64).with::<H>(signer, X25519);
+    let identity: Identity<_> = Identity::new(0u64).with::<H>(signer, X25519);
     let sake = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
     let suite = sake.named::<_, _, H>(X25519, 7).suite(&key);
     let mode = sake.identity().default_signer(&suite.id).unwrap();
@@ -2243,7 +2243,7 @@ fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: b
     type MlDsa = ml_dsa::PrivateKey<ml_dsa::MlDsa65>;
     let ed25519_signer = ed25519::PrivateKey::from_seed(0);
     let ml_dsa_signer = MlDsa::from_seed(0);
-    let identity = Identity::new(label(0));
+    let identity: Identity<_> = Identity::new(label(0));
     let identity = if ml_dsa_first {
         identity
             .with::<Blake3>(ml_dsa_signer.clone(), X25519)
