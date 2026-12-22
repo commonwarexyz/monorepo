@@ -2176,6 +2176,102 @@ mod tests {
         });
     }
 
+    /// A restarted voter reports certificates from sections the cache already deleted. The cache
+    /// skips those writes and stores every other report.
+    ///
+    /// ```text
+    /// sections of 10 views, prune epoch 1 to view 25
+    ///
+    /// view              5         19        20       24     25
+    /// before restart    deleted   deleted   hidden          kept
+    /// reported again    skipped   skipped   stored   stored
+    /// ```
+    ///
+    /// A prune within the first section, or of an epoch that is not open, deletes nothing.
+    #[rstest]
+    #[case::sections_deleted(None, &[25, 12], Some(20), &[20, 24, 25])]
+    #[case::first_section_kept(None, &[9], None, &[5, 19, 20, 24, 25])]
+    #[case::epoch_not_open(Some(25), &[], None, &[5, 19, 20, 24, 25])]
+    #[test_traced("WARN")]
+    fn test_cache_restart_skips_only_deleted_views(
+        #[case] before_open: Option<u64>,
+        #[case] prunes: &'static [u64],
+        #[case] floor: Option<u64>,
+        #[case] kept: &'static [u64],
+    ) {
+        const PREFIX: &str = "restart-skips-deleted-views";
+        const VIEWS: [u64; 5] = [5, 19, 20, 24, 25];
+        let epoch = Epoch::new(1);
+        let notarize = |schemes: &[S], round: Round| {
+            let payload = Sha256::hash(&[&round.encode()]);
+            StandardHarness::make_notarization(
+                Proposal::new(round, View::zero(), payload),
+                schemes,
+                QUORUM,
+            )
+        };
+
+        // Prune a cache that holds a notarization in its first and last sections.
+        let runner = deterministic::Runner::timed(Duration::from_secs(10));
+        let ((schemes, recorded), checkpoint) =
+            runner.start_and_recover(|mut context| async move {
+                let Fixture { schemes, .. } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let mut cache = init_seed_cache(context, PREFIX).await;
+                if let Some(view) = before_open {
+                    cache = cache
+                        .prune_by_view(Round::new(epoch, View::new(view)))
+                        .await;
+                }
+                for view in [5, 25] {
+                    let round = Round::new(epoch, View::new(view));
+                    let notarization = notarize(&schemes, round);
+                    let sync;
+                    (cache, sync) = cache
+                        .put_notarization(round, notarization.proposal.payload, &notarization)
+                        .await;
+                    sync.await.expect("notarization must sync");
+                }
+                for &view in prunes {
+                    cache = cache
+                        .prune_by_view(Round::new(epoch, View::new(view)))
+                        .await;
+                }
+                let recorded = cache.view_floor();
+                assert_eq!(
+                    recorded,
+                    floor.map(|view| Round::new(epoch, View::new(view)))
+                );
+                (schemes, recorded)
+            });
+
+        // Report every view again, and one from the next epoch.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let mut cache = init_seed_cache(context, PREFIX).await;
+            cache.restore_view_floor(recorded);
+            cache = cache.load_persisted_epochs().await;
+            let next = Round::new(epoch.next(), View::new(5));
+            let rounds = VIEWS.map(|view| Round::new(epoch, View::new(view)));
+            for round in rounds.into_iter().chain([next]) {
+                let notarization = notarize(&schemes, round);
+                let sync;
+                (cache, sync) = cache
+                    .put_notarization(round, notarization.proposal.payload, &notarization)
+                    .await;
+                sync.await.expect("notarization must sync");
+                let expected = round == next || kept.contains(&round.view().get());
+                assert_eq!(
+                    cache.get_notarization(round).await,
+                    expected.then_some(notarization),
+                    "{round:?}"
+                );
+            }
+        });
+    }
+
     /// Undeleted views can return after a crash. Their removal must succeed before teardown.
     #[rstest]
     #[case::removed(false)]

@@ -111,7 +111,11 @@ where
     /// ```
     pub view_retention: ViewDelta,
 
-    /// Prunable archive partition prefix.
+    /// Number of views in each section of the round cache, which marshal deletes in whole sections.
+    /// Blocks cached by height use the same number of heights.
+    ///
+    /// Keep this value fixed for the life of a [partition prefix](Self::partition_prefix). Startup
+    /// panics if a stored item maps to a different section.
     pub prunable_items_per_section: NonZeroU64,
 
     /// The page cache to use for the freezer journal.

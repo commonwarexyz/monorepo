@@ -103,7 +103,6 @@ where
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
-        // View retention is a minimum. A restart may recover a section still being deleted.
         // Each archive keeps the completion for epoch teardown.
         (
             (self.verified_blocks, _),
@@ -186,6 +185,11 @@ where
     /// the current epoch) therefore has nothing stored for most of the range.
     metadata: Metadata<R, u8, (Epoch, Epoch)>,
 
+    /// Where the kept view sections started when a prune last deleted one, or `None` if no prune
+    /// has. The archives forget their floor on restart, so opening this epoch prunes it to this
+    /// view again.
+    view_floor: Option<Round>,
+
     /// A map from epoch to its cache
     caches: BTreeMap<Epoch, Cache<R, V, S>>,
 }
@@ -224,8 +228,24 @@ where
             block_codec_config,
             certificate_codec_config,
             metadata,
+            view_floor: None,
             caches: BTreeMap::new(),
         }
+    }
+
+    /// Restore the floor that [`Self::view_floor`] returned before a restart. Call this before
+    /// opening any epoch.
+    pub(crate) fn restore_view_floor(&mut self, floor: Option<Round>) {
+        assert!(self.caches.is_empty(), "an open epoch would miss the floor");
+        self.view_floor = floor;
+    }
+
+    /// The round at which the kept view sections started when a prune last deleted one.
+    ///
+    /// The archives enforce at least this floor, so restoring it skips no write they would have
+    /// accepted. Restoring an older one only repeats old writes.
+    pub(crate) const fn view_floor(&self) -> Option<Round> {
+        self.view_floor
     }
 
     /// Load the persisted epoch caches so that lookups by digest find blocks written before the
@@ -362,16 +382,22 @@ where
                 self.certificate_codec_config.clone(),
             ),
         );
-        let existing = self.caches.insert(
-            epoch,
-            Cache {
-                verified_blocks,
-                notarized_blocks,
-                certified_blocks,
-                notarizations,
-                finalizations,
-            },
-        );
+        let mut cache = Cache {
+            verified_blocks,
+            notarized_blocks,
+            certified_blocks,
+            notarizations,
+            finalizations,
+        };
+
+        // Skip writes to deleted sections, as before the restart, and finish deleting any that
+        // remain.
+        if let Some(floor) = self.view_floor
+            && floor.epoch() == epoch
+        {
+            cache = cache.prune_by_view(floor.view()).await;
+        }
+        let existing = self.caches.insert(epoch, cache);
         assert!(existing.is_none(), "cache already exists for epoch {epoch}");
     }
 
@@ -820,7 +846,17 @@ where
     /// Prune the view-indexed caches below the given round.
     ///
     /// Destroy older epochs and hide earlier views in the retained epoch. A restart can
-    /// expose a retained section's prefix or a section whose deletion was interrupted.
+    /// expose a retained section's prefix. Once [`Self::view_floor`] is restored, deleted
+    /// sections stay hidden and skip writes.
+    ///
+    /// ```text
+    /// sections of 10 views, prune to 25
+    ///
+    /// section          0 .. 9    10 .. 19    20 .. 24 | 25 .. 29
+    /// running          deleted   deleted     hidden   | kept
+    /// after restart    deleted   deleted     kept     | kept
+    ///                                        ^ view floor
+    /// ```
     pub(crate) async fn prune_by_view(mut self, round: Round) -> Self {
         // Finish destroying older epochs before publishing the new floor.
         let new_floor = round.epoch();
@@ -842,6 +878,16 @@ where
         if let Some(prunable) = self.caches.remove(&round.epoch()) {
             let prunable = prunable.prune_by_view(min_view).await;
             self.caches.insert(round.epoch(), prunable);
+
+            // Only a prune that moves past a section deletes one. An epoch that is not open
+            // enforces no floor and moves none.
+            let items = self.cfg.prunable_items_per_section.get();
+            let section = View::new(min_view.get() / items * items);
+            if !section.is_zero() {
+                self.view_floor = self
+                    .view_floor
+                    .max(Some(Round::new(round.epoch(), section)));
+            }
         }
         self
     }
