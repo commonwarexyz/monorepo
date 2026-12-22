@@ -4,7 +4,7 @@ use super::{
     cache,
     certified::Certified,
     delivery::PendingVerification,
-    durability::{self, DispatchGate, Interrupted, SyncPool, observe},
+    durability::{self, DispatchGate, Interrupted, SyncPool, observe, written},
     floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
     mailbox::{CommitmentFallback, Mailbox, Message},
     reader::{self, Reader},
@@ -52,7 +52,7 @@ use commonware_utils::{
     Acknowledgement, Array, BoxedError,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
-    futures::{AbortablePool, OptionFuture},
+    futures::{AbortablePool, OptionFuture, try_join_all},
 };
 use futures::{
     FutureExt as _, StreamExt as _, TryFutureExt as _,
@@ -60,12 +60,27 @@ use futures::{
     try_join,
 };
 use rand_core::CryptoRng;
-use std::{collections::BTreeMap, future::Future, num::NonZeroUsize, slice::from_ref};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    iter,
+    num::NonZeroUsize,
+    slice::from_ref,
+};
 use tracing::{Instrument as _, Span, debug, info_span, warn};
 
 // Resolver request keys are expressed in the variant commitment type, which
 // may differ from the block digest for coded variants.
 type ResolverRequestFor<V> = Key<<V as Variant>::Commitment>;
+
+/// Archives of one epoch's cache that hold unsynced writes of the current pass.
+#[derive(Clone, Copy)]
+struct Written {
+    /// Last round written. It names the epoch, and labels the flush in diagnostics.
+    round: Round,
+    verified: bool,
+    notarized: bool,
+}
 
 // The task that serves local height lookups and peer reads.
 type ReaderTask<E, V, FC, FB, T> =
@@ -126,6 +141,13 @@ where
 
     // Mailbox
     mailbox: mailbox::Receiver<Message<P::Verifier, V, N>>,
+    // Messages of the current pass, taken from the mailbox and not yet handled. A final None stands
+    // for the step that ends the pass
+    pass: VecDeque<Option<Message<P::Verifier, V, N>>>,
+    // Whether the finalizations of the current pass are durable in the cache
+    cached: bool,
+    // Cache archives that hold notarizations of the current pass, by epoch
+    notarized: BTreeMap<Epoch, Written>,
     // Requests to the reader task
     reader: mailbox::Sender<reader::Message<P::Verifier, V>>,
     // The reader task until the actor starts it.
@@ -221,7 +243,7 @@ where
             value_write_buffer: config.value_write_buffer,
             key_page_cache: config.page_cache.clone(),
         };
-        let cache = cache::Manager::init(
+        let mut cache = cache::Manager::init(
             context.child("cache"),
             prunable_config,
             config.block_codec_config.clone(),
@@ -234,6 +256,7 @@ where
             format!("{}-application-metadata", config.partition_prefix);
         let mut stream =
             Stream::new(context.child("stream"), &application_metadata_partition).await;
+        cache.restore_view_floor(stream.view_floor());
         let mut last_processed_height = stream.processed_height();
 
         // Finish or clear any local anchor write interrupted before stream metadata synced.
@@ -378,6 +401,9 @@ where
             Self {
                 context: ContextCell::new(context),
                 mailbox,
+                pass: VecDeque::new(),
+                cached: false,
+                notarized: BTreeMap::new(),
                 reader: reader.clone(),
                 reader_task: Some(reader_task),
                 provider: config.provider,
@@ -641,12 +667,15 @@ where
                             .recheck_pending_floor(
                                 block,
                                 epoch,
-                                &mut syncs,
                                 &mut buffer,
                                 &mut application,
                                 &mut resolver,
                             )
                             .await?;
+
+                        // This arm also runs when no mailbox pass is left to end with a flush.
+                        let round = self.floor.witnessed();
+                        self = self.flush_deferred(round, &mut syncs).await;
                     }
                 }
                 Err(key) => {
@@ -674,11 +703,62 @@ where
                     .handle_ack(result, &mut application, &mut buffer, &mut resolver)
                     .await?;
             },
-            // Handle consensus inputs before backfill or resolver traffic
-            Some(message) = self.mailbox.recv() else {
+            // Handle consensus inputs before backfill, in passes. A pass takes every message that
+            // waits in the mailbox and ends with one step for backfill. The arms above run between
+            // any two of its messages and before its last step.
+            //
+            //   pass: | message | message | ... | last step: up to max_repair deliveries, flush |
+            //
+            // Its notarizations share one flush per epoch and cache archive, its finalizations one
+            // per epoch, and its finalized blocks one per archive. Messages that need their own
+            // flush, such as a proposed or verified block or a floor, still start it.
+            Some(step) = async {
+                match self.pass.pop_front() {
+                    Some(step) => Some(step),
+                    None => {
+                        let first = self.mailbox.recv().await?;
+                        self.pass.extend(self.mailbox.drain().into_iter().map(Some));
+                        self.pass.push_back(None);
+                        self.cached = false;
+                        Some(Some(first))
+                    }
+                }
+            } else {
                 debug!("mailbox closed, shutting down");
                 break;
             } => {
+                let Some(message) = step else {
+                    self = self.flush_notarizations(&mut syncs).await;
+
+                    // A batch of deliveries ends with a flush that also covers the pass.
+                    if let Ok(message) = resolver_rx.deliveries.try_recv() {
+                        self = self
+                            .handle_resolver_message(
+                                message,
+                                &mut resolver_rx.deliveries,
+                                &mut resolver,
+                                &mut syncs,
+                                &mut buffer,
+                                &mut application,
+                            )
+                            .await?;
+                    } else {
+                        let round = self.floor.witnessed();
+                        self = self.flush_deferred(round, &mut syncs).await;
+                    }
+                    continue;
+                };
+
+                // The first finalization of the pass waits until all of them are durable in the
+                // cache. Messages ahead of it do not wait.
+                if let Message::Finalization { finalization, .. } = &message
+                    && !self.cached
+                {
+                    self = self
+                        .cache_finalizations(finalization, &mut syncs, &mut application)
+                        .await?;
+                    self.cached = true;
+                }
                 let span = info_span!(
                     parent: message.span(),
                     "marshal.actor.process",
@@ -689,22 +769,40 @@ where
                         message,
                         &mut resolver,
                         &mut waiters,
-                        &mut syncs,
                         &mut buffer,
                         &mut application,
                     )
                     .instrument(span)
                     .await?;
             },
-            // Handle resolver messages last (batched up to max_repair, sync once)
-            Some(message) = resolver_rx.recv() else {
+            // Handle deliveries before peer requests. A delivery answers a fetch this node has
+            // outstanding, so a peer cannot queue one unasked. A batch holds at most max_repair
+            // messages, which bounds the work it puts ahead of the mailbox.
+            Some(message) = resolver_rx.deliveries.recv() else {
                 debug!("handler closed, shutting down");
                 break;
             } => {
                 self = self
                     .handle_resolver_message(
                         message,
-                        &mut resolver_rx,
+                        &mut resolver_rx.deliveries,
+                        &mut resolver,
+                        &mut syncs,
+                        &mut buffer,
+                        &mut application,
+                    )
+                    .await?;
+            },
+            // Handle peer requests last (batched up to max_repair). Any peer can send them, so
+            // they wait until no other arm is ready.
+            Some(message) = resolver_rx.requests.recv() else {
+                debug!("handler closed, shutting down");
+                break;
+            } => {
+                self = self
+                    .handle_resolver_message(
+                        message,
+                        &mut resolver_rx.requests,
                         &mut resolver,
                         &mut syncs,
                         &mut buffer,
@@ -776,13 +874,82 @@ where
         Ok(self.try_dispatch_blocks(application).await)
     }
 
+    /// Starts one flush per epoch and archive for the notarizations of the pass.
+    ///
+    /// The pool waits for the flushes. A certify acknowledgement does not depend on them, because
+    /// [`Message::Certified`] starts its own.
+    async fn flush_notarizations(mut self: Box<Self>, syncs: &mut SyncPool) -> Box<Self> {
+        for writes in std::mem::take(&mut self.notarized).into_values() {
+            let round = writes.round;
+            let mut started = Vec::with_capacity(3);
+            let sync;
+            (self.cache, sync) = self.cache.start_sync_notarizations(round).await;
+            started.push((sync, "notarization"));
+            if writes.verified {
+                let sync;
+                (self.cache, sync) = self.cache.start_sync_verified(round).await;
+                started.push((sync, "verified"));
+            }
+            if writes.notarized {
+                let sync;
+                (self.cache, sync) = self.cache.start_sync_notarized(round).await;
+                started.push((sync, "notarized"));
+            }
+            for receipt in started {
+                syncs.push(
+                    observe(Some(round), receipt, None)
+                        .map_ok(|()| None)
+                        .boxed(),
+                );
+            }
+        }
+        self
+    }
+
+    /// Makes `first` and the finalizations behind it in the pass durable in the cache with one
+    /// flush per epoch.
+    ///
+    /// No other handler may run before every flush completes, because a buffered certificate is
+    /// already readable by repair and lookups.
+    async fn cache_finalizations(
+        mut self: Box<Self>,
+        first: &Finalization<P::Verifier, V::Commitment>,
+        syncs: &mut SyncPool,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Result<Box<Self>, Interrupted> {
+        let rest = self.pass.iter().filter_map(|step| match step {
+            Some(Message::Finalization { finalization, .. }) => Some(finalization),
+            _ => None,
+        });
+        let mut last = BTreeMap::new();
+        for finalization in iter::once(first).chain(rest) {
+            let round = finalization.round();
+            let digest = V::commitment_to_inner(finalization.proposal.payload);
+            self.cache = self
+                .cache
+                .buffer_finalization(round, digest, finalization)
+                .await?;
+            last.insert(round.epoch(), round);
+        }
+
+        // Start every flush, then wait for all of them together. The first one that fails or is
+        // interrupted ends the wait.
+        let mut started = Vec::with_capacity(last.len());
+        for round in last.into_values() {
+            let sync;
+            (self.cache, sync) = self.cache.start_sync_finalizations(round).await;
+            started.push(durability::wait(sync, Some(round), "finalization"));
+        }
+        self.wait_for_finalizations(try_join_all(started), syncs, application)
+            .await
+    }
+
     /// Handles a single mailbox message from local consensus/application callers.
     async fn handle_mailbox_message<Buf, R>(
         mut self: Box<Self>,
         message: Message<P::Verifier, V, N>,
         resolver: &mut R,
         waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
-        syncs: &mut SyncPool,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Result<Box<Self>, Interrupted>
@@ -863,7 +1030,7 @@ where
                 // round (see [Mailbox::get_verified]).
                 buffer.send(round, block.clone(), recipients);
                 self = self
-                    .persist_verified(round, block, ack, syncs, buffer, application, resolver)
+                    .persist_verified(round, block, ack, buffer, application, resolver)
                     .await?;
             }
             Message::Prepared {
@@ -881,7 +1048,7 @@ where
                 round, block, ack, ..
             } => {
                 self = self
-                    .persist_verified(round, block, ack, syncs, buffer, application, resolver)
+                    .persist_verified(round, block, ack, buffer, application, resolver)
                     .await?;
             }
             Message::Certified {
@@ -893,7 +1060,7 @@ where
 
                 // Certification needs a durable block even if verification is still syncing it.
                 let block_sync;
-                (self, (block_sync, _)) = self.persist_notarized(round, &block).await;
+                (self, (block_sync, _)) = self.persist_notarized(round, &block).await?;
 
                 // Hold the certify barrier until the round's notarization
                 // certificate (when one was accepted before this message) is
@@ -914,7 +1081,6 @@ where
                     .recheck_pending_floor(
                         block,
                         Some(round.epoch()),
-                        syncs,
                         buffer,
                         application,
                         resolver,
@@ -943,73 +1109,56 @@ where
                 let commitment = notarization.proposal.payload;
                 let digest = V::commitment_to_inner(commitment);
 
-                // The certify barrier includes this write through
-                // `start_sync_notarizations`. A duplicate still returns a
-                // handle covering the original write.
-                let certificate;
-                (self.cache, certificate) = self
+                // The certify barrier includes this write through `start_sync_notarizations`.
+                self.cache = self
                     .cache
-                    .put_notarization(round, digest, &notarization)
-                    .await;
+                    .buffer_notarization(round, digest, &notarization)
+                    .await?;
+                let writes = self.notarized.entry(round.epoch()).or_insert(Written {
+                    round,
+                    verified: false,
+                    notarized: false,
+                });
+                writes.round = round;
 
                 // Include the block in this report when it is available locally.
-                let mut block_sync = None;
-                let block = self.find_block_by_commitment(buffer, commitment).await;
-                if let Some(block) = &block {
+                if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
                     (self, _) = self
                         .ingest(block.clone(), buffer, application, resolver)
                         .await?;
                     if self.cache.has_verified(round, &digest).await {
                         debug!(?round, "notarized block covered by verified write");
-                    } else if verifying {
-                        // Ingest can wake the verifier before it has queued its store. Start
-                        // the write here so its receipt covers the same copy.
-                        let handle;
-                        (self.cache, handle) = self.cache.put_verified(round, digest, block).await;
-                        block_sync = Some((handle, "verified"));
                     } else {
-                        let handle;
-                        (self.cache, handle) = self.cache.put_notarized(round, digest, block).await;
-                        block_sync = Some((handle, "notarized"));
+                        // Ingest can wake the verifier before it has queued its store. Keep the
+                        // copy in the archive its receipt covers.
+                        self.cache = self
+                            .cache
+                            .buffer_notarized(round, digest, &block, verifying)
+                            .await?;
+                        if let Some(writes) = self.notarized.get_mut(&round.epoch()) {
+                            writes.verified |= verifying;
+                            writes.notarized |= !verifying;
+                        }
                     }
-                } else {
-                    // A notarization alone is insufficient to fetch a missing block.
-                    debug!(?round, "notarized block unavailable locally");
-                }
-
-                // Cache writes can finish while the actor handles other messages.
-                syncs.push(
-                    observe(Some(round), (certificate, "notarization"), block_sync)
-                        .map_ok(|()| None)
-                        .boxed(),
-                );
-                if let Some(block) = block {
                     self = self
                         .recheck_pending_floor(
                             block,
                             Some(round.epoch()),
-                            syncs,
                             buffer,
                             application,
                             resolver,
                         )
                         .await?;
+                } else {
+                    // A notarization alone is insufficient to fetch a missing block.
+                    debug!(?round, "notarized block unavailable locally");
                 }
             }
             Message::Finalization { finalization, .. } => {
+                // The certificate is already durable in the cache. The last step of the pass starts
+                // the sync of the archives.
                 let round = finalization.round();
                 let commitment = finalization.proposal.payload;
-                let digest = V::commitment_to_inner(commitment);
-
-                // Earlier blocks can become durable while this certificate syncs.
-                let sync;
-                (self.cache, sync) = self
-                    .cache
-                    .start_finalization(round, digest, &finalization)
-                    .await;
-                self = self
-                    .wait_for_finalization(round, sync, syncs, application)
-                    .await?;
 
                 // Search for the finalized block locally, otherwise fetch it remotely.
                 if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
@@ -1024,14 +1173,7 @@ where
                     }
 
                     self = self
-                        .finalize_local_block(
-                            block,
-                            finalization,
-                            syncs,
-                            buffer,
-                            application,
-                            resolver,
-                        )
+                        .finalize_local_block(block, finalization, buffer, application, resolver)
                         .await?;
                 } else {
                     // The finalization carries a round and commitment, but not a
@@ -1080,7 +1222,11 @@ where
                     response.send_lossy(self.floor.snapshot());
                 }
             }
-            Message::GetAnchor { response, .. } => {
+            Message::GetAnchor {
+                successor,
+                response,
+                ..
+            } => {
                 let actor = self;
                 let anchor = match actor.floor.processed() {
                     Some(processed) => {
@@ -1089,7 +1235,20 @@ where
                             .await
                             .expect("processed position must be backed by a stored block");
                         let block = V::restore_across(stored, &actor.strategy).await;
-                        Some((processed, block))
+
+                        // The floor block already backs an absent position.
+                        let successor = match processed {
+                            Processed::Block(height) if successor => {
+                                match actor.get_finalized_block(height.next()).await {
+                                    Some(stored) => {
+                                        Some(V::restore_across(stored, &actor.strategy).await)
+                                    }
+                                    None => None,
+                                }
+                            }
+                            Processed::Block(_) | Processed::Absent(_) => None,
+                        };
+                        Some((processed, block, successor))
                     }
                     None => None,
                 };
@@ -1205,12 +1364,12 @@ where
         Ok(self)
     }
 
-    /// Handles a batch of resolver messages, starting one pooled
+    /// Handles a batch of resolver messages from one `queue`, starting one pooled
     /// finalized-archive sync if any accepted delivery buffered a write.
     async fn handle_resolver_message<Buf, R>(
         mut self: Box<Self>,
         message: handler::Message<V::Commitment>,
-        resolver_rx: &mut handler::Receiver<V::Commitment>,
+        queue: &mut mailbox::Receiver<handler::Message<V::Commitment>>,
         resolver: &mut R,
         syncs: &mut SyncPool,
         buffer: &mut Buf,
@@ -1229,11 +1388,12 @@ where
         // Each message adds at most one.
         let mut unstored = Vec::new();
 
-        // Drain up to max_repair resolver messages. Block deliveries are handled
-        // immediately, certificate-bearing deliveries are batched for verification,
-        // and produce responses wait until repair has had a chance to fill gaps.
+        // Drain up to max_repair messages from the queue, which holds one kind. Block
+        // deliveries are handled immediately, certificate-bearing deliveries are batched
+        // for verification, and produce responses wait until repair has had a chance to
+        // fill gaps.
         for msg in std::iter::once(message)
-            .chain(std::iter::from_fn(|| resolver_rx.try_recv().ok()))
+            .chain(std::iter::from_fn(|| queue.try_recv().ok()))
             .take(self.max_repair.get())
         {
             if msg.response_closed() {
@@ -1276,7 +1436,7 @@ where
                 }
             }
         }
-        if !handled {
+        if !handled && !self.dispatch_gate.has_unsynced() {
             return Ok(self);
         }
 
@@ -1285,8 +1445,8 @@ where
             .verify_delivered(delivers, buffer, application, resolver)
             .await?;
 
-        // Flush repairs before serving requests from the same batch. A batch has no
-        // single round, so label its sync with the newest witnessed round.
+        // Flush repairs before serving requests. A batch has no single round, so label
+        // its sync with the newest witnessed round.
         let round = self.floor.witnessed();
         self = self
             .start_finalized_sync(round, &unstored, syncs, buffer, application, resolver)
@@ -1574,7 +1734,7 @@ where
         (self.cache, sync) = self
             .cache
             .start_finalization(round, digest, &finalization)
-            .await;
+            .await?;
         observe(Some(round), (sync, "finalization"), None).await?;
 
         // Discard this request. The pending floor still routes height lookups to the actor.
@@ -1756,7 +1916,7 @@ where
         mut self: Box<Self>,
         round: Round,
         block: &V::Block,
-    ) -> (Box<Self>, (Handle<()>, &'static str)) {
+    ) -> Result<(Box<Self>, (Handle<()>, &'static str)), Interrupted> {
         // A view can have competing candidates. A matching digest at an earlier view
         // can also be pruned while this round still needs the block.
         let digest = block.digest();
@@ -1764,13 +1924,13 @@ where
         if self.cache.has_verified(round, &digest).await {
             debug!(?round, "notarized block covered by verified write");
             (self.cache, sync) = self.cache.start_sync_verified(round).await;
-            return (self, (sync, "verified"));
+            return Ok((self, (sync, "verified")));
         }
 
         // Only one payload can be notarized at a round. A duplicate put covers the
         // original write, and a round below the retention floor needs no write.
-        (self.cache, sync) = self.cache.put_notarized(round, digest, block).await;
-        (self, (sync, "notarized"))
+        (self.cache, sync) = self.cache.put_notarized(round, digest, block).await?;
+        Ok((self, (sync, "notarized")))
     }
 
     /// Ingests `block` and persists it as a verify-stage candidate for `round`,
@@ -1781,13 +1941,11 @@ where
     /// is a no-op because the round is below the retention floor (and no longer
     /// is required by consensus to make progress). A duplicate delivery is also
     /// a no-op, with the handle still covering the original write's durability.
-    #[allow(clippy::too_many_arguments)]
     async fn persist_verified<Buf: Buffer<V>>(
         mut self: Box<Self>,
         round: Round,
         block: V::Block,
         ack: oneshot::Sender<Handle<()>>,
-        syncs: &mut SyncPool,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
@@ -1797,17 +1955,10 @@ where
             .await?;
         let digest = block.digest();
         let handle;
-        (self.cache, handle) = self.cache.put_verified(round, digest, &block).await;
+        (self.cache, handle) = self.cache.put_verified(round, digest, &block).await?;
         ack.send_lossy(handle);
-        self.recheck_pending_floor(
-            block,
-            Some(round.epoch()),
-            syncs,
-            buffer,
-            application,
-            resolver,
-        )
-        .await
+        self.recheck_pending_floor(block, Some(round.epoch()), buffer, application, resolver)
+            .await
     }
 
     /// Checks a pending floor against a block that just arrived. Does nothing without one.
@@ -1837,7 +1988,6 @@ where
         self: Box<Self>,
         block: V::Block,
         epoch: Option<Epoch>,
-        syncs: &mut SyncPool,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
@@ -1847,7 +1997,7 @@ where
         }
 
         // Floors rarely wait. Boxing keeps this work out of the size of every caller's future.
-        Box::pin(self.pair_arriving_block(block, epoch, syncs, buffer, application, resolver)).await
+        Box::pin(self.pair_arriving_block(block, epoch, buffer, application, resolver)).await
     }
 
     /// The part of [`Self::recheck_pending_floor`] that runs while a floor is pending.
@@ -1855,7 +2005,6 @@ where
         self: Box<Self>,
         block: V::Block,
         epoch: Option<Epoch>,
-        syncs: &mut SyncPool,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
@@ -1871,28 +2020,38 @@ where
             && !self.has_archived_finalization(commitment).await
         {
             return self
-                .finalize_local_block(block, finalization, syncs, buffer, application, resolver)
+                .finalize_local_block(block, finalization, buffer, application, resolver)
                 .await;
         }
-        let round = self.floor.witnessed();
-        self.start_finalized_sync(
-            round,
-            from_ref(&block),
-            syncs,
-            buffer,
-            application,
-            resolver,
-        )
-        .await
+        self.repair_and_check_floor(from_ref(&block), buffer, application, resolver)
+            .await
     }
 
-    /// Stores `finalization` with its local block, repairs from the block and checks a pending
-    /// floor. [`Self::ingest`] must have handled the block.
+    /// Repairs with `arrived` as local blocks, then checks a pending floor against the result.
+    ///
+    /// Later messages of a mailbox pass can depend on the repair, such as a floor that the stored
+    /// blocks prove stale. Only the flush waits for the last step of the pass. A caller outside a
+    /// pass must start it with [`Self::flush_deferred`].
+    async fn repair_and_check_floor<Buf: Buffer<V>>(
+        mut self: Box<Self>,
+        arrived: &[V::Block],
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    ) -> Result<Box<Self>, Interrupted> {
+        (self, _) = self
+            .try_repair_gaps(arrived, buffer, resolver, application)
+            .await?;
+        self.try_cover_pending_floor(buffer, application, resolver)
+            .await
+    }
+
+    /// Stores `finalization` with its local block, then repairs and checks a pending floor as
+    /// [`Self::repair_and_check_floor`] does. [`Self::ingest`] must have handled the block.
     async fn finalize_local_block<Buf: Buffer<V>>(
         mut self: Box<Self>,
         block: V::Block,
         finalization: Finalization<P::Verifier, V::Commitment>,
-        syncs: &mut SyncPool,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
@@ -1910,10 +2069,10 @@ where
         if stored {
             self.staged.insert(height, block);
 
-            // A pending floor pauses dispatch. This finalization can prove
-            // the floor stale without the missing anchor block.
+            // A pending floor pauses dispatch. This finalization can prove the floor stale
+            // without the missing anchor block.
             self = self
-                .start_finalized_sync(round, &[], syncs, buffer, application, resolver)
+                .repair_and_check_floor(&[], buffer, application, resolver)
                 .await?;
             debug!(?round, %height, "finalized block stored");
         }
@@ -2000,12 +2159,11 @@ where
         (self.finalized_blocks, self.finalizations_by_height) = try_join!(
             self.finalized_blocks
                 .put(digest, &stored)
-                .map_err(BoxedError::from),
+                .map(|result| written(result, "floor block")),
             self.finalizations_by_height
                 .put(height, digest, &finalization)
-                .map_err(BoxedError::from),
-        )
-        .expect("failed to store floor anchor");
+                .map(|result| written(result, "floor finalization")),
+        )?;
         self = self.sync_finalized().await?;
         self.advance_tip(round, height, digest, application);
 
@@ -2153,7 +2311,7 @@ where
                         (self.cache, sync) = self
                             .cache
                             .put_certified(bounds.epoch(), height, digest, &block)
-                            .await;
+                            .await?;
                         if let Some(sync) = sync {
                             observe(None, (sync, "certified block"), None).await?;
                         }
@@ -2401,12 +2559,12 @@ where
                     // Repair needs both the block and its notarization to be durable.
                     let height = block.height();
                     let block_sync;
-                    (self, block_sync) = self.persist_notarized(round, &block).await;
+                    (self, block_sync) = self.persist_notarized(round, &block).await?;
                     let notarization_sync;
                     (self.cache, notarization_sync) = self
                         .cache
                         .put_notarization(round, digest, &notarization)
-                        .await;
+                        .await?;
                     observe(
                         Some(round),
                         block_sync,
@@ -2474,8 +2632,9 @@ where
     /// a sync covering it completes (see [`DispatchGate`]). Dispatch is
     /// re-attempted by the pool-completion arm for pooled syncs and by the
     /// caller itself after a blocking sync. Callers that buffer writes must
-    /// still call [`Self::sync_finalized`] or [`Self::start_finalized_sync`]
-    /// before yielding to the `select_loop!` so the freeze is released.
+    /// still start a sync that covers them, so the freeze is released. The
+    /// last step of a mailbox pass starts it for the writes of the pass. Every
+    /// other handler starts it before yielding to the `select_loop!`.
     ///
     /// Dispatch also waits until a finalization at the block's height or
     /// above is durable. Dispatch stops at the highest stored finalization,
@@ -2584,14 +2743,12 @@ where
     /// archives 1   [----- sync -----] -> deliver 1
     /// cache 2           [----------- sync -----------] -> store 2
     /// ```
-    async fn wait_for_finalization(
+    async fn wait_for_finalizations(
         mut self: Box<Self>,
-        round: Round,
-        sync: Handle<()>,
+        mut cached: impl Future<Output = Result<Vec<()>, Interrupted>> + Send + Unpin,
         syncs: &mut SyncPool,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Result<Box<Self>, Interrupted> {
-        let mut cached = durability::wait(sync, Some(round), "finalization");
         loop {
             select! {
                 Some(result) = syncs.next() => {
@@ -2599,16 +2756,16 @@ where
                         self = self.release_finalized(seq, application).await;
                     }
                 },
-                result = &mut cached => return result.map(|()| self),
+                result = &mut cached => return result.map(|_| self),
             }
         }
     }
 
     /// Wait for both archives before advancing the processed floor or releasing delivery.
     ///
-    /// Cover writes from [`Self::store_finalization`] and [`Self::try_repair_gaps`] in the same
-    /// loop iteration. Use [`Self::start_finalized_sync`] when the handler can continue before
-    /// durability. Reads already admitted by the reader task can finish during either sync.
+    /// This covers every write buffered so far, including those of earlier messages in the mailbox
+    /// pass. Use [`Self::start_finalized_sync`] when the handler can continue before durability.
+    /// Reads already admitted by the reader task can finish during either sync.
     #[tracing::instrument(name = "marshal.actor.sync_finalized", level = "info", skip_all)]
     async fn sync_finalized(self: Box<Self>) -> Result<Box<Self>, Interrupted> {
         // A worker can close its completion channel while the actor is still
@@ -2632,10 +2789,9 @@ where
     /// preserves the durability barrier described there without blocking the
     /// mailbox on a sync like [`Self::sync_finalized`].
     ///
-    /// Like [`Self::sync_finalized`], this must be called within the same
-    /// `select_loop!` arm as the writes it covers, before yielding back to the
-    /// loop. `round` only labels the sync in diagnostics. `arrived` is offered to
-    /// [`Self::try_repair_gaps`].
+    /// Call this before yielding back to the `select_loop!` after a write. Only the
+    /// writes of a mailbox pass may wait, until its last step. `round` only labels
+    /// the sync in diagnostics. `arrived` is offered to [`Self::try_repair_gaps`].
     #[tracing::instrument(name = "marshal.actor.start_finalized_sync", level = "info", skip_all)]
     async fn start_finalized_sync<Buf: Buffer<V>>(
         mut self: Box<Self>,
@@ -2650,13 +2806,10 @@ where
         (self, _) = self
             .try_repair_gaps(arrived, buffer, resolver, application)
             .await?;
-        let Some(seq) = self.dispatch_gate.adopt() else {
+        if !self.dispatch_gate.has_unsynced() {
             return Ok(self);
-        };
-
-        // Release this sequence only when both stores cover its writes.
-        let (actor, completion) = self.flush_finalized(Some(round)).await;
-        syncs.push(completion.map_ok(move |()| Some(seq)).boxed());
+        }
+        let actor = self.flush_deferred(round, syncs).await;
 
         // Every incoming block went through ingest and repair skips the anchor, so a
         // pending commitment is still absent. A new block or certificate can complete
@@ -2665,6 +2818,19 @@ where
         actor
             .try_cover_pending_floor(buffer, application, resolver)
             .await
+    }
+
+    /// Starts a pooled sync of both archives for the writes no sync covers yet, if there are any.
+    /// Repairs nothing, for writes whose handlers already did.
+    async fn flush_deferred(mut self: Box<Self>, round: Round, syncs: &mut SyncPool) -> Box<Self> {
+        let Some(seq) = self.dispatch_gate.adopt() else {
+            return self;
+        };
+
+        // Release this sequence only when both stores cover its writes.
+        let (actor, completion) = self.flush_finalized(Some(round)).await;
+        syncs.push(completion.map_ok(move |()| Some(seq)).boxed());
+        actor
     }
 
     /// Submit both syncs and return one completion for the writes they cover.
@@ -2702,12 +2868,12 @@ where
         digest: <V::Block as Digestible>::Digest,
         finalization: &Finalization<P::Verifier, V::Commitment>,
     ) -> Result<Box<Self>, Interrupted> {
-        let sync;
-        (self.finalizations_by_height, sync) = self
+        let result = self
             .finalizations_by_height
             .put(height, digest, finalization)
-            .await
-            .unwrap_or_else(|e| panic!("failed to store finalization: {e}"))
+            .await;
+        let sync;
+        (self.finalizations_by_height, sync) = written(result, "finalization")?
             .start_sync()
             .await
             .unwrap_or_else(|e| panic!("finalization sync must start: {e}"));
@@ -2815,11 +2981,11 @@ where
     /// buffered archive writes from this method are not a sufficient durability
     /// guarantee for downstream application state transitions on their own.
     ///
-    /// Writes for a block above the processed height are buffered and not synced. The caller must
-    /// call [sync_finalized](Self::sync_finalized) (blocking) or
-    /// [start_finalized_sync](Self::start_finalized_sync) (pooled) before yielding to the
-    /// `select_loop!`, so that a sync covers the writes and releases the dispatch gate once they
-    /// are durable. See [`Self::try_dispatch_blocks`] for the crash safety invariant.
+    /// Writes for a block above the processed height are buffered and not synced. A sync must cover
+    /// them, so that the dispatch gate is released once they are durable. In a mailbox pass the
+    /// last step starts it. Any other caller must call [sync_finalized](Self::sync_finalized)
+    /// (blocking) or [start_finalized_sync](Self::start_finalized_sync) (pooled) before yielding to
+    /// the `select_loop!`. See [`Self::try_dispatch_blocks`] for the crash safety invariant.
     ///
     /// A block at or below the processed height is not stored or dispatched. When a finalization
     /// is supplied and the block archive holds that block without one, the finalization is stored
@@ -2886,21 +3052,18 @@ where
             // Update the finalized blocks archive
             self.finalized_blocks
                 .put(digest, &stored)
-                .map_err(BoxedError::from),
+                .map(|result| written(result, "finalized block")),
             // Update the finalizations archive (if provided)
             async {
-                let store = if let Some(finalization) = finalization {
-                    finalizations_by_height
-                        .put(height, digest, &finalization)
-                        .await
-                        .map_err(BoxedError::from)?
-                } else {
-                    finalizations_by_height
+                let Some(finalization) = finalization else {
+                    return Ok(finalizations_by_height);
                 };
-                Ok::<_, BoxedError>(store)
+                let result = finalizations_by_height
+                    .put(height, digest, &finalization)
+                    .await;
+                written(result, "finalization")
             }
-        )
-        .unwrap_or_else(|e| panic!("failed to finalize: {e}"));
+        )?;
 
         // The writes above are buffered and readable before they are durable, so hold dispatch at
         // or above the block until a sync covers them. A finalization that raises the tip also
@@ -3488,6 +3651,9 @@ where
         if let Some(previous) = self.floor.witness(round) {
             let retained = retained_from(&self.epocher, previous, self.view_retention);
             self.cache = self.cache.prune_by_view(retained).await;
+
+            // The caller syncs the stream for the round floor, which also covers this.
+            self.stream.set_view_floor(self.cache.view_floor());
         }
 
         // The round floor covers the witnessed round, which retires round-bound requests at or

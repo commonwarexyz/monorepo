@@ -266,14 +266,14 @@ mod tests {
         targeted: Arc<Mutex<Vec<CodingTargetedFetch>>>,
         auto_delivery: Arc<Mutex<Option<Bytes>>>,
         delivery_responses: Arc<Mutex<Vec<oneshot::Receiver<Outcome>>>>,
-        sender: Option<mailbox::Sender<handler::Message<TestCommitment>>>,
+        sender: Option<handler::Handler<TestCommitment>>,
     }
 
     impl RecordingResolver {
         fn holding(metrics: impl Metrics) -> (handler::Receiver<TestCommitment>, Self) {
-            let (sender, receiver) = mailbox::new(metrics, NZUsize!(100));
+            let (receiver, sender) = handler::init(metrics, NZUsize!(100));
             (
-                handler::Receiver::new(receiver),
+                receiver,
                 Self {
                     fetches: Arc::new(Mutex::new(Vec::new())),
                     active_fetches: Arc::new(Mutex::new(Vec::new())),
@@ -1086,7 +1086,9 @@ mod tests {
                         .report(Activity::Notarization(proof.clone()))
                         .accepted()
                 );
-                let _ = mailbox.get_processed().await;
+                for _ in 0..2 {
+                    let _ = mailbox.get_processed().await;
+                }
 
                 // Release the proof's index and value. The block precedes any trailing
                 // recovery marker for A, which can finish independently.
@@ -2129,6 +2131,16 @@ mod tests {
         seen: FloorBlockSeen,
     ) {
         harness::repair_leaves_pending_floor_anchor::<CodingHarness>(seen);
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_anchor_and_successor_follow_finalized_storage() {
+        harness::anchor_and_successor_follow_finalized_storage::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_absent_position_has_no_successor() {
+        harness::absent_position_has_no_successor::<CodingHarness>();
     }
 
     #[test_traced("WARN")]
