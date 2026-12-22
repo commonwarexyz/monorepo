@@ -783,7 +783,8 @@ mod tests {
     }
 
     /// `put_sync` makes earlier accepted writes durable whether its own put stores a value,
-    /// finds the index occupied, or lands below the prune boundary.
+    /// finds the index occupied, or lands below the prune boundary. Writes in a section deleted
+    /// before the sync stay gone.
     #[rstest::rstest]
     #[case::below_boundary_section(3, None)]
     #[case::below_boundary_in_section(5, None)]
@@ -801,24 +802,27 @@ mod tests {
             page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
         };
 
-        // Prune inside section 4..8, buffer a write there, then crash once put_sync returns.
+        // Buffer one write in each of sections 0..4 and 4..8. Prune deletes the first section
+        // and stops inside the second. Crash once put_sync returns.
         let (_, checkpoint) = deterministic::Runner::default().start_and_recover({
             let cfg = cfg.clone();
             |context| async move {
                 let cache = Cache::<_, u64>::init(context.child("first"), cfg)
                     .await
                     .unwrap();
-                let cache = cache.prune(6).await.unwrap();
+                let cache = cache.put(1, 10).await.unwrap();
                 let cache = cache.put(7, 70).await.unwrap();
+                let cache = cache.prune(6).await.unwrap();
                 cache.put_sync(index, 80).await.unwrap();
             }
         });
 
-        // The buffered write survives. An ignored put leaves nothing behind.
+        // The retained write survives. A deleted write or an ignored put leaves nothing behind.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let cache = Cache::<_, u64>::init(context.child("second"), cfg)
                 .await
                 .unwrap();
+            assert_eq!(cache.get(1).await.unwrap(), None);
             assert_eq!(cache.get(7).await.unwrap(), Some(70));
             assert_eq!(cache.get(index).await.unwrap(), expected);
         });
