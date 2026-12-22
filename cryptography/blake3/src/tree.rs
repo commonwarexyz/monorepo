@@ -8,7 +8,7 @@ use crate::{
     },
     simd::{fill_xof_blocks, hash_slice_single_dispatch},
 };
-use commonware_simd::dispatch;
+use commonware_simd::{Neon, Operation, Simd, dispatch};
 use zeroize::Zeroize;
 
 /// Maximum Merkle tree depth for a 2^64-byte input (54 chaining values).
@@ -49,6 +49,20 @@ impl Output {
             self.flags,
         );
         le_bytes_from_words_32(&words)
+    }
+
+    /// Replaces this node with the parent of `left` and this node.
+    ///
+    /// The parent reuses the storage, so callers have a single node to clear.
+    #[inline]
+    pub(crate) fn merge_left(&mut self, left: &[u8; 32], key: &[u32; 8], flags: u32) {
+        let right = self.chaining_value();
+        self.input_cv = *key;
+        self.block[..32].copy_from_slice(left);
+        self.block[32..].copy_from_slice(&right);
+        self.block_len = BLOCK_LEN as u8;
+        self.counter = 0;
+        self.flags = flags | PARENT;
     }
 
     #[inline]
@@ -147,23 +161,52 @@ impl Output {
     }
 }
 
-#[inline]
-pub(crate) fn parent_output(
-    left_cv: &[u8; 32],
-    right_cv: &[u8; 32],
-    key: &[u32; 8],
+/// Overwrites the first of two child chaining values with their parent.
+struct MergeOp<'a> {
+    key: &'a [u32; 8],
+    children: &'a mut [u8; BLOCK_LEN],
     flags: u32,
-) -> Output {
-    let mut block = [0u8; 64];
-    block[0..32].copy_from_slice(left_cv);
-    block[32..64].copy_from_slice(right_cv);
-    Output {
-        input_cv: *key,
-        block,
-        block_len: 64,
-        counter: 0,
-        flags: flags | PARENT,
+}
+
+impl MergeOp<'_> {
+    #[inline(always)]
+    const fn compress(&self) -> CompressBlockOp<'_> {
+        CompressBlockOp {
+            key: self.key,
+            block: self.children,
+            block_len: BLOCK_LEN as u32,
+            flags: self.flags | PARENT,
+        }
     }
+}
+
+impl<S: Simd> Operation<S> for MergeOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let parent = self.compress().portable(simd);
+        self.children[..32].copy_from_slice(&parent);
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        let parent = self.compress().neon(simd);
+        self.children[..32].copy_from_slice(&parent);
+    }
+}
+
+/// Overwrites the first of two child chaining values with their parent.
+#[inline]
+pub(crate) fn merge_in_place(children: &mut [u8; BLOCK_LEN], key: &[u32; 8], flags: u32) {
+    dispatch(MergeOp {
+        key,
+        children,
+        flags,
+    });
 }
 
 #[inline]
@@ -277,6 +320,20 @@ impl ChunkState {
             flags: self.flags | self.start_flag() | CHUNK_END,
         }
     }
+
+    /// Returns the chaining value of this chunk when it is not the root.
+    #[inline]
+    pub(crate) fn chaining_value(&self) -> [u8; 32] {
+        // Compress from the borrowed state. An [Output] would hold a copy of the last block.
+        let words = compress_cv_scalar(
+            &self.cv,
+            &self.buf,
+            self.chunk_counter,
+            self.buf_len as u32,
+            self.flags | self.start_flag() | CHUNK_END,
+        );
+        le_bytes_from_words_32(&words)
+    }
 }
 
 /// Hashes an aligned subtree starting at chunk `base_counter` in one dispatch.
@@ -286,17 +343,20 @@ pub(crate) fn compress_subtree_non_root(
     input: &[u8],
     base_counter: u64,
     flags: u32,
-) -> [u8; 32] {
+    out: &mut [u8; 32],
+) {
     #[cfg(test)]
     crate::tests::record(crate::tests::Kernel::Subtree(base_counter, input.len()));
 
-    hash_slice_single_dispatch(key, input, base_counter, flags, false)
+    hash_slice_single_dispatch(key, input, base_counter, flags, false, out);
 }
 
 /// Hashes a complete message in one dispatch.
 #[inline]
 pub(crate) fn hash_one_shot(key: &[u32; 8], input: &[u8], flags: u32) -> [u8; 32] {
-    hash_slice_single_dispatch(key, input, 0, flags, true)
+    let mut out = [0; 32];
+    hash_slice_single_dispatch(key, input, 0, flags, true, &mut out);
+    out
 }
 
 /// Packs at most 128 input bytes into one or two compression blocks.

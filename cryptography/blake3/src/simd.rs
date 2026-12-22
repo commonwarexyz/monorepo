@@ -5264,52 +5264,107 @@ fn hash_chunks_in_portable<S: Simd>(
     }
 }
 
-/// Hashes a contiguous message or subtree. The selected backend handles both the chunks and their
-/// parent nodes.
+/// Writes the result of an operation straight into `out`.
+///
+/// A value returned from [dispatch] would leave a second copy in the caller's stack frame.
+struct WriteOp<'a, O> {
+    out: &'a mut [u8; 32],
+    op: O,
+}
+
+impl<S: Simd, O: Operation<S, Output = [u8; 32]>> Operation<S> for WriteOp<'_, O> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        self.out.copy_from_slice(&self.op.portable(simd));
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        self.out.copy_from_slice(&self.op.x86_v4c(simd));
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        self.out.copy_from_slice(&self.op.neon(simd));
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        self.out.copy_from_slice(&self.op.arm_v9(simd));
+    }
+}
+
+/// Hashes a contiguous message or subtree into `out`. The selected backend handles both the
+/// chunks and their parent nodes.
 pub(crate) fn hash_slice_single_dispatch(
     key: &[u32; 8],
     input: &[u8],
     base_counter: u64,
     flags: u32,
     is_root: bool,
-) -> [u8; 32] {
+    out: &mut [u8; 32],
+) {
     if input.len() <= 1024 {
-        return dispatch(HashSingleChunkOp {
+        let op = HashSingleChunkOp {
             key,
             input,
             chunk_counter: base_counter,
             flags,
             is_root,
-        });
+        };
+        return dispatch(WriteOp { op, out });
     }
     match input.len() {
-        4096 => dispatch(Hash4ChunksOp {
-            key,
-            chunks: input.as_chunks::<1024>().0.try_into().unwrap(),
-            base_counter,
-            flags,
-            is_root,
+        4096 => dispatch(WriteOp {
+            op: Hash4ChunksOp {
+                key,
+                chunks: input.as_chunks::<1024>().0.try_into().unwrap(),
+                base_counter,
+                flags,
+                is_root,
+            },
+            out,
         }),
-        8192 => dispatch(Hash8ChunksOp {
-            key,
-            input,
-            base_counter,
-            flags,
-            is_root,
+        8192 => dispatch(WriteOp {
+            op: Hash8ChunksOp {
+                key,
+                input,
+                base_counter,
+                flags,
+                is_root,
+            },
+            out,
         }),
-        16_384 => dispatch(Hash16ChunksOp {
-            key,
-            input,
-            base_counter,
-            flags,
-            is_root,
+        16_384 => dispatch(WriteOp {
+            op: Hash16ChunksOp {
+                key,
+                input,
+                base_counter,
+                flags,
+                is_root,
+            },
+            out,
         }),
-        _ => dispatch(HashSliceOp {
-            key,
-            input,
-            base_counter,
-            flags,
-            is_root,
+        _ => dispatch(WriteOp {
+            op: HashSliceOp {
+                key,
+                input,
+                base_counter,
+                flags,
+                is_root,
+            },
+            out,
         }),
     }
 }
