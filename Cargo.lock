@@ -2566,7 +2566,6 @@ dependencies = [
  "commonware-macros-impl",
  "futures",
  "futures-timer",
- "libc",
  "rstest",
  "tokio",
  "tracing",

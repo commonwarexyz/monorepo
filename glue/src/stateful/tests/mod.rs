@@ -370,8 +370,8 @@ fn state_sync_crash_during_sync() {
 
 #[rstest]
 #[test_group("slow")]
-#[commonware_macros::should_abort(expected = "runtime timeout")]
 #[test_traced("DEBUG")]
+#[should_panic(expected = "runtime timeout")]
 fn state_sync_partitioned_restart_stays_stuck_until_network_heals_single_db(
     #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
 ) {
@@ -385,8 +385,8 @@ fn state_sync_partitioned_restart_stays_stuck_until_network_heals_single_db(
 
 #[rstest]
 #[test_group("slow")]
-#[commonware_macros::should_abort(expected = "runtime timeout")]
 #[test_traced("DEBUG")]
+#[should_panic(expected = "runtime timeout")]
 fn state_sync_partitioned_restart_stays_stuck_until_network_heals_multi_db(
     #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
 ) {

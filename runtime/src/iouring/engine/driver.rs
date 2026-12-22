@@ -1153,6 +1153,7 @@ pub mod tests {
             wheel::BUDGET,
         },
         storage::{hold::Hold, iouring::open::Shared},
+        utils::guard::tests::assert_aborts,
     };
     use commonware_utils::{NZU32, NZUsize, TestRng, channel::oneshot, sync::Mutex};
     use rand::RngExt as _;
@@ -4273,7 +4274,7 @@ pub mod tests {
     #[test]
     fn test_dropped_completion_aborts_worker_cleanup() {
         // The lost completion prevents safe retirement of the pending receive.
-        commonware_macros::assert_aborts("dropped_cqe", &format!("code: {}", libc::EBADR), || {
+        assert_aborts("dropped_cqe", &format!("code: {}", libc::EBADR), || {
             crate::iouring::Runner::new(
                 crate::iouring::Config::default().with_worker_threads(NZUsize!(1)),
             )

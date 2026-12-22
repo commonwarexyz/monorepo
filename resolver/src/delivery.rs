@@ -763,10 +763,11 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "redelivery requires a cached response")]
+    #[test]
+    #[should_panic(expected = "redelivery requires a cached response")]
     fn test_redeliver_requires_cached_response() {
         let runner = Runner::default();
-        runner.start(|_| async move {
+        runner.test(|_| async move {
             let (consumer, _events) = MockConsumer::<MockKey, Bytes>::new();
             let mut tracker = TestTracker::new(consumer);
             let key = MockKey(7);

@@ -980,7 +980,9 @@ impl Runner {
     /// escaping a poll of the test or any spawned task fails the test with its original
     /// payload, even if the task's handle was dropped.
     ///
-    /// The test runs as the controller with a context for the loopback host. Use
+    /// The test runs as the controller with a context for the loopback host.
+    /// As in [Self::orchestrate], sockets bind to that host or a wildcard address,
+    /// and teardown revokes the host before cancelling its tasks. Use
     /// [crate::Runner::start] to exercise process aborts.
     pub fn test<F, Fut>(self, f: F) -> Fut::Output
     where
@@ -2424,6 +2426,7 @@ mod tests {
         deterministic, reschedule,
         storage::faulty::{PartialWriteMode, WriteConfig},
         telemetry::metrics::Counter,
+        utils::guard::tests::assert_aborts,
     };
     use bytes::Bytes;
     use commonware_macros::test_traced;
@@ -3064,10 +3067,11 @@ mod tests {
     }
 
     #[cfg(not(feature = "external"))]
-    #[commonware_macros::should_abort(expected = "runtime timeout")]
+    #[test]
+    #[should_panic(expected = "runtime timeout")]
     fn test_dropped_sleeper_beyond_timeout() {
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let (started_sender, started_receiver) = oneshot::channel();
             let sleeper = context.child("sleeper").spawn(|context| async move {
                 let mut sleep = Box::pin(context.sleep(Duration::from_secs(20)));
@@ -3082,13 +3086,16 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "runtime timeout")]
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_timeout() {
-        let executor = deterministic::Runner::timed(Duration::from_secs(10));
-        executor.start(|context| async move {
-            loop {
-                context.sleep(Duration::from_secs(1)).await;
-            }
+        assert_aborts("timeout", "runtime timeout", || {
+            let executor = deterministic::Runner::timed(Duration::from_secs(10));
+            executor.start(|context| async move {
+                loop {
+                    context.sleep(Duration::from_secs(1)).await;
+                }
+            });
         });
     }
 
@@ -3718,19 +3725,17 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "executor still has weak references")]
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_context_return() {
-        // Initialize runtime
-        let executor = deterministic::Runner::default();
-
-        // Start runtime
-        let context = executor.start(|context| async move {
-            // Attempt to recover before the runtime has finished
-            context
-        });
-
-        // Should never get this far
-        drop(context);
+        assert_aborts(
+            "context_return",
+            "executor still has weak references",
+            || {
+                let runner = deterministic::Runner::default();
+                drop(runner.start(|context| async move { context }));
+            },
+        );
     }
 
     #[test]
@@ -3772,19 +3777,17 @@ mod tests {
     }
 
     #[cfg(not(feature = "external"))]
-    #[commonware_macros::should_abort(expected = "runtime stalled")]
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_stall() {
-        // Initialize runtime
-        let executor = deterministic::Runner::default();
-
-        // Start runtime
-        executor.start(|_| async move {
-            pending::<()>().await;
+        assert_aborts("stall", "runtime stalled", || {
+            deterministic::Runner::default().start(|_| pending::<()>());
         });
     }
 
     #[cfg(not(feature = "external"))]
-    #[commonware_macros::should_abort(expected = "runtime stalled")]
+    #[test]
+    #[should_panic(expected = "runtime stalled")]
     fn test_external_simulated() {
         // Initialize runtime
         let executor = deterministic::Runner::default();
@@ -3793,11 +3796,11 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(1));
-            tx.send(()).unwrap();
+            let _ = tx.send(());
         });
 
         // Start runtime
-        executor.start(|_| async move {
+        executor.test(|_| async move {
             rx.await.unwrap();
         });
     }
@@ -4096,11 +4099,12 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "read length exceeds buffer capacity")]
+    #[test]
+    #[should_panic(expected = "read length exceeds buffer capacity")]
     fn test_storage_fault_extent_read_buf_capacity() {
         let cfg = Config::default()
             .with_storage_fault_config(FaultConfig::default().read(probability!(1.0)));
-        Runner::new(cfg).start(|context| async move {
+        Runner::new(cfg).test(|context| async move {
             let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
             let _ = blob
                 .read_at_buf(

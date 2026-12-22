@@ -1212,10 +1212,11 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "assertion failed")]
+    #[test]
+    #[should_panic(expected = "assertion failed")]
     fn test_add_retry_duplicate_panics() {
         let runner = Runner::default();
-        runner.start(|context| async {
+        runner.test(|context| async {
             let mut fetcher = create_test_fetcher(context);
 
             fetcher.add_retry(MockKey(1));

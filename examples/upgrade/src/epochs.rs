@@ -295,11 +295,10 @@ mod tests {
 
     /// Checks that naming an already-named epoch with another era panics, even when both eras
     /// share the same committee and marshal mode.
-    #[commonware_macros::should_abort(
-        expected = "an epoch must keep the era it was first named with"
-    )]
+    #[test]
+    #[should_panic(expected = "an epoch must keep the era it was first named with")]
     fn naming_same_epoch_with_different_era_panics() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut epochs =
                 Epochs::init(context.child("first"), "epochs".into(), page_cache()).await;
             epochs.name(Epoch::new(10), Era::Rekeyed).await;

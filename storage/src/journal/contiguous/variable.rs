@@ -6351,11 +6351,11 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "positions must be strictly increasing")]
     #[test_traced]
+    #[should_panic(expected = "positions must be strictly increasing")]
     fn test_variable_read_many_rejects_unsorted_positions() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let cfg = Config {
                 partition: "read-many-unsorted".into(),
                 items_per_section: NZU64!(5),
@@ -6378,12 +6378,12 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "positions must be strictly increasing")]
     #[test_traced]
+    #[should_panic(expected = "positions must be strictly increasing")]
     fn test_variable_read_many_rejects_duplicate_positions() {
         // Duplicates are not strictly increasing either.
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let cfg = Config {
                 partition: "read-many-duplicate".into(),
                 items_per_section: NZU64!(5),
@@ -11749,11 +11749,11 @@ mod tests {
     }
 
     /// Test `init_sync` with invalid parameters.
-    #[commonware_macros::should_abort(expected = "range must not be empty")]
     #[test_traced]
+    #[should_panic(expected = "range must not be empty")]
     fn test_init_sync_invalid_parameters() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let cfg = Config {
                 partition: "test-invalid".into(),
                 items_per_section: NZU64!(5),

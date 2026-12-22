@@ -2654,9 +2654,9 @@ mod tests {
     #[rstest::rstest]
     #[case::build(true)]
     #[case::verify(false)]
-    #[commonware_macros::should_abort(expected = "storage failure: injected")]
+    #[should_panic(expected = "storage failure: injected")]
     fn execution_failure_during_shutdown(#[case] build: bool) {
-        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(5)).test(|context| async move {
             // Signal shutdown during the application call, after the actor chose to poll it.
             let stop = context.child("stop");
             let fail = move || {
@@ -2697,10 +2697,10 @@ mod tests {
     #[rstest::rstest]
     #[case::closed(RuntimeError::Closed)]
     #[case::aborted(RuntimeError::Aborted)]
-    #[commonware_macros::should_abort(expected = "floor prefetch failed")]
+    #[should_panic(expected = "floor prefetch failed")]
     #[case::failed(RuntimeError::ReadFailed)]
     fn floor_prefetch_error_stops_processing(#[case] error: RuntimeError) {
-        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(5)).test(|context| async move {
             // Hold the block's sync open while the floor read runs.
             let (mut mailbox, control, _subscriber, _marshal, actor) =
                 spawn_processing(&context, "prefetch-error", None).await;
@@ -5013,9 +5013,10 @@ mod tests {
 
     /// A live floor above the successor of the applied tip makes marshal deliver a block that
     /// skips an unapplied height. Processing panics instead of applying it.
-    #[commonware_macros::should_abort(expected = "finalized block skips unapplied heights")]
+    #[test]
+    #[should_panic(expected = "finalized block skips unapplied heights")]
     fn live_floor_skip_panics() {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).test(|context| async move {
             let mut signing = context.child("signing");
             let fixture =
                 scheme_mocks::fixture(&mut signing, b"_COMMONWARE_GLUE_PROCESSING_SKIP", 1);
@@ -5756,9 +5757,10 @@ mod tests {
 
     /// A flush failure must panic the processing loop with the database identified and leave the
     /// block unacknowledged.
-    #[commonware_macros::should_abort(expected = "database sync failed (type")]
+    #[test]
+    #[should_panic(expected = "database sync failed (type")]
     fn flush_failure_panics_processing() {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).test(|context| async move {
             let (mut mailbox, control, _subscriber, _marshal, actor) =
                 spawn_processing(&context, "gated-failure", None).await;
 

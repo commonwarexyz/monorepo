@@ -980,10 +980,11 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "maximum message size exceeds stream limit")]
+    #[test]
+    #[should_panic(expected = "maximum message size exceeds stream limit")]
     fn test_max_message_size_exceeds_stream_limit() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let config = Config::test(
                 ed25519::PrivateKey::from_seed(0),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1008,9 +1009,10 @@ mod tests {
         }
     }
 
-    #[commonware_macros::should_abort(expected = "maximum message size exceeds stream limit")]
+    #[test]
+    #[should_panic(expected = "maximum message size exceeds stream limit")]
     fn test_max_message_size_above_stream_boundary() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
             let config = Config::test(
                 ed25519::PrivateKey::from_seed(0),
@@ -1021,8 +1023,8 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "message too large")]
     #[test_traced]
+    #[should_panic(expected = "message too large")]
     fn test_message_too_large() {
         // Configure test
         let base_port = 3000;
@@ -1030,7 +1032,7 @@ mod tests {
 
         // Initialize context
         let executor = deterministic::Runner::seeded(0);
-        executor.start(|mut context| async move {
+        executor.test(|mut context| async move {
             // Create peers
             let mut nodes = Vec::new();
             for i in 0..n {

@@ -1285,12 +1285,12 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "usize value is larger than u32")]
     #[test_traced]
+    #[should_panic(expected = "usize value is larger than u32")]
     fn test_value_too_big_error() {
         // Initialize the deterministic context
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             // Create a metadata store
             let cfg = Config {
                 partition: "test".into(),

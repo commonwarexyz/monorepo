@@ -7508,11 +7508,11 @@ mod tests {
 
     // The sync failure surfaces when `verified` awaits the durable-sync handle, which
     // applies the fatal policy: panic rather than resolve a recoverable verdict.
-    #[commonware_macros::should_abort(expected = "failed to sync verified")]
     #[test_traced("WARN")]
+    #[should_panic(expected = "failed to sync verified")]
     fn test_mailbox_verified_sync_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture {
                 participants,
                 schemes,
@@ -7659,11 +7659,11 @@ mod tests {
 
     // Twin of `test_mailbox_verified_sync_failure_panics` for the certify barrier:
     // `certified` awaits the composed block + notarization sync handle.
-    #[commonware_macros::should_abort(expected = "failed to sync certified")]
     #[test_traced("WARN")]
+    #[should_panic(expected = "failed to sync certified")]
     fn test_mailbox_certified_sync_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture {
                 participants,
                 schemes,
@@ -7713,11 +7713,11 @@ mod tests {
     // A notarization's durable sync is observed by the actor's sync pool rather than
     // a consensus caller. The fatal policy must still apply: a sync failure panics
     // the actor instead of being silently swallowed.
-    #[commonware_macros::should_abort(expected = "failed to sync notarization")]
     #[test_traced("WARN")]
+    #[should_panic(expected = "failed to sync notarization")]
     fn test_notarization_sync_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture {
                 participants,
                 schemes,
@@ -7774,11 +7774,11 @@ mod tests {
 
     // Archive read failures are fatal to the actor: a digest lookup whose read
     // fails panics, and `None` is reserved for a block the archive does not hold.
-    #[commonware_macros::should_abort(expected = "failed to get block")]
     #[test_traced("WARN")]
+    #[should_panic(expected = "failed to get block")]
     fn test_get_info_by_digest_read_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture {
                 participants,
                 schemes,
@@ -8628,11 +8628,11 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "floor finalization must verify")]
     #[test_traced("WARN")]
+    #[should_panic(expected = "floor finalization must verify")]
     fn test_standard_start_floor_rejects_invalid_finalization() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let Fixture {
@@ -8661,11 +8661,11 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "floor finalization must verify")]
     #[test_traced("WARN")]
+    #[should_panic(expected = "floor finalization must verify")]
     fn test_standard_set_floor_rejects_invalid_finalization() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let Fixture {
@@ -11306,13 +11306,11 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(
-        expected = "stored genesis block does not match configured anchor"
-    )]
     #[test_traced("WARN")]
+    #[should_panic(expected = "stored genesis block does not match configured anchor")]
     fn test_standard_restart_rejects_mismatched_genesis_anchor() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let partition_prefix = "restart-keeps-existing-genesis";
@@ -13285,11 +13283,11 @@ mod tests {
     #[rstest]
     #[case::closed(commonware_runtime::Error::Closed)]
     #[case::aborted(commonware_runtime::Error::Aborted)]
-    #[test_attr(commonware_macros::should_abort(expected = "failed to sync certified"))]
+    #[should_panic(expected = "failed to sync certified")]
     fn test_certified_reports_block_failure_during_shutdown(
         #[case] error: commonware_runtime::Error,
     ) {
-        deterministic::Runner::timed(Duration::from_secs(15)).start(|mut context| async move {
+        deterministic::Runner::timed(Duration::from_secs(15)).test(|mut context| async move {
             let (schemes, pending, mut mailbox, _actor) = delayed_cache(
                 &mut context,
                 RecordingBuffer::default(),

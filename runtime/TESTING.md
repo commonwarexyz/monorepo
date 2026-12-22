@@ -93,21 +93,9 @@ Run these tests with `just test` or `cargo nextest run` so each has its own
 process. With plain `cargo test`, an abort ends the entire test binary and can
 lose captured diagnostics. Use `cargo test -- --nocapture` to see the message.
 
-To verify an actual abort, run the test in a child process. On Unix,
-`#[commonware_macros::should_abort]` checks for `SIGABRT` and optionally
-matches the diagnostic on standard error.
-
-```rust
-#[commonware_macros::should_abort(expected = "invalid state")]
-fn invalid_state_aborts() {
-    use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic};
-
-    deterministic::Runner::default().start(|ctx| async move {
-        drop(ctx.child("worker").spawn(|_| async { panic!("invalid state") }));
-        std::future::pending::<()>().await;
-    });
-}
-```
+Use a subprocess only when the test needs to observe process termination.
+Runtime tests use the private `assert_aborts` helper in
+`src/utils/guard/tests.rs` to check for `SIGABRT` and a diagnostic.
 
 To inspect an application failure in an unwind build, catch it inside the
 task and return a `Result`. Awaiting a task handle cannot catch its panic.

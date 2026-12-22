@@ -8997,11 +8997,11 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "positions must be strictly increasing")]
     #[test_traced]
+    #[should_panic(expected = "positions must be strictly increasing")]
     fn test_read_many_rejects_unsorted_positions() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let cfg = test_cfg(NZU64!(10));
             let mut journal = Journal::init(context.child("j"), cfg).await.unwrap();
             for i in 0..5u64 {
@@ -9013,12 +9013,12 @@ mod tests {
         });
     }
 
-    #[commonware_macros::should_abort(expected = "positions must be strictly increasing")]
     #[test_traced]
+    #[should_panic(expected = "positions must be strictly increasing")]
     fn test_read_many_rejects_duplicate_positions() {
         // Duplicates are not strictly increasing either.
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let cfg = test_cfg(NZU64!(10));
             let mut journal = Journal::init(context.child("j"), cfg).await.unwrap();
             for i in 0..5u64 {

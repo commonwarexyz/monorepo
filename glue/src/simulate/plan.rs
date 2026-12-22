@@ -14,7 +14,7 @@ use commonware_p2p::{
     Manager as _,
     simulated::{self, Link, Network},
 };
-use commonware_runtime::{Clock, Runner as _, Spawner, Supervisor as _, deterministic};
+use commonware_runtime::{Clock, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{Array, NZUsize, TryCollect, channel::mpsc, ordered::Set, probability};
 use rand::seq::{IndexedRandom, SliceRandom};
 use std::{
@@ -217,7 +217,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
     }
 
     /// Enable deterministic storage fault injection for the simulation.
-    /// If a validator panics on a storage error, the simulation ends.
+    /// A validator panic fails the entire run, even if a restart is scheduled.
     pub const fn with_storage_fault(mut self, faults: deterministic::FaultConfig) -> Self {
         self.storage_fault = Some(faults);
         self
@@ -877,12 +877,15 @@ impl<D: EngineDefinition> Plan<D> {
     }
 
     /// Run the simulation synchronously with an explicit seed.
+    ///
+    /// All validators share a loopback host under [deterministic::Runner::test].
+    /// In unwind builds a panic escaping a validator poll fails the calling test.
     pub fn run_with_seed(&self, seed: u64) -> Result<PlanResult<D>, String> {
         let cfg = deterministic::Config::new()
             .with_seed(seed)
             .with_timeout(self.timeout);
         let runner = deterministic::Runner::new(cfg);
-        runner.start(|ctx| self.run_inner(ctx, Team::start))
+        runner.test(|ctx| self.run_inner(ctx, Team::start))
     }
 }
 
@@ -894,7 +897,7 @@ mod tests {
     };
     use commonware_consensus::types::{Epoch, Height, Round, View};
     use commonware_cryptography::{Signer as _, ed25519};
-    use commonware_runtime::{Clock, Handle, Quota, Spawner};
+    use commonware_runtime::{Clock, Handle, Quota, Runner as _, Spawner};
     use commonware_utils::{sync::Mutex, vec::NonEmptyVec};
     use std::{
         future::Future,
@@ -1389,7 +1392,8 @@ mod tests {
     }
 
     /// Draining the accepted backlog after completion must not start delayed validators.
-    #[commonware_macros::should_abort(expected = "delayed validators were never started")]
+    #[test]
+    #[should_panic(expected = "delayed validators were never started")]
     fn delayed_start_does_not_follow_completion() {
         // The active node queues three tips at once. Completion commits after the
         // first tip, while the delay round is only reached by the queued third tip.
@@ -1653,9 +1657,8 @@ mod tests {
     }
 
     /// A participant that passes the window before another enters it fails the run.
-    #[commonware_macros::should_abort(
-        expected = "reported processed height must not be past the crash window"
-    )]
+    #[test]
+    #[should_panic(expected = "reported processed height must not be past the crash window")]
     fn processed_height_crash_requires_every_participant_inside_window() {
         // The fast validator processes height 10, past the window, after about 100ms. The slow
         // validator has then processed only height 3 and has yet to enter the window.

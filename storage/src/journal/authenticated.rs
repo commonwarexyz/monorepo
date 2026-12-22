@@ -2181,9 +2181,10 @@ mod tests {
     }
 
     /// A non-increasing batch panics deterministically, even when fully cached.
-    #[commonware_macros::should_abort(expected = "positions must be strictly increasing")]
+    #[test]
+    #[should_panic(expected = "positions must be strictly increasing")]
     fn test_read_many_rejects_unsorted_positions() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut journal = create_empty_journal::<mmr::Family>(context, "unsorted").await;
             for i in 0..2u8 {
                 let op = create_operation::<mmr::Family>(i);
