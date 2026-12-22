@@ -28,7 +28,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_actor::mailbox;
-use commonware_codec::{Decode, Encode, Read};
+use commonware_codec::{Decode, Encode, EncodeSize, Read};
 use commonware_cryptography::{
     Digested, Digestible,
     certificate::{Provider, Roster, ScopeCfg, Scoped, Verifier},
@@ -40,7 +40,7 @@ use commonware_resolver::{Delivery, Outcome, Resolution, Resolver, TargetedResol
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell,
     telemetry::{
-        metrics::{Gauge, GaugeExt, MetricsExt as _},
+        metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
         traces::TracedExt as _,
     },
 };
@@ -193,6 +193,8 @@ where
     finalized_height: Gauge,
     // Latest processed height
     processed_height: Gauge,
+    // Encoded bytes of processed blocks
+    finalized_block_bytes: Counter,
 }
 
 impl<E, V, P, FC, FB, ES, T, A, N> Actor<E, V, P, FC, FB, ES, T, A, N>
@@ -366,6 +368,10 @@ where
             "Height of the highest stored finalization",
         );
         let processed_height = context.gauge("processed_height", "Processed height of application");
+        let finalized_block_bytes = context.counter(
+            "finalized_block_bytes",
+            "Encoded bytes of finalized blocks processed by the application",
+        );
         if let Some(last_processed_height) = last_processed_height {
             let _ = processed_height.try_set(last_processed_height.get());
         }
@@ -425,6 +431,7 @@ where
                 finalized_blocks,
                 finalized_height,
                 processed_height,
+                finalized_block_bytes,
             },
             Mailbox::new(sender, reader, config.max_pending_acks),
             floor,
@@ -812,12 +819,13 @@ where
         // Start with the ack that woke this `select_loop!` arm.
         let mut pending = Some(self.pending_acks.complete_current(result));
         loop {
-            let (height, result) = pending.take().expect("pending ack must exist");
+            let (height, bytes, result) = pending.take().expect("pending ack must exist");
             match result {
                 Ok(()) => {
                     // Apply in-memory progress updates for this acknowledged
                     // block. The metadata sync below makes drained updates durable.
                     // Only archived blocks are dispatched, so the block is stored.
+                    self.finalized_block_bytes.inc_by(bytes);
                     self.update_processed(Processed::Block(height), resolver);
                     self = self
                         .cover_processed(height, buffer, application, resolver)
@@ -2460,10 +2468,13 @@ where
             let height = block.height();
             assert_eq!(height, next_height, "finalized block height mismatch");
 
+            let block = V::into_shared(block);
+            let bytes = block.encode_size() as u64;
             let (ack, ack_waiter) = A::handle();
-            application.report(Update::Block(V::into_shared(block), ack));
+            application.report(Update::Block(block, ack));
             self.pending_acks.enqueue(PendingAck {
                 height,
+                bytes,
                 receiver: ack_waiter,
             });
             self.staged.retain(height.next());
