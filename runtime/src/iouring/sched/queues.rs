@@ -286,6 +286,14 @@ impl Queues {
             .any(|victim| self.locals[victim].steal_into(ready) > 0)
     }
 
+    /// Whether the global queue's mirror is nonzero, or any run queue holds an
+    /// unclaimed backlog that a steal would take from. Reads the mirror first,
+    /// so a caller that sees the length a take left also sees the share that
+    /// take queued. The answer is a snapshot, as with [`Self::has_stealable`].
+    pub fn has_work(&self) -> bool {
+        !self.global.is_empty() || self.locals.iter().any(LocalQueue::is_stealable)
+    }
+
     /// Whether a run queue other than worker `index`'s holds an unclaimed
     /// backlog that a steal would take from. The answer is a snapshot, and
     /// another worker can pop or claim the backlog before a later steal.
