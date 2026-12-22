@@ -884,7 +884,9 @@ where
             let items = self.cfg.prunable_items_per_section.get();
             let section = View::new(min_view.get() / items * items);
             if !section.is_zero() {
-                self.view_floor = self.view_floor.max(Some(Round::new(round.epoch(), section)));
+                self.view_floor = self
+                    .view_floor
+                    .max(Some(Round::new(round.epoch(), section)));
             }
         }
         self

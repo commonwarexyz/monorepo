@@ -2213,33 +2213,40 @@ mod tests {
 
         // Prune a cache that holds a notarization in its first and last sections.
         let runner = deterministic::Runner::timed(Duration::from_secs(10));
-        let ((schemes, recorded), checkpoint) = runner.start_and_recover(|mut context| async move {
-            let Fixture { schemes, .. } =
-                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let mut cache = init_seed_cache(context, PREFIX).await;
-            if let Some(view) = before_open {
-                cache = cache
-                    .prune_by_view(Round::new(epoch, View::new(view)))
-                    .await;
-            }
-            for view in [5, 25] {
-                let round = Round::new(epoch, View::new(view));
-                let notarization = notarize(&schemes, round);
-                let sync;
-                (cache, sync) = cache
-                    .put_notarization(round, notarization.proposal.payload, &notarization)
-                    .await;
-                sync.await.expect("notarization must sync");
-            }
-            for &view in prunes {
-                cache = cache
-                    .prune_by_view(Round::new(epoch, View::new(view)))
-                    .await;
-            }
-            let recorded = cache.view_floor();
-            assert_eq!(recorded, floor.map(|view| Round::new(epoch, View::new(view))));
-            (schemes, recorded)
-        });
+        let ((schemes, recorded), checkpoint) =
+            runner.start_and_recover(|mut context| async move {
+                let Fixture { schemes, .. } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let mut cache = init_seed_cache(context, PREFIX).await;
+                if let Some(view) = before_open {
+                    cache = cache
+                        .prune_by_view(Round::new(epoch, View::new(view)))
+                        .await;
+                }
+                for view in [5, 25] {
+                    let round = Round::new(epoch, View::new(view));
+                    let notarization = notarize(&schemes, round);
+                    let sync;
+                    (cache, sync) = cache
+                        .put_notarization(round, notarization.proposal.payload, &notarization)
+                        .await;
+                    sync.await.expect("notarization must sync");
+                }
+                for &view in prunes {
+                    cache = cache
+                        .prune_by_view(Round::new(epoch, View::new(view)))
+                        .await;
+                }
+                let recorded = cache.view_floor();
+                assert_eq!(
+                    recorded,
+                    floor.map(|view| Round::new(epoch, View::new(view)))
+                );
+                (schemes, recorded)
+            });
 
         // Report every view again, and one from the next epoch.
         deterministic::Runner::from(checkpoint).start(|context| async move {
