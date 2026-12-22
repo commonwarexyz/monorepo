@@ -40,6 +40,9 @@ fn log2(numer: BigUint, denom: BigUint, binary_digits: usize) -> (BigInt, bool) 
     if normalized_numer == normalized_denom {
         return (BigInt::from(integer_part) << binary_digits, false);
     }
+    if binary_digits == 0 {
+        return (BigInt::from(integer_part), true);
+    }
 
     // Extract binary fractional digits using the square-and-compare method.
     // At this point, normalized is in (1, 2), so log2(normalized) is in (0, 1).
@@ -53,7 +56,7 @@ fn log2(numer: BigUint, denom: BigUint, binary_digits: usize) -> (BigInt, bool) 
         let width = binary_digits + guard_bits;
         guard_bits *= 2;
 
-        // Bounds are fixed-point numbers with `width` fractional bits.
+        // Maintain lower <= value * 2^width < upper through each square and halving.
         let two = BigUint::one() << (width + 1);
         let mut lower = (&normalized_numer << width) / &normalized_denom;
         let mut upper = &lower + 1u8;
@@ -69,7 +72,7 @@ fn log2(numer: BigUint, denom: BigUint, binary_digits: usize) -> (BigInt, bool) 
                 fractional_bits |= &one;
                 lower >>= 1;
                 upper = (upper >> 1) + 1u8;
-            } else if upper >= two {
+            } else if upper > two {
                 continue 'retry;
             }
         }
@@ -254,8 +257,12 @@ mod tests {
 
         // floor <= log2(value) < floor + ulp, with every term multiplied by 2^binary_digits and
         // used as an exponent of 2.
-        let digits = (&floor / &ulp).to_integer();
-        let digits = i32::try_from(digits).unwrap();
+        let scaled = &floor / &ulp;
+        assert!(
+            scaled.is_integer(),
+            "{numer}/{denom} at {binary_digits} digits"
+        );
+        let digits = i32::try_from(scaled.numer()).unwrap();
         let two = BigRational::from_u64(2);
         let power = value.pow(1 << binary_digits);
         let lower = two.pow(digits);
