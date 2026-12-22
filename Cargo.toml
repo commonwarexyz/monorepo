@@ -90,7 +90,7 @@ homepage = "https://commonware.xyz"
 rust-version = "1.95.0"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(benchmark_tracking)', 'cfg(generate_conformance_tests)', 'cfg(commonware_stability_WIP)', 'cfg(commonware_stability_ALPHA)', 'cfg(commonware_stability_BETA)', 'cfg(commonware_stability_GAMMA)', 'cfg(commonware_stability_DELTA)', 'cfg(commonware_stability_EPSILON)', 'cfg(commonware_stability_RESERVED)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(benchmark_tracking)', 'cfg(fuzzing)', 'cfg(generate_conformance_tests)', 'cfg(commonware_stability_WIP)', 'cfg(commonware_stability_ALPHA)', 'cfg(commonware_stability_BETA)', 'cfg(commonware_stability_GAMMA)', 'cfg(commonware_stability_DELTA)', 'cfg(commonware_stability_EPSILON)', 'cfg(commonware_stability_RESERVED)'] }
 unused_must_use = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }
 warnings = "deny"
@@ -196,9 +196,9 @@ crossbeam-queue = "0.3.13"
 crossbeam-utils = "0.8.22"
 crossterm = "0.29.0"
 ctutils = "0.4.2"
-curve25519-dalek = { version = "5.0.0", features = ["digest"] }
+curve25519-dalek = { version = "5.1.0", features = ["digest"] }
 dashmap = "6.2.1"
-ecdsa = { version = "0.17.0", default-features = false }
+ecdsa = { version = "0.17.1", default-features = false }
 ed25519-consensus = "2.1.0"
 either = "1.16.0"
 fixedbitset = { version = "0.5.7", default-features = false }
@@ -377,6 +377,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-wots-c]
+opt-level = 3
+
+[profile.test.package.commonware-simd]
 opt-level = 3
 
 [profile.test.package.commonware-stream-wots-c]

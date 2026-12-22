@@ -445,11 +445,9 @@ impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let raw = buf
-            .try_take_owned::<Bytes>(V::PARAMS.sig_size)
-            .map_err(|_| CodecError::EndOfBuffer)?;
+        // A certificate should retain only the signature bytes from each vote.
         Ok(Self {
-            raw,
+            raw: u8::read_vec(buf, Self::SIZE, &())?.into(),
             _variant: PhantomData,
         })
     }
@@ -571,6 +569,7 @@ mod tests {
     use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_formatting::from_hex;
     use commonware_utils::test_rng;
+    use rstest::rstest;
     use std::{format, vec::Vec};
 
     fn verify_kat<V: Variant>(kat_text: &str) {
@@ -670,24 +669,43 @@ mod tests {
         ));
     }
 
-    /// Check all 12 parameter sets against faest-sign/faest-ref v3.0.4.
-    #[test]
-    fn kat_all_12_faest_v3_variants() {
-        verify_kat::<Faest128s>(include_str!("test_vectors/faest_128s.txt"));
-        verify_kat::<Faest128f>(include_str!("test_vectors/faest_128f.txt"));
-        verify_kat::<FaestEm128s>(include_str!("test_vectors/faest_em_128s.txt"));
-        verify_kat::<FaestEm128f>(include_str!("test_vectors/faest_em_128f.txt"));
-        verify_kat::<Faest192s>(include_str!("test_vectors/faest_192s.txt"));
-        verify_kat::<Faest192f>(include_str!("test_vectors/faest_192f.txt"));
-        verify_kat::<FaestEm192s>(include_str!("test_vectors/faest_em_192s.txt"));
-        verify_kat::<FaestEm192f>(include_str!("test_vectors/faest_em_192f.txt"));
-        verify_kat::<Faest256s>(include_str!("test_vectors/faest_256s.txt"));
-        verify_kat::<Faest256f>(include_str!("test_vectors/faest_256f.txt"));
-        verify_kat::<FaestEm256s>(include_str!("test_vectors/faest_em_256s.txt"));
-        verify_kat::<FaestEm256f>(include_str!("test_vectors/faest_em_256f.txt"));
+    /// Check each parameter set against faest-sign/faest-ref v3.0.4.
+    /// Small variants are grouped before fast variants so round-robin slice partitioning splits
+    /// the heavier small cases evenly across shards.
+    #[rstest]
+    #[case::faest_128s(PhantomData::<Faest128s>, include_str!("test_vectors/faest_128s.txt"))]
+    #[case::faest_em_128s(PhantomData::<FaestEm128s>, include_str!("test_vectors/faest_em_128s.txt"))]
+    #[case::faest_192s(PhantomData::<Faest192s>, include_str!("test_vectors/faest_192s.txt"))]
+    #[case::faest_em_192s(PhantomData::<FaestEm192s>, include_str!("test_vectors/faest_em_192s.txt"))]
+    #[case::faest_256s(PhantomData::<Faest256s>, include_str!("test_vectors/faest_256s.txt"))]
+    #[case::faest_em_256s(PhantomData::<FaestEm256s>, include_str!("test_vectors/faest_em_256s.txt"))]
+    #[case::faest_128f(PhantomData::<Faest128f>, include_str!("test_vectors/faest_128f.txt"))]
+    #[case::faest_em_128f(PhantomData::<FaestEm128f>, include_str!("test_vectors/faest_em_128f.txt"))]
+    #[case::faest_192f(PhantomData::<Faest192f>, include_str!("test_vectors/faest_192f.txt"))]
+    #[case::faest_em_192f(PhantomData::<FaestEm192f>, include_str!("test_vectors/faest_em_192f.txt"))]
+    #[case::faest_256f(PhantomData::<Faest256f>, include_str!("test_vectors/faest_256f.txt"))]
+    #[case::faest_em_256f(PhantomData::<FaestEm256f>, include_str!("test_vectors/faest_em_256f.txt"))]
+    fn kat_faest_v3<V: Variant>(#[case] _variant: PhantomData<V>, #[case] vectors: &str) {
+        verify_kat::<V>(vectors);
     }
 
-    fn roundtrip_variant<V: Variant>()
+    /// Check key and signature encodings, namespace binding, and message binding for each variant.
+    /// Small variants are grouped before fast variants so round-robin slice partitioning splits
+    /// the heavier small cases evenly across shards.
+    #[rstest]
+    #[case::faest_em_128s(PhantomData::<FaestEm128s>)]
+    #[case::faest_128s(PhantomData::<Faest128s>)]
+    #[case::faest_em_192s(PhantomData::<FaestEm192s>)]
+    #[case::faest_192s(PhantomData::<Faest192s>)]
+    #[case::faest_em_256s(PhantomData::<FaestEm256s>)]
+    #[case::faest_256s(PhantomData::<Faest256s>)]
+    #[case::faest_em_128f(PhantomData::<FaestEm128f>)]
+    #[case::faest_128f(PhantomData::<Faest128f>)]
+    #[case::faest_em_192f(PhantomData::<FaestEm192f>)]
+    #[case::faest_192f(PhantomData::<Faest192f>)]
+    #[case::faest_em_256f(PhantomData::<FaestEm256f>)]
+    #[case::faest_256f(PhantomData::<Faest256f>)]
+    fn variant_public_api_roundtrip<V: Variant>(#[case] _variant: PhantomData<V>)
     where
         PublicKey<V>: TryFrom<&'static [u8]>,
     {
@@ -696,13 +714,13 @@ mod tests {
         let sk = PrivateKey::<V>::random(&mut rng);
         let pk = sk.public_key();
 
-        // Sign the same framed message twice, then vary each part during verification.
+        // Sign the same framed message twice, then verify namespace and message binding.
         let sig1 = sk.sign(b"ns", b"hello faest");
         let sig2 = sk.sign(b"ns", b"hello faest");
         assert_eq!(sig1, sig2, "signing must be deterministic");
         assert!(pk.verify(b"ns", b"hello faest", &sig1));
-        assert!(!pk.verify(b"other", b"hello faest", &sig1));
         assert!(!pk.verify(b"ns", b"other", &sig1));
+        assert!(!pk.verify(b"other", b"hello faest", &sig1));
 
         // PrivateKey formatting must redact key bytes.
         let dbg = format!("{sk:?}");
@@ -725,13 +743,23 @@ mod tests {
         let pk_dec = PublicKey::<V>::decode(pk_bytes).unwrap();
         assert_eq!(pk, pk_dec);
 
-        // Verify again with both the public key and signature decoded from the wire.
         let sig_bytes = sig1.encode();
         assert_eq!(sig_bytes.len(), Signature::<V>::SIZE);
         assert!(Signature::<V>::decode(Copying(&sig_bytes[..sig_bytes.len() - 1])).is_err());
-        let sig_dec = Signature::<V>::decode(sig_bytes).unwrap();
+        let sig_dec = Signature::<V>::decode(sig_bytes.clone()).unwrap();
         assert_eq!(sig1, sig_dec);
-        assert!(pk_dec.verify(b"ns", b"hello faest", &sig_dec));
+
+        // Decoding from a larger record releases the record. Clones share the signature bytes.
+        let record = Bytes::from([sig_bytes.as_ref(), &[0xff; 32]].concat());
+        let mut input = record.clone();
+        let sig_dec = Signature::<V>::read(&mut input).unwrap();
+        assert_eq!(sig1, sig_dec);
+        assert_eq!(input.len(), record.len() - Signature::<V>::SIZE);
+        drop(input);
+        assert!(record.is_unique());
+        for sig in [sig1, sig_dec] {
+            assert!(core::ptr::eq(sig.as_ref(), sig.clone().as_ref()));
+        }
 
         // Reject private key with lowest two key bits both equal to 1.
         let mut bad_sk = sk_bytes.to_vec();
@@ -739,24 +767,9 @@ mod tests {
         assert!(PrivateKey::<V>::decode(Copying(bad_sk.as_slice())).is_err());
     }
 
-    /// Check key and signature encodings and namespace binding for every variant.
+    /// Check public key and signature conversions from slices and fixed-size arrays.
     #[test]
-    fn all_12_variants_public_api_roundtrip() {
-        // Cover the small and fast variants at each security level for both constructions.
-        roundtrip_variant::<Faest128s>();
-        roundtrip_variant::<Faest128f>();
-        roundtrip_variant::<FaestEm128s>();
-        roundtrip_variant::<FaestEm128f>();
-        roundtrip_variant::<Faest192s>();
-        roundtrip_variant::<Faest192f>();
-        roundtrip_variant::<FaestEm192s>();
-        roundtrip_variant::<FaestEm192f>();
-        roundtrip_variant::<Faest256s>();
-        roundtrip_variant::<Faest256f>();
-        roundtrip_variant::<FaestEm256s>();
-        roundtrip_variant::<FaestEm256f>();
-
-        // Check public key and signature conversions from slices and fixed-size arrays.
+    fn fixed_array_conversions() {
         let mut rng = test_rng();
         let sk = PrivateKey::<FaestEm128f>::random(&mut rng);
         let pk = sk.public_key();
@@ -775,10 +788,9 @@ mod tests {
         );
     }
 
-    /// Distinct parameter sets must use distinct tags, even when they accept the same key bytes.
+    /// Every parameter set must have a non-zero, unique deterministic rho tag.
     #[test]
-    fn cross_variant_sf_key_reuse_produces_distinct_iv_pre() {
-        // Check the domain tags independently of the signatures.
+    fn deterministic_rho_tags_are_distinct() {
         let rhos: [&[u8]; 12] = [
             Faest128s::DETERMINISTIC_RHO,
             Faest128f::DETERMINISTIC_RHO,
@@ -801,37 +813,35 @@ mod tests {
                 }
             }
         }
+    }
 
-        // The paired variants agree on the public key. Their distinct tags must separate the
-        // `iv_pre` values derived for the same message.
-        fn check_pair<S: Variant, F: Variant>() {
-            // Decode identical secret bytes under both parameter sets.
-            let mut rng = test_rng();
-            let sk_s = PrivateKey::<S>::random(&mut rng);
-            let raw = sk_s.encode();
-            let sk_f = PrivateKey::<F>::decode(raw).unwrap();
-            assert_eq!(sk_s.public_key().as_ref(), sk_f.public_key().as_ref());
+    /// Distinct parameter sets must derive distinct iv_pre values even when sharing key bytes.
+    #[rstest]
+    #[case::faest_128(PhantomData::<(Faest128s, Faest128f)>)]
+    #[case::faest_em_128(PhantomData::<(FaestEm128s, FaestEm128f)>)]
+    #[case::faest_192(PhantomData::<(Faest192s, Faest192f)>)]
+    #[case::faest_em_192(PhantomData::<(FaestEm192s, FaestEm192f)>)]
+    #[case::faest_256(PhantomData::<(Faest256s, Faest256f)>)]
+    #[case::faest_em_256(PhantomData::<(FaestEm256s, FaestEm256f)>)]
+    fn cross_variant_sf_key_reuse_produces_distinct_iv_pre<S: Variant, F: Variant>(
+        #[case] _pair: PhantomData<(S, F)>,
+    ) {
+        // Decode identical secret bytes under both parameter sets.
+        let mut rng = test_rng();
+        let sk_s = PrivateKey::<S>::random(&mut rng);
+        let raw = sk_s.encode();
+        let sk_f = PrivateKey::<F>::decode(raw).unwrap();
+        assert_eq!(sk_s.public_key().as_ref(), sk_f.public_key().as_ref());
 
-            // Compare the 16 bytes immediately before the opening counter.
-            let sig_s = sk_s.sign(b"ns", b"same subject");
-            let sig_f = sk_f.sign(b"ns", b"same subject");
-            let iv_pre_s = &sig_s[sig_s.len() - 20..sig_s.len() - 4];
-            let iv_pre_f = &sig_f[sig_f.len() - 20..sig_f.len() - 4];
-            assert_ne!(
-                iv_pre_s, iv_pre_f,
-                "the s and f variants must derive distinct iv_pre values for this key and message"
-            );
-            assert!(sk_s.public_key().verify(b"ns", b"same subject", &sig_s));
-            assert!(sk_f.public_key().verify(b"ns", b"same subject", &sig_f));
-        }
-
-        // Cover every pairing of the small and fast parameter sets.
-        check_pair::<Faest128s, Faest128f>();
-        check_pair::<FaestEm128s, FaestEm128f>();
-        check_pair::<Faest192s, Faest192f>();
-        check_pair::<FaestEm192s, FaestEm192f>();
-        check_pair::<Faest256s, Faest256f>();
-        check_pair::<FaestEm256s, FaestEm256f>();
+        // Compare the 16 bytes immediately before the opening counter.
+        let sig_s = sk_s.sign(b"ns", b"same subject");
+        let sig_f = sk_f.sign(b"ns", b"same subject");
+        let iv_pre_s = &sig_s[sig_s.len() - 20..sig_s.len() - 4];
+        let iv_pre_f = &sig_f[sig_f.len() - 20..sig_f.len() - 4];
+        assert_ne!(
+            iv_pre_s, iv_pre_f,
+            "the s and f variants must derive distinct iv_pre values for this key and message"
+        );
     }
 
     /// Reject malformed lengths, modified transcript fields and noncanonical padding.

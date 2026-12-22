@@ -11,8 +11,13 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::metrics::status,
 };
 use commonware_storage::{
-    merkle::Family,
-    qmdb::sync::{Request, Response, Source},
+    Error as _,
+    journal::Error as JournalError,
+    merkle::{Error as MerkleError, Family},
+    qmdb::{
+        Error as QmdbError,
+        sync::{Request, Response, ServeError, Source},
+    },
 };
 use commonware_utils::{
     Array, NonZeroDuration,
@@ -88,6 +93,11 @@ where
 
 /// A QMDB state sync resolver that fetches from peers and serves them from published snapshots.
 ///
+/// A custom snapshot source must convert its errors to [`ServeError`]. Use
+/// [`ServeError::MissingSource`] for an unavailable source and preserve database errors in
+/// [`ServeError::Database`]. A source can report pruned history with
+/// [`QmdbError::OperationPruned`] or [`QmdbError::HistoricalFloorPruned`].
+///
 /// See the [module docs](super) for the fetch and serve contract.
 pub struct Actor<E, N, D, B, F, S, M>
 where
@@ -107,7 +117,7 @@ where
     metrics: ResolverMetrics,
     next_id: u64,
     /// Outstanding snapshot reads for peers.
-    serves: FuturesPool<'static, ()>,
+    serves: FuturesPool<'static, Result<(), QmdbError<F>>>,
     /// Outstanding fanout verdicts and subscriber cancellations.
     work: FuturesPool<'static, ()>,
 }
@@ -122,6 +132,7 @@ where
     S: Send + Sync + 'static,
     M: Source<Family = F> + Clone + 'static,
     Op<M>: Codec + Send + Clone + 'static,
+    ServeError<F>: From<M::Error>,
 {
     /// Creates the actor and its mailbox.
     pub fn new(
@@ -193,7 +204,11 @@ where
             },
             // Drive verdicts and subscription retirement independently of snapshot reads.
             _ = self.work.next_completed() => {},
-            _ = self.serves.next_completed() => {},
+            result = self.serves.next_completed() => match result {
+                Ok(()) => {}
+                Err(err) if err.is_closed_or_aborted() => return,
+                Err(err) => panic!("failed to serve snapshot: {err}"),
+            },
             Some(message) = mailbox_message else continue => {
                 self.handle_mailbox_message(&mut resolver_mailbox, message);
             },
@@ -330,39 +345,56 @@ where
         });
     }
 
-    /// Serves a peer's request from the latest published snapshot.
+    /// Serves a peer's request from one published snapshot.
     fn handle_produce(&mut self, key: Request<F>, response_tx: oneshot::Sender<bytes::Bytes>) {
+        // Check the request limit before pinning a snapshot.
         if let Request::Operations { max_ops, .. } = key
             && max_ops > self.config.max_serve_ops
         {
             self.metrics.serve_requests.inc(status::Status::Dropped);
             return;
         }
-        let Some((source, retry)) = self.subscriber.for_serve() else {
+
+        // A moving sync target can retire the peer's fetch before another network attempt.
+        let Some(snapshot) = self
+            .subscriber
+            .for_serve(move |source| source.snapshot_size().is_some_and(|size| key.size() > size))
+        else {
             self.metrics.serve_requests.inc(status::Status::Dropped);
             return;
         };
         let serve_requests = self.metrics.serve_requests.clone();
 
+        // The publisher can close while a request waits for its snapshot.
         self.serves.push(async move {
-            // A moving lower bound can cancel the peer's next network attempt.
-            // Retry once at publication. Release both the snapshot and any read
-            // resources the error owns before waiting for its replacement.
-            let mut result = source.serve(key).await.ok();
-            drop(source);
-            if result.is_none()
-                && let Some(next) = retry.await
-            {
-                result = next.serve(key).await.ok();
-            }
-
-            let Some((response, _feedback)) = result else {
+            let Some(source) = snapshot.await else {
                 serve_requests.inc(status::Status::Failure);
-                return;
+                return Ok(());
             };
 
-            response_tx.send_lossy(response.encode());
-            serve_requests.inc(status::Status::Success);
+            // A peer can name a pruned range, a future size or a non-commit operation.
+            match source.serve(key).await.map_err(ServeError::from) {
+                Ok((response, _feedback)) => {
+                    response_tx.send_lossy(response.encode());
+                    serve_requests.inc(status::Status::Success);
+                }
+                Err(
+                    ServeError::MissingSource
+                    | ServeError::Database(
+                        QmdbError::OperationPruned(_)
+                        | QmdbError::HistoricalFloorPruned(_)
+                        | QmdbError::NotCommitBoundary(_)
+                        | QmdbError::Journal(JournalError::ItemPruned(_))
+                        | QmdbError::Merkle(
+                            MerkleError::ElementPruned(_) | MerkleError::RangeOutOfBounds(_),
+                        ),
+                    ),
+                ) => {
+                    serve_requests.inc(status::Status::Failure);
+                }
+                Err(ServeError::Database(err)) => return Err(err),
+            }
+            Ok(())
         });
     }
 }
@@ -384,14 +416,15 @@ mod tests {
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic, reschedule,
-        telemetry::metrics::count_running_tasks,
+        Error as RuntimeError, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef,
+        deterministic, reschedule, telemetry::metrics::count_running_tasks,
     };
     use commonware_storage::{
         journal::{
             authenticated::Config as MerkleConfig,
             contiguous::{fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig},
         },
+        merkle::Location as MerkleLocation,
         mmr::{self, Location, Proof},
         qmdb::{any::unordered::fixed, immutable::variable, keyless, sync},
         translator::TwoCap,
@@ -402,7 +435,7 @@ mod tests {
         ordered::Set,
         probability,
         sequence::FixedBytes,
-        sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard, TracedAsyncRwLock},
+        sync::{Mutex, TracedAsyncRwLock},
     };
     use futures::FutureExt as _;
     use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -473,6 +506,10 @@ mod tests {
         type Op = DB::Op;
         type Error = DB::Error;
 
+        fn snapshot_size(&self) -> Option<MerkleLocation<DB::Family>> {
+            self.db.try_read()?.snapshot_size()
+        }
+
         async fn serve(&self, request: Request<DB::Family>) -> sync::source::Result<Self> {
             if let Some(entered) = self.entered.lock().take() {
                 entered.send_lossy(());
@@ -499,29 +536,20 @@ mod tests {
 
     struct FeedbackSource {
         response: Mutex<Option<(TestResponse, sync::Feedback<TestResponse>)>>,
-        buffer: Arc<AsyncMutex<()>>,
-    }
-
-    /// Failed reads keep the shared buffer checked out until the error is dropped.
-    #[derive(Debug, thiserror::Error)]
-    #[error("snapshot cannot answer the request")]
-    struct Miss {
-        _buffer: OwnedAsyncMutexGuard<()>,
     }
 
     impl Source for FeedbackSource {
         type Family = mmr::Family;
         type Digest = sha256::Digest;
         type Op = TestOp;
-        type Error = Miss;
+        type Error = ServeError<mmr::Family>;
 
         async fn serve(&self, _request: Request<mmr::Family>) -> sync::source::Result<Self> {
-            let buffer = self.buffer.clone().lock_owned().await;
             let (response, feedback) = self
                 .response
                 .lock()
                 .take()
-                .ok_or(Miss { _buffer: buffer })?;
+                .ok_or(ServeError::MissingSource)?;
             Ok((response, Some(feedback)))
         }
     }
@@ -820,6 +848,7 @@ mod tests {
         DB: Send + Sync + 'static,
         GatedSource<DB>: Source<Family = mmr::Family>,
         Op<GatedSource<DB>>: Codec + Send + Clone + 'static,
+        ServeError<mmr::Family>: From<<GatedSource<DB> as Source>::Error>,
     {
         let max_serve_ops = NZU64!(16);
         let payload = max_payload_size::<mmr::Family, SnapshotRoot<GatedSource<DB>>>(
@@ -1023,7 +1052,7 @@ mod tests {
             db = db.apply_batch(first).await.unwrap();
             db = db.commit().await.unwrap();
 
-            // Capture applied data before durability, then queue reads without polling them.
+            // Capture applied data before durability.
             let batch = db
                 .new_batch()
                 .write(key, Some(Sha256::hash(&[b"applied"])))
@@ -1035,6 +1064,7 @@ mod tests {
             db = next;
             let snapshot = Arc::new(snapshot);
             let size = db.bounds().end;
+            assert_eq!(snapshot.snapshot_size(), Some(size));
             let requests = [
                 Request::Operations {
                     size,
@@ -1050,9 +1080,12 @@ mod tests {
             for request in requests {
                 expected.push(snapshot.serve(request).await.unwrap().0.encode());
             }
+
+            // Requests within the tip keep this view even while a successor is pending.
             let publication_context = context.child("publication");
             let (mut publisher, subscriber) = Publisher::new(&publication_context);
             publisher.publish(Height::zero(), snapshot);
+            publisher.begin_apply();
             let (mut actor, _mailbox) =
                 Actor::new(context.child("actor"), test_config(), subscriber);
             let mut queue = |request| {
@@ -1094,7 +1127,7 @@ mod tests {
             drop(publisher);
             assert!(queue(current).await.is_err());
             while !actor.serves.is_empty() {
-                actor.serves.next_completed().await;
+                actor.serves.next_completed().await.unwrap();
             }
             for response in pruned {
                 assert!(response.await.is_err());
@@ -1134,7 +1167,9 @@ mod tests {
             let (db, initial) = db.snapshot().await.unwrap();
             let publication_context = context.child("publisher");
             let (mut publisher, subscriber) = Publisher::new(&publication_context);
-            publisher.publish(Height::zero(), Arc::new(initial));
+            let initial = GatedSource::new("initial", Arc::new(initial));
+            let stale_read = initial.next_serve();
+            publisher.publish(Height::zero(), initial);
             let (mut actor, _mailbox) =
                 Actor::new(context.child("actor"), test_config(), subscriber);
             let batch = db
@@ -1159,9 +1194,13 @@ mod tests {
 
             // The same request receives the proof without another network round trip.
             let (_db, snapshot) = db.snapshot().await.unwrap();
-            publisher.publish(Height::new(1), Arc::new(snapshot));
-            actor.serves.next_completed().await;
+            publisher.publish(
+                Height::new(1),
+                GatedSource::new("applied", Arc::new(snapshot)),
+            );
+            actor.serves.next_completed().await.unwrap();
             assert_eq!(receiver.await.unwrap(), expected);
+            assert!(stale_read.await.is_err(), "read the superseded snapshot");
         });
     }
 
@@ -1192,21 +1231,19 @@ mod tests {
             // Drive the queued read to completion and check that the peer receives encoded data.
             let (response_tx, response_rx) = oneshot::channel();
             actor.handle_produce(test_request_at(size), response_tx);
-            actor.serves.next_completed().await;
+            actor.serves.next_completed().await.unwrap();
 
             let payload = response_rx
                 .await
-                .expect("publication must release the waiting request");
+                .expect("the published snapshot must answer");
             assert!(!payload.is_empty());
         });
     }
 
-    #[rstest::rstest]
-    #[case::hit(false)]
-    #[case::retry(true)]
-    fn produce_drops_source_feedback_without_judging(#[case] retry: bool) {
+    #[test]
+    fn serve_uses_one_snapshot_per_request() {
         deterministic::Runner::default().start(|context| async move {
-            // Two publications can share a reusable read buffer.
+            // Only the second snapshot can supply the requested proof.
             let db = init_seeded_db(context.child("resolver_db"), "produce-feedback").await;
             let request = test_request_at(db.db.read().await.bounds().end);
             let (response, _) = db.serve(request).await.unwrap();
@@ -1215,37 +1252,28 @@ mod tests {
             let (_, candidates) = mpsc::channel(1);
             let source = Arc::new(FeedbackSource {
                 response: Mutex::new(Some((response, sync::Feedback::new(verdict, candidates)))),
-                buffer: Arc::default(),
             });
             let publication_context = context.child("publication");
             let (mut publisher, subscriber) = Publisher::new(&publication_context);
-            if retry {
-                let initial = FeedbackSource {
-                    response: Mutex::new(None),
-                    buffer: source.buffer.clone(),
-                };
-                publisher.publish(Height::zero(), Arc::new(initial));
-                publisher.begin_apply();
-            } else {
-                publisher.publish(Height::zero(), source.clone());
-            }
+            let initial = FeedbackSource {
+                response: Mutex::new(None),
+            };
+            publisher.publish(Height::zero(), Arc::new(initial));
+            publisher.begin_apply();
 
-            // A miss must release the buffer before waiting for the next publication.
+            // Publishing before the first read completes must not change its source.
             let (mut actor, _mailbox) =
                 Actor::new(context.child("actor"), test_config(), subscriber);
             let (response_tx, response_rx) = oneshot::channel();
             actor.handle_produce(request, response_tx);
-            if retry {
-                assert!(actor.serves.next_completed().now_or_never().is_none());
-                assert!(
-                    source.buffer.try_lock().is_ok(),
-                    "a failed read must release the buffer before retrying",
-                );
-                publisher.publish(Height::new(1), source);
-            }
+            publisher.publish(Height::new(1), source);
+            actor.serves.next_completed().await.unwrap();
+            assert!(response_rx.await.is_err(), "a miss must end the request");
 
-            // A server forwards the proof without judging its own response.
-            actor.serves.next_completed().await;
+            // A new request can use the proof, leaving its feedback unjudged.
+            let (response_tx, response_rx) = oneshot::channel();
+            actor.handle_produce(request, response_tx);
+            actor.serves.next_completed().await.unwrap();
             assert_eq!(response_rx.await.unwrap(), expected);
             assert!(verdict_rx.await.is_err());
         });
@@ -1904,7 +1932,7 @@ mod tests {
                 "a pending read caused another serve to be dropped"
             );
             for _ in requests {
-                actor.serves.next_completed().await;
+                actor.serves.next_completed().await.unwrap();
             }
             for (response, expected) in responses.into_iter().zip(expected) {
                 assert_eq!(response.await.unwrap(), expected);
@@ -1914,28 +1942,157 @@ mod tests {
     }
 
     #[test]
-    fn failed_serve_does_not_block_another_request() {
+    fn unavailable_history_does_not_block_another_request() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let db = init_seeded_db(context.child("resolver_db"), "failed-serve").await;
+            // A retained commit has a proof. Later sizes are beyond the published tip.
+            let db = init_seeded_db(context.child("resolver_db"), "history").await;
             let size = db.db.read().await.bounds().end;
             let request = test_request_at(size);
             let expected = expected_payload(&db, request).await;
-            let (_publisher, mut actor, _mailbox) =
+            let (mut publisher, mut actor, _mailbox) =
                 test_actor(context.child("actor"), Some(db), test_config());
+            let declined = [size + 1, <mmr::Family as Family>::MAX_LEAVES].map(|size| {
+                let (sender, receiver) = oneshot::channel();
+                actor.handle_produce(test_request_at(size), sender);
+                receiver
+            });
 
-            // Queue an unavailable history beside a request the database can serve.
-            let (failed_tx, failed_rx) = oneshot::channel();
-            actor.handle_produce(test_request_at(size + 1), failed_tx);
+            // Publishing a later commit cannot turn a retained write into a commit.
+            publisher.begin_apply();
+            let (sender, non_commit) = oneshot::channel();
+            actor.handle_produce(test_request_at(size - 1), sender);
             let (response_tx, response_rx) = oneshot::channel();
             actor.handle_produce(request, response_tx);
 
-            // Both reads finish independently, with only the unavailable request failing.
-            for _ in 0..2 {
-                actor.serves.next_completed().await;
+            // No request should wait for the pending publication.
+            while !actor.serves.is_empty() {
+                actor.serves.next_completed().await.unwrap();
             }
-            assert!(failed_rx.await.is_err());
+            for response in declined.into_iter().chain([non_commit]) {
+                assert!(response.await.is_err());
+            }
             assert_eq!(response_rx.await.unwrap(), expected);
-            assert!(actor.serves.is_empty());
+        });
+    }
+
+    #[test]
+    fn pruned_start_needs_no_commit_read() {
+        deterministic::Runner::default().start(|context| async move {
+            // Retain a commit above the pruning boundary.
+            let cfg = db_config("pruned-start");
+            let cache = cfg.log.page_cache.clone();
+            let mut db = TestDb::init(context.child("db"), cfg, None).await.unwrap();
+            let key = Sha256::hash(&[b"key"]);
+            let mut size = Location::new(0);
+            for value in 0u64..32 {
+                let batch = db
+                    .new_batch()
+                    .write(key, Some(Sha256::hash(&[&value.to_be_bytes()])))
+                    .merkleize(&db)
+                    .await
+                    .unwrap();
+                db = db.apply_batch(batch).await.unwrap();
+                if value == 15 {
+                    // Later appends move this commit out of the buffered tail.
+                    db = db.commit().await.unwrap();
+                    let boundary = db.sync_boundary();
+                    db = db.prune(boundary).await.unwrap();
+                    size = db.bounds().end;
+                }
+            }
+            let db = db.commit().await.unwrap();
+            assert!(db.bounds().start > 0);
+            let (_db, snapshot) = db.snapshot().await.unwrap();
+
+            // The same commit is unreadable, but a request below the view needs no I/O.
+            let retained = Request::Boundary {
+                size,
+                start: size - 1,
+            };
+            snapshot.serve(retained).await.unwrap();
+            cache.clear();
+            context.storage().set_read_rate(Some(probability!(1.0)));
+            let result = snapshot.serve(retained).await.map(drop);
+            assert!(
+                matches!(
+                    result,
+                    Err(QmdbError::Journal(JournalError::Runtime(RuntimeError::Io(
+                        _
+                    ))))
+                ),
+                "{result:?}"
+            );
+            let result = snapshot.serve(test_request_at(size)).await.map(drop);
+            assert!(
+                matches!(result, Err(QmdbError::Journal(JournalError::ItemPruned(0)))),
+                "{result:?}"
+            );
+        });
+    }
+
+    struct FailedSnapshot(fn() -> QmdbError<mmr::Family>);
+
+    impl Source for FailedSnapshot {
+        type Family = mmr::Family;
+        type Digest = sha256::Digest;
+        type Op = TestOp;
+        type Error = QmdbError<mmr::Family>;
+
+        async fn serve(&self, _: Request<Self::Family>) -> sync::source::Result<Self> {
+            Err((self.0)())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::operation(|| QmdbError::OperationPruned(Location::new(0)))]
+    #[case::floor(|| QmdbError::HistoricalFloorPruned(Location::new(2)))]
+    fn pruned_snapshot_request_is_declined(#[case] error: fn() -> QmdbError<mmr::Family>) {
+        deterministic::Runner::default().start(|context| async move {
+            // The source reports pruning at the database level.
+            let publication_context = context.child("publication");
+            let (mut publisher, subscriber) = Publisher::new(&publication_context);
+            publisher.publish(Height::zero(), Arc::new(FailedSnapshot(error)));
+            let (mut actor, _mailbox) =
+                Actor::new(context.child("actor"), test_config(), subscriber);
+
+            // The serve completes normally without sending a proof.
+            let (sender, receiver) = oneshot::channel();
+            actor.handle_produce(test_request_at(Location::new(2)), sender);
+            actor.serves.next_completed().await.unwrap();
+            assert!(receiver.await.is_err());
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::closed(|| QmdbError::Journal(JournalError::Runtime(RuntimeError::Closed)))]
+    #[case::aborted(|| QmdbError::Merkle(MerkleError::Journal(JournalError::Runtime(RuntimeError::Aborted))))]
+    #[should_panic(expected = "journal error: runtime error: read failed")]
+    #[case::failed(|| QmdbError::Journal(JournalError::Runtime(RuntimeError::ReadFailed)))]
+    #[should_panic(expected = "data corrupted: invalid commit")]
+    #[case::corrupt(|| QmdbError::DataCorrupted("invalid commit"))]
+    fn interrupted_snapshot_read(#[case] error: fn() -> QmdbError<mmr::Family>) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Leave the apply pending so waiting for another snapshot would stall.
+            let sources = [
+                GatedSource::new("server", FailedSnapshot(error)),
+                GatedSource::new("client", FailedSnapshot(error)),
+            ];
+            let mut pair = spawn_connected_pair(&context, sources, (), TestOp::SIZE).await;
+            pair.publishers[0].begin_apply();
+            let entered = pair.databases[0].next_serve();
+            let request = pair.mailboxes[1].serve(test_request_at(Location::new(2)));
+            futures::pin_mut!(request);
+            select! {
+                _ = &mut request => panic!("request ended before reaching the server"),
+                result = entered => result.unwrap(),
+            }
+
+            // An interruption stops the actor. A storage failure panics with its cause.
+            select! {
+                result = &mut pair.handles[0] => result.unwrap(),
+                _ = &mut request => panic!("an interrupted read must not answer"),
+                _ = context.sleep(Duration::from_secs(1)) => panic!("server kept running"),
+            }
         });
     }
 

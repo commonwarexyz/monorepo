@@ -6,9 +6,13 @@ hash = "2f542c4e827e82c4713dc3992e27067a03eefab4f8c4c35c12d6fb9e7b2c01c8"
 n_cases = 64
 hash = "c395ae9fc9d8dafcc893b781a8a485b0b3fb5663276d29f51ede2b30951c8000"
 
-["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<CertificateProof<ed25519::PublicKey,Epoch2p4Roots2>>"]
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<CertificateProof<ed25519::PublicKey,Sha256Digest,\nEpoch2p4Roots2>>"]
 n_cases = 64
-hash = "cd4369f9615748a763044da6e60aa4371ea0d237d06bb30b4988a0ab76a41afa"
+hash = "081083fe5e6c7a94abed80c7fdc45c3003324c30f7ca206ffd735a8f199a5f8b"
+
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<EpochCommitment<Sha256Digest>>"]
+n_cases = 64
+hash = "9300d7c87ec3e20b06939dbd9c1b8885a4ee4d79a2373625953989fcffb53960"
 
 ["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<EpochRegistration<ed25519::PublicKey,WotsCBlake3W256,\nEpoch2p4Roots2>>"]
 n_cases = 64
@@ -26,17 +30,13 @@ hash = "48d459a14aca9f04027947bfddb8bc6de4d675fff25ce05999fe04b7eb58b224"
 n_cases = 64
 hash = "48d459a14aca9f04027947bfddb8bc6de4d675fff25ce05999fe04b7eb58b224"
 
-["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<EpochSuperRoot>"]
-n_cases = 64
-hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
-
 ["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<LightCertificate<ed25519::PublicKey,WotsCBlake3W512,\nEpoch2p4Roots2>>"]
 n_cases = 64
-hash = "ab42e6668bf64439671e65b1245b576887bb3f0228cf5164215f59e579bb2f44"
+hash = "1c99fd3d223283a417c41887eb4271b54dd6e3d9133a5a2bc40329257a58cd01"
 
-["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<SignerProof<ed25519::PublicKey,Epoch2p4Roots2>>"]
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<SignerProof<ed25519::PublicKey,Sha256Digest,\nEpoch2p4Roots2>>"]
 n_cases = 64
-hash = "734501a3e5b7122a82c19d770d3af8a209baaf8647bb534597d4af600d3bdb4f"
+hash = "357aa9363c545de62837ec726c9dd2ff2e80b2cbd7e0425151442446ecd0e2a9"
 
 ["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<VoteSignature<WotsCBlake3W256,Epoch2p4Roots2>>"]
 n_cases = 64

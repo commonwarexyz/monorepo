@@ -2,7 +2,7 @@
 
 use crate::{
     bls12381::primitives::{group::Private, ops::compute_public, variant::Variant},
-    certificate::{Scheme, mocks::Fixture},
+    certificate::{Roster, mocks::Fixture},
     ed25519,
 };
 use commonware_math::algebra::Random;
@@ -20,7 +20,7 @@ pub fn fixture<S, V, R>(
 where
     V: Variant,
     R: CryptoRng,
-    S: Scheme<Name = ed25519::PublicKey>,
+    S: Roster<Name = ed25519::PublicKey>,
 {
     assert!(n > 0);
 

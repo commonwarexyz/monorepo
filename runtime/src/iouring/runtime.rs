@@ -356,7 +356,7 @@ use crate::{
     utils::{self, FactoryGuard, MetricHandle, Panicker, signal::Stopper, supervision::Tree},
 };
 use commonware_macros::select;
-use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+use commonware_parallel::{Rayon, RayonPools, rayon::ThreadPoolBuilder};
 use commonware_utils::{NZDuration, NZU32, NZUsize, NonZeroDuration, sync::Mutex, sys_rng};
 use rand_core::{Rng, TryCryptoRng, TryRng};
 use std::{
@@ -847,6 +847,8 @@ impl TaskMetrics {
 
 /// Runner-wide services shared by every worker.
 pub struct Shared {
+    /// Placement shared by the runner's compute pools.
+    rayon: RayonPools,
     /// Validated configuration, immutable after startup.
     pub cfg: Config,
     /// Scheduling state of the pool workers.
@@ -1117,12 +1119,14 @@ impl crate::Spawner for Context {
 
 impl crate::Strategizer for Context {
     fn strategy(&self, parallelism: NonZeroUsize) -> Rayon {
-        Rayon::new(
-            ThreadPoolBuilder::new(parallelism)
-                .thread_name(|position| format!("iou-rayon-{}", position.index))
-                .stack_size(self.shared.cfg.thread_stack_size),
-        )
-        .expect("the io_uring Rayon thread pool must build")
+        self.shared
+            .rayon
+            .build(
+                ThreadPoolBuilder::new(parallelism)
+                    .thread_name(|position| format!("iou-rayon-{}", position.index))
+                    .stack_size(self.shared.cfg.thread_stack_size),
+            )
+            .expect("the io_uring Rayon thread pool must build")
     }
 }
 
@@ -2313,6 +2317,7 @@ impl crate::Runner for Runner {
         };
 
         let shared = Arc::new(Shared {
+            rayon: RayonPools::default(),
             cfg: self.cfg,
             pool: Arc::new(pool),
             registry,

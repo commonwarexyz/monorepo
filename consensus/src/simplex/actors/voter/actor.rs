@@ -26,7 +26,10 @@ use crate::{
 };
 use commonware_actor::mailbox;
 use commonware_codec::Read;
-use commonware_cryptography::Digest;
+use commonware_cryptography::{
+    Digest,
+    certificate::{Attester, Verifier},
+};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Recipients, Sender, utils::codec::WrappedSender};
 use commonware_runtime::{
@@ -62,7 +65,7 @@ use std::{
 use tracing::{Instrument as _, Span, debug, info, info_span, trace, warn};
 
 /// A successful verdict needs the original notarization for the application.
-struct Verdict<S: Scheme<D>, D: Digest> {
+struct Verdict<S: Verifier, D: Digest> {
     view: View,
     certified: Option<(Location, Notarization<S, D>)>,
 }
@@ -70,7 +73,7 @@ struct Verdict<S: Scheme<D>, D: Digest> {
 /// Messages built and recorded during an event loop iteration, staged for
 /// broadcast after the journal sync barrier (see [Actor::construct] and
 /// [Actor::notify]).
-struct Staged<S: Scheme<D>, D: Digest> {
+struct Staged<S: Attester, D: Digest> {
     nullify: Option<(bool, Nullify<S>)>,
     certification: Option<Verdict<S, D>>,
     notarize: Option<Notarize<S, D>>,
@@ -323,8 +326,7 @@ impl<
             );
         }
 
-        // A quorum can advance without us. Stop pruning at the vote that spent our highest slot,
-        // even if its round has left memory.
+        // A quorum can advance without us. The signer can still need a vote from a pruned round.
         let mut min = self.state.min_active();
         if let Some((_, view)) = self.last_signed {
             min = min.min(view);
@@ -354,8 +356,8 @@ impl<
         self
     }
 
-    /// Tracks the view that spent the highest local slot. A late vote can spend a higher slot in an
-    /// earlier view, so journal order alone cannot identify it.
+    /// Keeps the view with the highest recovery sequence. A delayed vote can spend a higher
+    /// slot in an earlier view, so journal order can differ from signing order.
     ///
     /// ```text
     /// signing order     nullify(2)    finalize(1)
@@ -363,11 +365,13 @@ impl<
     /// per-view scan        second        first
     /// same-section scan    first         second
     /// ```
-    fn record_signed_slot(&mut self, artifact: &Artifact<S, D>) {
-        if let Some(slot) = self.state.recover_artifact(artifact)
-            && self.last_signed.is_none_or(|(highest, _)| slot > highest)
+    fn apply_local_signature(&mut self, artifact: &Artifact<S, D>) {
+        if let Some(sequence) = self.state.recover_artifact(artifact)
+            && self
+                .last_signed
+                .is_none_or(|(highest, _)| sequence > highest)
         {
-            self.last_signed = Some((slot, artifact.view()));
+            self.last_signed = Some((sequence, artifact.view()));
         }
     }
 
@@ -377,7 +381,7 @@ impl<
     /// iteration target the view being processed and are synced together by
     /// [Self::sync_journal].
     async fn append_journal(mut self, artifact: Artifact<S, D>) -> (Self, Location) {
-        self.record_signed_slot(&artifact);
+        self.apply_local_signature(&artifact);
         let view = artifact.view();
         let section = self.journal_section(view);
         let (offset, _) = rebind(&mut self.journal, |journal| {
@@ -1249,8 +1253,8 @@ impl<
                     self.views_per_section
                 );
 
-                // The vote that spent our highest slot can be at or below the replay floor.
-                self.record_signed_slot(&artifact);
+                // The signer can still need a vote at or below the replay floor.
+                self.apply_local_signature(&artifact);
 
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.

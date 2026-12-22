@@ -18,6 +18,10 @@
 //! `Runner` trait and drives execution of a runtime. The `Context` implements any number of the
 //! other traits to provide core functionality.
 //!
+//! In Tokio and io_uring, each call to [`Strategizer::strategy`] creates a compute pool.
+//! On Linux, pools in the same runner try to use disjoint sets of CPUs.
+//! Clone a strategy to share its workers.
+//!
 //! # Status
 //!
 //! Stability varies by primitive. See [README](https://github.com/commonwarexyz/monorepo#stability) for details.
@@ -1406,6 +1410,8 @@ mod tests {
     };
     use commonware_macros::select;
     use commonware_parallel::Strategy as _;
+    #[cfg(all(target_os = "linux", not(miri)))]
+    use commonware_parallel::mocks::worker_cpu_masks;
     use commonware_utils::{
         NZUsize, SystemTimeExt,
         channel::{mpsc, oneshot},
@@ -4100,6 +4106,42 @@ mod tests {
             // Use the strategy to sum a vector of numbers.
             let sum = strategy.fold(0..10000, || 0i32, |acc, n| acc + n, |a, b| a + b);
             assert_eq!(sum, 10000 * 9999 / 2);
+        });
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[rstest]
+    #[case::tokio(tokio::Runner::default())]
+    #[case::iouring(iouring::Runner::default())]
+    fn test_sibling_strategies_split_cpus<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Strategizer + Metrics,
+    {
+        runner.start(|context| async move {
+            // Check the host can fit both pools before asking for a split.
+            let first = context.child("first").strategy(NZUsize!(2));
+            let Some(initial) = worker_cpu_masks(&first) else {
+                return;
+            };
+            if initial[0].len() < 4 {
+                return;
+            }
+
+            // Read every worker before either strategy can take a home on its own.
+            let second = context.child("second").strategy(NZUsize!(2));
+            let a = worker_cpu_masks(&first).unwrap();
+            let b = worker_cpu_masks(&second).unwrap();
+            assert!(a.iter().chain(&b).all(|mask| mask.len() >= 2));
+            assert!(
+                a.iter()
+                    .flatten()
+                    .all(|cpu| b.iter().all(|mask| !mask.contains(cpu))),
+                "sibling pools overlap on {a:?} and {b:?}"
+            );
+
+            // Releasing the sibling restores the first pool's original masks.
+            drop(second);
+            assert_eq!(worker_cpu_masks(&first).unwrap(), initial);
         });
     }
 

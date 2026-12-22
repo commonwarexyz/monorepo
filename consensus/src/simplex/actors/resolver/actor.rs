@@ -8,15 +8,18 @@ use crate::{
     Epochable, Viewable,
     simplex::{
         actors::{resolver::state::State, voter},
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::{Artifact, Certificate},
     },
     types::{Epoch, View},
 };
 use bytes::Bytes;
 use commonware_actor::mailbox;
-use commonware_codec::{Decode, Encode};
-use commonware_cryptography::Digest;
+use commonware_codec::{Decode, Encode, Read};
+use commonware_cryptography::{
+    Digest,
+    certificate::{Attester, ScopeCfg},
+};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Sender, utils::StaticProvider};
 use commonware_parallel::Strategy;
@@ -37,7 +40,7 @@ use tracing::{Instrument as _, debug, info_span};
 /// Requests are made concurrently to multiple peers.
 pub struct Actor<
     E: Clock + CryptoRng + Metrics + Spawner + Storage,
-    S: Scheme<D>,
+    S: Attester<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,
@@ -64,7 +67,7 @@ pub struct Actor<
 
 impl<
     E: Clock + CryptoRng + Metrics + Spawner + Storage,
-    S: Scheme<D>,
+    S: Attester<Certificate: Read<Cfg: ScopeCfg<Epoch>>> + CertificateVerifier<D>,
     B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,

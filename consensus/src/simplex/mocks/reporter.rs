@@ -10,13 +10,13 @@ use crate::{
             Notarization, Notarize, Nullification, Nullify, NullifyFinalize, Subject,
         },
     },
-    types::{Attributable, Round, View},
+    types::{Attributable, Epoch, Round, View},
 };
 use commonware_actor::Feedback;
-use commonware_codec::{Decode, DecodeExt, Encode};
+use commonware_codec::{Decode, DecodeExt, Encode, Read};
 use commonware_cryptography::{
     Digest,
-    certificate::{Roster, Scheme},
+    certificate::{Attester, Roster, ScopeCfg},
 };
 use commonware_parallel::Sequential;
 use commonware_utils::{
@@ -38,13 +38,13 @@ type Finalizations<S, D> = HashMap<View, (Finalization<S, D>, usize)>;
 
 /// Reporter configuration used in tests.
 #[derive(Clone, Debug)]
-pub struct Config<S: Scheme, L: elector::Config<S>> {
+pub struct Config<S: Attester, L: elector::Config<S>> {
     pub participants: Set<S::Name>,
     pub scheme: S,
     pub elector: L,
 }
 
-pub struct Reporter<E: CryptoRng, S: Scheme, L: elector::Config<S>, D: Digest> {
+pub struct Reporter<E: CryptoRng, S: Attester, L: elector::Config<S>, D: Digest> {
     context: Arc<Mutex<E>>,
     pub participants: Set<S::Name>,
     scheme: S,
@@ -70,7 +70,7 @@ pub struct Reporter<E: CryptoRng, S: Scheme, L: elector::Config<S>, D: Digest> {
 impl<E, S, L, D> Clone for Reporter<E, S, L, D>
 where
     E: CryptoRng,
-    S: Scheme,
+    S: Attester,
     L: elector::Config<S>,
     D: Digest,
 {
@@ -101,7 +101,7 @@ where
 impl<E, S, L, D> Reporter<E, S, L, D>
 where
     E: CryptoRng,
-    S: Scheme,
+    S: Attester,
     L: elector::Config<S>,
     D: Digest,
 {
@@ -160,7 +160,7 @@ where
 impl<E, S, L, D> crate::Reporter for Reporter<E, S, L, D>
 where
     E: CryptoRng + Send + Sync + 'static,
-    S: scheme::Scheme<D>,
+    S: Attester<Certificate: Read<Cfg: ScopeCfg<Epoch>>> + scheme::CertificateVerifier<D>,
     L: elector::Config<S>,
     D: Digest,
 {
@@ -367,7 +367,7 @@ where
 impl<E, S, L, D> Monitor for Reporter<E, S, L, D>
 where
     E: CryptoRng + Send + Sync + 'static,
-    S: Scheme,
+    S: Attester,
     L: elector::Config<S>,
     D: Digest,
 {
