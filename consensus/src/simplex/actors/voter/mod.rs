@@ -1061,7 +1061,7 @@ mod tests {
         });
 
         // The resolver must receive the certificates in view order before live work starts.
-        deterministic::Runner::from(checkpoint).start(async |context| {
+        deterministic::Runner::from(checkpoint).test(async |context| {
             let (mut mailbox, mut batcher, mut resolver, _, _) =
                 start(&context, restart_width).await;
             let mut records = Vec::new();
@@ -1112,10 +1112,10 @@ mod tests {
         restart_batched_journal(NZU64!(13));
     }
 
-    #[commonware_macros::should_abort(
+    #[test_traced("WARN")]
+    #[should_panic(
         expected = "voter journal section for view 13 is incompatible with views_per_section=14"
     )]
-    #[test_traced("WARN")]
     fn test_voter_rejects_incompatible_section_width() {
         // Views 9 and 10 still fit section zero, but view 13 must be in section one.
         restart_batched_journal(NZU64!(14));

@@ -308,10 +308,11 @@ mod tests {
         channels.outbound_mailbox_size(NonZeroUsize::new(usize::MAX).unwrap());
     }
 
-    #[commonware_macros::should_abort(expected = "channel mailbox capacity overflow")]
+    #[test]
+    #[should_panic(expected = "channel mailbox capacity overflow")]
     fn derived_capacity_panics_on_overflow() {
         let rate = Quota::per_second(NZU32!(2));
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let messenger = Messenger::unbound();
             let mut channels =
                 Channels::<PublicKey>::new(messenger, 1024, NonZeroUsize::new(usize::MAX).unwrap());

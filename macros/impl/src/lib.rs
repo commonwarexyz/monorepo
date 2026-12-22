@@ -270,38 +270,6 @@ fn test_attribute(attrs: &[syn::Attribute]) -> proc_macro2::TokenStream {
 }
 
 #[proc_macro_attribute]
-pub fn should_abort(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let mut expected = None;
-    let parser = syn::meta::parser(|meta| {
-        if !meta.path.is_ident("expected") || expected.is_some() {
-            return Err(meta.error("expected a single `expected = \"message\"` argument"));
-        }
-        expected = Some(meta.value()?.parse::<LitStr>()?);
-        Ok(())
-    });
-    parse_macro_input!(attr with parser);
-    let marker = expected.unwrap_or_else(|| LitStr::new("", Span::call_site()));
-    let ItemFn {
-        attrs,
-        vis,
-        sig,
-        block,
-    } = parse_macro_input!(item as ItemFn);
-    let test = test_attribute(&attrs);
-    let macros = crate_path("commonware-macros");
-    let name = &sig.ident;
-    quote! {
-        #(#attrs)*
-        #test
-        #[cfg_attr(miri, ignore)]
-        #vis #sig {
-            #macros::assert_aborts(stringify!(#name), #marker, || #block)
-        }
-    }
-    .into()
-}
-
-#[proc_macro_attribute]
 pub fn test_async(_: TokenStream, item: TokenStream) -> TokenStream {
     // Parse the input tokens into a syntax tree
     let input = parse_macro_input!(item as ItemFn);

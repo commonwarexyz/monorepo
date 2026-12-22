@@ -546,11 +546,10 @@ mod tests {
         record.connect(());
     }
 
-    #[commonware_macros::should_abort(
-        expected = "active peer must have a reserved replacement before connecting"
-    )]
+    #[test]
+    #[should_panic(expected = "active peer must have a reserved replacement before connecting")]
     fn test_connect_when_active_panics() {
-        deterministic::Runner::default().start(|mut context| async move {
+        deterministic::Runner::default().test(|mut context| async move {
             let mut record = Record::<()>::known(test_address());
             record.register(0, ());
             assert_eq!(
