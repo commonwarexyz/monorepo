@@ -11,8 +11,9 @@ use commonware_runtime::{
     buffer::paged::CacheRef,
     telemetry::metrics::{Gauge, GaugeExt as _},
 };
-use commonware_utils::{channel::watch, vec::NonEmptyVec};
+use commonware_utils::channel::watch;
 use std::{
+    borrow::Borrow,
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
     sync::{
@@ -184,10 +185,10 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
         Ok((queue, pos))
     }
 
-    /// Append a nonempty batch and return its positions `[start, end)`.
+    /// Append a batch of items and return their positions `[start, end)`.
     ///
-    /// A single commit makes the batch and any earlier appends durable and publishes them
-    /// to the reader.
+    /// A single commit makes all pending items durable and visible to the reader, even
+    /// when `items` is empty.
     ///
     /// If the operation fails or is interrupted, a new reader may receive none, some, or all
     /// of the batch after restart, in order from the start.
@@ -197,15 +198,15 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
     /// Returns an error if any append or the final commit fails.
     pub async fn enqueue_bulk(
         mut self,
-        items: &NonEmptyVec<V>,
+        items: impl IntoIterator<Item = impl Borrow<V>>,
     ) -> Result<(Self, Range<u64>), Error> {
         // Append the batch before publishing it to the reader.
         let start = self.journal.size();
         for item in items {
-            (self, _) = self.append(item).await?;
+            (self, _) = self.append(item.borrow()).await?;
         }
 
-        // Commit once and return only the positions assigned to this batch.
+        // An empty batch can still have earlier appends to commit.
         let end = self.journal.size();
         self = self.commit().await?;
         debug!(start, end, "enqueued bulk");
@@ -427,7 +428,7 @@ mod tests {
         deterministic,
         mocks::{DelayedSyncContext, PendingSyncs},
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize, TryCollect as _};
+    use commonware_utils::{NZU16, NZU64, NZUsize};
     use std::num::NonZeroU16;
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
@@ -450,10 +451,6 @@ mod tests {
         cfg: Config<(RangeCfg<usize>, ())>,
     ) -> Result<(Queue<E, Vec<u8>>, Reader<E, Vec<u8>>), Error> {
         Queue::init(context, cfg).await
-    }
-
-    fn test_batch(range: Range<u8>) -> NonEmptyVec<Vec<u8>> {
-        range.map(|i| vec![i]).try_collect().unwrap()
     }
 
     fn acked_above_count<E: Context, V: CodecShared>(reader: &Reader<E, V>) -> usize {
@@ -1482,9 +1479,15 @@ mod tests {
         });
     }
 
-    /// A bulk enqueue publishes and persists earlier appends along with the batch.
+    /// A bulk enqueue publishes and persists earlier appends even when the batch is empty.
+    #[rstest::rstest]
+    // Only the earlier append needs to be committed.
+    #[case::empty(0)]
+    // The batch and the earlier append share a commit.
+    #[case::nonempty(4)]
     #[test_traced]
-    fn test_reader_enqueue_bulk() {
+    fn test_reader_enqueue_bulk(#[case] count: u8) {
+        let end = 1 + u64::from(count);
         let executor = deterministic::Runner::default();
         let ((), checkpoint) = executor.start_and_recover(|context| async move {
             // Leave one item pending before the batch.
@@ -1494,15 +1497,14 @@ mod tests {
             assert!(reader.try_recv().await.unwrap().is_none());
 
             // The earlier append stays outside the returned range.
-            let (_queue, range) = queue.enqueue_bulk(&test_batch(1..5)).await.unwrap();
-            assert_eq!(range, 1..5);
+            let items: Vec<_> = (1..=count).map(|i| vec![i]).collect();
+            let (_queue, range) = queue.enqueue_bulk(&items).await.unwrap();
+            assert_eq!(range, 1..end);
 
-            // Both the earlier append and the batch are immediately readable in order.
-            for i in 0..5 {
-                let (pos, item) = reader.try_recv().await.unwrap().unwrap();
-                assert_eq!(pos, i);
-                assert_eq!(item, vec![i as u8]);
-                reader.ack(pos).unwrap();
+            // All committed items are immediately readable in order.
+            for i in 0..end {
+                assert_eq!(reader.try_recv().await.unwrap(), Some((i, vec![i as u8])));
+                reader.ack(i).unwrap();
             }
             assert!(reader.is_empty());
         });
@@ -1512,7 +1514,7 @@ mod tests {
             let (queue, mut reader) = init(context, test_config("test_reader_bulk"))
                 .await
                 .unwrap();
-            assert_eq!(queue.size(), 5);
+            assert_eq!(queue.size(), end);
             assert_eq!(reader.try_recv().await.unwrap(), Some((0, vec![0])));
         });
     }
@@ -1638,7 +1640,7 @@ mod tests {
             // Publish items and drop the queue before any read.
             let cfg = test_config("test_reader_try_recv_dropped");
             let (queue, mut reader) = init(context, cfg).await.unwrap();
-            let (queue, _) = queue.enqueue_bulk(&test_batch(0..3)).await.unwrap();
+            let (queue, _) = queue.enqueue_bulk((0..3u8).map(|i| vec![i])).await.unwrap();
             drop(queue);
 
             // The closed channel still holds the final snapshot.
@@ -1719,7 +1721,10 @@ mod tests {
             // Publish three sections, then acknowledge the first 15 items without reading them.
             let cfg = test_config("test_reader_ack_up_to");
             let (queue, mut reader) = init(context.child("first"), cfg.clone()).await.unwrap();
-            let (queue, _) = queue.enqueue_bulk(&test_batch(0..25)).await.unwrap();
+            let (queue, _) = queue
+                .enqueue_bulk((0..25u8).map(|i| vec![i]))
+                .await
+                .unwrap();
             reader.ack_up_to(15).unwrap();
             assert_eq!(reader.ack_floor(), 15);
 
@@ -1743,7 +1748,10 @@ mod tests {
             // Populate multiple sections so acknowledgements can advance the pruning boundary.
             let cfg = test_config("test_reader_sync_prunes");
             let (queue, mut reader) = init(context.child("first"), cfg.clone()).await.unwrap();
-            let (queue, _) = queue.enqueue_bulk(&test_batch(0..25)).await.unwrap();
+            let (queue, _) = queue
+                .enqueue_bulk((0..25u8).map(|i| vec![i]))
+                .await
+                .unwrap();
 
             // Acknowledge the first 15 items, then sync. Sections hold 10 items, so the journal
             // removes the first section and reads from position 15.
