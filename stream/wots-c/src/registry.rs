@@ -6,7 +6,8 @@ use commonware_cryptography::{
     ChaCha20Poly1305, Signer as _,
     ed25519::{PrivateKey, PublicKey, Signature},
     handshake::sake::{
-        Context, Error as HandshakeError, Names, Syn, Version, listen_start, signing::Signing,
+        Context, Error as HandshakeError, Names, Syn, Version, dial_end, dial_start, listen_start,
+        signing::Signing,
     },
 };
 use commonware_cryptography_blake3::Blake3;
@@ -21,7 +22,7 @@ use commonware_stream::{
     signed::Registry,
     utils::codec::{recv_frame, send_frame},
 };
-use commonware_utils::SystemTimeExt as _;
+use commonware_utils::{SystemTimeExt as _, test_rng};
 use futures::join;
 use std::{fmt::Debug, time::Duration};
 
@@ -135,6 +136,30 @@ fn cups_only_peers_can_dial_and_listen() {
             exchange(&context, (new.clone(), b1, b0), (old.clone(), a1, a0)).await;
         }
     });
+}
+
+#[test]
+fn wots_c_keys_complete_sake_v0() {
+    // V0 uses the identity keys directly and ignores the names.
+    let mut rng = test_rng();
+    let names = Names::new(b"", b"");
+    let peer = |local, remote| {
+        Context::<_, _, Signing<Records>>::new(
+            NAMESPACE,
+            0,
+            0..1,
+            PrivateKey::from_seed(local),
+            key(remote),
+            Version::V0,
+        )
+    };
+
+    // Both peers must agree on the session after the listener verifies the proof.
+    let (dialer, syn) = dial_start(&mut rng, peer(0, 1), names);
+    let (listener, reply) = listen_start(&mut rng, peer(1, 0), names, syn).unwrap();
+    let (proof, dialer) = dial_end(dialer, reply).unwrap();
+    let listener = listener.finish(proof).unwrap();
+    assert_eq!(dialer.id, listener.id);
 }
 
 #[test]

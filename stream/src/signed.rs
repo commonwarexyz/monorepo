@@ -46,6 +46,10 @@ pub trait Records: Keys + Sized {
 
     /// Bind the sending and receiving directions to separate domains of this session.
     /// Both halves must enforce the local message limit.
+    ///
+    /// # Panics
+    ///
+    /// Implementations may panic if `max_message_size` exceeds [Self::MAX_SIZE].
     fn split<I: Stream, O: Sink>(
         session: Session<Self>,
         role: Role,

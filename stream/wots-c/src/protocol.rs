@@ -200,6 +200,10 @@ impl<V: Variant> signed::Records for Chains<V> {
         sink: O,
         max_message_size: u32,
     ) -> (Sender<O, V>, Receiver<I, V>) {
+        assert!(
+            max_message_size <= Self::MAX_SIZE,
+            "maximum message size exceeds stream limit"
+        );
         let d2l = union(DIR_D2L_PREFIX, session.id.as_ref());
         let l2d = union(DIR_L2D_PREFIX, session.id.as_ref());
         let (send, recv) = match role {
@@ -513,8 +517,9 @@ mod tests {
     use super::*;
     use crate::Config;
     use commonware_cryptography::{
-        Sha3_256, Signer as IdentitySigner, ed25519, handshake::sake::Error as HandshakeError,
-        transcript::Hasher,
+        Sha3_256, Signer as IdentitySigner, ed25519,
+        handshake::sake::Error as HandshakeError,
+        transcript::{Hasher, Summary},
     };
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
     use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
@@ -525,9 +530,10 @@ mod tests {
     use commonware_stream::{
         Admission, Entry as _, Handshake as _, Upgrader,
         sake::{self, Identity, KeyedVersion, Sake, X25519},
+        signed::Records as _,
         utils::codec::send_frame,
     };
-    use commonware_utils::NonEmptyBytes;
+    use commonware_utils::{NonEmptyBytes, test_rng};
     use futures::{FutureExt as _, join};
     use std::{
         iter, mem, ptr,
@@ -919,6 +925,33 @@ mod tests {
                 assert!(d_res.is_err());
             }
         });
+    }
+
+    type TestChains = Chains<WotsCBlake3W16>;
+
+    fn split_at_limit(limit: u32) -> Receiver<mocks::Stream, WotsCBlake3W16> {
+        let mut rng = test_rng();
+        let (signer, _) = TestChains::generate(&mut rng);
+        let (_, peer) = TestChains::generate(&mut rng);
+        let session = Session {
+            signer,
+            verifier: TestChains::verifier(peer),
+            id: Summary::random(&mut rng),
+        };
+        let (sink, stream) = mocks::Channel::init();
+        TestChains::split(session, signed::Role::Listener, stream, sink, limit).1
+    }
+
+    #[test]
+    fn split_accepts_maximum_message_size() {
+        let rx = split_at_limit(TestChains::MAX_SIZE);
+        assert_eq!(rx.max_frame_size(), u32::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "maximum message size exceeds stream limit")]
+    fn split_rejects_excessive_message_size() {
+        split_at_limit(TestChains::MAX_SIZE + 1);
     }
 
     #[test]
