@@ -12,10 +12,11 @@
 //!                      |                               |  verify and advance
 //! ```
 //!
-//! This exchange establishes no shared secret. Use the session identifier and
-//! distinct direction labels to bind each record to one direction of one exchange.
+//! This exchange requires [Version::V2], whose scheme byte names the record protocol.
+//! It establishes no shared secret. Use the session identifier and distinct direction labels to
+//! bind each record to one direction of one exchange.
 
-use super::{Error, exchange::Exchange};
+use super::{Error, Version, exchange::Exchange};
 use crate::transcript::{Hasher, Summary, Transcript};
 use commonware_codec::CodecFixed;
 use core::marker::PhantomData;
@@ -121,7 +122,11 @@ impl<R: Keys> Exchange for Signing<R> {
     type Pending<H: Hasher> = Pending<R>;
     type Output<H: Hasher> = Session<R>;
 
-    fn bind(transcript: &mut Transcript<impl Hasher>) {
+    fn bind(transcript: &mut Transcript<impl Hasher>, version: Version) {
+        assert!(
+            matches!(version, Version::V2(_)),
+            "signing keys require SAKE V2"
+        );
         *transcript = transcript.fork(DOMAIN);
         transcript.commit(R::DOMAIN).commit(R::PARAMETERS);
     }
