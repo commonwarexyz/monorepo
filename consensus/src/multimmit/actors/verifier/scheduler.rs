@@ -1,6 +1,6 @@
 //! Admission and batching policy for the verifier. Jobs count against the
 //! voter's bound from admission through completion, including time in a queue.
-//! Structural checks complete inline and consume no asynchronous capacity.
+//! Small structural checks complete inline and consume no asynchronous capacity.
 
 use super::{mailbox::Message, verify::structural_da_votes};
 use crate::multimmit::{scheme::Scheme, types::Artifact};
@@ -99,7 +99,8 @@ impl<S: Scheme, D: Digest> Scheduler<S, D> {
         if !self.has_capacity() {
             return None;
         }
-        if structural_da_votes(&entry.job) {
+        // The conflict scan compares every pair of votes, so leave larger jobs to a worker.
+        if entry.job.items().len() <= BATCH_ITEMS && structural_da_votes(&entry.job) {
             return Some(Dispatch::Inline(entry));
         }
 

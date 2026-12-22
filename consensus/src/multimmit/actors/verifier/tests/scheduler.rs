@@ -45,12 +45,15 @@ fn admission_counts_queued_and_running_jobs_once() {
     let bulk = Artifact::TransactionBlock(block);
     let vote = Artifact::NoVote(committee.novote(Participant::new(0), View::new(1)));
     let proposal = Artifact::LeaderBlock(committee.leader_block(View::new(1)));
-    let mut scheduler = Scheduler::new(NZUsize!(3));
 
-    assert!(matches!(
-        scheduler.admit(message(1, &share, 1)),
-        Some(Dispatch::Inline(_))
-    ));
+    // Only a job of at most one batch may run on the caller's task.
+    for (count, inline) in [(1, true), (64, true), (65, false)] {
+        let admitted = Scheduler::new(NZUsize!(1)).admit(message(1, &share, count));
+        assert_eq!(matches!(admitted, Some(Dispatch::Inline(_))), inline);
+        assert_eq!(matches!(admitted, Some(Dispatch::Queued)), !inline);
+    }
+
+    let mut scheduler = Scheduler::new(NZUsize!(3));
     assert!(matches!(
         scheduler.admit(message(2, &bulk, 1)),
         Some(Dispatch::Queued)

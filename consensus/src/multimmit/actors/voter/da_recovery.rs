@@ -279,25 +279,7 @@ pub(crate) struct Mailbox<S: Scheme, D: Digest> {
 /// A locally recovered header and the signers whose late shares were admitted for it.
 struct LateShares<D: Digest> {
     header: TransactionBlockHeader<D>,
-    /// Bitmask for participants 0..128 to avoid BTreeSet heap allocations on the voter thread.
-    small_signers: u128,
-    overflow_signers: BTreeSet<Participant>,
-}
-
-impl<D: Digest> LateShares<D> {
-    fn insert_signer(&mut self, signer: Participant) -> bool {
-        let index = signer.get();
-        if index < 128 {
-            let bit = 1u128 << index;
-            if self.small_signers & bit != 0 {
-                return false;
-            }
-            self.small_signers |= bit;
-            true
-        } else {
-            self.overflow_signers.insert(signer)
-        }
-    }
+    signers: BTreeSet<Participant>,
 }
 
 impl<S: Scheme, D: Digest> Mailbox<S, D> {
@@ -328,8 +310,7 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
             .entry(header.height())
             .or_insert_with(|| LateShares {
                 header: header.clone(),
-                small_signers: 0,
-                overflow_signers: BTreeSet::new(),
+                signers: BTreeSet::new(),
             });
     }
 
@@ -340,10 +321,9 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
             ChainCommand::Observe(share) => {
                 let header = share.header();
                 if header.height() <= self.sent.certified
-                    && (self.receipts.is_empty()
-                        || !self.receipts.get_mut(&header.height()).is_some_and(|pool| {
-                            pool.header == *header && pool.insert_signer(share.signer())
-                        }))
+                    && !self.receipts.get_mut(&header.height()).is_some_and(|pool| {
+                        pool.header == *header && pool.signers.insert(share.signer())
+                    })
                 {
                     return self.commands.enqueue(DaCommand::Settled);
                 }
