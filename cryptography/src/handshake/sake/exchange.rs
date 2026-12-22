@@ -3,7 +3,7 @@
 
 use super::{
     Error,
-    protocol::{Ack, LABEL_CONFIRMATION_D2L, ListenState, Version, listen_end},
+    protocol::{Ack, Version},
 };
 use crate::{
     Kem, Secret,
@@ -13,6 +13,7 @@ use commonware_codec::CodecFixed;
 use rand_core::CryptoRng;
 
 const LABEL_CONFIRMATION_L2D: &[u8] = b"confirmation_l2d";
+const LABEL_CONFIRMATION_D2L: &[u8] = b"confirmation_d2l";
 
 // Keep the choices of authenticated material and confirmation together.
 pub trait Sealed {}
@@ -21,8 +22,8 @@ pub trait Sealed {}
 /// Every [Kem] produces a shared secret transcript. An exchange of record signing
 /// keys instead produces a signer and verifier for one public session.
 ///
-/// This trait is sealed. Use [super::dial_start], [super::listen_start] and
-/// [super::dial_end] to authenticate the messages before consuming their contents.
+/// This trait is sealed. Use [super::dial_start], [super::listen_start], [super::dial_end]
+/// and [super::listen_end] to authenticate the messages before consuming their contents.
 pub trait Exchange: Sealed + Send + Sync + 'static {
     /// Public material signed by the dialer.
     type Offer: CodecFixed<Cfg = ()>;
@@ -36,7 +37,7 @@ pub trait Exchange: Sealed + Send + Sync + 'static {
     type Dial: Send + 'static;
     /// Private state needed to confirm the reply.
     type Response;
-    /// Listener state awaiting the dialer proof.
+    /// Listener state awaiting the dialer proof. [super::ListenState] holds it.
     type Pending<H: Hasher>: Send + 'static;
     /// Record material released after authentication.
     type Output<H: Hasher>: Send + 'static;
@@ -87,7 +88,7 @@ impl<K: Kem> Exchange for K {
     type Ack = Ack;
     type Dial = K::DecapsulationKey;
     type Response = Secret<K::SharedSecret>;
-    type Pending<H: Hasher> = ListenState<H>;
+    type Pending<H: Hasher> = Transcript<H>;
     type Output<H: Hasher> = Transcript<H>;
 
     fn bind(_: &mut Transcript<impl Hasher>, _: Version) {}
@@ -107,10 +108,10 @@ impl<K: Kem> Exchange for K {
     fn confirm<H: Hasher>(
         shared: Self::Response,
         mut transcript: Transcript<H>,
-    ) -> (ListenState<H>, Summary) {
+    ) -> (Transcript<H>, Summary) {
         shared.expose(|secret| transcript.commit(secret.as_ref()));
         let confirmation = transcript.fork(LABEL_CONFIRMATION_L2D).summarize();
-        (ListenState { transcript }, confirmation)
+        (transcript, confirmation)
     }
 
     fn finish_dial<H: Hasher>(
@@ -121,17 +122,24 @@ impl<K: Kem> Exchange for K {
     ) -> Result<(Ack, Transcript<H>), Error> {
         // Derive the listener's confirmation from the same secret and signed offers.
         let shared = K::decapsulate(private, &reply).ok_or(Error::InvalidEphemeralKey)?;
-        let (state, expected) = Self::confirm(shared, transcript);
+        let (transcript, expected) = Self::confirm(shared, transcript);
         if confirmation != expected {
             return Err(Error::InvalidConfirmation);
         }
 
         // Bind the return confirmation to the opposite direction.
-        let confirmation = state.transcript.fork(LABEL_CONFIRMATION_D2L).summarize();
-        Ok((Ack { confirmation }, state.transcript))
+        let confirmation = transcript.fork(LABEL_CONFIRMATION_D2L).summarize();
+        Ok((Ack { confirmation }, transcript))
     }
 
-    fn finish_listen<H: Hasher>(state: ListenState<H>, ack: Ack) -> Result<Transcript<H>, Error> {
-        listen_end(state, ack)
+    fn finish_listen<H: Hasher>(
+        transcript: Transcript<H>,
+        ack: Ack,
+    ) -> Result<Transcript<H>, Error> {
+        let expected = transcript.fork(LABEL_CONFIRMATION_D2L).summarize();
+        if ack.confirmation != expected {
+            return Err(Error::InvalidConfirmation);
+        }
+        Ok(transcript)
     }
 }

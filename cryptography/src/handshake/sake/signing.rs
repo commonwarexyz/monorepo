@@ -89,27 +89,6 @@ impl<R: Keys> Session<R> {
     }
 }
 
-/// The listener cannot use the record keys until the dialer confirms its reply.
-pub struct Pending<R: Keys> {
-    session: Session<R>,
-    challenge: Summary,
-}
-
-impl<R: Keys> Pending<R> {
-    /// Accepts only a proof over this exchange, including the fresh listener key.
-    pub fn finish(mut self, proof: R::Proof) -> Result<Session<R>, Error> {
-        if !R::verify(
-            &mut self.session.verifier,
-            ACK,
-            self.challenge.as_ref(),
-            &proof,
-        ) {
-            return Err(Error::InvalidConfirmation);
-        }
-        Ok(self.session)
-    }
-}
-
 impl<R: Keys> super::exchange::Sealed for Signing<R> {}
 
 impl<R: Keys> Exchange for Signing<R> {
@@ -119,7 +98,9 @@ impl<R: Keys> Exchange for Signing<R> {
     type Ack = R::Proof;
     type Dial = R::Signer;
     type Response = (R::Signer, R::Key);
-    type Pending<H: Hasher> = Pending<R>;
+
+    // The session and the challenge the dialer's proof must cover.
+    type Pending<H: Hasher> = (Session<R>, Summary);
     type Output<H: Hasher> = Session<R>;
 
     fn bind(transcript: &mut Transcript<impl Hasher>, version: Version) {
@@ -143,15 +124,9 @@ impl<R: Keys> Exchange for Signing<R> {
     fn confirm<H: Hasher>(
         (signer, key): Self::Response,
         transcript: Transcript<H>,
-    ) -> (Pending<R>, Self::Confirmation) {
+    ) -> (Self::Pending<H>, Self::Confirmation) {
         let session = Session::new(signer, key, &transcript);
-        (
-            Pending {
-                session,
-                challenge: transcript.summarize(),
-            },
-            [],
-        )
+        ((session, transcript.summarize()), [])
     }
 
     fn finish_dial<H: Hasher>(
@@ -164,7 +139,14 @@ impl<R: Keys> Exchange for Signing<R> {
         Ok((proof, Session::new(signer, reply, &transcript)))
     }
 
-    fn finish_listen<H: Hasher>(state: Pending<R>, ack: R::Proof) -> Result<Session<R>, Error> {
-        state.finish(ack)
+    fn finish_listen<H: Hasher>(
+        (mut session, challenge): Self::Pending<H>,
+        proof: R::Proof,
+    ) -> Result<Session<R>, Error> {
+        // The challenge covers the fresh listener key, so an old proof cannot pass.
+        if !R::verify(&mut session.verifier, ACK, challenge.as_ref(), &proof) {
+            return Err(Error::InvalidConfirmation);
+        }
+        Ok(session)
     }
 }

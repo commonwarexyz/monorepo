@@ -4,8 +4,8 @@ use crate::{
     Receiver as _, Recipients, Sender,
     authenticated::{channels, data::EncodedData, stream::test_upgrader},
 };
-use commonware_codec::{Encode, varint::UInt};
-use commonware_cryptography::{Blake3, ChaCha20Poly1305, ed25519};
+use commonware_codec::{Encode, FixedSize, varint::UInt};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Cipher, ed25519};
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, Error, Handle, IoBuf, IoBufs, Listener as _, ListenerOf, Metrics, Network as _,
@@ -371,7 +371,7 @@ pub(super) async fn stall_handshakes(
 /// Fill the unread window and check for submitted bytes with no completed socket write.
 ///
 /// ```text
-///  peer submitted     >  all completed socket writes on this host
+///  peer submitted     >  all completed socket writes on this host   (sealed bytes)
 ///  fabric delivered  >=  one 64 KiB receive window
 /// ```
 pub(super) async fn stall_writer(
@@ -382,7 +382,7 @@ pub(super) async fn stall_writer(
     payload: Vec<u8>,
     count: usize,
 ) {
-    // The peer counts a batch on submission. The runtime counts bytes only on completion.
+    // The peer counts a message when its write starts. The runtime counts bytes only on completion.
     let name = peer.to_string();
     let submitted = |metrics: &str| {
         metric_sum(
@@ -395,6 +395,11 @@ pub(super) async fn stall_writer(
     let before = server.encode();
     let delivered = net.statistics().bytes;
     let payload = IoBuf::from(payload);
+
+    // CUPS V1 seals a u32 length and the frame, each with its own tag.
+    let tag = <<ChaCha20Poly1305 as Cipher>::Tag as FixedSize>::SIZE;
+    let frame = EncodedData::new(0, payload.clone().into()).payload.len();
+    let record = u32::SIZE + tag + frame + tag;
     for _ in 0..count {
         assert_eq!(
             sender.send(Recipients::One(peer.clone()), payload.clone(), false),
@@ -408,7 +413,7 @@ pub(super) async fn stall_writer(
     }
     let after = server.encode();
     assert!(connected(&after, peer));
-    let queued = (submitted(&after) - submitted(&before)) * payload.len() as f64;
+    let queued = (submitted(&after) - submitted(&before)) * record as f64;
     let completed = metric_sum(&after, "outbound_bandwidth_total", &[])
         - metric_sum(&before, "outbound_bandwidth_total", &[]);
     assert!(
