@@ -8,12 +8,20 @@ use std::{
     time::Duration,
 };
 
+/// Keep unsynced writes on restart without injecting write errors.
+pub(super) const RETAIN_WRITES: deterministic::WriteConfig = deterministic::WriteConfig {
+    failure_rate: probability!(0.0),
+    retention_rate: probability!(1.0),
+    mode: deterministic::PartialWriteMode::Prefix,
+};
+
 impl<D: EngineDefinition> PlanBuilder<D> {
     /// Start injecting sync failures after `delay` and stop two seconds after startup.
     /// Restart all initially active validators before checking progress.
     pub(crate) fn run_with_sync_failures(self, delay: Duration, rate: Probability) {
         let mut crashes = 0;
         for &seed in &self.seeds {
+            let _span = tracing::info_span!("recovery", seed).entered();
             let plan = self.build_with_seed(seed);
             let config = deterministic::Config::new()
                 .with_seed(seed)
@@ -40,11 +48,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
                         // Alternate between retaining and discarding unsynced writes on crash.
                         let storage = node.storage();
                         if index.is_multiple_of(2) {
-                            storage.set_write_faults(Some(deterministic::WriteConfig {
-                                failure_rate: probability!(0.0),
-                                retention_rate: probability!(1.0),
-                                mode: deterministic::PartialWriteMode::Prefix,
-                            }));
+                            storage.set_write_faults(Some(RETAIN_WRITES));
                         }
 
                         hosts.push((name.clone(), host, storage));
@@ -90,9 +94,11 @@ async fn recover<D: EngineDefinition>(
     // crashes up to each restart, including after the fault window closes.
     let mut crashes = 0;
     let mut next = start + Duration::from_millis(2500);
-    for ((name, host, _), mut failure) in hosts.into_iter().zip(failures) {
+    for ((name, host, storage), mut failure) in hosts.into_iter().zip(failures) {
         world.sleep_until(next).await;
-        if failure.try_recv().is_ok() {
+        if let Ok(task) = failure.try_recv() {
+            let retain = storage.config().write_rate.is_some();
+            tracing::info!(?name, task, retain, "validator crashed on sync");
             crashes += 1;
         }
 
