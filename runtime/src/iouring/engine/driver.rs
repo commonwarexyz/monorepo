@@ -82,8 +82,9 @@
 //! outside the worker borrow. Closure detaches local and forwarded observers and
 //! cancels eligible requests. The worker continues servicing until all requests
 //! retire, keeping the driver in place throughout the drain. Dropping the
-//! driver on its owner thread synchronously cancels a live ring futex wait, so
-//! no stale wait stays queued at the word's address once the word can be freed.
+//! driver on its owner thread synchronously cancels a live ring futex wait.
+//! If cancellation fails, the driver retains the futex word so its address
+//! cannot be reused while the kernel still has a wait queued there.
 
 use super::{
     deferred::Deferred,
@@ -752,6 +753,11 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
+        // A cancellation CQE does not retire the target. Releasing a waiter
+        // before its own completion could free memory the kernel still uses.
+        if self.state.waiters.in_flight() != 0 {
+            std::process::abort();
+        }
         self.state.ring_wait.cancel(&self.ring);
     }
 }
@@ -1148,6 +1154,7 @@ pub mod tests {
             wheel::BUDGET,
         },
         storage::{hold::Hold, iouring::open::Shared},
+        utils::guard::tests::assert_aborts,
     };
     use commonware_utils::{NZU32, NZUsize, TestRng, channel::oneshot, sync::Mutex};
     use rand::RngExt as _;
@@ -1549,17 +1556,6 @@ pub mod tests {
                 .state
                 .handle_cqe(id.user_data(), result, &mut self.deferred);
             self.collect();
-        }
-    }
-
-    impl Drop for Harness {
-        fn drop(&mut self) {
-            // A failed assertion unwinds while the kernel may still write into
-            // buffers of in-flight requests, and the unwind would free them.
-            // Abort before the driver and its requests drop.
-            if thread::panicking() && self.driver.state.waiters.in_flight() > 0 {
-                std::process::abort();
-            }
         }
     }
 
@@ -3379,9 +3375,10 @@ pub mod tests {
 
         // A park with a short deadline leaves its ring wait queued.
         let parker = Parker::new();
+        let initial = handles(&parker);
         let local = Local::new(&parker, NZU32!(128), NZU32!(128), None, None).unwrap();
         let owner = Rc::new(RefCell::new(local));
-        let _scope = Scope::install(owner.clone());
+        let scope = Scope::install(owner.clone());
         assert!(
             owner
                 .borrow_mut()
@@ -3417,45 +3414,11 @@ pub mod tests {
             held.lock().is_none(),
             "the warning did not reach the subscriber"
         );
-    }
 
-    /// A drop whose cancel fails keeps the word allocated before it reports
-    /// the failure, so a tracing subscriber that panics on the warning cannot
-    /// free the word under a wait left queued. The unwind still drops the
-    /// ring, which releases its slot.
-    #[test]
-    fn test_failed_cancel_keeps_the_word_if_the_warning_panics() {
-        // A park with a short deadline leaves its ring wait queued.
-        let parker = Parker::new();
-        let handles_without_driver = handles(&parker);
-        let mut driver =
-            Driver::new(NZU32!(128), NZU32!(128), parker.unparker(), Instant::now()).unwrap();
-        let slot = driver.ring.slot();
-        assert!(
-            driver
-                .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))
-                .unwrap()
-        );
-
-        // Report the drop's cancel as failed, under a subscriber that panics
-        // on the warning. The real cancel still runs first.
-        let fault = inject(&driver, Fault::FailCancel);
-        let subscriber = tracing_subscriber::registry().with(PanicOnEvent);
-        let panicked = tracing::subscriber::with_default(subscriber, || {
-            catch_unwind(AssertUnwindSafe(|| drop(driver))).is_err()
-        });
-        assert!(panicked, "the warning did not reach the subscriber");
-        assert!(FAULT.get().is_none(), "cancel did not run");
-        drop(fault);
-
-        // The drop kept one handle on the word before it warned.
-        assert_eq!(handles(&parker), handles_without_driver + 1);
-
-        // The unwind dropped the ring, so the next driver on this thread takes
-        // the released slot.
-        let next =
-            Driver::new(NZU32!(128), NZU32!(128), parker.unparker(), Instant::now()).unwrap();
-        assert_eq!(next.ring.slot(), slot);
+        // Failed cancellation leaves one handle keeping the futex word alive.
+        drop(scope);
+        drop(owner);
+        assert_eq!(handles(&parker), initial + 1);
     }
 
     /// A park reserves an SQ slot for its ring wait before arming. A full SQ is
@@ -4310,15 +4273,25 @@ pub mod tests {
     }
 
     #[test]
-    fn test_dropped_completion_aborts_worker_cleanup() {
-        // A dropped completion fails every later enter, so worker cleanup
-        // cannot retire the request whose completion was lost, and must abort
-        // rather than free buffers the kernel may still write. The abort runs
-        // in a child process, the test binary re-run on this test alone.
-        const CHILD: &str = "COMMONWARE_IOURING_DROPPED_CHILD";
+    fn dropping_driver_before_target_completion_aborts() {
+        assert_aborts("in_flight", "target still pending", || {
+            let mut harness = Harness::new(1);
+            let (left, _right) = UnixStream::pair().unwrap();
+            // Stage without submitting so even a broken guard cannot expose memory to the kernel.
+            harness.stage(recv(left, 1, None), None, 0);
+            harness
+                .driver
+                .state
+                .handle_cqe(CANCEL, -libc::ENOENT, &mut harness.deferred);
+            eprintln!("target still pending");
+            drop(harness);
+        });
+    }
 
-        // In the child, run a worker that loses a completion.
-        if std::env::var_os(CHILD).is_some() {
+    #[test]
+    fn test_dropped_completion_aborts_worker_cleanup() {
+        // The lost completion prevents safe retirement of the pending receive.
+        assert_aborts("dropped_cqe", &format!("code: {}", libc::EBADR), || {
             crate::iouring::Runner::new(
                 crate::iouring::Config::default().with_worker_threads(NZUsize!(1)),
             )
@@ -4341,40 +4314,7 @@ pub mod tests {
                 context.sleep(Duration::from_millis(1)).await;
                 futures::future::pending::<()>().await;
             });
-
-            // Cleanup must abort the process instead of returning here.
-            panic!("worker cleanup returned after a dropped completion");
-        }
-
-        // Re-run this test in a child without core dumps, replacing the shell
-        // so the parent sees the test binary's own status.
-        let name = format!(
-            "{}::test_dropped_completion_aborts_worker_cleanup",
-            module_path!().split_once("::").unwrap().1
-        );
-        let output = std::process::Command::new("sh")
-            .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-
-        // The child was killed by SIGABRT.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            std::os::unix::process::ExitStatusExt::signal(&output.status),
-            Some(libc::SIGABRT),
-            "{:?}: {stderr}",
-            output.status
-        );
-
-        // Its worker failed on the dropped completion first, so the abort
-        // did not follow some other panic.
-        assert!(
-            stderr.contains(&format!("code: {}", libc::EBADR)),
-            "{stderr}"
-        );
+        });
     }
 
     /// A blocking wait counts as iowait only while a storage operation is in

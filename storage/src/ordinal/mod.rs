@@ -1978,7 +1978,7 @@ mod tests {
     fn test_init_none_option_missing_record_panics() {
         // Initialize the deterministic context
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let cfg = Config {
                 partition: "test-ordinal".into(),
                 items_per_blob: NZU64!(5),

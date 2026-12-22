@@ -2234,7 +2234,7 @@ mod tests {
         #[test]
         #[should_panic(expected = "database apply failed")]
         fn refused_apply_panics_instead_of_going_stale() {
-            deterministic::Runner::default().start(|context| async move {
+            deterministic::Runner::default().test(|context| async move {
                 let config = any_fixed_config("db");
                 let database =
                     <AnyFixed as ManagedDb<Context>>::init(context.child("db"), config, None)
@@ -3733,7 +3733,7 @@ mod tests {
         expected = "database apply failed (index 1, type commonware_glue::stateful::db::tests::FailingApplyDb)"
     )]
     fn tuple_apply_panic_identifies_failing_database() {
-        deterministic::Runner::default().start(|_context| async move {
+        deterministic::Runner::default().test(|_context| async move {
             let databases = (Single::from(TestDb), Single::from(FailingApplyDb));
             let _ = DatabaseSet::<deterministic::Context>::apply(
                 databases,
@@ -3748,7 +3748,7 @@ mod tests {
         expected = "snapshot capture must succeed (index 1, type commonware_glue::stateful::db::tests::FailingSnapshotDb)"
     )]
     fn tuple_snapshot_panic_identifies_failing_database() {
-        deterministic::Runner::default().start(|_context| async move {
+        deterministic::Runner::default().test(|_context| async move {
             let databases = (Single::from(TestDb), Single::from(FailingSnapshotDb));
             let _ = DatabaseSet::<deterministic::Context>::snapshot(databases).await;
         });
@@ -3759,7 +3759,7 @@ mod tests {
         expected = "database sync failed (index 1, type commonware_glue::stateful::db::tests::TestDb)"
     )]
     fn barrier_panics_on_flush_failure() {
-        deterministic::Runner::default().start(|_context| async move {
+        deterministic::Runner::default().test(|_context| async move {
             let barrier = Barrier::from_handles::<TestDb>([
                 Handle::ready(Ok(())),
                 Handle::ready(Err(RuntimeError::WriteFailed)),

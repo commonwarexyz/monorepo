@@ -1415,15 +1415,13 @@ mod tests {
     }
 
     #[test]
-    fn test_partial_progress_retires_reentrant_panicking_owner() {
+    fn test_partial_progress_retires_reentrant_owner() {
         /// Buffer owner that reenters local state when it is released.
         struct Owner {
             /// Stand-in for the worker borrow, also counting released owners.
             local: Arc<commonware_utils::sync::Mutex<usize>>,
             /// Payload retained across partial send completions.
             bytes: [u8; 3],
-            /// Whether releasing this owner also tests panic containment.
-            panic: bool,
         }
 
         impl AsRef<[u8]> for Owner {
@@ -1438,9 +1436,6 @@ mod tests {
                     .local
                     .try_lock()
                     .expect("owner dropped under local borrow") += 1;
-                if self.panic {
-                    panic!("external owner panic");
-                }
             }
         }
 
@@ -1448,12 +1443,10 @@ mod tests {
         let mut bufs = IoBufs::from(IoBuf::from(Bytes::from_owner(Owner {
             local: local.clone(),
             bytes: *b"abc",
-            panic: true,
         })));
         bufs.append(IoBuf::from(Bytes::from_owner(Owner {
             local: local.clone(),
             bytes: *b"def",
-            panic: false,
         })));
         let mut request = Request::Send(SendRequest {
             fd: make_socket_fd(),
@@ -1469,11 +1462,7 @@ mod tests {
         assert_eq!(*guard, 0);
         drop(guard);
 
-        // One outer boundary contains the owner panic while ordinary container
-        // drop glue releases the remaining nonpanicking owner.
-        let panic = catch_unwind(AssertUnwindSafe(|| drop(retired)))
-            .expect_err("owner panic was not caught");
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"external owner panic"));
+        drop(retired);
         assert_eq!(*local.lock(), 2);
     }
 

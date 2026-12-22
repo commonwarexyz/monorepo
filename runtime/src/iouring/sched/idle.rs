@@ -82,9 +82,8 @@
 //! queues, since that count's last return will find a backlog or wake a parked
 //! worker, this one included. Otherwise a stealable backlog in another run
 //! queue sends it to search. A thief whose claim holds room in the parking
-//! worker's run queue holds a count, so that wait covers it as well. Every exit
-//! of the drive loop, unwinding included, withdraws a live publication and
-//! returns a held count before the worker destroys its root.
+//! worker's run queue holds a count, so that wait covers it as well. Leaving
+//! the drive loop withdraws a live publication and returns a held count.
 //!
 //! ```text
 //! push or kick                           parking worker i
@@ -443,9 +442,7 @@ pub enum Park {
 /// count must be returned through [`Self::leave_search`] before user code or
 /// another drive turn without parking.
 ///
-/// Dropping it withdraws a live publication, then returns a held count, so a
-/// worker that drops it on any exit, unwinding included, leaves the idle state
-/// as if it had run on.
+/// Dropping the searcher withdraws a live publication before returning a held count.
 pub struct Searcher<'a> {
     /// The pool's idle state.
     idle: &'a Idle,

@@ -982,7 +982,7 @@ mod test {
     #[test]
     #[should_panic(expected = "own suite does not pair with the suite of the peer")]
     fn test_dial_panics_on_an_unpaired_own_suite() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let (sink, stream) = mocks::Channel::init();
             let _ = Cups::<_, RecordCipher>::new(TestHandshake(Some(TranscriptVersion::V1)))
                 .dial(
@@ -1004,7 +1004,7 @@ mod test {
     #[test]
     #[should_panic(expected = "own suite of an admitted pair does not pair with its peer suite")]
     fn test_listen_panics_on_an_unpaired_admission() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let (sink, stream) = mocks::Channel::init();
             let _ = Cups::<_, RecordCipher>::new(TestHandshake(Some(TranscriptVersion::V1)))
                 .listen(

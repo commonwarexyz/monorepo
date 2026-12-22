@@ -1563,7 +1563,7 @@ mod tests {
     #[should_panic(expected = "failed to read certificate")]
     #[case::failed(true)]
     fn interrupted_certificate_read(#[case] fail: bool) {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).test(|mut context| async move {
             // Serve a certificate too large to stay in the journal cache.
             let Fixture {
                 participants,

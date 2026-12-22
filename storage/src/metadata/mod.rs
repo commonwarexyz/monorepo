@@ -1290,7 +1290,7 @@ mod tests {
     fn test_value_too_big_error() {
         // Initialize the deterministic context
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             // Create a metadata store
             let cfg = Config {
                 partition: "test".into(),

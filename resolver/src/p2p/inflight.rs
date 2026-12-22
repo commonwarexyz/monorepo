@@ -215,7 +215,7 @@ mod tests {
     #[should_panic(expected = "inflight entry")]
     fn test_complete_panics_on_missing_key() {
         let runner = Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut inflight: TestInflight = dummy_inflight();
             inflight.complete(&context, &MockKey(1));
         });

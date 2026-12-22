@@ -974,7 +974,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "marshal must return completed state sync block")]
     fn recovery_requires_the_recorded_completion_block() {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).test(|mut context| async move {
             // A marshal with only genesis cannot back a completion record at height one.
             let prefix = "missing-completion-block";
             let fixture = scheme_mocks::fixture(&mut context, prefix.as_bytes(), 1);

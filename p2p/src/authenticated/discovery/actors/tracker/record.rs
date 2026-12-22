@@ -1263,9 +1263,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "active peer must have a reserved replacement before connecting")]
     fn test_connect_when_active_panics() {
-        deterministic::Runner::default().start(|mut context| async move {
+        deterministic::Runner::default().test(|mut context| async move {
             let mut record = tracked();
             record.reserve(&mut context, Duration::ZERO, 0, pair(()), None);
             record.connect(());

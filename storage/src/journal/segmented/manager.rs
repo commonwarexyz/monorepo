@@ -1304,7 +1304,7 @@ pub(super) mod tests {
         expected = "truncation must remove every section above the initialization ceiling"
     )]
     fn test_truncate_pending_above_ceiling_panics() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             // Seed section 1 for the bounded manager to open and section 5 for it to leave
             // unopened. No section is stored at 3 or 4.
             let cfg = test_config(PendingSyncs::default(), Arc::new(AtomicUsize::new(0)));
@@ -1329,7 +1329,7 @@ pub(super) mod tests {
         expected = "sections above the initialization ceiling must be truncated before creation"
     )]
     fn test_get_or_create_above_ceiling_panics() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             // Seed only section 5, which the ceiling of 2 below leaves unopened.
             let cfg = test_config(PendingSyncs::default(), Arc::new(AtomicUsize::new(0)));
             let mut manager = Manager::init(context.child("seed"), cfg.clone())

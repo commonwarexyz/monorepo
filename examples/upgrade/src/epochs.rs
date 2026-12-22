@@ -298,7 +298,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "an epoch must keep the era it was first named with")]
     fn naming_same_epoch_with_different_era_panics() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::default().test(|context| async move {
             let mut epochs =
                 Epochs::init(context.child("first"), "epochs".into(), page_cache()).await;
             epochs.name(Epoch::new(10), Era::Rekeyed).await;

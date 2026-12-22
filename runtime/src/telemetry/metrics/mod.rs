@@ -1500,7 +1500,7 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
     #[should_panic(expected = "registered with different type")]
     fn test_duplicate_metrics_different_type_panics() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let counter = raw::Counter::<u64>::default();
             let _metric_a = context.child("a").register("test", "help", counter);
             let gauge = raw::Gauge::<i64>::default();

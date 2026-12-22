@@ -792,7 +792,7 @@ mod tests {
     #[should_panic(expected = "message too large")]
     fn test_sub_sender_panics_above_limit_less_prefix() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let mut oracle = start_network(context.child("network"));
 
             let (pk1, _) = create_peer(&context, &mut oracle, 0).await;

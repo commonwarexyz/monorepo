@@ -628,7 +628,7 @@ impl Local {
     /// unborrowed. Panics if it still has unfinished requests, since their
     /// submissions may still reference resources it owns. A request whose
     /// operation CQE the kernel dropped stays unfinished, so the drain keeps
-    /// entering the ring, that enter fails, and the retirement guard aborts the
+    /// entering the ring, that enter fails, and the worker aborts the
     /// process before this is reached.
     #[inline]
     pub fn take_driver(&mut self) -> Option<Driver> {

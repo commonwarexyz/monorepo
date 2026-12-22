@@ -11,6 +11,11 @@
 //! - [`Plan`]: Declarative test configuration with action injection.
 //! - [`Team`]: Manages running validators (start, crash, restart).
 //! - [`ProgressTracker`]: Monitors finalization progress and agreement.
+//!
+//! [`EngineDefinition`]: engine::EngineDefinition
+//! [`Plan`]: plan::Plan
+//! [`Team`]: team::Team
+//! [`ProgressTracker`]: tracker::ProgressTracker
 
 pub mod action;
 pub mod engine;

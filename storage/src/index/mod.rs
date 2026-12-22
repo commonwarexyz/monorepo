@@ -267,6 +267,7 @@ mod tests {
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_utils::sync::Mutex;
     use rand::RngExt as _;
+    use rstest::rstest;
     use std::{
         collections::{HashMap, HashSet},
         hash::{BuildHasher, DefaultHasher},
@@ -1810,7 +1811,7 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_cursor_update_before_next_panics() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_cursor_update_before_next_panics(&mut index);
         });
@@ -1820,25 +1821,22 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_cursor_update_before_next_panics() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_cursor_update_before_next_panics(&mut index);
         });
     }
 
+    #[rstest]
+    #[case::unordered(new_partitioned_unordered)]
+    #[case::ordered(new_partitioned_ordered)]
     #[test_traced]
     #[should_panic(expected = "must call Cursor::next()")]
-    fn test_partitioned_index_cursor_update_before_next_panics() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            {
-                let mut index = new_partitioned_unordered(context.child("unordered"));
-                run_index_cursor_update_before_next_panics(&mut index);
-            }
-            {
-                let mut index = new_partitioned_ordered(context.child("ordered"));
-                run_index_cursor_update_before_next_panics(&mut index);
-            }
+    fn test_partitioned_index_cursor_update_before_next_panics<I: Unordered<Value = u64>>(
+        #[case] new_index: fn(deterministic::Context) -> I,
+    ) {
+        deterministic::Runner::default().test(|context| async move {
+            run_index_cursor_update_before_next_panics(&mut new_index(context));
         });
     }
 
@@ -1852,7 +1850,7 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_cursor_delete_before_next_panics() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_cursor_delete_before_next_panics(&mut index);
         });
@@ -1862,25 +1860,22 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_cursor_delete_before_next_panics() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_cursor_delete_before_next_panics(&mut index);
         });
     }
 
+    #[rstest]
+    #[case::unordered(new_partitioned_unordered)]
+    #[case::ordered(new_partitioned_ordered)]
     #[test_traced]
     #[should_panic(expected = "must call Cursor::next()")]
-    fn test_partitioned_index_cursor_delete_before_next_panics() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            {
-                let mut index = new_partitioned_unordered(context.child("unordered"));
-                run_index_cursor_delete_before_next_panics(&mut index);
-            }
-            {
-                let mut index = new_partitioned_ordered(context.child("ordered"));
-                run_index_cursor_delete_before_next_panics(&mut index);
-            }
+    fn test_partitioned_index_cursor_delete_before_next_panics<I: Unordered<Value = u64>>(
+        #[case] new_index: fn(deterministic::Context) -> I,
+    ) {
+        deterministic::Runner::default().test(|context| async move {
+            run_index_cursor_delete_before_next_panics(&mut new_index(context));
         });
     }
 
@@ -1896,7 +1891,7 @@ mod tests {
     #[should_panic(expected = "no active item in Cursor")]
     fn test_hash_index_cursor_update_after_done() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_cursor_update_after_done(&mut index);
         });
@@ -1906,25 +1901,22 @@ mod tests {
     #[should_panic(expected = "no active item in Cursor")]
     fn test_ordered_index_cursor_update_after_done() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_cursor_update_after_done(&mut index);
         });
     }
 
+    #[rstest]
+    #[case::unordered(new_partitioned_unordered)]
+    #[case::ordered(new_partitioned_ordered)]
     #[test_traced]
     #[should_panic(expected = "no active item in Cursor")]
-    fn test_partitioned_index_cursor_update_after_done() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            {
-                let mut index = new_partitioned_unordered(context.child("unordered"));
-                run_index_cursor_update_after_done(&mut index);
-            }
-            {
-                let mut index = new_partitioned_ordered(context.child("ordered"));
-                run_index_cursor_update_after_done(&mut index);
-            }
+    fn test_partitioned_index_cursor_update_after_done<I: Unordered<Value = u64>>(
+        #[case] new_index: fn(deterministic::Context) -> I,
+    ) {
+        deterministic::Runner::default().test(|context| async move {
+            run_index_cursor_update_after_done(&mut new_index(context));
         });
     }
 
@@ -1938,7 +1930,7 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_cursor_insert_before_next() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_cursor_insert_before_next(&mut index);
         });
@@ -1948,25 +1940,22 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_cursor_insert_before_next() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_cursor_insert_before_next(&mut index);
         });
     }
 
+    #[rstest]
+    #[case::unordered(new_partitioned_unordered)]
+    #[case::ordered(new_partitioned_ordered)]
     #[test_traced]
     #[should_panic(expected = "must call Cursor::next()")]
-    fn test_partitioned_index_cursor_insert_before_next() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            {
-                let mut index = new_partitioned_unordered(context.child("unordered"));
-                run_index_cursor_insert_before_next(&mut index);
-            }
-            {
-                let mut index = new_partitioned_ordered(context.child("ordered"));
-                run_index_cursor_insert_before_next(&mut index);
-            }
+    fn test_partitioned_index_cursor_insert_before_next<I: Unordered<Value = u64>>(
+        #[case] new_index: fn(deterministic::Context) -> I,
+    ) {
+        deterministic::Runner::default().test(|context| async move {
+            run_index_cursor_insert_before_next(&mut new_index(context));
         });
     }
 
@@ -1982,7 +1971,7 @@ mod tests {
     #[should_panic(expected = "no active item in Cursor")]
     fn test_hash_index_cursor_delete_after_done() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_cursor_delete_after_done(&mut index);
         });
@@ -1992,25 +1981,22 @@ mod tests {
     #[should_panic(expected = "no active item in Cursor")]
     fn test_ordered_index_cursor_delete_after_done() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_cursor_delete_after_done(&mut index);
         });
     }
 
+    #[rstest]
+    #[case::unordered(new_partitioned_unordered)]
+    #[case::ordered(new_partitioned_ordered)]
     #[test_traced]
     #[should_panic(expected = "no active item in Cursor")]
-    fn test_partitioned_index_cursor_delete_after_done() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            {
-                let mut index = new_partitioned_unordered(context.child("unordered"));
-                run_index_cursor_delete_after_done(&mut index);
-            }
-            {
-                let mut index = new_partitioned_ordered(context.child("ordered"));
-                run_index_cursor_delete_after_done(&mut index);
-            }
+    fn test_partitioned_index_cursor_delete_after_done<I: Unordered<Value = u64>>(
+        #[case] new_index: fn(deterministic::Context) -> I,
+    ) {
+        deterministic::Runner::default().test(|context| async move {
+            run_index_cursor_delete_after_done(&mut new_index(context));
         });
     }
 
@@ -2076,7 +2062,7 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_cursor_double_delete() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_cursor_double_delete(&mut index);
         });
@@ -2086,7 +2072,7 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_cursor_double_delete() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_cursor_double_delete(&mut index);
         });
@@ -2316,7 +2302,7 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_insert_at_entry_then_delete_head() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_insert_at_entry_then_delete_head(&mut index);
         });
@@ -2326,25 +2312,22 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_insert_at_entry_then_delete_head() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_insert_at_entry_then_delete_head(&mut index);
         });
     }
 
+    #[rstest]
+    #[case::unordered(new_partitioned_unordered)]
+    #[case::ordered(new_partitioned_ordered)]
     #[test_traced]
     #[should_panic(expected = "must call Cursor::next()")]
-    fn test_partitioned_index_insert_at_entry_then_delete_head() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            {
-                let mut index = new_partitioned_unordered(context.child("unordered"));
-                run_index_insert_at_entry_then_delete_head(&mut index);
-            }
-            {
-                let mut index = new_partitioned_ordered(context.child("ordered"));
-                run_index_insert_at_entry_then_delete_head(&mut index);
-            }
+    fn test_partitioned_index_insert_at_entry_then_delete_head<I: Unordered<Value = u64>>(
+        #[case] new_index: fn(deterministic::Context) -> I,
+    ) {
+        deterministic::Runner::default().test(|context| async move {
+            run_index_insert_at_entry_then_delete_head(&mut new_index(context));
         });
     }
 
@@ -2362,7 +2345,7 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_delete_then_insert_without_next() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_delete_then_insert_without_next(&mut index);
         });
@@ -2372,25 +2355,22 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_delete_then_insert_without_next() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_delete_then_insert_without_next(&mut index);
         });
     }
 
+    #[rstest]
+    #[case::unordered(new_partitioned_unordered)]
+    #[case::ordered(new_partitioned_ordered)]
     #[test_traced]
     #[should_panic(expected = "must call Cursor::next()")]
-    fn test_partitioned_index_delete_then_insert_without_next() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            {
-                let mut index = new_partitioned_unordered(context.child("unordered"));
-                run_index_delete_then_insert_without_next(&mut index);
-            }
-            {
-                let mut index = new_partitioned_ordered(context.child("ordered"));
-                run_index_delete_then_insert_without_next(&mut index);
-            }
+    fn test_partitioned_index_delete_then_insert_without_next<I: Unordered<Value = u64>>(
+        #[case] new_index: fn(deterministic::Context) -> I,
+    ) {
+        deterministic::Runner::default().test(|context| async move {
+            run_index_delete_then_insert_without_next(&mut new_index(context));
         });
     }
 
@@ -2407,7 +2387,7 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_inserts_without_next() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_inserts_without_next(&mut index);
         });
@@ -2417,25 +2397,22 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_inserts_without_next() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_inserts_without_next(&mut index);
         });
     }
 
+    #[rstest]
+    #[case::unordered(new_partitioned_unordered)]
+    #[case::ordered(new_partitioned_ordered)]
     #[test_traced]
     #[should_panic(expected = "must call Cursor::next()")]
-    fn test_partitioned_index_inserts_without_next() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            {
-                let mut index = new_partitioned_unordered(context.child("unordered"));
-                run_index_inserts_without_next(&mut index);
-            }
-            {
-                let mut index = new_partitioned_ordered(context.child("ordered"));
-                run_index_inserts_without_next(&mut index);
-            }
+    fn test_partitioned_index_inserts_without_next<I: Unordered<Value = u64>>(
+        #[case] new_index: fn(deterministic::Context) -> I,
+    ) {
+        deterministic::Runner::default().test(|context| async move {
+            run_index_inserts_without_next(&mut new_index(context));
         });
     }
 
@@ -2545,7 +2522,7 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_hash_index_update_before_next_panics() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_unordered(context);
             run_index_update_before_next_panics(&mut index);
         });
@@ -2555,25 +2532,22 @@ mod tests {
     #[should_panic(expected = "must call Cursor::next()")]
     fn test_ordered_index_update_before_next_panics() {
         let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
+        runner.test(|context| async move {
             let mut index = new_ordered(context);
             run_index_update_before_next_panics(&mut index);
         });
     }
 
+    #[rstest]
+    #[case::unordered(new_partitioned_unordered)]
+    #[case::ordered(new_partitioned_ordered)]
     #[test_traced]
     #[should_panic(expected = "must call Cursor::next()")]
-    fn test_partitioned_index_update_before_next_panics() {
-        let runner = deterministic::Runner::default();
-        runner.start(|context| async move {
-            {
-                let mut index = new_partitioned_unordered(context.child("unordered"));
-                run_index_update_before_next_panics(&mut index);
-            }
-            {
-                let mut index = new_partitioned_ordered(context.child("ordered"));
-                run_index_update_before_next_panics(&mut index);
-            }
+    fn test_partitioned_index_update_before_next_panics<I: Unordered<Value = u64>>(
+        #[case] new_index: fn(deterministic::Context) -> I,
+    ) {
+        deterministic::Runner::default().test(|context| async move {
+            run_index_update_before_next_panics(&mut new_index(context));
         });
     }
 

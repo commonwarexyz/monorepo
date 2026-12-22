@@ -8,7 +8,7 @@ Use the deterministic runtime for async protocol tests. It makes scheduling, tim
 #[test]
 fn test_async_behavior() {
     let runner = deterministic::Runner::seeded(42);
-    runner.start(|context| async move {
+    runner.test(|context| async move {
         let handle = context.child("worker").spawn(|context| async move {
             context.sleep(Duration::from_secs(1)).await;
         });
@@ -68,3 +68,46 @@ loop {
 - For shutdown, assert the task-prefix count becomes non-zero before shutdown and zero afterward.
 - Run a scenario twice with the same seed when its state is meant to be deterministic.
 - Include recovery cases when the changed component has those boundaries.
+
+## Panics
+
+Use `deterministic::Runner::test` for a single loopback host. In unwind builds,
+a panic escaping a poll fails the test with its original payload, even from a
+detached task. Use `#[should_panic(expected = "...")]` to check the message.
+
+`Runner::test` runs the test body as a World controller. Its context binds to
+IPv4 loopback or the wildcard address. Teardown revokes the host before
+cancelling tasks, so destructors must not sample its RNG. The controller's
+polls do not count as host task polls, and audit hashes can differ from
+`Runner::start` even with the same seed.
+
+Use `Runner::orchestrate` when a test needs to continue after a host fails.
+Register `world.expect_panic(&host, "message")` before starting the workload.
+The first matching task panic crashes that host and the receiver yields the
+task label. The test fails if the expected panic never occurs. For probabilistic
+faults use `world.watch_panic`, which also allows the host to finish normally.
+Check that at least one crash occurred across the seeds you run.
+
+Spawn the workload on the host. A future awaited directly by the controller
+runs in the controller, even if it uses a host context. Only task polls can
+trigger an expected crash. Factories, cancellation and shutdown remain fatal.
+Hosts share a process, so a crash cannot undo mutations to shared application
+state. A poll can drop its local variables as it unwinds, before the controller
+revokes the host.
+
+On every backend, `Runner::start` aborts the process on an escaping task panic.
+Run these tests with `just test` or `cargo nextest run` so each has its own
+process. With plain `cargo test`, an abort ends the entire test binary and can
+lose captured diagnostics. Use `cargo test -- --nocapture` to see the message.
+
+Use a subprocess only when the test needs to observe process termination.
+Runtime tests use the private `assert_aborts` helper in
+`src/utils/guard/tests.rs` to check for `SIGABRT` and a diagnostic.
+
+To inspect an application failure in an unwind build, catch it inside the
+task and return a `Result`. Awaiting a task handle cannot catch its panic.
+A catch around polling a future does not cover its construction or destruction
+on cancellation.
+
+Cargo's ordinary test harness uses unwinding. A separately built executable
+with `panic = "abort"` terminates even inside an application-local catch.

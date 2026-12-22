@@ -2656,7 +2656,7 @@ mod tests {
     #[case::verify(false)]
     #[should_panic(expected = "storage failure: injected")]
     fn execution_failure_during_shutdown(#[case] build: bool) {
-        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(5)).test(|context| async move {
             // Signal shutdown during the application call, after the actor chose to poll it.
             let stop = context.child("stop");
             let fail = move || {
@@ -2700,7 +2700,7 @@ mod tests {
     #[should_panic(expected = "floor prefetch failed")]
     #[case::failed(RuntimeError::ReadFailed)]
     fn floor_prefetch_error_stops_processing(#[case] error: RuntimeError) {
-        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(5)).test(|context| async move {
             // Hold the block's sync open while the floor read runs.
             let (mut mailbox, control, _subscriber, _marshal, actor) =
                 spawn_processing(&context, "prefetch-error", None).await;
@@ -3059,29 +3059,27 @@ mod tests {
         });
     }
 
-    /// A caught child panic still takes down the actor if the caller leaves before
+    /// A fatal build error still takes down the actor if the caller leaves before
     /// the actor observes the completed task.
     #[rstest::rstest]
     #[case::retained(false, false)]
     #[case::left(true, false)]
     #[case::last_sender(true, true)]
-    fn caller_drop_does_not_hide_completed_build_panic(
+    fn caller_drop_does_not_hide_completed_build_failure(
         #[case] cancelled: bool,
         #[case] close: bool,
     ) {
-        let runner =
-            deterministic::Runner::new(deterministic::Config::new().with_catch_panics(true));
-        runner.start(|context| async move {
+        deterministic::Runner::default().start(|context| async move {
             let (started, entered) = oneshot::channel();
             let started = Mutex::new(Some(started));
             let app = TestApp::default().with_build_hook(move || {
                 started.lock().take().unwrap().send(()).unwrap();
-                panic!("injected build panic");
+                Err(ExecutionError::Fatal("injected build failure".into()))
             });
             let (mut mailbox, _guards, processing) =
                 application_processing(&context, "build-failure", app, test_databases()).await;
 
-            // Stop polling the actor as soon as the child has panicked.
+            // Stop polling the actor as soon as the child has failed.
             let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
             let genesis = TestBlock::new(0, 0);
             let mut proposal = Box::pin(mailbox.propose(
@@ -3106,10 +3104,12 @@ mod tests {
                     drop(mailbox);
                 }
             }
-            assert!(
-                matches!(poll!(&mut actor), Poll::Ready(Err(_))),
-                "actor must surface a completed application panic"
-            );
+            let failure = actor
+                .now_or_never()
+                .expect("actor must stop")
+                .expect_err("actor must surface the completed build failure");
+            let message = failure.downcast_ref::<String>().unwrap();
+            assert!(message.contains("injected build failure"), "{message}");
         });
     }
 
@@ -3121,19 +3121,15 @@ mod tests {
         NextBlock,
     }
 
-    /// A fatal error or panic stops the actor before it applies or acknowledges
+    /// A fatal error stops the actor before it applies or acknowledges
     /// another block, even while the build task is still dropping its clone.
     #[rstest::rstest]
     #[case::idle(BuildRace::Idle)]
     #[case::interrupted(BuildRace::Interrupted)]
     #[case::durable(BuildRace::Durable)]
     #[case::next_block(BuildRace::NextBlock)]
-    fn build_failure_during_clone_cleanup(
-        #[case] race: BuildRace,
-        #[values(false, true)] panics: bool,
-    ) {
-        let config = commonware_runtime::tokio::Config::new().with_catch_panics(true);
-        commonware_runtime::tokio::Runner::new(config).start(|context| async move {
+    fn build_failure_during_clone_cleanup(#[case] race: BuildRace) {
+        commonware_runtime::tokio::Runner::default().start(|context| async move {
             // Hold the build until the actor reaches the selected wait, then hold its cleanup.
             let (building, running) = oneshot::channel();
             let (fail, wait) = std::sync::mpsc::channel();
@@ -3146,7 +3142,6 @@ mod tests {
                     let (building, wait) = build.lock().take().unwrap();
                     building.send(()).unwrap();
                     wait.recv_timeout(Duration::from_secs(30)).unwrap();
-                    assert!(!panics, "injected build panic");
                     Err(ExecutionError::Fatal("failure before cleanup".into()))
                 })
                 .with_build_cleanup(move || {
@@ -3220,12 +3215,7 @@ mod tests {
             let message = error
                 .downcast_ref::<String>()
                 .expect("build failure must carry a message");
-            let expected = if panics {
-                "application panicked"
-            } else {
-                "failure before cleanup"
-            };
-            assert!(message.contains(expected), "{message}");
+            assert!(message.contains("failure before cleanup"), "{message}");
         });
     }
 
@@ -5026,7 +5016,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "finalized block skips unapplied heights")]
     fn live_floor_skip_panics() {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).test(|context| async move {
             let mut signing = context.child("signing");
             let fixture =
                 scheme_mocks::fixture(&mut signing, b"_COMMONWARE_GLUE_PROCESSING_SKIP", 1);
@@ -5770,7 +5760,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "database sync failed (type")]
     fn flush_failure_panics_processing() {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).test(|context| async move {
             let (mut mailbox, control, _subscriber, _marshal, actor) =
                 spawn_processing(&context, "gated-failure", None).await;
 
@@ -5797,13 +5787,16 @@ mod tests {
     #[case::next_block(true, false)]
     #[case::shutdown(false, true)]
     fn flush_failure_races_ingress_or_shutdown(#[case] report: bool, #[case] stop: bool) {
-        let config = deterministic::Config::new()
-            .with_timeout(Some(Duration::from_secs(10)))
-            .with_catch_panics(true);
-        deterministic::Runner::new(config).start(|context| async move {
-            // Park the actor with a live barrier and no messages.
-            let (mut mailbox, control, _subscriber, _marshal, actor) =
-                spawn_processing(&context, "flush-race", None).await;
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Catch only this actor's failure so we can inspect the acknowledgement.
+            let control = FlushControl::default();
+            let databases = Single::from(TestDb::gated(control.clone()));
+            let (mut mailbox, _guards, mut processing) =
+                application_processing(&context, "flush-race", TestApp::default(), databases).await;
+            let actor = spawn_cell!(
+                processing.context,
+                std::panic::AssertUnwindSafe(processing.run()).catch_unwind()
+            );
             let one = TestBlock::new(1, 1);
             let (ack, receipt) = Exact::handle();
             let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
@@ -5821,11 +5814,13 @@ mod tests {
             }
             flush.send(Err(RuntimeError::WriteFailed)).unwrap();
 
-            // Neither exit may apply another block or release the receipt.
+            let result = actor.await.unwrap();
             if stop {
-                actor.await.expect("shutdown cancels the flush wait");
+                result.expect("shutdown cancels the flush wait");
             } else {
-                assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+                let failure = result.expect_err("the flush must fail");
+                let message = failure.downcast_ref::<String>().unwrap();
+                assert!(message.contains("database sync failed"), "{message}");
             }
             assert_eq!(control.applied.load(Ordering::Relaxed), 1);
             assert!(receipt.await.is_err());

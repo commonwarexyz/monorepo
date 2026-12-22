@@ -38,7 +38,7 @@ use commonware_p2p::{
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock, IoBuf, Runner, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock, IoBuf, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_utils::{
     FuzzRng, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, probability,
@@ -52,7 +52,6 @@ use schemes::{
 use std::{
     collections::HashMap,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
-    panic,
     sync::Arc,
     time::Duration,
 };
@@ -469,7 +468,7 @@ fn run<P: Simplex>(input: FuzzInput) {
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
-    executor.start(|mut context| async move {
+    executor.test(|mut context| async move {
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
 
@@ -551,7 +550,7 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) {
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
-    executor.start(|mut context| async move {
+    executor.test(|mut context| async move {
         let (mut oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
         let participants: Arc<[_]> = participants.into();
@@ -840,17 +839,8 @@ impl Scheme {
 }
 
 fn run_simulation<P: Simplex>(input: FuzzInput, mode: Mode) {
-    let raw_bytes = input.raw_bytes.clone();
-    let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| match mode {
+    match mode {
         Mode::Standard => run::<P>(input),
         Mode::Twin => run_with_twin_mutator::<P>(input),
-    }));
-
-    match run_result {
-        Ok(()) => {}
-        Err(payload) => {
-            println!("Panicked with raw_bytes: {:?}", raw_bytes);
-            panic::resume_unwind(payload);
-        }
     }
 }

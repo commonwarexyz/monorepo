@@ -14,7 +14,7 @@ use commonware_p2p::{
     Manager as _,
     simulated::{self, Link, Network},
 };
-use commonware_runtime::{Clock, Runner as _, Spawner, Supervisor as _, deterministic};
+use commonware_runtime::{Clock, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{Array, NZUsize, TryCollect, channel::mpsc, ordered::Set, probability};
 use rand::seq::{IndexedRandom, SliceRandom};
 use std::{
@@ -27,6 +27,9 @@ use std::{
     time::Duration,
 };
 use tracing::{error, info};
+
+#[cfg(test)]
+mod recovery;
 
 /// Command sent from the action scheduler to the select loop.
 enum ScheduleCmd<N: Array> {
@@ -214,6 +217,9 @@ impl<D: EngineDefinition> PlanBuilder<D> {
     }
 
     /// Enable deterministic storage fault injection for the simulation.
+    /// A validator panic fails the entire run, even if a restart is scheduled.
+    /// To test recovery from a fatal error, isolate the validator on a
+    /// [deterministic::World] host and register [deterministic::World::expect_panic].
     pub const fn with_storage_fault(mut self, faults: deterministic::FaultConfig) -> Self {
         self.storage_fault = Some(faults);
         self
@@ -286,16 +292,6 @@ impl<D: EngineDefinition> PlanBuilder<D> {
 }
 
 impl<D: EngineDefinition> Plan<D> {
-    fn uses_storage_faults(&self) -> bool {
-        self.storage_fault.is_some()
-            || self.schedules().any(|schedule| {
-                schedule
-                    .events
-                    .iter()
-                    .any(|(_, action)| matches!(action, Action::SetStorageFault(_)))
-            })
-    }
-
     fn delay_reached(&self, tracker: &ProgressTracker<D::Name>) -> bool {
         self.crashes.iter().any(|crash| match crash {
             Crash::DelayRound { round, .. } => tracker.max_round().is_some_and(|max| max >= *round),
@@ -506,7 +502,18 @@ impl<D: EngineDefinition> Plan<D> {
     }
 
     /// Run the simulation. This is the main async entry point.
-    async fn run_inner(&self, mut ctx: deterministic::Context) -> Result<PlanResult<D>, String> {
+    async fn run_inner(
+        &self,
+        mut ctx: deterministic::Context,
+        start: impl AsyncFnOnce(
+            &mut Team<D>,
+            &deterministic::Context,
+            &simulated::Oracle<D::Name, deterministic::Context>,
+            Link,
+            mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
+            &BTreeSet<D::Name>,
+        ),
+    ) -> Result<PlanResult<D>, String> {
         let (network, oracle) = Network::<_, D::Name>::new(
             ctx.child("network"),
             simulated::Config {
@@ -546,7 +553,8 @@ impl<D: EngineDefinition> Plan<D> {
                 "enabled storage fault injection"
             );
         }
-        team.start(
+        start(
+            &mut team,
             &ctx,
             &oracle,
             self.link.clone(),
@@ -871,13 +879,15 @@ impl<D: EngineDefinition> Plan<D> {
     }
 
     /// Run the simulation synchronously with an explicit seed.
+    ///
+    /// All validators share a loopback host under [deterministic::Runner::test].
+    /// In unwind builds a panic escaping a validator poll fails the calling test.
     pub fn run_with_seed(&self, seed: u64) -> Result<PlanResult<D>, String> {
         let cfg = deterministic::Config::new()
             .with_seed(seed)
-            .with_catch_panics(self.uses_storage_faults())
             .with_timeout(self.timeout);
         let runner = deterministic::Runner::new(cfg);
-        runner.start(|ctx| self.run_inner(ctx))
+        runner.test(|ctx| self.run_inner(ctx, Team::start))
     }
 }
 
@@ -889,7 +899,10 @@ mod tests {
     };
     use commonware_consensus::types::{Epoch, Height, Round, View};
     use commonware_cryptography::{Signer as _, ed25519};
-    use commonware_runtime::{Clock, Handle, Quota, Spawner};
+    use commonware_runtime::{
+        Blob as _, Clock, Handle, Quota, ReadOptions, Runner as _, Spawner, Storage as _,
+        WriteOptions,
+    };
     use commonware_utils::{sync::Mutex, vec::NonEmptyVec};
     use std::{
         future::Future,
@@ -1350,7 +1363,7 @@ mod tests {
                 .required_finalizations(1)
                 .finalization_property(property)
                 .build()
-                .run_inner(context)
+                .run_inner(context, Team::start)
                 .await
                 .expect("finite checks must complete despite continuous finalizations");
 
@@ -1542,7 +1555,7 @@ mod tests {
                 .finalization_property(property)
                 .crash(crash)
                 .build()
-                .run_inner(context)
+                .run_inner(context, Team::start)
                 .await
                 .expect("simulation must complete")
                 .crashes
@@ -1760,6 +1773,74 @@ mod tests {
             .property(SingleUseProperty::default())
             .run()
             .expect("stateful properties should not be reused across seed runs");
+    }
+
+    /// A report queued before a crash cannot prove that the peer kept running.
+    #[rstest::rstest]
+    #[case::discard(false)]
+    #[case::retain(true)]
+    fn sync_crash_leaves_a_live_validator_processing(#[case] retain: bool) {
+        let engine = ProcessingEngine::new([Duration::from_millis(10); 2]);
+        let plan = PlanBuilder::new(engine.clone())
+            .required_finalizations(2)
+            .build();
+        deterministic::Runner::timed(Duration::from_secs(1)).orchestrate(async |world| {
+            let peer = world.host([10, 0, 0, 1].into());
+            let victim = world.host([10, 0, 0, 2].into());
+            plan.run_inner(peer.context(), async |team, ctx, oracle, _, monitor, _| {
+                let name = engine.participants[1].clone();
+                team.start_one(
+                    ctx,
+                    oracle,
+                    engine.participants[0].clone(),
+                    monitor.clone(),
+                    false,
+                )
+                .await;
+                team.start_one(
+                    &victim.context(),
+                    oracle,
+                    name.clone(),
+                    monitor.clone(),
+                    false,
+                )
+                .await;
+
+                let crash = world.expect_panic(&victim, "injected storage fault");
+                let node = victim.context();
+                if retain {
+                    node.storage()
+                        .set_write_faults(Some(recovery::RETAIN_WRITES));
+                }
+                drop(node.child("writer").spawn(|ctx| async move {
+                    let (blob, _) = ctx.open("test", b"blob").await.unwrap();
+                    blob.write_at(0, b"old", WriteOptions::SYNC).await.unwrap();
+                    blob.write_at(0, b"new", WriteOptions::default())
+                        .await
+                        .unwrap();
+                    ctx.storage().set_sync_rate(Some(probability!(1.0)));
+                    blob.sync().await.unwrap();
+                }));
+                assert_eq!(crash.await.unwrap(), "writer");
+
+                let before = [0, 1].map(|i| engine.processed[i].load(Ordering::Relaxed));
+                world.sleep(Duration::from_millis(25)).await;
+                assert!(engine.processed[0].load(Ordering::Relaxed) > before[0]);
+                assert_eq!(engine.processed[1].load(Ordering::Relaxed), before[1]);
+
+                let fresh = victim.restart();
+                fresh
+                    .storage()
+                    .set_config(deterministic::FaultConfig::default());
+                let (blob, len) = fresh.open("test", b"blob").await.unwrap();
+                assert_eq!(len, 3);
+                let data = blob.read_at(0, 3, ReadOptions::default()).await.unwrap();
+                assert_eq!(data.coalesce(), if retain { b"new" } else { b"old" });
+                team.restart(&fresh, oracle, name, monitor, false).await;
+            })
+            .await
+            .unwrap();
+        });
     }
 
     #[test]

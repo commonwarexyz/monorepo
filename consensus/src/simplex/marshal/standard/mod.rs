@@ -4695,7 +4695,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "failed to sync finalization at (1, 2): write failed")]
     fn test_standard_failed_epoch_flush_panics_while_another_stalls() {
-        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| {
+        deterministic::Runner::timed(Duration::from_secs(30)).test(|context| {
             end_higher_epoch_flush(context, commonware_runtime::Error::WriteFailed)
         });
     }
@@ -4810,7 +4810,7 @@ mod tests {
     fn test_standard_failed_sync_panics_under_a_full_write_buffer(
         #[values(false, true)] archived: bool,
     ) {
-        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| {
+        deterministic::Runner::timed(Duration::from_secs(30)).test(|context| {
             end_sync_under_full_buffer(context, archived, commonware_runtime::Error::WriteFailed)
         });
     }
@@ -7512,7 +7512,7 @@ mod tests {
     #[should_panic(expected = "failed to sync verified")]
     fn test_mailbox_verified_sync_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture {
                 participants,
                 schemes,
@@ -7663,7 +7663,7 @@ mod tests {
     #[should_panic(expected = "failed to sync certified")]
     fn test_mailbox_certified_sync_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture {
                 participants,
                 schemes,
@@ -7717,7 +7717,7 @@ mod tests {
     #[should_panic(expected = "failed to sync notarization")]
     fn test_notarization_sync_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture {
                 participants,
                 schemes,
@@ -7778,7 +7778,7 @@ mod tests {
     #[should_panic(expected = "failed to get block")]
     fn test_get_info_by_digest_read_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture {
                 participants,
                 schemes,
@@ -8632,7 +8632,7 @@ mod tests {
     #[should_panic(expected = "floor finalization must verify")]
     fn test_standard_start_floor_rejects_invalid_finalization() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let Fixture {
@@ -8665,7 +8665,7 @@ mod tests {
     #[should_panic(expected = "floor finalization must verify")]
     fn test_standard_set_floor_rejects_invalid_finalization() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let Fixture {
@@ -11310,7 +11310,7 @@ mod tests {
     #[should_panic(expected = "stored genesis block does not match configured anchor")]
     fn test_standard_restart_rejects_mismatched_genesis_anchor() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let partition_prefix = "restart-keeps-existing-genesis";
@@ -12919,12 +12919,10 @@ mod tests {
         #[case] error: commonware_runtime::Error,
         #[values(true, false)] floor: bool,
     ) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
-        runner.start(|mut context| async move {
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
+        runner.orchestrate(|world| async move {
+            let host = world.host([127, 0, 0, 1].into());
+            let mut context = host.context();
             // Keep each certificate in its own section so it has its own recovery marker.
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
@@ -12989,7 +12987,14 @@ mod tests {
             assert_eq!(pending.starts(), 5);
             assert_eq!(pending.completions(), 2);
             let marker = pending.lock().pop().unwrap();
-            let fatal = matches!(error, commonware_runtime::Error::WriteFailed);
+            let failure = matches!(error, commonware_runtime::Error::WriteFailed).then(|| {
+                let message = if floor {
+                    "finalizations sync must succeed: write failed"
+                } else {
+                    "failed to sync finalizations at (0, 2): write failed"
+                };
+                world.expect_panic(&host, message)
+            });
             if matches!(error, commonware_runtime::Error::Closed) {
                 drop(marker.release);
             } else {
@@ -13004,14 +13009,13 @@ mod tests {
             assert!(mailbox.get_info(Identifier::Latest).await.is_none());
 
             // Only an actual storage failure should panic the actor.
-            let result = actor.await;
+            if let Some(failure) = failure {
+                assert_eq!(failure.await.unwrap(), "actor");
+            } else {
+                actor.await.expect("an interrupted sync must stop cleanly");
+            }
             assert_eq!(pending.completions(), 4);
             assert!(!application.blocks().contains_key(&Height::new(2)));
-            if fatal {
-                assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
-            } else {
-                result.expect("an interrupted sync must stop cleanly");
-            }
         });
     }
 
@@ -13065,13 +13069,12 @@ mod tests {
 
     /// Two reports share a certificate. Only the second also writes a block.
     #[rstest]
-    fn test_overlapping_notarization_shutdown(#[values(true, false)] failed: bool) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
-        runner.start(|mut context| async move {
+    #[case::interrupted(false)]
+    #[should_panic(expected = "failed to sync notarized at (0, 2): write failed")]
+    #[case::failed(true)]
+    fn test_overlapping_notarization_shutdown(#[case] failed: bool) {
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
+        runner.test(|mut context| async move {
             // Keep an unrelated finalized archive write parked through shutdown.
             let buffer = RecordingBuffer::default();
             let finalized = PendingSyncs::default();
@@ -13119,28 +13122,19 @@ mod tests {
                 drop(next_pending_sync(&pending).release);
             }
 
-            // Neither outcome depends on the stalled archive.
-            let result = actor.await;
-            if failed {
-                assert!(
-                    matches!(result, Err(commonware_runtime::Error::Exited)),
-                    "a duplicate report must surface its block write failure"
-                );
-            } else {
-                result.expect("interrupted certificate must stop cleanly");
-            }
+            // Both reports must respect shutdown. Only a real error is fatal.
+            actor
+                .await
+                .expect("interrupted certificate must stop cleanly");
         });
     }
 
     /// A stalled certificate must not delay a ready failure on a later report.
     #[test]
+    #[should_panic(expected = "failed to sync notarization at (0, 2): write failed")]
     fn test_notarization_failure_while_earlier_report_is_pending() {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
-        runner.start(|mut context| async move {
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
+        runner.test(|mut context| async move {
             // Only the first report has a local block.
             let buffer = RecordingBuffer::default();
             let (schemes, pending, mut mailbox, actor) =
@@ -13168,7 +13162,7 @@ mod tests {
 
             // The actor drives all reports concurrently.
             select! {
-                result = actor => assert!(matches!(result, Err(commonware_runtime::Error::Exited))),
+                _ = actor => panic!("actor stopped without reporting the failed write"),
                 _ = context.sleep(Duration::from_secs(1)) => {
                     panic!("the second failure must surface while the first write is pending")
                 },
@@ -13273,7 +13267,7 @@ mod tests {
     fn test_certified_reports_block_failure_during_shutdown(
         #[case] error: commonware_runtime::Error,
     ) {
-        deterministic::Runner::timed(Duration::from_secs(15)).start(|mut context| async move {
+        deterministic::Runner::timed(Duration::from_secs(15)).test(|mut context| async move {
             let (schemes, pending, mut mailbox, _actor) = delayed_cache(
                 &mut context,
                 RecordingBuffer::default(),

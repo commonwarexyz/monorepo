@@ -52,8 +52,7 @@ enum State {
     },
     /// Request handed to the blocking I/O worker.
     Proxied(Proxied),
-    /// Request rejected by a closing worker, or by a blocking I/O worker that
-    /// has failed, with closure not yet observed.
+    /// Request rejected during shutdown, with closure not yet observed.
     Closed,
     /// Observation completed or released, with no cancellation identity retained.
     Done,
@@ -71,9 +70,8 @@ impl Operation {
     /// Call this inside the adapter's async body so creating an I/O future
     /// remains lazy. The current worker's driver takes the request before this
     /// handle is awaited. A blocking worker has no driver and hands the
-    /// request to the blocking I/O worker. If the current worker is closing, or
-    /// the blocking I/O worker has failed, the handle resolves to
-    /// [`Error::Closed`].
+    /// request to the blocking I/O worker. If the worker rejects the request
+    /// during shutdown, the handle resolves to [`Error::Closed`].
     pub fn register(request: Request) -> Self {
         let owner = Local::current().expect("io_uring I/O requires a current worker");
         let mut local = owner.borrow_mut();
@@ -111,8 +109,8 @@ impl Operation {
 
     /// Release the operation before destroying a channel's observer waker.
     fn release(&mut self) {
-        // Consume the identity before cleanup can unwind. Publish cancellation
-        // before dropping the receiver, whose waker destructor may run user code.
+        // Publish cancellation before dropping the receiver, whose waker
+        // destructor may reenter the runtime.
         match mem::replace(&mut self.state, State::Done) {
             State::Waiting {
                 mailbox,
@@ -135,8 +133,7 @@ impl Future for Operation {
     type Output = Result<RequestOutput, Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Pending polls retain the owner and ID so Drop can still release the
-        // request if polling unwinds.
+        // Retain the owner and ID across pending polls so Drop can release the request.
         let this = self.get_mut();
         let (mailbox, id, receiver) = match &mut this.state {
             State::Waiting {
@@ -196,8 +193,7 @@ impl Future for Operation {
         }
 
         // Waker callbacks may reenter the runtime, so clone outside the borrow.
-        // A clone panic leaves the waiter ID available for cancellation. A
-        // clone can also admit a durability request, whose admission polls the
+        // A clone can admit a durability request, whose admission polls the
         // notified permit waits and can complete this operation if its permit
         // was granted since the last service, so observe again before
         // installing the clone. Defer destruction of whichever waker is left
@@ -231,9 +227,8 @@ impl Drop for Operation {
 
 /// Transfer a sync to its worker and return its independent completion receiver.
 ///
-/// Dropping the receiver leaves the sync running. A closing worker, or a
-/// blocking I/O worker that has failed, rejects the request and disconnects
-/// the receiver.
+/// Dropping the receiver leaves the sync running. A worker that rejects the
+/// request during shutdown disconnects the receiver.
 pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> {
     let owner = Local::current().expect("io_uring sync requires a current worker");
     let (sender, receiver) = oneshot::channel();
@@ -268,7 +263,7 @@ pub mod tests {
             sched::timers::Sleep,
         },
         storage::{hold::Hold, iouring::open::Shared},
-        utils::{extract_panic_message, reschedule},
+        utils::reschedule,
     };
     use commonware_utils::{NZU32, sync::Mutex};
     use futures::{FutureExt as _, future::pending, poll};
@@ -279,7 +274,6 @@ pub mod tests {
         io::Write as _,
         mem,
         os::{fd::OwnedFd, unix::net::UnixStream},
-        panic::{AssertUnwindSafe, catch_unwind},
         pin::pin,
         ptr,
         sync::{
@@ -316,17 +310,17 @@ pub mod tests {
     /// Arbitrary waker callbacks that reenter the current worker's local state.
     ///
     /// RawWaker exposes clone and drop as well as wake, so every callback can
-    /// check for an outstanding worker borrow or inject a panic.
+    /// check for an outstanding worker borrow. Wake and drop can also panic.
     #[derive(Default)]
     pub struct Reentrant {
-        /// Number of cloned wakers, including clones that panic.
+        /// Number of cloned wakers.
         clones: AtomicUsize,
         /// Number of consuming and borrowed wakes.
         pub wakes: AtomicUsize,
         /// Number of waker destructors invoked.
         pub drops: AtomicUsize,
         /// Callback that should panic once, or zero when no panic is armed.
-        pub panic_callback: AtomicUsize,
+        panic_callback: AtomicUsize,
         /// Optional action run while cloning, outside any worker borrow.
         on_clone: Option<fn()>,
     }
@@ -355,9 +349,6 @@ pub mod tests {
     );
 
     impl Reentrant {
-        /// Value of `panic_callback` that panics the next clone.
-        pub const CLONE: usize = 1;
-
         /// Value of `panic_callback` that panics the next wake, consuming or
         /// borrowed.
         const WAKE: usize = 2;
@@ -367,7 +358,6 @@ pub mod tests {
 
         /// Panic if `callback` is the one armed, disarming it first.
         fn panic_once(&self, callback: usize) {
-            // Disarm before unwinding so cleanup can use the remaining wakers.
             if self
                 .panic_callback
                 .compare_exchange(callback, 0, Ordering::Relaxed, Ordering::Relaxed)
@@ -385,15 +375,13 @@ pub mod tests {
             }
         }
 
-        /// The vtable's clone: checks for a borrow, counts the clone, panics if
-        /// armed to, then runs `on_clone`.
+        /// Check for a borrow and count the clone before running `on_clone`.
         unsafe fn clone(data: *const ()) -> RawWaker {
             // SAFETY: Each raw waker owns one Arc reference to Reentrant.
             // ManuallyDrop borrows that reference without consuming it.
             let owner = mem::ManuallyDrop::new(unsafe { Arc::from_raw(data.cast::<Self>()) });
             Self::check_local();
             owner.clones.fetch_add(1, Ordering::Relaxed);
-            owner.panic_once(Self::CLONE);
             if let Some(on_clone) = owner.on_clone {
                 on_clone();
             }
@@ -744,62 +732,15 @@ pub mod tests {
     }
 
     #[test]
-    fn test_observer_clone_panic_preserves_queued_and_in_flight_cancellation() {
-        for queued in [false, true] {
-            let callbacks = Arc::new(Reentrant::default());
-            let (fd, _peer) = socket();
-
-            runner().start(|_| async {
-                let mut operation = recv(fd.clone(), None);
-                let waker = callbacks.waker();
-                let mut cx = Context::from_waker(&waker);
-                assert!(poll!(&mut operation).is_pending());
-
-                // A service pass stages the request. Without one it stays queued.
-                if !queued {
-                    reschedule().await;
-                }
-
-                let registration = operation.key();
-                callbacks
-                    .panic_callback
-                    .store(Reentrant::CLONE, Ordering::Relaxed);
-                let panic = catch_unwind(AssertUnwindSafe(|| {
-                    let _ = operation.poll_unpin(&mut cx);
-                }))
-                .expect_err("observer clone must panic");
-                assert_eq!(extract_panic_message(&*panic), "waker callback panic 1");
-                assert!(
-                    operation.key() == registration,
-                    "clone panic lost cancellation identity"
-                );
-
-                // A clone panic must retain the identity needed to cancel
-                // both queued and in-flight requests.
-                drop(operation);
-                assert!(matches!(
-                    send(fd.clone()).await,
-                    Ok(RequestOutput::Send(Ok(())))
-                ));
-            });
-            assert_eq!(Arc::strong_count(&fd), 1);
-            assert_eq!(Arc::strong_count(&callbacks), 1);
-        }
-    }
-
-    #[test]
-    fn test_observer_wake_and_drop_panics_finish_worker_retirement() {
-        // These callbacks run in worker service. Their panics must leave
-        // through Runner::start only after all worker cleanup has finished.
+    #[cfg_attr(miri, ignore)]
+    fn test_observer_wake_and_drop_panics_abort() {
         for callback in [Reentrant::WAKE, Reentrant::DROP] {
-            let callbacks = Arc::new(Reentrant::default());
-            let (fd, _peer) = socket();
+            let marker = format!("waker callback panic {callback}");
+            crate::utils::guard::tests::assert_aborts(&marker, &marker, || {
+                let callbacks = Arc::new(Reentrant::default());
+                let (fd, _peer) = socket();
 
-            // Keep Local alive to inspect cleanup after its scope is gone.
-            let mut retained_local = None;
-            let panic = catch_unwind(AssertUnwindSafe(|| {
                 runner().start(|_| async {
-                    retained_local = Local::current();
                     let mut operation = if callback == Reentrant::WAKE {
                         send(fd.clone())
                     } else {
@@ -810,8 +751,7 @@ pub mod tests {
                     assert!(operation.poll_unpin(&mut cx).is_pending());
                     callbacks.panic_callback.store(callback, Ordering::Relaxed);
                     if callback == Reentrant::DROP {
-                        // Replacing an observer queues its destructor. The
-                        // receive stays pending until failure cleanup cancels it.
+                        // Replacing an observer queues its destructor.
                         assert!(
                             operation
                                 .poll_unpin(&mut Context::from_waker(Waker::noop()))
@@ -820,18 +760,7 @@ pub mod tests {
                     }
                     pending::<()>().await;
                 });
-            }))
-            .expect_err("deferred observer callback must fail the runner");
-            assert_eq!(
-                extract_panic_message(&*panic),
-                format!("waker callback panic {callback}")
-            );
-            let local = retained_local.unwrap();
-            let local = local.borrow();
-            assert!(!local.has_driver());
-            assert!(Local::current().is_none());
-            assert_eq!(Arc::strong_count(&fd), 1);
-            assert_eq!(Arc::strong_count(&callbacks), 1);
+            });
         }
     }
 
@@ -1018,16 +947,15 @@ pub mod tests {
     }
 
     #[test]
-    fn test_queued_forward_wake_panic_fails_the_runner() {
-        // Cleanup drops a forwarding message still queued on its worker, which
-        // wakes the foreign observer. That waker's panic must fail the runner
-        // like any other deferred callback's.
-        let callbacks = Arc::new(Reentrant::default());
+    #[cfg_attr(miri, ignore)]
+    fn test_queued_forward_wake_panic_aborts() {
+        let marker = format!("waker callback panic {}", Reentrant::WAKE);
+        crate::utils::guard::tests::assert_aborts("forward", &marker, || {
+            let callbacks = Arc::new(Reentrant::default());
 
-        // Keep the operation and its peer past cleanup, so the receiver is
-        // still registered when the queued sender drops.
-        let mut kept = None;
-        let panic = catch_unwind(AssertUnwindSafe(|| {
+            // Keep the operation and its peer past cleanup, so the receiver is
+            // still registered when the queued sender drops.
+            let mut kept = None;
             runner().start(|_| async {
                 // A foreign poll queues the forwarding message on this worker.
                 let (fd, peer) = socket();
@@ -1041,16 +969,7 @@ pub mod tests {
                     .store(Reentrant::WAKE, Ordering::Relaxed);
                 kept = Some((operation, peer));
             });
-        }))
-        .expect_err("a queued forwarding message's waker panic must fail the runner");
-
-        // The panic surfaced after the receiver was woken once.
-        assert_eq!(
-            extract_panic_message(&*panic),
-            format!("waker callback panic {}", Reentrant::WAKE)
-        );
-        assert_eq!(callbacks.wakes.load(Ordering::Relaxed), 1);
-        drop(kept);
+        });
     }
 
     #[test]
@@ -1129,32 +1048,6 @@ pub mod tests {
                 context.remove("forwarded_write", None).await.unwrap();
             });
         }
-    }
-
-    #[test]
-    fn test_forwarded_observer_clone_panic_keeps_cancellation() {
-        runner().start(|_| async {
-            let (fd, _peer) = socket();
-            let mut operation = recv(fd, None);
-            assert!(poll!(&mut operation).is_pending());
-            let callbacks = Arc::new(Reentrant::default());
-            callbacks
-                .panic_callback
-                .store(Reentrant::CLONE, Ordering::Relaxed);
-            let operation = thread::spawn(move || {
-                let waker = callbacks.waker();
-                let panic = catch_unwind(AssertUnwindSafe(|| {
-                    operation.poll_unpin(&mut Context::from_waker(&waker))
-                }))
-                .expect_err("receiver waker clone must panic");
-                assert_eq!(extract_panic_message(&*panic), "waker callback panic 1");
-                operation
-            })
-            .join()
-            .unwrap();
-            drop(operation);
-            drained().await;
-        });
     }
 
     /// Dropping a receive on a foreign thread releases its registration on the
@@ -1289,17 +1182,7 @@ pub mod tests {
                     *admitted.lock() = Some(second);
                 }
             });
-            let poll = catch_unwind(AssertUnwindSafe(|| {
-                sync.poll_unpin(&mut Context::from_waker(&waker))
-            }));
-
-            // Report the poll's outcome, then let both syncs retire.
-            let outcome = match poll {
-                Ok(Poll::Pending) => "pending".to_string(),
-                Ok(Poll::Ready(Ok(RequestOutput::Sync(Ok(()))))) => "ready".to_string(),
-                Ok(Poll::Ready(other)) => format!("unexpected result: {other:?}"),
-                Err(panic) => format!("panic: {}", extract_panic_message(&*panic)),
-            };
+            let outcome = sync.poll_unpin(&mut Context::from_waker(&waker));
             drop(sync);
             drop(admitted.lock().take());
             drained().await;
@@ -1308,6 +1191,9 @@ pub mod tests {
         fs::remove_dir_all(directory).unwrap();
 
         // The poll must return the result completed during its clone.
-        assert_eq!(outcome, "ready");
+        assert!(matches!(
+            outcome,
+            Poll::Ready(Ok(RequestOutput::Sync(Ok(()))))
+        ));
     }
 }

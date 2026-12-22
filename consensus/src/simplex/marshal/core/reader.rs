@@ -1135,7 +1135,7 @@ mod tests {
     #[should_panic(expected = "failed to read finalization: injected read failure")]
     #[case::finalization(Lookup::Finalization, true)]
     fn interrupted_local_read(#[case] lookup: Lookup, #[case] fail: bool) {
-        runner().start(|mut context| async move {
+        runner().test(|mut context| async move {
             // Both stores hold height one. A retry through the actor would succeed.
             let run = Run::<1>::start(
                 &mut context,
@@ -1186,7 +1186,7 @@ mod tests {
         #[case] fail: bool,
         #[values(Prepared::Cached, Prepared::Finalized, Prepared::Notarized)] target: Prepared,
     ) {
-        runner().start(|mut context| async move {
+        runner().test(|mut context| async move {
             // Start with a verified block and its notarization in the cache.
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
@@ -1355,7 +1355,7 @@ mod tests {
         #[case] fail: bool,
         #[values(false, true)] stalled: bool,
     ) {
-        runner().start(|mut context| async move {
+        runner().test(|mut context| async move {
             // Only the actor's cache has the certificate for block two.
             let run = Run::<3>::seeded(
                 &mut context,

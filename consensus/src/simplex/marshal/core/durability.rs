@@ -197,7 +197,7 @@ mod tests {
     #[should_panic(expected = "failed to sync test")]
     fn test_durable_panics_on_sync_failure() {
         let runner = deterministic::Runner::default();
-        runner.start(|_| async move {
+        runner.test(|_| async move {
             let failure = Handle::<()>::ready(Err(Error::WriteFailed));
             let _ = failure.durable(Round::zero(), "test").await;
         });

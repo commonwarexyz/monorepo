@@ -6132,7 +6132,7 @@ mod tests {
     #[should_panic(expected = "floor block parent commitment mismatch")]
     fn test_coding_floor_anchor_panics_on_parent_commitment_mismatch() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
+        runner.test(|mut context| async move {
             let Fixture {
                 participants,
                 schemes,

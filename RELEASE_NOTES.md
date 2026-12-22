@@ -1,5 +1,18 @@
 # Release Notes
 
+## Unreleased
+
+### Runtime panics
+
+`Runner::start` aborts the process when a panic escapes the root or an admitted
+task on any backend. Remove calls to `with_catch_panics` and `catch_panics`, and
+matches on `Error::Exited`. Return a `Result` for recoverable errors. In unwind
+builds, use `deterministic::Runner::test` for expected poll panics or
+`World::expect_panic` to simulate a host crash and continue the test.
+
+The runtime now always uses `pin-project`. Remove `pin-project` from any
+explicit list of `commonware-runtime` features. The `external` feature is unchanged.
+
 ## v2026.11.0
 
 ### Stability

@@ -27,13 +27,12 @@ use commonware_utils::{
     channel::{fallible::FallibleExt, mpsc, oneshot, ring},
     ordered::Set,
 };
-use futures::{FutureExt, future};
+use futures::future;
 use rand::Rng;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     num::NonZeroUsize,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -829,21 +828,6 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
     }
 
     async fn run(mut self) {
-        // Closing an inbox can call its receiver's waker. Let a failed poll unwind
-        // before closing the inboxes so a callback panic cannot abort the process.
-        if let Err(failure) = AssertUnwindSafe(self.route()).catch_unwind().await {
-            // Release any handles owned by a callback's panic payload. If its
-            // destructor panics, the next payload could have the same destructor.
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(self)))
-                && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
-            {
-                std::mem::forget(nested);
-            }
-            resume_unwind(failure);
-        }
-    }
-
-    async fn route(&mut self) {
         let mut remaining = 0;
 
         // A canceled deterministic sleep can still wake its task. Keep earlier
@@ -1234,12 +1218,10 @@ mod tests {
     use commonware_runtime::{
         Quota, Runner as _, Supervisor as _, deterministic, mocks::RecordingContext,
     };
-    use commonware_utils::{
-        NZU32, NZUsize, ScriptedRng, ordered::Set, probability, sequence::FixedBytes,
-    };
-    use futures::task::{ArcWake, waker};
+    use commonware_utils::{NZU32, NZUsize, ordered::Set, probability, sequence::FixedBytes};
+    use futures::FutureExt as _;
     use rstest::rstest;
-    use std::{num::NonZeroU32, pin::pin, task::Context as TaskContext, time::Duration};
+    use std::{num::NonZeroU32, pin::pin, time::Duration};
 
     const MAX_MESSAGE_SIZE: u32 = 1024 * 1024;
 
@@ -1356,83 +1338,6 @@ mod tests {
             // request whose sender never reached the reply needs none.
             assert_eq!(network.peers[&name].mailboxes.len(), 1);
             assert_eq!(network.peer_subscribers.len(), usize::from(after_reply));
-        });
-    }
-
-    #[test]
-    fn test_router_preserves_draw_panic_on_inbox_close() {
-        struct OnClose(Arc<AtomicBool>);
-        struct Payload(Arc<AtomicBool>);
-
-        impl Drop for Payload {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-                panic!("inbox panic payload dropped");
-            }
-        }
-
-        impl ArcWake for OnClose {
-            fn wake_by_ref(this: &Arc<Self>) {
-                // A second panic during unwinding would abort the test process.
-                if !std::thread::panicking() {
-                    std::panic::panic_any(Payload(this.0.clone()));
-                }
-            }
-        }
-
-        // Drive the router directly so only the link can draw from the empty script.
-        let cfg = deterministic::Config::default().with_rng(ScriptedRng::new([]));
-        deterministic::Runner::new(cfg).start(|context| async move {
-            let [a, b] = [1, 2].map(|id| FixedBytes::new([id]));
-            let cfg = Config {
-                max_size: 1,
-                max_peers_per_set: NZUsize!(2),
-                disconnect_on_block: true,
-                tracked_peer_sets: NZUsize!(1),
-            };
-            let (network, oracle) =
-                Network::new_with_peers(context.child("network"), cfg, [a.clone(), b.clone()])
-                    .await;
-            let control = oracle.control(a.clone());
-            let mut register = pin!(control.register(0, TEST_QUOTA));
-            let mut link = pin!(oracle.add_link(
-                a,
-                b.clone(),
-                ingress::Link {
-                    latency: Duration::ZERO,
-                    jitter: Duration::from_millis(1),
-                    success_rate: probability!(1.0),
-                }
-            ));
-            let mut run = pin!(network.run());
-            assert!(register.as_mut().now_or_never().is_none());
-            assert!(link.as_mut().now_or_never().is_none());
-            assert!(run.as_mut().now_or_never().is_none());
-            let (mut sender, mut inbox) = register.now_or_never().unwrap().unwrap();
-            link.now_or_never().unwrap().unwrap();
-
-            // Only closing A's idle inbox can fire this callback on a send to B.
-            let dropped = Arc::new(AtomicBool::new(false));
-            let wake = waker(Arc::new(OnClose(dropped.clone())));
-            let mut read = pin!(inbox.recv());
-            assert!(
-                read.as_mut()
-                    .poll(&mut TaskContext::from_waker(&wake))
-                    .is_pending()
-            );
-            assert_eq!(sender.send(Recipients::One(b), b"x", false).len(), 1);
-
-            // The failed draw must reach the caller even if closing the inbox panics.
-            let panic = catch_unwind(AssertUnwindSafe(|| run.as_mut().now_or_never())).unwrap_err();
-            assert!(
-                dropped.load(Ordering::Relaxed),
-                "the router must wake the inbox after unwinding and release the callback payload"
-            );
-            let message = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied());
-            assert!(message.unwrap().contains("scripted RNG"));
         });
     }
 
@@ -1626,7 +1531,7 @@ mod tests {
     #[should_panic(expected = "peer set too large: 3 > 2")]
     fn test_max_peers_per_set_rejects_primary_secondary_union() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             let cfg = Config {
                 max_size: MAX_MESSAGE_SIZE,
                 max_peers_per_set: NZUsize!(2),
@@ -1682,7 +1587,7 @@ mod tests {
     #[should_panic(expected = "peer set too large: 3 > 2")]
     fn test_max_peers_per_set_counts_omitted_owner() {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.test(|context| async move {
             // Limit each peer set to two identities
             let cfg = Config {
                 max_size: MAX_MESSAGE_SIZE,

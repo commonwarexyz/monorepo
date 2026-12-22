@@ -1349,7 +1349,7 @@ impl Sink for Unwritten {
 )]
 #[should_panic(expected = "own suite does not pair with the suite of the peer")]
 fn test_dial_panics_on_an_own_suite_that_does_not_pair(#[case] suite: Suite, #[case] own: Suite) {
-    deterministic::Runner::default().start(|context| async move {
+    deterministic::Runner::default().test(|context| async move {
         let (_peer_sink, mut stream) = mocks::Channel::init();
         let identity = multi_identity(key(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1])
             .with::<Blake3>(ed25519::PrivateKey::from_seed(10), X25519);
@@ -1422,7 +1422,7 @@ fn test_upgrade_returns_own_suites() {
 #[test]
 #[should_panic(expected = "own suite does not pair with the suite of the peer")]
 fn test_upgrade_dial_with_another_record_version_panics() {
-    deterministic::Runner::default().start(|context| async move {
+    deterministic::Runner::default().test(|context| async move {
         let (_peer_sink, stream) = mocks::Channel::init();
         let upgrader = Cups::<_, ChaCha20Poly1305>::new(holding(label(0), &[0]));
         let _ = crate::Upgrader::dial(
@@ -2404,7 +2404,7 @@ fn test_cups_keyed_entry_requires_the_key_the_name_encodes() {
 )]
 #[should_panic(expected = "own suite of an admitted pair does not pair with its peer suite")]
 fn test_listen_panics_on_an_unpaired_admission(#[case] peer: Suite, #[case] own: Suite) {
-    deterministic::Runner::timed(Duration::from_secs(5)).start(move |context| async move {
+    deterministic::Runner::timed(Duration::from_secs(5)).test(move |context| async move {
         let (mut dialer_sink, mut listener_stream) = mocks::Channel::init();
         let (mut listener_sink, _dialer_stream) = mocks::Channel::init();
         send_claim(&mut dialer_sink, &label(0), None).await.unwrap();

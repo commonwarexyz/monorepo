@@ -359,7 +359,7 @@ fn read_positioned_each(
 ) {
     for read in reads {
         let (file, tx) = (file.clone(), tx.clone());
-        task::spawn_blocking(move || {
+        guard::spawn_blocking(move || {
             let _ = tx.send(read_positioned(&file, &read));
         });
     }
@@ -441,12 +441,11 @@ pub(super) fn read_many(
     while reads.peek().is_some() {
         let chunk: Vec<_> = reads.by_ref().take(NR_EVENTS).collect();
         let (file, tx) = (file.clone(), tx.clone());
-        task::spawn_blocking(move || run(&file, chunk, &tx));
+        guard::spawn_blocking(move || run(&file, chunk, &tx));
     }
 
-    // The stream ends once every range is yielded or at the first error. A submitting task
-    // that ends without reporting its reads (it panicked, or the runtime shut down) closes
-    // the channel early, which is an error.
+    // The stream ends once every range is yielded or at the first error. Shutdown
+    // can discard a queued job before it reports its reads, closing the channel early.
     stream::unfold((rx, ranges.len()), |(mut rx, remaining)| async move {
         if remaining == 0 {
             return None;
