@@ -16,7 +16,7 @@ use commonware_macros::select;
 use commonware_p2p::{Receiver as _, Recipients, Sender as _, simulated::Link};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _};
-use commonware_utils::{NZUsize, probability, sequence::U64};
+use commonware_utils::{NZUsize, ordered::Set, probability, sequence::U64};
 use futures::{FutureExt as _, StreamExt as _, future::join_all, stream};
 use std::{
     future::ready,
@@ -277,6 +277,7 @@ fn replay_polls_requests_before_reaching_a_corrupt_suffix() {
 
 #[derive(Default)]
 struct Traffic {
+    replicas: Set<PublicKey>,
     blocked: Vec<PublicKey>,
     requests: Vec<PublicKey>,
     votes: Vec<Bytes>,
@@ -285,6 +286,10 @@ struct Traffic {
 
 impl Outbound for &mut Traffic {
     type Name = PublicKey;
+
+    fn replicas(&self) -> Option<&Set<PublicKey>> {
+        Some(&self.replicas)
+    }
 
     async fn broadcast(&mut self, bytes: Bytes) {
         self.votes.push(bytes);
@@ -444,6 +449,49 @@ fn verified_proof_conflicts_with_local_execution() {
             assert!(!history.complete());
             assert!(traffic.blocked.is_empty());
         }
+    });
+}
+
+#[test]
+fn a_retry_skips_the_signer_and_contacts_each_remote_peer_once() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let peers = &committee.participants;
+        let other = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let replica = other.participants[0].clone();
+        let mut traffic = Traffic {
+            replicas: [peers[0].clone(), peers[1].clone(), replica.clone()]
+                .try_into()
+                .unwrap(),
+            ..Default::default()
+        };
+        let mut history = History::new(
+            EPOCH,
+            Height::new(1)..=Height::new(6),
+            NZUsize!(6),
+            &committee.schemes[0],
+        );
+        let archive = super::archive(&context, 0).await;
+        let result = Exchange {
+            packets: stream::iter([Packet::Retry, Packet::Closed]),
+            outbound: &mut traffic,
+            strategy: Sequential,
+        }
+        .drive(
+            &mut context,
+            &mut history,
+            archive,
+            |_| ready(None),
+            stream::pending(),
+            |_| false,
+        )
+        .await;
+        assert!(matches!(result, Err(driver::Error::Closed)));
+        let mut expected = peers[1..].to_vec();
+        expected.push(replica);
+        expected.sort();
+        traffic.requests.sort();
+        assert_eq!(traffic.requests, expected);
     });
 }
 
