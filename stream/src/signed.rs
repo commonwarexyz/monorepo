@@ -170,8 +170,7 @@ impl<S: Signer, R: Records, H: Hasher> Upgrader for Signed<S, R, H> {
                 context,
                 namespace,
                 peer,
-                self.entry.suite(&()),
-                None,
+                (self.entry.suite(&()), None),
                 &mut stream,
                 &mut sink,
             )
@@ -248,11 +247,9 @@ impl Suite {
             None => self.scheme() == Some(signed),
         }
     }
-}
 
-#[cfg(any(test, feature = "test-utils"))]
-impl Suite {
     /// Build the expected suite of a CUPS entry without a local signer.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn cups(suite: crate::SakeCupsSuite) -> Self {
         Self {
             handshake: suite.handshake().clone(),
@@ -261,6 +258,7 @@ impl Suite {
     }
 
     /// Build the expected suite of a signed entry without a local signer.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn signed<R: Records, H: Hasher>(key: impl PublicKey, scheme: u8) -> Self {
         Self {
             handshake: sake::Suite::named::<_, _, H>(key, Signing::<R>::default(), scheme),
@@ -538,8 +536,7 @@ impl<N: CodecFixedShared + Clone + 'static, C: Cipher, R: Records, P: PublicKey,
                 context,
                 namespace,
                 peer,
-                handshake,
-                own.map(|o| o.handshake),
+                (handshake, own.map(|o| o.handshake)),
                 &mut stream,
                 &mut sink,
             )
