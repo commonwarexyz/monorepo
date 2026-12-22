@@ -2463,9 +2463,10 @@ mod tests {
             drop(gate);
             storage.shutdown();
             for batch in [first, second] {
+                // A peek polls a clone. The original ticket must also be ready.
                 assert!(matches!(batch.peek(), Some(Err(Error::BlobMissing(..)))));
                 assert!(matches!(
-                    batch.clone().peek(),
+                    batch.now_or_never(),
                     Some(Err(Error::BlobMissing(..)))
                 ));
             }
