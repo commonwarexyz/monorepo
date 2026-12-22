@@ -72,6 +72,16 @@ use std::{
 /// costing an extra pass, and do not see a sleep or request registered during
 /// the batch. It stays off until a batch has been timed, and for the first
 /// batch after an idle wait.
+///
+/// A batch that reaches its limit with a full run queue goes on until the queue
+/// has room, or until it has made [`BATCH_SIZE`] polls. A pass into a full
+/// queue still fires one due sleep, and that wake, like one from a completed
+/// request, would overflow the queue and move its newest half, with a task that
+/// has just requeued itself, to the back of the global queue. With a limit of
+/// one, a single task that requeues itself could fill the queue again before
+/// every pass. A poll that does not requeue its task leaves room, so such a
+/// batch usually ends within a few polls. While every task requeues itself, no
+/// poll leaves room, and a pass still follows every [`BATCH_SIZE`] polls.
 pub(super) const BATCH_TIME: Duration = Duration::from_micros(500);
 
 /// Polling time after which a pool worker whose latest service pass left work
@@ -101,8 +111,8 @@ pub(super) const BATCH_TIME: Duration = Duration::from_micros(500);
 /// callbacks of the turn. A pass into a full run queue could fire only one
 /// sleep, whose wake would overflow the queue. A budget's pass is short next to
 /// the slice, so tasks keep most of the worker while a backlog drains. A batch
-/// still ends earlier at its paced size, at the deadline cap or at an empty
-/// queue.
+/// still ends earlier at its paced size or at the deadline cap, under the same
+/// condition on room, or at an empty queue.
 ///
 /// [`BUDGET`]: crate::iouring::wheel::BUDGET
 /// [`timers`]: crate::iouring::sched::timers
@@ -174,7 +184,7 @@ pub(super) struct Batches {
     /// When the latest service pass sampled the time, unless the worker waited
     /// idle since, which would make the next batch read as long.
     last_pass: Option<Instant>,
-    /// The polls of a batch that its limit ended since the latest pass, and
+    /// The polls of a batch that reached its limit since the latest pass, and
     /// whether that limit was the paced size, for the next pass to time.
     ended: Option<(usize, bool)>,
     /// The polls of the latest timed batch and the nanoseconds from the pass
@@ -226,18 +236,19 @@ impl Batches {
         }
     }
 
-    /// Record a batch that made `polled` polls of its `limit`. Only a batch
-    /// that its limit ended is timed: one that ended sooner because the run
-    /// queue emptied or the backlog slice ran out is not.
+    /// Record a batch that made `polled` polls against its `limit`, which it
+    /// exceeds if the run queue was full there. Only a batch that reached its
+    /// limit is timed: one that ended sooner because the run queue emptied or
+    /// the backlog slice ran out is not.
     #[inline]
     const fn end(&mut self, polled: usize, limit: usize) {
-        if polled == limit {
+        if polled >= limit {
             self.ended = Some((polled, limit == self.size));
         }
     }
 
     /// Record a service pass that sampled `now`, and time the batch before it
-    /// from the pass before that, if its limit ended it.
+    /// from the pass before that, if it reached its limit.
     #[inline]
     pub(super) fn pass(&mut self, now: Instant) {
         if let Some((polled, full)) = self.ended.take()
@@ -258,7 +269,7 @@ impl Batches {
     /// Take the time per poll from a batch of `polled` polls that took
     /// `elapsed` nanoseconds from pass to pass, and size the next batch so that
     /// a turn lasts about [`BATCH_TIME`]. Any timed batch can shrink the size,
-    /// and only one that polled the full paced size, `full`, can grow it.
+    /// and only one whose limit was the paced size, `full`, can grow it.
     #[inline(never)]
     fn pace(&mut self, polled: usize, full: bool, elapsed: u64) {
         let polls = polled as u64;
@@ -271,12 +282,13 @@ impl Batches {
         let size = self.size as u64;
         if size.saturating_mul(elapsed) > polls * target || (full && size < BATCH_SIZE as u64) {
             // Shrink at once after any timed batch, so a worker whose batches
-            // a deadline caps still follows polls that turn long. Grow at most
-            // twofold, after a full batch only, so a few short polls do not
-            // send a worker of long polls back to a full batch.
+            // a deadline caps still follows polls that turn long. Grow the size
+            // at most twofold, however many polls the batch made past it, and
+            // after a full batch only, so a few short polls do not send a
+            // worker of long polls back to a full batch.
             let next = ((polls * target + elapsed / 2) / elapsed).clamp(1, BATCH_SIZE as u64);
             self.size = if full {
-                next.min(2 * polls)
+                next.min(2 * size)
             } else {
                 next.min(size)
             } as usize;
@@ -291,8 +303,9 @@ impl Worker {
     /// Bounds task polling so a self-waking task cannot starve the root,
     /// mailbox, or io_uring service. While the latest service pass left work
     /// behind (see [`Worker::backlog`]), a slice of [`BACKLOG_SLICE`] ends the
-    /// batch once the run queue has room, so budgeted passes keep pace however
-    /// long each poll runs.
+    /// batch as its limit does, so budgeted passes keep pace however long each
+    /// poll runs. Either ends it only once the run queue has room, and
+    /// [`BATCH_SIZE`] polls end it regardless.
     #[inline]
     pub(super) fn poll_pool(
         &mut self,
@@ -305,7 +318,7 @@ impl Worker {
 
         let limit = self.batches.limit(|| self.local.borrow().next_deadline());
         let mut polled = 0;
-        while polled < limit {
+        while polled < BATCH_SIZE {
             let Some(runnable) = self.next_runnable(shift) else {
                 break;
             };
@@ -332,17 +345,17 @@ impl Worker {
                 AfterPoll::Retire(task) => drop(self.shared.tasks.remove(&task)),
             }
 
-            // A pass could only overflow a full run queue, so the
-            // slice ends the batch once the queue has room.
-            if slice_end.is_some_and(|end| Instant::now() >= end)
+            // A pass could only overflow a full run queue, so the limit and the
+            // slice end the batch once the queue has room.
+            if (polled >= limit || slice_end.is_some_and(|end| Instant::now() >= end))
                 && self.local.borrow().ready().room() > 0
             {
                 break;
             }
         }
 
-        // The next pass times a batch that its limit ended, including one whose
-        // last poll also used up the backlog slice.
+        // The next pass times a batch that reached its limit, including one
+        // whose last poll also used up the backlog slice.
         self.batches.end(polled, limit);
     }
 
@@ -2044,6 +2057,44 @@ mod tests {
         // After an idle wait, the batch is neither capped nor timed.
         batches.rest();
         assert_eq!(batches.limit(|| Some(at + us)), 4);
+    }
+
+    /// A batch that went past its limit, as one does while the run queue is
+    /// full, is timed by the polls it made. It shrinks the size when they were
+    /// long, and grows it at most twofold when they were short, not in
+    /// proportion to its polls.
+    #[test]
+    fn test_batches_time_a_batch_past_its_limit() {
+        /// Time each long poll takes.
+        const POLL: Duration = Duration::from_micros(100);
+
+        let mut batches = Batches::new();
+        let mut at = Instant::now();
+        batches.pass(at);
+
+        // Polls longer than the target leave one poll.
+        run_batch(&mut batches, &mut at, usize::MAX, 100 * BATCH_TIME, None);
+        assert_eq!(batches.size, 1);
+
+        // Sixteen short polls against a limit of one only double the size.
+        let mut overrun = |batches: &mut Batches, polled: usize, took| {
+            let limit = batches.limit(|| None);
+            assert!(polled > limit);
+            batches.end(polled, limit);
+            at += took;
+            batches.pass(at);
+        };
+
+        for size in [2, 4, 8] {
+            overrun(&mut batches, 16, Duration::from_micros(16));
+            assert_eq!(batches.timed, (16, 16_000));
+            assert_eq!(batches.size, size);
+        }
+
+        // Long polls past the limit shrink the size to those that fit.
+        overrun(&mut batches, 16, 16 * POLL);
+        let paced = (BATCH_TIME.as_micros() / POLL.as_micros()) as usize;
+        assert_eq!(batches.size, paced);
     }
 
     /// A task that sleeps again right after each wake, for a period of two
@@ -3982,6 +4033,149 @@ mod tests {
             for spinner in spinners {
                 spinner.await.unwrap();
             }
+        });
+    }
+
+    /// A batch paced to one poll does not end on a full run queue, whose next
+    /// expiry pass would fire a sleep into it.
+    ///
+    /// A task whose every poll takes [`BATCH_TIME`] paces the only worker's
+    /// batches to one poll. A pass then fires as many due sleeps as the run
+    /// queue has room for, which leaves the task ahead of the sleepers in a
+    /// full queue. Its next poll requeues it, so the queue is full again. A
+    /// pass right after that poll would fire one more sleep, whose wake would
+    /// overflow the queue and move its newest half, the requeued task among it,
+    /// behind the storm in the global queue.
+    #[test]
+    fn test_one_poll_batches_keep_a_requeued_task_in_the_run_queue() {
+        /// Sleeping tasks, more than the run queue holds beside the requeued
+        /// task, so sleeps stay due once it is full.
+        const SLEEPERS: usize = 2 * CAPACITY;
+
+        Runner::new(config()).start(|context| async move {
+            let mut sleepers = Recorded::spawn(&context, SLEEPERS);
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while sleepers.wakers.lock().len() < SLEEPERS {
+                assert!(Instant::now() < deadline, "every sleeper must poll once");
+                reschedule().await;
+            }
+
+            // The spinner reports once three of its polls in a row each began a
+            // turn, so its batches are paced to one poll, and records the most
+            // sleepers that completed between two of its polls.
+            let paced = Arc::new(AtomicBool::new(false));
+            let completed = sleepers.ran.clone();
+            let spinner = LongPoller::spawn_until(
+                &context,
+                BATCH_TIME,
+                (Runs::default(), 0usize, 0usize, 0usize),
+                {
+                    let paced = paced.clone();
+                    move |(runs, singles, seen, most)| {
+                        let (_, run) = runs.count();
+                        *singles = if run == 1 { *singles + 1 } else { 0 };
+                        if *singles > 2 {
+                            paced.store(true, Ordering::Relaxed);
+                        }
+
+                        let now = completed.load(Ordering::SeqCst);
+                        *most = (now - *seen).max(*most);
+                        *seen = now;
+                        false
+                    }
+                },
+            );
+
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while !paced.load(Ordering::Relaxed) {
+                assert!(Instant::now() < deadline, "the batches must be paced");
+                reschedule().await;
+            }
+
+            let overflowed = Arc::new(AtomicBool::new(false));
+            on_next_overflow(&context.shared.pool, {
+                let overflowed = overflowed.clone();
+                move || overflowed.store(true, Ordering::Relaxed)
+            });
+
+            // Make every sleeper's timer due at once on this worker.
+            let wakers = mem::take(&mut *sleepers.wakers.lock());
+            {
+                let local = Local::current().unwrap();
+                let mut local = local.borrow_mut();
+                let timers = local.timers_mut();
+                for waker in wakers {
+                    timers.insert_due(waker);
+                }
+            }
+
+            for sleeper in mem::take(&mut sleepers.tasks) {
+                sleeper.await.unwrap();
+            }
+
+            // The queue never overflowed, so the requeued task waited for at
+            // most a run queue of sleepers.
+            let (_, _, _, most) = spinner.stop().await;
+            assert!(
+                !overflowed.load(Ordering::Relaxed),
+                "a one-poll batch overflowed the run queue"
+            );
+            assert!(
+                most <= CAPACITY,
+                "the requeued task waited for {most} sleepers"
+            );
+        });
+    }
+
+    /// Service stays bounded while every task requeues itself in a full run
+    /// queue, which never gains room: a batch still ends after at most
+    /// [`BATCH_SIZE`] polls, however few its paced size allows.
+    #[test]
+    fn test_full_run_queue_of_requeuing_tasks_keeps_service_bounded() {
+        /// Polls of all tasks together, several batches of the maximum size.
+        const POLLS: usize = 8 * BATCH_SIZE;
+
+        Runner::new(config()).start(|context| async move {
+            // Let the tasks the runner started leave the run queue first.
+            reschedule().await;
+
+            // As many tasks as the run queue holds, whose polls outlast the
+            // backlog slice. They share the longest run of their polls between
+            // two service passes.
+            let polls = Arc::new(AtomicUsize::new(0));
+            let runs = Arc::new(Mutex::new((Runs::default(), 0)));
+            let tasks: Vec<_> = (0..CAPACITY)
+                .map(|_| {
+                    let polls = polls.clone();
+                    let runs = runs.clone();
+                    context.child("requeuer").spawn(move |_| async move {
+                        while polls.fetch_add(1, Ordering::Relaxed) < POLLS {
+                            let began = Instant::now();
+                            while began.elapsed() < 2 * BACKLOG_SLICE {
+                                std::hint::spin_loop();
+                            }
+
+                            {
+                                let mut runs = runs.lock();
+                                let (_, run) = runs.0.count();
+                                runs.1 = run.max(runs.1);
+                            }
+
+                            reschedule().await;
+                        }
+                    })
+                })
+                .collect();
+
+            for task in tasks {
+                task.await.unwrap();
+            }
+
+            let longest = runs.lock().1;
+            assert!(
+                (1..=BATCH_SIZE).contains(&longest),
+                "{longest} polls ran between two service passes"
+            );
         });
     }
 }

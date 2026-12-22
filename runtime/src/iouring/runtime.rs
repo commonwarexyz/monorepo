@@ -212,8 +212,10 @@
 //! a batch early when its next sleep or request deadline comes due. While the
 //! latest service pass left due sleeps, request deadlines, cancellations, or
 //! kernel task work behind, it also ends its batch once it has polled for
-//! [`pool::BACKLOG_SLICE`] and its run queue has room. A pool worker's service
-//! also expires the due timers of a peer stalled in a long poll (see
+//! [`pool::BACKLOG_SLICE`]. A batch ends for any of these only once the run
+//! queue has room, which makes it less likely that the next pass's wakes
+//! overflow it, and after 64 polls regardless. A pool worker's service also
+//! expires the due timers of a peer stalled in a long poll (see
 //! [`super::sched::timers`]).
 //!
 //! A pool worker looks at the global queue first at least once every
@@ -1754,8 +1756,8 @@ impl Worker {
 
     /// Run a service pass (see [`Local::service`]), record whether it left a
     /// backlog, report the requests still pending, time the batch before it if
-    /// its limit ended it, and return whether kernel service was deferred to an
-    /// idle wait.
+    /// it reached its limit, and return whether kernel service was deferred to
+    /// an idle wait.
     fn service(&mut self, defer_kernel_service: bool) -> bool {
         let Service {
             kernel_deferred,
