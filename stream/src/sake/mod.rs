@@ -52,8 +52,9 @@
 //! # Configuration
 //!
 //! An [Identity] holds the local name and signing keys. Use [Identity::with] to register each
-//! signer with a KEM and transcript hasher. For example, `.with::<Blake3>(signer, X25519)` selects
-//! BLAKE3. The set of signers is fixed when the handshake is built.
+//! signer with a KEM or an exchange of record signing keys, and a transcript hasher. For example,
+//! `.with::<Blake3>(signer, X25519)` selects BLAKE3. The set of signers is fixed when the
+//! handshake is built.
 //!
 //! Peers must agree on the application namespace, signature scheme, exchange, transcript
 //! hasher and SAKE [Version] before connecting. Each reports the local [Suite] it used.

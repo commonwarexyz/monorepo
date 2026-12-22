@@ -1,21 +1,23 @@
 //! WOTS+C stream wire conformance test.
 
-use crate::{Chains, Config, WotsC, registry};
+use crate::{Chains, upgrade::handshake};
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{
     ChaCha20Poly1305, Sha3_256, Signer as _,
     ed25519::{PrivateKey, PublicKey},
+    handshake::sake::signing::Signing,
     transcript::Hasher,
 };
 use commonware_cryptography_blake3::Blake3;
-use commonware_cryptography_wots_c::WotsCBlake3W256Balanced;
 use commonware_math::algebra::Random as _;
 use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
     mocks,
 };
 use commonware_stream::{
-    Admission, Entry as _, Receiver as _, Sender as _, Upgrader, signed::Registry,
+    Admission, Entry as _, Receiver as _, Sender as _, Upgrader,
+    sake::{Identity, KeyedVersion, Sake},
+    signed::{self, SakeSigned},
 };
 use commonware_utils::sync::Mutex;
 use rand::RngExt as _;
@@ -40,11 +42,13 @@ impl Sink for Tap {
     }
 }
 
-fn exchange<U>(seed: u64, limit: u32, node: impl Fn(u64, PrivateKey) -> (U, U::Suite)) -> Vec<u8>
-where
-    U: Upgrader<Name = PublicKey>,
-    U::Suite: Send,
-{
+type Node = SakeSigned<PublicKey, ChaCha20Poly1305, Chains>;
+
+fn exchange(
+    seed: u64,
+    limit: u32,
+    node: impl Fn(u64, PrivateKey) -> (Node, signed::Suite),
+) -> Vec<u8> {
     let runner = deterministic::Runner::new(
         deterministic::Config::default()
             .with_seed(seed)
@@ -137,12 +141,20 @@ where
     })
 }
 
+/// Pins records under a SAKE V1 entry, where each name is the identity key.
 struct WotsCWire;
 
 impl Conformance for WotsCWire {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange::<WotsC<_>>(seed, MAX_MESSAGE_SIZE, |_, key| {
-            (WotsC::new(key, Config::default()), ())
+        exchange(seed, MAX_MESSAGE_SIZE, |_, key| {
+            let bound = Duration::from_secs(60);
+            let identity = Identity::new(key.public_key())
+                .with::<Blake3>(key, Signing::<Chains>::default());
+            let node = Node::new(Sake::new(identity, bound, bound));
+            let suite = node
+                .signed_keyed::<PublicKey, Blake3>(KeyedVersion::V1)
+                .suite(&());
+            (node, suite)
         })
     }
 }
@@ -150,13 +162,11 @@ impl Conformance for WotsCWire {
 fn registered<H: Hasher>(seed: u64, limit: u32) -> Vec<u8> {
     exchange(seed, limit, |index, key| {
         let public = key.public_key();
-        let registry = Registry::<_, ChaCha20Poly1305, Chains<WotsCBlake3W256Balanced>, _, H>::new(
-            registry::handshake(index),
-            7,
-            key,
-        );
-        let suite = registry.signed().suite(&public);
-        (registry, suite)
+        let node = Node::new(handshake(index, |identity| {
+            identity.with::<H>(key, Signing::<Chains>::default())
+        }));
+        let suite = node.signed_named::<_, H>(7).suite(&public);
+        (node, suite)
     })
 }
 

@@ -100,6 +100,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
             inbox.channels(),
             sent_messages,
             self.send_batch_size,
+            self.max_message_size,
         );
 
         // Send/Receive messages from the peer
