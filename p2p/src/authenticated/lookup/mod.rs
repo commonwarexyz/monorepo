@@ -542,7 +542,9 @@ mod tests {
     };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::Encode as _;
-    use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer, ed25519};
+    use commonware_cryptography::{
+        Blake3, ChaCha20Poly1305, Signer, ed25519, handshake::sake::signing::Signing,
+    };
     use commonware_macros::{select, test_group, test_traced};
     use commonware_runtime::{
         Clock, IoBuf, IoBufs, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink, Spawner,
@@ -553,9 +555,9 @@ mod tests {
     };
     use commonware_stream::{
         Admission, Entry as _, Peers, Receiver as StreamReceiver, SakeCups, SakeCupsSuite,
-        Sender as StreamSender, Upgrader, cups, sake,
+        Sender as StreamSender, Upgrader, cups, sake, signed::SakeSigned,
     };
-    use commonware_stream_wots_c::{Config as WotsConfig, WotsC};
+    use commonware_stream_wots_c::Chains;
     use commonware_utils::{
         Hostname, NZDuration, NZU32, NZUsize, NonZeroDuration, TryCollect,
         channel::mpsc,
@@ -4532,7 +4534,14 @@ mod tests {
             );
             let source = keys[0].public_key();
             let mut nodes = keys.into_iter().enumerate().map(|(i, key)| {
-                let handshake: WotsC<_> = WotsC::new(key, WotsConfig::default());
+                let bound = Duration::from_secs(60);
+                let identity = sake::Identity::new(key.public_key())
+                    .with::<Blake3>(key, Signing::<Chains>::default());
+                let handshake = SakeSigned::<_, ChaCha20Poly1305, Chains>::new(sake::Sake::new(
+                    identity, bound, bound,
+                ));
+                let entry =
+                    handshake.signed_keyed::<ed25519::PublicKey, Blake3>(sake::KeyedVersion::V1);
                 let cfg = Config::local(
                     handshake,
                     b"fanout",
@@ -4543,7 +4552,7 @@ mod tests {
                 );
                 let (mut network, mut oracle) =
                     Network::new(context.child("peer").with_attribute("index", i), cfg);
-                oracle.track(0, peers.clone());
+                oracle.track(0, entry.peers(peers.clone()));
                 let channel = network.register(0, Quota::per_second(NZU32!(100)));
                 network.start();
                 channel
