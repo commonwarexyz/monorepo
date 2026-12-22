@@ -12,7 +12,7 @@ use commonware_codec::{
 use commonware_cryptography::{
     Digest,
     certificate::{
-        AssemblyError, Attestation, Namespace as CertificateNamespace, Scheme, Subject, Verifier,
+        AssemblyError, Attestation, Attester, Namespace as CertificateNamespace, Subject, Verifier,
     },
 };
 use commonware_parallel::Strategy;
@@ -114,14 +114,14 @@ where
 
 /// A validator's signed vote for one item.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Ack<S: Scheme, D: Digest> {
+pub struct Ack<S: Attester, D: Digest> {
     /// The item being acknowledged
     pub item: Item<D>,
     /// Scheme-specific attestation material
     pub attestation: Attestation<S>,
 }
 
-impl<S: Scheme, D: Digest> Ack<S, D> {
+impl<S: Attester, D: Digest> Ack<S, D> {
     /// Verifies the signer's signature on this item.
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
@@ -141,14 +141,14 @@ impl<S: Scheme, D: Digest> Ack<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Write for Ack<S, D> {
+impl<S: Attester, D: Digest> Write for Ack<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.item.write(writer);
         self.attestation.write(writer);
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Ack<S, D> {
+impl<S: Attester, D: Digest> Read for Ack<S, D> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
@@ -158,18 +158,18 @@ impl<S: Scheme, D: Digest> Read for Ack<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Ack<S, D> {
+impl<S: Attester, D: Digest> EncodeSize for Ack<S, D> {
     fn encode_size(&self) -> usize {
         self.item.encode_size() + self.attestation.encode_size()
     }
 }
 
-impl<S: Scheme, D: Digest> MaxEncodeSize for Ack<S, D> {
+impl<S: Attester, D: Digest> MaxEncodeSize for Ack<S, D> {
     const MAX_ENCODE_SIZE: usize = Item::<D>::MAX_ENCODE_SIZE + Attestation::<S>::MAX_ENCODE_SIZE;
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Ack<S, D>
+impl<S: Attester, D: Digest> arbitrary::Arbitrary<'_> for Ack<S, D>
 where
     S::Signature: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -272,7 +272,7 @@ where
 
 /// The result of comparing verified votes with a local item.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Activity<S: Scheme, D: Digest> {
+pub enum Activity<S: Verifier, D: Digest> {
     /// A quorum certified the local item.
     Certified(Certificate<S, D>),
     /// Local execution conflicts with another local result, a certificate, or more than `f` signers.

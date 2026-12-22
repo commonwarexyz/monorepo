@@ -13,9 +13,9 @@ pub type Certificate = individual::Certificate<Signature>;
 
 /// Generates an Ed25519 signing scheme wrapper for a specific protocol.
 ///
-/// This macro creates a complete wrapper struct with constructors, `Scheme` trait
-/// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
-/// enabled. The generated wrapper verifies attestations and certificates in batches.
+/// The generated `Scheme` implements [`crate::certificate::Signer`]. The `mocks` feature
+/// also generates a `fixture` function for tests. The scheme verifies attestations and
+/// certificates in batches.
 ///
 /// The constructors of `Scheme<N>` take a map from participant names of type `N` to their
 /// Ed25519 signing public keys. When the names are the signing keys, pass `BiMap::from(names)`
@@ -115,7 +115,7 @@ mod tests {
         schemes: &[TestScheme],
         messages: [&'static [u8]; M],
     ) -> [(TestSubject, Certificate); M] {
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = schemes[0].participants().quorum::<N3f1>() as usize;
         messages.map(|message| {
             let subject = TestSubject {
                 message: Bytes::from_static(message),
@@ -134,7 +134,7 @@ mod tests {
     fn test_optimistic_assemble_matches_pending_batch_rng() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
         let attestations = sign_all(&schemes[..quorum]);
 
         // Split each batch across as many tasks as there are fresh votes.
@@ -187,7 +187,7 @@ mod tests {
     fn test_verify_attestations_skips_batch_without_candidates_and_runs_parallel() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers(&mut rng, 5);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
         // Build attestations that fail pre-batch checks.
         let mut malformed = schemes[0].sign::<Sha256Digest>(subject()).unwrap();
@@ -243,7 +243,7 @@ mod tests {
     fn test_verify_certificate_rejects_malformed_before_rng() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers(&mut rng, 4);
-        let quorum = N3f1::quorum(schemes.len()) as usize;
+        let quorum = verifier.participants().quorum::<N3f1>() as usize;
 
         let attestations = sign_all(&schemes[..quorum]);
         let valid = schemes[0]

@@ -21,7 +21,7 @@ use commonware_cryptography::{Digest, certificate};
 
 /// Marker trait for signing schemes compatible with `aggregation`.
 ///
-/// This trait binds a [`certificate::Scheme`] to the [`Item`] subject type. It is automatically
+/// This trait binds a [`certificate::Signer`] to the [`Item`] subject type. It is automatically
 /// implemented for any compatible scheme.
 ///
 /// The fault model sets the quorum and the number of faulty signers the committee tolerates.
@@ -32,14 +32,14 @@ use commonware_cryptography::{Digest, certificate};
 /// over it needs `2 * max_faults < quorum` (see [`Faults::quorum`]).
 ///
 /// [`Faults::quorum`]: commonware_utils::Faults::quorum
-pub trait Scheme<D: Digest>: for<'a> certificate::Scheme<Subject<'a, D> = &'a Item<D>> {}
+pub trait Scheme<D: Digest>: for<'a> certificate::Signer<Subject<'a, D> = &'a Item<D>> {}
 
-impl<D: Digest, S> Scheme<D> for S where S: for<'a> certificate::Scheme<Subject<'a, D> = &'a Item<D>>
+impl<D: Digest, S> Scheme<D> for S where S: for<'a> certificate::Signer<Subject<'a, D> = &'a Item<D>>
 {}
 
 pub mod bls12381_multisig {
     //! BLS12-381 multi-signature implementation of the
-    //! [`Scheme`](commonware_cryptography::certificate::Scheme) trait for `aggregation`.
+    //! [`Signer`](commonware_cryptography::certificate::Signer) trait for `aggregation`.
     //!
     //! This scheme is attributable: certificates are compact while still preserving
     //! per-validator attribution.
@@ -52,7 +52,7 @@ pub mod bls12381_multisig {
 }
 
 pub mod bls12381_threshold {
-    //! BLS12-381 threshold implementation of the [`Scheme`](commonware_cryptography::certificate::Scheme)
+    //! BLS12-381 threshold implementation of the [`Signer`](commonware_cryptography::certificate::Signer)
     //! trait for `aggregation`.
     //!
     //! This scheme is non-attributable: partial signatures should not be exposed as
@@ -66,7 +66,7 @@ pub mod bls12381_threshold {
 }
 
 pub mod ed25519 {
-    //! Ed25519 implementation of the [`Scheme`](commonware_cryptography::certificate::Scheme) trait
+    //! Ed25519 implementation of the [`Signer`](commonware_cryptography::certificate::Signer) trait
     //! for `aggregation`.
     //!
     //! This scheme is attributable: individual signatures can be safely exposed as
@@ -100,7 +100,7 @@ pub mod ml_dsa {
 }
 
 pub mod secp256r1 {
-    //! Secp256r1 implementation of the [`Scheme`](commonware_cryptography::certificate::Scheme) trait
+    //! Secp256r1 implementation of the [`Signer`](commonware_cryptography::certificate::Signer) trait
     //! for `aggregation`.
     //!
     //! This scheme is attributable: individual signatures can be safely exposed as

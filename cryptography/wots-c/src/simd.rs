@@ -2627,11 +2627,7 @@ mod tests {
         fn check_first_match(&self) -> u32 {
             // Pair the selected counter with the scalar hash for this suite.
             let (counter, digest) = check_dispatch(self);
-            let hash = match self.kind {
-                0 => Blake3::salt_hash,
-                1 => Sha256::salt_hash,
-                _ => Sha3::salt_hash,
-            };
+            let key = *self.base_key;
 
             // Check every earlier counter independently of the batch and slot layout.
             let mut salt = [0; MAX_N];
@@ -2639,7 +2635,11 @@ mod tests {
             let mut expected = [0; MAX_N];
             for i in 0..=counter {
                 salt[self.n - 4..self.n].copy_from_slice(&i.to_le_bytes());
-                expected = hash(self.base_key, &salt, self.n);
+                expected = match self.kind {
+                    0 => Blake3::salt_hash(&key.into(), &salt, self.n),
+                    1 => Sha256::salt_hash(&key.into(), &salt, self.n),
+                    _ => Sha3::salt_hash(&key.into(), &salt, self.n),
+                };
                 assert_eq!(
                     extract_digits(&expected, self.n, self.w, &mut [0; MAX_L])
                         == Some(self.target_sum),
