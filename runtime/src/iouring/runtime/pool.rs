@@ -3278,6 +3278,29 @@ mod tests {
         });
     }
 
+    /// A finished task's wake of its joiner sends no kick, since the poll that
+    /// sent it is over. The joiner spawns and awaits an empty task on worker
+    /// zero, alone there, while worker one is parked.
+    #[test]
+    fn test_join_wake_does_not_offer_the_joiner_to_a_peer() {
+        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
+            let pool = context.shared.pool.clone();
+            every_worker_waits(&pool).await;
+            let notified = notifications(&pool.mailbox(1).unparker);
+
+            // The joiner is a task, since a wake of the root queues nothing.
+            context
+                .child("joiner")
+                .spawn(|context| async move {
+                    context.child("joined").spawn(|_| async {}).await.unwrap();
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(notifications(&pool.mailbox(1).unparker), notified);
+        });
+    }
+
     /// The runnables a steal moves keep their order in the thief's run queue,
     /// so the oldest runs first. The root wakes four idle tasks on worker zero,
     /// and worker one, kicked by the first wake, waits until all four are
