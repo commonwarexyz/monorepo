@@ -47,6 +47,11 @@ pub enum Crash<N: Array> {
         downtime: Duration,
     },
 
+    /// Give each validator a separate host. After initialization an injected
+    /// sync failure parks the operation and the controller crashes that host.
+    /// Schedule restarts explicitly. Other storage errors reach their callers.
+    OnSyncFailure,
+
     /// Time-indexed action schedule for precise control.
     Schedule(Schedule<N>),
 }
@@ -88,7 +93,9 @@ impl<N: Array> Default for Schedule<N> {
 /// A single simulation action to apply at a specific time.
 #[derive(Clone)]
 pub enum Action<N: Array> {
-    /// Update deterministic storage fault injection.
+    /// Update fault injection on live validators at this time. A preceding
+    /// restart uses the earlier policy during initialization, even at the same
+    /// timestamp, when validators have separate hosts.
     SetStorageFault(deterministic::FaultConfig),
 
     /// Set every directed link to the given link, restoring full connectivity. Links that exist

@@ -8,6 +8,8 @@ use std::{future::Future, pin::Pin};
 ///
 /// The simulator evaluates this condition against the current tracker and
 /// active validator states. Returning `Ok(true)` ends the simulation.
+/// If an injected sync failure crashes a host during a check, the simulator
+/// cancels the check and repeats it with the remaining validators.
 pub trait ExitCondition<N: Array, S>: Send + Sync {
     /// Human-readable name for logging and errors.
     fn name(&self) -> &str;
